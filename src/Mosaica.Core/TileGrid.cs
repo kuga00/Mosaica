@@ -59,6 +59,115 @@ public static class TileGrid
     }
 
     /// <summary>
+    /// Converts Web Mercator coordinates to local coordinates in the given tile.
+    /// </summary>
+    /// <param name="world">Source coordinates.</param>
+    /// <param name="context">Tile placement and extent.</param>
+    /// <remarks>
+    /// Reverse the Y axis. <see cref="WorldXY.Y"/> increases northward,
+    /// whereas <see cref="TileLocalPoint.Y"/> increases southward,
+    /// so measure from the northern edge.
+    /// Do not clamp to the extent; preserve geometry buffers.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">The context is null.</exception>
+    /// <exception cref="ArgumentException">A world coordinate is nonfinite.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// The result exceeds the range of a double.
+    /// Never silently return nonfinite coordinates for finite input.
+    /// </exception>
+    public static TileLocalPoint WorldToTileLocal(WorldXY world, TileGeometryContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        RequireFinite(world.X, nameof(world), "X");
+        RequireFinite(world.Y, nameof(world), "Y");
+
+        var span = TileSpanMeters(context.Tile.Z);
+        var extent = context.Extent;
+
+        var west = WestEdgeMeters(context, span);
+        var north = NorthEdgeMeters(context, span);
+
+        var localX = (world.X - west) / span * extent;
+        var localY = (north - world.Y) / span * extent;
+
+        RequireFiniteResult(localX, nameof(world), "X");
+        RequireFiniteResult(localY, nameof(world), "Y");
+
+        return new TileLocalPoint(localX, localY);
+    }
+
+    /// <summary>
+    /// Converts tile-local coordinates to Web Mercator coordinates.
+    /// </summary>
+    /// <param name="local">Source coordinates.</param>
+    /// <param name="context">Tile placement and extent.</param>
+    /// <remarks>
+    /// Inverse of <see cref="WorldToTileLocal"/>. Reverse Y again.
+    /// The world copy in <see cref="TileGeometryContext.Placement"/> maps identical
+    /// local coordinates to distinct world positions for different wraps.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">The context is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// The result exceeds the range of a double.
+    /// </exception>
+    public static WorldXY TileLocalToWorld(TileLocalPoint local, TileGeometryContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        // TileLocalPoint already enforces finite values at construction.
+        var span = TileSpanMeters(context.Tile.Z);
+        var extent = context.Extent;
+
+        var west = WestEdgeMeters(context, span);
+        var north = NorthEdgeMeters(context, span);
+
+        var worldX = west + local.X / extent * span;
+        var worldY = north - local.Y / extent * span;
+
+        RequireFiniteResult(worldX, nameof(local), "X");
+        RequireFiniteResult(worldY, nameof(local), "Y");
+
+        return new WorldXY(worldX, worldY);
+    }
+
+    /// <summary>Tile side length in meters at the specified zoom.</summary>
+    private static double TileSpanMeters(int z) =>
+        2.0 * WebMercator.WorldExtentMeters / TileId.TileCount(z);
+
+    /// <summary>
+    /// Western edge X in meters, including the world copy.
+    /// </summary>
+    /// <remarks>
+    /// Wrap is an int and Z is at most 30, so multiplying
+    /// <see cref="TilePlacement.UnwrappedX"/> by the span stays finite.
+    /// </remarks>
+    private static double WestEdgeMeters(TileGeometryContext context, double span) =>
+        -WebMercator.WorldExtentMeters + context.Placement.UnwrappedX * span;
+
+    /// <summary>Northern edge Y in meters. Only canonical Y matters because it never wraps.</summary>
+    private static double NorthEdgeMeters(TileGeometryContext context, double span) =>
+        WebMercator.WorldExtentMeters - context.Tile.Y * span;
+
+    private static void RequireFinite(double value, string paramName, string component)
+    {
+        if (!double.IsFinite(value))
+        {
+            throw new ArgumentException(
+                $"{component} must be finite, but was {value}.", paramName);
+        }
+    }
+
+    private static void RequireFiniteResult(double value, string paramName, string component)
+    {
+        if (!double.IsFinite(value))
+        {
+            throw new ArgumentOutOfRangeException(
+                paramName, value,
+                $"The converted {component} overflows the range of double.");
+        }
+    }
+
+    /// <summary>
     /// Floor division differs from C# truncation toward zero for negative dividends.
     /// </summary>
     private static long FloorDiv(long a, long b)

@@ -5,4 +5,25 @@
     Directory.Build.props defines TargetFramework, Nullable and ImplicitUsings.
   -->
 
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" Version="3.35.1" />
+    <PackageReference Include="Grpc.Tools" Version="2.83.0" PrivateAssets="All" />
+  </ItemGroup>
+
+  <!--
+    Generate MVT wire types at build time and keep them out of source control
+    so the .proto file remains the single source of truth.
+    The generated types are internal and do not appear in the public API.
+  -->
+  <ItemGroup>
+    <Protobuf Include="Mvt\vector_tile.proto"
+              GrpcServices="None"
+              Access="Internal"
+              ProtoRoot="Mvt" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.Core.Tests" />
+  </ItemGroup>
+
 </Project>

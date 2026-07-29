@@ -1,1 +1,70 @@
 # Mosaica
+
+MapLibre Style Spec を理解できる、C# ファーストなネイティブ地図コンポーネント。
+
+ベクタータイル（MVT）と Style JSON のエコシステムを活かしつつ、API は .NET 開発者にとって自然な形にすることを目指す。設計の全体像は EpoxySample リポジトリの `DESIGN.md` にある。
+
+> **現状**: ソリューションの骨組みのみ。ロジックは未実装。
+
+## ターゲットフレームワーク
+
+**`net10.0` を正式採用する。.NET 8 互換は要件外とする。**
+
+`DESIGN.md` §6.1.1 は「全プロジェクト `net8.0`」としているが、本リポジトリはこれを採らない。`net10.0` 単体とすることで、.NET 10 の API と言語機能を `#if` による分岐なしに使える。その代償として **.NET 8 アプリからこのライブラリは参照できない**。これは意図した判断である。
+
+将来 `Mosaica.UI.Wpf` を追加する際は、そのプロジェクトのみ `net10.0-windows` へ個別に上書きする。共通設定を持つ `Directory.Build.props` は `TargetFramework` を固定せず、各 csproj からの上書きを許す形にしてある。
+
+SDK は `global.json` で **10.0.302 を下限とし、.NET 10 系の最新へ追随する**（`rollForward: latestFeature`）。10.0.4xx 以降が入っていればそちらが使われる。
+
+一方で **.NET 11 以降へは繰り上がらない**（`latestMajor` ではない）。メジャーが上がると `net10.0` ターゲットの前提が変わるため、SDK のメジャー更新は `global.json` を明示的に書き換えて行う。
+
+> `LangVersion=latest` は SDK の更新で意味が変わりうる。.NET 10 系の範囲でこれを許容する方針であり、ビルドの完全な再現性より最新版への追随を優先している。
+
+> **注**: `DESIGN.md` は EpoxySample 側の設計文書であり、Mosaica の実装における絶対的な現行仕様ではない。Mosaica で下した決定は本リポジトリに記録する。
+
+## 構成
+
+```
+Mosaica/
+├── src/                          ライブラリ本体（配布対象、MVVM ライブラリ非依存）
+│   └── Mosaica.Core/             投影・タイルグリッド・MVT デコード・フェッチ調停
+├── samples/                      サンプルアプリ（配布対象外）
+└── tests/
+    └── Mosaica.Core.Tests/       投影往復・MVT フィクスチャ・タイル被覆・スタイル評価
+```
+
+`src/` 配下は **いかなる MVVM ライブラリにも依存しない**（Epoxy / CommunityToolkit.Mvvm / ReactiveUI / Prism 等）。バインディングに必要な `INotifyPropertyChanged` / `INotifyCollectionChanged` はいずれも BCL のインターフェースであり、外部ライブラリを要さない。利用者に特定の MVVM フレームワークを強いることは、ライブラリが決めてよい範囲を超える。
+
+`samples/` はこの制約の対象外とする。サンプルは利用者コードの実例であって配布物ではない。
+
+### 予定している構成
+
+以下は未作成。実際に中身を書く段階で追加する（空の csproj は置かない）。
+
+| プロジェクト | 役割 | 追加時期 |
+|---|---|---|
+| `src/Mosaica.Style` | style.json のパース／コンパイル、Sprite 索引 | ステップ3 |
+| `src/Mosaica.Rendering` | 抽象描画面、タイルスケジューラ、ラベル／アイコン衝突判定 | ステップ4 |
+| `src/Mosaica.Rendering.Skia` | SkiaSharp 実装 | ステップ4 |
+| `src/Mosaica.UI.Avalonia` | Avalonia アダプタ | ステップ6 |
+| `samples/Mosaica.Demo.Avalonia` | 動作確認アプリ | ステップ6 |
+| `src/Mosaica.Control` | 公開 API（Map / Markers / Shapes / Bind） | ステップ10 |
+| `src/Mosaica.UI.Wpf` | WPF アダプタ（`net10.0-windows`） | Avalonia 版の後 |
+
+ステップ番号は `DESIGN.md` §6.1 の着手順に対応する。
+
+## ビルド
+
+**必要な SDK: .NET SDK 10.0.302 以降の .NET 10 系**（`global.json` で指定）
+
+```bash
+dotnet --info
+dotnet build
+dotnet test
+```
+
+SDK が見つからない場合は `dotnet --info` でインストール済みの SDK を確認する。
+
+## ライセンス
+
+MIT

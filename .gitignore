@@ -39,6 +39,13 @@ ScaffoldingReadMe.txt
 # dotenv environment variables file
 .env
 
+# JetBrains Rider
+.idea/
+
+# Local settings of coding assistants
+.claude/
+.codex/
+
 # Others
 ~$*
 *~

@@ -1,0 +1,17 @@
+<Project>
+
+  <!--
+    Settings shared by every project.
+
+    TargetFramework gets a default value with a Condition, so each csproj can override it.
+    Do not fix it here: Mosaica.UI.Wpf will need net10.0-windows in the future.
+  -->
+  <PropertyGroup>
+    <TargetFramework Condition="'$(TargetFramework)' == '' AND '$(TargetFrameworks)' == ''">net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+</Project>

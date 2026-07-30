@@ -30,6 +30,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Mosaica.Core.Tests" />
     <InternalsVisibleTo Include="Mosaica.Core.Http" />
+    <InternalsVisibleTo Include="Mosaica.Style.Tests" />
   </ItemGroup>
 
 </Project>

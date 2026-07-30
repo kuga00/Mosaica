@@ -1,0 +1,566 @@
+using System.Collections;
+using System.Globalization;
+using System.Text;
+using System.Xml.Linq;
+using Mosaica.Core.Sources;
+
+namespace Mosaica.Style.Tests;
+
+/// <summary>Compilation, validation, immutable-IR, and dependency tests.</summary>
+public class StyleCompilerTests
+{
+    [Fact]
+    public void MinimalStyle_Compiles()
+    {
+        var style = StyleCompiler.Compile(StyleTestData.Minimal);
+
+        Assert.Single(style.Sources);
+        Assert.Single(style.Layers);
+    }
+
+    [Fact]
+    public void Utf8Overload_Compiles()
+    {
+        var style = StyleCompiler.Compile(Encoding.UTF8.GetBytes(StyleTestData.Minimal));
+
+        Assert.Single(style.Layers);
+    }
+
+    [Fact]
+    public void Layers_PreserveJsonOrder()
+    {
+        var json = """
+            {
+              "version": 8,
+              "sources": {"s":{"type":"vector","url":"map://source"}},
+              "layers": [
+                {"id":"first","type":"line","source":"s","source-layer":"road"},
+                {"id":"second","type":"line","source":"s","source-layer":"road"}
+              ]
+            }
+            """;
+
+        var style = StyleCompiler.Compile(json);
+
+        Assert.Equal(["first", "second"], style.Layers.Select(layer => layer.Id));
+        Assert.Equal(["first", "second"], style.GetLayersFor("s", "road", 1).Select(layer => layer.Id));
+    }
+
+    [Fact]
+    public void SourceFields_AreRetainedWithDefaults()
+    {
+        var source = StyleCompiler.Compile(StyleTestData.Minimal).Sources[0];
+
+        Assert.Equal("source", source.Id);
+        Assert.Equal(StyleSourceType.Vector, source.Type);
+        Assert.Null(source.Url);
+        Assert.Single(source.Tiles);
+        Assert.Equal(0, source.MinZoom);
+        Assert.Equal(22, source.MaxZoom);
+        Assert.Equal(new GeoBounds(-180, -85.051129, 180, 85.051129), source.Bounds);
+    }
+
+    [Fact]
+    public void Source_NonIntegerZoomAndBothLocations_AreRetained()
+    {
+        var json = StyleTestData.StyleWithSourceFields(
+            ",\"url\":\"map://source\",\"tiles\":[\"relative/{z}/{x}/{y}\"],\"minzoom\":3.5,\"maxzoom\":20.25");
+
+        var source = StyleCompiler.Compile(json).Sources[0];
+
+        Assert.Equal("map://source", source.Url);
+        Assert.Single(source.Tiles);
+        Assert.Equal(3.5, source.MinZoom);
+        Assert.Equal(20.25, source.MaxZoom);
+    }
+
+    [Fact]
+    public void FillDefaults_AreStable()
+    {
+        var layer = StyleCompiler.Compile(StyleTestData.Minimal).Layers[0];
+
+        Assert.Equal(StyleLayerType.Fill, layer.Type);
+        Assert.Equal(0, layer.MinZoom);
+        Assert.Equal(24, layer.MaxZoom);
+        Assert.NotNull(layer.Fill);
+        Assert.Null(layer.Line);
+        Assert.Equal((byte)0, layer.Fill.Color.R);
+        Assert.Equal((byte)255, layer.Fill.Color.A);
+        Assert.Equal(1, layer.Fill.Opacity);
+        Assert.Equal(layer.Fill.Color, layer.Fill.OutlineColor);
+    }
+
+    [Fact]
+    public void LineDefaults_AreStable()
+    {
+        var layer = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields("", "line")).Layers[0];
+
+        Assert.Null(layer.Fill);
+        Assert.NotNull(layer.Line);
+        Assert.Equal((byte)0, layer.Line.Color.R);
+        Assert.Equal((byte)255, layer.Line.Color.A);
+        Assert.Equal(1, layer.Line.Opacity);
+        Assert.Equal(1, layer.Line.Width);
+    }
+
+    [Fact]
+    public void ExplicitFillPaint_IsRetained()
+    {
+        var json = StyleTestData.StyleWithLayerFields(
+            ",\"paint\":{\"fill-color\":\"#a0c8f0\",\"fill-opacity\":0.8,\"fill-outline-color\":\"#01020304\"}");
+
+        var paint = StyleCompiler.Compile(json).Layers[0].Fill!;
+
+        Assert.Equal((byte)0xa0, paint.Color.R);
+        Assert.Equal((byte)0xc8, paint.Color.G);
+        Assert.Equal((byte)0xf0, paint.Color.B);
+        Assert.Equal((byte)255, paint.Color.A);
+        Assert.Equal(0.8, paint.Opacity);
+        Assert.Equal((byte)4, paint.OutlineColor.A);
+    }
+
+    [Fact]
+    public void VisibilityAndLayerZoom_AreRetained()
+    {
+        var json = StyleTestData.StyleWithLayerFields(
+            ",\"minzoom\":3,\"maxzoom\":7,\"layout\":{\"visibility\":\"none\"}");
+
+        var layer = StyleCompiler.Compile(json).Layers[0];
+
+        Assert.False(layer.Visible);
+        Assert.Equal(3, layer.MinZoom);
+        Assert.Equal(7, layer.MaxZoom);
+        Assert.False(layer.IsVisibleAt(3));
+    }
+
+    [Fact]
+    public void LayerZoomBounds_AreInclusiveThenExclusive()
+    {
+        var layer = StyleCompiler.Compile(
+            StyleTestData.StyleWithLayerFields(",\"minzoom\":3,\"maxzoom\":7")).Layers[0];
+
+        Assert.True(layer.IsVisibleAt(3));
+        Assert.False(layer.IsVisibleAt(7));
+    }
+
+    [Fact]
+    public void GetLayersFor_FiltersAllCandidateDimensionsOrdinally()
+    {
+        var json = """
+            {
+              "version":8,
+              "sources":{
+                "lower":{"type":"vector","url":"x"},
+                "upper":{"type":"vector","url":"y"}
+              },
+              "layers":[
+                {"id":"yes","type":"fill","source":"lower","source-layer":"land"},
+                {"id":"source","type":"fill","source":"upper","source-layer":"land"},
+                {"id":"source-layer","type":"fill","source":"lower","source-layer":"LAND"},
+                {"id":"zoom","type":"fill","source":"lower","source-layer":"land","minzoom":5},
+                {"id":"hidden","type":"fill","source":"lower","source-layer":"land","layout":{"visibility":"none"}}
+              ]
+            }
+            """;
+
+        var layers = StyleCompiler.Compile(json).GetLayersFor("lower", "land", 4);
+
+        Assert.Single(layers);
+        Assert.Equal("yes", layers[0].Id);
+    }
+
+    [Fact]
+    public void ReturnedCollections_AreActuallyReadOnly()
+    {
+        var style = StyleCompiler.Compile(StyleTestData.Minimal);
+
+        AssertReadOnly(style.Sources);
+        AssertReadOnly(style.Layers);
+        AssertReadOnly(style.Sources[0].Tiles);
+        AssertReadOnly(style.GetLayersFor("source", "features", 0));
+    }
+
+    [Fact]
+    public void ConstantPaint_HasNoDependencies()
+    {
+        var layer = StyleCompiler.Compile(StyleTestData.Minimal).Layers[0];
+
+        Assert.Equal(ExpressionClass.Constant, layer.PaintClass);
+        Assert.Equal(StyleDependencies.None, layer.PaintDependencies);
+    }
+
+    [Fact]
+    public void Revisions_AreSequentiallyMonotonicAndHaveNoSetter()
+    {
+        var first = StyleCompiler.Compile(StyleTestData.Minimal);
+        var second = StyleCompiler.Compile(StyleTestData.Minimal);
+
+        Assert.True(first.Revision < second.Revision);
+        Assert.Null(typeof(CompiledStyle).GetProperty(nameof(CompiledStyle.Revision))!.SetMethod);
+    }
+
+    [Fact]
+    public async Task Revisions_AreUniqueUnderConcurrency()
+    {
+        const int count = 500;
+        using var start = new ManualResetEventSlim();
+        var tasks = Enumerable.Range(0, count)
+            .Select(_ => Task.Run(() =>
+            {
+                start.Wait();
+                return StyleCompiler.Compile(StyleTestData.Minimal).Revision;
+            }))
+            .ToArray();
+
+        start.Set();
+        var revisions = await Task.WhenAll(tasks);
+
+        Assert.Equal(count, revisions.Distinct().Count());
+    }
+
+    [Fact]
+    public void Parsing_IsCultureIndependent()
+    {
+        var original = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("ar-SA");
+            var layer = StyleCompiler.Compile(
+                StyleTestData.StyleWithLayerFields(
+                    ",\"paint\":{\"fill-color\":\"#a0c8f0\",\"fill-opacity\":0.8}")).Layers[0];
+
+            Assert.Equal(0.8, layer.Fill!.Opacity);
+            Assert.Equal((byte)0xa0, layer.Fill.Color.R);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = original;
+        }
+    }
+
+    [Theory]
+    [InlineData(-0.1)]
+    [InlineData(1.1)]
+    public void OpacityOutsideRange_IsRejected(double opacity)
+    {
+        var json = StyleTestData.StyleWithLayerFields(
+            ",\"paint\":{\"fill-opacity\":"
+            + opacity.ToString(CultureInfo.InvariantCulture)
+            + "}");
+
+        Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
+    }
+
+    [Fact]
+    public void NonFiniteOpacityAndWidth_AreRejected()
+    {
+        Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(
+                ",\"paint\":{\"fill-opacity\":1e400}")));
+        Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(
+                ",\"paint\":{\"line-width\":1e400}", "line")));
+    }
+
+    [Fact]
+    public void WidthZero_IsAcceptedAndNegativeRejected()
+    {
+        var accepted = StyleCompiler.Compile(
+            StyleTestData.StyleWithLayerFields(",\"paint\":{\"line-width\":0}", "line"));
+
+        Assert.Equal(0, accepted.Layers[0].Line!.Width);
+        Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(
+                StyleTestData.StyleWithLayerFields(",\"paint\":{\"line-width\":-1}", "line")));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void OpacityBoundary_IsAccepted(double opacity)
+    {
+        var style = StyleCompiler.Compile(
+            StyleTestData.StyleWithLayerFields(
+                ",\"paint\":{\"fill-opacity\":"
+                + opacity.ToString(CultureInfo.InvariantCulture)
+                + "}"));
+
+        Assert.Equal(opacity, style.Layers[0].Fill!.Opacity);
+    }
+
+    [Theory]
+    [InlineData(",\"minzoom\":-1")]
+    [InlineData(",\"maxzoom\":25")]
+    [InlineData(",\"minzoom\":5,\"maxzoom\":4")]
+    public void InvalidLayerZoom_IsRejected(string fields)
+    {
+        Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(fields)));
+    }
+
+    [Theory]
+    [InlineData("""{"version":7,"sources":{},"layers":[]}""")]
+    [InlineData("""{"version":9,"sources":{},"layers":[]}""")]
+    [InlineData("""{"sources":{},"layers":[]}""")]
+    [InlineData("""{"version":8,"layers":[]}""")]
+    [InlineData("""{"version":8,"sources":{}}""")]
+    public void MissingOrUnsupportedRootContract_IsRejected(string json)
+    {
+        Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
+    }
+
+    [Fact]
+    public void NullAndMalformedJson_HaveDistinctFailures()
+    {
+        Assert.Throws<ArgumentNullException>(() => StyleCompiler.Compile((string)null!));
+
+        var exception = Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile("""{"version":"""));
+        Assert.Equal(StyleErrorCode.Syntax, exception.Code);
+        Assert.Equal("$", exception.JsonPath);
+    }
+
+    [Fact]
+    public void NumericFilter_HasExactOperandPathAndCode()
+    {
+        var exception = Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(
+                StyleTestData.StyleWithLayerFields(
+                    ",\"filter\":[\"==\",[\"get\",\"x\"],5]")));
+
+        Assert.Equal(StyleErrorCode.Unsupported, exception.Code);
+        Assert.Equal("layers[0].filter[2]", exception.JsonPath);
+    }
+
+    [Fact]
+    public void UnknownPaint_HasExactPropertyPathAndCode()
+    {
+        var exception = Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(
+                StyleTestData.StyleWithLayerFields(
+                    ",\"paint\":{\"fill-pattern\":\"x\"}")));
+
+        Assert.Equal(StyleErrorCode.Unsupported, exception.Code);
+        Assert.Equal("layers[0].paint.fill-pattern", exception.JsonPath);
+    }
+
+    [Fact]
+    public void UndefinedSource_HasExactPropertyPathAndCode()
+    {
+        var json = StyleTestData.Minimal.Replace(
+            @"""source"": ""source""",
+            @"""source"": ""missing""",
+            StringComparison.Ordinal);
+
+        var exception = Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
+
+        Assert.Equal(StyleErrorCode.UndefinedSource, exception.Code);
+        Assert.Equal("layers[0].source", exception.JsonPath);
+    }
+
+    [Theory]
+    [InlineData("symbol")]
+    [InlineData("circle")]
+    [InlineData("background")]
+    [InlineData("fill-extrusion")]
+    public void UnsupportedLayerType_IsRejected(string type)
+    {
+        var exception = Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(StyleTestData.StyleWithLayerFields("", type)));
+
+        Assert.Equal(StyleErrorCode.Unsupported, exception.Code);
+    }
+
+    [Fact]
+    public void UndefinedSourceAndDuplicateLayerId_AreRejected()
+    {
+        var undefined = StyleTestData.Minimal.Replace(
+            @"""source"": ""source""",
+            @"""source"": ""missing""",
+            StringComparison.Ordinal);
+        Assert.Equal(
+            StyleErrorCode.UndefinedSource,
+            Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(undefined)).Code);
+
+        var duplicate = """
+            {
+              "version":8,
+              "sources":{"s":{"type":"vector","url":"x"}},
+              "layers":[
+                {"id":"same","type":"fill","source":"s","source-layer":"a"},
+                {"id":"same","type":"fill","source":"s","source-layer":"b"}
+              ]
+            }
+            """;
+        Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(duplicate));
+    }
+
+    [Theory]
+    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s"}]}""")]
+    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s","source-layer":""}]}""")]
+    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"","type":"fill","source":"s","source-layer":"x"}]}""")]
+    public void BlankOrMissingLayerIdentityFields_AreRejected(string json)
+    {
+        Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
+    }
+
+    [Theory]
+    [InlineData(",\"paint\":{\"fill-pattern\":\"x\"}")]
+    [InlineData(",\"paint\":{\"made-up\":1}")]
+    [InlineData(",\"layout\":{\"line-cap\":\"round\"}")]
+    public void UnsupportedPaintOrLayoutProperty_IsRejected(string fields)
+    {
+        Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(fields)));
+    }
+
+    [Fact]
+    public void UnsupportedLinePaintProperty_IsRejected()
+    {
+        Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(
+                StyleTestData.StyleWithLayerFields(
+                    ",\"paint\":{\"line-dasharray\":[1,2]}",
+                    "line")));
+    }
+
+    [Theory]
+    [InlineData("red")]
+    [InlineData("rgb(1,2,3)")]
+    [InlineData("#xyzxyz")]
+    public void UnsupportedOrInvalidColors_AreRejected(string color)
+    {
+        Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(
+                StyleTestData.StyleWithLayerFields(
+                    ",\"paint\":{\"fill-color\":\"" + color + "\"}")));
+    }
+
+    [Theory]
+    [InlineData("""["interpolate",["linear"],["zoom"],0,1,10,2]""")]
+    [InlineData("""["feature-state","selected"]""")]
+    [InlineData("""["global-state","theme"]""")]
+    [InlineData("""["interpolate",["linear"],["zoom"],0,["get","x"],10,2]""")]
+    public void DynamicPaintExpressions_AreRecognizedAndRejected(string expression)
+    {
+        var exception = Assert.Throws<StyleCompileException>(() =>
+            StyleCompiler.Compile(
+                StyleTestData.StyleWithLayerFields(
+                    ",\"paint\":{\"fill-opacity\":" + expression + "}")));
+
+        Assert.Equal(StyleErrorCode.Unsupported, exception.Code);
+    }
+
+    [Theory]
+    [InlineData("\"sprite\":\"map://sprite\"")]
+    [InlineData("\"glyphs\":\"map://fonts/{fontstack}/{range}.pbf\"")]
+    [InlineData("\"terrain\":{}")]
+    [InlineData("\"fog\":{}")]
+    public void UnsupportedRootDrawingProperties_AreRejected(string property)
+    {
+        var json = "{\"version\":8," + property + ",\"sources\":{},\"layers\":[]}";
+
+        Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
+    }
+
+    [Fact]
+    public void ExplicitRootMetadataAndLight_AreIgnored()
+    {
+        var json = """
+            {
+              "version":8,
+              "name":"fixture",
+              "metadata":{"owner":"tests"},
+              "center":[0,0],
+              "zoom":1,
+              "bearing":0,
+              "pitch":0,
+              "light":{"anchor":"map"},
+              "sources":{"s":{"type":"vector","url":"x"}},
+              "layers":[]
+            }
+            """;
+
+        Assert.Empty(StyleCompiler.Compile(json).Layers);
+    }
+
+    [Theory]
+    [InlineData("""{"version":8,"version":8,"sources":{},"layers":[]}""")]
+    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"},"s":{"type":"vector","url":"y"}},"layers":[]}""")]
+    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","id":"b","type":"fill","source":"s","source-layer":"x"}]}""")]
+    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s","source-layer":"x","paint":{"fill-color":"#000000","fill-color":"#ffffff"}}]}""")]
+    public void DuplicateJsonProperties_AreRejected(string json)
+    {
+        Assert.Equal(
+            StyleErrorCode.DuplicateProperty,
+            Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json)).Code);
+    }
+
+    [Fact]
+    public void StyleAssembly_DependsOnCoreButNotOtherMosaicaOrRenderingAssemblies()
+    {
+        var references = typeof(StyleCompiler).Assembly
+            .GetReferencedAssemblies()
+            .Select(reference => reference.Name!)
+            .ToArray();
+        var mosaicaReferences = references
+            .Where(name => name.StartsWith("Mosaica.", StringComparison.Ordinal))
+            .ToArray();
+
+        Assert.Equal(["Mosaica.Core"], mosaicaReferences);
+        Assert.DoesNotContain(references, name =>
+            name.Contains("Skia", StringComparison.OrdinalIgnoreCase)
+            || name.Contains(".UI", StringComparison.Ordinal)
+            || name.Contains(".Http", StringComparison.Ordinal));
+
+        var project = XDocument.Load(
+            Path.Combine(FindRepositoryRoot(), "src", "Mosaica.Style", "Mosaica.Style.csproj"));
+        Assert.Equal(
+            [@"..\Mosaica.Core\Mosaica.Core.csproj"],
+            ProjectReferences(project));
+        Assert.Empty(project.Descendants("PackageReference"));
+    }
+
+    [Fact]
+    public void StyleTests_DirectlyReferenceOnlyStyle()
+    {
+        var project = XDocument.Load(
+            Path.Combine(
+                FindRepositoryRoot(),
+                "tests",
+                "Mosaica.Style.Tests",
+                "Mosaica.Style.Tests.csproj"));
+
+        Assert.Equal(
+            [@"..\..\src\Mosaica.Style\Mosaica.Style.csproj"],
+            ProjectReferences(project));
+    }
+
+    private static void AssertReadOnly<T>(IReadOnlyList<T> values)
+    {
+        var list = Assert.IsAssignableFrom<IList>(values);
+        Assert.True(list.IsReadOnly);
+        Assert.Throws<NotSupportedException>(() => list.Add(default(T)));
+    }
+
+    private static string[] ProjectReferences(XDocument project) =>
+        project
+            .Descendants("ProjectReference")
+            .Select(reference => (string)reference.Attribute("Include")!)
+            .ToArray();
+
+    private static string FindRepositoryRoot()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory);
+             directory is not null;
+             directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Mosaica.slnx")))
+            {
+                return directory.FullName;
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"Could not find Mosaica.slnx above test base directory '{AppContext.BaseDirectory}'.");
+    }
+}

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Fetch tiles with HttpClient under the contracts defined by Mosaica.Core.
+    Only the HTTP implementation depends on the contracts, never the reverse.
+    Directory.Build.props defines TargetFramework, Nullable and ImplicitUsings.
+  -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\Mosaica.Core\Mosaica.Core.csproj" />
+  </ItemGroup>
+
+  <!-- Test HttpStatusClassifier directly as a pure function. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.Core.Http.Tests" />
+  </ItemGroup>
+
+</Project>

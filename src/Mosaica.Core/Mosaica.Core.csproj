@@ -22,8 +22,14 @@
               ProtoRoot="Mvt" />
   </ItemGroup>
 
+  <!--
+    Mosaica.Core.Http uses MvtFetchResult.FromOwnedData to avoid copying a buffer
+    it has already filled. Keep this internal so the public API never has to trust
+    callers not to modify the buffer afterward.
+  -->
   <ItemGroup>
     <InternalsVisibleTo Include="Mosaica.Core.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Core.Http" />
   </ItemGroup>
 
 </Project>

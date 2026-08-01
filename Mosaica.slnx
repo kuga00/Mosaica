@@ -3,10 +3,14 @@
     <Project Path="src/Mosaica.Core/Mosaica.Core.csproj" />
     <Project Path="src/Mosaica.Core.Http/Mosaica.Core.Http.csproj" />
     <Project Path="src/Mosaica.Style/Mosaica.Style.csproj" />
+    <Project Path="src/Mosaica.Rendering/Mosaica.Rendering.csproj" />
+    <Project Path="src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Mosaica.Core.Tests/Mosaica.Core.Tests.csproj" />
     <Project Path="tests/Mosaica.Core.Http.Tests/Mosaica.Core.Http.Tests.csproj" />
     <Project Path="tests/Mosaica.Style.Tests/Mosaica.Style.Tests.csproj" />
+    <Project Path="tests/Mosaica.Rendering.Tests/Mosaica.Rendering.Tests.csproj" />
+    <Project Path="tests/Mosaica.Rendering.Skia.Tests/Mosaica.Rendering.Skia.Tests.csproj" />
   </Folder>
 </Solution>

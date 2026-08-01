@@ -31,6 +31,8 @@
     <InternalsVisibleTo Include="Mosaica.Core.Tests" />
     <InternalsVisibleTo Include="Mosaica.Core.Http" />
     <InternalsVisibleTo Include="Mosaica.Style.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Rendering.Skia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Rendering.Tests" />
   </ItemGroup>
 
 </Project>

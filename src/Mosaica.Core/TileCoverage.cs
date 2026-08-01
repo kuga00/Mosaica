@@ -99,8 +99,8 @@ public static class TileCoverage
 
         // Division order matters: if BaseTileSizeLogicalPx * scale overflows,
         // the quotient becomes zero and coverage disappears.
-        var halfWidthTiles = metrics.LogicalSize.Width / BaseTileSizeLogicalPx / 2.0 / scale;
-        var halfHeightTiles = metrics.LogicalSize.Height / BaseTileSizeLogicalPx / 2.0 / scale;
+        var halfWidthTiles = metrics.LogicalSize.Width / WebMercator.BaseTileSizeLogicalPx / 2.0 / scale;
+        var halfHeightTiles = metrics.LogicalSize.Height / WebMercator.BaseTileSizeLogicalPx / 2.0 / scale;
 
         RequirePositiveFinite(halfWidthTiles, nameof(metrics), metrics);
         RequirePositiveFinite(halfHeightTiles, nameof(metrics), metrics);
@@ -175,8 +175,6 @@ public static class TileCoverage
     /// <remarks>
     /// Defines the zoom scale independently of source tile pixel dimensions.
     /// </remarks>
-    private const double BaseTileSizeLogicalPx = 512.0;
-
     private static long SpanLength(long min, long max)
     {
         // The caller guarantees max >= min. Check that the difference fits in long.

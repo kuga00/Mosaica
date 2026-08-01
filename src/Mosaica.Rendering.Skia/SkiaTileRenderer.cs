@@ -1,0 +1,557 @@
+using System.Runtime.ExceptionServices;
+using Mosaica.Core;
+using Mosaica.Core.Mvt;
+using Mosaica.Rendering;
+using Mosaica.Style;
+using SkiaSharp;
+
+namespace Mosaica.Rendering.Skia;
+
+/// <summary>Skia implementation of the tile-local renderer contract.</summary>
+public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRenderSurface, SkiaRenderFrame>
+{
+    public SkiaPreparedTile PrepareTile(
+        string sourceId,
+        TileId tile,
+        DecodedVectorTile decoded,
+        CompiledStyle style,
+        TileContentRevision contentRevision)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
+        ArgumentNullException.ThrowIfNull(decoded);
+        ArgumentNullException.ThrowIfNull(style);
+
+        var key = new PreparedTileKey(
+            sourceId,
+            tile,
+            contentRevision,
+            style.Revision,
+            RenderBackendKind.Skia);
+
+        var drawables = new List<SkiaPreparedDrawable>();
+        try
+        {
+            // Style order is the outer order; decoded layer and feature order are
+            // retained inside each drawable. Zoom visibility is deliberately deferred
+            // until DrawTile because PrepareTile has no viewport.
+            foreach (var layer in style.Layers)
+            {
+                if (!string.Equals(layer.SourceId, sourceId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var batches = new List<SkiaExtentBatch>();
+                try
+                {
+                    foreach (var decodedLayer in decoded.Layers)
+                    {
+                        if (!string.Equals(decodedLayer.Name, layer.SourceLayer, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        var features = new List<SkiaPreparedFeature>();
+                        try
+                        {
+                            foreach (var feature in decodedLayer.Features)
+                            {
+                                if (!layer.Matches(feature))
+                                {
+                                    continue;
+                                }
+
+                                features.Add(SkiaPathBuilder.CreateFeature(feature, layer));
+                            }
+                        }
+                        catch
+                        {
+                            DisposeFeatures(features);
+                            throw;
+                        }
+
+                        try
+                        {
+                            batches.Add(new SkiaExtentBatch(decodedLayer.Extent, features.AsReadOnly()));
+                        }
+                        catch
+                        {
+                            // The batch did not become owned by the list when Add
+                            // failed, so release the feature paths here.
+                            DisposeFeatures(features);
+                            throw;
+                        }
+                    }
+
+                    drawables.Add(new SkiaPreparedDrawable(layer, batches.AsReadOnly()));
+                }
+                catch
+                {
+                    // Batches created for this style layer are not yet reachable
+                    // from drawables. They must be released before the outer
+                    // cleanup can see them.
+                    DisposeBatches(batches);
+                    throw;
+                }
+            }
+
+            return new SkiaPreparedTile(key, drawables.AsReadOnly());
+        }
+        catch
+        {
+            DisposePaths(drawables);
+            throw;
+        }
+    }
+
+    public SkiaRenderFrame BeginFrame(SkiaRenderSurface surface, ViewportSnapshot viewport)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        ArgumentNullException.ThrowIfNull(viewport);
+        surface.ThrowIfDisposed();
+
+        var threadId = Environment.CurrentManagedThreadId;
+        if (!surface.TryClaimFrame(threadId))
+        {
+            throw new InvalidOperationException("The surface already has an active frame or is not reusable.");
+        }
+
+        int? checkpoint = null;
+        try
+        {
+            VerifyCanvasStartState(surface);
+
+            var logical = viewport.Metrics.LogicalSize;
+            var padding = viewport.Camera.PaddingLogical;
+            // A zero-sized viewport is a valid layout state regardless of padding.
+            // Check it before the padding-overflow diagnostic (the contract calls
+            // this out explicitly as "padding independent").
+            var noOp = logical.Width == 0.0 || logical.Height == 0.0;
+            if (noOp)
+            {
+                return SkiaRenderFrame.CreateNoOp(surface, viewport, threadId);
+            }
+
+            if (padding.Horizontal > logical.Width || padding.Vertical > logical.Height)
+            {
+                throw new ArgumentException("Padding must not exceed the viewport size.", nameof(viewport));
+            }
+
+            noOp = padding.Horizontal == logical.Width || padding.Vertical == logical.Height;
+            if (noOp)
+            {
+                return SkiaRenderFrame.CreateNoOp(surface, viewport, threadId);
+            }
+
+            var deviceScale = viewport.Metrics.DeviceScale;
+            var physicalWidth = CheckedCeiling(logical.Width * deviceScale, nameof(viewport));
+            var physicalHeight = CheckedCeiling(logical.Height * deviceScale, nameof(viewport));
+            var required = new PhysicalRect(
+                surface.ViewportOriginPhysical.X,
+                surface.ViewportOriginPhysical.Y,
+                physicalWidth,
+                physicalHeight);
+            if (!surface.BackingRect.Contains(required))
+            {
+                throw new ArgumentOutOfRangeException(nameof(viewport), "The viewport does not fit inside the surface backing.");
+            }
+
+            // Validate camera scale before touching the canvas. This also catches
+            // underflow-to-zero and true overflow rather than silently collapsing geometry.
+            _ = RenderMath.ComputeWorldPixelsPerMeter(viewport.Camera.Zoom);
+            var deviceScaleFloat = RenderMath.RequirePositiveFiniteFloat(deviceScale, nameof(viewport));
+            var logicalWidthFloat = RequireFiniteFloat(logical.Width, nameof(viewport));
+            var logicalHeightFloat = RequireFiniteFloat(logical.Height, nameof(viewport));
+            var originX = ToFiniteFloat(surface.ViewportOriginPhysical.X, nameof(viewport));
+            var originY = ToFiniteFloat(surface.ViewportOriginPhysical.Y, nameof(viewport));
+
+            checkpoint = surface.Adapter.Save();
+            surface.Adapter.Translate(originX, originY);
+            surface.Adapter.Scale(deviceScaleFloat);
+            surface.Adapter.ClipRect(0, 0, logicalWidthFloat, logicalHeightFloat);
+            return SkiaRenderFrame.CreateNormal(surface, viewport, threadId, checkpoint.Value);
+        }
+        catch (Exception original)
+        {
+            try
+            {
+                if (checkpoint is int count)
+                {
+                    try
+                    {
+                        surface.Adapter.RestoreToCount(count);
+                    }
+                    catch (Exception restoreException)
+                    {
+                        surface.MarkFaulted(restoreException);
+                    }
+                }
+            }
+            finally
+            {
+                surface.ReleaseFrameClaim();
+            }
+
+            ExceptionDispatchInfo.Capture(original).Throw();
+            throw new InvalidOperationException("Unreachable.");
+        }
+    }
+
+    public void DrawTile(SkiaRenderFrame frame, SkiaPreparedTile prepared, TilePlacement placement)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        ArgumentNullException.ThrowIfNull(prepared);
+        frame.VerifyCallerThreadAndNotDisposed();
+        if (frame.IsFaulted)
+        {
+            throw new InvalidOperationException("The frame is faulted and cannot draw more tiles.");
+        }
+
+        if (frame.IsNoOp)
+        {
+            return;
+        }
+
+        prepared.ThrowIfDisposed();
+        if (placement.Tile != prepared.Key.Tile)
+        {
+            throw new ArgumentException("The placement tile does not match the prepared tile key.", nameof(placement));
+        }
+
+        var viewport = frame.Viewport;
+        var visibleBatches = new List<PreparedBatchTransform>();
+        foreach (var drawable in prepared.TypedDrawables)
+        {
+            if (!drawable.Layer.IsVisibleAt(viewport.Camera.Zoom))
+            {
+                continue;
+            }
+
+            foreach (var batch in drawable.Batches)
+            {
+                var localScale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, viewport.Camera.Zoom);
+                var localScaleFloat = RenderMath.RequirePositiveFiniteFloat(localScale, nameof(batch));
+                var useDeviceSpaceGeometry = NeedsDeviceSpaceGeometry(batch, localScaleFloat);
+                if (useDeviceSpaceGeometry)
+                {
+                    ValidateDeviceSpaceStrokeWidths(batch);
+                }
+
+                var worldPixelsPerMeter = RenderMath.ComputeWorldPixelsPerMeter(viewport.Camera.Zoom);
+                var span = 2.0 * WebMercator.WorldExtentMeters / TileId.TileCount(placement.Tile.Z);
+                var tileWest = -WebMercator.WorldExtentMeters + placement.UnwrappedX * span;
+                var tileNorth = WebMercator.WorldExtentMeters - placement.Tile.Y * span;
+                var originX = (tileWest - viewport.Camera.CenterWorld.X) * worldPixelsPerMeter;
+                var originY = (viewport.Camera.CenterWorld.Y - tileNorth) * worldPixelsPerMeter;
+                var anchorX = (viewport.Metrics.LogicalSize.Width
+                    + viewport.Camera.PaddingLogical.Left
+                    - viewport.Camera.PaddingLogical.Right) / 2.0;
+                var anchorY = (viewport.Metrics.LogicalSize.Height
+                    + viewport.Camera.PaddingLogical.Top
+                    - viewport.Camera.PaddingLogical.Bottom) / 2.0;
+                var bearingRadians = viewport.Camera.BearingDegrees * Math.PI / 180.0;
+                var cos = Math.Cos(bearingRadians);
+                var sin = Math.Sin(bearingRadians);
+                var matrixScale = useDeviceSpaceGeometry ? 1.0f : localScaleFloat;
+                var clipExtent = useDeviceSpaceGeometry
+                    ? RenderMath.RequirePositiveFiniteFloat(batch.Extent * (double)localScaleFloat, nameof(batch))
+                    : RenderMath.RequirePositiveFiniteFloat(batch.Extent, nameof(batch));
+                var matrix = new SKMatrix
+                {
+                    ScaleX = ToFiniteFloat(cos * matrixScale, nameof(placement)),
+                    SkewX = ToFiniteFloat(sin * matrixScale, nameof(placement)),
+                    TransX = ToFiniteFloat(anchorX + cos * originX + sin * originY, nameof(placement)),
+                    SkewY = ToFiniteFloat(-sin * matrixScale, nameof(placement)),
+                    ScaleY = ToFiniteFloat(cos * matrixScale, nameof(placement)),
+                    TransY = ToFiniteFloat(anchorY - sin * originX + cos * originY, nameof(placement)),
+                    Persp0 = 0,
+                    Persp1 = 0,
+                    Persp2 = 1,
+                };
+                visibleBatches.Add(new PreparedBatchTransform(
+                    drawable,
+                    batch,
+                    localScaleFloat,
+                    matrix,
+                    clipExtent,
+                    useDeviceSpaceGeometry));
+            }
+        }
+
+        // Drawing starts only after every batch has passed both double and float checks.
+        foreach (var transform in visibleBatches)
+        {
+            var tileCheckpoint = frame.Surface.Adapter.Save();
+            ExceptionDispatchInfo? drawFailure = null;
+            try
+            {
+                frame.Surface.Adapter.Concat(transform.Matrix);
+                frame.Surface.Adapter.ClipRect(0, 0, transform.ClipExtent, transform.ClipExtent);
+                DrawBatch(transform, frame.Surface.Adapter);
+            }
+            catch (Exception exception)
+            {
+                drawFailure = ExceptionDispatchInfo.Capture(exception);
+            }
+
+            ExceptionDispatchInfo? restoreFailure = null;
+            try
+            {
+                frame.Surface.Adapter.RestoreToCount(tileCheckpoint);
+            }
+            catch (Exception exception)
+            {
+                restoreFailure = ExceptionDispatchInfo.Capture(exception);
+                frame.Surface.MarkFaulted(exception);
+                frame.MarkFaulted();
+            }
+
+            if (drawFailure is not null)
+            {
+                drawFailure.Throw();
+            }
+
+            if (restoreFailure is not null)
+            {
+                restoreFailure.Throw();
+            }
+        }
+    }
+
+    private static void DrawBatch(PreparedBatchTransform transform, ICanvasAdapter canvas)
+    {
+        var paintScale = transform.UseDeviceSpaceGeometry ? 1.0f : transform.LocalScale;
+        foreach (var feature in transform.Batch.Features)
+        {
+            var featureStyle = feature.Kind == MvtGeometryKind.LineString
+                ? SKPaintStyle.Stroke
+                : SKPaintStyle.Fill;
+            using var paint = CreatePaint(feature.Paint, paintScale, featureStyle);
+            foreach (var path in feature.Paths)
+            {
+                DrawPath(path, paint, transform, canvas);
+                if (featureStyle == SKPaintStyle.Fill && feature.Outline is { } outline)
+                {
+                    using var outlinePaint = CreatePaint(outline, paintScale, SKPaintStyle.Stroke);
+                    DrawPath(path, outlinePaint, transform, canvas);
+                }
+            }
+        }
+    }
+
+    private static void DrawPath(
+        SKPath path,
+        SKPaint paint,
+        PreparedBatchTransform transform,
+        ICanvasAdapter canvas)
+    {
+        if (!transform.UseDeviceSpaceGeometry)
+        {
+            canvas.DrawPath(path, paint);
+            return;
+        }
+
+        using var scaledPath = new SKPath(path);
+        SkiaPathBuilder.TransientPathCreatedForTesting?.Invoke(scaledPath);
+        scaledPath.Transform(new SKMatrix
+        {
+            ScaleX = transform.LocalScale,
+            ScaleY = transform.LocalScale,
+            Persp2 = 1,
+        });
+        canvas.DrawPath(scaledPath, paint);
+    }
+
+    private static bool NeedsDeviceSpaceGeometry(SkiaExtentBatch batch, float localScale)
+    {
+        foreach (var feature in batch.Features)
+        {
+            if (feature.Kind == MvtGeometryKind.LineString
+                && !CanRepresentStrokeWidth(feature.Paint.Width, localScale))
+            {
+                return true;
+            }
+
+            if (feature.Outline is { } outline
+                && !CanRepresentStrokeWidth(outline.Width, localScale))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void ValidateDeviceSpaceStrokeWidths(SkiaExtentBatch batch)
+    {
+        foreach (var feature in batch.Features)
+        {
+            if (feature.Kind == MvtGeometryKind.LineString)
+            {
+                RequireRepresentableDeviceSpaceStrokeWidth(feature.Paint.Width);
+            }
+
+            if (feature.Outline is { } outline)
+            {
+                RequireRepresentableDeviceSpaceStrokeWidth(outline.Width);
+            }
+        }
+    }
+
+    private static void RequireRepresentableDeviceSpaceStrokeWidth(double width)
+    {
+        if (width <= 0)
+        {
+            return;
+        }
+
+        var converted = (float)width;
+        if (!float.IsFinite(converted) || converted <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(width),
+                width,
+                "The logical stroke width cannot be represented by the Skia backend.");
+        }
+    }
+
+    private static bool CanRepresentStrokeWidth(double width, float localScale)
+    {
+        if (width <= 0)
+        {
+            return true;
+        }
+
+        var localWidth = width / localScale;
+        var converted = (float)localWidth;
+        return float.IsFinite(converted) && converted > 0;
+    }
+
+    private static float ToPaintStrokeWidth(double width, float localScale)
+    {
+        if (width <= 0)
+        {
+            return 0;
+        }
+
+        var localWidth = width / localScale;
+        var converted = (float)localWidth;
+        if (!float.IsFinite(converted) || converted <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(width),
+                width,
+                "The stroke width cannot be represented by the Skia backend at this scale.");
+        }
+
+        return converted;
+    }
+
+    private static SKPaint CreatePaint(SkiaPaintDescriptor descriptor, float localScale, SKPaintStyle style) =>
+        new()
+        {
+            IsAntialias = true,
+            Style = style,
+            Color = ToColor(descriptor.Color, descriptor.Opacity),
+            StrokeWidth = style == SKPaintStyle.Stroke
+                ? ToPaintStrokeWidth(descriptor.Width, localScale)
+                : 0,
+            StrokeCap = SKStrokeCap.Butt,
+            StrokeJoin = SKStrokeJoin.Miter,
+        };
+
+    private static SKColor ToColor(StyleColor color, double opacity)
+    {
+        var alpha = Math.Clamp((int)Math.Round(color.A * opacity, MidpointRounding.ToEven), 0, 255);
+        return new SKColor(color.R, color.G, color.B, (byte)alpha);
+    }
+
+    private static void VerifyCanvasStartState(SkiaRenderSurface surface)
+    {
+        var matrix = surface.Adapter.TotalMatrix;
+        if (!IsIdentity(matrix))
+        {
+            throw new InvalidOperationException("A borrowed canvas must start with an identity matrix.");
+        }
+
+        if (!surface.Adapter.IsClipRect)
+        {
+            throw new InvalidOperationException("A borrowed canvas must start with a rectangular clip.");
+        }
+
+        var clip = surface.Adapter.DeviceClipBounds;
+        var expected = surface.BackingRect;
+        if (clip.Left > expected.X || clip.Top > expected.Y
+            || clip.Right < expected.Right || clip.Bottom < expected.Bottom)
+        {
+            throw new InvalidOperationException("A borrowed canvas clip must cover the complete backing surface.");
+        }
+    }
+
+    private static bool IsIdentity(SKMatrix matrix) =>
+        matrix.ScaleX == 1 && matrix.SkewX == 0 && matrix.TransX == 0
+        && matrix.SkewY == 0 && matrix.ScaleY == 1 && matrix.TransY == 0
+        && matrix.Persp0 == 0 && matrix.Persp1 == 0 && matrix.Persp2 == 1;
+
+    private static float RequireFiniteFloat(double value, string paramName)
+    {
+        var result = ToFiniteFloat(value, paramName);
+        return result;
+    }
+
+    private static float ToFiniteFloat(double value, string paramName)
+    {
+        var result = (float)value;
+        if (!float.IsFinite(result))
+        {
+            throw new ArgumentOutOfRangeException(paramName, value, "Value is not representable as a finite float.");
+        }
+
+        return result;
+    }
+
+    private static int CheckedCeiling(double value, string paramName)
+    {
+        if (!double.IsFinite(value) || value < 0 || value > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(paramName, value, "The physical viewport size is not representable.");
+        }
+
+        return checked((int)Math.Ceiling(value));
+    }
+
+    private static void DisposePaths(IEnumerable<SkiaPreparedDrawable> drawables)
+    {
+        foreach (var drawable in drawables)
+        {
+            DisposeBatches(drawable.Batches);
+        }
+    }
+
+    private static void DisposeBatches(IEnumerable<SkiaExtentBatch> batches)
+    {
+        foreach (var batch in batches)
+        {
+            DisposeFeatures(batch.Features);
+        }
+    }
+
+    private static void DisposeFeatures(IEnumerable<SkiaPreparedFeature> features)
+    {
+        foreach (var feature in features)
+        {
+            foreach (var path in feature.Paths)
+            {
+                path.Dispose();
+            }
+        }
+    }
+
+    private readonly record struct PreparedBatchTransform(
+        SkiaPreparedDrawable Drawable,
+        SkiaExtentBatch Batch,
+        float LocalScale,
+        SKMatrix Matrix,
+        float ClipExtent,
+        bool UseDeviceSpaceGeometry);
+}

@@ -21,6 +21,11 @@ namespace Mosaica.Core;
 public static class WebMercator
 {
     /// <summary>
+    /// The logical pixel width of one tile at its native zoom level.
+    /// </summary>
+    public const double BaseTileSizeLogicalPx = 512.0;
+
+    /// <summary>
     /// Spherical Earth radius in meters used by EPSG:3857.
     /// </summary>
     public const double EarthRadiusMeters = 6378137.0;

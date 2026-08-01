@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\Mosaica.Core\Mosaica.Core.csproj" />
+    <ProjectReference Include="..\Mosaica.Style\Mosaica.Style.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.Rendering.Skia" />
+    <InternalsVisibleTo Include="Mosaica.Rendering.Tests" />
+  </ItemGroup>
+</Project>

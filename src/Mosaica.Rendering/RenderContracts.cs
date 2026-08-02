@@ -10,9 +10,6 @@ public enum RenderBackendKind
     Skia = 0,
 }
 
-/// <summary>A caller-owned generation for decoded tile content.</summary>
-public readonly record struct TileContentRevision(long Value);
-
 /// <summary>The stable cache identity of a prepared tile.</summary>
 public readonly record struct PreparedTileKey(
     string SourceId,
@@ -73,20 +70,16 @@ public interface IPreparedTile : IDisposable
 /// tile from one backend being passed to another backend at compile time.
 /// </summary>
 public interface ITileRenderer<TPrepared, TSurface, TFrame>
+    : ITilePreparer<TPrepared>
     where TPrepared : IPreparedTile
     where TSurface : IRenderSurface
     where TFrame : IRenderFrame
 {
-    TPrepared PrepareTile(
-        string sourceId,
-        TileId tile,
-        DecodedVectorTile decoded,
-        CompiledStyle style,
-        TileContentRevision contentRevision);
-
     TFrame BeginFrame(TSurface surface, ViewportSnapshot viewport);
 
     void DrawTile(TFrame frame, TPrepared prepared, TilePlacement placement);
+
+    void DrawTile(TFrame frame, PreparedTileLease<TPrepared> lease, TilePlacement placement);
 }
 
 /// <summary>A closed union of the coordinate spaces accepted by a screen projector.</summary>

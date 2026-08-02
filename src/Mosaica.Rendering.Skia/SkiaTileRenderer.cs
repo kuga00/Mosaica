@@ -10,6 +10,8 @@ namespace Mosaica.Rendering.Skia;
 /// <summary>Skia implementation of the tile-local renderer contract.</summary>
 public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRenderSurface, SkiaRenderFrame>
 {
+    public RenderBackendKind BackendKind => RenderBackendKind.Skia;
+
     public SkiaPreparedTile PrepareTile(
         string sourceId,
         TileId tile,
@@ -316,6 +318,20 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
                 restoreFailure.Throw();
             }
         }
+    }
+
+    public void DrawTile(
+        SkiaRenderFrame frame,
+        PreparedTileLease<SkiaPreparedTile> lease,
+        TilePlacement placement)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+
+        // Acquire the draw pin before touching the frame/canvas. A disposed lease
+        // therefore fails canvas-neutrally, and the pin keeps native resources alive
+        // even if the coordinator retires the resident while this draw is running.
+        using var pin = lease.AcquireDrawPin();
+        DrawTile(frame, pin.Raw, placement);
     }
 
     private static void DrawBatch(PreparedBatchTransform transform, ICanvasAdapter canvas)

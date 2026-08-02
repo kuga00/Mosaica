@@ -9,6 +9,7 @@ internal sealed class TestCanvasAdapter : ICanvasAdapter
     public bool ThrowOnSave { get; set; }
     public bool ThrowOnClip { get; set; }
     public bool ThrowOnDraw { get; set; }
+    public Action? BeforeDraw { get; set; }
     public Func<int, Exception?>? RestoreFailure { get; set; }
     public List<string> Operations { get; } = [];
     public List<SKPaint> DrawnPaints { get; } = [];
@@ -64,6 +65,7 @@ internal sealed class TestCanvasAdapter : ICanvasAdapter
 
     public void DrawPath(SKPath path, SKPaint paint)
     {
+        BeforeDraw?.Invoke();
         Operations.Add("draw");
         DrawnPaints.Add(paint);
         DrawnStrokeWidths.Add(paint.StrokeWidth);

@@ -1,4 +1,5 @@
 using System.Reflection;
+using Mosaica.Core;
 using Mosaica.Rendering;
 
 namespace Mosaica.Rendering.Tests;

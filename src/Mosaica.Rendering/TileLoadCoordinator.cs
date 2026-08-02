@@ -1,0 +1,1357 @@
+using System.Diagnostics;
+using Mosaica.Core;
+using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
+using Mosaica.Style;
+
+namespace Mosaica.Rendering;
+
+/// <summary>
+/// Coordinates fetch, decode, and backend preparation for one tile source.
+/// All mutable indexes are linearized by one gate; user code is always invoked
+/// after leaving that gate.
+/// </summary>
+public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
+    where TPrepared : IPreparedTile
+{
+    private readonly object _gate = new();
+    private readonly ITilePreparer<TPrepared> _preparer;
+    private readonly IMvtTileSource _source;
+    private readonly string _sourceId;
+    private readonly DecodeTileDelegate _decoder;
+    private readonly SemaphoreSlim _fetchPermits;
+    private readonly SemaphoreSlim _cpuPermits;
+    private readonly SemaphoreSlim _workSignal = new(0);
+    private readonly CancellationTokenSource _lifetimeCts = new();
+    private readonly Task[] _workers;
+    private readonly Lazy<Task> _shutdown;
+
+    private readonly Dictionary<CoordKey, SourceWork> _sourceWork = new();
+    private readonly Dictionary<CoordKey, PreparedTileKey> _prepareWork = new();
+    private readonly Dictionary<PreparedTileKey, ReadyEntry> _ready = new();
+    private readonly Dictionary<CoordKey, PreparedTileKey> _readyCurrent = new();
+    private readonly Dictionary<CoordKey, SnapshotTarget> _snapshotTarget = new();
+
+    private CoordinatorState _state = CoordinatorState.Running;
+    private TileSnapshotHandle<TPrepared>? _currentHandle;
+    private long _latestGeneration;
+    private long _targetVersion;
+    private long _contentRevision;
+    private Exception? _faultCause;
+    private int _shutdownCoreStarts;
+
+    public TileLoadCoordinator(
+        ITilePreparer<TPrepared> preparer,
+        IMvtTileSource source,
+        TileLoadCoordinatorOptions? options = null)
+        : this(source, preparer, options)
+    {
+    }
+
+    public TileLoadCoordinator(
+        IMvtTileSource source,
+        ITilePreparer<TPrepared> preparer,
+        TileLoadCoordinatorOptions? options = null)
+    {
+        _preparer = preparer ?? throw new ArgumentNullException(nameof(preparer));
+        _source = source ?? throw new ArgumentNullException(nameof(source));
+        options ??= new TileLoadCoordinatorOptions();
+
+        _sourceId = source.Descriptor?.Id
+            ?? throw new ArgumentException("The source descriptor must not be null.", nameof(source));
+        if (string.IsNullOrWhiteSpace(_sourceId))
+        {
+            throw new ArgumentException("The source descriptor id must not be empty.", nameof(source));
+        }
+
+        _decoder = options.Decoder ?? (static payload => MvtDecoder.Decode(payload));
+        _fetchPermits = new SemaphoreSlim(options.MaxConcurrentFetches, options.MaxConcurrentFetches);
+        _cpuPermits = new SemaphoreSlim(
+            options.MaxConcurrentDecodePrepares,
+            options.MaxConcurrentDecodePrepares);
+        _shutdown = new Lazy<Task>(ShutdownAsyncCore, LazyThreadSafetyMode.ExecutionAndPublication);
+
+        _workers = new Task[options.WorkerCount];
+        for (var i = 0; i < _workers.Length; i++)
+        {
+            _workers[i] = WorkerLoopAsync();
+        }
+    }
+
+    /// <summary>Submits a new desired set using caller-supplied priorities.</summary>
+    public TileSnapshotHandle<TPrepared> SubmitSnapshot(
+        IEnumerable<TileSnapshotItem> items,
+        CompiledStyle style)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        ArgumentNullException.ThrowIfNull(style);
+
+        // Enumerate caller code before entering the gate.
+        var materialized = items.ToArray();
+        var priorities = new Dictionary<CoordKey, int>();
+        foreach (var item in materialized)
+        {
+            var key = new CoordKey(_sourceId, item.Tile);
+            if (!priorities.TryGetValue(key, out var current) || item.Priority < current)
+            {
+                priorities[key] = item.Priority;
+            }
+        }
+
+        // These properties are injected user code and are intentionally read
+        // before the linearization lock.
+        var backendKind = _preparer.BackendKind;
+        var styleRevision = style.Revision;
+        var actions = new TerminalActions();
+        TileSnapshotHandle<TPrepared> handle;
+
+        lock (_gate)
+        {
+            ThrowIfNotRunningLocked();
+
+            var generation = checked(++_latestGeneration);
+            var targetVersion = checked(++_targetVersion);
+
+            if (_currentHandle is { } previous)
+            {
+                MarkHandleTerminalLocked(previous, TileLoadOutcome.Superseded, actions);
+            }
+
+            _snapshotTarget.Clear();
+            foreach (var (key, priority) in priorities)
+            {
+                _snapshotTarget[key] = new SnapshotTarget(
+                    key.SourceId,
+                    key.Tile,
+                    style,
+                    styleRevision,
+                    backendKind,
+                    priority,
+                    targetVersion);
+            }
+
+            RemoveQueuedWorkThatIsNoLongerDesiredLocked();
+            RetireReadyThatNoLongerMatchesLocked(actions);
+
+            var state = new HandleState<TPrepared>();
+            foreach (var key in priorities.Keys)
+            {
+                state.Desired.Add(key.Tile);
+            }
+
+            handle = new TileSnapshotHandle<TPrepared>(this, generation, state);
+            _currentHandle = handle;
+
+            // Ready inheritance uses the resident index; it does not reconstruct
+            // a content revision from sourceWork (sourceWork is deliberately gone
+            // after publish).
+            foreach (var key in priorities.Keys)
+            {
+                if (_readyCurrent.TryGetValue(key, out var preparedKey)
+                    && _ready.TryGetValue(preparedKey, out var entry)
+                    && !entry.Retired
+                    && MatchesTarget(preparedKey, _snapshotTarget[key]))
+                {
+                    state.Outcomes[key.Tile] = TileLoadOutcome.Ready;
+                }
+            }
+
+            actions.Merge(ReconcileLocked());
+        }
+
+        ExecuteActionsOutside(actions);
+        return handle;
+    }
+
+    public TileSnapshotHandle<TPrepared> SubmitSnapshot(
+        IEnumerable<TileLoadRequest> items,
+        CompiledStyle style)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        return SubmitSnapshot(items.Select(static item => item.ToSnapshotItem()), style);
+    }
+
+    public TileSnapshotHandle<TPrepared> SubmitSnapshot(
+        IEnumerable<TilePlacement> placements,
+        CompiledStyle style,
+        int priority = 0)
+    {
+        ArgumentNullException.ThrowIfNull(placements);
+        return SubmitSnapshot(
+            placements.Select(placement => new TileSnapshotItem(placement, priority)),
+            style);
+    }
+
+    public ValueTask DisposeAsync() => new(_shutdown.Value);
+
+    internal TileAcquireResult<TPrepared> TryAcquire(
+        TileSnapshotHandle<TPrepared> handle,
+        TileId tile)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+        lock (_gate)
+        {
+            if (_state is CoordinatorState.Disposing or CoordinatorState.Disposed)
+            {
+                throw new ObjectDisposedException(nameof(TileLoadCoordinator<TPrepared>));
+            }
+
+            if (_state == CoordinatorState.Faulted)
+            {
+                return new TileAcquireResult<TPrepared>(
+                    TileLoadOutcome.Faulted(_faultCause!),
+                    lease: null);
+            }
+
+            if (handle.State.Superseded)
+            {
+                return new TileAcquireResult<TPrepared>(TileLoadOutcome.Superseded, lease: null);
+            }
+
+            if (!handle.State.Desired.Contains(tile))
+            {
+                return new TileAcquireResult<TPrepared>(TileLoadOutcome.NotRequested, lease: null);
+            }
+
+            if (handle.State.Outcomes.TryGetValue(tile, out var outcome))
+            {
+                if (outcome.Kind == TileLoadOutcomeKind.Ready
+                    && TryFindReadyForTileLocked(handle, tile, out var preparedKey, out var entry))
+                {
+                    entry.LeaseCount++;
+                    var lease = CreateLease(preparedKey, entry);
+                    return new TileAcquireResult<TPrepared>(TileLoadOutcome.Ready, lease);
+                }
+
+                return new TileAcquireResult<TPrepared>(outcome, lease: null);
+            }
+
+            return new TileAcquireResult<TPrepared>(TileLoadOutcome.Pending, lease: null);
+        }
+    }
+
+    internal ValueTask<TileLoadOutcome> WaitForOutcomeAsync(
+        TileSnapshotHandle<TPrepared> handle,
+        TileId tile,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        lock (_gate)
+        {
+            var immediate = GetImmediateOutcomeLocked(handle, tile);
+            if (immediate is not null)
+            {
+                return new ValueTask<TileLoadOutcome>(immediate);
+            }
+
+            if (!handle.State.Waiters.TryGetValue(tile, out var waiter))
+            {
+                waiter = new TaskCompletionSource<TileLoadOutcome>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                handle.State.Waiters[tile] = waiter;
+            }
+
+            return new ValueTask<TileLoadOutcome>(waiter.Task.WaitAsync(cancellationToken));
+        }
+    }
+
+    internal int SourceWorkCount
+    {
+        get { lock (_gate) return _sourceWork.Count; }
+    }
+
+    internal int PrepareWorkCount
+    {
+        get { lock (_gate) return _prepareWork.Count; }
+    }
+
+    internal int ShutdownCoreStarts => Volatile.Read(ref _shutdownCoreStarts);
+
+    private async Task WorkerLoopAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                WorkItem? item;
+                lock (_gate)
+                {
+                    if (_state is not CoordinatorState.Running)
+                    {
+                        return;
+                    }
+
+                    item = TakeQueuedLocked();
+                }
+
+                if (item is null)
+                {
+                    try
+                    {
+                        await _workSignal.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    continue;
+                }
+
+                if (item.Value.Kind == WorkKind.Fetch)
+                {
+                    await ProcessFetchAsync(item.Value.Key).ConfigureAwait(false);
+                }
+                else
+                {
+                    await ProcessCpuAsync(item.Value.Key).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            var actions = new TerminalActions();
+            lock (_gate)
+            {
+                actions.Merge(FaultLocked(exception));
+            }
+
+            ExecuteActionsOutside(actions);
+        }
+    }
+
+    private async Task ProcessFetchAsync(CoordKey key)
+    {
+        var permitHeld = false;
+        var actions = new TerminalActions();
+        try
+        {
+            try
+            {
+                await _fetchPermits.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
+                permitHeld = true;
+            }
+            catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
+            {
+                lock (_gate) actions.Merge(FinishItemLocked(key, outcome: null));
+                return;
+            }
+
+            lock (_gate)
+            {
+                if (!_snapshotTarget.ContainsKey(key)
+                    || !_sourceWork.TryGetValue(key, out var work))
+                {
+                    actions.Merge(FinishItemLocked(key, outcome: null));
+                    return;
+                }
+
+                work.State = WorkState.Fetching;
+            }
+
+            MvtFetchResult? result;
+            try
+            {
+                result = await AwaitFetchWithShutdownAsync(key.Tile).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException exception) when (!_lifetimeCts.IsCancellationRequested)
+            {
+                lock (_gate)
+                {
+                    actions.Merge(FinishItemLocked(
+                        key,
+                        TileLoadOutcome.Transient(
+                            exception is OperationCanceledException
+                                ? new FailureInfo("Tile fetch was cancelled.")
+                                : new FailureInfo("Tile fetch was cancelled.", exception),
+                            retryAfter: null)));
+                }
+
+                return;
+            }
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                lock (_gate)
+                {
+                    actions.Merge(FinishItemLocked(
+                        key,
+                        TileLoadOutcome.Transient(
+                            new FailureInfo("Tile fetch failed.", exception),
+                            retryAfter: null)));
+                }
+
+                return;
+            }
+
+            if (result is null)
+            {
+                lock (_gate) actions.Merge(FinishItemLocked(key, outcome: null));
+                return;
+            }
+
+            if (result.Tile != key.Tile)
+            {
+                lock (_gate)
+                {
+                    actions.Merge(FaultLocked(new InvalidOperationException(
+                        "The tile source returned a result for a different tile.")));
+                }
+
+                return;
+            }
+
+            lock (_gate)
+            {
+                if (!_snapshotTarget.ContainsKey(key)
+                    || !_sourceWork.TryGetValue(key, out var work))
+                {
+                    actions.Merge(FinishItemLocked(key, outcome: null));
+                }
+                else
+                {
+                    switch (result)
+                    {
+                        case MvtFetchResult.Data data:
+                            work.AcceptedContentRevision = new TileContentRevision(
+                                checked(++_contentRevision));
+                            work.Payload = data.Payload;
+                            work.Decoded = null;
+                            work.State = WorkState.CpuQueued;
+                            actions.SignalCount++;
+                            actions.Merge(ReconcileLocked());
+                            break;
+                        case MvtFetchResult.NoData noData:
+                            actions.Merge(FinishItemLocked(
+                                key,
+                                TileLoadOutcome.NoData(noData.Reason)));
+                            break;
+                        case MvtFetchResult.TransientFailure transient:
+                            actions.Merge(FinishItemLocked(
+                                key,
+                                TileLoadOutcome.Transient(
+                                    transient.Failure,
+                                    transient.Metadata?.RetryAfter)));
+                            break;
+                        case MvtFetchResult.PermanentFailure permanent:
+                            actions.Merge(FinishItemLocked(
+                                key,
+                                TileLoadOutcome.Permanent(permanent.Failure)));
+                            break;
+                        default:
+                            actions.Merge(FaultLocked(new InvalidOperationException(
+                                "The tile source returned an unknown result type.")));
+                            break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ExecuteActionsOutside(actions);
+            if (permitHeld)
+            {
+                _fetchPermits.Release();
+            }
+        }
+    }
+
+    private async Task ProcessCpuAsync(CoordKey key)
+    {
+        var permitHeld = false;
+        var actions = new TerminalActions();
+        try
+        {
+            try
+            {
+                await _cpuPermits.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
+                permitHeld = true;
+            }
+            catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
+            {
+                lock (_gate) actions.Merge(FinishItemLocked(key, outcome: null));
+                return;
+            }
+
+            DecodedVectorTile? decoded;
+            ReadOnlyMemory<byte> payload;
+            lock (_gate)
+            {
+                if (!_snapshotTarget.ContainsKey(key)
+                    || !_sourceWork.TryGetValue(key, out var work))
+                {
+                    actions.Merge(FinishItemLocked(key, outcome: null));
+                    return;
+                }
+
+                decoded = work.Decoded;
+                payload = work.Payload ?? ReadOnlyMemory<byte>.Empty;
+                if (decoded is null)
+                {
+                    work.State = WorkState.Decoding;
+                }
+            }
+
+            if (decoded is null)
+            {
+                try
+                {
+                    decoded = _decoder(payload.Span);
+                }
+                catch (Exception exception) when (!IsProcessFatal(exception))
+                {
+                    lock (_gate)
+                    {
+                        actions.Merge(FinishItemLocked(
+                            key,
+                            TileLoadOutcome.DecodeFailure(exception)));
+                    }
+
+                    return;
+                }
+
+                if (decoded is null)
+                {
+                    lock (_gate)
+                    {
+                        actions.Merge(FaultLocked(new InvalidOperationException(
+                            "The decoder returned null.")));
+                    }
+
+                    return;
+                }
+
+                lock (_gate)
+                {
+                    if (!_snapshotTarget.ContainsKey(key)
+                        || !_sourceWork.TryGetValue(key, out var work))
+                    {
+                        actions.Merge(FinishItemLocked(key, outcome: null));
+                        return;
+                    }
+
+                    work.Decoded = decoded;
+                    work.State = WorkState.Decoded;
+                }
+            }
+
+            CompiledStyle capturedStyle;
+            PreparedTileKey capturedKey;
+            long capturedTargetVersion;
+            lock (_gate)
+            {
+                if (!_snapshotTarget.ContainsKey(key)
+                    || !_sourceWork.TryGetValue(key, out var work))
+                {
+                    actions.Merge(FinishItemLocked(key, outcome: null));
+                    return;
+                }
+
+                var expected = ExpectedKeyLocked(key);
+                if (expected is null)
+                {
+                    actions.Merge(FinishItemLocked(key, outcome: null));
+                    return;
+                }
+
+                if (_ready.TryGetValue(expected.Value, out var existing) && !existing.Retired)
+                {
+                    actions.Merge(FinishItemLocked(key, TileLoadOutcome.Ready));
+                    return;
+                }
+
+                if (_prepareWork.TryGetValue(key, out var oldClaim)
+                    && oldClaim != expected.Value)
+                {
+                    _prepareWork.Remove(key);
+                    work.ActivePrepare = null;
+                }
+
+                var target = _snapshotTarget[key];
+                capturedTargetVersion = target.TargetVersion;
+                capturedStyle = target.Style;
+                capturedKey = expected.Value;
+                _prepareWork[key] = capturedKey;
+                work.ActivePrepare = capturedKey;
+                work.State = WorkState.Preparing;
+            }
+
+            TPrepared prepared;
+            try
+            {
+                prepared = _preparer.PrepareTile(
+                    key.SourceId,
+                    key.Tile,
+                    decoded,
+                    capturedStyle,
+                    capturedKey.ContentRevision);
+            }
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                lock (_gate)
+                {
+                    if (_snapshotTarget.TryGetValue(key, out var current)
+                        && current.TargetVersion == capturedTargetVersion)
+                    {
+                        actions.Merge(FinishItemLocked(
+                            key,
+                            TileLoadOutcome.PrepareFailure(exception)));
+                    }
+                    else
+                    {
+                        ClearPrepareClaimLocked(key);
+                        actions.Merge(ReconcileLocked());
+                    }
+                }
+
+                return;
+            }
+
+            if (prepared is null)
+            {
+                lock (_gate)
+                {
+                    actions.Merge(FaultLocked(new InvalidOperationException(
+                        "The preparer returned null.")));
+                }
+
+                return;
+            }
+
+            if (prepared.Key != capturedKey)
+            {
+                actions.Raws.Add(prepared);
+                lock (_gate)
+                {
+                    actions.Merge(FaultLocked(new InvalidOperationException(
+                        "The prepared tile key does not match the expected key.")));
+                }
+
+                return;
+            }
+
+            lock (_gate)
+            {
+                var current = _snapshotTarget.TryGetValue(key, out var target)
+                    ? target
+                    : default;
+                if (!_snapshotTarget.ContainsKey(key)
+                    || current.TargetVersion != capturedTargetVersion)
+                {
+                    actions.Raws.Add(prepared);
+                    ClearPrepareClaimLocked(key);
+                    actions.Merge(ReconcileLocked());
+                }
+                else
+                {
+                    _ready[capturedKey] = new ReadyEntry(prepared);
+                    _readyCurrent[key] = capturedKey;
+                    if (_currentHandle is { } currentHandle)
+                    {
+                        currentHandle.State.Outcomes[key.Tile] = TileLoadOutcome.Ready;
+                    }
+
+                    actions.Merge(FinishItemLocked(key, TileLoadOutcome.Ready));
+                }
+            }
+        }
+        finally
+        {
+            ExecuteActionsOutside(actions);
+            if (permitHeld)
+            {
+                _cpuPermits.Release();
+            }
+        }
+    }
+
+    private async Task<MvtFetchResult?> AwaitFetchWithShutdownAsync(TileId tile)
+    {
+        var fetchTask = _source.FetchAsync(tile, _lifetimeCts.Token).AsTask();
+        try
+        {
+            return await fetchTask.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
+        {
+            // A source may ignore the token and fault after shutdown has detached
+            // this worker. Observe that eventual fault without retaining a
+            // per-fetch cancellation delay/registration until coordinator dispose.
+            _ = fetchTask.ContinueWith(
+                task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default);
+            return null;
+        }
+    }
+
+    private TerminalActions ReconcileLocked()
+    {
+        var actions = new TerminalActions();
+        if (_currentHandle is null || _state != CoordinatorState.Running)
+        {
+            return actions;
+        }
+
+        foreach (var (key, target) in _snapshotTarget)
+        {
+            if (_currentHandle.State.Outcomes.TryGetValue(key.Tile, out var outcome)
+                && outcome.Kind != TileLoadOutcomeKind.Pending)
+            {
+                continue;
+            }
+
+            if (_readyCurrent.TryGetValue(key, out var currentKey)
+                && _ready.TryGetValue(currentKey, out var currentEntry)
+                && !currentEntry.Retired
+                && MatchesTarget(currentKey, target))
+            {
+                _currentHandle.State.Outcomes[key.Tile] = TileLoadOutcome.Ready;
+                continue;
+            }
+
+            var expected = ExpectedKeyLocked(key);
+            if (expected is not null
+                && _ready.TryGetValue(expected.Value, out var ready)
+                && !ready.Retired)
+            {
+                _currentHandle.State.Outcomes[key.Tile] = TileLoadOutcome.Ready;
+                continue;
+            }
+
+            if (_sourceWork.TryGetValue(key, out var work))
+            {
+                if (work.ActivePrepare is not null
+                    || work.State is WorkState.WaitingCpuPermit or WorkState.Decoding or WorkState.Preparing
+                    or WorkState.WaitingFetchPermit or WorkState.Fetching)
+                {
+                    continue;
+                }
+
+                if (work.State is WorkState.FetchQueued or WorkState.CpuQueued)
+                {
+                    continue;
+                }
+
+                if (work.Payload is not null || work.Decoded is not null)
+                {
+                    work.State = WorkState.CpuQueued;
+                    actions.SignalCount++;
+                    continue;
+                }
+            }
+            else
+            {
+                _sourceWork[key] = new SourceWork { State = WorkState.FetchQueued };
+                actions.SignalCount++;
+            }
+        }
+
+        return actions;
+    }
+
+    private WorkItem? TakeQueuedLocked()
+    {
+        CoordKey? selected = null;
+        WorkKind kind = default;
+
+        foreach (var (key, work) in _sourceWork)
+        {
+            if (!_snapshotTarget.ContainsKey(key))
+            {
+                continue;
+            }
+
+            var candidateKind = work.State switch
+            {
+                WorkState.FetchQueued => WorkKind.Fetch,
+                WorkState.CpuQueued => WorkKind.Cpu,
+                _ => (WorkKind?)null,
+            };
+            if (candidateKind is null)
+            {
+                continue;
+            }
+
+            if (selected is null || IsEarlier(key, selected.Value))
+            {
+                selected = key;
+                kind = candidateKind.Value;
+            }
+        }
+
+        if (selected is not { } chosen)
+        {
+            return null;
+        }
+
+        var selectedWork = _sourceWork[chosen];
+        selectedWork.State = kind == WorkKind.Fetch
+            ? WorkState.WaitingFetchPermit
+            : WorkState.WaitingCpuPermit;
+        return new WorkItem(chosen, kind);
+    }
+
+    private bool IsEarlier(CoordKey left, CoordKey right)
+    {
+        var leftPriority = _snapshotTarget[left].Priority;
+        var rightPriority = _snapshotTarget[right].Priority;
+        if (leftPriority != rightPriority)
+        {
+            return leftPriority < rightPriority;
+        }
+
+        var z = left.Tile.Z.CompareTo(right.Tile.Z);
+        if (z != 0) return z < 0;
+        var x = left.Tile.X.CompareTo(right.Tile.X);
+        if (x != 0) return x < 0;
+        return left.Tile.Y < right.Tile.Y;
+    }
+
+    private void RemoveQueuedWorkThatIsNoLongerDesiredLocked()
+    {
+        foreach (var (key, work) in _sourceWork.ToArray())
+        {
+            if (_snapshotTarget.ContainsKey(key))
+            {
+                continue;
+            }
+
+            if (work.State is WorkState.FetchQueued or WorkState.CpuQueued)
+            {
+                _sourceWork.Remove(key);
+            }
+        }
+    }
+
+    private void RetireReadyThatNoLongerMatchesLocked(TerminalActions actions)
+    {
+        foreach (var (preparedKey, entry) in _ready.ToArray())
+        {
+            if (entry.Retired)
+            {
+                continue;
+            }
+
+            if (!_snapshotTarget.TryGetValue(ToCoordKey(preparedKey), out var target)
+                || !MatchesTarget(preparedKey, target))
+            {
+                entry.Retired = true;
+                if (_readyCurrent.TryGetValue(ToCoordKey(preparedKey), out var current)
+                    && current == preparedKey)
+                {
+                    _readyCurrent.Remove(ToCoordKey(preparedKey));
+                }
+
+                if (TryTakeIfDisposableLocked(preparedKey, entry, out var raw))
+                {
+                    actions.Raws.Add(raw);
+                }
+            }
+        }
+    }
+
+    private PreparedTileKey? ExpectedKeyLocked(CoordKey key)
+    {
+        if (!_snapshotTarget.TryGetValue(key, out var target))
+        {
+            return null;
+        }
+
+        if (_readyCurrent.TryGetValue(key, out var currentKey)
+            && _ready.TryGetValue(currentKey, out var entry)
+            && !entry.Retired
+            && MatchesTarget(currentKey, target))
+        {
+            return currentKey;
+        }
+
+        if (_sourceWork.TryGetValue(key, out var work)
+            && work.AcceptedContentRevision is { } contentRevision)
+        {
+            return new PreparedTileKey(
+                key.SourceId,
+                key.Tile,
+                contentRevision,
+                target.StyleRevision,
+                target.BackendKind);
+        }
+
+        return null;
+    }
+
+    private static bool MatchesTarget(PreparedTileKey preparedKey, SnapshotTarget target) =>
+        preparedKey.SourceId == target.SourceId
+        && preparedKey.Tile == target.Tile
+        && preparedKey.StyleRevision == target.StyleRevision
+        && preparedKey.BackendKind == target.BackendKind;
+
+    private static CoordKey ToCoordKey(PreparedTileKey key) =>
+        new(key.SourceId, key.Tile);
+
+    private TerminalActions FinishItemLocked(CoordKey key, TileLoadOutcome? outcome)
+    {
+        var actions = new TerminalActions();
+        if (_sourceWork.TryGetValue(key, out var work))
+        {
+            work.ActivePrepare = null;
+            _prepareWork.Remove(key);
+        }
+
+        if (outcome is not null
+            && _currentHandle is { } handle
+            && _snapshotTarget.ContainsKey(key))
+        {
+            handle.State.Outcomes[key.Tile] = outcome;
+            CompleteWaiterLocked(handle, key.Tile, outcome, actions);
+        }
+
+        if (outcome is not null || !_snapshotTarget.ContainsKey(key))
+        {
+            _sourceWork.Remove(key);
+        }
+        else if (_sourceWork.TryGetValue(key, out var remaining))
+        {
+            remaining.State = WorkState.Decoded;
+        }
+
+        actions.Merge(ReconcileLocked());
+        return actions;
+    }
+
+    private void ClearPrepareClaimLocked(CoordKey key)
+    {
+        _prepareWork.Remove(key);
+        if (_sourceWork.TryGetValue(key, out var work))
+        {
+            work.ActivePrepare = null;
+            if (work.Decoded is not null || work.Payload is not null)
+            {
+                work.State = WorkState.Decoded;
+            }
+        }
+    }
+
+    private PreparedTileLease<TPrepared> CreateLease(
+        PreparedTileKey key,
+        ReadyEntry entry)
+    {
+        return new PreparedTileLease<TPrepared>(
+            key,
+            state => AcquireDrawPin(key, entry, state),
+            state => ReleaseLease(key, entry, state));
+    }
+
+    private LeaseDrawPin<TPrepared> AcquireDrawPin(
+        PreparedTileKey key,
+        ReadyEntry entry,
+        PreparedTileLease<TPrepared>.LeaseState state)
+    {
+        lock (_gate)
+        {
+            if (Volatile.Read(ref state.Disposed) != 0)
+            {
+                throw new ObjectDisposedException(nameof(PreparedTileLease<TPrepared>));
+            }
+
+            entry.PinCount++;
+            return new LeaseDrawPin<TPrepared>(
+                entry.Raw,
+                () => ReleasePin(key, entry));
+        }
+    }
+
+    private void ReleaseLease(
+        PreparedTileKey key,
+        ReadyEntry entry,
+        PreparedTileLease<TPrepared>.LeaseState state)
+    {
+        TPrepared raw = default!;
+        var hasRaw = false;
+        lock (_gate)
+        {
+            if (entry.LeaseCount > 0)
+            {
+                entry.LeaseCount--;
+            }
+
+            hasRaw = TryTakeIfDisposableLocked(key, entry, out raw);
+        }
+
+        if (hasRaw) DisposeOutside(raw);
+    }
+
+    private void ReleasePin(PreparedTileKey key, ReadyEntry entry)
+    {
+        TPrepared raw = default!;
+        var hasRaw = false;
+        lock (_gate)
+        {
+            if (entry.PinCount > 0)
+            {
+                entry.PinCount--;
+            }
+
+            hasRaw = TryTakeIfDisposableLocked(key, entry, out raw);
+        }
+
+        if (hasRaw) DisposeOutside(raw);
+    }
+
+    private bool TryTakeIfDisposableLocked(
+        PreparedTileKey key,
+        ReadyEntry entry,
+        out TPrepared raw)
+    {
+        raw = default!;
+        if (!entry.Retired
+            || entry.LeaseCount != 0
+            || entry.PinCount != 0
+            || entry.Disposing)
+        {
+            return false;
+        }
+
+        entry.Disposing = true;
+        _ready.Remove(key);
+        if (_readyCurrent.TryGetValue(ToCoordKey(key), out var current)
+            && current == key)
+        {
+            _readyCurrent.Remove(ToCoordKey(key));
+        }
+
+        raw = entry.Raw;
+        return true;
+    }
+
+    private TerminalActions FaultLocked(Exception cause)
+    {
+        var actions = new TerminalActions();
+        if (_state != CoordinatorState.Running)
+        {
+            return actions;
+        }
+
+        _faultCause = cause;
+        _state = CoordinatorState.Faulted;
+        _snapshotTarget.Clear();
+        _sourceWork.Clear();
+        _prepareWork.Clear();
+
+        foreach (var (key, entry) in _ready.ToArray())
+        {
+            if (entry.Retired)
+            {
+                continue;
+            }
+
+            entry.Retired = true;
+            if (_readyCurrent.TryGetValue(ToCoordKey(key), out var current) && current == key)
+            {
+                _readyCurrent.Remove(ToCoordKey(key));
+            }
+
+            if (TryTakeIfDisposableLocked(key, entry, out var raw))
+            {
+                actions.Raws.Add(raw);
+            }
+        }
+
+        _readyCurrent.Clear();
+        if (_currentHandle is { } handle)
+        {
+            MarkHandleTerminalLocked(handle, TileLoadOutcome.Faulted(cause), actions);
+        }
+
+        actions.CancelLifetime = true;
+        return actions;
+    }
+
+    private async Task ShutdownAsyncCore()
+    {
+        Interlocked.Increment(ref _shutdownCoreStarts);
+        var initialActions = new TerminalActions();
+        lock (_gate)
+        {
+            if (_state == CoordinatorState.Disposed)
+            {
+                return;
+            }
+
+            if (_state == CoordinatorState.Running)
+            {
+                _state = CoordinatorState.Disposing;
+            }
+
+            _snapshotTarget.Clear();
+            _sourceWork.Clear();
+            _prepareWork.Clear();
+
+            if (_state != CoordinatorState.Faulted && _currentHandle is { } handle)
+            {
+                MarkHandleTerminalLocked(handle, TileLoadOutcome.Disposed, initialActions);
+            }
+
+            initialActions.CancelLifetime = true;
+        }
+
+        ExecuteActionsOutside(initialActions);
+
+        try
+        {
+            await Task.WhenAll(_workers).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            lock (_gate)
+            {
+                if (_state == CoordinatorState.Running)
+                {
+                    _state = CoordinatorState.Faulted;
+                    _faultCause = exception;
+                }
+            }
+        }
+        finally
+        {
+            var finalActions = new TerminalActions();
+            lock (_gate)
+            {
+                foreach (var (key, entry) in _ready.ToArray())
+                {
+                    if (entry.Retired)
+                    {
+                        continue;
+                    }
+
+                    entry.Retired = true;
+                    if (_readyCurrent.TryGetValue(ToCoordKey(key), out var current)
+                        && current == key)
+                    {
+                        _readyCurrent.Remove(ToCoordKey(key));
+                    }
+
+                    if (TryTakeIfDisposableLocked(key, entry, out var raw))
+                    {
+                        finalActions.Raws.Add(raw);
+                    }
+                }
+
+                _readyCurrent.Clear();
+                _state = CoordinatorState.Disposed;
+            }
+
+            ExecuteActionsOutside(finalActions);
+        }
+    }
+
+    private TileLoadOutcome? GetImmediateOutcomeLocked(
+        TileSnapshotHandle<TPrepared> handle,
+        TileId tile)
+    {
+        if (_state is CoordinatorState.Disposing or CoordinatorState.Disposed)
+        {
+            return TileLoadOutcome.Disposed;
+        }
+
+        if (_state == CoordinatorState.Faulted)
+        {
+            return TileLoadOutcome.Faulted(_faultCause!);
+        }
+
+        if (handle.State.Superseded)
+        {
+            return TileLoadOutcome.Superseded;
+        }
+
+        if (!handle.State.Desired.Contains(tile))
+        {
+            return TileLoadOutcome.NotRequested;
+        }
+
+        return handle.State.Outcomes.TryGetValue(tile, out var outcome)
+            ? outcome
+            : null;
+    }
+
+    private bool TryFindReadyForTileLocked(
+        TileSnapshotHandle<TPrepared> handle,
+        TileId tile,
+        out PreparedTileKey key,
+        out ReadyEntry entry)
+    {
+        key = default;
+        entry = null!;
+        if (!_readyCurrent.TryGetValue(new CoordKey(_sourceId, tile), out key))
+        {
+            return false;
+        }
+
+        if (!_ready.TryGetValue(key, out var found) || found.Retired)
+        {
+            return false;
+        }
+
+        entry = found;
+
+        return true;
+    }
+
+    private void MarkHandleTerminalLocked(
+        TileSnapshotHandle<TPrepared> handle,
+        TileLoadOutcome outcome,
+        TerminalActions actions)
+    {
+        if (outcome.Kind == TileLoadOutcomeKind.Superseded)
+        {
+            handle.State.Superseded = true;
+        }
+
+        handle.State.TerminalState = outcome;
+        foreach (var tile in handle.State.Desired)
+        {
+            handle.State.Outcomes[tile] = outcome;
+            CompleteWaiterLocked(handle, tile, outcome, actions);
+        }
+    }
+
+    private static void CompleteWaiterLocked(
+        TileSnapshotHandle<TPrepared> handle,
+        TileId tile,
+        TileLoadOutcome outcome,
+        TerminalActions actions)
+    {
+        if (handle.State.Waiters.Remove(tile, out var waiter))
+        {
+            actions.Waiters.Add((waiter, outcome));
+        }
+    }
+
+    private void ThrowIfNotRunningLocked()
+    {
+        if (_state == CoordinatorState.Faulted)
+        {
+            throw new InvalidOperationException("The tile load coordinator is faulted.", _faultCause);
+        }
+
+        if (_state is CoordinatorState.Disposing or CoordinatorState.Disposed)
+        {
+            throw new ObjectDisposedException(nameof(TileLoadCoordinator<TPrepared>));
+        }
+    }
+
+    private void ExecuteActionsOutside(TerminalActions actions)
+    {
+        foreach (var raw in actions.Raws)
+        {
+            DisposeOutside(raw);
+        }
+
+        foreach (var (waiter, outcome) in actions.Waiters)
+        {
+            waiter.TrySetResult(outcome);
+        }
+
+        // Signal and cancellation are deliberately outside the coordinator gate.
+        // The caller supplies the semaphore/cancellation primitives; neither is a
+        // renderer or source callback.
+        for (var i = 0; i < actions.SignalCount; i++)
+        {
+            try { _workSignal.Release(); }
+            catch (SemaphoreFullException) { break; }
+        }
+
+        if (actions.CancelLifetime)
+        {
+            _lifetimeCts.Cancel();
+        }
+    }
+
+    private static void DisposeOutside(TPrepared? raw)
+    {
+        if (raw is null)
+        {
+            return;
+        }
+
+        try
+        {
+            raw.Dispose();
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            Debug.WriteLine($"Prepared tile disposal failed: {exception}");
+        }
+    }
+
+    private static bool IsProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException
+            or StackOverflowException
+            or AccessViolationException
+            or BadImageFormatException;
+
+    private readonly record struct CoordKey(string SourceId, TileId Tile);
+
+    private readonly record struct SnapshotTarget(
+        string SourceId,
+        TileId Tile,
+        CompiledStyle Style,
+        long StyleRevision,
+        RenderBackendKind BackendKind,
+        int Priority,
+        long TargetVersion);
+
+    private sealed class SourceWork
+    {
+        internal WorkState State;
+        internal TileContentRevision? AcceptedContentRevision;
+        internal ReadOnlyMemory<byte>? Payload;
+        internal DecodedVectorTile? Decoded;
+        internal PreparedTileKey? ActivePrepare;
+    }
+
+    private sealed class ReadyEntry
+    {
+        internal ReadyEntry(TPrepared raw) => Raw = raw;
+
+        internal TPrepared Raw { get; }
+        internal int LeaseCount;
+        internal int PinCount;
+        internal bool Retired;
+        internal bool Disposing;
+    }
+
+    private sealed class TerminalActions
+    {
+        internal readonly List<TPrepared> Raws = new();
+        internal readonly List<(TaskCompletionSource<TileLoadOutcome> Waiter, TileLoadOutcome Outcome)> Waiters = new();
+        internal int SignalCount;
+        internal bool CancelLifetime;
+        internal void Merge(TerminalActions other)
+        {
+            if (other is null) return;
+            if (other.Raws.Count > 0) Raws.AddRange(other.Raws);
+            if (other.Waiters.Count > 0) Waiters.AddRange(other.Waiters);
+            SignalCount += other.SignalCount;
+            CancelLifetime |= other.CancelLifetime;
+        }
+    }
+
+    private readonly record struct WorkItem(CoordKey Key, WorkKind Kind);
+
+    private enum CoordinatorState { Running, Faulted, Disposing, Disposed }
+    private enum WorkKind { Fetch, Cpu }
+    private enum WorkState
+    {
+        FetchQueued,
+        WaitingFetchPermit,
+        Fetching,
+        CpuQueued,
+        WaitingCpuPermit,
+        Decoding,
+        Decoded,
+        Preparing,
+    }
+}

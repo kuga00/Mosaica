@@ -129,6 +129,23 @@ public sealed class ScreenProjector : IScreenProjector
         return new ScreenPoint(x, y);
     }
 
+    public WorldXY Unproject(ScreenPoint screen)
+    {
+        RequireFinite(screen.X, nameof(screen));
+        RequireFinite(screen.Y, nameof(screen));
+
+        var screenX = screen.X - _anchorX;
+        var screenY = screen.Y - _anchorY;
+        var dx = _cos * screenX - _sin * screenY;
+        var dy = _sin * screenX + _cos * screenY;
+        var world = new WorldXY(
+            Viewport.Camera.CenterWorld.X + dx / _worldPixelsPerMeter,
+            Viewport.Camera.CenterWorld.Y - dy / _worldPixelsPerMeter);
+        RequireFinite(world.X, nameof(screen));
+        RequireFinite(world.Y, nameof(screen));
+        return world;
+    }
+
     private static void RequireFinite(double value, string paramName)
     {
         if (!double.IsFinite(value))

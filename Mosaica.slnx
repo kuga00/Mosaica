@@ -5,6 +5,7 @@
     <Project Path="src/Mosaica.Style/Mosaica.Style.csproj" />
     <Project Path="src/Mosaica.Rendering/Mosaica.Rendering.csproj" />
     <Project Path="src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj" />
+    <Project Path="src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Mosaica.Core.Tests/Mosaica.Core.Tests.csproj" />
@@ -12,5 +13,6 @@
     <Project Path="tests/Mosaica.Style.Tests/Mosaica.Style.Tests.csproj" />
     <Project Path="tests/Mosaica.Rendering.Tests/Mosaica.Rendering.Tests.csproj" />
     <Project Path="tests/Mosaica.Rendering.Skia.Tests/Mosaica.Rendering.Skia.Tests.csproj" />
+    <Project Path="tests/Mosaica.UI.Avalonia.Tests/Mosaica.UI.Avalonia.Tests.csproj" />
   </Folder>
 </Solution>

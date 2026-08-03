@@ -1,0 +1,687 @@
+using System.Diagnostics;
+using Mosaica.Core;
+using Mosaica.Core.Sources;
+using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
+using Mosaica.Style;
+
+namespace Mosaica.UI.Avalonia;
+
+/// <summary>
+/// UI-independent orchestration for the Avalonia map adapter.
+/// </summary>
+/// <remarks>
+/// The controller owns coordinators and snapshot handles, but never owns the
+/// caller supplied source or style. All methods are synchronous state
+/// transitions; tile work continues on the coordinator workers.
+/// </remarks>
+internal sealed class MapController : IAsyncDisposable
+{
+    private readonly object _gate = new();
+    private readonly SkiaTileRenderer _renderer;
+    private readonly TileLoadCoordinatorOptions? _coordinatorOptions;
+    private readonly Action<ReadyNotification>? _readyNotification;
+    private readonly List<Task> _shutdownTasks = new();
+
+    private ViewportSnapshot _viewport;
+    private IReadOnlyList<TilePlacement> _placements = Array.Empty<TilePlacement>();
+    private IMvtTileSource? _source;
+    private CompiledStyle? _style;
+    private TileLoadCoordinator<SkiaPreparedTile>? _coordinator;
+    private TileSnapshotHandle<SkiaPreparedTile>? _currentHandle;
+    private bool _attached;
+    private bool _disposed;
+    private long _epoch;
+    private long _submitCount;
+    private CancellationTokenSource? _readyMonitorCts;
+    private Task? _readyMonitorTask;
+
+    internal readonly record struct ReadyNotification(
+        long Epoch,
+        TileSnapshotHandle<SkiaPreparedTile> Handle,
+        IMvtTileSource Source,
+        CompiledStyle Style);
+
+    public MapController()
+        : this(
+            new ViewportSnapshot(
+                new CameraState(WebMercator.Project(new LngLat(0, 0)), 0, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(0, 0), 1)),
+            renderer: null)
+    {
+    }
+
+    public MapController(ViewportSnapshot viewport, SkiaTileRenderer? renderer = null)
+        : this(viewport, renderer, coordinatorOptions: null)
+    {
+    }
+
+    public MapController(
+        ViewportSnapshot viewport,
+        SkiaTileRenderer? renderer,
+        TileLoadCoordinatorOptions? coordinatorOptions)
+        : this(viewport, renderer, coordinatorOptions, readyNotification: null)
+    {
+    }
+
+    internal MapController(
+        ViewportSnapshot viewport,
+        SkiaTileRenderer? renderer,
+        TileLoadCoordinatorOptions? coordinatorOptions,
+        Action<ReadyNotification>? readyNotification)
+    {
+        ArgumentNullException.ThrowIfNull(viewport);
+        _viewport = viewport;
+        _renderer = renderer ?? new SkiaTileRenderer();
+        _coordinatorOptions = coordinatorOptions;
+        _readyNotification = readyNotification;
+    }
+
+    public ViewportSnapshot Viewport
+    {
+        get { lock (_gate) return _viewport; }
+    }
+
+    public IReadOnlyList<TilePlacement> Placements
+    {
+        get { lock (_gate) return _placements; }
+    }
+
+    public IMvtTileSource? Source
+    {
+        get { lock (_gate) return _source; }
+    }
+
+    public CompiledStyle? Style
+    {
+        get { lock (_gate) return _style; }
+    }
+
+    public TileSnapshotHandle<SkiaPreparedTile>? CurrentHandle
+    {
+        get { lock (_gate) return _currentHandle; }
+    }
+
+    public SkiaTileRenderer Renderer => _renderer;
+
+    public bool IsAttached
+    {
+        get { lock (_gate) return _attached; }
+    }
+
+    public bool IsDisposed
+    {
+        get { lock (_gate) return _disposed; }
+    }
+
+    public long Epoch
+    {
+        get { lock (_gate) return _epoch; }
+    }
+
+    public long SubmitCount
+    {
+        get { lock (_gate) return _submitCount; }
+    }
+
+    public int PendingShutdownCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                RemoveCompletedShutdownsLocked();
+                return _shutdownTasks.Count;
+            }
+        }
+    }
+
+    internal int PendingReadyMonitorCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _readyMonitorTask is { IsCompleted: false } ? 1 : 0;
+            }
+        }
+    }
+
+    /// <summary>Attaches the controller to its visual host.</summary>
+    public void Attach()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (_attached)
+            {
+                return;
+            }
+
+            _attached = true;
+            EnsureCoordinatorLocked();
+            SubmitCoverageLocked();
+        }
+    }
+
+    /// <summary>Detaches the controller and starts coordinator shutdown.</summary>
+    public void Detach()
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_attached)
+            {
+                return;
+            }
+
+            _attached = false;
+            checked { _epoch++; }
+            _currentHandle = null;
+            StopCoordinatorLocked();
+        }
+    }
+
+    /// <summary>Replaces the caller-owned source without disposing it.</summary>
+    public void SetSource(IMvtTileSource? source)
+        => SetSource(source, refresh: true);
+
+    /// <summary>
+    /// Replaces the source and optionally defers coverage submission. The
+    /// deferred form lets MapControl clamp a source-dependent zoom and commit
+    /// the new camera in the same transaction.
+    /// </summary>
+    internal void SetSource(IMvtTileSource? source, bool refresh)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (ReferenceEquals(_source, source))
+            {
+                return;
+            }
+
+            checked { _epoch++; }
+            _source = source;
+            _currentHandle = null;
+            StopCoordinatorLocked();
+
+            if (_attached && _source is not null)
+            {
+                EnsureCoordinatorLocked();
+                if (refresh)
+                {
+                    SubmitCoverageLocked();
+                }
+                else
+                {
+                    _placements = Array.Empty<TilePlacement>();
+                }
+            }
+            else
+            {
+                _placements = Array.Empty<TilePlacement>();
+            }
+        }
+    }
+
+    /// <summary>Replaces the caller-owned compiled style.</summary>
+    public void SetStyle(CompiledStyle? style)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (ReferenceEquals(_style, style))
+            {
+                return;
+            }
+
+            var oldStyle = _style;
+            _style = style;
+
+            if (!_attached || _source is null || _coordinator is null)
+            {
+                return;
+            }
+
+            if (style is null)
+            {
+                // SubmitSnapshot intentionally does not accept a null style. A
+                // non-null -> null transition retires the old desired set by
+                // sending an empty snapshot with the old immutable style.
+                if (oldStyle is not null && _currentHandle is not null)
+                {
+                    try
+                    {
+                        SubmitEmptyLocked(oldStyle);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        checked { _epoch++; }
+                        _currentHandle = null;
+                        StopCoordinatorLocked();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        checked { _epoch++; }
+                        _currentHandle = null;
+                        StopCoordinatorLocked();
+                    }
+                }
+
+                return;
+            }
+
+            SubmitCoverageLocked();
+        }
+    }
+
+    /// <summary>Commits a camera transaction and refreshes coverage once.</summary>
+    public void SetCamera(CameraState camera)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (_viewport.Camera == camera)
+            {
+                return;
+            }
+
+            _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
+            SubmitCoverageLocked();
+        }
+    }
+
+    /// <summary>
+    /// Replaces viewport metrics while retaining the exact camera state. A
+    /// logical-size change recomputes coverage; a device-scale-only change does
+    /// not, because TileCoverage is explicitly logical-size based.
+    /// </summary>
+    public void SetViewportMetrics(ViewportMetrics metrics)
+    {
+        ArgumentNullException.ThrowIfNull(metrics);
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            var oldMetrics = _viewport.Metrics;
+            if (oldMetrics == metrics)
+            {
+                return;
+            }
+
+            _viewport = _viewport.WithMetrics(metrics);
+            if (!oldMetrics.LogicalSize.Equals(metrics.LogicalSize))
+            {
+                SubmitCoverageLocked();
+            }
+        }
+    }
+
+    /// <summary>Submits the current logical viewport, if the map is active.</summary>
+    public void Refresh()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            SubmitCoverageLocked();
+        }
+    }
+
+    /// <summary>
+    /// Creates an immutable draw plan. The returned plan owns any acquired
+    /// leases until ownership is transferred to its operation by the caller.
+    /// </summary>
+    internal FrameDrawPlan? TryCreateFramePlan()
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_attached || _source is null || _style is null
+                || _currentHandle is null || _placements.Count == 0)
+            {
+                return null;
+            }
+
+            var metrics = _viewport.Metrics;
+            var backing = new SizeD(
+                Math.Max(1.0, metrics.PhysicalSize.Width),
+                Math.Max(1.0, metrics.PhysicalSize.Height));
+            return FrameDrawPlanBuilder.Build(
+                _viewport,
+                _placements,
+                _currentHandle.TryAcquire,
+                _renderer,
+                backing,
+                new PhysicalPoint(0, 0));
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Task[] shutdowns;
+        Task? readyMonitor;
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                _attached = false;
+                checked { _epoch++; }
+                _currentHandle = null;
+                StopCoordinatorLocked();
+            }
+
+            RemoveCompletedShutdownsLocked();
+            shutdowns = _shutdownTasks.ToArray();
+            readyMonitor = _readyMonitorTask;
+        }
+
+        if (readyMonitor is not null)
+        {
+            await readyMonitor.ConfigureAwait(false);
+        }
+
+        if (shutdowns.Length > 0)
+        {
+            await Task.WhenAll(shutdowns).ConfigureAwait(false);
+        }
+    }
+
+    private void SubmitCoverageLocked()
+    {
+        if (!_attached || _source is null)
+        {
+            CancelReadyMonitorLocked();
+            _placements = Array.Empty<TilePlacement>();
+            _currentHandle = null;
+            return;
+        }
+
+        EnsureCoordinatorLocked();
+        if (_style is null)
+        {
+            CancelReadyMonitorLocked();
+            _placements = Array.Empty<TilePlacement>();
+            return;
+        }
+
+        _placements = TileCoverage.ComputeNorthUp(
+            _viewport.Camera.CenterWorld,
+            _viewport.Camera.Zoom,
+            _viewport.Metrics,
+            _source.Descriptor.Pyramid);
+
+        var source = _source!;
+        var style = _style!;
+        var items = _placements.Select(static placement => new TileSnapshotItem(placement, 0));
+        _currentHandle = _coordinator!.SubmitSnapshot(items, style);
+        checked { _submitCount++; }
+        StartReadyMonitorLocked(
+            _currentHandle,
+            source,
+            style,
+            _placements.Select(static placement => placement.Tile).Distinct().ToArray());
+    }
+
+    private void SubmitEmptyLocked(CompiledStyle style)
+    {
+        CancelReadyMonitorLocked();
+        _placements = Array.Empty<TilePlacement>();
+        _currentHandle = _coordinator!.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
+        checked { _submitCount++; }
+    }
+
+    private void EnsureCoordinatorLocked()
+    {
+        if (_coordinator is null && _source is not null)
+        {
+            _coordinator = new TileLoadCoordinator<SkiaPreparedTile>(
+                _renderer,
+                _source,
+                _coordinatorOptions);
+        }
+    }
+
+    private void StopCoordinatorLocked()
+    {
+        CancelReadyMonitorLocked();
+        var coordinator = _coordinator;
+        _coordinator = null;
+        if (coordinator is null)
+        {
+            return;
+        }
+
+        var shutdown = coordinator.DisposeAsync().AsTask();
+        _shutdownTasks.Add(shutdown);
+        _ = shutdown.ContinueWith(
+            static (task, state) =>
+            {
+                var owner = (MapController)state!;
+                _ = task.Exception;
+                lock (owner._gate)
+                {
+                    owner.RemoveCompletedShutdownsLocked();
+                }
+            },
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        RemoveCompletedShutdownsLocked();
+    }
+
+    private void StartReadyMonitorLocked(
+        TileSnapshotHandle<SkiaPreparedTile> handle,
+        IMvtTileSource source,
+        CompiledStyle style,
+        IReadOnlyList<TileId> tiles)
+    {
+        CancelReadyMonitorLocked();
+        var cancellation = new CancellationTokenSource();
+        var monitor = new ReadyMonitor(
+            _epoch,
+            handle,
+            source,
+            style,
+            tiles,
+            cancellation);
+        var task = Task.Run(() => MonitorReadyAsync(monitor));
+        _readyMonitorCts = cancellation;
+        _readyMonitorTask = task;
+        _ = task.ContinueWith(
+            completed => CompleteReadyMonitor(completed, cancellation),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private void CancelReadyMonitorLocked()
+    {
+        try
+        {
+            _readyMonitorCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Completion owns disposal; a concurrent cancellation is harmless.
+        }
+    }
+
+    private void CompleteReadyMonitor(Task completed, CancellationTokenSource cancellation)
+    {
+        _ = completed.Exception;
+        lock (_gate)
+        {
+            if (ReferenceEquals(_readyMonitorTask, completed))
+            {
+                _readyMonitorTask = null;
+                if (ReferenceEquals(_readyMonitorCts, cancellation))
+                {
+                    _readyMonitorCts = null;
+                }
+            }
+        }
+
+        cancellation.Dispose();
+    }
+
+    private async Task MonitorReadyAsync(ReadyMonitor monitor)
+    {
+        var pending = monitor.Tiles
+            .Select(tile => WaitForOutcomeAsync(monitor.Handle, tile, monitor.Cancellation.Token))
+            .ToList();
+
+        while (pending.Count > 0)
+        {
+            var completed = await Task.WhenAny(pending).ConfigureAwait(false);
+            pending.Remove(completed);
+
+            try
+            {
+                var outcome = await completed.ConfigureAwait(false);
+                if (outcome.Kind == TileLoadOutcomeKind.Ready)
+                {
+                    NotifyReady(monitor);
+                }
+            }
+            catch (OperationCanceledException) when (monitor.Cancellation.IsCancellationRequested)
+            {
+                // A superseded snapshot cancels its monitor. Drain the other
+                // waiters so every task is observed before this monitor exits.
+            }
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                Debug.WriteLine($"Ready notification monitor failed: {exception}");
+            }
+        }
+    }
+
+    private static async Task<TileLoadOutcome> WaitForOutcomeAsync(
+        TileSnapshotHandle<SkiaPreparedTile> handle,
+        TileId tile,
+        CancellationToken cancellationToken) =>
+        await handle.WaitForOutcomeAsync(tile, cancellationToken).ConfigureAwait(false);
+
+    private void NotifyReady(ReadyMonitor monitor)
+    {
+        Action<ReadyNotification>? callback;
+        lock (_gate)
+        {
+            if (!IsCurrentReadyNotificationLocked(monitor.Epoch, monitor.Handle, monitor.Source, monitor.Style))
+            {
+                return;
+            }
+
+            callback = _readyNotification;
+        }
+
+        if (callback is null)
+        {
+            return;
+        }
+
+        try
+        {
+            callback(new ReadyNotification(
+                monitor.Epoch,
+                monitor.Handle,
+                monitor.Source,
+                monitor.Style));
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            Debug.WriteLine($"Ready notification callback failed: {exception}");
+        }
+    }
+
+    internal bool IsCurrentReadyNotification(ReadyNotification notification)
+    {
+        lock (_gate)
+        {
+            return IsCurrentReadyNotificationLocked(
+                notification.Epoch,
+                notification.Handle,
+                notification.Source,
+                notification.Style);
+        }
+    }
+
+    private bool IsCurrentReadyNotificationLocked(
+        long epoch,
+        TileSnapshotHandle<SkiaPreparedTile> handle,
+        IMvtTileSource source,
+        CompiledStyle style) =>
+        !_disposed
+        && _attached
+        && _epoch == epoch
+        && ReferenceEquals(_currentHandle, handle)
+        && ReferenceEquals(_source, source)
+        && ReferenceEquals(_style, style);
+
+    private static bool IsProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException
+            or StackOverflowException
+            or AccessViolationException
+            or BadImageFormatException;
+
+    private sealed class ReadyMonitor
+    {
+        internal ReadyMonitor(
+            long epoch,
+            TileSnapshotHandle<SkiaPreparedTile> handle,
+            IMvtTileSource source,
+            CompiledStyle style,
+            IReadOnlyList<TileId> tiles,
+            CancellationTokenSource cancellation)
+        {
+            Epoch = epoch;
+            Handle = handle;
+            Source = source;
+            Style = style;
+            Tiles = tiles;
+            Cancellation = cancellation;
+        }
+
+        internal long Epoch { get; }
+        internal TileSnapshotHandle<SkiaPreparedTile> Handle { get; }
+        internal IMvtTileSource Source { get; }
+        internal CompiledStyle Style { get; }
+        internal IReadOnlyList<TileId> Tiles { get; }
+        internal CancellationTokenSource Cancellation { get; }
+    }
+
+    private void RemoveCompletedShutdownsLocked()
+    {
+        _shutdownTasks.RemoveAll(static task => task.IsCompleted);
+    }
+
+    private void ThrowIfDisposedLocked()
+    {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(MapController));
+        }
+    }
+}
+
+/// <summary>Immutable operation plus the lease set adopted by that operation.</summary>
+internal sealed class FrameDrawPlan
+{
+    internal FrameDrawPlan(
+        FrameDrawOperation operation,
+        IEnumerable<PreparedTileLease<SkiaPreparedTile>> leases)
+    {
+        Operation = operation;
+        Leases = leases.ToArray();
+    }
+
+    internal FrameDrawOperation Operation { get; }
+    internal IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> Leases { get; }
+
+    internal void DisposeLeases()
+    {
+        foreach (var lease in Leases)
+        {
+            lease.Dispose();
+        }
+    }
+}

@@ -93,4 +93,68 @@ public class RenderMathTests
         Assert.Equal(512, points[2].X - points[1].X, precision: 10);
         Assert.Equal(points[0].Y, points[1].Y, precision: 10);
     }
+
+    [Fact]
+    public void U1_ScreenProjector_UnprojectRoundTripsWorldPoint()
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(120, -80), 3.25, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(800, 600), 1));
+        var projector = new ScreenProjector(viewport);
+        var world = new WorldXY(12.5, 34.75);
+
+        var roundTrip = projector.Unproject(projector.Project(new RenderInputPoint.World(world)));
+
+        Assert.Equal(world.X, roundTrip.X, precision: 8);
+        Assert.Equal(world.Y, roundTrip.Y, precision: 8);
+    }
+
+    [Fact]
+    public void U2_ScreenProjector_UnprojectRoundTripsWithPadding()
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(120, -80), 3.25, 0, new Insets(20, 30, 40, 50)),
+            new ViewportMetrics(new SizeD(800, 600), 1));
+        var projector = new ScreenProjector(viewport);
+        var world = new WorldXY(12.5, 34.75);
+
+        var roundTrip = projector.Unproject(projector.Project(new RenderInputPoint.World(world)));
+
+        Assert.Equal(world.X, roundTrip.X, precision: 8);
+        Assert.Equal(world.Y, roundTrip.Y, precision: 8);
+    }
+
+    [Fact]
+    public void U3_ScreenProjector_UnprojectRoundTripsWithBearing()
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(120, -80), 3.25, 37, Insets.Zero),
+            new ViewportMetrics(new SizeD(800, 600), 1));
+        var projector = new ScreenProjector(viewport);
+        var world = new WorldXY(12.5, 34.75);
+
+        var roundTrip = projector.Unproject(projector.Project(new RenderInputPoint.World(world)));
+
+        Assert.Equal(world.X, roundTrip.X, precision: 8);
+        Assert.Equal(world.Y, roundTrip.Y, precision: 8);
+    }
+
+    [Fact]
+    public void U4_ScreenProjector_UnprojectPreservesUnwrappedWrapWorld()
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(512, 512), 1));
+        var projector = new ScreenProjector(viewport);
+        var context = new TileGeometryContext(
+            new TilePlacement(new TileId(0, 0, 0), 1),
+            512);
+        var world = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256), context);
+
+        var roundTrip = projector.Unproject(projector.Project(new RenderInputPoint.World(world)));
+
+        Assert.Equal(world.X, roundTrip.X, precision: 10);
+        Assert.Equal(world.Y, roundTrip.Y, precision: 10);
+        Assert.True(roundTrip.X > WebMercator.WorldExtentMeters / 2);
+    }
 }

@@ -33,6 +33,7 @@
     <InternalsVisibleTo Include="Mosaica.Style.Tests" />
     <InternalsVisibleTo Include="Mosaica.Rendering.Skia.Tests" />
     <InternalsVisibleTo Include="Mosaica.Rendering.Tests" />
+    <InternalsVisibleTo Include="Mosaica.UI.Avalonia.Tests" />
   </ItemGroup>
 
 </Project>

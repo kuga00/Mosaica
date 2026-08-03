@@ -1,0 +1,88 @@
+using System.Reflection;
+using Avalonia.Media;
+using Mosaica.UI.Avalonia;
+
+namespace Mosaica.UI.Avalonia.Tests;
+
+public sealed class PublicApiAllowlistTests
+{
+    [Fact]
+    public void ProductAssemblyExposesOnlyThePlannedMapControlSurface()
+    {
+        var assembly = typeof(MapControl).Assembly;
+        var expectedTypes = new[]
+        {
+            typeof(MapCameraChangedEventArgs),
+            typeof(MapControl),
+        };
+
+        var actualTypes = assembly
+            .GetExportedTypes()
+            .Where(static type => type.Namespace == "Mosaica.UI.Avalonia")
+            .OrderBy(static type => type.FullName)
+            .ToArray();
+
+        Assert.Equal(
+            expectedTypes.OrderBy(static type => type.FullName),
+            actualTypes);
+        Assert.DoesNotContain(typeof(IAsyncDisposable), typeof(MapControl).GetInterfaces());
+
+        Assert.Equal(
+            new[]
+            {
+                "C:.ctor()",
+                "E:CameraChanged",
+                "F:CenterProperty",
+                "F:SourceProperty",
+                "F:StyleProperty",
+                "F:ZoomProperty",
+                "M:Render(" + typeof(DrawingContext).FullName + ")",
+                "P:Center",
+                "P:Source",
+                "P:Style",
+                "P:Zoom",
+            },
+            PublicMemberSignatures(typeof(MapControl)));
+
+        Assert.Equal(
+            new[]
+            {
+                "C:.ctor(" + typeof(Mosaica.Core.LngLat).FullName + ",System.Double," +
+                typeof(Mosaica.Core.LngLat).FullName + ",System.Double)",
+                "P:NewCenter",
+                "P:NewZoom",
+                "P:OldCenter",
+                "P:OldZoom",
+            },
+            PublicMemberSignatures(typeof(MapCameraChangedEventArgs)));
+    }
+
+    private static string[] PublicMemberSignatures(Type type) =>
+        type
+            .GetMembers(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly)
+            .Where(static member => member switch
+            {
+                ConstructorInfo => true,
+                FieldInfo field => field.IsPublic,
+                PropertyInfo property => (property.GetMethod?.IsPublic ?? false) || (property.SetMethod?.IsPublic ?? false),
+                EventInfo @event => (@event.AddMethod?.IsPublic ?? false) || (@event.RemoveMethod?.IsPublic ?? false),
+                MethodInfo method => method.IsPublic && !method.IsSpecialName,
+                _ => false,
+            })
+            .Select(Signature)
+            .OrderBy(static signature => signature)
+            .ToArray();
+
+    private static string Signature(MemberInfo member) => member switch
+    {
+        ConstructorInfo constructor => $"C:{constructor.Name}({Parameters(constructor.GetParameters())})",
+        FieldInfo field => $"F:{field.Name}",
+        PropertyInfo property => $"P:{property.Name}",
+        EventInfo @event => $"E:{@event.Name}",
+        MethodInfo method => $"M:{method.Name}({Parameters(method.GetParameters())})",
+        _ => throw new InvalidOperationException($"Unsupported member type: {member.MemberType}"),
+    };
+
+    private static string Parameters(ParameterInfo[] parameters) =>
+        string.Join(',', parameters.Select(static parameter => parameter.ParameterType.FullName ?? parameter.ParameterType.Name));
+}

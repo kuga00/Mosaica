@@ -117,4 +117,5 @@ public interface IScreenProjector
 {
     ViewportSnapshot Viewport { get; }
     ScreenPoint Project(RenderInputPoint input);
+    WorldXY Unproject(ScreenPoint screen);
 }

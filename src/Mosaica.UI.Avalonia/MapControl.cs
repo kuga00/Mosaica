@@ -1,10 +1,12 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Rendering;
 using Avalonia.VisualTree;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using Mosaica.Rendering;
 using Mosaica.Style;
 using Avalonia.Threading;
 
@@ -14,10 +16,16 @@ namespace Mosaica.UI.Avalonia;
 public sealed class MapControl : Control
 {
     private readonly MapController _controller;
+    private readonly CameraRefreshCoalescer _interactiveRefresh;
     private bool _cameraBatch;
     private bool _disposed;
+    private bool _isPanning;
+    private IPointer? _activePointer;
+    private Point _previousPointer;
     private int _invalidateRequestCount;
     private int _renderPassCount;
+
+    private const double WheelZoomStep = 1.0;
 
     static MapControl()
     {
@@ -29,13 +37,28 @@ public sealed class MapControl : Control
     }
 
     public MapControl()
+        : this(animationFrameScheduler: null)
+    {
+    }
+
+    internal MapControl(IAnimationFrameScheduler? animationFrameScheduler)
+        : this(animationFrameScheduler, coordinatorOptions: null)
+    {
+    }
+
+    internal MapControl(
+        IAnimationFrameScheduler? animationFrameScheduler,
+        TileLoadCoordinatorOptions? coordinatorOptions)
     {
         var camera = new CameraState(WebMercator.Project(new LngLat(0, 0)), 0, 0, Insets.Zero);
         _controller = new MapController(
             new ViewportSnapshot(camera, new ViewportMetrics(new SizeD(0, 0), 1)),
             renderer: null,
-            coordinatorOptions: null,
+            coordinatorOptions,
             readyNotification: OnReadyNotification);
+        _interactiveRefresh = new CameraRefreshCoalescer(
+            animationFrameScheduler ?? new AvaloniaAnimationFrameScheduler(this),
+            _controller.Refresh);
         Focusable = true;
     }
 
@@ -102,6 +125,7 @@ public sealed class MapControl : Control
     internal long SubmitCount => _controller.SubmitCount;
     internal int InvalidateRequestCount => Volatile.Read(ref _invalidateRequestCount);
     internal int RenderPassCountForTesting => Volatile.Read(ref _renderPassCount);
+    internal bool IsAnimationFramePendingForTesting => _interactiveRefresh.IsFramePending;
 
     /// <summary>Sets Center and Zoom as one camera transaction.</summary>
     internal void SetCamera(LngLat center, double zoom)
@@ -122,6 +146,7 @@ public sealed class MapControl : Control
     {
         EnsureUiThread();
         base.OnAttachedToVisualTree(e);
+        _interactiveRefresh.CancelWithoutRefresh();
         _controller.Attach();
         UpdateViewportMetrics(
             new SizeD(Bounds.Width, Bounds.Height),
@@ -132,6 +157,7 @@ public sealed class MapControl : Control
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         EnsureUiThread();
+        StopPointerInteraction(refreshCoverage: false);
         _controller.Detach();
         RequestInvalidate();
         base.OnDetachedFromVisualTree(e);
@@ -159,6 +185,131 @@ public sealed class MapControl : Control
             plan.DisposeLeases);
     }
 
+    protected override void OnPointerPressed(PointerPressedEventArgs e)
+    {
+        base.OnPointerPressed(e);
+        EnsureUiThread();
+        if (_disposed || _isPanning || !e.Pointer.IsPrimary)
+        {
+            return;
+        }
+
+        var point = e.GetCurrentPoint(this);
+        if (e.Pointer.Type == PointerType.Mouse && !point.Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        _isPanning = true;
+        _activePointer = e.Pointer;
+        _previousPointer = point.Position;
+        e.Pointer.Capture(this);
+        e.PreventGestureRecognition();
+        e.Handled = true;
+    }
+
+    protected override void OnPointerMoved(PointerEventArgs e)
+    {
+        base.OnPointerMoved(e);
+        EnsureUiThread();
+        if (_disposed
+            || !_isPanning
+            || !ReferenceEquals(_activePointer, e.Pointer))
+        {
+            return;
+        }
+
+        var current = e.GetPosition(this);
+        var viewport = _controller.Viewport;
+        var projector = new ScreenProjector(viewport);
+        var previousWorld = projector.Unproject(
+            new ScreenPoint(_previousPointer.X, _previousPointer.Y));
+        var currentWorld = projector.Unproject(
+            new ScreenPoint(current.X, current.Y));
+        var oldCenter = viewport.Camera.CenterWorld;
+        var newCenterWorld = new WorldXY(
+            oldCenter.X + previousWorld.X - currentWorld.X,
+            oldCenter.Y + previousWorld.Y - currentWorld.Y);
+
+        ApplyCamera(
+            WebMercator.Unproject(newCenterWorld),
+            viewport.Camera.Zoom,
+            refreshCoverage: false);
+        _previousPointer = current;
+        e.PreventGestureRecognition();
+        e.Handled = true;
+    }
+
+    protected override void OnPointerReleased(PointerReleasedEventArgs e)
+    {
+        base.OnPointerReleased(e);
+        EnsureUiThread();
+        if (_disposed
+            || !_isPanning
+            || !ReferenceEquals(_activePointer, e.Pointer))
+        {
+            return;
+        }
+
+        StopPointerInteraction(refreshCoverage: true);
+        e.Handled = true;
+    }
+
+    protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
+    {
+        base.OnPointerCaptureLost(e);
+        EnsureUiThread();
+        if (_isPanning)
+        {
+            StopPointerInteraction(refreshCoverage: false);
+        }
+    }
+
+    protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
+    {
+        base.OnPointerWheelChanged(e);
+        EnsureUiThread();
+        if (_disposed || !double.IsFinite(e.Delta.Y) || e.Delta.Y == 0)
+        {
+            return;
+        }
+
+        var viewport = _controller.Viewport;
+        var requestedZoom = viewport.Camera.Zoom
+            + (e.Delta.Y > 0 ? WheelZoomStep : -WheelZoomStep);
+        // Clamp before constructing the provisional projector. The anchor is
+        // solved against the effective zoom, not the out-of-range request.
+        var effectiveZoom = CoerceZoom(requestedZoom);
+        if (effectiveZoom == viewport.Camera.Zoom)
+        {
+            return;
+        }
+
+        var pointer = e.GetPosition(this);
+        var screen = new ScreenPoint(pointer.X, pointer.Y);
+        var oldProjector = new ScreenProjector(viewport);
+        var worldBefore = oldProjector.Unproject(screen);
+        var provisional = new ViewportSnapshot(
+            new CameraState(
+                viewport.Camera.CenterWorld,
+                effectiveZoom,
+                viewport.Camera.BearingDegrees,
+                viewport.Camera.PaddingLogical),
+            viewport.Metrics);
+        var provisionalProjector = new ScreenProjector(provisional);
+        var worldAtProvisional = provisionalProjector.Unproject(screen);
+        var oldCenter = viewport.Camera.CenterWorld;
+        var newCenterWorld = new WorldXY(
+            oldCenter.X + worldBefore.X - worldAtProvisional.X,
+            oldCenter.Y + worldBefore.Y - worldAtProvisional.Y);
+
+        ApplyCamera(
+            WebMercator.Unproject(newCenterWorld),
+            effectiveZoom,
+            refreshCoverage: false);
+        e.Handled = true;
+    }
+
     internal async ValueTask DisposeAsync()
     {
         EnsureUiThread();
@@ -168,6 +319,7 @@ public sealed class MapControl : Control
         }
 
         _disposed = true;
+        StopPointerInteraction(refreshCoverage: false);
         await _controller.DisposeAsync().ConfigureAwait(false);
     }
 
@@ -217,6 +369,7 @@ public sealed class MapControl : Control
     private void OnStyleChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
+        _interactiveRefresh.CancelWithoutRefresh();
         _controller.SetStyle(args.GetNewValue<CompiledStyle?>());
         RequestInvalidate();
     }
@@ -224,6 +377,7 @@ public sealed class MapControl : Control
     private void OnSourceChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
+        _interactiveRefresh.CancelWithoutRefresh();
         var source = args.GetNewValue<IMvtTileSource?>();
 
         // Re-coerce an existing zoom when a source introduces a tighter native
@@ -248,7 +402,7 @@ public sealed class MapControl : Control
         RequestInvalidate();
     }
 
-    private void CommitCamera()
+    private void CommitCamera(bool refreshCoverage = true)
     {
         var oldCamera = _controller.Viewport.Camera;
         var newCamera = CreateCamera(Center, Zoom);
@@ -257,8 +411,20 @@ public sealed class MapControl : Control
             return;
         }
 
-        _controller.SetCamera(newCamera);
+        if (refreshCoverage)
+        {
+            // Programmatic camera commits supersede any interactive burst that
+            // may still have an animation-frame callback armed.
+            _interactiveRefresh.CancelWithoutRefresh();
+        }
+
+        _controller.SetCamera(newCamera, refreshCoverage);
         RequestInvalidate();
+        if (!refreshCoverage)
+        {
+            _interactiveRefresh.Commit(newCamera);
+        }
+
         CameraChanged?.Invoke(
             this,
             new MapCameraChangedEventArgs(
@@ -268,7 +434,7 @@ public sealed class MapControl : Control
                 Zoom));
     }
 
-    private void ApplyCamera(LngLat center, double zoom)
+    private void ApplyCamera(LngLat center, double zoom, bool refreshCoverage = true)
     {
         var coercedCenter = CoerceCenter(center);
         var coercedZoom = CoerceZoom(zoom);
@@ -292,7 +458,7 @@ public sealed class MapControl : Control
 
         // Property callbacks are intentionally suppressed during the batch;
         // commit side effects and event delivery happen exactly once here.
-        CommitCamera();
+        CommitCamera(refreshCoverage);
     }
 
     private void UpdateViewportMetrics(SizeD logicalSize, double deviceScale)
@@ -304,6 +470,7 @@ public sealed class MapControl : Control
             return;
         }
 
+        _interactiveRefresh.CancelWithoutRefresh();
         _controller.SetViewportMetrics(metrics);
         RequestInvalidate();
     }
@@ -351,6 +518,28 @@ public sealed class MapControl : Control
         if (!Dispatcher.UIThread.CheckAccess())
         {
             throw new InvalidOperationException("MapControl properties and lifecycle must be used on the UI thread.");
+        }
+    }
+
+    private void StopPointerInteraction(bool refreshCoverage)
+    {
+        var pointer = _activePointer;
+        _isPanning = false;
+        _activePointer = null;
+        _previousPointer = default;
+
+        if (refreshCoverage)
+        {
+            _interactiveRefresh.Release();
+        }
+        else
+        {
+            _interactiveRefresh.CancelWithoutRefresh();
+        }
+
+        if (pointer is not null && ReferenceEquals(pointer.Captured, this))
+        {
+            pointer.Capture(null);
         }
     }
 }

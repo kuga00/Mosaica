@@ -147,6 +147,30 @@ internal sealed class MapController : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Awaits the current ready monitor and its cleanup continuation without
+    /// relying on a time delay. This is an internal deterministic test seam.
+    /// </summary>
+    internal async Task WaitForReadyMonitorQuiescenceForTesting()
+    {
+        while (true)
+        {
+            Task? monitor;
+            lock (_gate)
+            {
+                monitor = _readyMonitorTask;
+            }
+
+            if (monitor is null)
+            {
+                return;
+            }
+
+            await monitor.ConfigureAwait(false);
+            await Task.Yield();
+        }
+    }
+
     /// <summary>Attaches the controller to its visual host.</summary>
     public void Attach()
     {
@@ -276,7 +300,14 @@ internal sealed class MapController : IAsyncDisposable
     }
 
     /// <summary>Commits a camera transaction and refreshes coverage once.</summary>
-    public void SetCamera(CameraState camera)
+    public void SetCamera(CameraState camera) => SetCamera(camera, refreshCoverage: true);
+
+    /// <summary>
+    /// Commits a camera transaction, optionally deferring coverage submission.
+    /// The deferred form is used only by interactive input coalescing; the
+    /// public programmatic path retains its immediate refresh behavior.
+    /// </summary>
+    internal void SetCamera(CameraState camera, bool refreshCoverage)
     {
         lock (_gate)
         {
@@ -287,7 +318,10 @@ internal sealed class MapController : IAsyncDisposable
             }
 
             _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
-            SubmitCoverageLocked();
+            if (refreshCoverage)
+            {
+                SubmitCoverageLocked();
+            }
         }
     }
 

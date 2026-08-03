@@ -11,6 +11,9 @@ using Mosaica.Style;
 using Mosaica.UI.Avalonia;
 using SkiaSharp;
 
+[assembly: AvaloniaTestApplication(typeof(Mosaica.UI.Avalonia.Tests.Stage1AcceptanceTests.TestApplication))]
+[assembly: AvaloniaTestIsolation(AvaloniaTestIsolationLevel.PerAssembly)]
+
 namespace Mosaica.UI.Avalonia.Tests;
 
 /// <summary>
@@ -54,6 +57,7 @@ public sealed class Stage1AcceptanceTests
         finally
         {
             window.Close();
+            await control.DisposeAsync();
         }
     });
 
@@ -344,11 +348,10 @@ public sealed class Stage1AcceptanceTests
         return bitmap!;
     }
 
-    private static async Task RunOnUiThread(Func<Task> callback)
+    internal static async Task RunOnUiThread(Func<Task> callback)
     {
-        using var session = HeadlessUnitTestSession.StartNew(
-            typeof(TestApplication),
-            AvaloniaTestIsolationLevel.PerTest);
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(
+            typeof(TestApplication).Assembly);
         Func<Task<bool>> operation = async () =>
         {
             await callback();
@@ -359,13 +362,12 @@ public sealed class Stage1AcceptanceTests
 
     internal static void RunOnHeadlessUi(Action callback)
     {
-        using var session = HeadlessUnitTestSession.StartNew(
-            typeof(TestApplication),
-            AvaloniaTestIsolationLevel.PerTest);
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(
+            typeof(TestApplication).Assembly);
         session.Dispatch(callback, CancellationToken.None);
     }
 
-    private sealed class TestApplication : Application
+    internal sealed class TestApplication : Application
     {
         public static AppBuilder BuildAvaloniaApp() =>
             AppBuilder.Configure<TestApplication>()

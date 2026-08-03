@@ -55,31 +55,38 @@ public sealed class Stage1ControllerTests
     {
         EnsureAvaloniaHeadless();
         var control = new MapControl();
-        var events = new List<MapCameraChangedEventArgs>();
-        control.CameraChanged += (_, args) =>
+        try
         {
-            events.Add(args);
-            if (events.Count == 1)
+            var events = new List<MapCameraChangedEventArgs>();
+            control.CameraChanged += (_, args) =>
             {
-                control.Center = new LngLat(20, 20);
-            }
-        };
+                events.Add(args);
+                if (events.Count == 1)
+                {
+                    control.Center = new LngLat(20, 20);
+                }
+            };
 
-        control.SetCamera(new LngLat(10, 20), 3);
+            control.SetCamera(new LngLat(10, 20), 3);
 
-        Assert.Equal(2, events.Count);
-        var change = events[0];
-        Assert.Equal(new LngLat(0, 0), change.OldCenter);
-        Assert.Equal(0, change.OldZoom);
-        Assert.Equal(new LngLat(10, 20), change.NewCenter);
-        Assert.Equal(3, change.NewZoom);
-        Assert.Equal(20, control.Center.Longitude);
-        Assert.Equal(20, control.Center.Latitude);
-        Assert.Equal(3, control.Zoom);
-        Assert.Equal(2, control.InvalidateRequestCount);
-        Assert.Equal(10, events[1].OldCenter.Longitude, precision: 8);
-        Assert.Equal(20, events[1].OldCenter.Latitude, precision: 8);
-        Assert.Equal(new LngLat(20, 20), events[1].NewCenter);
+            Assert.Equal(2, events.Count);
+            var change = events[0];
+            Assert.Equal(new LngLat(0, 0), change.OldCenter);
+            Assert.Equal(0, change.OldZoom);
+            Assert.Equal(new LngLat(10, 20), change.NewCenter);
+            Assert.Equal(3, change.NewZoom);
+            Assert.Equal(20, control.Center.Longitude);
+            Assert.Equal(20, control.Center.Latitude);
+            Assert.Equal(3, control.Zoom);
+            Assert.Equal(2, control.InvalidateRequestCount);
+            Assert.Equal(10, events[1].OldCenter.Longitude, precision: 8);
+            Assert.Equal(20, events[1].OldCenter.Latitude, precision: 8);
+            Assert.Equal(new LngLat(20, 20), events[1].NewCenter);
+        }
+        finally
+        {
+            control.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
     });
 
     [Fact]
@@ -89,12 +96,19 @@ public sealed class Stage1ControllerTests
         EnsureAvaloniaHeadless();
 
         var control = new MapControl();
-        control.Center = new LngLat(12, 90);
-        Assert.Equal(WebMercator.MaxLatitudeDegrees, control.Center.Latitude, precision: 12);
+        try
+        {
+            control.Center = new LngLat(12, 90);
+            Assert.Equal(WebMercator.MaxLatitudeDegrees, control.Center.Latitude, precision: 12);
 
-        control.Source = new FakeSource(new TilePyramidSpec(2, 4, wrapX: true));
-        control.Zoom = 99;
-        Assert.Equal(4, control.Zoom);
+            control.Source = new FakeSource(new TilePyramidSpec(2, 4, wrapX: true));
+            control.Zoom = 99;
+            Assert.Equal(4, control.Zoom);
+        }
+        finally
+        {
+            control.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
     });
 
     [Fact]

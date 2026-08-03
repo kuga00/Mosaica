@@ -14,6 +14,7 @@ public sealed class SkiaRenderSurface : IRenderSurface
     private readonly SKSurface? _ownedSurface;
     private readonly ICanvasAdapter _canvas;
     private readonly bool _ownsCanvas;
+    private readonly bool _canvasHasDeviceScale;
     private readonly object _faultGate = new();
     private int _activeThreadId;
     private int _disposed;
@@ -24,11 +25,13 @@ public sealed class SkiaRenderSurface : IRenderSurface
         SKSurface? ownedSurface,
         bool ownsCanvas,
         SizeD backingSize,
-        PhysicalPoint viewportOriginPhysical)
+        PhysicalPoint viewportOriginPhysical,
+        bool canvasHasDeviceScale)
     {
         _canvas = canvas;
         _ownedSurface = ownedSurface;
         _ownsCanvas = ownsCanvas;
+        _canvasHasDeviceScale = canvasHasDeviceScale;
         BackingSize = backingSize;
         ViewportOriginPhysical = viewportOriginPhysical;
         BackingRect = new PhysicalRect(0, 0, backingSize.Width, backingSize.Height);
@@ -92,7 +95,8 @@ public sealed class SkiaRenderSurface : IRenderSurface
             surface,
             true,
             new SizeD(width, height),
-            new PhysicalPoint(0, 0));
+            new PhysicalPoint(0, 0),
+            canvasHasDeviceScale: false);
     }
 
     public static SkiaRenderSurface CreateOwned(int width, int height)
@@ -102,7 +106,31 @@ public sealed class SkiaRenderSurface : IRenderSurface
         return CreateOwned(new SizeD(width, height), 1.0);
     }
 
-    public static SkiaRenderSurface Borrow(SKCanvas canvas, SizeD backingSize, PhysicalPoint viewportOriginPhysical)
+    /// <summary>
+    /// Borrows an existing canvas without taking ownership. The canvas is treated
+    /// as identity-scaled, so <see cref="SkiaTileRenderer.BeginFrame"/> applies
+    /// the viewport device scale as part of the frame transform.
+    /// </summary>
+    public static SkiaRenderSurface Borrow(
+        SKCanvas canvas,
+        SizeD backingSize,
+        PhysicalPoint viewportOriginPhysical) =>
+        Borrow(canvas, backingSize, viewportOriginPhysical, canvasHasDeviceScale: false);
+
+    /// <summary>Borrow an existing canvas with an explicit device-scale contract.</summary>
+    /// <param name="canvas">The caller-owned canvas.</param>
+    /// <param name="backingSize">The physical backing size available to the viewport.</param>
+    /// <param name="viewportOriginPhysical">The physical origin of the viewport in the backing.</param>
+    /// <param name="canvasHasDeviceScale">
+    /// <see langword="true"/> when the caller has already applied the logical-to-physical
+    /// device scale to <paramref name="canvas"/>. The frame then does not apply the
+    /// viewport device scale a second time.
+    /// </param>
+    public static SkiaRenderSurface Borrow(
+        SKCanvas canvas,
+        SizeD backingSize,
+        PhysicalPoint viewportOriginPhysical,
+        bool canvasHasDeviceScale)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         if (!double.IsFinite(viewportOriginPhysical.X) || !double.IsFinite(viewportOriginPhysical.Y))
@@ -115,16 +143,25 @@ public sealed class SkiaRenderSurface : IRenderSurface
             null,
             false,
             backingSize,
-            viewportOriginPhysical);
+            viewportOriginPhysical,
+            canvasHasDeviceScale);
     }
 
     internal static SkiaRenderSurface ForTesting(
         ICanvasAdapter canvas,
         SizeD backingSize,
         PhysicalPoint viewportOriginPhysical) =>
-        new(canvas, null, false, backingSize, viewportOriginPhysical);
+        ForTesting(canvas, backingSize, viewportOriginPhysical, canvasHasDeviceScale: false);
+
+    internal static SkiaRenderSurface ForTesting(
+        ICanvasAdapter canvas,
+        SizeD backingSize,
+        PhysicalPoint viewportOriginPhysical,
+        bool canvasHasDeviceScale) =>
+        new(canvas, null, false, backingSize, viewportOriginPhysical, canvasHasDeviceScale);
 
     internal ICanvasAdapter Adapter => _canvas;
+    internal bool CanvasHasDeviceScale => _canvasHasDeviceScale;
 
     internal bool TryClaimFrame(int threadId)
     {

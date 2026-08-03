@@ -106,6 +106,53 @@ public sealed class RemainingAcceptanceTests
         Assert.True(pixels.GetPixelAlpha(20, 22) > 0);
     }
 
+    [Fact]
+    public void DeviceScaledBorrowedViewportOriginUsesPhysicalPixelsOnce()
+    {
+        using var native = SKSurface.Create(new SKImageInfo(80, 80));
+        native.Canvas.Clear(SKColors.Transparent);
+        native.Canvas.Scale(2, 2);
+        using var surface = SkiaRenderSurface.Borrow(
+            native.Canvas,
+            new SizeD(64, 64),
+            new PhysicalPoint(10, 12),
+            canvasHasDeviceScale: true);
+        var renderer = new SkiaTileRenderer();
+        using var prepared = CreatePreparedLine(
+            new TileLocalPoint(250, 256),
+            new TileLocalPoint(262, 256),
+            width: 4);
+
+        using (var frame = renderer.BeginFrame(
+            surface,
+            SkiaTestFixtures.Viewport(new SizeD(20, 20), deviceScale: 2)))
+        {
+            Assert.Equal(2, native.Canvas.TotalMatrix.ScaleX);
+            Assert.Equal(2, native.Canvas.TotalMatrix.ScaleY);
+            Assert.Equal(10, native.Canvas.TotalMatrix.TransX, precision: 5);
+            Assert.Equal(12, native.Canvas.TotalMatrix.TransY, precision: 5);
+
+            var clip = native.Canvas.DeviceClipBounds;
+            Assert.Equal(10, clip.Left);
+            Assert.Equal(12, clip.Top);
+            Assert.Equal(50, clip.Right);
+            Assert.Equal(52, clip.Bottom);
+
+            renderer.DrawTile(
+                frame,
+                prepared,
+                new TilePlacement(new TileId(0, 0, 0), 0));
+        }
+
+        using var image = native.Snapshot();
+        using var pixels = image.PeekPixels();
+        Assert.NotNull(pixels);
+        Assert.True(
+            pixels!.GetPixelAlpha(30, 32) > 0,
+            "the line must land at physical origin + logical geometry * 2");
+        Assert.Equal(0, pixels.GetPixelAlpha(40, 44));
+    }
+
     [Theory]
     [InlineData(0.0, 256u, 1.0)]
     [InlineData(1.5, 4096u, 1.0)]

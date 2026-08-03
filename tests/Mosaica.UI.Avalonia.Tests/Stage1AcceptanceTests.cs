@@ -102,6 +102,8 @@ public sealed class Stage1AcceptanceTests
         var source = new InMemoryTileSource(MapLineTile(), fetchGate.Task);
         var control = CreateMapControl(source);
         var window = new Window { Width = 64, Height = 64, Content = control };
+        var observations = new List<(bool AfterBeginFrame, float ScaleX, float ScaleY, SKRectI Clip)>();
+        var previousCanvasMatrixObserver = FrameDrawOperation.CanvasMatrixForTesting;
 
         try
         {
@@ -112,8 +114,30 @@ public sealed class Stage1AcceptanceTests
             await WaitForReadyAsync(control);
             await WaitForInvalidationAsync(control, beforeReadyInvalidations);
 
+            FrameDrawOperation.CanvasMatrixForTesting = (matrix, clip, afterBeginFrame) =>
+                observations.Add((afterBeginFrame, matrix.ScaleX, matrix.ScaleY, clip));
+            control.InvalidateVisual();
             using var frame = Capture(window);
             using var bitmap = Decode(frame);
+
+            var entries = observations
+                .Where(static observation => !observation.AfterBeginFrame)
+                .ToArray();
+            var composedMatrices = observations
+                .Where(static observation => observation.AfterBeginFrame)
+                .ToArray();
+            Assert.NotEmpty(entries);
+            Assert.NotEmpty(composedMatrices);
+            Assert.All(entries, static observation =>
+            {
+                Assert.Equal(1, observation.ScaleX, precision: 5);
+                Assert.Equal(1, observation.ScaleY, precision: 5);
+            });
+            Assert.All(composedMatrices, static observation =>
+            {
+                Assert.Equal(1, observation.ScaleX, precision: 5);
+                Assert.Equal(1, observation.ScaleY, precision: 5);
+            });
 
             // The z=0 tile line is horizontal at tile y=256, so it crosses
             // the logical/device center of this 64x64 1x viewport.
@@ -124,6 +148,187 @@ public sealed class Stage1AcceptanceTests
         }
         finally
         {
+            FrameDrawOperation.CanvasMatrixForTesting = previousCanvasMatrixObserver;
+            window.Close();
+            await control.DisposeAsync();
+        }
+        });
+    }
+
+    [Fact]
+    public async Task L3_2_LiveTwoXBorrowedCanvasDoesNotDoubleScale()
+    {
+        await RunOnUiThread(async () =>
+        {
+        var fetchGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new InMemoryTileSource(MapLineTile(), fetchGate.Task);
+        var control = CreateMapControl(source);
+        var window = new Window { Width = 64, Height = 64, Content = control };
+        var observations = new List<(bool AfterBeginFrame, float ScaleX, float ScaleY, SKRectI Clip)>();
+        var previousCanvasMatrixObserver = FrameDrawOperation.CanvasMatrixForTesting;
+
+        try
+        {
+            window.Show();
+            window.SetRenderScaling(2);
+            Layout(window, 64, 64);
+            var beforeReadyInvalidations = control.InvalidateRequestCount;
+            fetchGate.TrySetResult(true);
+            await WaitForReadyAsync(control);
+            await WaitForInvalidationAsync(control, beforeReadyInvalidations);
+
+            FrameDrawOperation.CanvasMatrixForTesting = (matrix, clip, afterBeginFrame) =>
+                observations.Add((afterBeginFrame, matrix.ScaleX, matrix.ScaleY, clip));
+            control.InvalidateVisual();
+
+            using var frame = Capture(window);
+            using var bitmap = Decode(frame);
+
+            Assert.Equal(2, window.RenderScaling);
+            Assert.Equal(new PixelSize(128, 128), frame.PixelSize);
+
+            var entries = observations
+                .Where(static observation => !observation.AfterBeginFrame)
+                .ToArray();
+            var composedMatrices = observations
+                .Where(static observation => observation.AfterBeginFrame)
+                .ToArray();
+            Assert.NotEmpty(entries);
+            Assert.NotEmpty(composedMatrices);
+            var entry = entries[^1];
+            var composed = composedMatrices[^1];
+            Assert.All(entries, static observation =>
+            {
+                Assert.Equal(2, observation.ScaleX, precision: 5);
+                Assert.Equal(2, observation.ScaleY, precision: 5);
+            });
+            Assert.All(composedMatrices, static observation =>
+            {
+                Assert.Equal(2, observation.ScaleX, precision: 5);
+                Assert.Equal(2, observation.ScaleY, precision: 5);
+            });
+            Assert.Equal(2, entry.ScaleX, precision: 5);
+            Assert.Equal(2, entry.ScaleY, precision: 5);
+            Assert.Equal(2, composed.ScaleX, precision: 5);
+            Assert.Equal(2, composed.ScaleY, precision: 5);
+
+            var expected = bitmap.GetPixel(64, 64);
+            Assert.True(
+                expected.Alpha > 0
+                && expected.Red > expected.Green + 50
+                && expected.Red > expected.Blue + 50,
+                $"expected the known red map geometry at physical (64,64), got {expected}; "
+                + $"raw RenderScaling={window.RenderScaling}, entryScale={entry.ScaleX}, "
+                + $"composedScale={composed.ScaleX}");
+
+            var fourXBoundary = bitmap.GetPixel(127, 127);
+            Assert.False(
+                fourXBoundary.Alpha > 0
+                && fourXBoundary.Red > fourXBoundary.Green + 50
+                && fourXBoundary.Red > fourXBoundary.Blue + 50,
+                $"known geometry was painted at the 4x boundary pixel (127,127): {fourXBoundary}");
+        }
+        finally
+        {
+            FrameDrawOperation.CanvasMatrixForTesting = previousCanvasMatrixObserver;
+            window.Close();
+            await control.DisposeAsync();
+        }
+        });
+    }
+
+    [Fact]
+    public async Task L3_2_LiveTwoXOffsetDoesNotDoubleScale()
+    {
+        await RunOnUiThread(async () =>
+        {
+        var fetchGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new InMemoryTileSource(MapLineTile(), fetchGate.Task);
+        var control = CreateMapControl(source);
+        control.Width = 64;
+        control.Height = 64;
+        var host = new Canvas { Width = 100, Height = 100 };
+        Canvas.SetLeft(control, 10);
+        Canvas.SetTop(control, 12);
+        host.Children.Add(control);
+        var window = new Window { Width = 100, Height = 100, Content = host };
+        var observations = new List<(bool AfterBeginFrame, SKMatrix Matrix, SKRectI Clip)>();
+        var previousCanvasMatrixObserver = FrameDrawOperation.CanvasMatrixForTesting;
+
+        try
+        {
+            window.Show();
+            window.SetRenderScaling(2);
+            Layout(window, 100, 100);
+            var beforeReadyInvalidations = control.InvalidateRequestCount;
+            fetchGate.TrySetResult(true);
+            await WaitForReadyAsync(control);
+            await WaitForInvalidationAsync(control, beforeReadyInvalidations);
+
+            FrameDrawOperation.CanvasMatrixForTesting = (matrix, clip, afterBeginFrame) =>
+                observations.Add((afterBeginFrame, matrix, clip));
+            control.InvalidateVisual();
+
+            using var frame = Capture(window);
+            using var bitmap = Decode(frame);
+
+            Assert.Equal(2, window.RenderScaling);
+            Assert.Equal(new PixelSize(200, 200), frame.PixelSize);
+
+            var entries = observations.Where(static observation => !observation.AfterBeginFrame).ToArray();
+            var composedMatrices = observations.Where(static observation => observation.AfterBeginFrame).ToArray();
+            Assert.NotEmpty(entries);
+            Assert.NotEmpty(composedMatrices);
+
+            Assert.All(entries, static observation =>
+            {
+                Assert.Equal(2, observation.Matrix.ScaleX, precision: 5);
+                Assert.Equal(2, observation.Matrix.ScaleY, precision: 5);
+                Assert.Equal(0, observation.Matrix.SkewX, precision: 5);
+                Assert.Equal(0, observation.Matrix.SkewY, precision: 5);
+                Assert.Equal(20, observation.Matrix.TransX, precision: 5);
+                Assert.Equal(24, observation.Matrix.TransY, precision: 5);
+                Assert.Equal(0, observation.Matrix.Persp0, precision: 5);
+                Assert.Equal(0, observation.Matrix.Persp1, precision: 5);
+                Assert.Equal(1, observation.Matrix.Persp2, precision: 5);
+                Assert.Equal(19, observation.Clip.Left);
+                Assert.Equal(23, observation.Clip.Top);
+                Assert.Equal(149, observation.Clip.Right);
+                Assert.Equal(153, observation.Clip.Bottom);
+            });
+
+            Assert.All(composedMatrices, static observation =>
+            {
+                Assert.Equal(2, observation.Matrix.ScaleX, precision: 5);
+                Assert.Equal(2, observation.Matrix.ScaleY, precision: 5);
+                Assert.Equal(20, observation.Matrix.TransX, precision: 5);
+                Assert.Equal(24, observation.Matrix.TransY, precision: 5);
+                Assert.Equal(20, observation.Clip.Left);
+                Assert.Equal(24, observation.Clip.Top);
+                Assert.Equal(148, observation.Clip.Right);
+                Assert.Equal(152, observation.Clip.Bottom);
+            });
+
+            var entry = entries[^1];
+            var composed = composedMatrices[^1];
+            var expected = bitmap.GetPixel(84, 88);
+            var fourXBoundary = bitmap.GetPixel(168, 176);
+            Assert.True(
+                expected.Alpha > 0
+                && expected.Red > expected.Green + 50
+                && expected.Red > expected.Blue + 50,
+                $"expected the known red map geometry at physical (84,88), raw entry="
+                + $"{FormatMatrixObservation(entry.Matrix, entry.Clip)}, "
+                + $"composed={FormatMatrixObservation(composed.Matrix, composed.Clip)}, got {expected}");
+            Assert.False(
+                fourXBoundary.Alpha > 0
+                && fourXBoundary.Red > fourXBoundary.Green + 50
+                && fourXBoundary.Red > fourXBoundary.Blue + 50,
+                $"known geometry was painted at the 4x offset boundary pixel (168,176): {fourXBoundary}");
+        }
+        finally
+        {
+            FrameDrawOperation.CanvasMatrixForTesting = previousCanvasMatrixObserver;
             window.Close();
             await control.DisposeAsync();
         }
@@ -347,6 +552,12 @@ public sealed class Stage1AcceptanceTests
         Assert.NotNull(bitmap);
         return bitmap!;
     }
+
+    private static string FormatMatrixObservation(SKMatrix matrix, SKRectI clip) =>
+        $"matrix=scale({matrix.ScaleX},{matrix.ScaleY}),"
+        + $"skew({matrix.SkewX},{matrix.SkewY}),"
+        + $"trans({matrix.TransX},{matrix.TransY}),"
+        + $"persp({matrix.Persp0},{matrix.Persp1},{matrix.Persp2}),clip={clip}";
 
     internal static async Task RunOnUiThread(Func<Task> callback)
     {

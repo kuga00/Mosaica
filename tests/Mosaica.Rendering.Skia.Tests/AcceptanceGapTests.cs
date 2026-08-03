@@ -148,4 +148,30 @@ public sealed class AcceptanceGapTests
                 new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(8, 8))));
         }
     }
+
+    [Fact]
+    public void DefaultBorrowedCanvasRejectsTranslateScaleAndRotateStartMatrices()
+    {
+        var transforms = new Action<SKCanvas>[]
+        {
+            canvas => canvas.Translate(1, 0),
+            canvas => canvas.Scale(2, 2),
+            canvas => canvas.RotateDegrees(15),
+        };
+
+        foreach (var transform in transforms)
+        {
+            using var native = SKSurface.Create(new SKImageInfo(8, 8));
+            transform(native.Canvas);
+            using var surface = SkiaRenderSurface.Borrow(
+                native.Canvas,
+                new SizeD(8, 8),
+                new PhysicalPoint(0, 0));
+
+            Assert.Throws<InvalidOperationException>(() =>
+                new SkiaTileRenderer().BeginFrame(
+                    surface,
+                    SkiaTestFixtures.Viewport(new SizeD(8, 8))));
+        }
+    }
 }

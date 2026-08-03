@@ -166,10 +166,39 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
             var logicalHeightFloat = RequireFiniteFloat(logical.Height, nameof(viewport));
             var originX = ToFiniteFloat(surface.ViewportOriginPhysical.X, nameof(viewport));
             var originY = ToFiniteFloat(surface.ViewportOriginPhysical.Y, nameof(viewport));
+            var translateX = originX;
+            var translateY = originY;
+
+            if (surface.CanvasHasDeviceScale)
+            {
+                // Compute the physical-origin adjustment before Save so an
+                // overflowed quotient cannot touch the borrowed canvas or its
+                // save stack.  Keep the division in double precision and use
+                // the same finite/representable-float boundary as all other
+                // canvas operands.
+                var startMatrix = surface.Adapter.TotalMatrix;
+                translateX = ToFiniteFloat(
+                    (double)originX / startMatrix.ScaleX,
+                    nameof(viewport));
+                translateY = ToFiniteFloat(
+                    (double)originY / startMatrix.ScaleY,
+                    nameof(viewport));
+            }
 
             checkpoint = surface.Adapter.Save();
-            surface.Adapter.Translate(originX, originY);
-            surface.Adapter.Scale(deviceScaleFloat);
+            if (surface.CanvasHasDeviceScale)
+            {
+                surface.Adapter.Translate(translateX, translateY);
+            }
+            else
+            {
+                surface.Adapter.Translate(originX, originY);
+            }
+
+            if (!surface.CanvasHasDeviceScale)
+            {
+                surface.Adapter.Scale(deviceScaleFloat);
+            }
             surface.Adapter.ClipRect(0, 0, logicalWidthFloat, logicalHeightFloat);
             return SkiaRenderFrame.CreateNormal(surface, viewport, threadId, checkpoint.Value);
         }
@@ -485,7 +514,16 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
     private static void VerifyCanvasStartState(SkiaRenderSurface surface)
     {
         var matrix = surface.Adapter.TotalMatrix;
-        if (!IsIdentity(matrix))
+        if (surface.CanvasHasDeviceScale)
+        {
+            if (!IsDeviceScaledStartMatrix(matrix))
+            {
+                throw new InvalidOperationException(
+                    "device-scaled borrowed canvas start matrix contract violation: "
+                    + "expected a finite positive uniform axis-aligned scale with finite translation.");
+            }
+        }
+        else if (!IsIdentity(matrix))
         {
             throw new InvalidOperationException("A borrowed canvas must start with an identity matrix.");
         }
@@ -497,12 +535,48 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
 
         var clip = surface.Adapter.DeviceClipBounds;
         var expected = surface.BackingRect;
+        if (surface.CanvasHasDeviceScale)
+        {
+            // Avalonia's custom-draw canvas includes the visual's physical
+            // translation in its start matrix.  The backing dimensions are
+            // already physical, so only the measured translation moves the
+            // required rectangle; multiplying them by ScaleX/ScaleY would
+            // incorrectly turn a 2x 128px backing into 256px.
+            expected = new PhysicalRect(
+                matrix.TransX,
+                matrix.TransY,
+                expected.Width,
+                expected.Height);
+        }
+
         if (clip.Left > expected.X || clip.Top > expected.Y
             || clip.Right < expected.Right || clip.Bottom < expected.Bottom)
         {
+            if (surface.CanvasHasDeviceScale)
+            {
+                throw new InvalidOperationException(
+                    "device-scaled borrowed canvas start matrix contract violation: "
+                    + "the translated backing surface is not covered by the device clip.");
+            }
+
             throw new InvalidOperationException("A borrowed canvas clip must cover the complete backing surface.");
         }
     }
+
+    private static bool IsDeviceScaledStartMatrix(SKMatrix matrix) =>
+        float.IsFinite(matrix.ScaleX) && float.IsFinite(matrix.ScaleY)
+        && float.IsFinite(matrix.SkewX) && float.IsFinite(matrix.SkewY)
+        && float.IsFinite(matrix.TransX) && float.IsFinite(matrix.TransY)
+        && float.IsFinite(matrix.Persp0) && float.IsFinite(matrix.Persp1)
+        && float.IsFinite(matrix.Persp2)
+        && matrix.ScaleX > 0
+        && matrix.ScaleY > 0
+        && matrix.ScaleX == matrix.ScaleY
+        && matrix.SkewX == 0
+        && matrix.SkewY == 0
+        && matrix.Persp0 == 0
+        && matrix.Persp1 == 0
+        && matrix.Persp2 == 1;
 
     private static bool IsIdentity(SKMatrix matrix) =>
         matrix.ScaleX == 1 && matrix.SkewX == 0 && matrix.TransX == 0

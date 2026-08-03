@@ -107,11 +107,20 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             }
 
             using var apiLease = feature.Lease();
+            CanvasMatrixForTesting?.Invoke(
+                apiLease.SkCanvas.TotalMatrix,
+                apiLease.SkCanvas.DeviceClipBounds,
+                false);
             using var surface = SkiaRenderSurface.Borrow(
                 apiLease.SkCanvas,
                 _backingSize,
-                _viewportOriginPhysical);
+                _viewportOriginPhysical,
+                canvasHasDeviceScale: true);
             using var frame = _renderer.BeginFrame(surface, _viewport);
+            CanvasMatrixForTesting?.Invoke(
+                apiLease.SkCanvas.TotalMatrix,
+                apiLease.SkCanvas.DeviceClipBounds,
+                true);
             if (frame.IsNoOp)
             {
                 return;
@@ -145,6 +154,13 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     /// Avalonia ImmediateDrawingContext.
     /// </summary>
     internal Action? BeforeRenderForTesting { get; set; }
+
+    /// <summary>
+    /// Test-only observation of the leased canvas matrix and device clip immediately before
+    /// borrowing it and immediately after <see cref="SkiaTileRenderer.BeginFrame"/>.
+    /// The boolean argument is <see langword="true"/> for the latter observation.
+    /// </summary>
+    internal static Action<SKMatrix, SKRectI, bool>? CanvasMatrixForTesting { get; set; }
 
     /// <summary>Test-only notification emitted before Dispose waits on _gate.</summary>
     internal Action? BeforeDisposeLockForTesting { get; set; }

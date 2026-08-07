@@ -10,7 +10,7 @@ namespace Mosaica.Core.Sources;
 /// <para>
 /// Successful construction guarantees an absolute URI for every <see cref="TileId"/>.
 /// Validate immediately rather than waiting for a fetch.
-/// The template is held by <see cref="MvtTileSourceDescriptor"/>,
+/// HttpTileEndpoint stores this template for HTTP requests,
 /// so errors should surface when the source is created.
 /// </para>
 /// <para>

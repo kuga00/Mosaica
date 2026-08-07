@@ -609,8 +609,6 @@ public sealed class Stage1AcceptanceTests
             _fetchGate = fetchGate;
             Descriptor = new MvtTileSourceDescriptor(
                 "source",
-                new TileUriTemplate("https://example.com/{z}/{x}/{y}.pbf"),
-                TileScheme.Xyz,
                 new TilePyramidSpec(0, 0, wrapX: false));
         }
 

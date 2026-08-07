@@ -491,8 +491,6 @@ public sealed class Stage2InputTests
         {
             Descriptor = new MvtTileSourceDescriptor(
                 "source",
-                new TileUriTemplate("https://example.com/{z}/{x}/{y}.pbf"),
-                TileScheme.Xyz,
                 pyramid);
         }
 
@@ -510,8 +508,6 @@ public sealed class Stage2InputTests
         {
             Descriptor = new MvtTileSourceDescriptor(
                 "blocking-stage2-source",
-                new TileUriTemplate("https://example.com/{z}/{x}/{y}.pbf"),
-                TileScheme.Xyz,
                 new TilePyramidSpec(0, 0, wrapX: false));
         }
 

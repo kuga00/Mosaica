@@ -18,8 +18,6 @@ public sealed class MvtTileSourceDescriptor
     /// Stable identifier for cache keys and diagnostics.
     /// Must be nonempty with no surrounding whitespace.
     /// </param>
-    /// <param name="template">The tile URL template.</param>
-    /// <param name="scheme">The Y axis order.</param>
     /// <param name="pyramid">
     /// Available zoom range. The pyramid also defines horizontal wrapping
     /// via <see cref="TilePyramidSpec.WrapX"/>; do not duplicate that setting.
@@ -33,23 +31,17 @@ public sealed class MvtTileSourceDescriptor
     /// and produce mismatched cache keys.
     /// </remarks>
     /// <exception cref="ArgumentNullException">
-    /// <paramref name="id"/> or <paramref name="template"/> is <c>null</c>.
+    /// The identifier is null.
     /// </exception>
     /// <exception cref="ArgumentException">
     /// The identifier is empty, whitespace only or surrounded by whitespace.
     /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// The scheme is not a defined value.
-    /// </exception>
     public MvtTileSourceDescriptor(
         string id,
-        TileUriTemplate template,
-        TileScheme scheme,
         TilePyramidSpec pyramid,
         GeoBounds? bounds = null)
     {
         ArgumentNullException.ThrowIfNull(id);
-        ArgumentNullException.ThrowIfNull(template);
 
         if (string.IsNullOrWhiteSpace(id))
         {
@@ -62,27 +54,13 @@ public sealed class MvtTileSourceDescriptor
                 "The source id must not have leading or trailing whitespace.", nameof(id));
         }
 
-        if (!Enum.IsDefined(scheme))
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(scheme), scheme, "The scheme is not a defined value.");
-        }
-
         Id = id;
-        Template = template;
-        Scheme = scheme;
         Pyramid = pyramid;
         Bounds = bounds;
     }
 
     /// <summary>Stable identifier.</summary>
     public string Id { get; }
-
-    /// <summary>The tile URL template.</summary>
-    public TileUriTemplate Template { get; }
-
-    /// <summary>The Y axis order.</summary>
-    public TileScheme Scheme { get; }
 
     /// <summary>Available zoom range and world wrapping policy.</summary>
     public TilePyramidSpec Pyramid { get; }
@@ -129,11 +107,6 @@ public sealed class MvtTileSourceDescriptor
 
         return TileAvailability.Available;
     }
-
-    /// <summary>
-    /// Builds the URI of a tile, applying <see cref="Scheme"/>.
-    /// </summary>
-    public Uri BuildUri(TileId tile) => Template.Expand(tile, Scheme);
 
     /// <inheritdoc />
     public override string ToString() => $"{Id} ({Pyramid})";

@@ -22,6 +22,7 @@ namespace Mosaica.Core.Http;
 public sealed class HttpMvtTileSource : IMvtTileSource
 {
     private readonly HttpClient _client;
+    private readonly HttpTileEndpoint _endpoint;
     private readonly HttpMvtTileSourceOptions _options;
 
     /// <summary>
@@ -31,43 +32,31 @@ public sealed class HttpMvtTileSource : IMvtTileSource
     /// The <see cref="HttpClient"/> to use. The caller retains ownership and disposes it.
     /// </param>
     /// <param name="descriptor">The tile source descriptor.</param>
-    /// <param name="options">Required settings. Cannot be <c>null</c> (use the two-argument overload for the defaults).</param>
+    /// <param name="endpoint">The endpoint that expands URIs and validates the HTTP scheme.</param>
+    /// <param name="options">Required settings. Cannot be <c>null</c>.</param>
     /// <remarks>
-    /// <b>Limits the scheme to <c>http</c> or <c>https</c>.</b>
+    /// <b><see cref="HttpTileEndpoint"/> validates the HTTP scheme.</b>
     /// <see cref="TileUriTemplate"/> deliberately allows other schemes
-    /// (so the contract does not reject future file sources). The layer that knows
-    /// how tiles are fetched is the one that limits it.
+    /// so the contract can accommodate file sources. This source accepts
+    /// a validated endpoint and handles only HTTP requests.
     /// </remarks>
     /// <exception cref="ArgumentNullException">
     /// Any argument is <c>null</c>. Passing <c>null</c> for <paramref name="options"/>
     /// is not the same as omitting the argument.
     /// </exception>
-    /// <exception cref="ArgumentException">
-    /// The template's scheme is not <c>http</c> or <c>https</c>.
-    /// </exception>
     public HttpMvtTileSource(
         HttpClient client,
         MvtTileSourceDescriptor descriptor,
+        HttpTileEndpoint endpoint,
         HttpMvtTileSourceOptions options)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(descriptor);
+        ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(options);
 
-        // Do not judge the scheme by a prefix of the template string.
-        // Case differences and forms such as "https+foo:" could be misjudged,
-        // so look at the Scheme of the Uri actually built.
-        var probe = descriptor.BuildUri(new TileId(0, 0, 0));
-
-        if (!probe.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-            && !probe.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new ArgumentException(
-                $"The template scheme must be http or https, but was '{probe.Scheme}'.",
-                nameof(descriptor));
-        }
-
         _client = client;
+        _endpoint = endpoint;
         Descriptor = descriptor;
         _options = options;
     }
@@ -79,14 +68,15 @@ public sealed class HttpMvtTileSource : IMvtTileSource
     /// The <see cref="HttpClient"/> to use. The caller retains ownership.
     /// </param>
     /// <param name="descriptor">The tile source descriptor.</param>
+    /// <param name="endpoint">The endpoint that expands URIs and validates the HTTP scheme.</param>
     /// <exception cref="ArgumentNullException">
     /// Any argument is <c>null</c>.
     /// </exception>
-    /// <exception cref="ArgumentException">
-    /// The template's scheme is not <c>http</c> or <c>https</c>.
-    /// </exception>
-    public HttpMvtTileSource(HttpClient client, MvtTileSourceDescriptor descriptor)
-        : this(client, descriptor, HttpMvtTileSourceOptions.Default)
+    public HttpMvtTileSource(
+        HttpClient client,
+        MvtTileSourceDescriptor descriptor,
+        HttpTileEndpoint endpoint)
+        : this(client, descriptor, endpoint, HttpMvtTileSourceOptions.Default)
     {
     }
 
@@ -130,7 +120,7 @@ public sealed class HttpMvtTileSource : IMvtTileSource
         TileId tile,
         CancellationToken cancellationToken)
     {
-        var uri = Descriptor.BuildUri(tile);
+        var uri = _endpoint.BuildUri(tile);
 
         // Dispose the request too; constructing it inline would leave it undisposed.
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);

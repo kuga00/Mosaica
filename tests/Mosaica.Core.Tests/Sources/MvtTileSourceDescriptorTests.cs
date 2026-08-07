@@ -9,17 +9,11 @@ namespace Mosaica.Core.Tests.Sources;
 /// </summary>
 public class MvtTileSourceDescriptorTests
 {
-    private static TileUriTemplate Template() =>
-        new("https://example.com/{z}/{x}/{y}.pbf");
-
     private static MvtTileSourceDescriptor Descriptor(
         TilePyramidSpec? pyramid = null,
-        GeoBounds? bounds = null,
-        TileScheme scheme = TileScheme.Xyz) =>
+        GeoBounds? bounds = null) =>
         new(
             "example",
-            Template(),
-            scheme,
             pyramid ?? new TilePyramidSpec(0, TileId.MaxZoomLevel, wrapX: true),
             bounds);
 
@@ -29,7 +23,6 @@ public class MvtTileSourceDescriptorTests
         var descriptor = Descriptor();
 
         Assert.Equal("example", descriptor.Id);
-        Assert.Equal(TileScheme.Xyz, descriptor.Scheme);
         Assert.Null(descriptor.Bounds);
     }
 
@@ -38,7 +31,7 @@ public class MvtTileSourceDescriptorTests
     {
         Assert.Throws<ArgumentNullException>(
             () => new MvtTileSourceDescriptor(
-                null!, Template(), TileScheme.Xyz, new TilePyramidSpec(0, 5, false)));
+                null!, new TilePyramidSpec(0, 5, false)));
     }
 
     [Theory]
@@ -48,7 +41,7 @@ public class MvtTileSourceDescriptorTests
     {
         Assert.Throws<ArgumentException>(
             () => new MvtTileSourceDescriptor(
-                id, Template(), TileScheme.Xyz, new TilePyramidSpec(0, 5, false)));
+                id, new TilePyramidSpec(0, 5, false)));
     }
 
     // Silent trimming would leave the caller with a different cache key.
@@ -60,23 +53,7 @@ public class MvtTileSourceDescriptorTests
     {
         Assert.Throws<ArgumentException>(
             () => new MvtTileSourceDescriptor(
-                id, Template(), TileScheme.Xyz, new TilePyramidSpec(0, 5, false)));
-    }
-
-    [Fact]
-    public void NullTemplate_Throws()
-    {
-        Assert.Throws<ArgumentNullException>(
-            () => new MvtTileSourceDescriptor(
-                "example", null!, TileScheme.Xyz, new TilePyramidSpec(0, 5, false)));
-    }
-
-    [Fact]
-    public void UndefinedScheme_Throws()
-    {
-        Assert.Throws<ArgumentOutOfRangeException>(
-            () => new MvtTileSourceDescriptor(
-                "example", Template(), (TileScheme)99, new TilePyramidSpec(0, 5, false)));
+                id, new TilePyramidSpec(0, 5, false)));
     }
 
     // Only TilePyramidSpec stores WrapX. Avoid duplicate settings.
@@ -208,31 +185,6 @@ public class MvtTileSourceDescriptorTests
         var notWrapping = Descriptor(new TilePyramidSpec(0, 5, wrapX: false), bounds);
 
         Assert.Equal(wrapping.GetAvailability(tile), notWrapping.GetAvailability(tile));
-    }
-
-    // --- Building URIs ---
-
-    [Fact]
-    public void BuildUri_AppliesScheme()
-    {
-        var xyz = Descriptor(scheme: TileScheme.Xyz);
-        var tms = Descriptor(scheme: TileScheme.Tms);
-        var tile = new TileId(2, 1, 0);
-
-        Assert.Equal(new Uri("https://example.com/2/1/0.pbf"), xyz.BuildUri(tile));
-        Assert.Equal(new Uri("https://example.com/2/1/3.pbf"), tms.BuildUri(tile));
-    }
-
-    // The TMS Y flip appears only in the URI. The requested tile does not change.
-    [Fact]
-    public void BuildUri_DoesNotMutateTile()
-    {
-        var tms = Descriptor(scheme: TileScheme.Tms);
-        var tile = new TileId(2, 1, 0);
-
-        tms.BuildUri(tile);
-
-        Assert.Equal(0, tile.Y);
     }
 
     // --- Interface shape ---

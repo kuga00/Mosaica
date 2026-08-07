@@ -330,7 +330,7 @@ public class CachingMvtTileSourceTests
         private int _calls;
 
         public int Calls => Volatile.Read(ref _calls);
-        public MvtTileSourceDescriptor Descriptor { get; } = new("test", new TileUriTemplate("https://example.com/{z}/{x}/{y}"), TileScheme.Xyz, new TilePyramidSpec(0, TileId.MaxZoomLevel, true));
+        public MvtTileSourceDescriptor Descriptor { get; } = new("test", new TilePyramidSpec(0, TileId.MaxZoomLevel, true));
         public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _calls);
@@ -358,8 +358,6 @@ public class CachingMvtTileSourceTests
         public int Calls => Volatile.Read(ref _calls);
         public MvtTileSourceDescriptor Descriptor { get; } = new(
             "token-sensitive",
-            new TileUriTemplate("https://example.com/{z}/{x}/{y}"),
-            TileScheme.Xyz,
             new TilePyramidSpec(0, TileId.MaxZoomLevel, true));
 
         public ValueTask<MvtFetchResult> FetchAsync(

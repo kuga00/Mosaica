@@ -11,21 +11,23 @@ public class HttpMvtTileSourceTests
 {
     private const string Template = "https://example.com/{z}/{x}/{y}.pbf";
 
-    private static MvtTileSourceDescriptor Descriptor(
+    private static HttpTileEndpoint Endpoint(
         TileScheme scheme = TileScheme.Xyz,
-        TilePyramidSpec? pyramid = null,
-        GeoBounds? bounds = null,
         string template = Template) =>
+        new(new TileUriTemplate(template), scheme);
+
+    private static MvtTileSourceDescriptor Descriptor(
+        TilePyramidSpec? pyramid = null,
+        GeoBounds? bounds = null) =>
         new(
             "example",
-            new TileUriTemplate(template),
-            scheme,
             pyramid ?? new TilePyramidSpec(0, TileId.MaxZoomLevel, wrapX: true),
             bounds);
 
     private static (HttpMvtTileSource Source, HttpClient Client) Make(
         StubHandler handler,
         MvtTileSourceDescriptor? descriptor = null,
+        HttpTileEndpoint? endpoint = null,
         int? maxBytes = null)
     {
         var client = new HttpClient(handler);
@@ -33,7 +35,13 @@ public class HttpMvtTileSourceTests
             ? new HttpMvtTileSourceOptions(m)
             : HttpMvtTileSourceOptions.Default;
 
-        return (new HttpMvtTileSource(client, descriptor ?? Descriptor(), options), client);
+        return (
+            new HttpMvtTileSource(
+                client,
+                descriptor ?? Descriptor(),
+                endpoint ?? Endpoint(),
+                options),
+            client);
     }
 
     // ---------- Construction ----------
@@ -42,7 +50,7 @@ public class HttpMvtTileSourceTests
     public void NullClient_Throws()
     {
         Assert.Throws<ArgumentNullException>(
-            () => new HttpMvtTileSource(null!, Descriptor()));
+            () => new HttpMvtTileSource(null!, Descriptor(), Endpoint()));
     }
 
     [Fact]
@@ -50,7 +58,8 @@ public class HttpMvtTileSourceTests
     {
         using var client = new HttpClient(StubHandler.Returns(HttpStatusCode.OK));
 
-        Assert.Throws<ArgumentNullException>(() => new HttpMvtTileSource(client, null!));
+        Assert.Throws<ArgumentNullException>(
+            () => new HttpMvtTileSource(client, null!, Endpoint()));
     }
 
     // Distinguish omitted options from explicit null.
@@ -60,16 +69,16 @@ public class HttpMvtTileSourceTests
         using var client = new HttpClient(StubHandler.Returns(HttpStatusCode.OK));
 
         Assert.Throws<ArgumentNullException>(
-            () => new HttpMvtTileSource(client, Descriptor(), null!));
+            () => new HttpMvtTileSource(client, Descriptor(), Endpoint(), null!));
     }
 
-    // The two-argument overload uses the default options.
+    // The three-argument overload uses defaults.
     [Fact]
-    public void TwoArgumentConstructor_UsesDefaultOptions()
+    public void ThreeArgumentConstructor_UsesDefaultOptions()
     {
         using var client = new HttpClient(StubHandler.Returns(HttpStatusCode.OK));
 
-        var source = new HttpMvtTileSource(client, Descriptor());
+        var source = new HttpMvtTileSource(client, Descriptor(), Endpoint());
 
         Assert.NotNull(source);
         Assert.Equal(
@@ -183,14 +192,21 @@ public class HttpMvtTileSourceTests
         Assert.Equal((64 * 1024) + 1, initial);
     }
 
-    // TileUriTemplate does not limit the scheme, but this layer allows only http and https.
+    [Fact]
+    public void NullEndpoint_Throws()
+    {
+        using var client = new HttpClient(StubHandler.Returns(HttpStatusCode.OK));
+
+        Assert.Throws<ArgumentNullException>(
+            () => new HttpMvtTileSource(client, Descriptor(), null!));
+    }
+
+    // HttpTileEndpoint restricts the endpoint to HTTP or HTTPS.
     [Fact]
     public void NonHttpScheme_Throws()
     {
-        using var client = new HttpClient(StubHandler.Returns(HttpStatusCode.OK));
-        var descriptor = Descriptor(template: "file:///tiles/{z}/{x}/{y}.pbf");
-
-        Assert.Throws<ArgumentException>(() => new HttpMvtTileSource(client, descriptor));
+        Assert.Throws<ArgumentException>(
+            () => Endpoint(template: "file:///tiles/{z}/{x}/{y}.pbf"));
     }
 
     // Prefix matching can mishandle uppercase schemes. Check URI-based classification.
@@ -198,9 +214,9 @@ public class HttpMvtTileSourceTests
     public void UppercaseScheme_IsAccepted()
     {
         using var client = new HttpClient(StubHandler.Returns(HttpStatusCode.OK));
-        var descriptor = Descriptor(template: "HTTPS://example.com/{z}/{x}/{y}.pbf");
+        var endpoint = Endpoint(template: "HTTPS://example.com/{z}/{x}/{y}.pbf");
 
-        var source = new HttpMvtTileSource(client, descriptor);
+        var source = new HttpMvtTileSource(client, Descriptor(), endpoint);
 
         Assert.NotNull(source);
     }
@@ -315,7 +331,7 @@ public class HttpMvtTileSourceTests
     public async Task TmsRequest_FlipsRowButResultKeepsXyz()
     {
         var handler = StubHandler.Returns(HttpStatusCode.OK, [1]);
-        var (source, client) = Make(handler, Descriptor(TileScheme.Tms));
+        var (source, client) = Make(handler, endpoint: Endpoint(TileScheme.Tms));
 
         var result = await source.FetchAsync(new TileId(2, 1, 0), CancellationToken.None);
 

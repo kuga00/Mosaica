@@ -10,8 +10,6 @@ internal sealed class CoordinatorFakeSource : IMvtTileSource
 {
     public MvtTileSourceDescriptor Descriptor { get; } = new(
         "s",
-        new TileUriTemplate("https://example.com/{z}/{x}/{y}.pbf"),
-        TileScheme.Xyz,
         new TilePyramidSpec(0, 14, wrapX: true));
 
     public Func<TileId, CancellationToken, ValueTask<MvtFetchResult>>? FetchHandler { get; set; }

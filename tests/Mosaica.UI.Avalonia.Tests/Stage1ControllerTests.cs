@@ -760,8 +760,6 @@ public sealed class Stage1ControllerTests
             _returnData = returnData;
             Descriptor = new MvtTileSourceDescriptor(
                 "source",
-                new TileUriTemplate("https://example.com/{z}/{x}/{y}.pbf"),
-                TileScheme.Xyz,
                 pyramid ?? new TilePyramidSpec(0, 4, wrapX: true));
         }
 
@@ -786,8 +784,6 @@ public sealed class Stage1ControllerTests
         {
             Descriptor = new MvtTileSourceDescriptor(
                 "slow-source",
-                new TileUriTemplate("https://example.com/{z}/{x}/{y}.pbf"),
-                TileScheme.Xyz,
                 new TilePyramidSpec(0, 4, wrapX: true));
         }
 
@@ -819,8 +815,6 @@ public sealed class Stage1ControllerTests
         {
             Descriptor = new MvtTileSourceDescriptor(
                 id,
-                new TileUriTemplate("https://example.com/{z}/{x}/{y}.pbf"),
-                TileScheme.Xyz,
                 new TilePyramidSpec(0, 0, wrapX: false));
         }
 

@@ -1,0 +1,89 @@
+Independent PMTiles v3 fixture
+
+License and origin:
+  The generator, synthetic MBTiles input, synthetic tile payload, and generated
+  PMTiles archive are self-authored and are released under the Mosaica
+  repository MIT License (see LICENSE, copyright (c) 2026 kuga00). No
+  third-party data, attribution, database rights, or external dataset is used.
+
+Reproduction (PowerShell, from the repository root):
+  python tests/Mosaica.PmTiles.Tests/Fixtures/generate_synthetic_leaf.py `
+    --mbtiles C:\tmp\mosaica-synthetic-leaf.mbtiles `
+    --seed 0x4d4f5341 --entries 7000
+  pmtiles.exe convert C:\tmp\mosaica-synthetic-leaf.mbtiles `
+    C:\tmp\mosaica-synthetic-leaf.pmtiles
+  pmtiles.exe verify C:\tmp\mosaica-synthetic-leaf.pmtiles
+  Get-FileHash C:\tmp\mosaica-synthetic-leaf.pmtiles -Algorithm SHA256
+
+The pmtiles executable is protomaps/go-pmtiles CLI v1.31.2. The checked-in
+generator has SHA-256:
+9d6eccb598657e6fb2b9cdbfedfee9a8917f9e76ec9627b34db9027205170ed3
+
+Generator details (all constants are in the script):
+  - Fixed 64-bit LCG: state = (state * 6364136223846793005
+    + 1442695040888963407) modulo 2^64; coordinate = (state >> 32)
+    & (2^28 - 1). Duplicate coordinates are rejected until 7,000 remain.
+  - coordinate low 14 bits are XYZ x; coordinate >> 14 is XYZ y.
+    MBTiles row is converted explicitly as TMS y = 16383 - XYZ y.
+  - MBTiles schema is metadata(name TEXT, value TEXT) and
+    tiles(zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER,
+    tile_data BLOB). Metadata rows are inserted in this order:
+    name, format, minzoom, maxzoom, center, bounds. Tile rows are inserted
+    in generator order; pmtiles convert performs its normal archive ordering.
+  - Metadata values are: name=Mosaica synthetic leaf fixture, format=pbf,
+    minzoom=14, maxzoom=14, center=0,0,14, bounds=-180,-85,180,85.
+    The generator rejects third-party markers (OpenStreetMap, ODbL,
+    Protomaps, attribution) before writing the input.
+  - Every tile has the same self-authored 16-byte empty MVT layer payload:
+    0a 09 73 79 6e 74 68 65 74 69 63 78 02 28 80 20
+
+The CLI output has two gzip-compressed leaf directories (leaf section length
+17,022 bytes), so the fixture exercises root-to-leaf descent and distinct
+leaf/tile section bases. The archive is 17,329 bytes.
+
+Reproducibility contract:
+  The reproducible input guarantee is the logical MBTiles content described
+  above, not the physical bytes of the SQLite file. The reproducible output
+  guarantee is the final PMTiles archive produced by the specified CLI and its
+  SHA-256 below. SQLite physical layout is allowed to vary with the SQLite
+  library version/build even when the logical schema, metadata, and tile rows
+  are identical.
+
+  This was measured directly with the same logical fixture:
+    - SQLite 3.50.4 produced a 233,472-byte MBTiles file with SHA-256
+      009ff72d8f4026bc77740d7adc396cda369a8fb163e02530f370642d41d88334.
+    - SQLite 3.53.1 produced a 233,472-byte MBTiles file with SHA-256
+      fe8e127ef65440789ef63aaae686cf3571034ac8ce241bd0cd4ccf71aa6655c0.
+  Both files converted with protomaps/go-pmtiles CLI v1.31.2 to the identical
+  checked-in PMTiles archive below, and both passed `pmtiles verify`. The CLI
+  reads MBTiles through SQL, so it does not depend on SQLite's physical page
+  layout.
+
+Canonical logical-dump check (Python 3; replace the path as needed):
+  ```python
+  import sqlite3, hashlib
+  c = sqlite3.connect('<input.mbtiles>')
+  parts = []
+  for (sql,) in c.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name"):
+      parts.append(sql.strip())
+  for row in c.execute('SELECT name,value FROM metadata ORDER BY rowid'):
+      parts.append(repr(row))
+  for row in c.execute('SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles ORDER BY rowid'):
+      parts.append(repr(row))
+  dump = '\n'.join(parts).encode()
+  print(hashlib.sha256(dump).hexdigest())
+  print(len(dump))
+  ```
+  Expected logical-dump SHA-256 is
+  ddf9aa2649d27c646e540591be84348897578b9329119d0ba906427240f2a093
+  (dump length 326,952 bytes). This value was independently reproduced in
+  three separate development environments.
+
+Archive SHA-256:
+002fdf6b79fe985ce2e8a060454aae1d07ab93cda64fb4a65680d777289c41e8
+
+The first leaf contains tile id 89,538,112 at offset 0 and length 40.
+Stored gzip tile SHA-256:
+9db5f65fc0619173d6e27568abee66fffbbbeac0133bda8198325cce903a8338
+Decompressed 16-byte tile SHA-256:
+c41c0d205d2e9c49713832e24a2b9c348bb4116ceea60df3d8d4c30a528ff2b9

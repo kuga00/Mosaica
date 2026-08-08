@@ -328,6 +328,15 @@ public sealed class PmTilesTileSource : IMvtTileSource, IAsyncDisposable
                 tile,
                 new FailureInfo("The PMTiles read timed out.", ex));
         }
+        catch (PmTilesTransportException ex)
+        {
+            var failure = new FailureInfo(
+                "The PMTiles read failed at the transport level.",
+                ex);
+            return ex.IsTransient
+                ? MvtFetchResult.FromTransientFailure(tile, failure)
+                : MvtFetchResult.FromPermanentFailure(tile, failure);
+        }
         catch (IOException ex)
         {
             return MvtFetchResult.FromTransientFailure(

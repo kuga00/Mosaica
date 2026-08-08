@@ -305,21 +305,6 @@ public class MvtDecoderTests
     }
 
     [Fact]
-    public void Polygon_HoleBeforeAnyExterior_Throws()
-    {
-        // Only a counterclockwise ring appears, so the hole has no exterior to belong to.
-        var ex = Assert.Throws<MvtDecodeException>(() => MvtDecoder.Decode(TileWithFeature(Polygon,
-        [
-            MoveTo(1), ZigZag(0), ZigZag(0),
-            LineTo(2), ZigZag(0), ZigZag(10), ZigZag(10), ZigZag(0),
-            ClosePath(),
-        ])));
-
-        Assert.Equal(MvtDecodeStage.Geometry, ex.Stage);
-        Assert.Contains("interior ring", ex.Message);
-    }
-
-    [Fact]
     public void Polygon_UnclosedRing_Throws()
     {
         var ex = Assert.Throws<MvtDecodeException>(() => MvtDecoder.Decode(TileWithFeature(Polygon,

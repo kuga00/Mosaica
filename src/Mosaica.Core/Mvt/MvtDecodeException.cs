@@ -29,6 +29,8 @@ public enum MvtDecodeStage
 /// <para>
 /// The strict decoder fails explicitly instead of silently skipping invalid
 /// input or returning a partial result that leaves gaps in the map.
+/// Consistently reversed winding is accepted relative to each feature's first ring.
+/// Invalid point counts, closure and area are still rejected.
 /// </para>
 /// <para>
 /// Stage and position identify where the error occurred.

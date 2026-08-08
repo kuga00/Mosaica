@@ -33,6 +33,7 @@ internal sealed class MvtGeometryBuilder : IMvtGeometrySink
     private List<IReadOnlyList<TileLocalPoint>>? _pendingHoles;
 
     private int _pointCount;
+    private int _leadSign;
 
     public MvtGeometryBuilder(
         MvtGeometryKind kind,
@@ -103,14 +104,15 @@ internal sealed class MvtGeometryBuilder : IMvtGeometrySink
             throw context.Geometry("A polygon ring encloses zero area.", wordIndex);
         }
 
-        // Y grows downward on screen, so a positive area is an exterior ring and a negative one is a hole.
-        var isExterior = area > Int128.Zero;
-
-        if (!isExterior && _pendingExterior is null)
+        // Some producers reverse all rings. Relative to the first ring in this feature,
+        // matching signs identify exteriors and opposite signs identify holes.
+        var sign = area > Int128.Zero ? 1 : -1;
+        if (_leadSign == 0)
         {
-            throw context.Geometry(
-                "An interior ring appeared before any exterior ring.", wordIndex);
+            _leadSign = sign;
         }
+
+        var isExterior = sign == _leadSign;
 
         if (_mode is MvtGeometryMode.Materialize)
         {

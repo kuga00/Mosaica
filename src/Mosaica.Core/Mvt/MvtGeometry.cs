@@ -88,8 +88,9 @@ public sealed class MvtPolygonGeometry : MvtGeometry
 /// </summary>
 /// <remarks>
 /// <para>
-/// Exterior rings and holes are told apart by the signed area of the ring. Because Y grows downward on screen,
-/// <b>a positive area (clockwise on screen) is an exterior ring and a negative area (counterclockwise) is a hole</b>.
+/// Classify rings by signed area relative to the feature's first ring.
+/// Matching signs denote exterior rings; opposite signs denote holes.
+/// This handles producers that consistently reverse the specified winding.
 /// </para>
 /// <para>
 /// Rings close implicitly. Do not repeat the first point at the end.

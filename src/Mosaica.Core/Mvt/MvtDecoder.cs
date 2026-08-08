@@ -13,10 +13,11 @@ namespace Mosaica.Core.Mvt;
 /// The result depends only on the input bytes and settings.
 /// </para>
 /// <para>
-/// <b>Strict about structure and command sequences.</b> If the wire format, the layer and feature
-/// structure, the geometry commands, or the ring winding and area break the specification, it throws
-/// and returns no partial result. It never skips ahead past invalid input.
-/// Explicit failure is preferred to a map that silently misses parts.
+/// Strictly validates the wire format, layer and feature structure,
+/// geometry commands, ring point counts, duplicate closing points and area.
+/// Errors throw without partial results. Winding is relative to the first ring
+/// of each feature, so consistently reversed winding is accepted.
+/// Explicit failure avoids silently omitting parts of the map.
 /// </para>
 /// <para>
 /// Geometric consistency checks are out of scope: self-intersection,

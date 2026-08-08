@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Encodings.Web;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
 using Mosaica.Rendering;
@@ -27,6 +28,7 @@ internal sealed class MapController : IAsyncDisposable
     private IReadOnlyList<TilePlacement> _placements = Array.Empty<TilePlacement>();
     private IMvtTileSource? _source;
     private CompiledStyle? _style;
+    private string? _sourceStyleDiagnostic;
     private TileLoadCoordinator<SkiaPreparedTile>? _coordinator;
     private TileSnapshotHandle<SkiaPreparedTile>? _currentHandle;
     private bool _attached;
@@ -95,6 +97,11 @@ internal sealed class MapController : IAsyncDisposable
     public CompiledStyle? Style
     {
         get { lock (_gate) return _style; }
+    }
+
+    internal string? SourceStyleDiagnostic
+    {
+        get { lock (_gate) return _sourceStyleDiagnostic; }
     }
 
     public TileSnapshotHandle<SkiaPreparedTile>? CurrentHandle
@@ -226,6 +233,7 @@ internal sealed class MapController : IAsyncDisposable
 
             checked { _epoch++; }
             _source = source;
+            UpdateSourceStyleDiagnosticLocked();
             _currentHandle = null;
             StopCoordinatorLocked();
 
@@ -261,6 +269,7 @@ internal sealed class MapController : IAsyncDisposable
 
             var oldStyle = _style;
             _style = style;
+            UpdateSourceStyleDiagnosticLocked();
 
             if (!_attached || _source is null || _coordinator is null)
             {
@@ -454,6 +463,55 @@ internal sealed class MapController : IAsyncDisposable
             style,
             _placements.Select(static placement => placement.Tile).Distinct().ToArray());
     }
+
+    private void UpdateSourceStyleDiagnosticLocked() =>
+        _sourceStyleDiagnostic = ComputeSourceStyleDiagnostic(_source, _style);
+
+    private static string? ComputeSourceStyleDiagnostic(
+        IMvtTileSource? source,
+        CompiledStyle? style)
+    {
+        if (source is null || style is null)
+        {
+            return null;
+        }
+
+        var sourceId = source.Descriptor.Id;
+        if (style.Layers.Any(layer =>
+                string.Equals(layer.SourceId, sourceId, StringComparison.Ordinal)))
+        {
+            return null;
+        }
+
+        var layerSourceIds = OrderedUniqueIds(style.Layers.Select(static layer => layer.SourceId));
+        var declaredSourceIds = OrderedUniqueIds(style.Sources.Select(static declaration => declaration.Id));
+        var layerPart = layerSourceIds.Count == 0
+            ? "The style has no layers."
+            : $"Layer source ids: {string.Join(", ", layerSourceIds.Select(Quote))}.";
+        var declaredPart = declaredSourceIds.Count == 0
+            ? "The style declares no sources."
+            : $"Declared source ids: {string.Join(", ", declaredSourceIds.Select(Quote))}.";
+
+        return $"Source {Quote(sourceId)} has no matching style layers. {layerPart} {declaredPart}";
+    }
+
+    private static List<string> OrderedUniqueIds(IEnumerable<string> source)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var ordered = new List<string>();
+        foreach (var id in source)
+        {
+            if (seen.Add(id))
+            {
+                ordered.Add(id);
+            }
+        }
+
+        return ordered;
+    }
+
+    private static string Quote(string id) =>
+        "\"" + JavaScriptEncoder.UnsafeRelaxedJsonEscaping.Encode(id) + "\"";
 
     private void SubmitEmptyLocked(CompiledStyle style)
     {

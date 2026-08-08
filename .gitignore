@@ -46,6 +46,9 @@ ScaffoldingReadMe.txt
 .claude/
 .codex/
 
+# Plans and decision records (kept outside the repository)
+docs/
+
 # Others
 ~$*
 *~

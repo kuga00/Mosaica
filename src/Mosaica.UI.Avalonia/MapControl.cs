@@ -19,6 +19,7 @@ public sealed class MapControl : Control
     private readonly CameraRefreshCoalescer _interactiveRefresh;
     private bool _cameraBatch;
     private bool _disposed;
+    private string? _sourceStyleDiagnostic;
     private bool _isPanning;
     private IPointer? _activePointer;
     private Point _previousPointer;
@@ -76,6 +77,11 @@ public sealed class MapControl : Control
     public static readonly StyledProperty<IMvtTileSource?> SourceProperty =
         AvaloniaProperty.Register<MapControl, IMvtTileSource?>(nameof(Source));
 
+    public static readonly DirectProperty<MapControl, string?> SourceStyleDiagnosticProperty =
+        AvaloniaProperty.RegisterDirect<MapControl, string?>(
+            nameof(SourceStyleDiagnostic),
+            static control => control.SourceStyleDiagnostic);
+
     public LngLat Center
     {
         get => GetValue(CenterProperty);
@@ -115,6 +121,8 @@ public sealed class MapControl : Control
             SetValue(SourceProperty, value);
         }
     }
+
+    public string? SourceStyleDiagnostic => _sourceStyleDiagnostic;
 
     public event EventHandler<MapCameraChangedEventArgs>? CameraChanged;
 
@@ -371,6 +379,7 @@ public sealed class MapControl : Control
         EnsureUiThread();
         _interactiveRefresh.CancelWithoutRefresh();
         _controller.SetStyle(args.GetNewValue<CompiledStyle?>());
+        UpdateSourceStyleDiagnostic();
         RequestInvalidate();
     }
 
@@ -399,8 +408,15 @@ public sealed class MapControl : Control
             _controller.SetSource(null);
         }
 
+        UpdateSourceStyleDiagnostic();
         RequestInvalidate();
     }
+
+    private void UpdateSourceStyleDiagnostic() =>
+        SetAndRaise(
+            SourceStyleDiagnosticProperty,
+            ref _sourceStyleDiagnostic,
+            _controller.SourceStyleDiagnostic);
 
     private void CommitCamera(bool refreshCoverage = true)
     {

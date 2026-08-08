@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- Stage 2 is the transport-free PMTiles container layer. -->
+  <!-- The transport-free PMTiles container and tile-source layer. -->
   <PropertyGroup>
     <IsPackable>false</IsPackable>
   </PropertyGroup>

@@ -12,16 +12,29 @@ internal static class PmTilesDecompressor
     internal static byte[] Decompress(
         ReadOnlySpan<byte> compressed,
         PmTilesCompression compression,
-        int maxOutputBytes)
+        int maxOutputBytes) =>
+        Decompress(compressed, compression, maxOutputBytes, MaxCompressedBytes);
+
+    internal static byte[] Decompress(
+        ReadOnlySpan<byte> compressed,
+        PmTilesCompression compression,
+        int maxOutputBytes,
+        int maxCompressedBytes)
     {
         if (maxOutputBytes <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(maxOutputBytes));
         }
 
-        if (compressed.Length > MaxCompressedBytes)
+        if (maxCompressedBytes <= 0 || maxCompressedBytes > MaxCompressedBytes)
         {
-            throw new PmTilesArchiveException("The compressed PMTiles section exceeds 8 MiB.");
+            throw new ArgumentOutOfRangeException(nameof(maxCompressedBytes));
+        }
+
+        if (compressed.Length > maxCompressedBytes)
+        {
+            throw new PmTilesArchiveException(
+                $"The compressed PMTiles section exceeds {maxCompressedBytes} bytes.");
         }
 
         if (compression == PmTilesCompression.None)

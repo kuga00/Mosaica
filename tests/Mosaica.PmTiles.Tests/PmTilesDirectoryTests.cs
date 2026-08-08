@@ -132,6 +132,30 @@ public sealed class PmTilesDirectoryTests
     }
 
     [Fact]
+    public void CustomVarintLimitAcceptsValuesThatFitWithinTheLimit()
+    {
+        var encoded128 = new byte[] { 0x80, 0x01 };
+        var encoded300 = new byte[] { 0xac, 0x02 };
+        var index128 = 0;
+        var index300 = 0;
+
+        Assert.Equal(128UL, Varint.Read(encoded128, ref index128, maxBytes: 2));
+        Assert.Equal(300UL, Varint.Read(encoded300, ref index300, maxBytes: 2));
+        Assert.Equal(encoded128.Length, index128);
+        Assert.Equal(encoded300.Length, index300);
+    }
+
+    [Fact]
+    public void CustomVarintLimitRejectsContinuationBeyondTheLimit()
+    {
+        var index = 0;
+        var exception = Assert.Throws<PmTilesArchiveException>(() =>
+            Varint.Read(new byte[] { 0x80, 0x80, 0x01 }, ref index, maxBytes: 2));
+
+        Assert.Contains("exceeds 2 bytes", exception.Message);
+    }
+
+    [Fact]
     public void TenByteVarintOverflowIsRejected()
     {
         var source = Enumerable.Repeat((byte)0xff, 9).Append((byte)0x02).ToArray();

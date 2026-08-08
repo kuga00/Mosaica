@@ -4,11 +4,19 @@ internal static class Varint
 {
     internal const int MaxBytes = 10;
 
-    internal static ulong Read(ReadOnlySpan<byte> source, ref int index)
+    internal static ulong Read(ReadOnlySpan<byte> source, ref int index) =>
+        Read(source, ref index, MaxBytes);
+
+    internal static ulong Read(ReadOnlySpan<byte> source, ref int index, int maxBytes)
     {
+        if (maxBytes < 1 || maxBytes > MaxBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxBytes));
+        }
+
         var value = 0UL;
 
-        for (var byteIndex = 0; byteIndex < MaxBytes; byteIndex++)
+        for (var byteIndex = 0; byteIndex < maxBytes; byteIndex++)
         {
             if ((uint)index >= (uint)source.Length)
             {
@@ -31,7 +39,8 @@ internal static class Varint
             }
         }
 
-        throw new PmTilesArchiveException("The directory varint exceeds 10 bytes.");
+        throw new PmTilesArchiveException(
+            $"The directory varint exceeds {maxBytes} bytes.");
     }
 
     internal static void Write(ulong value, List<byte> destination)

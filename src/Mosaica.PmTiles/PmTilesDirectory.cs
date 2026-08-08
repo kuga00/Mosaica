@@ -25,16 +25,32 @@ public sealed class PmTilesDirectory
 
     /// <summary>Decodes an uncompressed PMTiles directory blob.</summary>
     /// <exception cref="PmTilesArchiveException">The directory is malformed.</exception>
-    public static PmTilesDirectory Parse(ReadOnlySpan<byte> source)
+    public static PmTilesDirectory Parse(ReadOnlySpan<byte> source) =>
+        Parse(source, MaxEntryCount, Varint.MaxBytes);
+
+    internal static PmTilesDirectory Parse(
+        ReadOnlySpan<byte> source,
+        int maxEntryCount,
+        int maxVarintBytes)
     {
+        if (maxEntryCount < 1 || maxEntryCount > MaxEntryCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxEntryCount));
+        }
+
+        if (maxVarintBytes < 1 || maxVarintBytes > Varint.MaxBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxVarintBytes));
+        }
+
         var index = 0;
-        var countValue = Varint.Read(source, ref index);
+        var countValue = Varint.Read(source, ref index, maxVarintBytes);
         if (countValue == 0)
         {
             throw new PmTilesArchiveException("A PMTiles directory must contain an entry.");
         }
 
-        if (countValue > MaxEntryCount)
+        if (countValue > (ulong)maxEntryCount)
         {
             throw new PmTilesArchiveException("The PMTiles directory exceeds the entry limit.");
         }
@@ -48,7 +64,7 @@ public sealed class PmTilesDirectory
         var previousTileId = -1L;
         for (var i = 0; i < count; i++)
         {
-            var delta = ToLong(Varint.Read(source, ref index), "tile id delta");
+            var delta = ToLong(Varint.Read(source, ref index, maxVarintBytes), "tile id delta");
             long tileId;
             try
             {
@@ -70,12 +86,12 @@ public sealed class PmTilesDirectory
 
         for (var i = 0; i < count; i++)
         {
-            runLengths[i] = ToLong(Varint.Read(source, ref index), "run length");
+            runLengths[i] = ToLong(Varint.Read(source, ref index, maxVarintBytes), "run length");
         }
 
         for (var i = 0; i < count; i++)
         {
-            lengths[i] = ToLong(Varint.Read(source, ref index), "entry length");
+            lengths[i] = ToLong(Varint.Read(source, ref index, maxVarintBytes), "entry length");
             if (lengths[i] <= 0)
             {
                 throw new PmTilesArchiveException(
@@ -85,7 +101,7 @@ public sealed class PmTilesDirectory
 
         for (var i = 0; i < count; i++)
         {
-            var encoded = Varint.Read(source, ref index);
+            var encoded = Varint.Read(source, ref index, maxVarintBytes);
             try
             {
                 if (i > 0 && encoded == 0)

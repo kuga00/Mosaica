@@ -58,15 +58,19 @@ public static class StyleCompiler
 
         var sourcesElement = Required(properties, "sources", "$");
         var layersElement = Required(properties, "layers", "$");
-        var sources = ParseSources(sourcesElement);
-        var layers = ParseLayers(layersElement, sources);
+        var diagnostics = new List<StyleDiagnostic>();
+        var sources = ParseSources(sourcesElement, diagnostics);
+        var layers = ParseLayers(layersElement, sources, diagnostics);
 
         return new CompiledStyle(
             ReadOnly(sources),
-            ReadOnly(layers));
+            ReadOnly(layers),
+            ReadOnly(diagnostics));
     }
 
-    private static List<StyleSourceDeclaration> ParseSources(JsonElement element)
+    private static List<StyleSourceDeclaration> ParseSources(
+        JsonElement element,
+        List<StyleDiagnostic> diagnostics)
     {
         RequireKind(element, JsonValueKind.Object, "sources");
         var declarations = new List<StyleSourceDeclaration>();
@@ -85,13 +89,17 @@ public static class StyleCompiler
                 throw Error(StyleErrorCode.InvalidValue, path, "Source id must not be blank.");
             }
 
-            declarations.Add(ParseSource(property.Name, property.Value, path));
+            declarations.Add(ParseSource(property.Name, property.Value, path, diagnostics));
         }
 
         return declarations;
     }
 
-    private static StyleSourceDeclaration ParseSource(string id, JsonElement element, string path)
+    private static StyleSourceDeclaration ParseSource(
+        string id,
+        JsonElement element,
+        string path,
+        List<StyleDiagnostic> diagnostics)
     {
         RequireKind(element, JsonValueKind.Object, path);
         var properties = ReadObject(element, path);
@@ -204,7 +212,8 @@ public static class StyleCompiler
 
     private static List<CompiledLayer> ParseLayers(
         JsonElement element,
-        IReadOnlyCollection<StyleSourceDeclaration> sources)
+        IReadOnlyCollection<StyleSourceDeclaration> sources,
+        List<StyleDiagnostic> diagnostics)
     {
         RequireKind(element, JsonValueKind.Array, "layers");
         var layers = new List<CompiledLayer>();
@@ -215,18 +224,24 @@ public static class StyleCompiler
         foreach (var layerElement in element.EnumerateArray())
         {
             var path = $"layers[{index}]";
-            layers.Add(ParseLayer(layerElement, path, ids, sourceIds));
+            var layer = ParseLayer(layerElement, path, ids, sourceIds, diagnostics);
+            if (layer is not null)
+            {
+                layers.Add(layer);
+            }
+
             index++;
         }
 
         return layers;
     }
 
-    private static CompiledLayer ParseLayer(
+    private static CompiledLayer? ParseLayer(
         JsonElement element,
         string path,
         HashSet<string> ids,
-        HashSet<string> sourceIds)
+        HashSet<string> sourceIds,
+        List<StyleDiagnostic> diagnostics)
     {
         RequireKind(element, JsonValueKind.Object, path);
         var properties = ReadObject(element, path);
@@ -252,7 +267,13 @@ public static class StyleCompiler
         var sourceId = RequiredNonBlankString(properties, "source", path);
         if (!sourceIds.Contains(sourceId))
         {
-            throw Error(StyleErrorCode.UndefinedSource, $"{path}.source", $"Source '{sourceId}' is not defined.");
+            diagnostics.Add(new StyleDiagnostic(
+                StyleErrorCode.UndefinedSource,
+                $"{path}.source",
+                $"Source '{sourceId}' is not defined.",
+                RecoveryScope.Layer,
+                DiagnosticDisposition.SkipLayer));
+            return null;
         }
 
         var sourceLayer = RequiredNonBlankString(properties, "source-layer", path);

@@ -215,11 +215,13 @@ public sealed class CompiledStyle
 
     internal CompiledStyle(
         IReadOnlyList<StyleSourceDeclaration> sources,
-        IReadOnlyList<CompiledLayer> layers)
+        IReadOnlyList<CompiledLayer> layers,
+        IReadOnlyList<StyleDiagnostic> diagnostics)
     {
         Revision = Interlocked.Increment(ref _nextRevision);
         Sources = sources;
         Layers = layers;
+        Diagnostics = diagnostics;
     }
 
     /// <summary>
@@ -229,6 +231,7 @@ public sealed class CompiledStyle
 
     public IReadOnlyList<StyleSourceDeclaration> Sources { get; }
     public IReadOnlyList<CompiledLayer> Layers { get; }
+    public IReadOnlyList<StyleDiagnostic> Diagnostics { get; }
 
     public IReadOnlyList<CompiledLayer> GetLayersFor(
         string sourceId,

@@ -344,17 +344,128 @@ public class StyleCompilerTests
     }
 
     [Fact]
-    public void UndefinedSource_HasExactPropertyPathAndCode()
+    public void Undefined_source_is_skipped_with_layer_diagnostic()
     {
         var json = StyleTestData.Minimal.Replace(
             @"""source"": ""source""",
             @"""source"": ""missing""",
             StringComparison.Ordinal);
 
+        var style = StyleCompiler.Compile(json);
+
+        Assert.Empty(style.Layers);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Equal(StyleErrorCode.UndefinedSource, diagnostic.Code);
+        Assert.Equal("layers[0].source", diagnostic.JsonPath);
+        Assert.False(string.IsNullOrWhiteSpace(diagnostic.Message));
+        Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
+    }
+
+    [Fact]
+    public void Diagnostics_preserve_document_order_deterministically()
+    {
+        var json = """
+            {
+              "version":8,
+              "sources":{"s":{"type":"vector","url":"x"}},
+              "layers":[
+                {"id":"zero","type":"fill","source":"s","source-layer":"x"},
+                {"id":"one","type":"fill","source":"missing-one","source-layer":"x"},
+                {"id":"two","type":"fill","source":"s","source-layer":"x"},
+                {"id":"three","type":"fill","source":"s","source-layer":"x"},
+                {"id":"four","type":"fill","source":"missing-four","source-layer":"x"},
+                {"id":"five","type":"fill","source":"s","source-layer":"x"},
+                {"id":"six","type":"fill","source":"s","source-layer":"x"},
+                {"id":"seven","type":"fill","source":"missing-seven","source-layer":"x"}
+              ]
+            }
+            """;
+
+        var first = StyleCompiler.Compile(json);
+        var second = StyleCompiler.Compile(json);
+
+        Assert.Equal(
+            ["layers[1].source", "layers[4].source", "layers[7].source"],
+            first.Diagnostics.Select(diagnostic => diagnostic.JsonPath));
+        Assert.Equal(
+            ["zero", "two", "three", "five", "six"],
+            first.Layers.Select(layer => layer.Id));
+        Assert.Equal(
+            ["zero", "two", "three", "five", "six"],
+            second.Layers.Select(layer => layer.Id));
+        Assert.Equal(Project(first.Diagnostics), Project(second.Diagnostics));
+
+        static (StyleErrorCode, string, string, RecoveryScope, DiagnosticDisposition)[] Project(
+            IEnumerable<StyleDiagnostic> diagnostics) =>
+            diagnostics
+                .Select(diagnostic => (
+                    diagnostic.Code,
+                    diagnostic.JsonPath,
+                    diagnostic.Message,
+                    diagnostic.Scope,
+                    diagnostic.Disposition))
+                .ToArray();
+    }
+
+    [Fact]
+    public void Valid_style_has_empty_diagnostics()
+    {
+        var diagnostics = StyleCompiler.Compile(StyleTestData.Minimal).Diagnostics;
+
+        Assert.NotNull(diagnostics);
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
+    public void Diagnostics_are_exposed_as_read_only_list()
+    {
+        var property = typeof(CompiledStyle).GetProperty(nameof(CompiledStyle.Diagnostics));
+        var diagnostics = StyleCompiler.Compile(StyleTestData.Minimal).Diagnostics;
+
+        Assert.NotNull(property);
+        Assert.Equal(typeof(IReadOnlyList<StyleDiagnostic>), property.PropertyType);
+        AssertReadOnly(diagnostics);
+    }
+
+    [Fact]
+    public void Unconverted_failures_remain_fatal_in_s1a()
+    {
+        AssertFailure("{\"version\":", StyleErrorCode.Syntax);
+        AssertFailure("""{"sources":{},"layers":[]}""", StyleErrorCode.MissingRequiredProperty);
+        AssertFailure("""{"version":8,"layers":[]}""", StyleErrorCode.MissingRequiredProperty);
+        AssertFailure("""{"version":8,"sources":{}}""", StyleErrorCode.MissingRequiredProperty);
+        AssertFailure(
+            """{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source-layer":"x"}]}""",
+            StyleErrorCode.MissingRequiredProperty);
+        AssertFailure(
+            """{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s"}]}""",
+            StyleErrorCode.MissingRequiredProperty);
+
+        static void AssertFailure(string json, StyleErrorCode code) =>
+            Assert.Equal(
+                code,
+                Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json)).Code);
+    }
+
+    [Fact]
+    public void Skipped_layer_id_remains_reserved()
+    {
+        var json = """
+            {
+              "version":8,
+              "sources":{"s":{"type":"vector","url":"x"}},
+              "layers":[
+                {"id":"dup","type":"fill","source":"missing","source-layer":"x"},
+                {"id":"dup","type":"fill","source":"s","source-layer":"x"}
+              ]
+            }
+            """;
+
         var exception = Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
 
-        Assert.Equal(StyleErrorCode.UndefinedSource, exception.Code);
-        Assert.Equal("layers[0].source", exception.JsonPath);
+        Assert.Equal(StyleErrorCode.DuplicateProperty, exception.Code);
+        Assert.Equal("layers[1].id", exception.JsonPath);
     }
 
     [Theory]
@@ -371,16 +482,8 @@ public class StyleCompilerTests
     }
 
     [Fact]
-    public void UndefinedSourceAndDuplicateLayerId_AreRejected()
+    public void Duplicate_layer_id_is_fatal()
     {
-        var undefined = StyleTestData.Minimal.Replace(
-            @"""source"": ""source""",
-            @"""source"": ""missing""",
-            StringComparison.Ordinal);
-        Assert.Equal(
-            StyleErrorCode.UndefinedSource,
-            Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(undefined)).Code);
-
         var duplicate = """
             {
               "version":8,
@@ -391,7 +494,10 @@ public class StyleCompilerTests
               ]
             }
             """;
-        Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(duplicate));
+        var exception = Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(duplicate));
+
+        Assert.Equal(StyleErrorCode.DuplicateProperty, exception.Code);
+        Assert.Equal("layers[1].id", exception.JsonPath);
     }
 
     [Theory]

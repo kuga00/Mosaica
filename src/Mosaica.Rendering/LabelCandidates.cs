@@ -1,0 +1,442 @@
+using Mosaica.Core;
+
+namespace Mosaica.Rendering;
+
+internal enum LabelRole
+{
+    Text = 0,
+    Icon = 1,
+}
+
+internal readonly record struct StableSourceLayerIdentity(
+    string SourceId,
+    string StyleLayerId) : IComparable<StableSourceLayerIdentity>
+{
+    public int CompareTo(StableSourceLayerIdentity other)
+    {
+        var result = StringComparer.Ordinal.Compare(SourceId, other.SourceId);
+        return result != 0
+            ? result
+            : StringComparer.Ordinal.Compare(StyleLayerId, other.StyleLayerId);
+    }
+}
+
+internal readonly record struct StableGroupOrderKey(
+    StableSourceLayerIdentity SourceLayerIdentity,
+    TilePlacement TilePlacement,
+    long FeatureStableOrdinal,
+    int LabelInstanceOrdinal) : IComparable<StableGroupOrderKey>
+{
+    internal StableGroupOrderKey(
+        string sourceId,
+        string styleLayerId,
+        TilePlacement tilePlacement,
+        long featureStableOrdinal,
+        int labelInstanceOrdinal)
+        : this(
+            new StableSourceLayerIdentity(sourceId, styleLayerId),
+            tilePlacement,
+            featureStableOrdinal,
+            labelInstanceOrdinal)
+    {
+    }
+
+    public int CompareTo(StableGroupOrderKey other)
+    {
+        var result = SourceLayerIdentity.CompareTo(other.SourceLayerIdentity);
+        if (result != 0)
+        {
+            return result;
+        }
+
+        result = TilePlacement.Tile.Z.CompareTo(other.TilePlacement.Tile.Z);
+        if (result != 0)
+        {
+            return result;
+        }
+
+        result = TilePlacement.Tile.X.CompareTo(other.TilePlacement.Tile.X);
+        if (result != 0)
+        {
+            return result;
+        }
+
+        result = TilePlacement.Tile.Y.CompareTo(other.TilePlacement.Tile.Y);
+        if (result != 0)
+        {
+            return result;
+        }
+
+        result = TilePlacement.Wrap.CompareTo(other.TilePlacement.Wrap);
+        if (result != 0)
+        {
+            return result;
+        }
+
+        result = FeatureStableOrdinal.CompareTo(other.FeatureStableOrdinal);
+        return result != 0
+            ? result
+            : LabelInstanceOrdinal.CompareTo(other.LabelInstanceOrdinal);
+    }
+}
+
+internal readonly struct CollisionBounds : IEquatable<CollisionBounds>
+{
+    internal CollisionBounds(double left, double top, double right, double bottom)
+    {
+        if (!double.IsFinite(left)
+            || !double.IsFinite(top)
+            || !double.IsFinite(right)
+            || !double.IsFinite(bottom))
+        {
+            throw new ArgumentOutOfRangeException(nameof(left), "Collision bounds must be finite.");
+        }
+
+        Left = Math.Min(left, right);
+        Top = Math.Min(top, bottom);
+        Right = Math.Max(left, right);
+        Bottom = Math.Max(top, bottom);
+    }
+
+    internal double Left { get; }
+    internal double Top { get; }
+    internal double Right { get; }
+    internal double Bottom { get; }
+
+    private bool IsEmpty => Left == Right || Top == Bottom;
+
+    internal bool Intersects(CollisionBounds other) =>
+        !IsEmpty
+        && !other.IsEmpty
+        && Left < other.Right
+        && other.Left < Right
+        && Top < other.Bottom
+        && other.Top < Bottom;
+
+    public bool Equals(CollisionBounds other) =>
+        Left == other.Left
+        && Top == other.Top
+        && Right == other.Right
+        && Bottom == other.Bottom;
+
+    public override bool Equals(object? obj) => obj is CollisionBounds other && Equals(other);
+
+    public override int GetHashCode() => HashCode.Combine(Left, Top, Right, Bottom);
+
+    public static bool operator ==(CollisionBounds left, CollisionBounds right) => left.Equals(right);
+
+    public static bool operator !=(CollisionBounds left, CollisionBounds right) => !left.Equals(right);
+}
+
+internal readonly record struct FrameLabelCandidate(
+    string GroupId,
+    int VariantId,
+    LabelRole Role,
+    WorldXY AnchorWorld,
+    ScreenPoint ScreenAnchor,
+    CollisionBounds CollisionBounds,
+    double? SortKey,
+    int LayerIndex,
+    StableGroupOrderKey StableGroupOrderKey,
+    bool Optional = false,
+    bool AllowOverlap = false,
+    bool IgnorePlacement = false);
+
+internal readonly record struct ResolvedLabelPlacement(
+    FrameLabelCandidate Candidate,
+    ScreenPoint ScreenPosition);
+
+internal sealed class LabelCollisionIndex
+{
+    private readonly List<CollisionBounds> _occupied = [];
+
+    internal LabelCollisionIndex(IEnumerable<CollisionBounds>? initial = null)
+    {
+        if (initial is not null)
+        {
+            _occupied.AddRange(initial);
+        }
+    }
+
+    internal int Count => _occupied.Count;
+
+    internal IReadOnlyList<CollisionBounds> Occupied => _occupied.AsReadOnly();
+
+    internal bool IsPlaceable(CollisionBounds bounds)
+    {
+        foreach (var occupied in _occupied)
+        {
+            if (occupied.Intersects(bounds))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    internal void Insert(CollisionBounds bounds) => _occupied.Add(bounds);
+}
+
+internal static class LabelCandidateResolver
+{
+    internal static IReadOnlyList<ResolvedLabelPlacement> Resolve(
+        IReadOnlyList<FrameLabelCandidate> candidates,
+        LabelCollisionIndex collisionIndex)
+    {
+        ArgumentNullException.ThrowIfNull(candidates);
+        ArgumentNullException.ThrowIfNull(collisionIndex);
+
+        Validate(candidates);
+        var groups = Group(candidates)
+            .OrderBy(group => group, CandidateGroupComparer.Instance)
+            .ToArray();
+        var resolved = new List<ResolvedLabelPlacement>(candidates.Count);
+
+        foreach (var group in groups)
+        {
+            var selected = SelectVariant(group, collisionIndex);
+            if (selected is null)
+            {
+                continue;
+            }
+
+            foreach (var candidate in selected.Survivors.OrderBy(candidate => candidate.Role))
+            {
+                resolved.Add(new ResolvedLabelPlacement(candidate, candidate.ScreenAnchor));
+                if (!candidate.IgnorePlacement)
+                {
+                    collisionIndex.Insert(candidate.CollisionBounds);
+                }
+            }
+        }
+
+        return resolved.AsReadOnly();
+    }
+
+    private static void Validate(IReadOnlyList<FrameLabelCandidate> candidates)
+    {
+        var seenCandidates = new HashSet<(string GroupId, int VariantId, LabelRole Role)>();
+        var groups = new Dictionary<string, List<FrameLabelCandidate>>(StringComparer.Ordinal);
+        var stableKeys = new Dictionary<StableGroupOrderKey, string>();
+
+        foreach (var candidate in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(candidate.GroupId))
+            {
+                throw new ArgumentException("GroupId must not be empty.", nameof(candidates));
+            }
+
+            if (candidate.VariantId < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(candidates), "VariantId must not be negative.");
+            }
+
+            if (!Enum.IsDefined(candidate.Role))
+            {
+                throw new ArgumentOutOfRangeException(nameof(candidates), "Role is not supported.");
+            }
+
+            if (candidate.SortKey is { } sortKey && !double.IsFinite(sortKey))
+            {
+                throw new ArgumentOutOfRangeException(nameof(candidates), "SortKey must be finite.");
+            }
+
+            if (!seenCandidates.Add((candidate.GroupId, candidate.VariantId, candidate.Role)))
+            {
+                throw new ArgumentException(
+                    "A group cannot contain duplicate (GroupId, VariantId, Role) candidates.",
+                    nameof(candidates));
+            }
+
+            if (stableKeys.TryGetValue(candidate.StableGroupOrderKey, out var existingGroup)
+                && !string.Equals(existingGroup, candidate.GroupId, StringComparison.Ordinal))
+            {
+                throw new ArgumentException(
+                    "StableGroupOrderKey must be unique across groups.",
+                    nameof(candidates));
+            }
+
+            stableKeys[candidate.StableGroupOrderKey] = candidate.GroupId;
+            if (!groups.TryGetValue(candidate.GroupId, out var group))
+            {
+                group = [];
+                groups.Add(candidate.GroupId, group);
+            }
+
+            group.Add(candidate);
+        }
+
+        foreach (var group in groups.Values)
+        {
+            ValidateGroup(group, candidates);
+        }
+    }
+
+    private static void ValidateGroup(
+        IReadOnlyList<FrameLabelCandidate> group,
+        IReadOnlyList<FrameLabelCandidate> allCandidates)
+    {
+        var first = group[0];
+        foreach (var candidate in group)
+        {
+            if (candidate.LayerIndex != first.LayerIndex
+                || candidate.StableGroupOrderKey != first.StableGroupOrderKey
+                || candidate.SortKey != first.SortKey)
+            {
+                throw new ArgumentException(
+                    "LayerIndex, SortKey, and StableGroupOrderKey must be group-level values.",
+                    nameof(allCandidates));
+            }
+        }
+
+        var roleSets = group
+            .GroupBy(candidate => candidate.VariantId)
+            .Select(variant => variant.Select(candidate => candidate.Role).ToHashSet())
+            .ToArray();
+        var expectedRoles = roleSets[0];
+        if (roleSets.Any(roles => !roles.SetEquals(expectedRoles)))
+        {
+            throw new ArgumentException(
+                "Every variant in a group must contain the same role set.",
+                nameof(allCandidates));
+        }
+
+        foreach (var role in expectedRoles)
+        {
+            var firstRole = group.First(candidate => candidate.Role == role);
+            if (group.Any(candidate => candidate.Role == role
+                && (candidate.Optional != firstRole.Optional
+                    || candidate.AllowOverlap != firstRole.AllowOverlap
+                    || candidate.IgnorePlacement != firstRole.IgnorePlacement)))
+            {
+                throw new ArgumentException(
+                    "Optional, AllowOverlap, and IgnorePlacement must be consistent for a role across variants.",
+                    nameof(allCandidates));
+            }
+        }
+    }
+
+    private static IEnumerable<CandidateGroup> Group(IReadOnlyList<FrameLabelCandidate> candidates) =>
+        candidates
+            .GroupBy(candidate => candidate.GroupId, StringComparer.Ordinal)
+            .Select(group => new CandidateGroup(
+                group.Key,
+                group
+                    .GroupBy(candidate => candidate.VariantId)
+                    .OrderBy(variant => variant.Key)
+                    .Select(variant => new CandidateVariant(
+                        variant.Key,
+                        variant.OrderBy(candidate => candidate.Role).ToArray()))
+                    .ToArray(),
+                group.First()));
+
+    private static CandidateVariantSelection? SelectVariant(
+        CandidateGroup group,
+        LabelCollisionIndex collisionIndex)
+    {
+        var evaluations = group.Variants
+            .Select(variant => EvaluateVariant(variant, collisionIndex))
+            .ToArray();
+
+        var complete = evaluations.FirstOrDefault(evaluation => evaluation.IsComplete);
+        if (complete is not null)
+        {
+            return complete;
+        }
+
+        return evaluations.FirstOrDefault(evaluation => evaluation.IsValidPartial);
+    }
+
+    private static CandidateVariantSelection EvaluateVariant(
+        CandidateVariant variant,
+        LabelCollisionIndex collisionIndex)
+    {
+        var survivors = new List<FrameLabelCandidate>(variant.Candidates.Count);
+        var requiredFailure = false;
+        foreach (var candidate in variant.Candidates)
+        {
+            var placeable = candidate.AllowOverlap
+                || collisionIndex.IsPlaceable(candidate.CollisionBounds);
+            if (placeable)
+            {
+                survivors.Add(candidate);
+            }
+            else if (!candidate.Optional)
+            {
+                requiredFailure = true;
+            }
+        }
+
+        return new CandidateVariantSelection(
+            variant.VariantId,
+            survivors,
+            survivors.Count == variant.Candidates.Count,
+            !requiredFailure && survivors.Count > 0);
+    }
+
+    private sealed record CandidateGroup(
+        string GroupId,
+        IReadOnlyList<CandidateVariant> Variants,
+        FrameLabelCandidate Representative);
+
+    private sealed record CandidateVariant(
+        int VariantId,
+        IReadOnlyList<FrameLabelCandidate> Candidates);
+
+    private sealed record CandidateVariantSelection(
+        int VariantId,
+        IReadOnlyList<FrameLabelCandidate> Survivors,
+        bool IsComplete,
+        bool IsValidPartial);
+
+    private sealed class CandidateGroupComparer : IComparer<CandidateGroup>
+    {
+        internal static CandidateGroupComparer Instance { get; } = new();
+
+        public int Compare(CandidateGroup? x, CandidateGroup? y)
+        {
+            if (ReferenceEquals(x, y))
+            {
+                return 0;
+            }
+
+            if (x is null)
+            {
+                return -1;
+            }
+
+            if (y is null)
+            {
+                return 1;
+            }
+
+            var result = y.Representative.LayerIndex.CompareTo(x.Representative.LayerIndex);
+            if (result != 0)
+            {
+                return result;
+            }
+
+            result = CompareSortKey(x.Representative.SortKey, y.Representative.SortKey);
+            if (result != 0)
+            {
+                return result;
+            }
+
+            result = x.Representative.StableGroupOrderKey.CompareTo(y.Representative.StableGroupOrderKey);
+            return result != 0
+                ? result
+                : StringComparer.Ordinal.Compare(x.GroupId, y.GroupId);
+        }
+
+        private static int CompareSortKey(double? x, double? y)
+        {
+            if (x.HasValue != y.HasValue)
+            {
+                return x.HasValue ? -1 : 1;
+            }
+
+            return x.HasValue ? x.Value.CompareTo(y!.Value) : 0;
+        }
+    }
+}

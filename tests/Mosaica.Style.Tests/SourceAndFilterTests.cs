@@ -215,32 +215,33 @@ public class SourceAndFilterTests
     }
 
     [Theory]
-    [InlineData("""["==",["get","x"],5]""")]
-    [InlineData("""["==","x","y"]""")]
     [InlineData("""["==",["get","x"],["get","y"]]""")]
     [InlineData("""["==",["geometry-type"],true]""")]
     [InlineData("""["==","x"]""")]
     [InlineData("""["!",true,false]""")]
     [InlineData("""["get"]""")]
     [InlineData("""["!",["get","x"]]""")]
-    [InlineData("""["==","rdCtg","trunk"]""")]
-    [InlineData("""["!has","x"]""")]
     [InlineData("""["literal",["x"]]""")]
-    [InlineData("""["<",["get","x"],5]""")]
-    public void UnsupportedOrMalformedFilters_AreRejected(string expression)
+    public void UnsupportedOrMalformedFilters_AreDiagnosed(string expression)
     {
-        Assert.Throws<StyleCompileException>(() => CompileFilter(expression));
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(",\"filter\":" + expression));
+
+        Assert.Empty(style.Layers);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
     }
 
     [Theory]
     [InlineData("""["interpolate",["linear"],["zoom"],0,false,10,true]""")]
     [InlineData("""["feature-state","selected"]""")]
     [InlineData("""["all",["==",["get","x"],"y"],["zoom"]]""")]
-    public void CameraStateAndCompositeFilters_AreRecognizedAndRejected(string expression)
+    public void CameraStateAndCompositeFilters_AreRecognizedAndDiagnosed(string expression)
     {
-        Assert.Equal(
-            StyleErrorCode.Unsupported,
-            Assert.Throws<StyleCompileException>(() => CompileFilter(expression)).Code);
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(",\"filter\":" + expression));
+
+        Assert.Empty(style.Layers);
+        Assert.Equal(StyleErrorCode.Unsupported, Assert.Single(style.Diagnostics).Code);
     }
 
     private static (CompiledFilter filter, bool result) Filter(

@@ -462,11 +462,29 @@ public static class StyleCompiler
 
         var visible = true;
         var skipLayer = false;
+        var filter = CompiledFilter.AlwaysTrue;
         ParsedFillPaint? fillPaint = null;
         ParsedLinePaint? linePaint = null;
         foreach (var property in element.EnumerateObject())
         {
-            if (property.Name == "layout")
+            if (property.Name == "filter")
+            {
+                try
+                {
+                    filter = new CompiledFilter(ParseFilter(property.Value, $"{path}.filter"));
+                }
+                catch (StyleCompileException exception)
+                {
+                    diagnostics.Add(new StyleDiagnostic(
+                        exception.Code,
+                        exception.JsonPath,
+                        exception.Message,
+                        RecoveryScope.Layer,
+                        DiagnosticDisposition.SkipLayer));
+                    skipLayer = true;
+                }
+            }
+            else if (property.Name == "layout")
             {
                 visible = ParseVisibility(property.Value, $"{path}.layout", diagnostics, ref skipLayer);
             }
@@ -487,10 +505,6 @@ public static class StyleCompiler
         {
             return null;
         }
-
-        var filter = properties.TryGetValue("filter", out var filterElement)
-            ? new CompiledFilter(ParseFilter(filterElement, $"{path}.filter"))
-            : CompiledFilter.AlwaysTrue;
 
         if (type == StyleLayerType.Fill)
         {
@@ -1331,12 +1345,18 @@ public static class StyleCompiler
         {
             "all" => ParseAggregate(true, items, path),
             "any" => ParseAggregate(false, items, path),
+            "none" => new NotFilterNode(ParseAggregate(false, items, path)),
             "!" => ParseNot(items, path),
             "has" => ParseHas(items, path),
-            "==" => ParseComparison(items, path, false),
-            "!=" => ParseComparison(items, path, true),
-            "<" or "<=" or ">" or ">=" or "literal" or "!has"
-                => throw Error(StyleErrorCode.Unsupported, path, $"Filter operator '{operation}' is unsupported."),
+            "!has" => new NotFilterNode(ParseHas(items, path)),
+            "==" => ParseComparison(items, path, ComparisonOperator.Equal),
+            "!=" => ParseComparison(items, path, ComparisonOperator.NotEqual),
+            "<" => ParseComparison(items, path, ComparisonOperator.Less),
+            "<=" => ParseComparison(items, path, ComparisonOperator.LessOrEqual),
+            ">" => ParseComparison(items, path, ComparisonOperator.Greater),
+            ">=" => ParseComparison(items, path, ComparisonOperator.GreaterOrEqual),
+            "in" => ParseMembership(items, path, false),
+            "!in" => ParseMembership(items, path, true),
             "interpolate" or "step" or "case" or "match"
                 or "feature-state" or "global-state" or "zoom"
                 => ThrowUnsupportedFilterExpression(element, path),
@@ -1373,34 +1393,150 @@ public static class StyleCompiler
             throw Error(StyleErrorCode.InvalidValue, $"{path}[1]", "has requires a property-name string.");
         }
 
-        return new HasFilterNode(items[1].GetString()!);
-    }
-
-    private static FilterNode ParseComparison(JsonElement[] items, string path, bool notEqual)
-    {
-        RequireArity(items, 3, path);
-        var leftData = TryParseComparableData(items[1], $"{path}[1]", out var leftKind, out var leftName);
-        var rightData = TryParseComparableData(items[2], $"{path}[2]", out var rightKind, out var rightName);
-        var leftLiteral = TryParseLiteral(items[1], $"{path}[1]", out var leftValue);
-        var rightLiteral = TryParseLiteral(items[2], $"{path}[2]", out var rightValue);
-
-        if (leftData == rightData || leftLiteral == rightLiteral)
+        var propertyName = items[1].GetString()!;
+        if (string.Equals(propertyName, "$id", StringComparison.Ordinal))
         {
-            throw Error(
-                StyleErrorCode.Unsupported,
-                path,
-                "Comparison must contain exactly one data expression and one string or boolean literal.");
+            throw Error(StyleErrorCode.Unsupported, $"{path}[1]", "$id filters are unsupported.");
         }
 
-        var dataKind = leftData ? leftKind : rightKind;
-        var propertyName = leftData ? leftName : rightName;
-        var literal = leftLiteral ? leftValue : rightValue;
+        return new HasFilterNode(propertyName);
+    }
+
+    private static FilterNode ParseComparison(
+        JsonElement[] items,
+        string path,
+        ComparisonOperator operation)
+    {
+        RequireArity(items, 3, path);
+        var leftIsArray = items[1].ValueKind == JsonValueKind.Array;
+        var rightIsArray = items[2].ValueKind == JsonValueKind.Array;
+        ComparableDataKind dataKind;
+        string? propertyName;
+        ComparableLiteral literal;
+        var dataOnRight = false;
+
+        if (leftIsArray || rightIsArray)
+        {
+            if (leftIsArray && rightIsArray)
+            {
+                throw Error(
+                    StyleErrorCode.Unsupported,
+                    $"{path}[2]",
+                    "Comparison literal must not be a data expression.");
+            }
+
+            var dataIndex = leftIsArray ? 1 : 2;
+            var literalIndex = leftIsArray ? 2 : 1;
+            dataOnRight = dataIndex == 2;
+            if (!TryParseComparableData(
+                    items[dataIndex],
+                    $"{path}[{dataIndex}]",
+                    out dataKind,
+                    out propertyName))
+            {
+                throw Error(StyleErrorCode.Unsupported, path, "Comparison must contain one data expression and one literal.");
+            }
+
+            if (!TryParseLiteral(items[literalIndex], $"{path}[{literalIndex}]", out literal))
+            {
+                throw Error(StyleErrorCode.InvalidValue, $"{path}[{literalIndex}]", "Comparison literal is invalid.");
+            }
+        }
+        else
+        {
+            var leftString = items[1].ValueKind == JsonValueKind.String;
+            var rightString = items[2].ValueKind == JsonValueKind.String;
+            var dataIndex = leftString && rightString
+                ? 1
+                : leftString ? 1 : rightString ? 2 : -1;
+            if (leftString && rightString
+                && string.Equals(items[2].GetString(), "$type", StringComparison.Ordinal)
+                && !string.Equals(items[1].GetString(), "$type", StringComparison.Ordinal))
+            {
+                dataIndex = 2;
+            }
+
+            if (dataIndex < 0
+                || !TryParseComparableData(
+                    items[dataIndex],
+                    $"{path}[{dataIndex}]",
+                    out dataKind,
+                    out propertyName))
+            {
+                throw Error(StyleErrorCode.Unsupported, path, "Comparison must contain one data expression and one literal.");
+            }
+
+            dataOnRight = dataIndex == 2;
+
+            var literalIndex = dataIndex == 1 ? 2 : 1;
+            if (!TryParseLiteral(items[literalIndex], $"{path}[{literalIndex}]", out literal))
+            {
+                throw Error(StyleErrorCode.InvalidValue, $"{path}[{literalIndex}]", "Comparison literal is invalid.");
+            }
+        }
+
+        var normalizedOperation = dataOnRight
+            ? InvertComparison(operation)
+            : operation;
+
         if (dataKind == ComparableDataKind.GeometryType && !literal.IsString)
         {
             throw Error(StyleErrorCode.Unsupported, path, "geometry-type can only be compared with a string.");
         }
 
-        return new ComparisonFilterNode(dataKind, propertyName, literal, notEqual);
+        if (normalizedOperation is ComparisonOperator.Less
+            or ComparisonOperator.LessOrEqual
+            or ComparisonOperator.Greater
+            or ComparisonOperator.GreaterOrEqual)
+        {
+            if (dataKind == ComparableDataKind.GeometryType
+                || literal.Kind != ComparableLiteralKind.Number)
+            {
+                throw Error(StyleErrorCode.Unsupported, path, "Ordering comparisons require a numeric property and literal.");
+            }
+        }
+
+        return new ComparisonFilterNode(dataKind, propertyName, literal, normalizedOperation);
+    }
+
+    private static ComparisonOperator InvertComparison(ComparisonOperator operation) => operation switch
+    {
+        ComparisonOperator.Less => ComparisonOperator.Greater,
+        ComparisonOperator.LessOrEqual => ComparisonOperator.GreaterOrEqual,
+        ComparisonOperator.Greater => ComparisonOperator.Less,
+        ComparisonOperator.GreaterOrEqual => ComparisonOperator.LessOrEqual,
+        _ => operation,
+    };
+
+    private static FilterNode ParseMembership(JsonElement[] items, string path, bool notIn)
+    {
+        if (items.Length < 3)
+        {
+            throw Error(StyleErrorCode.InvalidValue, path, "Membership requires a data expression and at least one literal.");
+        }
+
+        if (!TryParseComparableData(items[1], $"{path}[1]", out var dataKind, out var propertyName))
+        {
+            throw Error(StyleErrorCode.Unsupported, $"{path}[1]", "Membership requires a data expression.");
+        }
+
+        var literals = new List<ComparableLiteral>(items.Length - 2);
+        for (var index = 2; index < items.Length; index++)
+        {
+            if (!TryParseLiteral(items[index], $"{path}[{index}]", out var literal))
+            {
+                throw Error(StyleErrorCode.InvalidValue, $"{path}[{index}]", "Membership literal is invalid.");
+            }
+
+            if (dataKind == ComparableDataKind.GeometryType && !literal.IsString)
+            {
+                throw Error(StyleErrorCode.Unsupported, $"{path}[{index}]", "geometry-type membership requires string literals.");
+            }
+
+            literals.Add(literal);
+        }
+
+        return new MembershipFilterNode(dataKind, propertyName, ReadOnly(literals), notIn);
     }
 
     private static bool TryParseComparableData(
@@ -1411,6 +1547,25 @@ public static class StyleCompiler
     {
         kind = default;
         propertyName = null;
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            var name = element.GetString()!;
+            if (string.Equals(name, "$id", StringComparison.Ordinal))
+            {
+                throw Error(StyleErrorCode.Unsupported, $"{path}", "$id filters are unsupported.");
+            }
+
+            if (string.Equals(name, "$type", StringComparison.Ordinal))
+            {
+                kind = ComparableDataKind.GeometryType;
+                return true;
+            }
+
+            kind = ComparableDataKind.Property;
+            propertyName = name;
+            return true;
+        }
+
         if (element.ValueKind != JsonValueKind.Array)
         {
             return false;
@@ -1431,8 +1586,9 @@ public static class StyleCompiler
                     throw Error(StyleErrorCode.InvalidValue, $"{path}[1]", "get requires a property-name string.");
                 }
 
+                var name = items[1].GetString()!;
                 kind = ComparableDataKind.Property;
-                propertyName = items[1].GetString()!;
+                propertyName = name;
                 return true;
 
             case "geometry-type":
@@ -1443,6 +1599,7 @@ public static class StyleCompiler
             case "zoom":
             case "feature-state":
             case "global-state":
+            case "id":
                 throw Error(StyleErrorCode.Unsupported, path, $"Data operator '{items[0].GetString()}' is unsupported.");
 
             default:
@@ -1457,19 +1614,26 @@ public static class StyleCompiler
     {
         if (element.ValueKind == JsonValueKind.String)
         {
-            literal = new ComparableLiteral(element.GetString(), null);
+            literal = ComparableLiteral.FromString(element.GetString()!);
             return true;
         }
 
         if (element.ValueKind is JsonValueKind.True or JsonValueKind.False)
         {
-            literal = new ComparableLiteral(null, element.GetBoolean());
+            literal = ComparableLiteral.FromBoolean(element.GetBoolean());
             return true;
         }
 
         if (element.ValueKind == JsonValueKind.Number)
         {
-            throw Error(StyleErrorCode.Unsupported, path, "Numeric filter comparisons are unsupported.");
+            if (NumericValue.TryParseJson(element, out var number))
+            {
+                literal = ComparableLiteral.FromNumber(number);
+                return true;
+            }
+
+            literal = default;
+            return false;
         }
 
         literal = default;

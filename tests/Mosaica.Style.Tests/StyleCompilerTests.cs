@@ -320,15 +320,18 @@ public class StyleCompilerTests
     }
 
     [Fact]
-    public void NumericFilter_HasExactOperandPathAndCode()
+    public void UnsupportedFilter_HasExactOperandPathAndCode()
     {
-        var exception = Assert.Throws<StyleCompileException>(() =>
-            StyleCompiler.Compile(
-                StyleTestData.StyleWithLayerFields(
-                    ",\"filter\":[\"==\",[\"get\",\"x\"],5]")));
+        var style = StyleCompiler.Compile(
+            StyleTestData.StyleWithLayerFields(
+                ",\"filter\":[\"==\",[\"get\",\"x\"],[\"get\",\"y\"]]"));
+        var diagnostic = Assert.Single(style.Diagnostics);
 
-        Assert.Equal(StyleErrorCode.Unsupported, exception.Code);
-        Assert.Equal("layers[0].filter[2]", exception.JsonPath);
+        Assert.Empty(style.Layers);
+        Assert.Equal(StyleErrorCode.Unsupported, diagnostic.Code);
+        Assert.Equal("layers[0].filter[2]", diagnostic.JsonPath);
+        Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
     }
 
     [Fact]

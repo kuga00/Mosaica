@@ -276,9 +276,6 @@ public sealed class StyleCompilerS1bTests
     }
 
     [Theory]
-    [InlineData("layout", "{\"line-cap\":\"round\"}", DiagnosticDisposition.DefaultProperty, true)]
-    [InlineData("layout", "{\"line-join\":\"round\"}", DiagnosticDisposition.DefaultProperty, true)]
-    [InlineData("paint", "{\"line-dasharray\":[1,2]}", DiagnosticDisposition.DefaultProperty, true)]
     [InlineData("paint", "{\"fill-antialias\":false}", DiagnosticDisposition.DefaultProperty, true)]
     [InlineData("paint", "{\"line-blur\":1}", DiagnosticDisposition.DefaultProperty, true)]
     [InlineData("paint", "{\"fill-pattern\":\"x\"}", DiagnosticDisposition.SkipLayer, false)]
@@ -296,6 +293,19 @@ public sealed class StyleCompilerS1bTests
 
         Assert.Equal(layerSurvives, style.Layers.Count == 1);
         Assert.Equal(expectedDisposition, Assert.Single(style.Diagnostics).Disposition);
+    }
+
+    [Fact]
+    public void S4LineLayoutAndDashPaintAreAccepted()
+    {
+        var style = StyleCompiler.Compile(
+            StyleTestData.StyleWithLayerFields(
+                ",\"layout\":{\"line-cap\":\"round\",\"line-join\":\"bevel\"},"
+                + "\"paint\":{\"line-dasharray\":[1,2]}",
+                "line"));
+
+        Assert.Single(style.Layers);
+        Assert.Empty(style.Diagnostics);
     }
 
     [Fact]
@@ -319,8 +329,7 @@ public sealed class StyleCompilerS1bTests
         var style = StyleCompiler.Compile(json);
 
         Assert.Equal(
-            ["sources.s.attribution", "layers[0].layout.line-join", "layers[0].layout.line-cap",
-                "layers[0].paint.line-dasharray", "layers[0].paint.line-blur"],
+            ["sources.s.attribution", "layers[0].paint.line-blur"],
             style.Diagnostics.Select(diagnostic => diagnostic.JsonPath));
     }
 

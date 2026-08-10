@@ -465,6 +465,7 @@ public static class StyleCompiler
         var filter = CompiledFilter.AlwaysTrue;
         ParsedFillPaint? fillPaint = null;
         ParsedLinePaint? linePaint = null;
+        var lineLayout = ParsedLineLayout.Default;
         foreach (var property in element.EnumerateObject())
         {
             if (property.Name == "filter")
@@ -486,7 +487,13 @@ public static class StyleCompiler
             }
             else if (property.Name == "layout")
             {
-                visible = ParseVisibility(property.Value, $"{path}.layout", diagnostics, ref skipLayer);
+                lineLayout = ParseLayout(
+                    property.Value,
+                    $"{path}.layout",
+                    diagnostics,
+                    ref skipLayer,
+                    type == StyleLayerType.Line);
+                visible = lineLayout.Visible;
             }
             else if (property.Name == "paint")
             {
@@ -533,18 +540,24 @@ public static class StyleCompiler
             filter,
             parsedLine.Color,
             parsedLine.Opacity,
-            parsedLine.Width);
+            parsedLine.Width,
+            lineLayout.Cap,
+            lineLayout.Join,
+            parsedLine.DashArray);
     }
 
-    private static bool ParseVisibility(
+    private static ParsedLineLayout ParseLayout(
         JsonElement layout,
         string path,
         List<StyleDiagnostic> diagnostics,
-        ref bool skipLayer)
+        ref bool skipLayer,
+        bool acceptLinePaint)
     {
         RequireKind(layout, JsonValueKind.Object, path);
         var values = ReadObject(layout, path);
         var visible = true;
+        var cap = LineCap.Butt;
+        var join = LineJoin.Miter;
         foreach (var property in layout.EnumerateObject())
         {
             switch (property.Name)
@@ -563,8 +576,32 @@ public static class StyleCompiler
                     };
                     break;
                 case "line-cap":
+                    if (!acceptLinePaint)
+                    {
+                        AddDefaultPropertyDiagnostic(diagnostics, property.Name, $"{path}.{property.Name}");
+                    }
+                    else if (TryParseLineCap(property.Value, $"{path}.{property.Name}", out var parsedCap, out var capCode, out var capMessage))
+                    {
+                        cap = parsedCap;
+                    }
+                    else
+                    {
+                        AddPropertyDefaultDiagnostic(diagnostics, capCode, property.Name, $"{path}.{property.Name}", capMessage);
+                    }
+                    break;
                 case "line-join":
-                    AddDefaultPropertyDiagnostic(diagnostics, property.Name, $"{path}.{property.Name}");
+                    if (!acceptLinePaint)
+                    {
+                        AddDefaultPropertyDiagnostic(diagnostics, property.Name, $"{path}.{property.Name}");
+                    }
+                    else if (TryParseLineJoin(property.Value, $"{path}.{property.Name}", out var parsedJoin, out var joinCode, out var joinMessage))
+                    {
+                        join = parsedJoin;
+                    }
+                    else
+                    {
+                        AddPropertyDefaultDiagnostic(diagnostics, joinCode, property.Name, $"{path}.{property.Name}", joinMessage);
+                    }
                     break;
                 default:
                     AddSkipLayerDiagnostic(
@@ -573,11 +610,11 @@ public static class StyleCompiler
                         $"{path}.{property.Name}",
                         $"Layout property '{property.Name}' is unsupported; the layer was skipped.");
                     skipLayer = true;
-                    return visible;
+                    return new ParsedLineLayout(visible, cap, join);
             }
         }
 
-        return visible;
+        return new ParsedLineLayout(visible, cap, join);
     }
 
     private static ParsedFillPaint ParseFillPaint(
@@ -688,6 +725,7 @@ public static class StyleCompiler
         var color = StyleValue<StyleColor>.Constant(Black);
         var opacity = StyleValue<double>.Constant(1.0);
         var width = StyleValue<double>.Constant(1.0);
+        var dashArray = StyleValue<IReadOnlyList<double>>.Constant(Array.Empty<double>());
         foreach (var property in paint.EnumerateObject())
         {
             var propertyPath = $"{path}.{property.Name}";
@@ -728,10 +766,19 @@ public static class StyleCompiler
                     break;
                 case "line-cap":
                 case "line-join":
-                case "line-dasharray":
                 case "fill-antialias":
                 case "line-blur":
                     AddDefaultPropertyDiagnostic(diagnostics, property.Name, propertyPath);
+                    break;
+                case "line-dasharray":
+                    if (TryParseDashArray(property.Value, propertyPath, out var parsedDashArray, out var dashCode, out var dashMessage))
+                    {
+                        dashArray = parsedDashArray;
+                    }
+                    else
+                    {
+                        AddPropertyDefaultDiagnostic(diagnostics, dashCode, property.Name, propertyPath, dashMessage);
+                    }
                     break;
                 case "fill-translate-anchor":
                     break;
@@ -743,7 +790,7 @@ public static class StyleCompiler
                         propertyPath,
                         $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
                     skipLayer = true;
-                    return new ParsedLinePaint(color, opacity, width);
+                    return new ParsedLinePaint(color, opacity, width, dashArray);
                 case "fill-translate":
                     AddSkipLayerDiagnostic(
                         diagnostics,
@@ -763,7 +810,169 @@ public static class StyleCompiler
             }
         }
 
-        return new ParsedLinePaint(color, opacity, width);
+        return new ParsedLinePaint(color, opacity, width, dashArray);
+    }
+
+    private static bool TryParseLineCap(
+        JsonElement element,
+        string path,
+        out LineCap value,
+        out StyleErrorCode code,
+        out string message)
+    {
+        value = LineCap.Butt;
+        if (element.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+        {
+            code = StyleErrorCode.Unsupported;
+            message = "Expressions and camera stops are unsupported for 'line-cap'; the default is used.";
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.String)
+        {
+            code = StyleErrorCode.InvalidValue;
+            message = "'line-cap' must be one of 'butt', 'round', or 'square'; the default is used.";
+            return false;
+        }
+
+        switch (element.GetString())
+        {
+            case "butt":
+                value = LineCap.Butt;
+                code = default;
+                message = string.Empty;
+                return true;
+            case "round":
+                value = LineCap.Round;
+                code = default;
+                message = string.Empty;
+                return true;
+            case "square":
+                value = LineCap.Square;
+                code = default;
+                message = string.Empty;
+                return true;
+            default:
+                code = StyleErrorCode.InvalidValue;
+                message = "'line-cap' must be one of 'butt', 'round', or 'square'; the default is used.";
+                return false;
+        }
+    }
+
+    private static bool TryParseLineJoin(
+        JsonElement element,
+        string path,
+        out LineJoin value,
+        out StyleErrorCode code,
+        out string message)
+    {
+        value = LineJoin.Miter;
+        if (element.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+        {
+            code = StyleErrorCode.Unsupported;
+            message = "Expressions and camera stops are unsupported for 'line-join'; the default is used.";
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.String)
+        {
+            code = StyleErrorCode.InvalidValue;
+            message = "'line-join' must be one of 'miter', 'bevel', or 'round'; the default is used.";
+            return false;
+        }
+
+        switch (element.GetString())
+        {
+            case "miter":
+                value = LineJoin.Miter;
+                code = default;
+                message = string.Empty;
+                return true;
+            case "bevel":
+                value = LineJoin.Bevel;
+                code = default;
+                message = string.Empty;
+                return true;
+            case "round":
+                value = LineJoin.Round;
+                code = default;
+                message = string.Empty;
+                return true;
+            default:
+                code = StyleErrorCode.InvalidValue;
+                message = "'line-join' must be one of 'miter', 'bevel', or 'round'; the default is used.";
+                return false;
+        }
+    }
+
+    private static bool TryParseDashArray(
+        JsonElement element,
+        string path,
+        out StyleValue<IReadOnlyList<double>> value,
+        out StyleErrorCode code,
+        out string message)
+    {
+        value = StyleValue<IReadOnlyList<double>>.Constant(Array.Empty<double>());
+        code = StyleErrorCode.InvalidValue;
+        message = "'line-dasharray' must be a finite, non-negative numeric array; the default is used.";
+
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            code = StyleErrorCode.Unsupported;
+            message = "Camera-dependent 'line-dasharray' values are unsupported; the default is used.";
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.Array)
+        {
+            return false;
+        }
+
+        var items = element.EnumerateArray().ToArray();
+        if (items.Length == 0)
+        {
+            return false;
+        }
+
+        // Expression arrays begin with an operator string. Classify those
+        // before validating the numeric-array shape.
+        if (items[0].ValueKind == JsonValueKind.String)
+        {
+            code = StyleErrorCode.Unsupported;
+            message = "Expression 'line-dasharray' values are unsupported; the default is used.";
+            return false;
+        }
+
+        var numbers = new double[items.Length];
+        var allZero = true;
+        for (var index = 0; index < items.Length; index++)
+        {
+            if (!TryReadFiniteStopNumber(items[index], out var number) || number < 0.0)
+            {
+                code = StyleErrorCode.InvalidValue;
+                message = "'line-dasharray' elements must be finite non-negative numbers; the default is used.";
+                return false;
+            }
+
+            numbers[index] = number;
+            allZero &= number == 0.0;
+        }
+
+        if (allZero)
+        {
+            message = "A zero-only 'line-dasharray' is not drawable; the default is used.";
+            return false;
+        }
+
+        if ((numbers.Length & 1) != 0)
+        {
+            numbers = [.. numbers, .. numbers];
+        }
+
+        value = StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(numbers));
+        code = default;
+        message = string.Empty;
+        return true;
     }
 
     private static bool TryParseColorValue(
@@ -1040,10 +1249,23 @@ public static class StyleCompiler
         List<StyleDiagnostic> diagnostics,
         string propertyName,
         string path) =>
-        diagnostics.Add(new StyleDiagnostic(
+        AddPropertyDefaultDiagnostic(
+            diagnostics,
             StyleErrorCode.Unsupported,
+            propertyName,
             path,
-            $"Property '{propertyName}' is unsupported; the default is used.",
+            $"Property '{propertyName}' is unsupported; the default is used.");
+
+    private static void AddPropertyDefaultDiagnostic(
+        List<StyleDiagnostic> diagnostics,
+        StyleErrorCode code,
+        string propertyName,
+        string path,
+        string message) =>
+        diagnostics.Add(new StyleDiagnostic(
+            code,
+            path,
+            message,
             RecoveryScope.Property,
             DiagnosticDisposition.DefaultProperty));
 
@@ -1866,12 +2088,22 @@ public static class StyleCompiler
     private readonly record struct ParsedLinePaint(
         StyleValue<StyleColor> Color,
         StyleValue<double> Opacity,
-        StyleValue<double> Width)
+        StyleValue<double> Width,
+        StyleValue<IReadOnlyList<double>> DashArray)
     {
         internal static ParsedLinePaint Default => new(
             StyleValue<StyleColor>.Constant(Black),
             StyleValue<double>.Constant(1.0),
-            StyleValue<double>.Constant(1.0));
+            StyleValue<double>.Constant(1.0),
+            StyleValue<IReadOnlyList<double>>.Constant(Array.Empty<double>()));
+    }
+
+    private readonly record struct ParsedLineLayout(
+        bool Visible,
+        LineCap Cap,
+        LineJoin Join)
+    {
+        internal static ParsedLineLayout Default => new(true, LineCap.Butt, LineJoin.Miter);
     }
 
     private static StyleCompileException Error(

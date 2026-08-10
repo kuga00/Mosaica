@@ -8,7 +8,26 @@ using SkiaSharp;
 namespace Mosaica.Rendering.Skia;
 
 /// <summary>Immutable paint values stored by a prepared drawable.</summary>
-public readonly record struct SkiaPaintDescriptor(StyleColor Color, double Opacity, double Width = 0);
+public readonly record struct SkiaPaintDescriptor(StyleColor Color, double Opacity, double Width = 0)
+{
+    internal SkiaPaintDescriptor(
+        StyleColor color,
+        double opacity,
+        double width,
+        LineCap cap,
+        LineJoin join,
+        IReadOnlyList<double>? dashArray)
+        : this(color, opacity, width)
+    {
+        Cap = cap;
+        Join = join;
+        DashArray = dashArray ?? Array.Empty<double>();
+    }
+
+    internal LineCap Cap { get; } = LineCap.Butt;
+    internal LineJoin Join { get; } = LineJoin.Miter;
+    internal IReadOnlyList<double> DashArray { get; } = Array.Empty<double>();
+}
 
 /// <summary>A prepared feature. Native paths are never modified during drawing.</summary>
 public sealed class SkiaPreparedFeature
@@ -167,19 +186,22 @@ internal static class SkiaPathBuilder
             }
 
         if (feature.Geometry is MvtLineGeometry line && layer.Type == StyleLayerType.Line)
-            {
-                var paint = layer.TryGetConstantLineColor(out var lineColor)
-                    && layer.TryGetConstantLineOpacity(out var lineOpacity)
-                    && layer.TryGetConstantLineWidth(out var lineWidth)
-                    ? new SkiaPaintDescriptor(lineColor, lineOpacity, lineWidth)
-                    : (SkiaPaintDescriptor?)null;
+        {
+            var paint = layer.TryGetConstantLineColor(out var lineColor)
+                && layer.TryGetConstantLineOpacity(out var lineOpacity)
+                && layer.TryGetConstantLineWidth(out var lineWidth)
+                && layer.TryGetConstantLineCap(out var lineCap)
+                && layer.TryGetConstantLineJoin(out var lineJoin)
+                && layer.TryGetConstantLineDashArray(out var dashArray)
+                ? new SkiaPaintDescriptor(lineColor, lineOpacity, lineWidth, lineCap, lineJoin, dashArray)
+                : (SkiaPaintDescriptor?)null;
 
-                return new SkiaPreparedFeature(
-                    MvtGeometryKind.LineString,
-                    [CreateLinePath(line)],
-                    paint,
-                    null);
-            }
+            return new SkiaPreparedFeature(
+                MvtGeometryKind.LineString,
+                [CreateLinePath(line)],
+                paint,
+                null);
+        }
 
         throw new InvalidOperationException("The feature geometry does not match its style layer.");
     }

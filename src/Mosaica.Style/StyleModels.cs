@@ -17,6 +17,23 @@ public enum StyleLayerType
     Line = 1,
 }
 
+// These are deliberately internal: the public style surface keeps the
+// original LinePaint shape, while render backends consume the validated
+// values through the existing friend assembly boundary.
+internal enum LineCap
+{
+    Butt = 0,
+    Round,
+    Square,
+}
+
+internal enum LineJoin
+{
+    Miter = 0,
+    Bevel,
+    Round,
+}
+
 /// <summary>Classifies an expression by the data on which it depends.</summary>
 public enum ExpressionClass
 {
@@ -117,16 +134,29 @@ public sealed class FillPaint
 /// <summary>Constant line paint in the validated minimal style subset.</summary>
 public sealed class LinePaint
 {
-    internal LinePaint(StyleColor color, double opacity, double width)
+    internal LinePaint(
+        StyleColor color,
+        double opacity,
+        double width,
+        LineCap cap = LineCap.Butt,
+        LineJoin join = LineJoin.Miter,
+        IReadOnlyList<double>? dashArray = null)
     {
         Color = color;
         Opacity = opacity;
         Width = width;
+        Cap = cap;
+        Join = join;
+        DashArray = dashArray ?? Array.Empty<double>();
     }
 
     public StyleColor Color { get; }
     public double Opacity { get; }
     public double Width { get; }
+
+    internal LineCap Cap { get; }
+    internal LineJoin Join { get; }
+    internal IReadOnlyList<double> DashArray { get; }
 }
 
 /// <summary>A validated, immutable style layer.</summary>
@@ -138,6 +168,9 @@ public sealed class CompiledLayer
     private readonly StyleValue<StyleColor>? _lineColor;
     private readonly StyleValue<double>? _lineOpacity;
     private readonly StyleValue<double>? _lineWidth;
+    private readonly StyleValue<LineCap>? _lineCap;
+    private readonly StyleValue<LineJoin>? _lineJoin;
+    private readonly StyleValue<IReadOnlyList<double>>? _lineDashArray;
 
     private CompiledLayer(
         string id,
@@ -155,7 +188,10 @@ public sealed class CompiledLayer
         StyleValue<StyleColor>? fillOutlineColor,
         StyleValue<StyleColor>? lineColor,
         StyleValue<double>? lineOpacity,
-        StyleValue<double>? lineWidth)
+        StyleValue<double>? lineWidth,
+        StyleValue<LineCap>? lineCap,
+        StyleValue<LineJoin>? lineJoin,
+        StyleValue<IReadOnlyList<double>>? lineDashArray)
     {
         Id = id;
         Type = type;
@@ -171,6 +207,9 @@ public sealed class CompiledLayer
         _lineColor = lineColor;
         _lineOpacity = lineOpacity;
         _lineWidth = lineWidth;
+        _lineCap = lineCap;
+        _lineJoin = lineJoin;
+        _lineDashArray = lineDashArray;
         PaintDependencies = fillColor is { IsConstant: false }
             || fillOpacity is { IsConstant: false }
             || fillOutlineColor is { IsConstant: false }
@@ -234,6 +273,9 @@ public sealed class CompiledLayer
             outlineColor,
             null,
             null,
+            null,
+            null,
+            null,
             null);
     }
 
@@ -256,7 +298,10 @@ public sealed class CompiledLayer
             filter,
             StyleValue<StyleColor>.Constant(line.Color),
             StyleValue<double>.Constant(line.Opacity),
-            StyleValue<double>.Constant(line.Width));
+            StyleValue<double>.Constant(line.Width),
+            line.Cap,
+            line.Join,
+            StyleValue<IReadOnlyList<double>>.Constant(line.DashArray));
 
     internal static CompiledLayer CreateLine(
         string id,
@@ -268,9 +313,38 @@ public sealed class CompiledLayer
         CompiledFilter filter,
         StyleValue<StyleColor> color,
         StyleValue<double> opacity,
-        StyleValue<double> width)
+        StyleValue<double> width) =>
+        CreateLine(
+            id,
+            sourceId,
+            sourceLayer,
+            minZoom,
+            maxZoom,
+            visible,
+            filter,
+            color,
+            opacity,
+            width,
+            LineCap.Butt,
+            LineJoin.Miter,
+            StyleValue<IReadOnlyList<double>>.Constant(Array.Empty<double>()));
+
+    internal static CompiledLayer CreateLine(
+        string id,
+        string sourceId,
+        string sourceLayer,
+        double minZoom,
+        double maxZoom,
+        bool visible,
+        CompiledFilter filter,
+        StyleValue<StyleColor> color,
+        StyleValue<double> opacity,
+        StyleValue<double> width,
+        LineCap cap,
+        LineJoin join,
+        StyleValue<IReadOnlyList<double>> dashArray)
     {
-        var line = TryCreateConstantLine(color, opacity, width);
+        var line = TryCreateConstantLine(color, opacity, width, cap, join, dashArray);
         return new CompiledLayer(
             id,
             StyleLayerType.Line,
@@ -287,7 +361,10 @@ public sealed class CompiledLayer
             null,
             color,
             opacity,
-            width);
+            width,
+            StyleValue<LineCap>.Constant(cap),
+            StyleValue<LineJoin>.Constant(join),
+            dashArray);
     }
 
     public string Id { get; }
@@ -360,7 +437,26 @@ public sealed class CompiledLayer
             return EvaluationResult<LinePaint>.Failed(width.Failure);
         }
 
-        return EvaluationResult<LinePaint>.Success(new LinePaint(color.Value, opacity.Value, width.Value));
+        var cap = _lineCap!.Evaluate(context);
+        if (!cap.IsSuccess)
+        {
+            return EvaluationResult<LinePaint>.Failed(cap.Failure);
+        }
+
+        var join = _lineJoin!.Evaluate(context);
+        if (!join.IsSuccess)
+        {
+            return EvaluationResult<LinePaint>.Failed(join.Failure);
+        }
+
+        var dashArray = _lineDashArray!.Evaluate(context);
+        if (!dashArray.IsSuccess)
+        {
+            return EvaluationResult<LinePaint>.Failed(dashArray.Failure);
+        }
+
+        return EvaluationResult<LinePaint>.Success(
+            new LinePaint(color.Value, opacity.Value, width.Value, cap.Value, join.Value, dashArray.Value));
     }
 
     internal bool TryGetConstantFillColor(out StyleColor value) => TryGetConstant(_fillColor, out value);
@@ -375,6 +471,13 @@ public sealed class CompiledLayer
     internal bool TryGetConstantLineOpacity(out double value) => TryGetConstant(_lineOpacity, out value);
 
     internal bool TryGetConstantLineWidth(out double value) => TryGetConstant(_lineWidth, out value);
+
+    internal bool TryGetConstantLineCap(out LineCap value) => TryGetConstant(_lineCap, out value);
+
+    internal bool TryGetConstantLineJoin(out LineJoin value) => TryGetConstant(_lineJoin, out value);
+
+    internal bool TryGetConstantLineDashArray(out IReadOnlyList<double> value) =>
+        TryGetConstant(_lineDashArray, out value);
 
     /// <summary>Matches both the layer geometry type and its filter.</summary>
     public bool Matches(DecodedFeature feature)
@@ -417,12 +520,16 @@ public sealed class CompiledLayer
     private static LinePaint? TryCreateConstantLine(
         StyleValue<StyleColor> color,
         StyleValue<double> opacity,
-        StyleValue<double> width)
+        StyleValue<double> width,
+        LineCap cap,
+        LineJoin join,
+        StyleValue<IReadOnlyList<double>> dashArray)
     {
         return color.TryGetConstant(out var colorValue)
             && opacity.TryGetConstant(out var opacityValue)
             && width.TryGetConstant(out var widthValue)
-            ? new LinePaint(colorValue, opacityValue, widthValue)
+            && dashArray.TryGetConstant(out var dashValue)
+            ? new LinePaint(colorValue, opacityValue, widthValue, cap, join, dashValue)
             : null;
     }
 }

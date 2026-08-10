@@ -7,10 +7,40 @@ using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia;
 
+internal readonly record struct SkiaPaintSnapshot(
+    SKStrokeCap StrokeCap,
+    SKStrokeJoin StrokeJoin,
+    float StrokeMiter,
+    IReadOnlyList<float> DashIntervals,
+    float DashPhase,
+    bool HasPathEffect);
+
 /// <summary>Skia implementation of the tile-local renderer contract.</summary>
 public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRenderSurface, SkiaRenderFrame>
 {
+    private static readonly AsyncLocal<Action<SkiaPaintSnapshot>?> PaintSnapshotObserver = new();
+    private static readonly AsyncLocal<Action<SKPaint>?> PaintDisposedObserver = new();
+    private static readonly AsyncLocal<Action<SKPathEffect>?> PathEffectDisposedObserver = new();
+
     public RenderBackendKind BackendKind => RenderBackendKind.Skia;
+
+    internal static Action<SkiaPaintSnapshot>? PaintSnapshotForTesting
+    {
+        get => PaintSnapshotObserver.Value;
+        set => PaintSnapshotObserver.Value = value;
+    }
+
+    internal static Action<SKPaint>? PaintDisposedForTesting
+    {
+        get => PaintDisposedObserver.Value;
+        set => PaintDisposedObserver.Value = value;
+    }
+
+    internal static Action<SKPathEffect>? PathEffectDisposedForTesting
+    {
+        get => PathEffectDisposedObserver.Value;
+        set => PathEffectDisposedObserver.Value = value;
+    }
 
     public SkiaPreparedTile PrepareTile(
         string sourceId,
@@ -284,6 +314,13 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
                     ValidateDeviceSpaceStrokeWidths(resolvedFeatures);
                 }
 
+                // Build every native paint interval before touching the canvas. The
+                // selected scale is part of the batch transform, so CreatePaint only
+                // consumes these verified draw-ready values and never recomputes them
+                // after Save/Concat/ClipRect.
+                var paintScale = useDeviceSpaceGeometry ? 1.0f : localScaleFloat;
+                var drawReadyFeatures = PrepareDrawReadyFeatures(resolvedFeatures, paintScale);
+
                 var worldPixelsPerMeter = RenderMath.ComputeWorldPixelsPerMeter(viewport.Camera.Zoom);
                 var span = 2.0 * WebMercator.WorldExtentMeters / TileId.TileCount(placement.Tile.Z);
                 var tileWest = -WebMercator.WorldExtentMeters + placement.UnwrappedX * span;
@@ -318,7 +355,7 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
                 visibleBatches.Add(new PreparedBatchTransform(
                     drawable,
                     batch,
-                    resolvedFeatures,
+                    drawReadyFeatures,
                     localScaleFloat,
                     matrix,
                     clipExtent,
@@ -400,7 +437,13 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
 
         var line = layer.EvaluateLine(context);
         return line.IsSuccess
-            ? new SkiaPaintDescriptor(line.Value.Color, line.Value.Opacity, line.Value.Width)
+            ? new SkiaPaintDescriptor(
+                line.Value.Color,
+                line.Value.Opacity,
+                line.Value.Width,
+                line.Value.Cap,
+                line.Value.Join,
+                line.Value.DashArray)
             : null;
     }
 
@@ -432,14 +475,20 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
             var featureStyle = feature.Kind == MvtGeometryKind.LineString
                 ? SKPaintStyle.Stroke
                 : SKPaintStyle.Fill;
-            using var paint = CreatePaint(resolved.Paint, paintScale, featureStyle);
+            using var paint = CreatePaint(resolved.Paint, paintScale, featureStyle, resolved.DashIntervals);
+            PaintSnapshotForTesting?.Invoke(paint.Snapshot);
             foreach (var path in feature.Paths)
             {
-                DrawPath(path, paint, transform, canvas);
+                DrawPath(path, paint.Paint, transform, canvas);
                 if (featureStyle == SKPaintStyle.Fill && resolved.Outline is { } outline)
                 {
-                    using var outlinePaint = CreatePaint(outline, paintScale, SKPaintStyle.Stroke);
-                    DrawPath(path, outlinePaint, transform, canvas);
+                    using var outlinePaint = CreatePaint(
+                        outline,
+                        paintScale,
+                        SKPaintStyle.Stroke,
+                        resolved.OutlineDashIntervals);
+                    PaintSnapshotForTesting?.Invoke(outlinePaint.Snapshot);
+                    DrawPath(path, outlinePaint.Paint, transform, canvas);
                 }
             }
         }
@@ -481,8 +530,20 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
                 return true;
             }
 
+            if (feature.Kind == MvtGeometryKind.LineString
+                && !CanRepresentDashIntervals(resolved.Paint.DashArray, resolved.Paint.Width, localScale))
+            {
+                return true;
+            }
+
             if (resolved.Outline is { } outline
                 && !CanRepresentStrokeWidth(outline.Width, localScale))
+            {
+                return true;
+            }
+
+            if (resolved.Outline is { } outlineWithDash
+                && !CanRepresentDashIntervals(outlineWithDash.DashArray, outlineWithDash.Width, localScale))
             {
                 return true;
             }
@@ -537,6 +598,58 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
         return float.IsFinite(converted) && converted > 0;
     }
 
+    private static bool CanRepresentDashIntervals(
+        IReadOnlyList<double> dashArray,
+        double width,
+        float paintScale)
+    {
+        if (dashArray.Count == 0 || width <= 0)
+        {
+            return true;
+        }
+
+        if (!float.IsFinite(paintScale) || paintScale <= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            _ = ToDashIntervals(dashArray, width, paintScale);
+            return true;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return false;
+        }
+    }
+
+    private static IReadOnlyList<PreparedFeaturePaint> PrepareDrawReadyFeatures(
+        IReadOnlyList<ResolvedFeaturePaint> features,
+        float paintScale)
+    {
+        var prepared = new PreparedFeaturePaint[features.Count];
+        for (var index = 0; index < features.Count; index++)
+        {
+            var resolved = features[index];
+            prepared[index] = new PreparedFeaturePaint(
+                resolved.Feature,
+                resolved.Paint,
+                resolved.Outline,
+                PrepareDashIntervals(resolved.Paint, paintScale),
+                resolved.Outline is { } outline
+                    ? PrepareDashIntervals(outline, paintScale)
+                    : null);
+        }
+
+        return prepared;
+    }
+
+    private static float[]? PrepareDashIntervals(SkiaPaintDescriptor descriptor, float paintScale) =>
+        descriptor.DashArray.Count == 0 || descriptor.Width <= 0
+            ? null
+            : ToDashIntervals(descriptor.DashArray, descriptor.Width, paintScale);
+
     private static float ToPaintStrokeWidth(double width, float localScale)
     {
         if (width <= 0)
@@ -557,8 +670,13 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
         return converted;
     }
 
-    private static SKPaint CreatePaint(SkiaPaintDescriptor descriptor, float localScale, SKPaintStyle style) =>
-        new()
+    private static PaintLease CreatePaint(
+        SkiaPaintDescriptor descriptor,
+        float localScale,
+        SKPaintStyle style,
+        float[]? dashIntervals)
+    {
+        var paint = new SKPaint
         {
             IsAntialias = true,
             Style = style,
@@ -566,9 +684,79 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
             StrokeWidth = style == SKPaintStyle.Stroke
                 ? ToPaintStrokeWidth(descriptor.Width, localScale)
                 : 0,
-            StrokeCap = SKStrokeCap.Butt,
-            StrokeJoin = SKStrokeJoin.Miter,
+            StrokeCap = ToStrokeCap(descriptor.Cap),
+            StrokeJoin = ToStrokeJoin(descriptor.Join),
+            StrokeMiter = 2,
         };
+
+        SKPathEffect? effect = null;
+        try
+        {
+            if (style == SKPaintStyle.Stroke
+                && dashIntervals is { Length: > 0 }
+                && descriptor.Width > 0)
+            {
+                effect = SKPathEffect.CreateDash(dashIntervals, 0);
+                paint.PathEffect = effect;
+            }
+
+            return new PaintLease(
+                paint,
+                effect,
+                new SkiaPaintSnapshot(
+                    paint.StrokeCap,
+                    paint.StrokeJoin,
+                    paint.StrokeMiter,
+                    dashIntervals is null ? Array.Empty<float>() : Array.AsReadOnly(dashIntervals),
+                    0,
+                    paint.PathEffect is not null));
+        }
+        catch
+        {
+            paint.Dispose();
+            effect?.Dispose();
+            throw;
+        }
+    }
+
+    private static float[] ToDashIntervals(
+        IReadOnlyList<double> dashArray,
+        double width,
+        float paintScale)
+    {
+        var intervals = new float[dashArray.Count];
+        for (var index = 0; index < dashArray.Count; index++)
+        {
+            var interval = dashArray[index] * width / paintScale;
+            var converted = (float)interval;
+            if (!double.IsFinite(interval)
+                || !float.IsFinite(converted)
+                || (interval > 0 && converted <= 0))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(dashArray),
+                    "The dash intervals cannot be represented by the Skia backend.");
+            }
+
+            intervals[index] = converted;
+        }
+
+        return intervals;
+    }
+
+    private static SKStrokeCap ToStrokeCap(LineCap cap) => cap switch
+    {
+        LineCap.Round => SKStrokeCap.Round,
+        LineCap.Square => SKStrokeCap.Square,
+        _ => SKStrokeCap.Butt,
+    };
+
+    private static SKStrokeJoin ToStrokeJoin(LineJoin join) => join switch
+    {
+        LineJoin.Bevel => SKStrokeJoin.Bevel,
+        LineJoin.Round => SKStrokeJoin.Round,
+        _ => SKStrokeJoin.Miter,
+    };
 
     private static SKColor ToColor(StyleColor color, double opacity)
     {
@@ -702,14 +890,56 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
         }
     }
 
+    private sealed class PaintLease : IDisposable
+    {
+        private readonly SKPathEffect? _effect;
+        private int _disposed;
+
+        internal PaintLease(SKPaint paint, SKPathEffect? effect, SkiaPaintSnapshot snapshot)
+        {
+            Paint = paint;
+            _effect = effect;
+            Snapshot = snapshot;
+        }
+
+        internal SKPaint Paint { get; }
+        internal SkiaPaintSnapshot Snapshot { get; }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            // Keep the order explicit: release the paint first, then its path
+            // effect. The effect is also owned by this lease so its lifetime is
+            // not left to SKPaint's managed wrapper behavior.
+            Paint.Dispose();
+            PaintDisposedForTesting?.Invoke(Paint);
+            if (_effect is not null)
+            {
+                _effect.Dispose();
+                PathEffectDisposedForTesting?.Invoke(_effect);
+            }
+        }
+    }
+
     private readonly record struct PreparedBatchTransform(
         SkiaPreparedDrawable Drawable,
         SkiaExtentBatch Batch,
-        IReadOnlyList<ResolvedFeaturePaint> Features,
+        IReadOnlyList<PreparedFeaturePaint> Features,
         float LocalScale,
         SKMatrix Matrix,
         float ClipExtent,
         bool UseDeviceSpaceGeometry);
+
+    private readonly record struct PreparedFeaturePaint(
+        SkiaPreparedFeature Feature,
+        SkiaPaintDescriptor Paint,
+        SkiaPaintDescriptor? Outline,
+        float[]? DashIntervals,
+        float[]? OutlineDashIntervals);
 
     private readonly record struct ResolvedFeaturePaint(
         SkiaPreparedFeature Feature,

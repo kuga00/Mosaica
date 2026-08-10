@@ -565,7 +565,7 @@ public class StyleCompilerTests
     }
 
     [Fact]
-    public void UnsupportedLinePaintProperty_IsRejected()
+    public void SupportedLineDashArray_IsAccepted()
     {
         var style = StyleCompiler.Compile(
             StyleTestData.StyleWithLayerFields(
@@ -573,7 +573,7 @@ public class StyleCompilerTests
                 "line"));
 
         Assert.Single(style.Layers);
-        Assert.Equal(DiagnosticDisposition.DefaultProperty, Assert.Single(style.Diagnostics).Disposition);
+        Assert.Empty(style.Diagnostics);
     }
 
     [Theory]

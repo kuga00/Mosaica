@@ -76,7 +76,8 @@ public sealed class StyleSourceDeclaration
         IReadOnlyList<string> tiles,
         double minZoom,
         double maxZoom,
-        GeoBounds bounds)
+        GeoBounds bounds,
+        string? attribution)
     {
         Id = id;
         Type = StyleSourceType.Vector;
@@ -85,6 +86,7 @@ public sealed class StyleSourceDeclaration
         MinZoom = minZoom;
         MaxZoom = maxZoom;
         Bounds = bounds;
+        Attribution = attribution;
     }
 
     public string Id { get; }
@@ -94,6 +96,7 @@ public sealed class StyleSourceDeclaration
     public double MinZoom { get; }
     public double MaxZoom { get; }
     public GeoBounds Bounds { get; }
+    public string? Attribution { get; }
 }
 
 /// <summary>Constant fill paint in the validated minimal style subset.</summary>
@@ -216,12 +219,16 @@ public sealed class CompiledStyle
     internal CompiledStyle(
         IReadOnlyList<StyleSourceDeclaration> sources,
         IReadOnlyList<CompiledLayer> layers,
-        IReadOnlyList<StyleDiagnostic> diagnostics)
+        IReadOnlyList<StyleDiagnostic> diagnostics,
+        string? glyphs,
+        string? sprite)
     {
         Revision = Interlocked.Increment(ref _nextRevision);
         Sources = sources;
         Layers = layers;
         Diagnostics = diagnostics;
+        Glyphs = glyphs;
+        Sprite = sprite;
     }
 
     /// <summary>
@@ -232,6 +239,8 @@ public sealed class CompiledStyle
     public IReadOnlyList<StyleSourceDeclaration> Sources { get; }
     public IReadOnlyList<CompiledLayer> Layers { get; }
     public IReadOnlyList<StyleDiagnostic> Diagnostics { get; }
+    public string? Glyphs { get; }
+    public string? Sprite { get; }
 
     public IReadOnlyList<CompiledLayer> GetLayersFor(
         string sourceId,

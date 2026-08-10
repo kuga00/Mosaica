@@ -6,35 +6,57 @@ namespace Mosaica.Style.Tests;
 public class SourceAndFilterTests
 {
     [Theory]
-    [InlineData(",\"tiles\":[\"x\"],\"minzoom\":1e400")]
-    [InlineData(",\"tiles\":[\"x\"],\"maxzoom\":1e400")]
-    [InlineData(",\"tiles\":[\"x\"],\"minzoom\":5,\"maxzoom\":4")]
-    [InlineData(",\"tiles\":[]")]
-    [InlineData(",\"tiles\":[\" \"]")]
-    [InlineData(",\"url\":\" \"")]
-    [InlineData(",\"tiles\":[\"x\"],\"scheme\":\"tms\"")]
-    [InlineData(",\"tiles\":[\"x\"],\"encoding\":\"mlt\"")]
-    [InlineData(",\"tiles\":[\"x\"],\"unknown\":1")]
-    public void InvalidSourceValues_AreRejected(string fields)
+    [InlineData(",\"tiles\":[\"x\"],\"minzoom\":1e400", StyleErrorCode.InvalidValue, "sources.source.minzoom")]
+    [InlineData(",\"tiles\":[\"x\"],\"maxzoom\":1e400", StyleErrorCode.InvalidValue, "sources.source.maxzoom")]
+    [InlineData(",\"tiles\":[\"x\"],\"minzoom\":5,\"maxzoom\":4", StyleErrorCode.InvalidValue, "sources.source")]
+    [InlineData(",\"tiles\":[]", StyleErrorCode.InvalidValue, "sources.source.tiles")]
+    [InlineData(",\"tiles\":[\" \"]", StyleErrorCode.InvalidValue, "sources.source.tiles[0]")]
+    [InlineData(",\"url\":\" \"", StyleErrorCode.InvalidValue, "sources.source.url")]
+    [InlineData(",\"tiles\":[\"x\"],\"scheme\":\"tms\"", StyleErrorCode.Unsupported, "sources.source.scheme")]
+    [InlineData(",\"tiles\":[\"x\"],\"encoding\":\"mlt\"", StyleErrorCode.Unsupported, "sources.source.encoding")]
+    [InlineData(",\"tiles\":[\"x\"],\"unknown\":1", StyleErrorCode.Unsupported, "sources.source.unknown")]
+    public void InvalidSourceValues_AreDiagnosed(
+        string fields,
+        StyleErrorCode expectedCode,
+        string expectedPath)
     {
-        Assert.Throws<StyleCompileException>(() =>
-            StyleCompiler.Compile(StyleTestData.StyleWithSourceFields(fields)));
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithSourceFields(fields));
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Empty(style.Sources);
+        Assert.Equal(expectedCode, diagnostic.Code);
+        Assert.Equal(expectedPath, diagnostic.JsonPath);
+        Assert.Equal(RecoveryScope.Source, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipSource, diagnostic.Disposition);
     }
 
     [Fact]
-    public void SourceWithoutUrlOrTiles_IsRejected()
+    public void SourceWithoutUrlOrTiles_IsDiagnosed()
     {
-        Assert.Throws<StyleCompileException>(() =>
-            StyleCompiler.Compile(StyleTestData.StyleWithSourceFields("")));
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithSourceFields(""));
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Empty(style.Sources);
+        Assert.Equal(StyleErrorCode.InvalidValue, diagnostic.Code);
+        Assert.Equal("sources.source", diagnostic.JsonPath);
+        Assert.Equal(RecoveryScope.Source, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipSource, diagnostic.Disposition);
     }
 
     [Theory]
-    [InlineData("""{"version":8,"sources":{" ":{"type":"vector","url":"x"}},"layers":[]}""")]
-    [InlineData("""{"version":8,"sources":{"s":{"type":"raster","url":"x"}},"layers":[]}""")]
-    [InlineData("""{"version":8,"sources":{"s":{"url":"x"}},"layers":[]}""")]
-    public void InvalidSourceIdentityOrType_IsRejected(string json)
+    [InlineData("""{"version":8,"sources":{" ":{"type":"vector","url":"x"}},"layers":[]}""", StyleErrorCode.InvalidValue, "sources. ")]
+    [InlineData("""{"version":8,"sources":{"s":{"type":"raster","url":"x"}},"layers":[]}""", StyleErrorCode.Unsupported, "sources.s.type")]
+    [InlineData("""{"version":8,"sources":{"s":{"url":"x"}},"layers":[]}""", StyleErrorCode.MissingRequiredProperty, "sources.s.type")]
+    public void InvalidSourceIdentityOrType_IsDiagnosed(
+        string json,
+        StyleErrorCode expectedCode,
+        string expectedPath)
     {
-        Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
+        var style = StyleCompiler.Compile(json);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Empty(style.Sources);
+        Assert.Equal(expectedCode, diagnostic.Code);
+        Assert.Equal(expectedPath, diagnostic.JsonPath);
+        Assert.Equal(RecoveryScope.Source, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipSource, diagnostic.Disposition);
     }
 
     [Theory]
@@ -42,10 +64,15 @@ public class SourceAndFilterTests
     [InlineData(",\"tiles\":[\"x\"],\"bounds\":[0,1,2,3,4]")]
     [InlineData(",\"tiles\":[\"x\"],\"bounds\":[0,10,2,-10]")]
     [InlineData(",\"tiles\":[\"x\"],\"bounds\":[-181,-10,20,10]")]
-    public void InvalidBounds_AreRejected(string fields)
+    public void InvalidBounds_AreDiagnosed(string fields)
     {
-        Assert.Throws<StyleCompileException>(() =>
-            StyleCompiler.Compile(StyleTestData.StyleWithSourceFields(fields)));
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithSourceFields(fields));
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Empty(style.Sources);
+        Assert.Equal(StyleErrorCode.InvalidValue, diagnostic.Code);
+        Assert.Equal("sources.source.bounds", diagnostic.JsonPath);
+        Assert.Equal(RecoveryScope.Source, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipSource, diagnostic.Disposition);
     }
 
     [Fact]

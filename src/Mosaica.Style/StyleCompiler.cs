@@ -48,7 +48,7 @@ public static class StyleCompiler
         RejectUnknown(
             properties,
             "$",
-            ["version", "sources", "layers", "name", "metadata", "center", "zoom", "bearing", "pitch", "light"]);
+            ["version", "sources", "layers", "name", "metadata", "center", "zoom", "bearing", "pitch", "light", "glyphs", "sprite"]);
 
         var version = Required(properties, "version", "$");
         if (version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var versionNumber) || versionNumber != 8)
@@ -59,18 +59,69 @@ public static class StyleCompiler
         var sourcesElement = Required(properties, "sources", "$");
         var layersElement = Required(properties, "layers", "$");
         var diagnostics = new List<StyleDiagnostic>();
-        var sources = ParseSources(sourcesElement, diagnostics);
-        var layers = ParseLayers(layersElement, sources, diagnostics);
+        string? glyphs = null;
+        string? sprite = null;
+        foreach (var property in root.EnumerateObject())
+        {
+            switch (property.Name)
+            {
+                case "glyphs":
+                    glyphs = ParseRootDescriptor(property.Value, property.Name, diagnostics);
+                    break;
+                case "sprite":
+                    sprite = ParseRootDescriptor(property.Value, property.Name, diagnostics);
+                    break;
+                case "center":
+                case "zoom":
+                case "bearing":
+                case "pitch":
+                case "light":
+                    diagnostics.Add(new StyleDiagnostic(
+                        StyleErrorCode.Unsupported,
+                        property.Name,
+                        $"Root property '{property.Name}' is ignored by this renderer.",
+                        RecoveryScope.Root,
+                        DiagnosticDisposition.IgnoreRoot));
+                    break;
+            }
+        }
+
+        var sourceStatuses = new Dictionary<string, StyleErrorCode?>(StringComparer.Ordinal);
+        var sources = ParseSources(sourcesElement, diagnostics, sourceStatuses);
+        var layers = ParseLayers(layersElement, sourceStatuses, diagnostics);
 
         return new CompiledStyle(
             ReadOnly(sources),
             ReadOnly(layers),
-            ReadOnly(diagnostics));
+            ReadOnly(diagnostics),
+            glyphs,
+            sprite);
+    }
+
+    private static string? ParseRootDescriptor(
+        JsonElement element,
+        string path,
+        List<StyleDiagnostic> diagnostics)
+    {
+        if (element.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(element.GetString()))
+        {
+            return element.GetString();
+        }
+
+        diagnostics.Add(new StyleDiagnostic(
+            StyleErrorCode.InvalidValue,
+            path,
+            $"'{path}' must be a non-blank string.",
+            RecoveryScope.Root,
+            DiagnosticDisposition.IgnoreRoot));
+        return null;
     }
 
     private static List<StyleSourceDeclaration> ParseSources(
         JsonElement element,
-        List<StyleDiagnostic> diagnostics)
+        List<StyleDiagnostic> diagnostics,
+        Dictionary<string, StyleErrorCode?> sourceStatuses)
     {
         RequireKind(element, JsonValueKind.Object, "sources");
         var declarations = new List<StyleSourceDeclaration>();
@@ -84,64 +135,114 @@ public static class StyleCompiler
                 throw Error(StyleErrorCode.DuplicateProperty, path, $"Duplicate source id '{property.Name}'.");
             }
 
+            sourceStatuses.Add(property.Name, null);
             if (string.IsNullOrWhiteSpace(property.Name))
             {
-                throw Error(StyleErrorCode.InvalidValue, path, "Source id must not be blank.");
+                const StyleErrorCode blankSourceFailure = StyleErrorCode.InvalidValue;
+                sourceStatuses[property.Name] = blankSourceFailure;
+                diagnostics.Add(new StyleDiagnostic(
+                    blankSourceFailure,
+                    path,
+                    "Source id must not be blank; the source was skipped.",
+                    RecoveryScope.Source,
+                    DiagnosticDisposition.SkipSource));
+                continue;
             }
 
-            declarations.Add(ParseSource(property.Name, property.Value, path, diagnostics));
+            var declaration = ParseSource(property.Name, property.Value, path, diagnostics, out var failureCode);
+            sourceStatuses[property.Name] = failureCode;
+            if (declaration is not null)
+            {
+                declarations.Add(declaration);
+            }
         }
 
         return declarations;
     }
 
-    private static StyleSourceDeclaration ParseSource(
+    private static StyleSourceDeclaration? ParseSource(
         string id,
         JsonElement element,
         string path,
-        List<StyleDiagnostic> diagnostics)
+        List<StyleDiagnostic> diagnostics,
+        out StyleErrorCode? failureCode)
     {
-        RequireKind(element, JsonValueKind.Object, path);
-        var properties = ReadObject(element, path);
-        RejectUnknown(
-            properties,
-            path,
-            ["type", "url", "tiles", "minzoom", "maxzoom", "bounds", "scheme", "encoding"]);
-
-        var type = RequiredString(properties, "type", path);
-        if (!string.Equals(type, "vector", StringComparison.Ordinal))
+        try
         {
-            throw Error(StyleErrorCode.Unsupported, $"{path}.type", "Only vector sources are supported.");
-        }
-
-        var url = OptionalNonBlankString(properties, "url", path);
-        var tiles = ParseTiles(properties, path);
-        if (url is null && tiles.Count == 0)
-        {
-            throw Error(
-                StyleErrorCode.InvalidValue,
+            RequireKind(element, JsonValueKind.Object, path);
+            var properties = ReadObject(element, path);
+            RejectUnknown(
+                properties,
                 path,
-                "A vector source must provide url, tiles, or both.");
-        }
+                ["type", "url", "tiles", "minzoom", "maxzoom", "bounds", "scheme", "encoding", "attribution"]);
 
-        var minZoom = OptionalFiniteDouble(properties, "minzoom", path, 0.0);
-        var maxZoom = OptionalFiniteDouble(properties, "maxzoom", path, 22.0);
-        if (minZoom > maxZoom)
+            var type = RequiredString(properties, "type", path);
+            if (!string.Equals(type, "vector", StringComparison.Ordinal))
+            {
+                throw Error(StyleErrorCode.Unsupported, $"{path}.type", "Only vector sources are supported.");
+            }
+
+            var url = OptionalNonBlankString(properties, "url", path);
+            var tiles = ParseTiles(properties, path);
+            if (url is null && tiles.Count == 0)
+            {
+                throw Error(
+                    StyleErrorCode.InvalidValue,
+                    path,
+                    "A vector source must provide url, tiles, or both.");
+            }
+
+            var minZoom = OptionalFiniteDouble(properties, "minzoom", path, 0.0);
+            var maxZoom = OptionalFiniteDouble(properties, "maxzoom", path, 22.0);
+            if (minZoom > maxZoom)
+            {
+                throw Error(StyleErrorCode.InvalidValue, path, "Source minzoom must not exceed maxzoom.");
+            }
+
+            var bounds = ParseBounds(properties, path);
+            ValidateExactString(properties, "scheme", path, "xyz");
+            ValidateExactString(properties, "encoding", path, "mvt");
+
+            string? attribution = null;
+            if (properties.TryGetValue("attribution", out var attributionElement))
+            {
+                if (attributionElement.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(attributionElement.GetString()))
+                {
+                    attribution = attributionElement.GetString();
+                }
+                else
+                {
+                    diagnostics.Add(new StyleDiagnostic(
+                        StyleErrorCode.InvalidValue,
+                        $"{path}.attribution",
+                        "Attribution must be a non-blank string; the source remains usable.",
+                        RecoveryScope.Property,
+                        DiagnosticDisposition.DefaultProperty));
+                }
+            }
+
+            failureCode = null;
+            return new StyleSourceDeclaration(
+                id,
+                url,
+                ReadOnly(tiles),
+                minZoom,
+                maxZoom,
+                bounds,
+                attribution);
+        }
+        catch (StyleCompileException exception)
         {
-            throw Error(StyleErrorCode.InvalidValue, path, "Source minzoom must not exceed maxzoom.");
+            failureCode = exception.Code;
+            diagnostics.Add(new StyleDiagnostic(
+                exception.Code,
+                exception.JsonPath,
+                exception.Message,
+                RecoveryScope.Source,
+                DiagnosticDisposition.SkipSource));
+            return null!;
         }
-
-        var bounds = ParseBounds(properties, path);
-        ValidateExactString(properties, "scheme", path, "xyz");
-        ValidateExactString(properties, "encoding", path, "mvt");
-
-        return new StyleSourceDeclaration(
-            id,
-            url,
-            ReadOnly(tiles),
-            minZoom,
-            maxZoom,
-            bounds);
     }
 
     private static List<string> ParseTiles(
@@ -212,19 +313,18 @@ public static class StyleCompiler
 
     private static List<CompiledLayer> ParseLayers(
         JsonElement element,
-        IReadOnlyCollection<StyleSourceDeclaration> sources,
+        IReadOnlyDictionary<string, StyleErrorCode?> sourceStatuses,
         List<StyleDiagnostic> diagnostics)
     {
         RequireKind(element, JsonValueKind.Array, "layers");
         var layers = new List<CompiledLayer>();
         var ids = new HashSet<string>(StringComparer.Ordinal);
-        var sourceIds = sources.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
         var index = 0;
 
         foreach (var layerElement in element.EnumerateArray())
         {
             var path = $"layers[{index}]";
-            var layer = ParseLayer(layerElement, path, ids, sourceIds, diagnostics);
+            var layer = ParseLayer(layerElement, path, ids, sourceStatuses, diagnostics);
             if (layer is not null)
             {
                 layers.Add(layer);
@@ -240,15 +340,11 @@ public static class StyleCompiler
         JsonElement element,
         string path,
         HashSet<string> ids,
-        HashSet<string> sourceIds,
+        IReadOnlyDictionary<string, StyleErrorCode?> sourceStatuses,
         List<StyleDiagnostic> diagnostics)
     {
         RequireKind(element, JsonValueKind.Object, path);
         var properties = ReadObject(element, path);
-        RejectUnknown(
-            properties,
-            path,
-            ["id", "type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout", "paint", "metadata"]);
 
         var id = RequiredNonBlankString(properties, "id", path);
         if (!ids.Add(id))
@@ -261,11 +357,59 @@ public static class StyleCompiler
         {
             "fill" => StyleLayerType.Fill,
             "line" => StyleLayerType.Line,
-            _ => throw Error(StyleErrorCode.Unsupported, $"{path}.type", $"Layer type '{typeName}' is unsupported."),
+            _ => (StyleLayerType?)null,
         };
+        if (type is null)
+        {
+            diagnostics.Add(new StyleDiagnostic(
+                StyleErrorCode.Unsupported,
+                $"{path}.type",
+                $"Layer type '{typeName}' is unsupported; the layer was skipped.",
+                RecoveryScope.Layer,
+                DiagnosticDisposition.SkipLayer));
+            return null;
+        }
 
-        var sourceId = RequiredNonBlankString(properties, "source", path);
-        if (!sourceIds.Contains(sourceId))
+        foreach (var property in element.EnumerateObject())
+        {
+            if (property.Name is "id" or "type" or "source" or "source-layer" or "minzoom" or "maxzoom"
+                or "filter" or "layout" or "paint" or "metadata")
+            {
+                continue;
+            }
+
+            diagnostics.Add(new StyleDiagnostic(
+                StyleErrorCode.Unsupported,
+                $"{path}.{property.Name}",
+                $"Property '{property.Name}' is unsupported; the layer was skipped.",
+                RecoveryScope.Layer,
+                DiagnosticDisposition.SkipLayer));
+            return null;
+        }
+
+        if (!properties.TryGetValue("source", out var sourceElement))
+        {
+            AddSkipLayerDiagnostic(
+                diagnostics,
+                StyleErrorCode.MissingRequiredProperty,
+                $"{path}.source",
+                "Required property 'source' is missing; the layer was skipped.");
+            return null;
+        }
+
+        if (sourceElement.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(sourceElement.GetString()))
+        {
+            AddSkipLayerDiagnostic(
+                diagnostics,
+                StyleErrorCode.InvalidValue,
+                $"{path}.source",
+                "'source' must be a non-blank string; the layer was skipped.");
+            return null;
+        }
+
+        var sourceId = sourceElement.GetString()!;
+        if (!sourceStatuses.TryGetValue(sourceId, out var sourceFailure))
         {
             diagnostics.Add(new StyleDiagnostic(
                 StyleErrorCode.UndefinedSource,
@@ -276,7 +420,39 @@ public static class StyleCompiler
             return null;
         }
 
-        var sourceLayer = RequiredNonBlankString(properties, "source-layer", path);
+        if (sourceFailure is not null)
+        {
+            diagnostics.Add(new StyleDiagnostic(
+                sourceFailure.Value,
+                $"{path}.source",
+                $"Source '{sourceId}' is defined but unusable; the layer was skipped.",
+                RecoveryScope.Layer,
+                DiagnosticDisposition.SkipLayer));
+            return null;
+        }
+
+        if (!properties.TryGetValue("source-layer", out var sourceLayerElement))
+        {
+            AddSkipLayerDiagnostic(
+                diagnostics,
+                StyleErrorCode.MissingRequiredProperty,
+                $"{path}.source-layer",
+                "Required property 'source-layer' is missing; the layer was skipped.");
+            return null;
+        }
+
+        if (sourceLayerElement.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(sourceLayerElement.GetString()))
+        {
+            AddSkipLayerDiagnostic(
+                diagnostics,
+                StyleErrorCode.InvalidValue,
+                $"{path}.source-layer",
+                "'source-layer' must be a non-blank string; the layer was skipped.");
+            return null;
+        }
+
+        var sourceLayer = sourceLayerElement.GetString()!;
         var minZoom = OptionalFiniteDouble(properties, "minzoom", path, 0.0);
         var maxZoom = OptionalFiniteDouble(properties, "maxzoom", path, 24.0);
         if (minZoom < 0.0 || maxZoom > 24.0 || minZoom > maxZoom)
@@ -284,7 +460,34 @@ public static class StyleCompiler
             throw Error(StyleErrorCode.InvalidValue, path, "Layer zoom range must satisfy 0 <= minzoom <= maxzoom <= 24.");
         }
 
-        var visible = ParseVisibility(properties, path);
+        var visible = true;
+        var skipLayer = false;
+        FillPaint? fillPaint = null;
+        LinePaint? linePaint = null;
+        foreach (var property in element.EnumerateObject())
+        {
+            if (property.Name == "layout")
+            {
+                visible = ParseVisibility(property.Value, $"{path}.layout", diagnostics, ref skipLayer);
+            }
+            else if (property.Name == "paint")
+            {
+                if (type == StyleLayerType.Fill)
+                {
+                    fillPaint = ParseFillPaint(property.Value, $"{path}.paint", diagnostics, ref skipLayer);
+                }
+                else
+                {
+                    linePaint = ParseLinePaint(property.Value, $"{path}.paint", diagnostics, ref skipLayer);
+                }
+            }
+        }
+
+        if (skipLayer)
+        {
+            return null;
+        }
+
         var filter = properties.TryGetValue("filter", out var filterElement)
             ? new CompiledFilter(ParseFilter(filterElement, $"{path}.filter"))
             : CompiledFilter.AlwaysTrue;
@@ -298,7 +501,7 @@ public static class StyleCompiler
                 maxZoom,
                 visible,
                 filter,
-                ParseFillPaint(properties, path))
+                fillPaint ?? new FillPaint(Black, 1.0, Black))
             : CompiledLayer.CreateLine(
                 id,
                 sourceId,
@@ -307,145 +510,545 @@ public static class StyleCompiler
                 maxZoom,
                 visible,
                 filter,
-                ParseLinePaint(properties, path));
+                linePaint ?? new LinePaint(Black, 1.0, 1.0));
     }
 
     private static bool ParseVisibility(
-        IReadOnlyDictionary<string, JsonElement> properties,
-        string path)
+        JsonElement layout,
+        string path,
+        List<StyleDiagnostic> diagnostics,
+        ref bool skipLayer)
     {
-        if (!properties.TryGetValue("layout", out var layout))
+        RequireKind(layout, JsonValueKind.Object, path);
+        var values = ReadObject(layout, path);
+        var visible = true;
+        foreach (var property in layout.EnumerateObject())
         {
-            return true;
+            switch (property.Name)
+            {
+                case "visibility":
+                    if (property.Value.ValueKind != JsonValueKind.String)
+                    {
+                        throw Error(StyleErrorCode.InvalidValue, $"{path}.visibility", "visibility must be a string.");
+                    }
+
+                    visible = property.Value.GetString() switch
+                    {
+                        "visible" => true,
+                        "none" => false,
+                        _ => throw Error(StyleErrorCode.InvalidValue, $"{path}.visibility", "visibility must be 'visible' or 'none'."),
+                    };
+                    break;
+                case "line-cap":
+                case "line-join":
+                    AddDefaultPropertyDiagnostic(diagnostics, property.Name, $"{path}.{property.Name}");
+                    break;
+                default:
+                    AddSkipLayerDiagnostic(
+                        diagnostics,
+                        StyleErrorCode.Unsupported,
+                        $"{path}.{property.Name}",
+                        $"Layout property '{property.Name}' is unsupported; the layer was skipped.");
+                    skipLayer = true;
+                    return visible;
+            }
         }
 
-        RequireKind(layout, JsonValueKind.Object, $"{path}.layout");
-        var values = ReadObject(layout, $"{path}.layout");
-        RejectUnknown(values, $"{path}.layout", ["visibility"]);
-        if (!values.TryGetValue("visibility", out var visibility))
-        {
-            return true;
-        }
-
-        if (visibility.ValueKind != JsonValueKind.String)
-        {
-            throw Error(StyleErrorCode.InvalidValue, $"{path}.layout.visibility", "visibility must be a string.");
-        }
-
-        return visibility.GetString() switch
-        {
-            "visible" => true,
-            "none" => false,
-            _ => throw Error(StyleErrorCode.InvalidValue, $"{path}.layout.visibility", "visibility must be 'visible' or 'none'."),
-        };
+        return visible;
     }
 
     private static FillPaint ParseFillPaint(
-        IReadOnlyDictionary<string, JsonElement> properties,
-        string path)
+        JsonElement paint,
+        string path,
+        List<StyleDiagnostic> diagnostics,
+        ref bool skipLayer)
     {
-        var values = ParsePaintObject(properties, path);
-        RejectUnknown(values, $"{path}.paint", ["fill-color", "fill-opacity", "fill-outline-color"]);
+        RequireKind(paint, JsonValueKind.Object, path);
+        var values = ReadObject(paint, path);
+        var color = Black;
+        var outline = Black;
+        var opacity = 1.0;
+        var hasColor = false;
+        var hasPaintSkipTrigger = paint.EnumerateObject()
+            .Any(property => property.Name is "fill-pattern" or "line-gap-width");
+        foreach (var property in paint.EnumerateObject())
+        {
+            if (hasPaintSkipTrigger
+                && property.Name is not ("fill-pattern" or "line-gap-width")
+                && HasStopsObject(property.Value))
+            {
+                continue;
+            }
 
-        var color = OptionalColor(values, "fill-color", $"{path}.paint", Black);
-        var opacity = OptionalRange(values, "fill-opacity", $"{path}.paint", 1.0, 0.0, 1.0);
-        var outline = OptionalColor(values, "fill-outline-color", $"{path}.paint", color);
+            var propertyPath = $"{path}.{property.Name}";
+            switch (property.Name)
+            {
+                case "fill-color":
+                    if (TryParseColor(property.Value, propertyPath, out var fillColor, out var fillCode, out var fillMessage))
+                    {
+                        color = fillColor;
+                        hasColor = true;
+                    }
+                    else
+                    {
+                        AddSkipLayerDiagnostic(diagnostics, fillCode, propertyPath, fillMessage);
+                        skipLayer = true;
+                    }
+                    break;
+                case "fill-outline-color":
+                    if (TryParseColor(property.Value, propertyPath, out var outlineColor, out var outlineCode, out var outlineMessage))
+                    {
+                        outline = outlineColor;
+                    }
+                    else
+                    {
+                        AddSkipLayerDiagnostic(diagnostics, outlineCode, propertyPath, outlineMessage);
+                        skipLayer = true;
+                    }
+                    break;
+                case "fill-opacity":
+                    opacity = ReadRangeValue(property.Value, propertyPath, 0.0, 1.0);
+                    break;
+                case "fill-antialias":
+                case "line-blur":
+                    AddDefaultPropertyDiagnostic(diagnostics, property.Name, propertyPath);
+                    break;
+                case "fill-translate-anchor":
+                    break;
+                case "fill-translate":
+                    AddSkipLayerDiagnostic(
+                        diagnostics,
+                        StyleErrorCode.Unsupported,
+                        propertyPath,
+                        $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
+                    skipLayer = true;
+                    break;
+                case "fill-pattern":
+                case "line-gap-width":
+                    AddSkipLayerDiagnostic(
+                        diagnostics,
+                        StyleErrorCode.Unsupported,
+                        propertyPath,
+                        $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
+                    skipLayer = true;
+                    return new FillPaint(color, opacity, outline);
+                default:
+                    AddSkipLayerDiagnostic(
+                        diagnostics,
+                        StyleErrorCode.Unsupported,
+                        propertyPath,
+                        $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
+                    skipLayer = true;
+                    break;
+            }
+        }
+
+        if (!hasColor)
+        {
+            outline = color;
+        }
+
+        if (!values.ContainsKey("fill-outline-color"))
+        {
+            outline = color;
+        }
+
         return new FillPaint(color, opacity, outline);
     }
 
     private static LinePaint ParseLinePaint(
-        IReadOnlyDictionary<string, JsonElement> properties,
-        string path)
+        JsonElement paint,
+        string path,
+        List<StyleDiagnostic> diagnostics,
+        ref bool skipLayer)
     {
-        var values = ParsePaintObject(properties, path);
-        RejectUnknown(values, $"{path}.paint", ["line-color", "line-opacity", "line-width"]);
+        RequireKind(paint, JsonValueKind.Object, path);
+        var color = Black;
+        var opacity = 1.0;
+        var width = 1.0;
+        var hasPaintSkipTrigger = paint.EnumerateObject()
+            .Any(property => property.Name is "fill-pattern" or "line-gap-width");
+        foreach (var property in paint.EnumerateObject())
+        {
+            if (hasPaintSkipTrigger
+                && property.Name is not ("fill-pattern" or "line-gap-width")
+                && HasStopsObject(property.Value))
+            {
+                continue;
+            }
 
-        var color = OptionalColor(values, "line-color", $"{path}.paint", Black);
-        var opacity = OptionalRange(values, "line-opacity", $"{path}.paint", 1.0, 0.0, 1.0);
-        var width = OptionalRange(values, "line-width", $"{path}.paint", 1.0, 0.0, double.MaxValue);
+            var propertyPath = $"{path}.{property.Name}";
+            switch (property.Name)
+            {
+                case "line-color":
+                    if (TryParseColor(property.Value, propertyPath, out var lineColor, out var lineCode, out var lineMessage))
+                    {
+                        color = lineColor;
+                    }
+                    else
+                    {
+                        AddSkipLayerDiagnostic(diagnostics, lineCode, propertyPath, lineMessage);
+                        skipLayer = true;
+                    }
+                    break;
+                case "line-opacity":
+                    opacity = ReadRangeValue(property.Value, propertyPath, 0.0, 1.0);
+                    break;
+                case "line-width":
+                    width = ReadRangeValue(property.Value, propertyPath, 0.0, double.MaxValue);
+                    break;
+                case "line-cap":
+                case "line-join":
+                case "line-dasharray":
+                case "fill-antialias":
+                case "line-blur":
+                    AddDefaultPropertyDiagnostic(diagnostics, property.Name, propertyPath);
+                    break;
+                case "fill-translate-anchor":
+                    break;
+                case "fill-pattern":
+                case "line-gap-width":
+                    AddSkipLayerDiagnostic(
+                        diagnostics,
+                        StyleErrorCode.Unsupported,
+                        propertyPath,
+                        $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
+                    skipLayer = true;
+                    return new LinePaint(color, opacity, width);
+                case "fill-translate":
+                    AddSkipLayerDiagnostic(
+                        diagnostics,
+                        StyleErrorCode.Unsupported,
+                        propertyPath,
+                        $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
+                    skipLayer = true;
+                    break;
+                default:
+                    AddSkipLayerDiagnostic(
+                        diagnostics,
+                        StyleErrorCode.Unsupported,
+                        propertyPath,
+                        $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
+                    skipLayer = true;
+                    break;
+            }
+        }
+
         return new LinePaint(color, opacity, width);
     }
 
-    private static IReadOnlyDictionary<string, JsonElement> ParsePaintObject(
-        IReadOnlyDictionary<string, JsonElement> properties,
-        string path)
+    private static double ReadRangeValue(
+        JsonElement element,
+        string path,
+        double minimum,
+        double maximum)
     {
-        if (!properties.TryGetValue("paint", out var paint))
+        if (element.ValueKind == JsonValueKind.Array)
         {
-            return new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            ThrowUnsupportedExpression(element, path);
         }
 
-        RequireKind(paint, JsonValueKind.Object, $"{path}.paint");
-        return ReadObject(paint, $"{path}.paint");
+        var value = ReadFiniteDouble(element, path);
+        if (value < minimum || value > maximum)
+        {
+            throw Error(StyleErrorCode.InvalidValue, path, $"Value must be in [{minimum}, {maximum}].");
+        }
+
+        return value;
     }
 
-    private static StyleColor OptionalColor(
-        IReadOnlyDictionary<string, JsonElement> properties,
-        string name,
+    private static void AddDefaultPropertyDiagnostic(
+        List<StyleDiagnostic> diagnostics,
+        string propertyName,
+        string path) =>
+        diagnostics.Add(new StyleDiagnostic(
+            StyleErrorCode.Unsupported,
+            path,
+            $"Property '{propertyName}' is unsupported; the default is used.",
+            RecoveryScope.Property,
+            DiagnosticDisposition.DefaultProperty));
+
+    private static void AddSkipLayerDiagnostic(
+        List<StyleDiagnostic> diagnostics,
+        StyleErrorCode code,
         string path,
-        StyleColor fallback)
+        string message) =>
+        diagnostics.Add(new StyleDiagnostic(
+            code,
+            path,
+            message,
+            RecoveryScope.Layer,
+            DiagnosticDisposition.SkipLayer));
+
+    private static bool TryParseColor(
+        JsonElement element,
+        string path,
+        out StyleColor color,
+        out StyleErrorCode code,
+        out string message)
     {
-        if (!properties.TryGetValue(name, out var element))
-        {
-            return fallback;
-        }
+        color = Black;
+        code = StyleErrorCode.InvalidValue;
+        message = "Color is invalid.";
 
         if (element.ValueKind == JsonValueKind.Array)
         {
-            ThrowUnsupportedExpression(element, $"{path}.{name}");
+            ThrowUnsupportedExpression(element, path);
+        }
+
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            if (element.EnumerateObject().Any(property => property.Name is "stops"))
+            {
+                throw Error(StyleErrorCode.InvalidValue, path, "Color stops are not supported by this compiler.");
+            }
+
+            message = "Color must be a string; the layer was skipped.";
+            return false;
         }
 
         if (element.ValueKind != JsonValueKind.String)
         {
-            throw Error(StyleErrorCode.InvalidValue, $"{path}.{name}", "Color must be a string.");
+            message = "Color must be a string; the layer was skipped.";
+            return false;
         }
 
-        var value = element.GetString()!;
-        if (value.Length is not (7 or 9) || value[0] != '#')
+        var value = TrimAsciiWhitespace(element.GetString()!);
+        if (value.StartsWith('#'))
         {
-            throw Error(StyleErrorCode.Unsupported, $"{path}.{name}", "Only #RRGGBB and #RRGGBBAA colors are supported.");
+            if (TryParseHexColor(value, out color))
+            {
+                return true;
+            }
+
+            message = "Color contains an invalid hexadecimal form; the layer was skipped.";
+            return false;
         }
 
-        if (!byte.TryParse(value.AsSpan(1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var r)
-            || !byte.TryParse(value.AsSpan(3, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var g)
-            || !byte.TryParse(value.AsSpan(5, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var b)
-            || (value.Length == 9
-                && !byte.TryParse(value.AsSpan(7, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _)))
+        var open = value.IndexOf('(');
+        if (open <= 0 || value.Length < open + 2 || value[^1] != ')')
         {
-            throw Error(StyleErrorCode.InvalidValue, $"{path}.{name}", "Color contains invalid hexadecimal digits.");
+            code = StyleErrorCode.Unsupported;
+            message = "Named or malformed colors are unsupported; the layer was skipped.";
+            return false;
         }
 
-        var a = value.Length == 9
-            ? byte.Parse(value.AsSpan(7, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture)
-            : byte.MaxValue;
-        return new StyleColor(r, g, b, a);
+        var function = TrimAsciiWhitespace(value[..open]);
+        var body = value[(open + 1)..^1];
+        if (body.Contains('(') || body.Contains(')') || !TrySplitColorArguments(body, out var parts))
+        {
+            message = "Color function syntax is invalid; the layer was skipped.";
+            return false;
+        }
+
+        if (string.Equals(function, "rgb", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(function, "rgba", StringComparison.OrdinalIgnoreCase))
+        {
+            var hasAlpha = string.Equals(function, "rgba", StringComparison.OrdinalIgnoreCase);
+            if (parts.Length != (hasAlpha ? 4 : 3)
+                || !TryNumber(parts[0], out var red)
+                || !TryNumber(parts[1], out var green)
+                || !TryNumber(parts[2], out var blue)
+                || !IsInRange(red, 0, 255)
+                || !IsInRange(green, 0, 255)
+                || !IsInRange(blue, 0, 255))
+            {
+                message = "RGB color components must be finite numbers in [0, 255]; the layer was skipped.";
+                return false;
+            }
+
+            var alpha = 1.0;
+            if (hasAlpha && (!TryNumber(parts[3], out alpha) || !IsInRange(alpha, 0, 1)))
+            {
+                message = "Alpha must be a finite number in [0, 1]; the layer was skipped.";
+                return false;
+            }
+
+            color = new StyleColor(
+                RoundByte(red),
+                RoundByte(green),
+                RoundByte(blue),
+                RoundByte(alpha * 255.0));
+            return true;
+        }
+
+        if (string.Equals(function, "hsl", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(function, "hsla", StringComparison.OrdinalIgnoreCase))
+        {
+            var hasAlpha = string.Equals(function, "hsla", StringComparison.OrdinalIgnoreCase);
+            if (parts.Length != (hasAlpha ? 4 : 3)
+                || !TryNumber(parts[0], out var hue)
+                || !TryPercent(parts[1], out var saturation)
+                || !TryPercent(parts[2], out var lightness)
+                || !IsInRange(saturation, 0, 100)
+                || !IsInRange(lightness, 0, 100))
+            {
+                message = "HSL components are invalid or outside their supported ranges; the layer was skipped.";
+                return false;
+            }
+
+            var alpha = 1.0;
+            if (hasAlpha && (!TryNumber(parts[3], out alpha) || !IsInRange(alpha, 0, 1)))
+            {
+                message = "Alpha must be a finite number in [0, 1]; the layer was skipped.";
+                return false;
+            }
+
+            color = HslToColor(hue, saturation / 100.0, lightness / 100.0, alpha);
+            return true;
+        }
+
+        code = StyleErrorCode.Unsupported;
+        message = "This color function is unsupported; the layer was skipped.";
+        return false;
     }
 
-    private static double OptionalRange(
-        IReadOnlyDictionary<string, JsonElement> properties,
-        string name,
-        string path,
-        double fallback,
-        double minimum,
-        double maximum)
+    private static bool HasStopsObject(JsonElement element) =>
+        element.ValueKind == JsonValueKind.Object
+        && element.EnumerateObject().Any(property => property.Name is "stops");
+
+    private static bool TryParseHexColor(string value, out StyleColor color)
     {
-        if (!properties.TryGetValue(name, out var element))
+        color = Black;
+        if (value.Length is not (4 or 5 or 7 or 9))
         {
-            return fallback;
+            return false;
         }
 
-        if (element.ValueKind == JsonValueKind.Array)
+        var digits = value.AsSpan(1);
+        if (value.Length is 4 or 5)
         {
-            ThrowUnsupportedExpression(element, $"{path}.{name}");
+            Span<byte> channels = stackalloc byte[4];
+            var count = digits.Length;
+            for (var index = 0; index < count; index++)
+            {
+                var nibble = HexValue(digits[index]);
+                if (nibble < 0)
+                {
+                    return false;
+                }
+
+                channels[index] = (byte)(nibble * 17);
+            }
+
+            color = new StyleColor(
+                channels[0],
+                channels[1],
+                channels[2],
+                count == 4 ? channels[3] : byte.MaxValue);
+            return true;
         }
 
-        var value = ReadFiniteDouble(element, $"{path}.{name}");
-        if (value < minimum || value > maximum)
+        Span<byte> expanded = stackalloc byte[4];
+        var channelCount = value.Length == 7 ? 3 : 4;
+        for (var index = 0; index < channelCount; index++)
         {
-            throw Error(StyleErrorCode.InvalidValue, $"{path}.{name}", $"Value must be in [{minimum}, {maximum}].");
+            var high = HexValue(digits[index * 2]);
+            var low = HexValue(digits[index * 2 + 1]);
+            if (high < 0 || low < 0)
+            {
+                return false;
+            }
+
+            expanded[index] = (byte)((high << 4) | low);
         }
 
-        return value;
+        color = new StyleColor(expanded[0], expanded[1], expanded[2], value.Length == 9 ? expanded[3] : byte.MaxValue);
+        return true;
+    }
+
+    private static int HexValue(char value) =>
+        value is >= '0' and <= '9' ? value - '0'
+        : value is >= 'a' and <= 'f' ? value - 'a' + 10
+        : value is >= 'A' and <= 'F' ? value - 'A' + 10
+        : -1;
+
+    private static bool TrySplitColorArguments(string body, out string[] parts)
+    {
+        var values = body.Split(',', StringSplitOptions.None)
+            .Select(TrimAsciiWhitespace)
+            .ToArray();
+        if (values.Any(value => value.Length == 0))
+        {
+            parts = [];
+            return false;
+        }
+
+        parts = values;
+        return true;
+    }
+
+    private static string TrimAsciiWhitespace(string value)
+    {
+        var start = 0;
+        var end = value.Length;
+        while (start < end && (value[start] == ' ' || value[start] == '\t'))
+        {
+            start++;
+        }
+
+        while (end > start && (value[end - 1] == ' ' || value[end - 1] == '\t'))
+        {
+            end--;
+        }
+
+        return value[start..end];
+    }
+
+    private static bool TryNumber(string token, out double value)
+    {
+        value = 0;
+        if (token.Any(char.IsWhiteSpace)
+            || !double.TryParse(
+                token,
+                NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent,
+                CultureInfo.InvariantCulture,
+                out value))
+        {
+            return false;
+        }
+
+        return double.IsFinite(value);
+    }
+
+    private static bool TryPercent(string token, out double value)
+    {
+        value = 0;
+        if (token.Length == 0 || token[^1] != '%')
+        {
+            return false;
+        }
+
+        return TryNumber(token[..^1], out value);
+    }
+
+    private static bool IsInRange(double value, double minimum, double maximum) =>
+        double.IsFinite(value) && value >= minimum && value <= maximum;
+
+    private static byte RoundByte(double value) =>
+        (byte)Math.Round(value, MidpointRounding.AwayFromZero);
+
+    private static StyleColor HslToColor(double hue, double saturation, double lightness, double alpha)
+    {
+        var normalizedHue = ((hue % 360.0) + 360.0) % 360.0 / 360.0;
+        var chroma = (1.0 - Math.Abs(2.0 * lightness - 1.0)) * saturation;
+        var x = chroma * (1.0 - Math.Abs((normalizedHue * 6.0 % 2.0) - 1.0));
+        var match = lightness - chroma / 2.0;
+        var (red, green, blue) = normalizedHue switch
+        {
+            < 1.0 / 6.0 => (chroma, x, 0.0),
+            < 2.0 / 6.0 => (x, chroma, 0.0),
+            < 3.0 / 6.0 => (0.0, chroma, x),
+            < 4.0 / 6.0 => (0.0, x, chroma),
+            < 5.0 / 6.0 => (x, 0.0, chroma),
+            _ => (chroma, 0.0, x),
+        };
+
+        return new StyleColor(
+            RoundByte((red + match) * 255.0),
+            RoundByte((green + match) * 255.0),
+            RoundByte((blue + match) * 255.0),
+            RoundByte(alpha * 255.0));
     }
 
     private static FilterNode ParseFilter(JsonElement element, string path)

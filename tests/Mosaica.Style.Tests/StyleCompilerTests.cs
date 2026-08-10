@@ -334,13 +334,15 @@ public class StyleCompilerTests
     [Fact]
     public void UnknownPaint_HasExactPropertyPathAndCode()
     {
-        var exception = Assert.Throws<StyleCompileException>(() =>
-            StyleCompiler.Compile(
-                StyleTestData.StyleWithLayerFields(
-                    ",\"paint\":{\"fill-pattern\":\"x\"}")));
+        var style = StyleCompiler.Compile(
+            StyleTestData.StyleWithLayerFields(
+                ",\"paint\":{\"fill-pattern\":\"x\"}"));
 
-        Assert.Equal(StyleErrorCode.Unsupported, exception.Code);
-        Assert.Equal("layers[0].paint.fill-pattern", exception.JsonPath);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Equal(StyleErrorCode.Unsupported, diagnostic.Code);
+        Assert.Equal("layers[0].paint.fill-pattern", diagnostic.JsonPath);
+        Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
     }
 
     [Fact]
@@ -435,17 +437,30 @@ public class StyleCompilerTests
         AssertFailure("""{"sources":{},"layers":[]}""", StyleErrorCode.MissingRequiredProperty);
         AssertFailure("""{"version":8,"layers":[]}""", StyleErrorCode.MissingRequiredProperty);
         AssertFailure("""{"version":8,"sources":{}}""", StyleErrorCode.MissingRequiredProperty);
-        AssertFailure(
+        AssertLayerDiagnostic(
             """{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source-layer":"x"}]}""",
-            StyleErrorCode.MissingRequiredProperty);
-        AssertFailure(
+            StyleErrorCode.MissingRequiredProperty,
+            "layers[0].source");
+        AssertLayerDiagnostic(
             """{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s"}]}""",
-            StyleErrorCode.MissingRequiredProperty);
+            StyleErrorCode.MissingRequiredProperty,
+            "layers[0].source-layer");
 
         static void AssertFailure(string json, StyleErrorCode code) =>
             Assert.Equal(
                 code,
                 Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json)).Code);
+
+        static void AssertLayerDiagnostic(string json, StyleErrorCode code, string path)
+        {
+            var style = StyleCompiler.Compile(json);
+            var diagnostic = Assert.Single(style.Diagnostics);
+            Assert.Empty(style.Layers);
+            Assert.Equal(code, diagnostic.Code);
+            Assert.Equal(path, diagnostic.JsonPath);
+            Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
+            Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
+        }
     }
 
     [Fact]
@@ -475,10 +490,13 @@ public class StyleCompilerTests
     [InlineData("fill-extrusion")]
     public void UnsupportedLayerType_IsRejected(string type)
     {
-        var exception = Assert.Throws<StyleCompileException>(() =>
-            StyleCompiler.Compile(StyleTestData.StyleWithLayerFields("", type)));
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields("", type));
 
-        Assert.Equal(StyleErrorCode.Unsupported, exception.Code);
+        Assert.Empty(style.Layers);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Equal(StyleErrorCode.Unsupported, diagnostic.Code);
+        Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
     }
 
     [Fact]
@@ -501,44 +519,71 @@ public class StyleCompilerTests
     }
 
     [Theory]
-    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s"}]}""")]
-    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s","source-layer":""}]}""")]
-    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"","type":"fill","source":"s","source-layer":"x"}]}""")]
-    public void BlankOrMissingLayerIdentityFields_AreRejected(string json)
+    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s"}]}""", StyleErrorCode.MissingRequiredProperty, "layers[0].source-layer")]
+    [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s","source-layer":""}]}""", StyleErrorCode.InvalidValue, "layers[0].source-layer")]
+    public void MissingOrBlankLayerSourceReferences_AreDiagnosed(
+        string json,
+        StyleErrorCode expectedCode,
+        string expectedPath)
     {
-        Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
+        var style = StyleCompiler.Compile(json);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Empty(style.Layers);
+        Assert.Equal(expectedCode, diagnostic.Code);
+        Assert.Equal(expectedPath, diagnostic.JsonPath);
+        Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
+    }
+
+    [Fact]
+    public void BlankLayerId_RemainsFatal()
+    {
+        var json = """{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"","type":"fill","source":"s","source-layer":"x"}]}""";
+
+        var exception = Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
+
+        Assert.Equal(StyleErrorCode.InvalidValue, exception.Code);
+        Assert.Equal("layers[0].id", exception.JsonPath);
     }
 
     [Theory]
-    [InlineData(",\"paint\":{\"fill-pattern\":\"x\"}")]
-    [InlineData(",\"paint\":{\"made-up\":1}")]
-    [InlineData(",\"layout\":{\"line-cap\":\"round\"}")]
-    public void UnsupportedPaintOrLayoutProperty_IsRejected(string fields)
+    [InlineData(",\"paint\":{\"fill-pattern\":\"x\"}", DiagnosticDisposition.SkipLayer, false)]
+    [InlineData(",\"paint\":{\"made-up\":1}", DiagnosticDisposition.SkipLayer, false)]
+    [InlineData(",\"layout\":{\"line-cap\":\"round\"}", DiagnosticDisposition.DefaultProperty, true)]
+    public void UnsupportedPaintOrLayoutProperty_IsRejected(
+        string fields,
+        DiagnosticDisposition expectedDisposition,
+        bool expectedLayer)
     {
-        Assert.Throws<StyleCompileException>(() =>
-            StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(fields)));
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(fields));
+
+        Assert.Equal(expectedLayer, style.Layers.Count == 1);
+        Assert.Equal(expectedDisposition, Assert.Single(style.Diagnostics).Disposition);
     }
 
     [Fact]
     public void UnsupportedLinePaintProperty_IsRejected()
     {
-        Assert.Throws<StyleCompileException>(() =>
-            StyleCompiler.Compile(
-                StyleTestData.StyleWithLayerFields(
-                    ",\"paint\":{\"line-dasharray\":[1,2]}",
-                    "line")));
+        var style = StyleCompiler.Compile(
+            StyleTestData.StyleWithLayerFields(
+                ",\"paint\":{\"line-dasharray\":[1,2]}",
+                "line"));
+
+        Assert.Single(style.Layers);
+        Assert.Equal(DiagnosticDisposition.DefaultProperty, Assert.Single(style.Diagnostics).Disposition);
     }
 
     [Theory]
     [InlineData("red")]
-    [InlineData("rgb(1,2,3)")]
     [InlineData("#xyzxyz")]
     public void UnsupportedOrInvalidColors_AreRejected(string color)
     {
-        Assert.Throws<StyleCompileException>(() =>
-            StyleCompiler.Compile(
-                StyleTestData.StyleWithLayerFields(
-                    ",\"paint\":{\"fill-color\":\"" + color + "\"}")));
+        var style = StyleCompiler.Compile(
+            StyleTestData.StyleWithLayerFields(
+                ",\"paint\":{\"fill-color\":\"" + color + "\"}"));
+
+        Assert.Empty(style.Layers);
+        Assert.Equal(DiagnosticDisposition.SkipLayer, Assert.Single(style.Diagnostics).Disposition);
     }
 
     [Theory]
@@ -557,8 +602,6 @@ public class StyleCompilerTests
     }
 
     [Theory]
-    [InlineData("\"sprite\":\"map://sprite\"")]
-    [InlineData("\"glyphs\":\"map://fonts/{fontstack}/{range}.pbf\"")]
     [InlineData("\"terrain\":{}")]
     [InlineData("\"fog\":{}")]
     public void UnsupportedRootDrawingProperties_AreRejected(string property)

@@ -132,6 +132,13 @@ public sealed class LinePaint
 /// <summary>A validated, immutable style layer.</summary>
 public sealed class CompiledLayer
 {
+    private readonly StyleValue<StyleColor>? _fillColor;
+    private readonly StyleValue<double>? _fillOpacity;
+    private readonly StyleValue<StyleColor>? _fillOutlineColor;
+    private readonly StyleValue<StyleColor>? _lineColor;
+    private readonly StyleValue<double>? _lineOpacity;
+    private readonly StyleValue<double>? _lineWidth;
+
     private CompiledLayer(
         string id,
         StyleLayerType type,
@@ -142,7 +149,13 @@ public sealed class CompiledLayer
         bool visible,
         CompiledFilter filter,
         FillPaint? fill,
-        LinePaint? line)
+        LinePaint? line,
+        StyleValue<StyleColor>? fillColor,
+        StyleValue<double>? fillOpacity,
+        StyleValue<StyleColor>? fillOutlineColor,
+        StyleValue<StyleColor>? lineColor,
+        StyleValue<double>? lineOpacity,
+        StyleValue<double>? lineWidth)
     {
         Id = id;
         Type = type;
@@ -152,7 +165,20 @@ public sealed class CompiledLayer
         MaxZoom = maxZoom;
         Visible = visible;
         Filter = filter;
-        PaintDependencies = StyleDependencies.None;
+        _fillColor = fillColor;
+        _fillOpacity = fillOpacity;
+        _fillOutlineColor = fillOutlineColor;
+        _lineColor = lineColor;
+        _lineOpacity = lineOpacity;
+        _lineWidth = lineWidth;
+        PaintDependencies = fillColor is { IsConstant: false }
+            || fillOpacity is { IsConstant: false }
+            || fillOutlineColor is { IsConstant: false }
+            || lineColor is { IsConstant: false }
+            || lineOpacity is { IsConstant: false }
+            || lineWidth is { IsConstant: false }
+            ? StyleDependencies.Zoom
+            : StyleDependencies.None;
         PaintClass = DependencyClassifier.Classify(PaintDependencies);
         Fill = fill;
         Line = line;
@@ -167,7 +193,49 @@ public sealed class CompiledLayer
         bool visible,
         CompiledFilter filter,
         FillPaint fill) =>
-        new(id, StyleLayerType.Fill, sourceId, sourceLayer, minZoom, maxZoom, visible, filter, fill, null);
+        CreateFill(
+            id,
+            sourceId,
+            sourceLayer,
+            minZoom,
+            maxZoom,
+            visible,
+            filter,
+            StyleValue<StyleColor>.Constant(fill.Color),
+            StyleValue<double>.Constant(fill.Opacity),
+            StyleValue<StyleColor>.Constant(fill.OutlineColor));
+
+    internal static CompiledLayer CreateFill(
+        string id,
+        string sourceId,
+        string sourceLayer,
+        double minZoom,
+        double maxZoom,
+        bool visible,
+        CompiledFilter filter,
+        StyleValue<StyleColor> color,
+        StyleValue<double> opacity,
+        StyleValue<StyleColor> outlineColor)
+    {
+        var fill = TryCreateConstantFill(color, opacity, outlineColor);
+        return new CompiledLayer(
+            id,
+            StyleLayerType.Fill,
+            sourceId,
+            sourceLayer,
+            minZoom,
+            maxZoom,
+            visible,
+            filter,
+            fill,
+            null,
+            color,
+            opacity,
+            outlineColor,
+            null,
+            null,
+            null);
+    }
 
     internal static CompiledLayer CreateLine(
         string id,
@@ -178,7 +246,49 @@ public sealed class CompiledLayer
         bool visible,
         CompiledFilter filter,
         LinePaint line) =>
-        new(id, StyleLayerType.Line, sourceId, sourceLayer, minZoom, maxZoom, visible, filter, null, line);
+        CreateLine(
+            id,
+            sourceId,
+            sourceLayer,
+            minZoom,
+            maxZoom,
+            visible,
+            filter,
+            StyleValue<StyleColor>.Constant(line.Color),
+            StyleValue<double>.Constant(line.Opacity),
+            StyleValue<double>.Constant(line.Width));
+
+    internal static CompiledLayer CreateLine(
+        string id,
+        string sourceId,
+        string sourceLayer,
+        double minZoom,
+        double maxZoom,
+        bool visible,
+        CompiledFilter filter,
+        StyleValue<StyleColor> color,
+        StyleValue<double> opacity,
+        StyleValue<double> width)
+    {
+        var line = TryCreateConstantLine(color, opacity, width);
+        return new CompiledLayer(
+            id,
+            StyleLayerType.Line,
+            sourceId,
+            sourceLayer,
+            minZoom,
+            maxZoom,
+            visible,
+            filter,
+            null,
+            line,
+            null,
+            null,
+            null,
+            color,
+            opacity,
+            width);
+    }
 
     public string Id { get; }
     public StyleLayerType Type { get; }
@@ -195,6 +305,77 @@ public sealed class CompiledLayer
 
     public bool IsVisibleAt(double zoom) => Visible && zoom >= MinZoom && zoom < MaxZoom;
 
+    /// <summary>Resolves a fill paint, including camera-dependent legacy stops.</summary>
+    public EvaluationResult<FillPaint> EvaluateFill(StyleEvaluationContext context)
+    {
+        if (Type != StyleLayerType.Fill)
+        {
+            throw new InvalidOperationException("EvaluateFill can only be called for fill layers.");
+        }
+
+        var color = _fillColor!.Evaluate(context);
+        if (!color.IsSuccess)
+        {
+            return EvaluationResult<FillPaint>.Failed(color.Failure);
+        }
+
+        var opacity = _fillOpacity!.Evaluate(context);
+        if (!opacity.IsSuccess)
+        {
+            return EvaluationResult<FillPaint>.Failed(opacity.Failure);
+        }
+
+        var outline = _fillOutlineColor!.Evaluate(context);
+        if (!outline.IsSuccess)
+        {
+            return EvaluationResult<FillPaint>.Failed(outline.Failure);
+        }
+
+        return EvaluationResult<FillPaint>.Success(new FillPaint(color.Value, opacity.Value, outline.Value));
+    }
+
+    /// <summary>Resolves a line paint, including camera-dependent legacy stops.</summary>
+    public EvaluationResult<LinePaint> EvaluateLine(StyleEvaluationContext context)
+    {
+        if (Type != StyleLayerType.Line)
+        {
+            throw new InvalidOperationException("EvaluateLine can only be called for line layers.");
+        }
+
+        var color = _lineColor!.Evaluate(context);
+        if (!color.IsSuccess)
+        {
+            return EvaluationResult<LinePaint>.Failed(color.Failure);
+        }
+
+        var opacity = _lineOpacity!.Evaluate(context);
+        if (!opacity.IsSuccess)
+        {
+            return EvaluationResult<LinePaint>.Failed(opacity.Failure);
+        }
+
+        var width = _lineWidth!.Evaluate(context);
+        if (!width.IsSuccess)
+        {
+            return EvaluationResult<LinePaint>.Failed(width.Failure);
+        }
+
+        return EvaluationResult<LinePaint>.Success(new LinePaint(color.Value, opacity.Value, width.Value));
+    }
+
+    internal bool TryGetConstantFillColor(out StyleColor value) => TryGetConstant(_fillColor, out value);
+
+    internal bool TryGetConstantFillOpacity(out double value) => TryGetConstant(_fillOpacity, out value);
+
+    internal bool TryGetConstantFillOutlineColor(out StyleColor value) =>
+        TryGetConstant(_fillOutlineColor, out value);
+
+    internal bool TryGetConstantLineColor(out StyleColor value) => TryGetConstant(_lineColor, out value);
+
+    internal bool TryGetConstantLineOpacity(out double value) => TryGetConstant(_lineOpacity, out value);
+
+    internal bool TryGetConstantLineWidth(out double value) => TryGetConstant(_lineWidth, out value);
+
     /// <summary>Matches both the layer geometry type and its filter.</summary>
     public bool Matches(DecodedFeature feature)
     {
@@ -208,6 +389,41 @@ public sealed class CompiledLayer
         };
 
         return geometryMatches && Filter.Matches(feature);
+    }
+
+    private static bool TryGetConstant<T>(StyleValue<T>? value, out T constant)
+    {
+        if (value is not null)
+        {
+            return value.TryGetConstant(out constant);
+        }
+
+        constant = default!;
+        return false;
+    }
+
+    private static FillPaint? TryCreateConstantFill(
+        StyleValue<StyleColor> color,
+        StyleValue<double> opacity,
+        StyleValue<StyleColor> outline)
+    {
+        return color.TryGetConstant(out var colorValue)
+            && opacity.TryGetConstant(out var opacityValue)
+            && outline.TryGetConstant(out var outlineValue)
+            ? new FillPaint(colorValue, opacityValue, outlineValue)
+            : null;
+    }
+
+    private static LinePaint? TryCreateConstantLine(
+        StyleValue<StyleColor> color,
+        StyleValue<double> opacity,
+        StyleValue<double> width)
+    {
+        return color.TryGetConstant(out var colorValue)
+            && opacity.TryGetConstant(out var opacityValue)
+            && width.TryGetConstant(out var widthValue)
+            ? new LinePaint(colorValue, opacityValue, widthValue)
+            : null;
     }
 }
 

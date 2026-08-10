@@ -225,13 +225,19 @@ public sealed class StyleCompilerS1bTests
     }
 
     [Fact]
-    public void StopsColor_RemainsAnUnconvertedCompileFailure()
+    public void StopsColor_IsResolvedAtEvaluationTime()
     {
-        var exception = Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(
-            StyleWithPaint("{\"fill-color\":{\"stops\":[[0,\"#000000\"],[1,\"#ffffff\"]]}}")));
+        var style = StyleCompiler.Compile(
+            StyleWithPaint("{\"fill-color\":{\"stops\":[[0,\"#000000\"],[1,\"#ffffff\"]]}}"));
+        var layer = Assert.Single(style.Layers);
 
-        Assert.Equal(StyleErrorCode.InvalidValue, exception.Code);
-        Assert.Equal("layers[0].paint.fill-color", exception.JsonPath);
+        Assert.Null(layer.Fill);
+        var result = layer.EvaluateFill(new StyleEvaluationContext(0.5, null));
+        Assert.True(result.IsSuccess);
+        Assert.Equal((byte)128, result.Value.Color.R);
+        Assert.Equal((byte)128, result.Value.Color.G);
+        Assert.Equal((byte)128, result.Value.Color.B);
+        Assert.Empty(style.Diagnostics);
     }
 
     [Theory]
@@ -243,8 +249,8 @@ public sealed class StyleCompilerS1bTests
 
         Assert.Empty(style.Layers);
         var diagnostic = Assert.Single(style.Diagnostics);
-        Assert.Equal(StyleErrorCode.InvalidValue, diagnostic.Code);
-        Assert.Equal("layers[0].paint.fill-color", diagnostic.JsonPath);
+        Assert.Equal(StyleErrorCode.MissingRequiredProperty, diagnostic.Code);
+        Assert.Equal("layers[0].paint.fill-color.stops", diagnostic.JsonPath);
         Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
         Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
     }

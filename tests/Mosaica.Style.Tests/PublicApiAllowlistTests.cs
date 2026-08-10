@@ -1,0 +1,186 @@
+using System.Reflection;
+using Mosaica.Core.Mvt;
+
+namespace Mosaica.Style.Tests;
+
+public sealed class PublicApiAllowlistTests
+{
+    [Fact]
+    public void StyleAssemblyExposesOnlyTheApprovedTypesAndMembers()
+    {
+        var expectedTypes = new[]
+        {
+            typeof(CompiledFilter),
+            typeof(CompiledLayer),
+            typeof(CompiledStyle),
+            typeof(DiagnosticDisposition),
+            typeof(EvaluationResult<>),
+            typeof(ExpressionClass),
+            typeof(FailureKind),
+            typeof(FillPaint),
+            typeof(LinePaint),
+            typeof(RecoveryScope),
+            typeof(StyleColor),
+            typeof(StyleCompileException),
+            typeof(StyleCompiler),
+            typeof(StyleDependencies),
+            typeof(StyleDiagnostic),
+            typeof(StyleErrorCode),
+            typeof(StyleEvaluationContext),
+            typeof(StyleLayerType),
+            typeof(StyleSourceDeclaration),
+            typeof(StyleSourceType),
+        };
+
+        var assembly = typeof(CompiledStyle).Assembly;
+        var actualTypes = assembly
+            .GetExportedTypes()
+            .Where(static type => type.Namespace == "Mosaica.Style")
+            .OrderBy(static type => type.FullName)
+            .ToArray();
+
+        Assert.Equal(expectedTypes.OrderBy(static type => type.FullName), actualTypes);
+
+        var approved = ApprovedMembers();
+        Assert.Equal(
+            expectedTypes.OrderBy(static type => type.FullName),
+            approved.Keys.OrderBy(static type => type.FullName));
+        foreach (var (type, signatures) in approved)
+        {
+            Assert.Equal(
+                signatures.OrderBy(static signature => signature, StringComparer.Ordinal),
+                PublicMemberSignatures(type));
+        }
+    }
+
+    [Fact]
+    public void EvaluationAndLayerPaintSurfaceHasTheApprovedShape()
+    {
+        Assert.Equal(
+            typeof(StyleEvaluationContext),
+            typeof(CompiledLayer).GetMethod(nameof(CompiledLayer.EvaluateFill))!.GetParameters()[0].ParameterType);
+        Assert.Equal(typeof(DecodedFeature), typeof(StyleEvaluationContext).GetProperty(nameof(StyleEvaluationContext.Feature))!.PropertyType);
+        Assert.Equal(typeof(double), typeof(StyleEvaluationContext).GetProperty(nameof(StyleEvaluationContext.Zoom))!.PropertyType);
+        Assert.Equal(
+            typeof(EvaluationResult<FillPaint>),
+            typeof(CompiledLayer).GetMethod(nameof(CompiledLayer.EvaluateFill))!.ReturnType);
+        Assert.Equal(
+            typeof(EvaluationResult<LinePaint>),
+            typeof(CompiledLayer).GetMethod(nameof(CompiledLayer.EvaluateLine))!.ReturnType);
+    }
+
+    private static IReadOnlyDictionary<Type, string[]> ApprovedMembers() =>
+        new Dictionary<Type, string[]>
+        {
+            [typeof(CompiledFilter)] =
+            [
+                "M:Matches(" + typeof(DecodedFeature).FullName + ")",
+                "P:AlwaysTrue",
+                "P:Class",
+                "P:Dependencies",
+            ],
+            [typeof(CompiledLayer)] =
+            [
+                "M:EvaluateFill(" + typeof(StyleEvaluationContext).FullName + ")",
+                "M:EvaluateLine(" + typeof(StyleEvaluationContext).FullName + ")",
+                "M:IsVisibleAt(System.Double)",
+                "M:Matches(" + typeof(DecodedFeature).FullName + ")",
+                "P:Fill",
+                "P:Filter",
+                "P:Id",
+                "P:Line",
+                "P:MaxZoom",
+                "P:MinZoom",
+                "P:PaintClass",
+                "P:PaintDependencies",
+                "P:SourceId",
+                "P:SourceLayer",
+                "P:Type",
+                "P:Visible",
+            ],
+            [typeof(CompiledStyle)] =
+            [
+                "M:GetLayersFor(System.String,System.String,System.Double)",
+                "P:Diagnostics",
+                "P:Glyphs",
+                "P:Layers",
+                "P:Revision",
+                "P:Sources",
+                "P:Sprite",
+            ],
+            [typeof(DiagnosticDisposition)] =
+            [
+                "F:DefaultProperty", "F:IgnoreRoot", "F:SkipLabel", "F:SkipLayer", "F:SkipSource", "F:value__",
+            ],
+            [typeof(EvaluationResult<>)] = ["P:Failure", "P:IsSuccess", "P:Value"],
+            [typeof(ExpressionClass)] = ["F:Camera", "F:Composite", "F:Constant", "F:Data", "F:value__"],
+            [typeof(FailureKind)] = ["F:FeatureRequiredButNull", "F:PropertyMissing", "F:PropertyTypeMismatch", "F:value__"],
+            [typeof(FillPaint)] = ["P:Color", "P:Opacity", "P:OutlineColor"],
+            [typeof(LinePaint)] = ["P:Color", "P:Opacity", "P:Width"],
+            [typeof(RecoveryScope)] = ["F:Feature", "F:Layer", "F:Property", "F:Root", "F:Source", "F:value__"],
+            [typeof(StyleColor)] =
+            [
+                "M:Equals(" + typeof(StyleColor).FullName + ")",
+                "M:Equals(System.Object)",
+                "M:GetHashCode()",
+                "P:A", "P:B", "P:G", "P:R",
+            ],
+            [typeof(StyleCompileException)] = ["P:Code", "P:JsonPath"],
+            [typeof(StyleCompiler)] =
+            [
+                "M:Compile(System.String)",
+                "M:Compile(" + typeof(ReadOnlySpan<byte>).FullName + ")",
+            ],
+            [typeof(StyleDependencies)] =
+            [
+                "F:FeatureId", "F:FeatureProperties", "F:FeatureState", "F:GeometryType",
+                "F:GlobalState", "F:None", "F:value__", "F:Zoom",
+            ],
+            [typeof(StyleDiagnostic)] =
+            [
+                "C:.ctor(" + typeof(StyleErrorCode).FullName + ",System.String,System.String,"
+                + typeof(RecoveryScope).FullName + "," + typeof(DiagnosticDisposition).FullName + ")",
+                "P:Code", "P:Disposition", "P:JsonPath", "P:Message", "P:Scope",
+            ],
+            [typeof(StyleErrorCode)] =
+            ["F:DuplicateProperty", "F:InvalidValue", "F:MissingRequiredProperty", "F:Syntax", "F:UndefinedSource", "F:Unsupported", "F:value__"],
+            [typeof(StyleEvaluationContext)] =
+            [
+                "C:.ctor(System.Double," + typeof(DecodedFeature).FullName + ")",
+                "P:Feature", "P:Zoom",
+            ],
+            [typeof(StyleLayerType)] = ["F:Fill", "F:Line", "F:value__"],
+            [typeof(StyleSourceDeclaration)] =
+            ["P:Attribution", "P:Bounds", "P:Id", "P:MaxZoom", "P:MinZoom", "P:Tiles", "P:Type", "P:Url"],
+            [typeof(StyleSourceType)] = ["F:value__", "F:Vector"],
+        };
+
+    private static string[] PublicMemberSignatures(Type type) =>
+        type
+            .GetMembers(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly)
+            .Where(static member => member switch
+            {
+                ConstructorInfo => true,
+                FieldInfo field => field.IsPublic,
+                PropertyInfo property => (property.GetMethod?.IsPublic ?? false) || (property.SetMethod?.IsPublic ?? false),
+                EventInfo @event => (@event.AddMethod?.IsPublic ?? false) || (@event.RemoveMethod?.IsPublic ?? false),
+                MethodInfo method => method.IsPublic && !method.IsSpecialName,
+                _ => false,
+            })
+            .Select(Signature)
+            .OrderBy(static signature => signature, StringComparer.Ordinal)
+            .ToArray();
+
+    private static string Signature(MemberInfo member) => member switch
+    {
+        ConstructorInfo constructor => $"C:{constructor.Name}({Parameters(constructor.GetParameters())})",
+        FieldInfo field => $"F:{field.Name}",
+        PropertyInfo property => $"P:{property.Name}",
+        EventInfo @event => $"E:{@event.Name}",
+        MethodInfo method => $"M:{method.Name}({Parameters(method.GetParameters())})",
+        _ => throw new InvalidOperationException($"Unsupported member type: {member.MemberType}"),
+    };
+
+    private static string Parameters(ParameterInfo[] parameters) =>
+        string.Join(',', parameters.Select(static parameter => parameter.ParameterType.FullName ?? parameter.ParameterType.Name));
+}

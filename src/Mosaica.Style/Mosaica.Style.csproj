@@ -4,4 +4,8 @@
     <ProjectReference Include="..\Mosaica.Core\Mosaica.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.Rendering.Skia" />
+  </ItemGroup>
+
 </Project>

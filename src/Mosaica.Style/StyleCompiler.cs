@@ -462,8 +462,8 @@ public static class StyleCompiler
 
         var visible = true;
         var skipLayer = false;
-        FillPaint? fillPaint = null;
-        LinePaint? linePaint = null;
+        ParsedFillPaint? fillPaint = null;
+        ParsedLinePaint? linePaint = null;
         foreach (var property in element.EnumerateObject())
         {
             if (property.Name == "layout")
@@ -492,8 +492,10 @@ public static class StyleCompiler
             ? new CompiledFilter(ParseFilter(filterElement, $"{path}.filter"))
             : CompiledFilter.AlwaysTrue;
 
-        return type == StyleLayerType.Fill
-            ? CompiledLayer.CreateFill(
+        if (type == StyleLayerType.Fill)
+        {
+            var parsed = fillPaint ?? ParsedFillPaint.Default;
+            return CompiledLayer.CreateFill(
                 id,
                 sourceId,
                 sourceLayer,
@@ -501,16 +503,23 @@ public static class StyleCompiler
                 maxZoom,
                 visible,
                 filter,
-                fillPaint ?? new FillPaint(Black, 1.0, Black))
-            : CompiledLayer.CreateLine(
-                id,
-                sourceId,
-                sourceLayer,
-                minZoom,
-                maxZoom,
-                visible,
-                filter,
-                linePaint ?? new LinePaint(Black, 1.0, 1.0));
+                parsed.Color,
+                parsed.Opacity,
+                parsed.OutlineColor);
+        }
+
+        var parsedLine = linePaint ?? ParsedLinePaint.Default;
+        return CompiledLayer.CreateLine(
+            id,
+            sourceId,
+            sourceLayer,
+            minZoom,
+            maxZoom,
+            visible,
+            filter,
+            parsedLine.Color,
+            parsedLine.Opacity,
+            parsedLine.Width);
     }
 
     private static bool ParseVisibility(
@@ -557,7 +566,7 @@ public static class StyleCompiler
         return visible;
     }
 
-    private static FillPaint ParseFillPaint(
+    private static ParsedFillPaint ParseFillPaint(
         JsonElement paint,
         string path,
         List<StyleDiagnostic> diagnostics,
@@ -565,49 +574,48 @@ public static class StyleCompiler
     {
         RequireKind(paint, JsonValueKind.Object, path);
         var values = ReadObject(paint, path);
-        var color = Black;
-        var outline = Black;
-        var opacity = 1.0;
+        var color = StyleValue<StyleColor>.Constant(Black);
+        var outline = StyleValue<StyleColor>.Constant(Black);
+        var opacity = StyleValue<double>.Constant(1.0);
         var hasColor = false;
-        var hasPaintSkipTrigger = paint.EnumerateObject()
-            .Any(property => property.Name is "fill-pattern" or "line-gap-width");
         foreach (var property in paint.EnumerateObject())
         {
-            if (hasPaintSkipTrigger
-                && property.Name is not ("fill-pattern" or "line-gap-width")
-                && HasStopsObject(property.Value))
-            {
-                continue;
-            }
-
             var propertyPath = $"{path}.{property.Name}";
             switch (property.Name)
             {
                 case "fill-color":
-                    if (TryParseColor(property.Value, propertyPath, out var fillColor, out var fillCode, out var fillMessage))
+                    if (TryParseColorValue(property.Value, propertyPath, out var fillColor, out var fillErrorPath, out var fillCode, out var fillMessage))
                     {
                         color = fillColor;
                         hasColor = true;
                     }
                     else
                     {
-                        AddSkipLayerDiagnostic(diagnostics, fillCode, propertyPath, fillMessage);
+                        AddSkipLayerDiagnostic(diagnostics, fillCode, fillErrorPath, fillMessage);
                         skipLayer = true;
                     }
                     break;
                 case "fill-outline-color":
-                    if (TryParseColor(property.Value, propertyPath, out var outlineColor, out var outlineCode, out var outlineMessage))
+                    if (TryParseColorValue(property.Value, propertyPath, out var outlineColor, out var outlineErrorPath, out var outlineCode, out var outlineMessage))
                     {
                         outline = outlineColor;
                     }
                     else
                     {
-                        AddSkipLayerDiagnostic(diagnostics, outlineCode, propertyPath, outlineMessage);
+                        AddSkipLayerDiagnostic(diagnostics, outlineCode, outlineErrorPath, outlineMessage);
                         skipLayer = true;
                     }
                     break;
                 case "fill-opacity":
-                    opacity = ReadRangeValue(property.Value, propertyPath, 0.0, 1.0);
+                    if (TryParseNumericValue(property.Value, propertyPath, 0.0, 1.0, out var parsedOpacity, out var opacityErrorPath, out var opacityCode, out var opacityMessage))
+                    {
+                        opacity = parsedOpacity;
+                    }
+                    else
+                    {
+                        AddSkipLayerDiagnostic(diagnostics, opacityCode, opacityErrorPath, opacityMessage);
+                        skipLayer = true;
+                    }
                     break;
                 case "fill-antialias":
                 case "line-blur":
@@ -631,7 +639,7 @@ public static class StyleCompiler
                         propertyPath,
                         $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
                     skipLayer = true;
-                    return new FillPaint(color, opacity, outline);
+                    return new ParsedFillPaint(color, opacity, outline);
                 default:
                     AddSkipLayerDiagnostic(
                         diagnostics,
@@ -653,49 +661,56 @@ public static class StyleCompiler
             outline = color;
         }
 
-        return new FillPaint(color, opacity, outline);
+        return new ParsedFillPaint(color, opacity, outline);
     }
 
-    private static LinePaint ParseLinePaint(
+    private static ParsedLinePaint ParseLinePaint(
         JsonElement paint,
         string path,
         List<StyleDiagnostic> diagnostics,
         ref bool skipLayer)
     {
         RequireKind(paint, JsonValueKind.Object, path);
-        var color = Black;
-        var opacity = 1.0;
-        var width = 1.0;
-        var hasPaintSkipTrigger = paint.EnumerateObject()
-            .Any(property => property.Name is "fill-pattern" or "line-gap-width");
+        var color = StyleValue<StyleColor>.Constant(Black);
+        var opacity = StyleValue<double>.Constant(1.0);
+        var width = StyleValue<double>.Constant(1.0);
         foreach (var property in paint.EnumerateObject())
         {
-            if (hasPaintSkipTrigger
-                && property.Name is not ("fill-pattern" or "line-gap-width")
-                && HasStopsObject(property.Value))
-            {
-                continue;
-            }
-
             var propertyPath = $"{path}.{property.Name}";
             switch (property.Name)
             {
                 case "line-color":
-                    if (TryParseColor(property.Value, propertyPath, out var lineColor, out var lineCode, out var lineMessage))
+                    if (TryParseColorValue(property.Value, propertyPath, out var lineColor, out var lineErrorPath, out var lineCode, out var lineMessage))
                     {
                         color = lineColor;
                     }
                     else
                     {
-                        AddSkipLayerDiagnostic(diagnostics, lineCode, propertyPath, lineMessage);
+                        AddSkipLayerDiagnostic(diagnostics, lineCode, lineErrorPath, lineMessage);
                         skipLayer = true;
                     }
                     break;
                 case "line-opacity":
-                    opacity = ReadRangeValue(property.Value, propertyPath, 0.0, 1.0);
+                    if (TryParseNumericValue(property.Value, propertyPath, 0.0, 1.0, out var parsedOpacity, out var opacityErrorPath, out var opacityCode, out var opacityMessage))
+                    {
+                        opacity = parsedOpacity;
+                    }
+                    else
+                    {
+                        AddSkipLayerDiagnostic(diagnostics, opacityCode, opacityErrorPath, opacityMessage);
+                        skipLayer = true;
+                    }
                     break;
                 case "line-width":
-                    width = ReadRangeValue(property.Value, propertyPath, 0.0, double.MaxValue);
+                    if (TryParseNumericValue(property.Value, propertyPath, 0.0, double.MaxValue, out var parsedWidth, out var widthErrorPath, out var widthCode, out var widthMessage))
+                    {
+                        width = parsedWidth;
+                    }
+                    else
+                    {
+                        AddSkipLayerDiagnostic(diagnostics, widthCode, widthErrorPath, widthMessage);
+                        skipLayer = true;
+                    }
                     break;
                 case "line-cap":
                 case "line-join":
@@ -714,7 +729,7 @@ public static class StyleCompiler
                         propertyPath,
                         $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
                     skipLayer = true;
-                    return new LinePaint(color, opacity, width);
+                    return new ParsedLinePaint(color, opacity, width);
                 case "fill-translate":
                     AddSkipLayerDiagnostic(
                         diagnostics,
@@ -734,7 +749,257 @@ public static class StyleCompiler
             }
         }
 
-        return new LinePaint(color, opacity, width);
+        return new ParsedLinePaint(color, opacity, width);
+    }
+
+    private static bool TryParseColorValue(
+        JsonElement element,
+        string path,
+        out StyleValue<StyleColor> value,
+        out string errorPath,
+        out StyleErrorCode code,
+        out string message)
+    {
+        value = StyleValue<StyleColor>.Constant(Black);
+        errorPath = path;
+        code = StyleErrorCode.InvalidValue;
+        message = "Color is invalid; the layer was skipped.";
+
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            return TryParseColorStops(element, path, out value, out errorPath, out code, out message);
+        }
+
+        if (TryParseColor(element, path, out var color, out code, out message))
+        {
+            value = StyleValue<StyleColor>.Constant(color);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryParseNumericValue(
+        JsonElement element,
+        string path,
+        double minimum,
+        double maximum,
+        out StyleValue<double> value,
+        out string errorPath,
+        out StyleErrorCode code,
+        out string message)
+    {
+        value = StyleValue<double>.Constant(0.0);
+        errorPath = path;
+        code = StyleErrorCode.InvalidValue;
+        message = "Numeric value is invalid; the layer was skipped.";
+
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            return TryParseNumericStops(element, path, minimum, maximum, out value, out errorPath, out code, out message);
+        }
+
+        value = StyleValue<double>.Constant(ReadRangeValue(element, path, minimum, maximum));
+        return true;
+    }
+
+    private static bool TryParseNumericStops(
+        JsonElement expression,
+        string path,
+        double minimum,
+        double maximum,
+        out StyleValue<double> value,
+        out string errorPath,
+        out StyleErrorCode code,
+        out string message)
+    {
+        value = StyleValue<double>.Constant(0.0);
+        if (!TryReadStopsHeader(expression, path, out var stopElements, out var @base, out code, out errorPath, out message))
+        {
+            return false;
+        }
+
+        var stops = new List<CameraStop<double>>(stopElements.Length);
+        var previousZoom = double.NegativeInfinity;
+        for (var index = 0; index < stopElements.Length; index++)
+        {
+            var stop = stopElements[index];
+            var stopPath = $"{path}.stops[{index}]";
+            if (stop.ValueKind != JsonValueKind.Array)
+            {
+                errorPath = stopPath;
+                code = StyleErrorCode.InvalidValue;
+                message = "Each camera stop must be a two-element array; the layer was skipped.";
+                return false;
+            }
+
+            var tuple = stop.EnumerateArray().ToArray();
+            if (tuple.Length != 2)
+            {
+                errorPath = stopPath;
+                code = StyleErrorCode.InvalidValue;
+                message = "Each camera stop must contain exactly zoom and value; the layer was skipped.";
+                return false;
+            }
+
+            if (!TryReadFiniteStopNumber(tuple[0], out var zoom)
+                || (index > 0 && zoom <= previousZoom))
+            {
+                errorPath = $"{stopPath}[0]";
+                code = StyleErrorCode.InvalidValue;
+                message = "Camera stop zooms must be finite and strictly increasing; the layer was skipped.";
+                return false;
+            }
+
+            if (!TryReadFiniteStopNumber(tuple[1], out var number)
+                || number < minimum
+                || number > maximum)
+            {
+                errorPath = $"{stopPath}[1]";
+                code = StyleErrorCode.InvalidValue;
+                message = $"Camera stop values must be finite numbers in [{minimum}, {maximum}]; the layer was skipped.";
+                return false;
+            }
+
+            stops.Add(new CameraStop<double>(zoom, number));
+            previousZoom = zoom;
+        }
+
+        value = StyleValue<double>.CameraStops(stops.AsReadOnly(), @base, StyleValueInterpolation.Number);
+        return true;
+    }
+
+    private static bool TryParseColorStops(
+        JsonElement expression,
+        string path,
+        out StyleValue<StyleColor> value,
+        out string errorPath,
+        out StyleErrorCode code,
+        out string message)
+    {
+        value = StyleValue<StyleColor>.Constant(Black);
+        if (!TryReadStopsHeader(expression, path, out var stopElements, out var @base, out code, out errorPath, out message))
+        {
+            return false;
+        }
+
+        var stops = new List<CameraStop<StyleColor>>(stopElements.Length);
+        var previousZoom = double.NegativeInfinity;
+        for (var index = 0; index < stopElements.Length; index++)
+        {
+            var stop = stopElements[index];
+            var stopPath = $"{path}.stops[{index}]";
+            if (stop.ValueKind != JsonValueKind.Array)
+            {
+                errorPath = stopPath;
+                code = StyleErrorCode.InvalidValue;
+                message = "Each camera stop must be a two-element array; the layer was skipped.";
+                return false;
+            }
+
+            var tuple = stop.EnumerateArray().ToArray();
+            if (tuple.Length != 2)
+            {
+                errorPath = stopPath;
+                code = StyleErrorCode.InvalidValue;
+                message = "Each camera stop must contain exactly zoom and value; the layer was skipped.";
+                return false;
+            }
+
+            if (!TryReadFiniteStopNumber(tuple[0], out var zoom)
+                || (index > 0 && zoom <= previousZoom))
+            {
+                errorPath = $"{stopPath}[0]";
+                code = StyleErrorCode.InvalidValue;
+                message = "Camera stop zooms must be finite and strictly increasing; the layer was skipped.";
+                return false;
+            }
+
+            if (tuple[1].ValueKind != JsonValueKind.String
+                || !TryParseColor(tuple[1], $"{stopPath}[1]", out var color, out _, out _))
+            {
+                errorPath = $"{stopPath}[1]";
+                code = StyleErrorCode.InvalidValue;
+                message = "Camera stop color values must be valid color strings; the layer was skipped.";
+                return false;
+            }
+
+            stops.Add(new CameraStop<StyleColor>(zoom, color));
+            previousZoom = zoom;
+        }
+
+        value = StyleValue<StyleColor>.CameraStops(stops.AsReadOnly(), @base, StyleValueInterpolation.Color);
+        return true;
+    }
+
+    private static bool TryReadStopsHeader(
+        JsonElement expression,
+        string path,
+        out JsonElement[] stopElements,
+        out double @base,
+        out StyleErrorCode code,
+        out string errorPath,
+        out string message)
+    {
+        stopElements = [];
+        @base = 1.0;
+        code = StyleErrorCode.InvalidValue;
+        errorPath = $"{path}.stops";
+        message = "Camera stops are invalid; the layer was skipped.";
+
+        if (!expression.TryGetProperty("stops", out var stops))
+        {
+            code = StyleErrorCode.MissingRequiredProperty;
+            message = "Required property 'stops' is missing; the layer was skipped.";
+            return false;
+        }
+
+        if (stops.ValueKind != JsonValueKind.Array)
+        {
+            message = "'stops' must be a non-empty array; the layer was skipped.";
+            return false;
+        }
+
+        stopElements = stops.EnumerateArray().ToArray();
+        if (stopElements.Length == 0)
+        {
+            message = "'stops' must not be empty; the layer was skipped.";
+            return false;
+        }
+
+        foreach (var property in expression.EnumerateObject())
+        {
+            if (property.Name is "stops" or "base")
+            {
+                continue;
+            }
+
+            code = StyleErrorCode.Unsupported;
+            errorPath = $"{path}.{property.Name}";
+            message = $"Camera stop property '{property.Name}' is unsupported; the layer was skipped.";
+            return false;
+        }
+
+        if (expression.TryGetProperty("base", out var baseElement))
+        {
+            if (!TryReadFiniteStopNumber(baseElement, out @base) || @base <= 0.0)
+            {
+                code = StyleErrorCode.InvalidValue;
+                errorPath = $"{path}.base";
+                message = "Camera stop base must be a finite number greater than zero; the layer was skipped.";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryReadFiniteStopNumber(JsonElement element, out double value)
+    {
+        value = 0.0;
+        return element.ValueKind == JsonValueKind.Number
+            && element.TryGetDouble(out value)
+            && double.IsFinite(value);
     }
 
     private static double ReadRangeValue(
@@ -902,10 +1167,6 @@ public static class StyleCompiler
         message = "This color function is unsupported; the layer was skipped.";
         return false;
     }
-
-    private static bool HasStopsObject(JsonElement element) =>
-        element.ValueKind == JsonValueKind.Object
-        && element.EnumerateObject().Any(property => property.Name is "stops");
 
     private static bool TryParseHexColor(string value, out StyleColor color)
     {
@@ -1426,6 +1687,28 @@ public static class StyleCompiler
 
     private static ReadOnlyCollection<T> ReadOnly<T>(IList<T> values) =>
         new(values);
+
+    private readonly record struct ParsedFillPaint(
+        StyleValue<StyleColor> Color,
+        StyleValue<double> Opacity,
+        StyleValue<StyleColor> OutlineColor)
+    {
+        internal static ParsedFillPaint Default => new(
+            StyleValue<StyleColor>.Constant(Black),
+            StyleValue<double>.Constant(1.0),
+            StyleValue<StyleColor>.Constant(Black));
+    }
+
+    private readonly record struct ParsedLinePaint(
+        StyleValue<StyleColor> Color,
+        StyleValue<double> Opacity,
+        StyleValue<double> Width)
+    {
+        internal static ParsedLinePaint Default => new(
+            StyleValue<StyleColor>.Constant(Black),
+            StyleValue<double>.Constant(1.0),
+            StyleValue<double>.Constant(1.0));
+    }
 
     private static StyleCompileException Error(
         StyleErrorCode code,

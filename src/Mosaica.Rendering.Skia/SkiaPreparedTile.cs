@@ -16,7 +16,7 @@ public sealed class SkiaPreparedFeature
     internal SkiaPreparedFeature(
         MvtGeometryKind kind,
         IReadOnlyList<SKPath> paths,
-        SkiaPaintDescriptor paint,
+        SkiaPaintDescriptor? paint,
         SkiaPaintDescriptor? outline)
     {
         Kind = kind;
@@ -27,7 +27,7 @@ public sealed class SkiaPreparedFeature
 
     public MvtGeometryKind Kind { get; }
     public IReadOnlyList<SKPath> Paths { get; }
-    public SkiaPaintDescriptor Paint { get; }
+    public SkiaPaintDescriptor? Paint { get; }
     public SkiaPaintDescriptor? Outline { get; }
 }
 
@@ -140,11 +140,20 @@ internal static class SkiaPathBuilder
                         paths.Add(CreatePolygonPath(item));
                     }
 
+                    var paint = layer.TryGetConstantFillColor(out var fillColor)
+                        && layer.TryGetConstantFillOpacity(out var fillOpacity)
+                        ? new SkiaPaintDescriptor(fillColor, fillOpacity)
+                        : (SkiaPaintDescriptor?)null;
+                    var outline = layer.TryGetConstantFillOutlineColor(out var outlineColor)
+                        && layer.TryGetConstantFillOpacity(out var outlineOpacity)
+                        ? new SkiaPaintDescriptor(outlineColor, outlineOpacity, 1.0)
+                        : (SkiaPaintDescriptor?)null;
+
                     return new SkiaPreparedFeature(
                         MvtGeometryKind.Polygon,
                         paths.AsReadOnly(),
-                        new SkiaPaintDescriptor(layer.Fill!.Color, layer.Fill.Opacity),
-                        new SkiaPaintDescriptor(layer.Fill.OutlineColor, layer.Fill.Opacity, 1.0));
+                        paint,
+                        outline);
                 }
                 catch
                 {
@@ -159,10 +168,16 @@ internal static class SkiaPathBuilder
 
         if (feature.Geometry is MvtLineGeometry line && layer.Type == StyleLayerType.Line)
             {
+                var paint = layer.TryGetConstantLineColor(out var lineColor)
+                    && layer.TryGetConstantLineOpacity(out var lineOpacity)
+                    && layer.TryGetConstantLineWidth(out var lineWidth)
+                    ? new SkiaPaintDescriptor(lineColor, lineOpacity, lineWidth)
+                    : (SkiaPaintDescriptor?)null;
+
                 return new SkiaPreparedFeature(
                     MvtGeometryKind.LineString,
                     [CreateLinePath(line)],
-                    new SkiaPaintDescriptor(layer.Line!.Color, layer.Line.Opacity, layer.Line.Width),
+                    paint,
                     null);
             }
 

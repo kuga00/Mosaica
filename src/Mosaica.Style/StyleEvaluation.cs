@@ -1,0 +1,173 @@
+using Mosaica.Core.Mvt;
+
+namespace Mosaica.Style;
+
+/// <summary>Inputs supplied when a typed style value is resolved.</summary>
+public readonly struct StyleEvaluationContext
+{
+    public StyleEvaluationContext(double zoom, DecodedFeature? feature)
+    {
+        if (!double.IsFinite(zoom))
+        {
+            throw new ArgumentOutOfRangeException(nameof(zoom), zoom, "Zoom must be finite.");
+        }
+
+        Zoom = zoom;
+        Feature = feature;
+    }
+
+    public double Zoom { get; }
+    public DecodedFeature? Feature { get; }
+}
+
+/// <summary>Classifies a typed style-value evaluation failure.</summary>
+public enum FailureKind
+{
+    FeatureRequiredButNull = 0,
+    PropertyMissing,
+    PropertyTypeMismatch,
+}
+
+/// <summary>Represents either a resolved value or a recoverable evaluation failure.</summary>
+public readonly struct EvaluationResult<T>
+{
+    internal EvaluationResult(bool isSuccess, T value, FailureKind failure)
+    {
+        IsSuccess = isSuccess;
+        Value = value;
+        Failure = failure;
+    }
+
+    public bool IsSuccess { get; }
+    public T Value { get; }
+    public FailureKind Failure { get; }
+
+    internal static EvaluationResult<T> Success(T value) => new(true, value, default);
+
+    internal static EvaluationResult<T> Failed(FailureKind failure) => new(false, default!, failure);
+}
+
+internal readonly record struct CameraStop<T>(double Zoom, T Value);
+
+internal abstract class StyleValue<T>
+{
+    internal abstract bool IsConstant { get; }
+
+    internal abstract bool TryGetConstant(out T value);
+
+    internal abstract EvaluationResult<T> Evaluate(StyleEvaluationContext context);
+
+    internal static StyleValue<T> Constant(T value) => new ConstantStyleValue<T>(value);
+
+    internal static StyleValue<T> CameraStops(
+        IReadOnlyList<CameraStop<T>> stops,
+        double @base,
+        Func<T, T, double, T> interpolate) =>
+        new CameraStopsStyleValue<T>(stops, @base, interpolate);
+}
+
+internal sealed class ConstantStyleValue<T>(T value) : StyleValue<T>
+{
+    internal override bool IsConstant => true;
+
+    internal override bool TryGetConstant(out T constant)
+    {
+        constant = value;
+        return true;
+    }
+
+    internal override EvaluationResult<T> Evaluate(StyleEvaluationContext context) =>
+        EvaluationResult<T>.Success(value);
+}
+
+internal sealed class CameraStopsStyleValue<T> : StyleValue<T>
+{
+    private readonly IReadOnlyList<CameraStop<T>> _stops;
+    private readonly double _base;
+    private readonly Func<T, T, double, T> _interpolate;
+
+    internal CameraStopsStyleValue(
+        IReadOnlyList<CameraStop<T>> stops,
+        double @base,
+        Func<T, T, double, T> interpolate)
+    {
+        _stops = stops;
+        _base = @base;
+        _interpolate = interpolate;
+    }
+
+    internal override bool IsConstant => false;
+
+    internal override bool TryGetConstant(out T constant)
+    {
+        constant = default!;
+        return false;
+    }
+
+    internal override EvaluationResult<T> Evaluate(StyleEvaluationContext context)
+    {
+        var zoom = context.Zoom;
+        if (_stops.Count == 1 || zoom <= _stops[0].Zoom)
+        {
+            return EvaluationResult<T>.Success(_stops[0].Value);
+        }
+
+        var last = _stops.Count - 1;
+        if (zoom >= _stops[last].Zoom)
+        {
+            return EvaluationResult<T>.Success(_stops[last].Value);
+        }
+
+        for (var index = 1; index < _stops.Count; index++)
+        {
+            var upper = _stops[index];
+            if (zoom > upper.Zoom)
+            {
+                continue;
+            }
+
+            var lower = _stops[index - 1];
+            if (zoom == upper.Zoom)
+            {
+                return EvaluationResult<T>.Success(upper.Value);
+            }
+
+            var t = _base == 1.0
+                ? (zoom - lower.Zoom) / (upper.Zoom - lower.Zoom)
+                : CurvedInterpolationFactor(zoom, lower.Zoom, upper.Zoom);
+            return EvaluationResult<T>.Success(_interpolate(lower.Value, upper.Value, t));
+        }
+
+        return EvaluationResult<T>.Success(_stops[last].Value);
+    }
+
+    private double CurvedInterpolationFactor(double zoom, double lower, double upper)
+    {
+        var lowerScale = Math.Pow(_base, zoom - lower);
+        var upperScale = Math.Pow(_base, upper - lower);
+        var denominator = upperScale - 1.0;
+        var factor = (lowerScale - 1.0) / denominator;
+        return double.IsFinite(factor)
+            ? factor
+            : (zoom - lower) / (upper - lower);
+    }
+}
+
+internal static class StyleValueInterpolation
+{
+    internal static double Number(double lower, double upper, double t) =>
+        lower + t * (upper - lower);
+
+    internal static StyleColor Color(StyleColor lower, StyleColor upper, double t) =>
+        new(
+            RoundChannel(lower.R, upper.R, t),
+            RoundChannel(lower.G, upper.G, t),
+            RoundChannel(lower.B, upper.B, t),
+            RoundChannel(lower.A, upper.A, t));
+
+    private static byte RoundChannel(byte lower, byte upper, double t) =>
+        (byte)Math.Clamp(
+            Math.Round(lower + t * (upper - lower), MidpointRounding.AwayFromZero),
+            byte.MinValue,
+            byte.MaxValue);
+}

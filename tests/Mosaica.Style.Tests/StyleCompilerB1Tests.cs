@@ -37,14 +37,12 @@ public sealed class StyleCompilerB1Tests
         var audit = FixtureAudit.Scan(original!);
         Assert.Equal(232, audit.FilterPaths.Count);
         Assert.Equal(101, audit.StopPaths.Count);
-        Assert.Equal(333, audit.DeferredPaths.Count);
-        Assert.Equal(audit.DeferredPaths.Count, audit.DeferredPaths.Distinct(StringComparer.Ordinal).Count());
 
         var sanitized = (JsonObject)original.DeepClone();
         var replacedPaths = FixtureSanitizer.Sanitize(sanitized);
-        Assert.Equal(audit.DeferredPaths, replacedPaths);
+        Assert.Equal(audit.FilterPaths, replacedPaths);
 
-        AssertOnlyDeferredNodesChanged(original, sanitized, audit.DeferredPaths);
+        AssertOnlyDeferredNodesChanged(original, sanitized, audit.FilterPaths);
 
         var sanitizedJson = sanitized.ToJsonString(new JsonSerializerOptions { WriteIndented = false });
         var exception = Record.Exception(() => StyleCompiler.Compile(sanitizedJson));
@@ -163,24 +161,21 @@ public sealed class StyleCompilerB1Tests
                     continue;
                 }
 
-                var layerStops = new List<string>();
-                var skipLayer = false;
-                foreach (var property in paint)
+                var skipLayer = paint.Any(property => property.Key is "fill-pattern" or "line-gap-width");
+                if (skipLayer)
                 {
-                    if (property.Key is "fill-pattern" or "line-gap-width")
-                    {
-                        skipLayer = true;
-                    }
-
-                    if (property.Value is JsonObject value && value.ContainsKey("stops"))
-                    {
-                        layerStops.Add($"{layerPath}.paint.{property.Key}");
-                    }
+                    continue;
                 }
 
-                if (!skipLayer)
+                foreach (var property in paint)
                 {
-                    stops.AddRange(layerStops);
+                    if (property.Key is ("fill-color" or "fill-opacity" or "fill-outline-color"
+                        or "line-color" or "line-opacity" or "line-width")
+                        && property.Value is JsonObject value
+                        && value.ContainsKey("stops"))
+                    {
+                        stops.Add($"{layerPath}.paint.{property.Key}");
+                    }
                 }
             }
 
@@ -264,27 +259,9 @@ public sealed class StyleCompilerB1Tests
                     continue;
                 }
 
-                var skipLayer = paint.Any(property => property.Key is "fill-pattern" or "line-gap-width");
-                foreach (var property in paint.ToArray())
-                {
-                    if (skipLayer
-                        || property.Value is not JsonObject value
-                        || !value.ContainsKey("stops"))
-                    {
-                        continue;
-                    }
-
-                    paint[property.Key] = property.Key is "fill-color" or "fill-outline-color" or "line-color"
-                        ? JsonValue.Create("#000000")
-                        : JsonValue.Create(1.0);
-                    replaced.Add($"{layerPath}.paint.{property.Key}");
-                }
             }
 
-            return replaced
-                .Where(path => path.Contains(".filter", StringComparison.Ordinal))
-                .Concat(replaced.Where(path => !path.Contains(".filter", StringComparison.Ordinal)))
-                .ToArray();
+            return replaced.ToArray();
         }
 
         private static void CollectFilterLeaves(

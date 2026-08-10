@@ -250,6 +250,7 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
         }
 
         var viewport = frame.Viewport;
+        var evaluationContext = new StyleEvaluationContext(viewport.Camera.Zoom, null);
         var visibleBatches = new List<PreparedBatchTransform>();
         foreach (var drawable in prepared.TypedDrawables)
         {
@@ -258,14 +259,29 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
                 continue;
             }
 
+            var evaluatedPaint = ResolveLayerPaint(drawable.Layer, evaluationContext, out var evaluatedOutline);
+            if (evaluatedPaint is null)
+            {
+                // Camera-only style values are valid for every frame zoom.  A
+                // failure here is reserved for a future data-dependent value;
+                // such a drawable has no paint to submit for this frame.
+                continue;
+            }
+
             foreach (var batch in drawable.Batches)
             {
+                var cameraDependent = drawable.Layer.PaintDependencies.HasFlag(StyleDependencies.Zoom);
+                var resolvedFeatures = ResolveFeatures(
+                    batch.Features,
+                    evaluatedPaint.Value,
+                    evaluatedOutline,
+                    cameraDependent);
                 var localScale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, viewport.Camera.Zoom);
                 var localScaleFloat = RenderMath.RequirePositiveFiniteFloat(localScale, nameof(batch));
-                var useDeviceSpaceGeometry = NeedsDeviceSpaceGeometry(batch, localScaleFloat);
+                var useDeviceSpaceGeometry = NeedsDeviceSpaceGeometry(resolvedFeatures, localScaleFloat);
                 if (useDeviceSpaceGeometry)
                 {
-                    ValidateDeviceSpaceStrokeWidths(batch);
+                    ValidateDeviceSpaceStrokeWidths(resolvedFeatures);
                 }
 
                 var worldPixelsPerMeter = RenderMath.ComputeWorldPixelsPerMeter(viewport.Camera.Zoom);
@@ -302,6 +318,7 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
                 visibleBatches.Add(new PreparedBatchTransform(
                     drawable,
                     batch,
+                    resolvedFeatures,
                     localScaleFloat,
                     matrix,
                     clipExtent,
@@ -363,19 +380,63 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
         DrawTile(frame, pin.Raw, placement);
     }
 
+    private static SkiaPaintDescriptor? ResolveLayerPaint(
+        CompiledLayer layer,
+        StyleEvaluationContext context,
+        out SkiaPaintDescriptor? outline)
+    {
+        outline = null;
+        if (layer.Type == StyleLayerType.Fill)
+        {
+            var result = layer.EvaluateFill(context);
+            if (!result.IsSuccess)
+            {
+                return null;
+            }
+
+            outline = new SkiaPaintDescriptor(result.Value.OutlineColor, result.Value.Opacity, 1.0);
+            return new SkiaPaintDescriptor(result.Value.Color, result.Value.Opacity);
+        }
+
+        var line = layer.EvaluateLine(context);
+        return line.IsSuccess
+            ? new SkiaPaintDescriptor(line.Value.Color, line.Value.Opacity, line.Value.Width)
+            : null;
+    }
+
+    private static IReadOnlyList<ResolvedFeaturePaint> ResolveFeatures(
+        IReadOnlyList<SkiaPreparedFeature> features,
+        SkiaPaintDescriptor fallbackPaint,
+        SkiaPaintDescriptor? fallbackOutline,
+        bool useEvaluation)
+    {
+        var resolved = new ResolvedFeaturePaint[features.Count];
+        for (var index = 0; index < features.Count; index++)
+        {
+            var feature = features[index];
+            resolved[index] = new ResolvedFeaturePaint(
+                feature,
+                useEvaluation ? fallbackPaint : feature.Paint ?? fallbackPaint,
+                useEvaluation ? fallbackOutline : feature.Outline);
+        }
+
+        return resolved;
+    }
+
     private static void DrawBatch(PreparedBatchTransform transform, ICanvasAdapter canvas)
     {
         var paintScale = transform.UseDeviceSpaceGeometry ? 1.0f : transform.LocalScale;
-        foreach (var feature in transform.Batch.Features)
+        foreach (var resolved in transform.Features)
         {
+            var feature = resolved.Feature;
             var featureStyle = feature.Kind == MvtGeometryKind.LineString
                 ? SKPaintStyle.Stroke
                 : SKPaintStyle.Fill;
-            using var paint = CreatePaint(feature.Paint, paintScale, featureStyle);
+            using var paint = CreatePaint(resolved.Paint, paintScale, featureStyle);
             foreach (var path in feature.Paths)
             {
                 DrawPath(path, paint, transform, canvas);
-                if (featureStyle == SKPaintStyle.Fill && feature.Outline is { } outline)
+                if (featureStyle == SKPaintStyle.Fill && resolved.Outline is { } outline)
                 {
                     using var outlinePaint = CreatePaint(outline, paintScale, SKPaintStyle.Stroke);
                     DrawPath(path, outlinePaint, transform, canvas);
@@ -407,17 +468,20 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
         canvas.DrawPath(scaledPath, paint);
     }
 
-    private static bool NeedsDeviceSpaceGeometry(SkiaExtentBatch batch, float localScale)
+    private static bool NeedsDeviceSpaceGeometry(
+        IReadOnlyList<ResolvedFeaturePaint> features,
+        float localScale)
     {
-        foreach (var feature in batch.Features)
+        foreach (var resolved in features)
         {
+            var feature = resolved.Feature;
             if (feature.Kind == MvtGeometryKind.LineString
-                && !CanRepresentStrokeWidth(feature.Paint.Width, localScale))
+                && !CanRepresentStrokeWidth(resolved.Paint.Width, localScale))
             {
                 return true;
             }
 
-            if (feature.Outline is { } outline
+            if (resolved.Outline is { } outline
                 && !CanRepresentStrokeWidth(outline.Width, localScale))
             {
                 return true;
@@ -427,16 +491,17 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
         return false;
     }
 
-    private static void ValidateDeviceSpaceStrokeWidths(SkiaExtentBatch batch)
+    private static void ValidateDeviceSpaceStrokeWidths(IReadOnlyList<ResolvedFeaturePaint> features)
     {
-        foreach (var feature in batch.Features)
+        foreach (var resolved in features)
         {
+            var feature = resolved.Feature;
             if (feature.Kind == MvtGeometryKind.LineString)
             {
-                RequireRepresentableDeviceSpaceStrokeWidth(feature.Paint.Width);
+                RequireRepresentableDeviceSpaceStrokeWidth(resolved.Paint.Width);
             }
 
-            if (feature.Outline is { } outline)
+            if (resolved.Outline is { } outline)
             {
                 RequireRepresentableDeviceSpaceStrokeWidth(outline.Width);
             }
@@ -640,8 +705,14 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
     private readonly record struct PreparedBatchTransform(
         SkiaPreparedDrawable Drawable,
         SkiaExtentBatch Batch,
+        IReadOnlyList<ResolvedFeaturePaint> Features,
         float LocalScale,
         SKMatrix Matrix,
         float ClipExtent,
         bool UseDeviceSpaceGeometry);
+
+    private readonly record struct ResolvedFeaturePaint(
+        SkiaPreparedFeature Feature,
+        SkiaPaintDescriptor Paint,
+        SkiaPaintDescriptor? Outline);
 }

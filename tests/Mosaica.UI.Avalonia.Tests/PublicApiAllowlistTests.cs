@@ -68,6 +68,7 @@ public sealed class PublicApiAllowlistTests
             new[]
             {
                 "P:CapturedAt",
+                "P:CoverageCamera",
                 "P:Entries",
                 "P:HandleGeneration",
                 "P:SnapshotId",

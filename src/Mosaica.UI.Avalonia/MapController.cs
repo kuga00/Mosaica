@@ -30,6 +30,7 @@ internal sealed class MapController : IAsyncDisposable
 
     private ViewportSnapshot _viewport;
     private IReadOnlyList<TilePlacement> _placements = Array.Empty<TilePlacement>();
+    private CameraState? _coverageCamera;
     private IMvtTileSource? _source;
     private CompiledStyle? _style;
     private string? _sourceStyleDiagnostic;
@@ -319,11 +320,13 @@ internal sealed class MapController : IAsyncDisposable
                 else
                 {
                     _placements = Array.Empty<TilePlacement>();
+                    _coverageCamera = null;
                 }
             }
             else
             {
                 _placements = Array.Empty<TilePlacement>();
+                _coverageCamera = null;
             }
         }
     }
@@ -529,6 +532,7 @@ internal sealed class MapController : IAsyncDisposable
             CancelReadyMonitorLocked();
             ClearTileVisibilityLocked();
             _placements = Array.Empty<TilePlacement>();
+            _coverageCamera = null;
             _currentHandle = null;
             return;
         }
@@ -539,14 +543,17 @@ internal sealed class MapController : IAsyncDisposable
             CancelReadyMonitorLocked();
             ClearTileVisibilityLocked();
             _placements = Array.Empty<TilePlacement>();
+            _coverageCamera = null;
             return;
         }
 
+        var coverageCamera = _viewport.Camera;
         _placements = TileCoverage.ComputeNorthUp(
-            _viewport.Camera.CenterWorld,
-            _viewport.Camera.Zoom,
+            coverageCamera.CenterWorld,
+            coverageCamera.Zoom,
             _viewport.Metrics,
             _source.Descriptor.Pyramid);
+        _coverageCamera = _placements.Count == 0 ? null : coverageCamera;
 
         var source = _source!;
         var style = _style!;
@@ -621,6 +628,7 @@ internal sealed class MapController : IAsyncDisposable
     {
         CancelReadyMonitorLocked();
         _placements = Array.Empty<TilePlacement>();
+        _coverageCamera = null;
         _currentHandle = _coordinator!.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
         checked { _submitCount++; }
         FreshInitializeTileVisibilityLocked(_currentHandle, _coordinator);
@@ -638,7 +646,12 @@ internal sealed class MapController : IAsyncDisposable
         CancelTileVisibilityPollLocked();
         var now = _timeProvider.GetUtcNow();
         var reducer = _tileVisibilityReducer ??= new TileVisibilityReducer();
-        reducer.FreshInitialize(_submitCount, handle.Generation, _placements, now);
+        reducer.FreshInitialize(
+            _submitCount,
+            handle.Generation,
+            _placements,
+            now,
+            _coverageCamera);
         var capture = coordinator.CaptureWorkDiagnostics(handle);
         if (capture is not null)
         {
@@ -664,7 +677,12 @@ internal sealed class MapController : IAsyncDisposable
         var capture = coordinator.CaptureWorkDiagnostics(handle);
         if (capture is null)
         {
-            reducer.FreshInitialize(_submitCount, handle.Generation, _placements, now);
+            reducer.FreshInitialize(
+                _submitCount,
+                handle.Generation,
+                _placements,
+                now,
+                _coverageCamera);
         }
         else
         {
@@ -673,7 +691,8 @@ internal sealed class MapController : IAsyncDisposable
                 handle.Generation,
                 _placements,
                 capture,
-                now);
+                now,
+                _coverageCamera);
         }
 
         PublishTileVisibilityLocked(reducer.Snapshot, handle);
@@ -930,6 +949,7 @@ internal sealed class MapController : IAsyncDisposable
         CancelReadyMonitorLocked();
         CancelTileVisibilityPollLocked();
         ClearTileVisibilityLocked();
+        _coverageCamera = null;
         var coordinator = _coordinator;
         _coordinator = null;
         if (coordinator is null)

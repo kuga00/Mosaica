@@ -70,12 +70,14 @@ public sealed class TileVisibilitySnapshot
         long snapshotId,
         long handleGeneration,
         DateTimeOffset capturedAt,
+        CameraState? coverageCamera,
         IEnumerable<TileVisibilityEntry> entries)
     {
         ArgumentNullException.ThrowIfNull(entries);
         SnapshotId = snapshotId;
         HandleGeneration = handleGeneration;
         CapturedAt = capturedAt;
+        CoverageCamera = coverageCamera;
         Entries = Array.AsReadOnly(entries.ToArray());
     }
 
@@ -87,6 +89,13 @@ public sealed class TileVisibilitySnapshot
 
     /// <summary>Time at which this structural snapshot was published.</summary>
     public DateTimeOffset CapturedAt { get; }
+
+    /// <summary>
+    /// Camera from which this snapshot's coverage was computed, or
+    /// <see langword="null"/> when the coverage is empty. It is deliberately
+    /// not the current camera.
+    /// </summary>
+    public CameraState? CoverageCamera { get; }
 
     /// <summary>All current coverage placements in deterministic order.</summary>
     public IReadOnlyList<TileVisibilityEntry> Entries { get; }
@@ -112,6 +121,7 @@ internal sealed class TileVisibilityReducer
     private readonly List<MutableEntry> _entries = new();
     private long _snapshotId;
     private long _handleGeneration;
+    private CameraState? _coverageCamera;
 
     internal TileVisibilitySnapshot? Snapshot { get; private set; }
 
@@ -119,11 +129,13 @@ internal sealed class TileVisibilityReducer
         long snapshotId,
         long handleGeneration,
         IReadOnlyList<TilePlacement> placements,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        CameraState? coverageCamera)
     {
         ArgumentNullException.ThrowIfNull(placements);
         _snapshotId = snapshotId;
         _handleGeneration = handleGeneration;
+        _coverageCamera = coverageCamera;
         _entries.Clear();
         foreach (var placement in placements)
         {
@@ -143,12 +155,14 @@ internal sealed class TileVisibilityReducer
         long handleGeneration,
         IReadOnlyList<TilePlacement> placements,
         TileWorkDiagnosticSnapshot capture,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        CameraState? coverageCamera)
     {
         ArgumentNullException.ThrowIfNull(placements);
         ArgumentNullException.ThrowIfNull(capture);
         _snapshotId = snapshotId;
         _handleGeneration = handleGeneration;
+        _coverageCamera = coverageCamera;
 
         var previous = _entries.ToDictionary(static entry => entry.Placement);
         var reconciled = new List<MutableEntry>(placements.Count);
@@ -196,6 +210,7 @@ internal sealed class TileVisibilityReducer
     internal void Clear()
     {
         _entries.Clear();
+        _coverageCamera = null;
         Snapshot = null;
     }
 
@@ -433,6 +448,7 @@ internal sealed class TileVisibilityReducer
             _snapshotId,
             _handleGeneration,
             capturedAt,
+            _coverageCamera,
             entries);
         return Snapshot;
     }

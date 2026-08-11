@@ -115,7 +115,7 @@ internal sealed class TileVisibilityReducer
 
     internal TileVisibilitySnapshot? Snapshot { get; private set; }
 
-    internal void Reset(
+    internal void FreshInitialize(
         long snapshotId,
         long handleGeneration,
         IReadOnlyList<TilePlacement> placements,
@@ -135,6 +135,61 @@ internal sealed class TileVisibilityReducer
                 detail: null));
         }
 
+        Snapshot = BuildSnapshot(now);
+    }
+
+    internal void ReconcileSameContext(
+        long snapshotId,
+        long handleGeneration,
+        IReadOnlyList<TilePlacement> placements,
+        TileWorkDiagnosticSnapshot capture,
+        DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(placements);
+        ArgumentNullException.ThrowIfNull(capture);
+        _snapshotId = snapshotId;
+        _handleGeneration = handleGeneration;
+
+        var previous = _entries.ToDictionary(static entry => entry.Placement);
+        var reconciled = new List<MutableEntry>(placements.Count);
+        foreach (var placement in placements)
+        {
+            previous.TryGetValue(placement, out var oldEntry);
+            if (!capture.Items.TryGetValue(placement.Tile, out var item))
+            {
+                reconciled.Add(ReconcileEntry(
+                    oldEntry,
+                    placement,
+                    TileVisibilityState.Invariant,
+                    outcome: null,
+                    detail: "The tile is absent from the coordinator snapshot.",
+                    now));
+                continue;
+            }
+
+            var classification = Classify(item);
+            if (classification.Discard)
+            {
+                reconciled.Add(oldEntry ?? new MutableEntry(
+                    placement,
+                    TileVisibilityState.PendingInFlight,
+                    outcome: null,
+                    now,
+                    detail: null));
+                continue;
+            }
+
+            reconciled.Add(ReconcileEntry(
+                oldEntry,
+                placement,
+                classification.State,
+                item.Outcome,
+                classification.Detail,
+                now));
+        }
+
+        _entries.Clear();
+        _entries.AddRange(reconciled);
         Snapshot = BuildSnapshot(now);
     }
 
@@ -239,6 +294,51 @@ internal sealed class TileVisibilityReducer
 
         return changed ? BuildSnapshot(now) : null;
     }
+
+    private static MutableEntry ReconcileEntry(
+        MutableEntry? oldEntry,
+        TilePlacement placement,
+        TileVisibilityState state,
+        TileLoadOutcome? outcome,
+        string? detail,
+        DateTimeOffset now)
+    {
+        if (oldEntry is null)
+        {
+            return new MutableEntry(placement, state, outcome, now, detail);
+        }
+
+        if (state == TileVisibilityState.ReadyAwaitingDrawPlan
+            && IsDrawRelatedState(oldEntry.State))
+        {
+            return new MutableEntry(
+                placement,
+                oldEntry.State,
+                oldEntry.Outcome,
+                oldEntry.FirstObservedAt,
+                oldEntry.Detail);
+        }
+
+        if (oldEntry.State == state
+            && OutcomeEquals(oldEntry.Outcome, outcome)
+            && string.Equals(oldEntry.Detail, detail, StringComparison.Ordinal))
+        {
+            return new MutableEntry(
+                placement,
+                oldEntry.State,
+                oldEntry.Outcome,
+                oldEntry.FirstObservedAt,
+                oldEntry.Detail);
+        }
+
+        return new MutableEntry(placement, state, outcome, now, detail);
+    }
+
+    private static bool IsDrawRelatedState(TileVisibilityState state) =>
+        state is
+            (TileVisibilityState.IncludedInDrawPlan
+                or TileVisibilityState.ReadyButExcludedFromDrawPlan
+                or TileVisibilityState.ReadyAwaitingDrawPlan);
 
     private static bool ShouldKeepNonFrameObservation(
         TileVisibilityState current,

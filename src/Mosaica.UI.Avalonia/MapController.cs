@@ -48,6 +48,12 @@ internal sealed class MapController : IAsyncDisposable
     private long _tileVisibilityRevision;
     private bool _tileVisibilityDiagnosticsEnabled;
 
+    private enum TileVisibilityResetMode
+    {
+        FreshInitialize,
+        ReconcileSameContext,
+    }
+
     internal static readonly TimeSpan TileVisibilityPollInterval = TimeSpan.FromSeconds(1);
 
     internal readonly record struct ReadyNotification(
@@ -170,7 +176,7 @@ internal sealed class MapController : IAsyncDisposable
             if (_currentHandle is { } handle
                 && _coordinator is { } coordinator)
             {
-                ResetTileVisibilityLocked(handle, coordinator);
+                FreshInitializeTileVisibilityLocked(handle, coordinator);
             }
         }
     }
@@ -257,7 +263,7 @@ internal sealed class MapController : IAsyncDisposable
 
             _attached = true;
             EnsureCoordinatorLocked();
-            SubmitCoverageLocked();
+            SubmitCoverageFreshLocked();
         }
     }
 
@@ -308,7 +314,7 @@ internal sealed class MapController : IAsyncDisposable
                 EnsureCoordinatorLocked();
                 if (refresh)
                 {
-                    SubmitCoverageLocked();
+                    SubmitCoverageFreshLocked();
                 }
                 else
                 {
@@ -370,7 +376,7 @@ internal sealed class MapController : IAsyncDisposable
                 return;
             }
 
-            SubmitCoverageLocked();
+            SubmitCoverageFreshLocked();
         }
     }
 
@@ -510,7 +516,13 @@ internal sealed class MapController : IAsyncDisposable
         }
     }
 
-    private void SubmitCoverageLocked()
+    private void SubmitCoverageFreshLocked() =>
+        SubmitCoverageLocked(TileVisibilityResetMode.FreshInitialize);
+
+    private void SubmitCoverageLocked() =>
+        SubmitCoverageLocked(TileVisibilityResetMode.ReconcileSameContext);
+
+    private void SubmitCoverageLocked(TileVisibilityResetMode resetMode)
     {
         if (!_attached || _source is null)
         {
@@ -541,7 +553,14 @@ internal sealed class MapController : IAsyncDisposable
         var items = _placements.Select(static placement => new TileSnapshotItem(placement, 0));
         _currentHandle = _coordinator!.SubmitSnapshot(items, style);
         checked { _submitCount++; }
-        ResetTileVisibilityLocked(_currentHandle, _coordinator);
+        if (resetMode == TileVisibilityResetMode.FreshInitialize)
+        {
+            FreshInitializeTileVisibilityLocked(_currentHandle, _coordinator);
+        }
+        else
+        {
+            ReconcileTileVisibilityLocked(_currentHandle, _coordinator);
+        }
         StartReadyMonitorLocked(
             _currentHandle,
             source,
@@ -604,10 +623,10 @@ internal sealed class MapController : IAsyncDisposable
         _placements = Array.Empty<TilePlacement>();
         _currentHandle = _coordinator!.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
         checked { _submitCount++; }
-        ResetTileVisibilityLocked(_currentHandle, _coordinator);
+        FreshInitializeTileVisibilityLocked(_currentHandle, _coordinator);
     }
 
-    private void ResetTileVisibilityLocked(
+    private void FreshInitializeTileVisibilityLocked(
         TileSnapshotHandle<SkiaPreparedTile> handle,
         TileLoadCoordinator<SkiaPreparedTile> coordinator)
     {
@@ -619,11 +638,42 @@ internal sealed class MapController : IAsyncDisposable
         CancelTileVisibilityPollLocked();
         var now = _timeProvider.GetUtcNow();
         var reducer = _tileVisibilityReducer ??= new TileVisibilityReducer();
-        reducer.Reset(_submitCount, handle.Generation, _placements, now);
+        reducer.FreshInitialize(_submitCount, handle.Generation, _placements, now);
         var capture = coordinator.CaptureWorkDiagnostics(handle);
         if (capture is not null)
         {
             _ = reducer.ApplyCapture(capture, _timeProvider.GetUtcNow());
+        }
+
+        PublishTileVisibilityLocked(reducer.Snapshot, handle);
+        StartTileVisibilityPollLocked(handle, coordinator);
+    }
+
+    private void ReconcileTileVisibilityLocked(
+        TileSnapshotHandle<SkiaPreparedTile> handle,
+        TileLoadCoordinator<SkiaPreparedTile> coordinator)
+    {
+        if (!_tileVisibilityDiagnosticsEnabled)
+        {
+            return;
+        }
+
+        CancelTileVisibilityPollLocked();
+        var now = _timeProvider.GetUtcNow();
+        var reducer = _tileVisibilityReducer ??= new TileVisibilityReducer();
+        var capture = coordinator.CaptureWorkDiagnostics(handle);
+        if (capture is null)
+        {
+            reducer.FreshInitialize(_submitCount, handle.Generation, _placements, now);
+        }
+        else
+        {
+            reducer.ReconcileSameContext(
+                _submitCount,
+                handle.Generation,
+                _placements,
+                capture,
+                now);
         }
 
         PublishTileVisibilityLocked(reducer.Snapshot, handle);

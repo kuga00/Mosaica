@@ -21,7 +21,7 @@ public sealed class TileVisibilityDiagnosticTests
         var placement = new TilePlacement(new TileId(0, 0, 0), 0);
         var reducer = new TileVisibilityReducer();
         var first = DateTimeOffset.UtcNow;
-        reducer.Reset(1, 7, new[] { placement }, first);
+        reducer.FreshInitialize(1, 7, new[] { placement }, first);
 
         var noWork = reducer.ApplyCapture(
             new TileWorkDiagnosticSnapshot(
@@ -100,7 +100,7 @@ public sealed class TileVisibilityDiagnosticTests
         var placement = new TilePlacement(new TileId(0, 0, 0), 0);
         var reducer = new TileVisibilityReducer();
         var first = DateTimeOffset.UtcNow;
-        reducer.Reset(2, 8, new[] { placement }, first);
+        reducer.FreshInitialize(2, 8, new[] { placement }, first);
         var ready = TileLoadOutcome.Ready;
 
         var awaiting = reducer.ApplyCapture(
@@ -234,7 +234,7 @@ public sealed class TileVisibilityDiagnosticTests
         var placement = new TilePlacement(new TileId(0, 0, 0), 0);
         var reducer = new TileVisibilityReducer();
         var first = DateTimeOffset.UtcNow;
-        reducer.Reset(4, 10, new[] { placement }, first);
+        reducer.FreshInitialize(4, 10, new[] { placement }, first);
         var capture = new TileWorkDiagnosticSnapshot(
             10,
             new Dictionary<TileId, TileWorkDiagnosticItem>
@@ -281,7 +281,7 @@ public sealed class TileVisibilityDiagnosticTests
         var second = new TilePlacement(new TileId(1, 0, 0), 1);
         var reducer = new TileVisibilityReducer();
         var now = DateTimeOffset.UtcNow;
-        reducer.Reset(5, 11, new[] { first, second }, now);
+        reducer.FreshInitialize(5, 11, new[] { first, second }, now);
 
         var firstIncluded = reducer.ApplyFrame(
             [new TileVisibilityFrameObservation(first, TileLoadOutcome.Ready, true)],
@@ -297,6 +297,250 @@ public sealed class TileVisibilityDiagnosticTests
         Assert.NotNull(secondUnavailable);
         Assert.Equal(TileVisibilityState.IncludedInDrawPlan, secondUnavailable!.Entries[0].State);
         Assert.Equal(TileVisibilityState.UnavailableOutcome, secondUnavailable.Entries[1].State);
+    }
+
+    [Fact]
+    public void ReconcileRetainsPendingAndReadyAwaitingTimestamps()
+    {
+        var placement = new TilePlacement(new TileId(0, 0, 0), 0);
+        var first = DateTimeOffset.UnixEpoch;
+        var reducer = new TileVisibilityReducer();
+        reducer.FreshInitialize(1, 1, new[] { placement }, first);
+        var initialObservedAt = reducer.Snapshot!.Entries[0].FirstObservedAt;
+
+        reducer.ReconcileSameContext(
+            2,
+            2,
+            new[] { placement },
+            Capture(
+                2,
+                (placement.Tile, new TileWorkDiagnosticItem(null, TileWorkPhase.Fetching))),
+            first.AddSeconds(1));
+        Assert.Equal(TileVisibilityState.PendingInFlight, reducer.Snapshot!.Entries[0].State);
+        Assert.Equal(initialObservedAt, reducer.Snapshot.Entries[0].FirstObservedAt);
+
+        reducer.ReconcileSameContext(
+            3,
+            3,
+            new[] { placement },
+            Capture(3, (placement.Tile, new TileWorkDiagnosticItem(TileLoadOutcome.Ready, null))),
+            first.AddSeconds(2));
+        var awaiting = reducer.Snapshot!.Entries[0];
+        Assert.Equal(TileVisibilityState.ReadyAwaitingDrawPlan, awaiting.State);
+        var awaitingObservedAt = awaiting.FirstObservedAt;
+
+        reducer.ReconcileSameContext(
+            4,
+            4,
+            new[] { placement },
+            Capture(4, (placement.Tile, new TileWorkDiagnosticItem(TileLoadOutcome.Ready, null))),
+            first.AddSeconds(3));
+        Assert.Equal(TileVisibilityState.ReadyAwaitingDrawPlan, reducer.Snapshot!.Entries[0].State);
+        Assert.Equal(awaitingObservedAt, reducer.Snapshot.Entries[0].FirstObservedAt);
+    }
+
+    [Fact]
+    public void ReconcileCarriesIncludedReadyAndUpdatesWhenPendingOrTerminal()
+    {
+        var placement = new TilePlacement(new TileId(0, 0, 0), 0);
+        var first = DateTimeOffset.UnixEpoch;
+        var reducer = new TileVisibilityReducer();
+        reducer.FreshInitialize(1, 1, new[] { placement }, first);
+
+        var included = reducer.ApplyFrame(
+            [new TileVisibilityFrameObservation(placement, TileLoadOutcome.Ready, true)],
+            first.AddSeconds(1));
+        Assert.NotNull(included);
+        var includedObservedAt = included!.Entries[0].FirstObservedAt;
+
+        reducer.ReconcileSameContext(
+            2,
+            2,
+            new[] { placement },
+            Capture(2, (placement.Tile, new TileWorkDiagnosticItem(TileLoadOutcome.Ready, null))),
+            first.AddSeconds(2));
+        Assert.Equal(TileVisibilityState.IncludedInDrawPlan, reducer.Snapshot!.Entries[0].State);
+        Assert.Equal(includedObservedAt, reducer.Snapshot.Entries[0].FirstObservedAt);
+
+        reducer.ReconcileSameContext(
+            3,
+            3,
+            new[] { placement },
+            Capture(
+                3,
+                (placement.Tile, new TileWorkDiagnosticItem(null, TileWorkPhase.Fetching))),
+            first.AddSeconds(3));
+        Assert.Equal(TileVisibilityState.PendingInFlight, reducer.Snapshot!.Entries[0].State);
+        Assert.Equal(first.AddSeconds(3), reducer.Snapshot.Entries[0].FirstObservedAt);
+
+        reducer.ReconcileSameContext(
+            4,
+            4,
+            new[] { placement },
+            Capture(
+                4,
+                (placement.Tile, new TileWorkDiagnosticItem(
+                    TileLoadOutcome.NoData(NoDataReason.Empty),
+                    null))),
+            first.AddSeconds(4));
+        Assert.Equal(TileVisibilityState.UnavailableOutcome, reducer.Snapshot!.Entries[0].State);
+        Assert.Equal(first.AddSeconds(4), reducer.Snapshot.Entries[0].FirstObservedAt);
+    }
+
+    [Fact]
+    public void ReconcileCarriesReadyButExcludedWhenNewCaptureIsReady()
+    {
+        var placement = new TilePlacement(new TileId(0, 0, 0), 0);
+        var first = DateTimeOffset.UnixEpoch;
+        var reducer = new TileVisibilityReducer();
+        reducer.FreshInitialize(1, 1, new[] { placement }, first);
+
+        var ready = TileLoadOutcome.Ready;
+        var excluded = reducer.ApplyFrame(
+            [new TileVisibilityFrameObservation(placement, ready, LeaseAcquired: false)],
+            first.AddSeconds(1));
+        Assert.NotNull(excluded);
+        var excludedEntry = excluded!.Entries[0];
+
+        reducer.ReconcileSameContext(
+            2,
+            2,
+            new[] { placement },
+            Capture(2, (placement.Tile, new TileWorkDiagnosticItem(ready, null))),
+            first.AddSeconds(2));
+
+        var reconciled = reducer.Snapshot!.Entries[0];
+        Assert.Equal(TileVisibilityState.ReadyButExcludedFromDrawPlan, reconciled.State);
+        Assert.Equal(excludedEntry.FirstObservedAt, reconciled.FirstObservedAt);
+        Assert.Same(excludedEntry.Outcome, reconciled.Outcome);
+    }
+
+    [Fact]
+    public void ReconcileAddsNewPlacementsAndRemovesCoverageOutsideEntries()
+    {
+        var firstPlacement = new TilePlacement(new TileId(0, 0, 0), 0);
+        var secondPlacement = new TilePlacement(new TileId(1, 0, 0), 0);
+        var first = DateTimeOffset.UnixEpoch;
+        var reducer = new TileVisibilityReducer();
+        reducer.FreshInitialize(1, 1, new[] { firstPlacement }, first);
+        var capture = Capture(
+            2,
+            (firstPlacement.Tile, new TileWorkDiagnosticItem(null, TileWorkPhase.Fetching)),
+            (secondPlacement.Tile, new TileWorkDiagnosticItem(null, TileWorkPhase.Fetching)));
+
+        reducer.ReconcileSameContext(
+            2,
+            2,
+            new[] { firstPlacement, secondPlacement },
+            capture,
+            first.AddSeconds(2));
+        Assert.Equal(2, reducer.Snapshot!.Entries.Count);
+        Assert.Equal(first, reducer.Snapshot.Entries[0].FirstObservedAt);
+        Assert.Equal(first.AddSeconds(2), reducer.Snapshot.Entries[1].FirstObservedAt);
+
+        reducer.ReconcileSameContext(
+            3,
+            3,
+            new[] { firstPlacement },
+            Capture(3, (firstPlacement.Tile, new TileWorkDiagnosticItem(null, TileWorkPhase.Fetching))),
+            first.AddSeconds(3));
+        var remaining = Assert.Single(reducer.Snapshot!.Entries);
+        Assert.Equal(firstPlacement, remaining.Placement);
+        Assert.Equal(first, remaining.FirstObservedAt);
+    }
+
+    [Fact]
+    public void ReconcileStructuralKeysPreserveOrResetFirstObservedAt()
+    {
+        var placement = new TilePlacement(new TileId(0, 0, 0), 0);
+        var first = DateTimeOffset.UnixEpoch;
+        var reducer = new TileVisibilityReducer();
+        reducer.FreshInitialize(1, 1, new[] { placement }, first);
+
+        reducer.ReconcileSameContext(
+            2,
+            2,
+            new[] { placement },
+            Capture(2, (placement.Tile, new TileWorkDiagnosticItem(null, null))),
+            first.AddSeconds(1));
+        var firstNoWork = reducer.Snapshot!.Entries[0].FirstObservedAt;
+
+        reducer.ReconcileSameContext(
+            3,
+            3,
+            new[] { placement },
+            Capture(3, (placement.Tile, new TileWorkDiagnosticItem(null, null))),
+            first.AddSeconds(2));
+        Assert.Equal(firstNoWork, reducer.Snapshot!.Entries[0].FirstObservedAt);
+
+        reducer.ReconcileSameContext(
+            4,
+            4,
+            new[] { placement },
+            Capture(4, (placement.Tile, new TileWorkDiagnosticItem(TileLoadOutcome.Ready, null))),
+            first.AddSeconds(3));
+        Assert.Equal(TileVisibilityState.ReadyAwaitingDrawPlan, reducer.Snapshot!.Entries[0].State);
+        Assert.Equal(first.AddSeconds(3), reducer.Snapshot.Entries[0].FirstObservedAt);
+    }
+
+    [Fact]
+    public void ReconcileRetainsTerminalAndInvariantKeysOrResetsOnChange()
+    {
+        var terminalPlacement = new TilePlacement(new TileId(0, 0, 0), 0);
+        var invariantPlacement = new TilePlacement(new TileId(1, 0, 0), 0);
+        var first = DateTimeOffset.UnixEpoch;
+        var reducer = new TileVisibilityReducer();
+        reducer.FreshInitialize(1, 1, new[] { terminalPlacement, invariantPlacement }, first);
+
+        var terminal = TileLoadOutcome.NoData(NoDataReason.Empty);
+        reducer.ReconcileSameContext(
+            2,
+            2,
+            new[] { terminalPlacement, invariantPlacement },
+            Capture(2, (terminalPlacement.Tile, new TileWorkDiagnosticItem(terminal, null))),
+            first.AddSeconds(1));
+        var firstSnapshot = reducer.Snapshot!;
+        var firstTerminal = firstSnapshot.Entries.Single(entry => entry.Placement == terminalPlacement);
+        var firstInvariant = firstSnapshot.Entries.Single(entry => entry.Placement == invariantPlacement);
+        Assert.Equal(TileVisibilityState.UnavailableOutcome, firstTerminal.State);
+        Assert.Equal(TileVisibilityState.Invariant, firstInvariant.State);
+
+        reducer.ReconcileSameContext(
+            3,
+            3,
+            new[] { terminalPlacement, invariantPlacement },
+            Capture(3, (terminalPlacement.Tile, new TileWorkDiagnosticItem(
+                TileLoadOutcome.NoData(NoDataReason.Empty),
+                null))),
+            first.AddSeconds(2));
+        var retainedSnapshot = reducer.Snapshot!;
+        var retainedTerminal = retainedSnapshot.Entries.Single(entry => entry.Placement == terminalPlacement);
+        var retainedInvariant = retainedSnapshot.Entries.Single(entry => entry.Placement == invariantPlacement);
+        Assert.Equal(firstTerminal.FirstObservedAt, retainedTerminal.FirstObservedAt);
+        Assert.Same(firstTerminal.Outcome, retainedTerminal.Outcome);
+        Assert.Equal(firstInvariant.FirstObservedAt, retainedInvariant.FirstObservedAt);
+        Assert.Equal(firstInvariant.Detail, retainedInvariant.Detail);
+
+        reducer.ReconcileSameContext(
+            4,
+            4,
+            new[] { terminalPlacement, invariantPlacement },
+            Capture(
+                4,
+                (terminalPlacement.Tile, new TileWorkDiagnosticItem(
+                    TileLoadOutcome.NoData(NoDataReason.NotFound),
+                    null)),
+                (invariantPlacement.Tile, new TileWorkDiagnosticItem(
+                    TileLoadOutcome.NotRequested,
+                    null))),
+            first.AddSeconds(3));
+        var changedSnapshot = reducer.Snapshot!;
+        var changedTerminal = changedSnapshot.Entries.Single(entry => entry.Placement == terminalPlacement);
+        var changedInvariant = changedSnapshot.Entries.Single(entry => entry.Placement == invariantPlacement);
+        Assert.Equal(first.AddSeconds(3), changedTerminal.FirstObservedAt);
+        Assert.Equal(first.AddSeconds(3), changedInvariant.FirstObservedAt);
+        Assert.Equal(NoDataReason.NotFound, changedTerminal.Outcome!.NoDataReason);
+        Assert.Equal("The coordinator marked the tile as not requested.", changedInvariant.Detail);
     }
 
     [Fact]
@@ -327,7 +571,7 @@ public sealed class TileVisibilityDiagnosticTests
             new TilePlacement(new TileId(0, 0, 0), -1),
         };
         var reducer = new TileVisibilityReducer();
-        reducer.Reset(3, 9, placements, DateTimeOffset.UtcNow);
+        reducer.FreshInitialize(3, 9, placements, DateTimeOffset.UtcNow);
         var snapshot = reducer.Snapshot!;
 
         Assert.Equal(-1, snapshot.Entries[0].Placement.Wrap);
@@ -430,13 +674,22 @@ public sealed class TileVisibilityDiagnosticTests
     {
         var options = new TileLoadCoordinatorOptions(1, 1, 1);
         options.Decoder = static _ => new DecodedVectorTile([]);
-        var controller = new MapController(TestViewport(), renderer: null, options);
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var controller = new MapController(
+            TestViewport(),
+            renderer: null,
+            options,
+            readyNotification: null,
+            timeProvider: time);
         controller.SetSource(new DataSource());
         controller.SetStyle(CreateStyle());
         controller.Attach();
         controller.SetTileVisibilityDiagnosticsEnabled(true);
 
         var states = new List<TileVisibilityState>();
+        DateTimeOffset? firstObservedAt = null;
+        long? previousSnapshotId = null;
+        long? previousHandleGeneration = null;
         for (var cycle = 0; cycle < 5; cycle++)
         {
             var handle = controller.CurrentHandle!;
@@ -448,7 +701,26 @@ public sealed class TileVisibilityDiagnosticTests
             Assert.NotNull(plan);
             try
             {
-                states.Add(Assert.Single(controller.TileVisibilitySnapshot!.Entries).State);
+                var entry = Assert.Single(controller.TileVisibilitySnapshot!.Entries);
+                states.Add(entry.State);
+                Assert.Equal(TileVisibilityState.IncludedInDrawPlan, entry.State);
+                if (previousSnapshotId is { } priorSnapshotId)
+                {
+                    Assert.True(controller.TileVisibilitySnapshot!.SnapshotId > priorSnapshotId);
+                }
+
+                if (previousHandleGeneration is { } priorHandleGeneration)
+                {
+                    Assert.True(controller.TileVisibilitySnapshot!.HandleGeneration > priorHandleGeneration);
+                }
+
+                previousSnapshotId = controller.TileVisibilitySnapshot!.SnapshotId;
+                previousHandleGeneration = controller.TileVisibilitySnapshot!.HandleGeneration;
+                firstObservedAt ??= entry.FirstObservedAt;
+                Assert.Equal(firstObservedAt.Value, entry.FirstObservedAt);
+                Assert.Equal(
+                    TimeSpan.FromSeconds(cycle),
+                    time.GetUtcNow() - firstObservedAt.Value);
             }
             finally
             {
@@ -457,12 +729,141 @@ public sealed class TileVisibilityDiagnosticTests
 
             // Re-submit the same coverage, exactly as an interactive camera
             // commit does between two frames.
-            controller.Refresh();
+            if (cycle < 4)
+            {
+                time.Advance(TimeSpan.FromSeconds(1));
+                controller.Refresh();
+            }
         }
 
         Assert.Equal(
             Enumerable.Repeat(TileVisibilityState.IncludedInDrawPlan, 5).ToArray(),
             states.ToArray());
+
+        await controller.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task FreshBoundariesDoNotCarryPreviousDrawObservation()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var options = new TileLoadCoordinatorOptions(1, 1, 1)
+        {
+            Decoder = static _ => new DecodedVectorTile([]),
+        };
+        var controller = new MapController(
+            TestViewport(),
+            renderer: null,
+            options,
+            readyNotification: null,
+            timeProvider: time);
+        controller.SetSource(new DataSource());
+        var initialStyle = CreateStyle();
+        controller.SetStyle(initialStyle);
+        controller.SetTileVisibilityDiagnosticsEnabled(true);
+        controller.Attach();
+
+        var firstObservedAt = await IncludeCurrentTileAsync(controller);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        controller.SetStyle(CloneStyleWithRevision(initialStyle));
+        AssertFreshSnapshot(controller, firstObservedAt, time.GetUtcNow());
+        var afterStyle = await IncludeCurrentTileAsync(controller);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        controller.SetSource(new DataSource());
+        AssertFreshSnapshot(controller, afterStyle, time.GetUtcNow());
+        var afterSource = await IncludeCurrentTileAsync(controller);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        controller.Detach();
+        Assert.Null(controller.TileVisibilitySnapshot);
+        controller.Attach();
+        AssertFreshSnapshot(controller, afterSource, time.GetUtcNow());
+        var afterDetach = await IncludeCurrentTileAsync(controller);
+
+        controller.SetTileVisibilityDiagnosticsEnabled(false);
+        Assert.Null(controller.TileVisibilitySnapshot);
+        time.Advance(TimeSpan.FromSeconds(1));
+        controller.SetTileVisibilityDiagnosticsEnabled(true);
+        AssertFreshSnapshot(controller, afterDetach, time.GetUtcNow());
+
+        await controller.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task SupersededPollCannotPublishIntoNewHandle()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var oldSource = new BlockingSource();
+        var controller = new MapController(
+            TestViewport(),
+            renderer: null,
+            new TileLoadCoordinatorOptions(1, 1, 1),
+            readyNotification: null,
+            timeProvider: time);
+        controller.SetSource(oldSource);
+        controller.SetStyle(CreateStyle());
+        controller.Attach();
+        await oldSource.Started.Task;
+        controller.SetTileVisibilityDiagnosticsEnabled(true);
+        await WaitUntilAsync(() => time.TimerCount == 1);
+
+        var oldHandle = controller.CurrentHandle!;
+        var oldSnapshot = controller.TileVisibilitySnapshot!;
+        controller.SetSource(new NoDataSource());
+        var currentHandle = controller.CurrentHandle!;
+        Assert.NotSame(oldHandle, currentHandle);
+        Assert.NotSame(oldSnapshot, controller.TileVisibilitySnapshot);
+
+        var tile = controller.Placements[0].Tile;
+        Assert.Equal(TileLoadOutcomeKind.NoData, (await currentHandle.WaitForOutcomeAsync(tile)).Kind);
+        await controller.WaitForReadyMonitorQuiescenceForTesting();
+        var terminal = controller.TileVisibilitySnapshot!;
+        Assert.Equal(TileVisibilityState.UnavailableOutcome, Assert.Single(terminal.Entries).State);
+
+        oldSource.Release.TrySetResult(true);
+        time.Advance(TimeSpan.FromSeconds(1));
+        await WaitUntilAsync(() => controller.PendingShutdownCount == 0);
+        Assert.Same(terminal, controller.TileVisibilitySnapshot);
+        Assert.Equal(currentHandle.Generation, controller.TileVisibilitySnapshot!.HandleGeneration);
+
+        await controller.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task SupersededReadyMonitorCannotPublishIntoNewHandle()
+    {
+        var oldSource = new BlockingSource();
+        var controller = new MapController(
+            TestViewport(),
+            renderer: null,
+            new TileLoadCoordinatorOptions(1, 1, 1)
+            {
+                Decoder = static _ => new DecodedVectorTile([]),
+            });
+        controller.SetSource(oldSource);
+        controller.SetStyle(CreateStyle());
+        controller.SetTileVisibilityDiagnosticsEnabled(true);
+        controller.Attach();
+        await oldSource.Started.Task;
+        var oldHandle = controller.CurrentHandle!;
+
+        controller.SetSource(new NoDataSource());
+        var currentHandle = controller.CurrentHandle!;
+        Assert.NotSame(oldHandle, currentHandle);
+        await currentHandle.WaitForOutcomeAsync(controller.Placements[0].Tile);
+        await controller.WaitForReadyMonitorQuiescenceForTesting();
+        await WaitUntilAsync(() => controller.PendingShutdownCount == 0);
+
+        var currentSnapshot = controller.TileVisibilitySnapshot!;
+        Assert.Equal(currentHandle.Generation, currentSnapshot.HandleGeneration);
+        Assert.Equal(TileVisibilityState.UnavailableOutcome, Assert.Single(currentSnapshot.Entries).State);
+
+        oldSource.Release.TrySetResult(true);
+        await Task.Yield();
+        Assert.Same(currentSnapshot, controller.TileVisibilitySnapshot);
+        Assert.Equal(currentHandle.Generation, controller.TileVisibilitySnapshot!.HandleGeneration);
 
         await controller.DisposeAsync();
     }
@@ -970,8 +1371,42 @@ public sealed class TileVisibilityDiagnosticTests
         DateTimeOffset now)
     {
         var reducer = new TileVisibilityReducer();
-        reducer.Reset(1, 1, new[] { placement }, now);
+        reducer.FreshInitialize(1, 1, new[] { placement }, now);
         return reducer;
+    }
+
+    private static async Task<DateTimeOffset> IncludeCurrentTileAsync(MapController controller)
+    {
+        var handle = controller.CurrentHandle!;
+        var tile = controller.Placements[0].Tile;
+        Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(tile)).Kind);
+        await controller.WaitForReadyMonitorQuiescenceForTesting();
+
+        var plan = controller.TryCreateFramePlan();
+        Assert.NotNull(plan);
+        try
+        {
+            var entry = Assert.Single(controller.TileVisibilitySnapshot!.Entries);
+            Assert.Equal(TileVisibilityState.IncludedInDrawPlan, entry.State);
+            return entry.FirstObservedAt;
+        }
+        finally
+        {
+            plan!.DisposeLeases();
+        }
+    }
+
+    private static void AssertFreshSnapshot(
+        MapController controller,
+        DateTimeOffset previousObservedAt,
+        DateTimeOffset expectedObservedAt)
+    {
+        var snapshot = controller.TileVisibilitySnapshot!;
+        var entry = Assert.Single(snapshot.Entries);
+        Assert.NotEqual(TileVisibilityState.IncludedInDrawPlan, entry.State);
+        Assert.Equal(expectedObservedAt, entry.FirstObservedAt);
+        Assert.NotEqual(previousObservedAt, entry.FirstObservedAt);
+        Assert.Equal(controller.CurrentHandle!.Generation, snapshot.HandleGeneration);
     }
 
     private static TileVisibilityState StateAfterCapture(
@@ -996,6 +1431,13 @@ public sealed class TileVisibilityDiagnosticTests
         return snapshot!.Entries[0].State;
     }
 
+    private static TileWorkDiagnosticSnapshot Capture(
+        long handleGeneration,
+        params (TileId Tile, TileWorkDiagnosticItem Item)[] items) =>
+        new(
+            handleGeneration,
+            items.ToDictionary(static item => item.Tile, static item => item.Item));
+
     private static CompiledStyle CreateStyle() => StyleCompiler.Compile(
         """
         {
@@ -1006,6 +1448,18 @@ public sealed class TileVisibilityDiagnosticTests
           "layers": []
         }
         """);
+
+    private static CompiledStyle CloneStyleWithRevision(CompiledStyle source)
+    {
+        // Keep the coordinator's style revision equal so a reconcile mutation
+        // would inherit the resident Ready tile instead of being masked by a
+        // genuinely new style revision.
+        var clone = CreateStyle();
+        typeof(CompiledStyle)
+            .GetField("<Revision>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(clone, source.Revision);
+        return clone;
+    }
 
     private sealed class NoDataSource : IMvtTileSource
     {

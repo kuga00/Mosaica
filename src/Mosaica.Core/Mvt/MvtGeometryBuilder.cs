@@ -101,7 +101,8 @@ internal sealed class MvtGeometryBuilder : IMvtGeometrySink
 
         if (area == Int128.Zero)
         {
-            throw context.Geometry("A polygon ring encloses zero area.", wordIndex);
+            _current.Clear();
+            return;
         }
 
         // Some producers reverse all rings. Relative to the first ring in this feature,

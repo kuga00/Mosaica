@@ -317,18 +317,21 @@ public class MvtDecoderTests
     }
 
     [Fact]
-    public void Polygon_ZeroAreaRing_Throws()
+    public void Polygon_ZeroAreaRing_IsSkipped()
     {
         // Three collinear points cannot define an exterior or a hole.
-        var ex = Assert.Throws<MvtDecodeException>(() => MvtDecoder.Decode(TileWithFeature(Polygon,
+        var tile = MvtDecoder.Decode(TileWithFeature(Polygon,
         [
             MoveTo(1), ZigZag(0), ZigZag(0),
             LineTo(2), ZigZag(10), ZigZag(0), ZigZag(10), ZigZag(0),
             ClosePath(),
-        ])));
+            MoveTo(1), ZigZag(20), ZigZag(20),
+            LineTo(2), ZigZag(10), ZigZag(0), ZigZag(0), ZigZag(10),
+            ClosePath(),
+        ]));
 
-        Assert.Equal(MvtDecodeStage.Geometry, ex.Stage);
-        Assert.Contains("zero area", ex.Message);
+        var geometry = Assert.IsType<MvtPolygonGeometry>(tile.Layers[0].Features[0].Geometry);
+        Assert.Single(geometry.Polygons);
     }
 
     [Fact]

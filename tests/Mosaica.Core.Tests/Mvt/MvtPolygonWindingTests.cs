@@ -80,13 +80,14 @@ public class MvtPolygonWindingTests
     }
 
     [Fact]
-    public void T8_ZeroAreaRing_ThrowsGeometryError()
+    public void T8_ZeroAreaRing_IsSkipped()
     {
-        var exception = Assert.Throws<MvtDecodeException>(() => DecodePolygon(
-            [new Point(0, 0), new Point(10, 0), new Point(20, 0)]));
+        var geometry = DecodePolygon(
+            [new Point(0, 0), new Point(10, 0), new Point(20, 0)],
+            PositiveRing(30, 30));
 
-        Assert.Equal(MvtDecodeStage.Geometry, exception.Stage);
-        Assert.Contains("zero area", exception.Message);
+        var polygon = Assert.Single(geometry.Polygons);
+        Assert.Empty(polygon.Holes);
     }
 
     [Fact]

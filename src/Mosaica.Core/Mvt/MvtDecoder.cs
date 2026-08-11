@@ -371,13 +371,21 @@ public static class MvtDecoder
             values[i] = ConvertValue(layer.Values[i]);
         }
 
-        var features = new DecodedFeature[layer.Features.Count];
+        var features = new List<DecodedFeature>(layer.Features.Count);
 
         for (var featureIndex = 0; featureIndex < layer.Features.Count; featureIndex++)
         {
-            features[featureIndex] = BuildFeature(
+            var decodedFeature = BuildFeature(
                 layer.Features[featureIndex], layer.Keys, values,
                 layerIndex, name, featureIndex, options, budget);
+
+            if (decodedFeature.Geometry is MvtPolygonGeometry polygon
+                && polygon.Polygons.Count == 0)
+            {
+                continue;
+            }
+
+            features.Add(decodedFeature);
         }
 
         return new DecodedLayer(

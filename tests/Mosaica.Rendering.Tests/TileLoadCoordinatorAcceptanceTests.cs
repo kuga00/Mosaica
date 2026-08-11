@@ -538,14 +538,49 @@ public sealed class TileLoadCoordinatorAcceptanceTests
             });
         var old = new TileId(2, 0, 0);
         var dropped = new TileId(2, 1, 0);
-        _ = coordinator.SubmitSnapshot(
-            [new TileSnapshotItem(old), new TileSnapshotItem(dropped)],
-            CoordinatorTestSupport.Style());
+        var style = CoordinatorTestSupport.Style();
+        var first = coordinator.SubmitSnapshot(
+            [new TileSnapshotItem(old)],
+            style);
         await firstEntered.Task;
-        var current = coordinator.SubmitSnapshot([new TileSnapshotItem(old)], CoordinatorTestSupport.Style());
+
+        var withDropped = coordinator.SubmitSnapshot(
+            [new TileSnapshotItem(old), new TileSnapshotItem(dropped)],
+            style);
+
+        var waitingDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        TileWorkPhase? observedPhase = null;
+        while (true)
+        {
+            var capture = coordinator.CaptureWorkDiagnostics(withDropped);
+            if (capture?.Items.TryGetValue(dropped, out var droppedItem) == true)
+            {
+                observedPhase = droppedItem.PendingPhase;
+                if (observedPhase == TileWorkPhase.WaitingFetchPermit)
+                {
+                    break;
+                }
+            }
+
+            if (DateTime.UtcNow >= waitingDeadline)
+            {
+                Assert.Fail($"The dropped tile never reached WaitingFetchPermit before replacement (phase: {observedPhase}).");
+            }
+
+            await Task.Delay(10);
+        }
+
+        var current = coordinator.SubmitSnapshot([new TileSnapshotItem(old)], style);
         release.SetResult();
         await current.WaitForOutcomeAsync(old);
 
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        while (coordinator.SourceWorkCount != 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(0, coordinator.SourceWorkCount);
         Assert.DoesNotContain(dropped, source.FetchedTiles);
     }
 

@@ -1128,12 +1128,15 @@ internal sealed class MapController : IAsyncDisposable
     {
         lock (_gate)
         {
-            return _tileVisibilityRevision == notification.Revision
-                && ReferenceEquals(_tileVisibilitySnapshot, notification.Snapshot)
-                && (notification.Snapshot is null
-                    || (notification.Epoch == _epoch
-                        && !_disposed
-                        && ReferenceEquals(_currentHandle, notification.Handle)));
+            if (notification.Snapshot is null)
+            {
+                return notification.Epoch == _epoch
+                    && notification.Handle is null;
+            }
+
+            return notification.Epoch == _epoch
+                && !_disposed
+                && ReferenceEquals(_currentHandle, notification.Handle);
         }
     }
 

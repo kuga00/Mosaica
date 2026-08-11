@@ -21,6 +21,7 @@ public sealed class MapControl : Control
     private bool _disposed;
     private string? _sourceStyleDiagnostic;
     private TileVisibilitySnapshot? _tileVisibilitySnapshot;
+    private long _appliedTileVisibilityRevision = -1;
     private bool _isPanning;
     private IPointer? _activePointer;
     private Point _previousPointer;
@@ -394,16 +395,31 @@ public sealed class MapControl : Control
 
     private void ApplyTileVisibilityNotification(TileVisibilityNotification notification)
     {
-        if (_disposed || !_controller.IsCurrentTileVisibilityNotification(notification))
+        if (_disposed)
         {
             return;
         }
 
+        if (notification.Revision <= _appliedTileVisibilityRevision)
+        {
+            return;
+        }
+
+        if (!_controller.IsCurrentTileVisibilityNotification(notification))
+        {
+            return;
+        }
+
+        _appliedTileVisibilityRevision = notification.Revision;
         SetAndRaise(
             TileVisibilitySnapshotProperty,
             ref _tileVisibilitySnapshot,
             notification.Snapshot);
-        RequestInvalidate();
+
+        // Deliberately no invalidation here. The diagnostic reports what the map
+        // did; it does not change what the map looks like. Requesting a frame
+        // would make the report drive the rendering it is trying to observe, and
+        // each frame would publish another report.
     }
 
     private void ApplyReadyNotification(MapController.ReadyNotification notification)

@@ -1,3 +1,6 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Threading;
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
 using Mosaica.Core.Sources;
@@ -419,6 +422,51 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    // On a real map the camera keeps moving, so a coverage submission lands
+    // between frames. The diagnostic must still report what the frame drew,
+    // rather than being reset back to "awaiting" forever.
+    [Fact]
+    public async Task IncludedSurvivesRepeatedSubmitAndFrameCycles()
+    {
+        var options = new TileLoadCoordinatorOptions(1, 1, 1);
+        options.Decoder = static _ => new DecodedVectorTile([]);
+        var controller = new MapController(TestViewport(), renderer: null, options);
+        controller.SetSource(new DataSource());
+        controller.SetStyle(CreateStyle());
+        controller.Attach();
+        controller.SetTileVisibilityDiagnosticsEnabled(true);
+
+        var states = new List<TileVisibilityState>();
+        for (var cycle = 0; cycle < 5; cycle++)
+        {
+            var handle = controller.CurrentHandle!;
+            var tile = controller.Placements[0].Tile;
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(tile)).Kind);
+            await controller.WaitForReadyMonitorQuiescenceForTesting();
+
+            var plan = controller.TryCreateFramePlan();
+            Assert.NotNull(plan);
+            try
+            {
+                states.Add(Assert.Single(controller.TileVisibilitySnapshot!.Entries).State);
+            }
+            finally
+            {
+                plan!.DisposeLeases();
+            }
+
+            // Re-submit the same coverage, exactly as an interactive camera
+            // commit does between two frames.
+            controller.Refresh();
+        }
+
+        Assert.Equal(
+            Enumerable.Repeat(TileVisibilityState.IncludedInDrawPlan, 5).ToArray(),
+            states.ToArray());
+
+        await controller.DisposeAsync();
+    }
+
     [Fact]
     public async Task ReadyWithoutFrameStopsFakeTimePoll()
     {
@@ -605,6 +653,202 @@ public sealed class TileVisibilityDiagnosticTests
     }
 
     [Fact]
+    public Task MapControlAppliesIncreasingRevisionsForTheCurrentHandle() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var source = new BlockingSource();
+            var control = new MapControl
+            {
+                Source = source,
+                Style = CreateStyle(),
+            };
+
+            try
+            {
+                control.IsTileVisibilityDiagnosticsEnabled = true;
+                control.Controller.SetViewportMetrics(new ViewportMetrics(new SizeD(100, 100), 1));
+                control.Controller.Attach();
+                await source.Started.Task;
+
+                var handle = control.Controller.CurrentHandle!;
+                var epoch = control.Controller.Epoch;
+                var nextRevision = GetTileVisibilityRevision(control.Controller) + 1;
+                var first = SyntheticSnapshot(1001);
+                var second = SyntheticSnapshot(1002);
+
+                InvokeTileVisibilityNotification(
+                    control,
+                    new TileVisibilityNotification(epoch, nextRevision, handle, first));
+                Assert.Same(first, control.TileVisibilitySnapshot);
+
+                InvokeTileVisibilityNotification(
+                    control,
+                    new TileVisibilityNotification(epoch, nextRevision + 1, handle, second));
+                Assert.Same(second, control.TileVisibilitySnapshot);
+
+                InvokeTileVisibilityNotification(
+                    control,
+                    new TileVisibilityNotification(epoch, nextRevision, handle, first));
+                Assert.Same(second, control.TileVisibilitySnapshot);
+            }
+            finally
+            {
+                await control.DisposeAsync();
+            }
+        });
+
+    [Fact]
+    public Task MapControlAppliesTheLatestNotificationAfterQueuedPublishes() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var source = new BlockingSource();
+            var control = new MapControl
+            {
+                Source = source,
+                Style = CreateStyle(),
+            };
+
+            try
+            {
+                control.IsTileVisibilityDiagnosticsEnabled = true;
+                control.Controller.SetViewportMetrics(new ViewportMetrics(new SizeD(100, 100), 1));
+                control.Controller.Attach();
+                await source.Started.Task;
+
+                var initial = control.TileVisibilitySnapshot;
+                Assert.NotNull(initial);
+                var handle = control.Controller.CurrentHandle!;
+                var epoch = control.Controller.Epoch;
+                var nextRevision = GetTileVisibilityRevision(control.Controller) + 1;
+                var first = SyntheticSnapshot(2001);
+                var latest = SyntheticSnapshot(2002);
+
+                var queued = Task.Run(() =>
+                {
+                    InvokeTileVisibilityNotification(
+                        control,
+                        new TileVisibilityNotification(epoch, nextRevision, handle, first));
+                    InvokeTileVisibilityNotification(
+                        control,
+                        new TileVisibilityNotification(epoch, nextRevision + 1, handle, latest));
+                });
+                queued.GetAwaiter().GetResult();
+
+                await Dispatcher.UIThread.InvokeAsync(() => { });
+                Assert.Same(latest, control.TileVisibilitySnapshot);
+            }
+            finally
+            {
+                await control.DisposeAsync();
+            }
+        });
+
+    [Fact]
+    public async Task ControllerFiltersTileVisibilityNotificationsByEpochHandleAndDispose()
+    {
+        var source = new BlockingSource();
+        var controller = new MapController(
+            TestViewport(),
+            renderer: null,
+            new TileLoadCoordinatorOptions(1, 1, 1),
+            readyNotification: null,
+            tileVisibilityNotification: null);
+        controller.SetSource(source);
+        controller.SetStyle(CreateStyle());
+        controller.SetTileVisibilityDiagnosticsEnabled(true);
+        controller.Attach();
+        await source.Started.Task;
+
+        var epoch = controller.Epoch;
+        var handle = controller.CurrentHandle!;
+        var snapshot = SyntheticSnapshot(3001);
+
+        Assert.True(controller.IsCurrentTileVisibilityNotification(
+            new TileVisibilityNotification(epoch, long.MaxValue, handle, snapshot)));
+        Assert.False(controller.IsCurrentTileVisibilityNotification(
+            new TileVisibilityNotification(epoch, long.MaxValue, null, snapshot)));
+        Assert.False(controller.IsCurrentTileVisibilityNotification(
+            new TileVisibilityNotification(epoch - 1, long.MaxValue, handle, snapshot)));
+
+        Assert.False(controller.IsCurrentTileVisibilityNotification(
+            new TileVisibilityNotification(epoch, long.MaxValue, handle, Snapshot: null)));
+        Assert.True(controller.IsCurrentTileVisibilityNotification(
+            new TileVisibilityNotification(epoch, long.MaxValue, Handle: null, Snapshot: null)));
+
+        controller.Detach();
+        var detachedEpoch = controller.Epoch;
+        Assert.True(controller.IsCurrentTileVisibilityNotification(
+            new TileVisibilityNotification(detachedEpoch, long.MaxValue, Handle: null, Snapshot: null)));
+        Assert.False(controller.IsCurrentTileVisibilityNotification(
+            new TileVisibilityNotification(detachedEpoch - 1, long.MaxValue, Handle: null, Snapshot: null)));
+
+        await controller.DisposeAsync();
+        var disposedEpoch = controller.Epoch;
+        Assert.True(controller.IsCurrentTileVisibilityNotification(
+            new TileVisibilityNotification(disposedEpoch, long.MaxValue, Handle: null, Snapshot: null)));
+        Assert.False(controller.IsCurrentTileVisibilityNotification(
+            new TileVisibilityNotification(disposedEpoch, long.MaxValue, handle, snapshot)));
+    }
+
+    [Fact]
+    public Task MapControlKeepsWatermarkAcrossDetachAndRejectsOldNullClear() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var source = new BlockingSource();
+            var control = new MapControl
+            {
+                Source = source,
+                Style = CreateStyle(),
+            };
+            var host = new Panel { Children = { control } };
+            var window = new Window
+            {
+                Width = 100,
+                Height = 100,
+                Content = host,
+            };
+
+            try
+            {
+                control.IsTileVisibilityDiagnosticsEnabled = true;
+                window.Show();
+                Layout(window, 100, 100);
+                await source.Started.Task;
+
+                var beforeDetach = GetAppliedTileVisibilityRevision(control);
+                Assert.True(beforeDetach >= 0);
+
+                host.Children.Remove(control);
+                var clearEpoch = control.Controller.Epoch;
+                var clearRevision = GetTileVisibilityRevision(control.Controller);
+                var afterDetach = GetAppliedTileVisibilityRevision(control);
+                Assert.True(afterDetach >= beforeDetach);
+                Assert.NotEqual(-1, afterDetach);
+
+                host.Children.Add(control);
+                Layout(window, 100, 100);
+                var current = control.TileVisibilitySnapshot;
+                Assert.NotNull(current);
+                Assert.True(GetAppliedTileVisibilityRevision(control) > afterDetach);
+
+                InvokeTileVisibilityNotification(
+                    control,
+                    new TileVisibilityNotification(
+                        clearEpoch,
+                        clearRevision,
+                        Handle: null,
+                        Snapshot: null));
+                Assert.Same(current, control.TileVisibilitySnapshot);
+            }
+            finally
+            {
+                host.Children.Remove(control);
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+
+    [Fact]
     public Task MapControlExposesDiagnosticSnapshotThroughAvaloniaProperties() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -638,9 +882,88 @@ public sealed class TileVisibilityDiagnosticTests
             }
         });
 
+    // Publishing a diagnostic must not ask for a frame. A frame publishes another
+    // diagnostic, so invalidating here would spin: the report would drive the very
+    // rendering it exists to observe, and no tile would ever hold a stable state.
+    [Fact]
+    public Task DiagnosticPublishDoesNotRequestAFrame() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            try
+            {
+                control.Source = new NoDataSource();
+                control.Style = CreateStyle();
+                control.Controller.SetViewportMetrics(new ViewportMetrics(new SizeD(100, 100), 1));
+                control.IsTileVisibilityDiagnosticsEnabled = true;
+                control.Controller.Attach();
+
+                for (var attempt = 0; attempt < 100; attempt++)
+                {
+                    if (control.TileVisibilitySnapshot is { Entries.Count: > 0 })
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(5);
+                }
+
+                Assert.NotNull(control.TileVisibilitySnapshot);
+
+                var invalidationsBefore = control.InvalidateRequestCount;
+                var revisionBefore = GetTileVisibilityRevision(control.Controller);
+
+                control.Controller.Refresh();
+                await Task.Delay(50);
+
+                // The refresh itself published at least one new diagnostic.
+                Assert.True(GetTileVisibilityRevision(control.Controller) > revisionBefore);
+
+                // Refresh invalidates once by design; the diagnostics that follow
+                // must not add any of their own.
+                Assert.True(
+                    control.InvalidateRequestCount - invalidationsBefore <= 1,
+                    $"diagnostic publishing requested {control.InvalidateRequestCount - invalidationsBefore} frames");
+            }
+            finally
+            {
+                await control.DisposeAsync();
+            }
+        });
+
     private static ViewportSnapshot TestViewport() => new(
         new CameraState(WebMercator.Project(new LngLat(0, 0)), 0, 0, Insets.Zero),
         new ViewportMetrics(new SizeD(100, 100), 1));
+
+    private static TileVisibilitySnapshot SyntheticSnapshot(long snapshotId) =>
+        new(
+            snapshotId,
+            handleGeneration: 1,
+            DateTimeOffset.UtcNow,
+            Array.Empty<TileVisibilityEntry>());
+
+    private static long GetTileVisibilityRevision(MapController controller) =>
+        (long)controller.GetType()
+            .GetField("_tileVisibilityRevision", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(controller)!;
+
+    private static long GetAppliedTileVisibilityRevision(MapControl control) =>
+        (long)control.GetType()
+            .GetField("_appliedTileVisibilityRevision", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(control)!;
+
+    private static void InvokeTileVisibilityNotification(
+        MapControl control,
+        TileVisibilityNotification notification) =>
+        control.GetType()
+            .GetMethod("OnTileVisibilityNotification", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(control, new object[] { notification });
+
+    private static void Layout(Window window, double width, double height)
+    {
+        window.Measure(new Size(width, height));
+        window.Arrange(new Rect(0, 0, width, height));
+    }
 
     private static TileVisibilityReducer NewReducer(
         TilePlacement placement,

@@ -8,5 +8,6 @@
     <InternalsVisibleTo Include="Mosaica.Rendering.Tests" />
     <InternalsVisibleTo Include="Mosaica.Rendering.Skia.Tests" />
     <InternalsVisibleTo Include="Mosaica.UI.Avalonia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.UI.Avalonia" />
   </ItemGroup>
 </Project>

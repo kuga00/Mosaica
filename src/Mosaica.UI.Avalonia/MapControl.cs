@@ -20,6 +20,7 @@ public sealed class MapControl : Control
     private bool _cameraBatch;
     private bool _disposed;
     private string? _sourceStyleDiagnostic;
+    private TileVisibilitySnapshot? _tileVisibilitySnapshot;
     private bool _isPanning;
     private IPointer? _activePointer;
     private Point _previousPointer;
@@ -35,28 +36,40 @@ public sealed class MapControl : Control
         ZoomProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnZoomChanged(args));
         StyleProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnStyleChanged(args));
         SourceProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnSourceChanged(args));
+        IsTileVisibilityDiagnosticsEnabledProperty.Changed.AddClassHandler<MapControl>(
+            static (control, args) => control.OnTileVisibilityDiagnosticsEnabledChanged(args));
     }
 
     public MapControl()
-        : this(animationFrameScheduler: null)
+        : this(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: null)
     {
     }
 
     internal MapControl(IAnimationFrameScheduler? animationFrameScheduler)
-        : this(animationFrameScheduler, coordinatorOptions: null)
+        : this(animationFrameScheduler, coordinatorOptions: null, timeProvider: null)
     {
     }
 
     internal MapControl(
         IAnimationFrameScheduler? animationFrameScheduler,
         TileLoadCoordinatorOptions? coordinatorOptions)
+        : this(animationFrameScheduler, coordinatorOptions, timeProvider: null)
+    {
+    }
+
+    internal MapControl(
+        IAnimationFrameScheduler? animationFrameScheduler,
+        TileLoadCoordinatorOptions? coordinatorOptions,
+        TimeProvider? timeProvider)
     {
         var camera = new CameraState(WebMercator.Project(new LngLat(0, 0)), 0, 0, Insets.Zero);
         _controller = new MapController(
             new ViewportSnapshot(camera, new ViewportMetrics(new SizeD(0, 0), 1)),
             renderer: null,
             coordinatorOptions,
-            readyNotification: OnReadyNotification);
+            readyNotification: OnReadyNotification,
+            timeProvider: timeProvider,
+            tileVisibilityNotification: OnTileVisibilityNotification);
         _interactiveRefresh = new CameraRefreshCoalescer(
             animationFrameScheduler ?? new AvaloniaAnimationFrameScheduler(this),
             _controller.Refresh);
@@ -77,10 +90,22 @@ public sealed class MapControl : Control
     public static readonly StyledProperty<IMvtTileSource?> SourceProperty =
         AvaloniaProperty.Register<MapControl, IMvtTileSource?>(nameof(Source));
 
+    /// <summary>Enables the opt-in tile visibility diagnostic capture and poll.</summary>
+    public static readonly StyledProperty<bool> IsTileVisibilityDiagnosticsEnabledProperty =
+        AvaloniaProperty.Register<MapControl, bool>(
+            nameof(IsTileVisibilityDiagnosticsEnabled), defaultValue: false);
+
     public static readonly DirectProperty<MapControl, string?> SourceStyleDiagnosticProperty =
         AvaloniaProperty.RegisterDirect<MapControl, string?>(
             nameof(SourceStyleDiagnostic),
             static control => control.SourceStyleDiagnostic);
+
+    /// <summary>Read-only current tile visibility diagnostic snapshot.</summary>
+    public static readonly DirectProperty<MapControl, TileVisibilitySnapshot?>
+        TileVisibilitySnapshotProperty =
+            AvaloniaProperty.RegisterDirect<MapControl, TileVisibilitySnapshot?>(
+                nameof(TileVisibilitySnapshot),
+                static control => control.TileVisibilitySnapshot);
 
     public LngLat Center
     {
@@ -122,7 +147,21 @@ public sealed class MapControl : Control
         }
     }
 
+    /// <summary>Gets or sets whether tile visibility diagnostics are enabled.</summary>
+    public bool IsTileVisibilityDiagnosticsEnabled
+    {
+        get => GetValue(IsTileVisibilityDiagnosticsEnabledProperty);
+        set
+        {
+            EnsureUiThread();
+            SetValue(IsTileVisibilityDiagnosticsEnabledProperty, value);
+        }
+    }
+
     public string? SourceStyleDiagnostic => _sourceStyleDiagnostic;
+
+    /// <summary>Gets the current diagnostic snapshot, or <see langword="null"/> when off.</summary>
+    public TileVisibilitySnapshot? TileVisibilitySnapshot => _tileVisibilitySnapshot;
 
     public event EventHandler<MapCameraChangedEventArgs>? CameraChanged;
 
@@ -326,9 +365,9 @@ public sealed class MapControl : Control
             return;
         }
 
-        _disposed = true;
         StopPointerInteraction(refreshCoverage: false);
         await _controller.DisposeAsync().ConfigureAwait(false);
+        _disposed = true;
     }
 
     private void OnReadyNotification(MapController.ReadyNotification notification)
@@ -340,6 +379,31 @@ public sealed class MapControl : Control
         }
 
         Dispatcher.UIThread.Post(() => ApplyReadyNotification(notification));
+    }
+
+    private void OnTileVisibilityNotification(TileVisibilityNotification notification)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            ApplyTileVisibilityNotification(notification);
+            return;
+        }
+
+        Dispatcher.UIThread.Post(() => ApplyTileVisibilityNotification(notification));
+    }
+
+    private void ApplyTileVisibilityNotification(TileVisibilityNotification notification)
+    {
+        if (_disposed || !_controller.IsCurrentTileVisibilityNotification(notification))
+        {
+            return;
+        }
+
+        SetAndRaise(
+            TileVisibilitySnapshotProperty,
+            ref _tileVisibilitySnapshot,
+            notification.Snapshot);
+        RequestInvalidate();
     }
 
     private void ApplyReadyNotification(MapController.ReadyNotification notification)
@@ -409,6 +473,14 @@ public sealed class MapControl : Control
         }
 
         UpdateSourceStyleDiagnostic();
+        RequestInvalidate();
+    }
+
+    private void OnTileVisibilityDiagnosticsEnabledChanged(AvaloniaPropertyChangedEventArgs args)
+    {
+        EnsureUiThread();
+        _controller.SetTileVisibilityDiagnosticsEnabled(
+            args.GetNewValue<bool>());
         RequestInvalidate();
     }
 

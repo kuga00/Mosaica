@@ -237,6 +237,8 @@ internal static class FrameDrawPlanBuilder
         ArgumentNullException.ThrowIfNull(renderer);
 
         var byTile = new Dictionary<TileId, PreparedTileLease<SkiaPreparedTile>>();
+        List<TileVisibilityFrameObservation>? frameObservations =
+            hooks?.ObserveFrame is not null ? new List<TileVisibilityFrameObservation>() : null;
         FrameDrawOperation? operation = null;
         try
         {
@@ -247,6 +249,17 @@ internal static class FrameDrawPlanBuilder
             foreach (var group in groups)
             {
                 var result = tryAcquire(group.Key);
+                if (frameObservations is not null)
+                {
+                    foreach (var placement in group)
+                    {
+                        frameObservations.Add(new TileVisibilityFrameObservation(
+                            placement,
+                            result.Outcome,
+                            result.IsReady && result.Lease is not null));
+                    }
+                }
+
                 if (!result.IsReady || result.Lease is null)
                 {
                     continue;
@@ -269,6 +282,8 @@ internal static class FrameDrawPlanBuilder
                     items.Add(new FrameDrawItem(placement, lease));
                 }
             }
+
+            hooks?.ObserveFrame?.Invoke(frameObservations!);
 
             if (items.Count == 0)
             {
@@ -317,6 +332,8 @@ internal sealed class FrameDrawPlanBuildHooks
     internal Func<IReadOnlyList<TilePlacement>, IEnumerable<IGrouping<TileId, TilePlacement>>>? GroupPlacements { get; init; }
 
     internal Action<TileId, PreparedTileLease<SkiaPreparedTile>>? BeforeDictionaryAdd { get; init; }
+
+    internal Action<IReadOnlyList<TileVisibilityFrameObservation>>? ObserveFrame { get; init; }
 
     internal Func<
         ViewportSnapshot,

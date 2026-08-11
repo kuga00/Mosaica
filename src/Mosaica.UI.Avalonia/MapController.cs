@@ -22,6 +22,10 @@ internal sealed class MapController : IAsyncDisposable
     private readonly SkiaTileRenderer _renderer;
     private readonly TileLoadCoordinatorOptions? _coordinatorOptions;
     private readonly Action<ReadyNotification>? _readyNotification;
+    private readonly Action<TileVisibilityNotification>? _tileVisibilityNotification;
+    private readonly Action<bool>? _tileVisibilityMonitorPathObserver;
+    private readonly TimeProvider _timeProvider;
+    private TileVisibilityReducer? _tileVisibilityReducer;
     private readonly List<Task> _shutdownTasks = new();
 
     private ViewportSnapshot _viewport;
@@ -37,6 +41,14 @@ internal sealed class MapController : IAsyncDisposable
     private long _submitCount;
     private CancellationTokenSource? _readyMonitorCts;
     private Task? _readyMonitorTask;
+    private CancellationTokenSource? _tileVisibilityPollCts;
+    private Task? _tileVisibilityPollTask;
+    private readonly List<Task> _tileVisibilityPollTasks = new();
+    private TileVisibilitySnapshot? _tileVisibilitySnapshot;
+    private long _tileVisibilityRevision;
+    private bool _tileVisibilityDiagnosticsEnabled;
+
+    internal static readonly TimeSpan TileVisibilityPollInterval = TimeSpan.FromSeconds(1);
 
     internal readonly record struct ReadyNotification(
         long Epoch,
@@ -70,13 +82,19 @@ internal sealed class MapController : IAsyncDisposable
         ViewportSnapshot viewport,
         SkiaTileRenderer? renderer,
         TileLoadCoordinatorOptions? coordinatorOptions,
-        Action<ReadyNotification>? readyNotification)
+        Action<ReadyNotification>? readyNotification,
+        TimeProvider? timeProvider = null,
+        Action<TileVisibilityNotification>? tileVisibilityNotification = null,
+        Action<bool>? tileVisibilityMonitorPathObserver = null)
     {
         ArgumentNullException.ThrowIfNull(viewport);
         _viewport = viewport;
         _renderer = renderer ?? new SkiaTileRenderer();
         _coordinatorOptions = coordinatorOptions;
         _readyNotification = readyNotification;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _tileVisibilityNotification = tileVisibilityNotification;
+        _tileVisibilityMonitorPathObserver = tileVisibilityMonitorPathObserver;
     }
 
     public ViewportSnapshot Viewport
@@ -131,6 +149,32 @@ internal sealed class MapController : IAsyncDisposable
         get { lock (_gate) return _submitCount; }
     }
 
+    internal void SetTileVisibilityDiagnosticsEnabled(bool enabled)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (_tileVisibilityDiagnosticsEnabled == enabled)
+            {
+                return;
+            }
+
+            _tileVisibilityDiagnosticsEnabled = enabled;
+            if (!enabled)
+            {
+                CancelTileVisibilityPollLocked();
+                ClearTileVisibilityLocked();
+                return;
+            }
+
+            if (_currentHandle is { } handle
+                && _coordinator is { } coordinator)
+            {
+                ResetTileVisibilityLocked(handle, coordinator);
+            }
+        }
+    }
+
     public int PendingShutdownCount
     {
         get
@@ -150,6 +194,28 @@ internal sealed class MapController : IAsyncDisposable
             lock (_gate)
             {
                 return _readyMonitorTask is { IsCompleted: false } ? 1 : 0;
+            }
+        }
+    }
+
+    internal bool IsTileVisibilityDiagnosticsEnabled
+    {
+        get { lock (_gate) return _tileVisibilityDiagnosticsEnabled; }
+    }
+
+    internal TileVisibilitySnapshot? TileVisibilitySnapshot
+    {
+        get { lock (_gate) return _tileVisibilitySnapshot; }
+    }
+
+    internal int PendingTileVisibilityPollCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                RemoveCompletedTileVisibilityPollsLocked();
+                return _tileVisibilityPollTasks.Count;
             }
         }
     }
@@ -387,13 +453,21 @@ internal sealed class MapController : IAsyncDisposable
             var backing = new SizeD(
                 Math.Max(1.0, metrics.PhysicalSize.Width),
                 Math.Max(1.0, metrics.PhysicalSize.Height));
+            var hooks = _tileVisibilityDiagnosticsEnabled
+                ? new FrameDrawPlanBuildHooks
+                {
+                    ObserveFrame = observations =>
+                        ApplyTileVisibilityFrameLocked(_currentHandle!, observations),
+                }
+                : null;
             return FrameDrawPlanBuilder.Build(
                 _viewport,
                 _placements,
                 _currentHandle.TryAcquire,
                 _renderer,
                 backing,
-                new PhysicalPoint(0, 0));
+                new PhysicalPoint(0, 0),
+                hooks);
         }
     }
 
@@ -401,6 +475,7 @@ internal sealed class MapController : IAsyncDisposable
     {
         Task[] shutdowns;
         Task? readyMonitor;
+        Task[] tileVisibilityPolls;
         lock (_gate)
         {
             if (!_disposed)
@@ -415,11 +490,18 @@ internal sealed class MapController : IAsyncDisposable
             RemoveCompletedShutdownsLocked();
             shutdowns = _shutdownTasks.ToArray();
             readyMonitor = _readyMonitorTask;
+            RemoveCompletedTileVisibilityPollsLocked();
+            tileVisibilityPolls = _tileVisibilityPollTasks.ToArray();
         }
 
         if (readyMonitor is not null)
         {
             await readyMonitor.ConfigureAwait(false);
+        }
+
+        if (tileVisibilityPolls.Length > 0)
+        {
+            await Task.WhenAll(tileVisibilityPolls).ConfigureAwait(false);
         }
 
         if (shutdowns.Length > 0)
@@ -433,6 +515,7 @@ internal sealed class MapController : IAsyncDisposable
         if (!_attached || _source is null)
         {
             CancelReadyMonitorLocked();
+            ClearTileVisibilityLocked();
             _placements = Array.Empty<TilePlacement>();
             _currentHandle = null;
             return;
@@ -442,6 +525,7 @@ internal sealed class MapController : IAsyncDisposable
         if (_style is null)
         {
             CancelReadyMonitorLocked();
+            ClearTileVisibilityLocked();
             _placements = Array.Empty<TilePlacement>();
             return;
         }
@@ -457,6 +541,7 @@ internal sealed class MapController : IAsyncDisposable
         var items = _placements.Select(static placement => new TileSnapshotItem(placement, 0));
         _currentHandle = _coordinator!.SubmitSnapshot(items, style);
         checked { _submitCount++; }
+        ResetTileVisibilityLocked(_currentHandle, _coordinator);
         StartReadyMonitorLocked(
             _currentHandle,
             source,
@@ -519,6 +604,264 @@ internal sealed class MapController : IAsyncDisposable
         _placements = Array.Empty<TilePlacement>();
         _currentHandle = _coordinator!.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
         checked { _submitCount++; }
+        ResetTileVisibilityLocked(_currentHandle, _coordinator);
+    }
+
+    private void ResetTileVisibilityLocked(
+        TileSnapshotHandle<SkiaPreparedTile> handle,
+        TileLoadCoordinator<SkiaPreparedTile> coordinator)
+    {
+        if (!_tileVisibilityDiagnosticsEnabled)
+        {
+            return;
+        }
+
+        CancelTileVisibilityPollLocked();
+        var now = _timeProvider.GetUtcNow();
+        var reducer = _tileVisibilityReducer ??= new TileVisibilityReducer();
+        reducer.Reset(_submitCount, handle.Generation, _placements, now);
+        var capture = coordinator.CaptureWorkDiagnostics(handle);
+        if (capture is not null)
+        {
+            _ = reducer.ApplyCapture(capture, _timeProvider.GetUtcNow());
+        }
+
+        PublishTileVisibilityLocked(reducer.Snapshot, handle);
+        StartTileVisibilityPollLocked(handle, coordinator);
+    }
+
+    private void ApplyTileVisibilityCaptureLocked(
+        TileSnapshotHandle<SkiaPreparedTile> handle,
+        TileLoadCoordinator<SkiaPreparedTile> coordinator)
+    {
+        if (!_tileVisibilityDiagnosticsEnabled
+            || !ReferenceEquals(_currentHandle, handle)
+            || !ReferenceEquals(_coordinator, coordinator))
+        {
+            return;
+        }
+
+        var capture = coordinator.CaptureWorkDiagnostics(handle);
+        if (capture is null)
+        {
+            return;
+        }
+
+        var reducer = _tileVisibilityReducer!;
+        var snapshot = reducer.ApplyCapture(capture, _timeProvider.GetUtcNow());
+        if (snapshot is not null)
+        {
+            PublishTileVisibilityLocked(snapshot, handle);
+        }
+
+        if (!reducer.HasPendingEntries())
+        {
+            CancelTileVisibilityPollLocked();
+        }
+    }
+
+    private void ApplyTileVisibilityOutcomeLocked(
+        ReadyMonitor monitor,
+        TileId tile,
+        TileLoadOutcome outcome)
+    {
+        if (!_tileVisibilityDiagnosticsEnabled
+            || !IsCurrentReadyNotificationLocked(
+                monitor.Epoch,
+                monitor.Handle,
+                monitor.Source,
+                monitor.Style))
+        {
+            return;
+        }
+
+        var reducer = _tileVisibilityReducer!;
+        var snapshot = reducer.ApplyOutcome(
+            tile,
+            outcome,
+            _timeProvider.GetUtcNow());
+        if (snapshot is not null)
+        {
+            PublishTileVisibilityLocked(snapshot, monitor.Handle);
+        }
+
+        if (!reducer.HasPendingEntries())
+        {
+            CancelTileVisibilityPollLocked();
+        }
+    }
+
+    private void ApplyTileVisibilityFrameLocked(
+        TileSnapshotHandle<SkiaPreparedTile> handle,
+        IReadOnlyList<TileVisibilityFrameObservation> observations)
+    {
+        if (!_tileVisibilityDiagnosticsEnabled
+            || !ReferenceEquals(_currentHandle, handle))
+        {
+            return;
+        }
+
+        var reducer = _tileVisibilityReducer!;
+        var snapshot = reducer.ApplyFrame(
+            observations,
+            _timeProvider.GetUtcNow());
+        if (snapshot is not null)
+        {
+            PublishTileVisibilityLocked(snapshot, handle);
+        }
+
+        if (!reducer.HasPendingEntries())
+        {
+            CancelTileVisibilityPollLocked();
+        }
+    }
+
+    private void PublishTileVisibilityLocked(
+        TileVisibilitySnapshot? snapshot,
+        TileSnapshotHandle<SkiaPreparedTile>? handle)
+    {
+        if (ReferenceEquals(_tileVisibilitySnapshot, snapshot))
+        {
+            return;
+        }
+
+        _tileVisibilitySnapshot = snapshot;
+        checked { _tileVisibilityRevision++; }
+        var callback = _tileVisibilityNotification;
+        if (callback is null)
+        {
+            return;
+        }
+
+        try
+        {
+            callback(new TileVisibilityNotification(
+                _epoch,
+                _tileVisibilityRevision,
+                handle,
+                snapshot));
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            Debug.WriteLine($"Tile visibility notification callback failed: {exception}");
+        }
+    }
+
+    private void ClearTileVisibilityLocked()
+    {
+        _tileVisibilityReducer?.Clear();
+        _tileVisibilityReducer = null;
+        if (_tileVisibilitySnapshot is null)
+        {
+            return;
+        }
+
+        PublishTileVisibilityLocked(snapshot: null, handle: null);
+    }
+
+    private void StartTileVisibilityPollLocked(
+        TileSnapshotHandle<SkiaPreparedTile> handle,
+        TileLoadCoordinator<SkiaPreparedTile> coordinator)
+    {
+        if (!_tileVisibilityDiagnosticsEnabled
+            || _tileVisibilityReducer is null
+            || !_tileVisibilityReducer.HasPendingEntries())
+        {
+            return;
+        }
+
+        RemoveCompletedTileVisibilityPollsLocked();
+        CancelTileVisibilityPollLocked();
+        var cancellation = new CancellationTokenSource();
+        var poll = new TileVisibilityPoll(
+            _epoch,
+            handle,
+            coordinator,
+            cancellation);
+        var task = Task.Run(() => TileVisibilityPollAsync(poll));
+        _tileVisibilityPollTasks.Add(task);
+        _tileVisibilityPollCts = cancellation;
+        _tileVisibilityPollTask = task;
+        _ = task.ContinueWith(
+            completed => CompleteTileVisibilityPoll(completed, cancellation),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private void CancelTileVisibilityPollLocked()
+    {
+        try
+        {
+            _tileVisibilityPollCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Completion owns disposal; concurrent cancellation is harmless.
+        }
+    }
+
+    private void CompleteTileVisibilityPoll(
+        Task completed,
+        CancellationTokenSource cancellation)
+    {
+        _ = completed.Exception;
+        lock (_gate)
+        {
+            _tileVisibilityPollTasks.Remove(completed);
+            if (ReferenceEquals(_tileVisibilityPollTask, completed))
+            {
+                _tileVisibilityPollTask = null;
+                if (ReferenceEquals(_tileVisibilityPollCts, cancellation))
+                {
+                    _tileVisibilityPollCts = null;
+                }
+            }
+        }
+
+        cancellation.Dispose();
+    }
+
+    private void RemoveCompletedTileVisibilityPollsLocked()
+    {
+        _tileVisibilityPollTasks.RemoveAll(static task => task.IsCompleted);
+        if (_tileVisibilityPollTask is { IsCompleted: true })
+        {
+            _tileVisibilityPollTask = null;
+            _tileVisibilityPollCts = null;
+        }
+    }
+
+    private async Task TileVisibilityPollAsync(TileVisibilityPoll poll)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TileVisibilityPollInterval, _timeProvider);
+            while (await timer.WaitForNextTickAsync(poll.Cancellation.Token).ConfigureAwait(false))
+            {
+                lock (_gate)
+                {
+                    if (!_tileVisibilityDiagnosticsEnabled
+                        || !ReferenceEquals(_currentHandle, poll.Handle)
+                        || !ReferenceEquals(_coordinator, poll.Coordinator)
+                        || _epoch != poll.Epoch)
+                    {
+                        return;
+                    }
+
+                    ApplyTileVisibilityCaptureLocked(poll.Handle, poll.Coordinator);
+                    if (_tileVisibilityReducer is null
+                        || !_tileVisibilityReducer.HasPendingEntries())
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (poll.Cancellation.IsCancellationRequested)
+        {
+            // Disable, supersede, detach, and dispose all cancel the poll.
+        }
     }
 
     private void EnsureCoordinatorLocked()
@@ -535,6 +878,8 @@ internal sealed class MapController : IAsyncDisposable
     private void StopCoordinatorLocked()
     {
         CancelReadyMonitorLocked();
+        CancelTileVisibilityPollLocked();
+        ClearTileVisibilityLocked();
         var coordinator = _coordinator;
         _coordinator = null;
         if (coordinator is null)
@@ -616,20 +961,102 @@ internal sealed class MapController : IAsyncDisposable
         cancellation.Dispose();
     }
 
-    private async Task MonitorReadyAsync(ReadyMonitor monitor)
+    private Task MonitorReadyAsync(ReadyMonitor monitor)
     {
-        var pending = monitor.Tiles
-            .Select(tile => WaitForOutcomeAsync(monitor.Handle, tile, monitor.Cancellation.Token))
-            .ToList();
-
-        while (pending.Count > 0)
+        bool diagnosticsEnabled;
+        lock (_gate)
         {
-            var completed = await Task.WhenAny(pending).ConfigureAwait(false);
-            pending.Remove(completed);
+            diagnosticsEnabled = _tileVisibilityDiagnosticsEnabled;
+        }
+
+        if (!diagnosticsEnabled)
+        {
+            ObserveTileVisibilityMonitorPath(diagnosticsEnabled);
+            return MonitorReadyWithoutDiagnosticsAsync(monitor);
+        }
+
+        ObserveTileVisibilityMonitorPath(diagnosticsEnabled);
+        return MonitorReadyWithDiagnosticsAsync(monitor);
+    }
+
+    private void ObserveTileVisibilityMonitorPath(bool diagnosticsEnabled)
+    {
+        var observer = _tileVisibilityMonitorPathObserver;
+        if (observer is null)
+        {
+            return;
+        }
+
+        try
+        {
+            observer(diagnosticsEnabled);
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            Debug.WriteLine($"Tile visibility monitor path observer failed: {exception}");
+        }
+    }
+
+    private async Task MonitorReadyWithoutDiagnosticsAsync(ReadyMonitor monitor)
+    {
+        var pendingTasks = new List<Task<TileLoadOutcome>>(monitor.Tiles.Count);
+        foreach (var tile in monitor.Tiles)
+        {
+            pendingTasks.Add(
+                WaitForOutcomeAsync(monitor.Handle, tile, monitor.Cancellation.Token));
+        }
+
+        while (pendingTasks.Count > 0)
+        {
+            var completedTask = await Task.WhenAny(pendingTasks).ConfigureAwait(false);
+            pendingTasks.Remove(completedTask);
 
             try
             {
-                var outcome = await completed.ConfigureAwait(false);
+                var outcome = await completedTask.ConfigureAwait(false);
+                if (outcome.Kind == TileLoadOutcomeKind.Ready)
+                {
+                    NotifyReady(monitor);
+                }
+            }
+            catch (OperationCanceledException) when (monitor.Cancellation.IsCancellationRequested)
+            {
+                // A superseded snapshot cancels its monitor. Drain the other
+                // waiters so every task is observed before this monitor exits.
+            }
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                Debug.WriteLine($"Ready notification monitor failed: {exception}");
+            }
+        }
+    }
+
+    private async Task MonitorReadyWithDiagnosticsAsync(ReadyMonitor monitor)
+    {
+        var pendingTasks = new List<Task<TileLoadOutcome>>(monitor.Tiles.Count);
+        var pendingTiles = new List<TileId>(monitor.Tiles.Count);
+        foreach (var tile in monitor.Tiles)
+        {
+            pendingTasks.Add(
+                WaitForOutcomeAsync(monitor.Handle, tile, monitor.Cancellation.Token));
+            pendingTiles.Add(tile);
+        }
+
+        while (pendingTasks.Count > 0)
+        {
+            var completedTask = await Task.WhenAny(pendingTasks).ConfigureAwait(false);
+            var completedIndex = pendingTasks.IndexOf(completedTask);
+            var completedTile = pendingTiles[completedIndex];
+            pendingTasks.RemoveAt(completedIndex);
+            pendingTiles.RemoveAt(completedIndex);
+
+            try
+            {
+                var outcome = await completedTask.ConfigureAwait(false);
+                lock (_gate)
+                {
+                    ApplyTileVisibilityOutcomeLocked(monitor, completedTile, outcome);
+                }
                 if (outcome.Kind == TileLoadOutcomeKind.Ready)
                 {
                     NotifyReady(monitor);
@@ -697,6 +1124,19 @@ internal sealed class MapController : IAsyncDisposable
         }
     }
 
+    internal bool IsCurrentTileVisibilityNotification(TileVisibilityNotification notification)
+    {
+        lock (_gate)
+        {
+            return _tileVisibilityRevision == notification.Revision
+                && ReferenceEquals(_tileVisibilitySnapshot, notification.Snapshot)
+                && (notification.Snapshot is null
+                    || (notification.Epoch == _epoch
+                        && !_disposed
+                        && ReferenceEquals(_currentHandle, notification.Handle)));
+        }
+    }
+
     private bool IsCurrentReadyNotificationLocked(
         long epoch,
         TileSnapshotHandle<SkiaPreparedTile> handle,
@@ -738,6 +1178,26 @@ internal sealed class MapController : IAsyncDisposable
         internal IMvtTileSource Source { get; }
         internal CompiledStyle Style { get; }
         internal IReadOnlyList<TileId> Tiles { get; }
+        internal CancellationTokenSource Cancellation { get; }
+    }
+
+    private sealed class TileVisibilityPoll
+    {
+        internal TileVisibilityPoll(
+            long epoch,
+            TileSnapshotHandle<SkiaPreparedTile> handle,
+            TileLoadCoordinator<SkiaPreparedTile> coordinator,
+            CancellationTokenSource cancellation)
+        {
+            Epoch = epoch;
+            Handle = handle;
+            Coordinator = coordinator;
+            Cancellation = cancellation;
+        }
+
+        internal long Epoch { get; }
+        internal TileSnapshotHandle<SkiaPreparedTile> Handle { get; }
+        internal TileLoadCoordinator<SkiaPreparedTile> Coordinator { get; }
         internal CancellationTokenSource Cancellation { get; }
     }
 

@@ -14,6 +14,9 @@ public sealed class PublicApiAllowlistTests
         {
             typeof(MapCameraChangedEventArgs),
             typeof(MapControl),
+            typeof(TileVisibilityEntry),
+            typeof(TileVisibilitySnapshot),
+            typeof(TileVisibilityState),
         };
 
         var actualTypes = assembly
@@ -33,18 +36,57 @@ public sealed class PublicApiAllowlistTests
                 "C:.ctor()",
                 "E:CameraChanged",
                 "F:CenterProperty",
+                "F:IsTileVisibilityDiagnosticsEnabledProperty",
                 "F:SourceProperty",
                 "F:SourceStyleDiagnosticProperty",
                 "F:StyleProperty",
+                "F:TileVisibilitySnapshotProperty",
                 "F:ZoomProperty",
                 "M:Render(" + typeof(DrawingContext).FullName + ")",
                 "P:Center",
+                "P:IsTileVisibilityDiagnosticsEnabled",
                 "P:Source",
                 "P:SourceStyleDiagnostic",
                 "P:Style",
+                "P:TileVisibilitySnapshot",
                 "P:Zoom",
             },
             PublicMemberSignatures(typeof(MapControl)));
+
+        Assert.Equal(
+            new[]
+            {
+                "P:Detail",
+                "P:FirstObservedAt",
+                "P:Outcome",
+                "P:Placement",
+                "P:State",
+            },
+            PublicMemberSignatures(typeof(TileVisibilityEntry)));
+
+        Assert.Equal(
+            new[]
+            {
+                "P:CapturedAt",
+                "P:Entries",
+                "P:HandleGeneration",
+                "P:SnapshotId",
+            },
+            PublicMemberSignatures(typeof(TileVisibilitySnapshot)));
+
+        Assert.Equal(
+            new[]
+            {
+                "F:IncludedInDrawPlan",
+                "F:Invariant",
+                "F:PendingInFlight",
+                "F:PendingNoWork",
+                "F:ReadyAwaitingDrawPlan",
+                "F:ReadyButExcludedFromDrawPlan",
+                "F:UnavailableOutcome",
+                "F:value__",
+            },
+            PublicMemberSignatures(typeof(TileVisibilityState)));
 
         Assert.Equal(
             new[]

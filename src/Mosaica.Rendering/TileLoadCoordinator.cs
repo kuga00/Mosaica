@@ -267,6 +267,53 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         get { lock (_gate) return _prepareWork.Count; }
     }
 
+    /// <summary>
+    /// Copies the outcome and pending scheduler phase for every desired tile at
+    /// one coordinator gate boundary. A handle from a superseded snapshot is
+    /// rejected so a caller can never combine observations from two snapshots.
+    /// </summary>
+    internal TileWorkDiagnosticSnapshot? CaptureWorkDiagnostics(
+        TileSnapshotHandle<TPrepared> handle)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_currentHandle, handle)
+                || handle.State.Superseded
+                || _state is CoordinatorState.Disposing or CoordinatorState.Disposed)
+            {
+                return null;
+            }
+
+            var items = new Dictionary<TileId, TileWorkDiagnosticItem>(handle.State.Desired.Count);
+            foreach (var tile in handle.State.Desired)
+            {
+                if (handle.State.Outcomes.TryGetValue(tile, out var outcome))
+                {
+                    items[tile] = new TileWorkDiagnosticItem(outcome, PendingPhase: null);
+                    continue;
+                }
+
+                var key = new CoordKey(_sourceId, tile);
+                if (_sourceWork.TryGetValue(key, out var work))
+                {
+                    items[tile] = new TileWorkDiagnosticItem(
+                        Outcome: null,
+                        PendingPhase: ToDiagnosticPhase(work.State));
+                }
+                else
+                {
+                    // No outcome and no work is the diagnostic distinction the
+                    // UI needs in order to report PendingNoWork.
+                    items[tile] = new TileWorkDiagnosticItem(null, PendingPhase: null);
+                }
+            }
+
+            return new TileWorkDiagnosticSnapshot(handle.Generation, items);
+        }
+    }
+
     internal int ShutdownCoreStarts => Volatile.Read(ref _shutdownCoreStarts);
 
     private async Task WorkerLoopAsync()
@@ -1291,6 +1338,19 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
             or StackOverflowException
             or AccessViolationException
             or BadImageFormatException;
+
+    private static TileWorkPhase ToDiagnosticPhase(WorkState state) => state switch
+    {
+        WorkState.FetchQueued => TileWorkPhase.FetchQueued,
+        WorkState.WaitingFetchPermit => TileWorkPhase.WaitingFetchPermit,
+        WorkState.Fetching => TileWorkPhase.Fetching,
+        WorkState.CpuQueued => TileWorkPhase.CpuQueued,
+        WorkState.WaitingCpuPermit => TileWorkPhase.WaitingCpuPermit,
+        WorkState.Decoding => TileWorkPhase.Decoding,
+        WorkState.Preparing => TileWorkPhase.Preparing,
+        WorkState.Decoded => TileWorkPhase.Decoded,
+        _ => throw new ArgumentOutOfRangeException(nameof(state), state, "Unknown coordinator work state."),
+    };
 
     private readonly record struct CoordKey(string SourceId, TileId Tile);
 

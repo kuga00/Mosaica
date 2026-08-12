@@ -53,6 +53,72 @@ Mosaica/
 
 ステップ番号は `DESIGN.md` §6.1 の着手順に対応する。
 
+## タイル可視性診断
+
+タイルが画面に出ない理由を報告する仕組み。既定は無効で、有効にすると
+`MapControl.TileVisibilitySnapshot` が更新される。
+
+```csharp
+mapControl.IsTileVisibilityDiagnosticsEnabled = true;   // 既定 off
+```
+
+### 通知は描画中に届くことがある
+
+**購読するアプリ側で対処が要る。** 一部の観測は `MapControl.Render` の内側で行われ、
+そこから publish された変更通知は **UI スレッド上で同期的に**配送される。
+
+ハンドラから直接コントロールを書き換えると、描画パスの最中に visual を無効化することになり、
+Avalonia が例外を投げる。
+
+```
+InvalidOperationException: Visual was invalidated during the render pass
+```
+
+更新を次のディスパッチャターンへ逃がせばよい。
+
+```csharp
+map.PropertyChanged += (_, e) =>
+{
+    if (e.Property != MapControl.TileVisibilitySnapshotProperty)
+    {
+        return;
+    }
+
+    // ここで直接 UI を触らない。
+    Dispatcher.UIThread.Post(UpdateDiagnosticText, DispatcherPriority.Background);
+};
+```
+
+ハンドラは**短く保ち、その場で地図の API を呼び返さない**こと。描画中に届いた通知は
+地図の内部状態を更新している最中に配送されるため、ハンドラを長く占有したり地図を
+呼び返したりすると、待たせるか再入することになる。値を控えて `Post` で抜けるのが安全。
+
+### 表示が止まったときの切り分け
+
+タイマーで定期的に読み、**その回数を画面に出しておく**とよい。
+
+```csharp
+DispatcherTimer.Run(
+    () => { _tick++; UpdateDiagnosticText(); return true; },
+    TimeSpan.FromSeconds(1),
+    DispatcherPriority.Background);
+```
+
+表示が止まったとき、この回数が増えているかどうかで所在が分かれる。
+
+| 観測 | 読み方 |
+|---|---|
+| 回数は増えるが中身が同じ | 表示側は生きている。診断値が変化していないだけで、**状態が安定していれば正常** |
+| 回数も止まっている | 表示側の停止を疑う（タイマーがコールバックの例外で止まった、UI スレッドが詰まった等） |
+
+スナップショットは状態が変わったときにだけ publish される。中身が同じことは、それ自体では
+異常を意味しない。
+
+`DispatcherTimer.Run` はコールバックが例外を投げると停止する。診断表示のコールバックでは
+**例外を捕まえ、失敗した事実を画面に残したうえで `true` を返す**こと。黙って握り潰すのでは
+なく、止めないために捕まえて見せる。表示が黙って止まると、診断が止まったのか表示が
+止まったのか区別できなくなる。
+
 ## ビルド
 
 **必要な SDK: .NET SDK 10.0.302 以降の .NET 10 系**（`global.json` で指定）

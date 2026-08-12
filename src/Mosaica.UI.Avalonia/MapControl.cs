@@ -149,6 +149,10 @@ public sealed class MapControl : Control
     }
 
     /// <summary>Gets or sets whether tile visibility diagnostics are enabled.</summary>
+    /// <remarks>
+    /// Disabled by default. Enabling updates <see cref="TileVisibilitySnapshot"/>.
+    /// Read the notification delivery notes before subscribing.
+    /// </remarks>
     public bool IsTileVisibilityDiagnosticsEnabled
     {
         get => GetValue(IsTileVisibilityDiagnosticsEnabledProperty);
@@ -162,6 +166,24 @@ public sealed class MapControl : Control
     public string? SourceStyleDiagnostic => _sourceStyleDiagnostic;
 
     /// <summary>Gets the current diagnostic snapshot, or <see langword="null"/> when off.</summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Notifications may arrive during rendering.</b> Some observations
+    /// are made inside <see cref="Render"/>, which delivers notifications
+    /// synchronously on the UI thread. Modifying a control directly
+    /// in the handler can invalidate a visual during rendering, causing
+    /// Avalonia to throw <see cref="InvalidOperationException"/>.
+    /// </para>
+    /// <para>
+    /// Defer display updates to the next dispatcher turn.
+    /// Use <c>Dispatcher.UIThread.Post(..., DispatcherPriority.Background)</c>.
+    /// </para>
+    /// <para>
+    /// Keep handlers short and do not call map APIs directly from them.
+    /// The map may still be updating internal state. Lengthy handlers block
+    /// that work and calling back into the map causes reentrancy.
+    /// </para>
+    /// </remarks>
     public TileVisibilitySnapshot? TileVisibilitySnapshot => _tileVisibilitySnapshot;
 
     public event EventHandler<MapCameraChangedEventArgs>? CameraChanged;

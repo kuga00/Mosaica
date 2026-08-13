@@ -7,6 +7,27 @@ namespace Mosaica.Rendering.Tests;
 public sealed class GlyphAssetManagerTests
 {
     [Fact]
+    public async Task A8_RuntimeCollectorDoesNotCountS5RecordStateWithoutFeatureOccurrence()
+    {
+        var context = Context();
+        var collector = new RuntimeDiagnosticCollector(context.Style);
+        var manager = Create(new QueueResolver(StyleAssetResult.FromNotFound()), new DiagnosticSink(), context: context);
+        await using (manager)
+        {
+            await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+            Assert.Empty(collector.GetSnapshot());
+
+            collector.RecordOccurrence(GlyphRuntimeDiagnosticFactory.Create(new GlyphFailureSnapshot(
+                AssetRequestIdentity.Create(["Noto Sans"], "0-255"),
+                new FailureInfo("feature occurrence"),
+                StyleAssetRetryDisposition.Terminal,
+                1,
+                false)));
+            Assert.Single(collector.GetSnapshot());
+        }
+    }
+
+    [Fact]
     public void A2_P2_3_AssetRequestIdentityHasOrdinalValueSemantics()
     {
         var first = AssetRequestIdentity.Create(new[] { "A", "B" }, "0-255");

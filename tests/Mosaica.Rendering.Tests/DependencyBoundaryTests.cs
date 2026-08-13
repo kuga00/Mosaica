@@ -1,6 +1,8 @@
 using System.Reflection;
+using System.Diagnostics.CodeAnalysis;
 using Mosaica.Core;
 using Mosaica.Rendering;
+using Mosaica.Style;
 
 namespace Mosaica.Rendering.Tests;
 
@@ -46,6 +48,51 @@ public sealed class DependencyBoundaryTests
     }
 
     [Fact]
+    public void RenderingExportedTopLevelTypesMatchTheApprovedAllowlist()
+    {
+        var expected = new[]
+        {
+            typeof(PreparedTileLease<>),
+            typeof(ITilePreparer<>),
+            typeof(RenderBackendKind),
+            typeof(PreparedTileKey),
+            typeof(PhysicalPoint),
+            typeof(PhysicalRect),
+            typeof(ScreenPoint),
+            typeof(IRenderSurface),
+            typeof(IRenderFrame),
+            typeof(IPreparedDrawable),
+            typeof(IPreparedTile),
+            typeof(ITileRenderer<,,>),
+            typeof(RenderInputPoint),
+            typeof(IScreenProjector),
+            typeof(IRuntimeDiagnosticSink),
+            typeof(RuntimeAssetRequestIdentity),
+            typeof(RuntimeDiagnosticEvent),
+            typeof(RuntimeDiagnosticEntry),
+            typeof(RuntimeDiagnosticCollector),
+            typeof(RenderMath),
+            typeof(ScreenProjector),
+            typeof(TileLoadOutcomeKind),
+            typeof(TileLoadOutcome),
+            typeof(TileAcquireResult<>),
+            typeof(TileSnapshotItem),
+            typeof(TileLoadRequest),
+            typeof(TileLoadCoordinatorOptions),
+            typeof(TileSnapshotHandle<>),
+            typeof(TileLoadCoordinator<>),
+        };
+        var actual = typeof(ScreenProjector).Assembly
+            .GetExportedTypes()
+            .Where(type => !type.IsNested)
+            .ToArray();
+
+        Assert.Equal(
+            expected.Select(type => type.FullName).OrderBy(name => name, StringComparer.Ordinal),
+            actual.Select(type => type.FullName).OrderBy(name => name, StringComparer.Ordinal));
+    }
+
+    [Fact]
     public void CoreAndStyleDoNotReferenceRendering()
     {
         Assert.DoesNotContain(
@@ -57,6 +104,124 @@ public sealed class DependencyBoundaryTests
     }
 
     [Fact]
+    public void RuntimeDiagnosticPublicTypesHaveTheApprovedShape()
+    {
+        AssertTypeDefinition(typeof(RuntimeDiagnosticCollector), isInterface: false, isSealed: true, baseType: typeof(object));
+        AssertTypeDefinition(typeof(IRuntimeDiagnosticSink), isInterface: true, isSealed: false, baseType: null);
+        AssertTypeDefinition(typeof(RuntimeDiagnosticEvent), isInterface: false, isSealed: true, baseType: typeof(object));
+        AssertTypeDefinition(typeof(RuntimeDiagnosticEntry), isInterface: false, isSealed: true, baseType: typeof(object));
+        AssertTypeDefinition(
+            typeof(RuntimeAssetRequestIdentity),
+            isInterface: false,
+            isSealed: true,
+            baseType: typeof(object),
+            typeof(IEquatable<RuntimeAssetRequestIdentity>));
+
+        var collectorConstructors = VisibleConstructors(typeof(RuntimeDiagnosticCollector));
+        var collectorConstructor = Assert.Single(collectorConstructors);
+        Assert.True(collectorConstructor.IsPublic);
+        Assert.False(collectorConstructor.IsFamily);
+        Assert.False(collectorConstructor.IsFamilyOrAssembly);
+        Assert.Equal(
+            [typeof(CompiledStyle), typeof(IRuntimeDiagnosticSink)],
+            collectorConstructor.GetParameters().Select(parameter => parameter.ParameterType));
+        Assert.Equal(["style", "sink"], collectorConstructor.GetParameters().Select(parameter => parameter.Name));
+        Assert.False(collectorConstructor.GetParameters()[0].IsOptional);
+        Assert.True(collectorConstructor.GetParameters()[1].IsOptional);
+        Assert.Null(collectorConstructor.GetParameters()[1].DefaultValue);
+
+        Assert.Empty(VisibleConstructors(typeof(IRuntimeDiagnosticSink)));
+        Assert.Empty(VisibleConstructors(typeof(RuntimeDiagnosticEvent)));
+        Assert.Empty(VisibleConstructors(typeof(RuntimeDiagnosticEntry)));
+        Assert.Empty(VisibleConstructors(typeof(RuntimeAssetRequestIdentity)));
+
+        AssertExactPublicMembers(
+            typeof(RuntimeDiagnosticCollector),
+            MethodShape(nameof(RuntimeDiagnosticCollector.GetSnapshot), typeof(IReadOnlyList<RuntimeDiagnosticEntry>)),
+            PropertyShape(nameof(RuntimeDiagnosticCollector.StyleRevision), typeof(long)));
+        AssertExactPublicMembers(
+            typeof(IRuntimeDiagnosticSink),
+            MethodShape(nameof(IRuntimeDiagnosticSink.Report), typeof(void), ("event", typeof(RuntimeDiagnosticEvent))));
+        AssertExactPublicMembers(
+            typeof(RuntimeDiagnosticEvent),
+            PropertyShape(nameof(RuntimeDiagnosticEvent.AssetRequest), typeof(RuntimeAssetRequestIdentity)),
+            PropertyShape(nameof(RuntimeDiagnosticEvent.Diagnostic), typeof(StyleDiagnostic)));
+        AssertExactPublicMembers(
+            typeof(RuntimeDiagnosticEntry),
+            PropertyShape(nameof(RuntimeDiagnosticEntry.AssetRequest), typeof(RuntimeAssetRequestIdentity)),
+            PropertyShape(nameof(RuntimeDiagnosticEntry.Diagnostic), typeof(StyleDiagnostic)),
+            PropertyShape(nameof(RuntimeDiagnosticEntry.FirstSeen), typeof(DateTimeOffset)),
+            PropertyShape(nameof(RuntimeDiagnosticEntry.NotificationCount), typeof(long)),
+            PropertyShape(nameof(RuntimeDiagnosticEntry.OccurrenceCount), typeof(long)),
+            PropertyShape(nameof(RuntimeDiagnosticEntry.SuppressedCount), typeof(long)));
+        AssertExactPublicMembers(
+            typeof(RuntimeAssetRequestIdentity),
+            MethodShape(nameof(RuntimeAssetRequestIdentity.Equals), typeof(bool), ("other", typeof(RuntimeAssetRequestIdentity))),
+            MethodShape(nameof(RuntimeAssetRequestIdentity.Equals), typeof(bool), ("obj", typeof(object))),
+            MethodShape(nameof(RuntimeAssetRequestIdentity.GetHashCode), typeof(int)),
+            PropertyShape(nameof(RuntimeAssetRequestIdentity.FontStack), typeof(IReadOnlyList<string>)),
+            PropertyShape(nameof(RuntimeAssetRequestIdentity.Range), typeof(string)));
+
+        foreach (var type in new[]
+                 {
+                     typeof(RuntimeDiagnosticCollector),
+                     typeof(IRuntimeDiagnosticSink),
+                     typeof(RuntimeDiagnosticEvent),
+                     typeof(RuntimeDiagnosticEntry),
+                     typeof(RuntimeAssetRequestIdentity),
+                 })
+        {
+            var properties = type.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly);
+            Assert.DoesNotContain(properties, property => property.SetMethod is not null);
+            Assert.DoesNotContain(
+                type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly),
+                method => method.IsSpecialName && method.Name.StartsWith("op_", StringComparison.Ordinal));
+            Assert.DoesNotContain(
+                type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic),
+                nested => nested.IsNestedPublic || nested.IsNestedFamily || nested.IsNestedFamORAssem);
+        }
+    }
+
+    [Fact]
+    public void RuntimeDiagnosticPublicNullabilityIsExplicitAndStable()
+    {
+        var nullability = new NullabilityInfoContext();
+        var collectorConstructor = typeof(RuntimeDiagnosticCollector).GetConstructors(BindingFlags.Public | BindingFlags.Instance).Single();
+        var collectorParameters = collectorConstructor.GetParameters();
+        Assert.Equal(NullabilityState.NotNull, nullability.Create(collectorParameters[0]).ReadState);
+        Assert.Equal(NullabilityState.Nullable, nullability.Create(collectorParameters[1]).ReadState);
+
+        var snapshot = typeof(RuntimeDiagnosticCollector).GetMethod(nameof(RuntimeDiagnosticCollector.GetSnapshot))!;
+        var snapshotNullability = nullability.Create(snapshot.ReturnParameter);
+        Assert.Equal(NullabilityState.NotNull, snapshotNullability.ReadState);
+        Assert.Equal(NullabilityState.NotNull, snapshotNullability.GenericTypeArguments[0].ReadState);
+
+        var report = typeof(IRuntimeDiagnosticSink).GetMethod(nameof(IRuntimeDiagnosticSink.Report))!;
+        Assert.Equal(NullabilityState.NotNull, nullability.Create(report.GetParameters()[0]).ReadState);
+
+        var diagnostic = typeof(RuntimeDiagnosticEvent).GetProperty(nameof(RuntimeDiagnosticEvent.Diagnostic))!;
+        var asset = typeof(RuntimeDiagnosticEvent).GetProperty(nameof(RuntimeDiagnosticEvent.AssetRequest))!;
+        Assert.Equal(NullabilityState.NotNull, nullability.Create(diagnostic).ReadState);
+        Assert.Equal(NullabilityState.Nullable, nullability.Create(asset).ReadState);
+
+        var entryDiagnostic = typeof(RuntimeDiagnosticEntry).GetProperty(nameof(RuntimeDiagnosticEntry.Diagnostic))!;
+        var entryAsset = typeof(RuntimeDiagnosticEntry).GetProperty(nameof(RuntimeDiagnosticEntry.AssetRequest))!;
+        Assert.Equal(NullabilityState.NotNull, nullability.Create(entryDiagnostic).ReadState);
+        Assert.Equal(NullabilityState.Nullable, nullability.Create(entryAsset).ReadState);
+
+        var identity = typeof(RuntimeAssetRequestIdentity);
+        var fontStack = identity.GetProperty(nameof(RuntimeAssetRequestIdentity.FontStack))!;
+        var range = identity.GetProperty(nameof(RuntimeAssetRequestIdentity.Range))!;
+        Assert.Equal(NullabilityState.NotNull, nullability.Create(fontStack).ReadState);
+        Assert.Equal(NullabilityState.NotNull, nullability.Create(fontStack).GenericTypeArguments[0].ReadState);
+        Assert.Equal(NullabilityState.NotNull, nullability.Create(range).ReadState);
+        var equals = identity.GetMethod(nameof(RuntimeAssetRequestIdentity.Equals), [typeof(RuntimeAssetRequestIdentity)])!;
+        Assert.Equal(NullabilityState.Nullable, nullability.Create(equals.GetParameters()[0]).ReadState);
+        var objectEquals = identity.GetMethod(nameof(RuntimeAssetRequestIdentity.Equals), [typeof(object)])!;
+        Assert.Equal(NullabilityState.Nullable, nullability.Create(objectEquals.GetParameters()[0]).ReadState);
+    }
+
+    [Fact]
     public void RenderInputPointCannotBeExternallyDerived()
     {
         var constructor = typeof(RenderInputPoint).GetConstructors(
@@ -64,6 +229,93 @@ public sealed class DependencyBoundaryTests
             .Single();
 
         Assert.True(constructor.IsFamilyAndAssembly);
+    }
+
+    private static void AssertTypeDefinition(
+        Type type,
+        bool isInterface,
+        bool isSealed,
+        Type? baseType,
+        params Type[] interfaces)
+    {
+        Assert.Equal(isInterface, type.IsInterface);
+        Assert.Equal(!isInterface, type.IsClass);
+        Assert.Equal(isSealed, type.IsSealed);
+        Assert.Equal(baseType, type.BaseType);
+        Assert.Equal(
+            interfaces.OrderBy(interfaceType => interfaceType.FullName, StringComparer.Ordinal),
+            type.GetInterfaces().OrderBy(interfaceType => interfaceType.FullName, StringComparer.Ordinal));
+    }
+
+    private static ConstructorInfo[] VisibleConstructors(Type type) =>
+        type.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+            .Where(constructor => constructor.IsPublic || constructor.IsFamily || constructor.IsFamilyOrAssembly)
+            .ToArray();
+
+    private static void AssertExactPublicMembers(Type type, params string[] expected)
+    {
+        var properties = type.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly);
+        var propertyAccessors = properties
+            .SelectMany(property => new[] { property.GetMethod, property.SetMethod })
+            .Where(method => method is not null)
+            .Cast<MethodInfo>()
+            .ToHashSet();
+        var events = type.GetEvents(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly);
+        var eventAccessors = events
+            .SelectMany(@event => new[] { @event.AddMethod, @event.RemoveMethod, @event.RaiseMethod })
+            .Where(method => method is not null)
+            .Cast<MethodInfo>()
+            .ToHashSet();
+        var actual = properties.Select(PropertyShape)
+            .Concat(events.Select(EventShape))
+            .Concat(type.GetFields(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly).Select(FieldShape))
+            .Concat(type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly)
+                .Where(method => !propertyAccessors.Contains(method) && !eventAccessors.Contains(method))
+                .Select(MethodShape))
+            .OrderBy(member => member, StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(expected.OrderBy(member => member, StringComparer.Ordinal), actual);
+    }
+
+    private static string MethodShape(string name, Type returnType, params (string Name, Type Type)[] parameters) =>
+        $"method:{name}({string.Join(',', parameters.Select(parameter => $"{parameter.Name}:{TypeDisplay(parameter.Type)}"))}):{TypeDisplay(returnType)}:static=false:generic=0";
+
+    private static string MethodShape(MethodInfo method) =>
+        $"method:{method.Name}({string.Join(',', method.GetParameters().Select(parameter => $"{parameter.Name}:{TypeDisplay(parameter.ParameterType)}"))}):{TypeDisplay(method.ReturnType)}:static={method.IsStatic.ToString().ToLowerInvariant()}:generic={method.GetGenericArguments().Length}";
+
+    private static string PropertyShape(string name, Type propertyType) =>
+        $"property:{name}:{TypeDisplay(propertyType)}:index=:static=false:get=true:set=false";
+
+    private static string PropertyShape(PropertyInfo property) =>
+        $"property:{property.Name}:{TypeDisplay(property.PropertyType)}:index={string.Join(',', property.GetIndexParameters().Select(parameter => $"{parameter.Name}:{TypeDisplay(parameter.ParameterType)}"))}:static={(property.GetMethod?.IsStatic == true).ToString().ToLowerInvariant()}:get={(property.GetMethod?.IsPublic == true).ToString().ToLowerInvariant()}:set={(property.SetMethod?.IsPublic == true).ToString().ToLowerInvariant()}";
+
+    private static string FieldShape(FieldInfo field) =>
+        $"field:{field.Name}:{TypeDisplay(field.FieldType)}:static={field.IsStatic.ToString().ToLowerInvariant()}";
+
+    private static string EventShape(EventInfo @event) =>
+        $"event:{@event.Name}:{TypeDisplay(@event.EventHandlerType!)}:static={(@event.AddMethod?.IsStatic == true).ToString().ToLowerInvariant()}:add={(@event.AddMethod?.IsPublic == true).ToString().ToLowerInvariant()}:remove={(@event.RemoveMethod?.IsPublic == true).ToString().ToLowerInvariant()}";
+
+    private static string TypeDisplay(Type type)
+    {
+        if (type.IsArray)
+        {
+            return $"{TypeDisplay(type.GetElementType()!)}[]";
+        }
+
+        if (!type.IsGenericType)
+        {
+            return type.FullName ?? type.Name;
+        }
+
+        var name = type.GetGenericTypeDefinition().FullName ?? type.GetGenericTypeDefinition().Name;
+        var tick = name.IndexOf('`');
+        if (tick >= 0)
+        {
+            name = name[..tick];
+        }
+
+        return $"{name}<{string.Join(',', type.GetGenericArguments().Select(TypeDisplay))}>";
     }
 
     [Fact]

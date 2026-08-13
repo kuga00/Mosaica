@@ -25,9 +25,13 @@ public sealed class PublicApiAllowlistTests
             typeof(StyleCompiler),
             typeof(StyleDependencies),
             typeof(StyleDiagnostic),
+            typeof(StyleBaseLocation),
+            typeof(StyleDocumentContext),
             typeof(StyleErrorCode),
             typeof(StyleEvaluationContext),
             typeof(StyleLayerType),
+            typeof(SourceBindingRequest),
+            typeof(SourceReferenceDescriptor),
             typeof(StyleSourceDeclaration),
             typeof(StyleSourceType),
         };
@@ -142,6 +146,17 @@ public sealed class PublicApiAllowlistTests
                 + typeof(RecoveryScope).FullName + "," + typeof(DiagnosticDisposition).FullName + ")",
                 "P:Code", "P:Disposition", "P:JsonPath", "P:Message", "P:Scope",
             ],
+            [typeof(StyleBaseLocation)] =
+            [
+                "C:.ctor(System.String)",
+                "P:Value",
+            ],
+            [typeof(StyleDocumentContext)] =
+            [
+                "M:CreateBindingRequest(System.String)",
+                "M:Load(" + typeof(ReadOnlySpan<byte>).FullName + "," + typeof(StyleBaseLocation).FullName + ")",
+                "P:Base", "P:Style",
+            ],
             [typeof(StyleErrorCode)] =
             ["F:DuplicateProperty", "F:InvalidValue", "F:MissingRequiredProperty", "F:Syntax", "F:UndefinedSource", "F:Unsupported", "F:value__"],
             [typeof(StyleEvaluationContext)] =
@@ -150,8 +165,12 @@ public sealed class PublicApiAllowlistTests
                 "P:Feature", "P:Zoom",
             ],
             [typeof(StyleLayerType)] = ["F:Fill", "F:Line", "F:value__"],
+            [typeof(SourceBindingRequest)] =
+            ["P:Base", "P:Reference", "P:SourceId"],
+            [typeof(SourceReferenceDescriptor)] =
+            ["P:SingleReference", "P:TileTemplates"],
             [typeof(StyleSourceDeclaration)] =
-            ["P:Attribution", "P:Bounds", "P:Id", "P:MaxZoom", "P:MinZoom", "P:Tiles", "P:Type", "P:Url"],
+            ["P:Attribution", "P:Bounds", "P:Id", "P:MaxZoom", "P:MinZoom", "P:Reference", "P:Type"],
             [typeof(StyleSourceType)] = ["F:value__", "F:Vector"],
         };
 

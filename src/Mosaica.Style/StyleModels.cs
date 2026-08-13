@@ -89,8 +89,7 @@ public sealed class StyleSourceDeclaration
 {
     internal StyleSourceDeclaration(
         string id,
-        string? url,
-        IReadOnlyList<string> tiles,
+        SourceReferenceDescriptor reference,
         double minZoom,
         double maxZoom,
         GeoBounds bounds,
@@ -98,8 +97,7 @@ public sealed class StyleSourceDeclaration
     {
         Id = id;
         Type = StyleSourceType.Vector;
-        Url = url;
-        Tiles = tiles;
+        Reference = reference;
         MinZoom = minZoom;
         MaxZoom = maxZoom;
         Bounds = bounds;
@@ -108,8 +106,7 @@ public sealed class StyleSourceDeclaration
 
     public string Id { get; }
     public StyleSourceType Type { get; }
-    public string? Url { get; }
-    public IReadOnlyList<string> Tiles { get; }
+    public SourceReferenceDescriptor Reference { get; }
     public double MinZoom { get; }
     public double MaxZoom { get; }
     public GeoBounds Bounds { get; }

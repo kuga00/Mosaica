@@ -225,8 +225,7 @@ public static class StyleCompiler
             failureCode = null;
             return new StyleSourceDeclaration(
                 id,
-                url,
-                ReadOnly(tiles),
+                new SourceReferenceDescriptor(url, ReadOnly(tiles)),
                 minZoom,
                 maxZoom,
                 bounds,

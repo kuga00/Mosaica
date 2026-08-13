@@ -53,8 +53,8 @@ public class StyleCompilerTests
 
         Assert.Equal("source", source.Id);
         Assert.Equal(StyleSourceType.Vector, source.Type);
-        Assert.Null(source.Url);
-        Assert.Single(source.Tiles);
+        Assert.Null(source.Reference.SingleReference);
+        Assert.Single(source.Reference.TileTemplates);
         Assert.Equal(0, source.MinZoom);
         Assert.Equal(22, source.MaxZoom);
         Assert.Equal(new GeoBounds(-180, -85.051129, 180, 85.051129), source.Bounds);
@@ -68,8 +68,8 @@ public class StyleCompilerTests
 
         var source = StyleCompiler.Compile(json).Sources[0];
 
-        Assert.Equal("map://source", source.Url);
-        Assert.Single(source.Tiles);
+        Assert.Equal("map://source", source.Reference.SingleReference);
+        Assert.Single(source.Reference.TileTemplates);
         Assert.Equal(3.5, source.MinZoom);
         Assert.Equal(20.25, source.MaxZoom);
     }
@@ -176,7 +176,7 @@ public class StyleCompilerTests
 
         AssertReadOnly(style.Sources);
         AssertReadOnly(style.Layers);
-        AssertReadOnly(style.Sources[0].Tiles);
+        AssertReadOnly(style.Sources[0].Reference.TileTemplates);
         AssertReadOnly(style.GetLayersFor("source", "features", 0));
     }
 

@@ -78,6 +78,84 @@ public sealed class StyleDocumentContext
 
         return new SourceBindingRequest(source.Id, source.Reference, Base);
     }
+
+    /// <summary>Creates a glyph asset request without interpreting the raw reference or range.</summary>
+    public GlyphAssetBindingRequest CreateGlyphAssetBindingRequest(
+        IReadOnlyList<string> fontStack,
+        string range)
+    {
+        if (Style.Glyphs is null)
+        {
+            throw new InvalidOperationException("The style does not define a glyphs descriptor.");
+        }
+
+        ValidateFontStack(fontStack);
+        ValidateNonBlank(range, nameof(range));
+
+        return new GlyphAssetBindingRequest(Style.Glyphs, Base, fontStack, range);
+    }
+
+    /// <summary>Creates a sprite asset request without interpreting the raw reference.</summary>
+    public SpriteAssetBindingRequest CreateSpriteAssetBindingRequest(
+        SpriteArtifactKind artifactKind,
+        SpritePixelRatio pixelRatio)
+    {
+        if (Style.Sprite is null)
+        {
+            throw new InvalidOperationException("The style does not define a sprite descriptor.");
+        }
+
+        ValidateArtifactKind(artifactKind);
+        ValidatePixelRatio(pixelRatio);
+
+        return new SpriteAssetBindingRequest(Style.Sprite, Base, artifactKind, pixelRatio);
+    }
+
+    private static void ValidateFontStack(IReadOnlyList<string> fontStack)
+    {
+        ArgumentNullException.ThrowIfNull(fontStack);
+
+        if (fontStack.Count == 0)
+        {
+            throw new ArgumentException("The font stack must contain at least one value.", nameof(fontStack));
+        }
+
+        for (var index = 0; index < fontStack.Count; index++)
+        {
+            if (fontStack[index] is null || string.IsNullOrWhiteSpace(fontStack[index]))
+            {
+                throw new ArgumentException(
+                    "The font stack must not contain null or blank values.",
+                    nameof(fontStack));
+            }
+        }
+    }
+
+    private static void ValidateNonBlank(string value, string parameterName)
+    {
+        ArgumentNullException.ThrowIfNull(value, parameterName);
+
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new ArgumentException("The value must not be blank.", parameterName);
+        }
+    }
+
+    private static void ValidateArtifactKind(SpriteArtifactKind artifactKind)
+    {
+        if (artifactKind is not SpriteArtifactKind.Json and not SpriteArtifactKind.Png)
+        {
+            throw new ArgumentOutOfRangeException(nameof(artifactKind), artifactKind, "The artifact kind is not defined.");
+        }
+    }
+
+    private static void ValidatePixelRatio(SpritePixelRatio pixelRatio)
+    {
+        if (pixelRatio is not SpritePixelRatio.OneX and not SpritePixelRatio.TwoX)
+        {
+            throw new ArgumentOutOfRangeException(nameof(pixelRatio), pixelRatio, "The pixel ratio is not defined.");
+        }
+    }
 }
 
 /// <summary>Describes one source binding requested from a document context.</summary>

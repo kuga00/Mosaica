@@ -2,9 +2,7 @@ using Mosaica.Core.Sources;
 
 namespace Mosaica.Core.Tests.Sources;
 
-/// <summary>
-/// The failure description. Mainly checks that cancellation cannot be stored.
-/// </summary>
+/// <summary>Verifies the general data-acquisition failure contract.</summary>
 public class FailureInfoTests
 {
     [Fact]
@@ -35,11 +33,10 @@ public class FailureInfoTests
     [InlineData("trailing ")]
     public void UntrimmedMessage_Throws(string message)
     {
-        // Reject rather than trim silently.
         Assert.Throws<ArgumentException>(() => new FailureInfo(message));
     }
 
-    // A failure without an exception is valid (HTTP 500, for example).
+    // A data-acquisition failure can be reported without an exception, such as an HTTP 500 response.
     [Fact]
     public void NullException_IsAccepted()
     {
@@ -56,8 +53,7 @@ public class FailureInfoTests
         Assert.Same(cause, info.Exception);
     }
 
-    // Cancellation is not a failure. If it could be stored here, it would be
-    // retried as a transient failure.
+    // Cancellation is not a failure result; it must remain an exception for the caller to observe.
     [Fact]
     public void OperationCanceledException_Throws()
     {
@@ -65,8 +61,6 @@ public class FailureInfoTests
             () => new FailureInfo("cancelled", new OperationCanceledException()));
     }
 
-    // TaskCanceledException derives from OperationCanceledException.
-    // A strict GetType() comparison would let it slip through.
     [Fact]
     public void TaskCanceledException_Throws()
     {
@@ -77,7 +71,6 @@ public class FailureInfoTests
     [Fact]
     public void TaskCanceledException_IsDerivedFromOperationCanceled()
     {
-        // States why the test above shows that derived types are rejected too.
         Assert.IsAssignableFrom<OperationCanceledException>(new TaskCanceledException());
     }
 }

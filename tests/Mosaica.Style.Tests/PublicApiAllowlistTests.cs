@@ -1,5 +1,6 @@
 using System.Reflection;
 using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
 
 namespace Mosaica.Style.Tests;
 
@@ -18,13 +19,23 @@ public sealed class PublicApiAllowlistTests
             typeof(ExpressionClass),
             typeof(FailureKind),
             typeof(FillPaint),
+            typeof(GlyphAssetBindingRequest),
+            typeof(IStyleAssetResolver),
             typeof(LinePaint),
             typeof(RecoveryScope),
+            typeof(SpriteArtifactKind),
+            typeof(SpriteAssetBindingRequest),
+            typeof(SpritePixelRatio),
             typeof(StyleColor),
             typeof(StyleCompileException),
             typeof(StyleCompiler),
             typeof(StyleDependencies),
             typeof(StyleDiagnostic),
+            typeof(StyleAssetRetryDisposition),
+            typeof(StyleAssetResult),
+            typeof(StyleAssetResult.Failure),
+            typeof(StyleAssetResult.Found),
+            typeof(StyleAssetResult.NotFound),
             typeof(StyleBaseLocation),
             typeof(StyleDocumentContext),
             typeof(StyleErrorCode),
@@ -120,8 +131,23 @@ public sealed class PublicApiAllowlistTests
             [typeof(ExpressionClass)] = ["F:Camera", "F:Composite", "F:Constant", "F:Data", "F:value__"],
             [typeof(FailureKind)] = ["F:FeatureRequiredButNull", "F:PropertyMissing", "F:PropertyTypeMismatch", "F:value__"],
             [typeof(FillPaint)] = ["P:Color", "P:Opacity", "P:OutlineColor"],
+            [typeof(GlyphAssetBindingRequest)] =
+            [
+                "P:Base", "P:FontStack", "P:OriginalReference", "P:Range",
+            ],
+            [typeof(IStyleAssetResolver)] =
+            [
+                "M:ResolveAsync(" + typeof(GlyphAssetBindingRequest).FullName + ",System.Threading.CancellationToken)",
+                "M:ResolveAsync(" + typeof(SpriteAssetBindingRequest).FullName + ",System.Threading.CancellationToken)",
+            ],
             [typeof(LinePaint)] = ["P:Color", "P:Opacity", "P:Width"],
             [typeof(RecoveryScope)] = ["F:Feature", "F:Layer", "F:Property", "F:Root", "F:Source", "F:value__"],
+            [typeof(SpriteArtifactKind)] = ["F:Json", "F:Png", "F:value__"],
+            [typeof(SpriteAssetBindingRequest)] =
+            [
+                "P:ArtifactKind", "P:Base", "P:OriginalReference", "P:PixelRatio",
+            ],
+            [typeof(SpritePixelRatio)] = ["F:OneX", "F:TwoX", "F:value__"],
             [typeof(StyleColor)] =
             [
                 "M:Equals(" + typeof(StyleColor).FullName + ")",
@@ -146,6 +172,16 @@ public sealed class PublicApiAllowlistTests
                 + typeof(RecoveryScope).FullName + "," + typeof(DiagnosticDisposition).FullName + ")",
                 "P:Code", "P:Disposition", "P:JsonPath", "P:Message", "P:Scope",
             ],
+            [typeof(StyleAssetRetryDisposition)] = ["F:Terminal", "F:Transient", "F:value__"],
+            [typeof(StyleAssetResult)] =
+            [
+                "M:FromFailure(" + typeof(FailureInfo).FullName + "," + typeof(StyleAssetRetryDisposition).FullName + ")",
+                "M:FromFound(" + typeof(ReadOnlyMemory<byte>).FullName + ")",
+                "M:FromNotFound()",
+            ],
+            [typeof(StyleAssetResult.Failure)] = ["P:Reason", "P:RetryDisposition"],
+            [typeof(StyleAssetResult.Found)] = ["P:Bytes"],
+            [typeof(StyleAssetResult.NotFound)] = [],
             [typeof(StyleBaseLocation)] =
             [
                 "C:.ctor(System.String)",
@@ -154,6 +190,8 @@ public sealed class PublicApiAllowlistTests
             [typeof(StyleDocumentContext)] =
             [
                 "M:CreateBindingRequest(System.String)",
+                "M:CreateGlyphAssetBindingRequest(" + typeof(IReadOnlyList<string>).FullName + ",System.String)",
+                "M:CreateSpriteAssetBindingRequest(" + typeof(SpriteArtifactKind).FullName + "," + typeof(SpritePixelRatio).FullName + ")",
                 "M:Load(" + typeof(ReadOnlySpan<byte>).FullName + "," + typeof(StyleBaseLocation).FullName + ")",
                 "P:Base", "P:Style",
             ],

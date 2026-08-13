@@ -207,14 +207,17 @@ public sealed class CompiledLayer
         _lineCap = lineCap;
         _lineJoin = lineJoin;
         _lineDashArray = lineDashArray;
-        PaintDependencies = fillColor is { IsConstant: false }
-            || fillOpacity is { IsConstant: false }
-            || fillOutlineColor is { IsConstant: false }
-            || lineColor is { IsConstant: false }
-            || lineOpacity is { IsConstant: false }
-            || lineWidth is { IsConstant: false }
-            ? StyleDependencies.Zoom
-            : StyleDependencies.None;
+        var paintDependencies = StyleDependencies.None;
+        paintDependencies |= fillColor?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= fillOpacity?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= fillOutlineColor?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= lineColor?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= lineOpacity?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= lineWidth?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= _lineCap?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= _lineJoin?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= _lineDashArray?.Dependencies ?? StyleDependencies.None;
+        PaintDependencies = paintDependencies;
         PaintClass = DependencyClassifier.Classify(PaintDependencies);
         Fill = fill;
         Line = line;

@@ -1,4 +1,8 @@
 using Mosaica.Core.Mvt;
+using System.Text;
+using System.Runtime.CompilerServices;
+
+[assembly: InternalsVisibleTo("Mosaica.Style.Tests")]
 
 namespace Mosaica.Style;
 
@@ -51,6 +55,10 @@ internal readonly record struct CameraStop<T>(double Zoom, T Value);
 
 internal abstract class StyleValue<T>
 {
+    internal abstract StyleDependencies Dependencies { get; }
+
+    internal ExpressionClass Class => DependencyClassifier.Classify(Dependencies);
+
     internal abstract bool IsConstant { get; }
 
     internal abstract bool TryGetConstant(out T value);
@@ -64,10 +72,15 @@ internal abstract class StyleValue<T>
         double @base,
         Func<T, T, double, T> interpolate) =>
         new CameraStopsStyleValue<T>(stops, @base, interpolate);
+
+    internal static StyleValue<string> FeatureToken(IReadOnlyList<FeatureTokenSegment> segments) =>
+        new FeatureTokenStyleValue(segments);
 }
 
 internal sealed class ConstantStyleValue<T>(T value) : StyleValue<T>
 {
+    internal override StyleDependencies Dependencies => StyleDependencies.None;
+
     internal override bool IsConstant => true;
 
     internal override bool TryGetConstant(out T constant)
@@ -95,6 +108,8 @@ internal sealed class CameraStopsStyleValue<T> : StyleValue<T>
         _base = @base;
         _interpolate = interpolate;
     }
+
+    internal override StyleDependencies Dependencies => StyleDependencies.Zoom;
 
     internal override bool IsConstant => false;
 
@@ -150,6 +165,63 @@ internal sealed class CameraStopsStyleValue<T> : StyleValue<T>
         return double.IsFinite(factor)
             ? factor
             : (zoom - lower) / (upper - lower);
+    }
+}
+
+internal readonly record struct FeatureTokenSegment(bool IsToken, string Text);
+
+internal sealed class FeatureTokenStyleValue : StyleValue<string>
+{
+    private readonly FeatureTokenSegment[] _segments;
+
+    internal FeatureTokenStyleValue(IReadOnlyList<FeatureTokenSegment> segments)
+    {
+        ArgumentNullException.ThrowIfNull(segments);
+        _segments = segments.ToArray();
+    }
+
+    internal override StyleDependencies Dependencies => StyleDependencies.FeatureProperties;
+
+    internal override bool IsConstant => false;
+
+    internal override bool TryGetConstant(out string value)
+    {
+        value = string.Empty;
+        return false;
+    }
+
+    internal override EvaluationResult<string> Evaluate(StyleEvaluationContext context)
+    {
+        var feature = context.Feature;
+        var builder = new StringBuilder();
+
+        foreach (var segment in _segments)
+        {
+            if (!segment.IsToken)
+            {
+                builder.Append(segment.Text);
+                continue;
+            }
+
+            if (feature is null)
+            {
+                return EvaluationResult<string>.Failed(FailureKind.FeatureRequiredButNull);
+            }
+
+            if (!feature.Properties.TryGetValue(segment.Text, out var property))
+            {
+                return EvaluationResult<string>.Failed(FailureKind.PropertyMissing);
+            }
+
+            if (property.Kind != MvtValueKind.String)
+            {
+                return EvaluationResult<string>.Failed(FailureKind.PropertyTypeMismatch);
+            }
+
+            builder.Append(property.StringValue);
+        }
+
+        return EvaluationResult<string>.Success(builder.ToString());
     }
 }
 

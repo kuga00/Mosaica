@@ -37,6 +37,15 @@ public sealed class DependencyBoundaryTests
     }
 
     [Fact]
+    public void GlyphAssetManagerImplementationRemainsInternal()
+    {
+        var exportedNames = typeof(ScreenProjector).Assembly.GetExportedTypes().Select(type => type.Name).ToArray();
+        Assert.DoesNotContain("GlyphAssetManager", exportedNames);
+        Assert.DoesNotContain("GlyphPbfDecoder", exportedNames);
+        Assert.DoesNotContain("GlyphRange", exportedNames);
+    }
+
+    [Fact]
     public void CoreAndStyleDoNotReferenceRendering()
     {
         Assert.DoesNotContain(

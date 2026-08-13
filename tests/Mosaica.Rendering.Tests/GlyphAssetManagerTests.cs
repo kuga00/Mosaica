@@ -1,0 +1,853 @@
+using System.Text;
+using Mosaica.Core.Sources;
+using Mosaica.Style;
+
+namespace Mosaica.Rendering.Tests;
+
+public sealed class GlyphAssetManagerTests
+{
+    [Fact]
+    public void A2_P2_3_AssetRequestIdentityHasOrdinalValueSemantics()
+    {
+        var first = AssetRequestIdentity.Create(new[] { "A", "B" }, "0-255");
+        var same = AssetRequestIdentity.Create(new List<string> { "A", "B" }, "0-255");
+        Assert.Equal(first, same);
+        Assert.Equal(first.GetHashCode(), same.GetHashCode());
+        Assert.NotEqual(first, AssetRequestIdentity.Create(new[] { "B", "A" }, "0-255"));
+        Assert.NotEqual(first, AssetRequestIdentity.Create(new[] { "A", "b" }, "0-255"));
+        Assert.NotEqual(first, AssetRequestIdentity.Create(new[] { "A", "B" }, "256-511"));
+    }
+
+    [Fact]
+    public async Task A7_NotFoundAndFailureRetainStructuredStateAndEpoch()
+    {
+        var resolver = new QueueResolver(StyleAssetResult.FromNotFound());
+        var diagnostics = new DiagnosticSink();
+        await using var manager = Create(resolver, diagnostics);
+
+        var result = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.NotFound, result.Kind);
+        Assert.NotNull(result.Identity);
+        Assert.NotNull(result.FailureEpoch);
+        Assert.Null(result.Range);
+        Assert.Null(result.Failure);
+        Assert.Null(result.RetryDisposition);
+        Assert.Single(diagnostics.Items);
+        Assert.Equal(StyleAssetRetryDisposition.Terminal, diagnostics.Items[0].RetryDisposition);
+        Assert.Equal(StyleErrorCode.InvalidValue, diagnostics.Items[0].Diagnostic.Code);
+        Assert.True(manager.TryGetFailure(["Noto Sans"], 65, out var snapshot));
+        Assert.Equal(result.FailureEpoch, snapshot.FailureEpoch);
+        Assert.Equal(StyleAssetRetryDisposition.Terminal, snapshot.RetryDisposition);
+        Assert.Equal(result.Identity, snapshot.Identity);
+        Assert.True(snapshot.IsNotFound);
+        manager.Invalidate(["Noto Sans"], 65);
+        Assert.False(manager.TryGetFailure(["Noto Sans"], 65, out _));
+    }
+
+    [Fact]
+    public async Task A9_P2_2_NotFoundPayloadIsIdentityAndEpochOnlyForFreshAndCachedReads()
+    {
+        var resolver = new QueueResolver(StyleAssetResult.FromNotFound());
+        await using var manager = Create(resolver, new DiagnosticSink());
+        var first = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        var cached = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        foreach (var result in new[] { first, cached })
+        {
+            Assert.Equal(GlyphLoadResultKind.NotFound, result.Kind);
+            Assert.NotNull(result.Identity);
+            Assert.NotNull(result.FailureEpoch);
+            Assert.Null(result.Range);
+            Assert.Null(result.Failure);
+            Assert.Null(result.RetryDisposition);
+        }
+        Assert.True(manager.TryGetFailure(["Noto Sans"], 65, out var failure));
+        Assert.NotNull(failure.Failure);
+        Assert.Equal(StyleAssetRetryDisposition.Terminal, failure.RetryDisposition);
+        Assert.Equal(first.FailureEpoch, failure.FailureEpoch);
+    }
+
+    [Fact]
+    public async Task A7_P1_2_TryGetFailureDistinguishesTransientAndReadyPendingAbsent()
+    {
+        var transient = new QueueResolver(StyleAssetResult.FromFailure(
+            new FailureInfo("temporary"), StyleAssetRetryDisposition.Transient));
+        await using var transientManager = Create(transient, new DiagnosticSink());
+        await transientManager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.True(transientManager.TryGetFailure(["Noto Sans"], 65, out var transientSnapshot));
+        Assert.Equal(StyleAssetRetryDisposition.Transient, transientSnapshot.RetryDisposition);
+
+        var readyResolver = new QueueResolver(StyleAssetResult.FromFound(Pbf("raw", 65, [1, 2, 3, 4])));
+        await using var readyManager = Create(readyResolver, new DiagnosticSink());
+        await readyManager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.False(readyManager.TryGetFailure(["Noto Sans"], 65, out _));
+        Assert.False(readyManager.TryGetFailure(["Noto Sans"], 300, out _));
+    }
+
+    [Fact]
+    public async Task A7_P1_3_MaxValueFailureIsStoredBeforeEpochExhaustedAndExistingStateRemainsReadable()
+    {
+        var resolver = new QueueResolver(
+            StyleAssetResult.FromNotFound(),
+            StyleAssetResult.FromFound(Pbf("raw", 65, [1, 2, 3, 4])),
+            StyleAssetResult.FromNotFound());
+        var diagnostics = new DiagnosticSink();
+        var events = new List<GlyphAssetManagerControlEventEnvelope>();
+        var options = GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue - 1);
+        await using var manager = Create(resolver, diagnostics, options: options, control: envelope => events.Add(envelope));
+        var maxFailure = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(ulong.MaxValue, maxFailure.FailureEpoch);
+        Assert.Equal(GlyphAssetManagerControlState.EpochExhausted, manager.GetControlState());
+        Assert.True(manager.TryGetFailure(["Noto Sans"], 65, out var snapshot));
+        Assert.Equal(ulong.MaxValue, snapshot.FailureEpoch);
+        Assert.Equal(GlyphLoadResultKind.NotFound, (await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None)).Kind);
+        Assert.Equal(GlyphLoadResultKind.EpochExhausted, (await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None)).Kind);
+        await WaitUntilAsync(() => events.Count == 1 && diagnostics.Items.Any(item => item.Identity is null));
+        Assert.Single(events);
+        Assert.Single(diagnostics.Items, item => item.Identity is null);
+    }
+
+    [Fact]
+    public async Task A8_ReadyResultIsCachedAndImmutable()
+    {
+        var bytes = Pbf("Noto Sans", 65, [1, 2, 3, 4]);
+        var resolver = new QueueResolver(StyleAssetResult.FromFound(bytes));
+        await using var manager = Create(resolver, new DiagnosticSink());
+
+        var first = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        bytes[0] = 99;
+        var second = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+
+        Assert.Equal(GlyphLoadResultKind.Ready, first.Kind);
+        Assert.Equal(GlyphLoadResultKind.Ready, second.Kind);
+        await WaitUntilAsync(() => resolver.Calls == 1);
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out var glyph));
+        Assert.Equal(1, glyph.Bitmap.Span[0]);
+    }
+
+    [Fact]
+    public async Task A7_P1_4_MultiFontstackRequestKeepsOrderedRequestAndRawPbfName()
+    {
+        var resolver = new DelegateResolver((request, _) =>
+            new(StyleAssetResult.FromFound(Pbf("combined-font-name", 65, [1, 2, 3, 4]))));
+        await using var manager = Create(resolver, new DiagnosticSink());
+        var result = await manager.LoadRangeAsync(["Noto Sans", "Noto Emoji"], 65, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.Ready, result.Kind);
+        Assert.Equal("combined-font-name", result.Range!.FontstackName);
+        Assert.Equal(new[] { "Noto Sans", "Noto Emoji" }, resolver.LastRequest!.FontStack);
+        Assert.Equal("opaque-glyph", resolver.LastRequest.OriginalReference);
+        Assert.Equal("0-255", resolver.LastRequest.Range);
+    }
+
+    [Fact]
+    public async Task A9_ConcurrentRequestsShareOneFlightAndUseLifetimeToken()
+    {
+        var gate = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new BlockingResolver(gate);
+        await using var manager = Create(resolver, new DiagnosticSink());
+        var first = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        var second = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        await resolver.Started.Task;
+        Assert.Equal(1, resolver.Calls);
+        Assert.NotEqual(resolver.CallerToken, CancellationToken.None);
+        gate.SetResult(StyleAssetResult.FromNotFound());
+        Assert.Equal(GlyphLoadResultKind.NotFound, (await first).Kind);
+        Assert.Equal(GlyphLoadResultKind.NotFound, (await second).Kind);
+    }
+
+    [Fact]
+    public async Task A2_RequestIdentityIsOrderedAndDefensivelyCaptured()
+    {
+        var context = Context();
+        var resolver = new QueueResolver(StyleAssetResult.FromNotFound());
+        await using var manager = Create(resolver, new DiagnosticSink(), context: context);
+        var stack = new List<string> { "Noto Sans", "Noto Emoji" };
+        var result = await manager.LoadRangeAsync(stack, 65, CancellationToken.None);
+        stack[0] = "changed";
+        Assert.Equal(GlyphLoadResultKind.NotFound, result.Kind);
+        Assert.Equal(new[] { "Noto Sans", "Noto Emoji" }, resolver.LastRequest!.FontStack);
+        Assert.Equal("0-255", resolver.LastRequest.Range);
+        Assert.Equal("opaque-glyph", resolver.LastRequest.OriginalReference);
+        Assert.Same(context.Base, resolver.LastRequest.Base);
+    }
+
+    [Fact]
+    public async Task A7_A9_M24_ResolverNullSyncThrowAndAsyncThrowNormalizeToTerminalFailure()
+    {
+        foreach (var resolver in new IStyleAssetResolver[]
+        {
+            new DelegateResolver((_, _) => new ValueTask<StyleAssetResult>((StyleAssetResult)null!)),
+            new DelegateResolver((_, _) => throw new InvalidOperationException("sync")),
+            new DelegateResolver(async (_, _) => { await Task.Yield(); throw new InvalidOperationException("async"); }),
+        })
+        {
+            var diagnostics = new DiagnosticSink();
+            await using var manager = Create(resolver, diagnostics);
+            var result = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+            Assert.Equal(GlyphLoadResultKind.Failure, result.Kind);
+            Assert.Equal(StyleAssetRetryDisposition.Terminal, result.RetryDisposition);
+            Assert.NotNull(result.Failure);
+            Assert.Single(diagnostics.Items);
+            manager.Invalidate(["Noto Sans"], 65);
+        }
+    }
+
+    [Fact]
+    public async Task A7_A9_M26_MessageGetterIsReadOnceAndUnsafeValuesUseFallback()
+    {
+        foreach (var exception in new ProbeMessageException[]
+        {
+            new("valid"), new(null), new("  "), new(" padded "), new("ignored", throws: true),
+        })
+        {
+            var resolver = new DelegateResolver((_, _) => throw exception);
+            await using var manager = Create(resolver, new DiagnosticSink());
+            var result = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+            Assert.Equal(1, exception.ReadCount);
+            Assert.Equal(exception.Expected, result.Failure!.Message);
+            Assert.Same(exception, result.Failure.Exception);
+        }
+    }
+
+    [Fact]
+    public async Task A10_CallerCancellationDoesNotCancelSharedFlight()
+    {
+        var gate = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new BlockingResolver(gate);
+        await using var manager = Create(resolver, new DiagnosticSink());
+        using var callerCts = new CancellationTokenSource();
+        var canceled = manager.LoadRangeAsync(["Noto Sans"], 65, callerCts.Token).AsTask();
+        var survivor = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        await resolver.Started.Task;
+        callerCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await canceled);
+        gate.SetResult(StyleAssetResult.FromNotFound());
+        Assert.Equal(GlyphLoadResultKind.NotFound, (await survivor).Kind);
+        Assert.Equal(1, resolver.Calls);
+    }
+
+    [Fact]
+    public async Task A11_InvalidateExplicitlyStartsASecondFlight()
+    {
+        var resolver = new QueueResolver(StyleAssetResult.FromNotFound(), StyleAssetResult.FromNotFound());
+        await using var manager = Create(resolver, new DiagnosticSink());
+        await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(1, resolver.Calls);
+        manager.Invalidate(["Noto Sans"], 65);
+        await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(2, resolver.Calls);
+    }
+
+    [Fact]
+    public async Task A11_M12_PendingInvalidateAlwaysCoalesces()
+    {
+        var completion = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new BlockingResolver(completion);
+        await using var manager = Create(resolver, new DiagnosticSink());
+        var result = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        manager.Invalidate(["Noto Sans"], 65);
+        manager.Invalidate(["Noto Sans"], 65);
+        Assert.Equal(GlyphEnsureResult.AlreadyTracked, manager.EnsureRangeRequested(["Noto Sans"], 65));
+        await WaitUntilAsync(() => resolver.Calls == 1);
+        completion.SetResult(StyleAssetResult.FromNotFound());
+        await result;
+    }
+
+    [Fact]
+    public async Task A7_M9_DecodeFailureIsStructuredTerminalFailure()
+    {
+        var diagnostics = new DiagnosticSink();
+        await using var manager = Create(new QueueResolver(StyleAssetResult.FromFound(new byte[] { 0x0B })), diagnostics);
+        var result = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.Failure, result.Kind);
+        Assert.Equal(StyleAssetRetryDisposition.Terminal, result.RetryDisposition);
+        Assert.IsType<GlyphPbfDecodeException>(result.Failure!.Exception);
+        Assert.Single(diagnostics.Items);
+    }
+
+    [Fact]
+    public async Task A10_M10_ActiveResolverCancellationBecomesCanceledAbsentWithoutDiagnostic()
+    {
+        var diagnostics = new DiagnosticSink();
+        var resolver = new DelegateResolver((_, _) => throw new OperationCanceledException("resolver"));
+        await using var manager = Create(resolver, diagnostics);
+        Assert.Equal(GlyphLoadResultKind.Canceled,
+            (await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None)).Kind);
+        Assert.Empty(diagnostics.Items);
+        Assert.Equal(GlyphEnsureResult.Accepted, manager.EnsureRangeRequested(["Noto Sans"], 65));
+        await WaitUntilAsync(() => resolver.Calls == 2);
+    }
+
+    [Fact]
+    public async Task A13_EnsureReturnsSynchronouslyAndA14_DisposeWins()
+    {
+        var gate = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new BlockingResolver(gate);
+        var manager = Create(resolver, new DiagnosticSink());
+        var startedAt = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Equal(GlyphEnsureResult.Accepted, manager.EnsureRangeRequested(["Noto Sans"], 65));
+        Assert.True(startedAt.Elapsed < TimeSpan.FromSeconds(1));
+        await resolver.Started.Task;
+        await manager.DisposeAsync();
+        Assert.Equal(GlyphEnsureResult.Disposed, manager.EnsureRangeRequested(["Noto Sans"], 65));
+        Assert.Equal(GlyphLoadResultKind.Disposed, (await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None)).Kind);
+    }
+
+    [Fact]
+    public async Task A13_P1_1_EnsureQueuesRunnerBeforeBarrierAndReturns()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var options = GlyphAssetManagerOptions.Create(beforeFlightStart: () =>
+        {
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+        });
+        await using var manager = Create(new QueueResolver(StyleAssetResult.FromNotFound()), new DiagnosticSink(), options: options);
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Equal(GlyphEnsureResult.Accepted, manager.EnsureRangeRequested(["Noto Sans"], 65));
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(1));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        release.TrySetResult();
+        await WaitUntilAsync(() => manager.TryGetFailure(["Noto Sans"], 65, out _));
+    }
+
+    [Fact]
+    public async Task A10_M10_M23_M24_M26_ManyCallerCancellationsDoNotAffectSharedFlightOrReentry()
+    {
+        var completion = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new BlockingResolver(completion);
+        await using var manager = Create(resolver, new DiagnosticSink());
+        var survivor = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        var canceled = new List<Task>();
+        for (var index = 0; index < 100; index++)
+        {
+            var cts = new CancellationTokenSource();
+            canceled.Add(ObserveCancellation(manager.LoadRangeAsync(["Noto Sans"], 65, cts.Token).AsTask(), cts));
+        }
+        await Task.WhenAll(canceled).WaitAsync(TimeSpan.FromSeconds(5));
+        completion.SetResult(StyleAssetResult.FromNotFound());
+        var continuation = survivor.ContinueWith(
+            _ => manager.EnsureRangeRequested(["Noto Sans"], 65),
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        Assert.Equal(GlyphLoadResultKind.NotFound, (await survivor).Kind);
+        Assert.Equal(GlyphEnsureResult.AlreadyTracked, await continuation.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, resolver.Calls);
+    }
+
+    [Fact]
+    public async Task A10_M23_SharedFlightAlwaysRunsContinuationsAsynchronously()
+    {
+        var completion = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var manager = Create(new BlockingResolver(completion), new DiagnosticSink());
+        var load = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        Assert.Equal(TaskCreationOptions.RunContinuationsAsynchronously,
+            manager.GetPendingTaskCreationOptions(["Noto Sans"], 65) & TaskCreationOptions.RunContinuationsAsynchronously);
+        completion.SetResult(StyleAssetResult.FromNotFound());
+        await load;
+        await manager.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A12_P2_1_SuppressedInvalidateRemovesPhysicalFifoEntry()
+    {
+        var first = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new DelegateResolver((request, _) =>
+            request.Range == "0-255" ? new(first.Task) : new(StyleAssetResult.FromNotFound()));
+        var options = GlyphAssetManagerOptions.Create(maxPendingFlights: 1, maxReadyEntries: 2, maxFailureStates: 3, maxSuppressedKeys: 2);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+        var pending = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        Assert.Equal(GlyphEnsureResult.SuppressedQueuedInternally, manager.EnsureRangeRequested(["Noto Sans"], 300));
+        manager.Invalidate(["Noto Sans"], 300);
+        first.SetResult(StyleAssetResult.FromNotFound());
+        await pending;
+        await Task.Delay(50);
+        Assert.Equal(1, resolver.Calls);
+        Assert.Equal(GlyphEnsureResult.Accepted, manager.EnsureRangeRequested(["Noto Sans"], 300));
+        await WaitUntilAsync(() => resolver.Calls == 2);
+    }
+
+    [Fact]
+    public async Task A12_M17_CapacityReturnsBothSuppressionVariantsAndDrainsFifo()
+    {
+        var first = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new DelegateResolver((request, _) => request.Range == "0-255"
+            ? new(first.Task)
+            : new(StyleAssetResult.FromNotFound()));
+        var options = GlyphAssetManagerOptions.Create(maxPendingFlights: 1, maxReadyEntries: 2, maxFailureStates: 4, maxSuppressedKeys: 1);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+        var pending = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        Assert.Equal(GlyphEnsureResult.SuppressedQueuedInternally, manager.EnsureRangeRequested(["Noto Sans"], 300));
+        Assert.Equal(GlyphEnsureResult.SuppressedRetryRequired, manager.EnsureRangeRequested(["Noto Sans"], 600));
+        first.SetResult(StyleAssetResult.FromNotFound());
+        await pending;
+        await WaitUntilAsync(() => resolver.Calls == 2);
+        Assert.Equal(GlyphEnsureResult.AlreadyTracked, manager.EnsureRangeRequested(["Noto Sans"], 300));
+    }
+
+    [Fact]
+    public async Task A12_M17_DefaultPendingFailureAndSuppressedCapsAreExact()
+    {
+        Assert.Equal(64, GlyphAssetManagerOptions.DefaultMaxPendingFlights);
+        Assert.Equal(64, GlyphAssetManagerOptions.DefaultMaxReadyEntries);
+        Assert.Equal(128, GlyphAssetManagerOptions.DefaultMaxFailureStates);
+        Assert.Equal(256, GlyphAssetManagerOptions.DefaultMaxSuppressedKeys);
+
+        var pendingResolver = new DelegateResolver(async (_, token) =>
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return StyleAssetResult.FromNotFound();
+        });
+        var pendingManager = Create(pendingResolver, new DiagnosticSink());
+        for (var index = 0; index < 64; index++)
+            Assert.Equal(GlyphEnsureResult.Accepted, pendingManager.EnsureRangeRequested(["Noto Sans"], CodePoint(index)));
+        for (var index = 64; index < 320; index++)
+            Assert.Equal(GlyphEnsureResult.SuppressedQueuedInternally, pendingManager.EnsureRangeRequested(["Noto Sans"], CodePoint(index)));
+        Assert.Equal(GlyphEnsureResult.SuppressedRetryRequired, pendingManager.EnsureRangeRequested(["Noto Sans"], CodePoint(320)));
+        await WaitUntilAsync(() => pendingResolver.Calls > 0);
+        await pendingManager.DisposeAsync();
+
+        var failureResolver = new QueueResolver();
+        await using var failureManager = Create(failureResolver, new DiagnosticSink());
+        for (var index = 0; index < 128; index++)
+            Assert.Equal(GlyphLoadResultKind.NotFound,
+                (await failureManager.LoadRangeAsync(["Noto Sans"], CodePoint(index), CancellationToken.None)).Kind);
+        Assert.Equal(GlyphEnsureResult.SuppressedQueuedInternally,
+            failureManager.EnsureRangeRequested(["Noto Sans"], CodePoint(128)));
+        Assert.Equal(128, failureResolver.Calls);
+    }
+
+    [Fact]
+    public async Task A12_M17_DefaultReadyCapStaysAt64WithLruEviction()
+    {
+        var resolver = new DelegateResolver((request, _) =>
+        {
+            var id = uint.Parse(request.Range.AsSpan(0, request.Range.IndexOf('-')), System.Globalization.CultureInfo.InvariantCulture);
+            return new(StyleAssetResult.FromFound(Pbf("Noto Sans", id, [1, 2, 3, 4])));
+        });
+        await using var manager = Create(resolver, new DiagnosticSink());
+        for (var index = 0; index < 64; index++)
+            Assert.Equal(GlyphLoadResultKind.Ready,
+                (await manager.LoadRangeAsync(["Noto Sans"], CodePoint(index), CancellationToken.None)).Kind);
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], CodePoint(0), out _));
+        Assert.Equal(GlyphLoadResultKind.Ready,
+            (await manager.LoadRangeAsync(["Noto Sans"], CodePoint(64), CancellationToken.None)).Kind);
+        Assert.False(manager.TryGetGlyph(["Noto Sans"], CodePoint(1), out _));
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], CodePoint(0), out _));
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], CodePoint(64), out _));
+        Assert.Equal(65, resolver.Calls);
+    }
+
+    [Fact]
+    public async Task A12_CanReserveDoesNotEvictReadyWhenPendingOrFailureCapacityIsFull()
+    {
+        var pending = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new DelegateResolver((request, _) => request.Range switch
+        {
+            "0-255" => new(StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4]))),
+            "256-511" => new(pending.Task),
+            _ => new(StyleAssetResult.FromNotFound()),
+        });
+        var options = GlyphAssetManagerOptions.Create(maxPendingFlights: 1, maxReadyEntries: 2, maxFailureStates: 3, maxSuppressedKeys: 4);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+        await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        _ = manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None);
+        Assert.Equal(GlyphEnsureResult.SuppressedQueuedInternally, manager.EnsureRangeRequested(["Noto Sans"], 600));
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+        pending.SetResult(StyleAssetResult.FromNotFound());
+    }
+
+    [Fact]
+    public async Task A12_CanReserveFailureFullDoesNotEvictExistingReady()
+    {
+        var resolver = new DelegateResolver((request, _) => request.Range == "0-255"
+            ? new(StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4])))
+            : new(StyleAssetResult.FromNotFound()));
+        var options = GlyphAssetManagerOptions.Create(maxPendingFlights: 2, maxReadyEntries: 2, maxFailureStates: 1, maxSuppressedKeys: 2);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+        await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None);
+        Assert.Equal(GlyphEnsureResult.SuppressedQueuedInternally, manager.EnsureRangeRequested(["Noto Sans"], 600));
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+    }
+
+    [Fact]
+    public async Task A12_ReadyOnlyCapacityEvictsLeastRecentlyUsedEntry()
+    {
+        var resolver = new DelegateResolver((request, _) => request.Range == "0-255"
+            ? new(StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4])))
+            : new(StyleAssetResult.FromFound(Pbf("Noto Sans", 300, [1, 2, 3, 4]))));
+        var options = GlyphAssetManagerOptions.Create(maxPendingFlights: 2, maxReadyEntries: 1, maxFailureStates: 3, maxSuppressedKeys: 2);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+        await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.Ready, (await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None)).Kind);
+        Assert.False(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 300, out _));
+    }
+
+    [Fact]
+    public async Task A7_A10_P1_3_P1_4_EpochDiagnosticAndControlUseOneOrderedDispatcher()
+    {
+        var diagnostics = new DiagnosticSink();
+        var events = new List<GlyphAssetManagerControlEventEnvelope>();
+        var epochEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseEpoch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Action<GlyphAssetManagerControlEventEnvelope> control = envelope =>
+        {
+            lock (events) events.Add(envelope);
+            if (envelope.Kind == GlyphAssetManagerControlEventKind.EpochExhausted)
+            {
+                epochEntered.TrySetResult();
+                releaseEpoch.Task.GetAwaiter().GetResult();
+            }
+        };
+        var options = GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue - 1);
+        var resolver = new QueueResolver(StyleAssetResult.FromNotFound(), StyleAssetResult.FromNotFound());
+        var manager = Create(resolver, diagnostics, control: control, options: options);
+        Assert.Equal(GlyphLoadResultKind.NotFound, (await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None)).Kind);
+        Assert.Equal(GlyphLoadResultKind.EpochExhausted, (await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None)).Kind);
+        await epochEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var dispose = manager.DisposeAsync().AsTask();
+        releaseEpoch.TrySetResult();
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new[] { GlyphAssetManagerControlEventKind.EpochExhausted, GlyphAssetManagerControlEventKind.Disposed }, events.Select(item => item.Kind));
+        Assert.Equal(new ulong[] { 1, 2 }, events.Select(item => item.Sequence));
+        Assert.Single(diagnostics.Items, item => item.Identity is null);
+        Assert.Equal(2, diagnostics.Items.Count);
+        Assert.Equal(GlyphEnsureResult.Disposed, manager.EnsureRangeRequested(["Noto Sans"], 600));
+        Assert.Equal(2, diagnostics.Items.Count);
+    }
+
+    [Fact]
+    public async Task A10_P1_5_FirstDisposeFromDispatcherCallbackDoesNotDeadlock()
+    {
+        GlyphAssetManager? manager = null;
+        var events = new List<GlyphAssetManagerControlEventEnvelope>();
+        manager = Create(
+            new QueueResolver(StyleAssetResult.FromNotFound()),
+            new DiagnosticSink(),
+            control: envelope =>
+            {
+                lock (events) events.Add(envelope);
+                if (envelope.Kind == GlyphAssetManagerControlEventKind.EpochExhausted)
+                {
+                    manager!.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    Assert.True(manager.LifetimeDisposed);
+                    Assert.True(manager.DisposeCompletion.IsCompleted);
+                }
+            },
+            options: GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue - 1));
+        Assert.Equal(GlyphLoadResultKind.NotFound,
+            (await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None)).Kind);
+        await WaitUntilAsync(() => events.Count == 2);
+        Assert.Equal(new[] { GlyphAssetManagerControlEventKind.EpochExhausted, GlyphAssetManagerControlEventKind.Disposed },
+            events.Select(item => item.Kind));
+        await manager.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A10_P2_1_FirstDisposeFromManagerDiagnosticCleansUpAndSignalsOnce()
+    {
+        GlyphAssetManager? manager = null;
+        var callbackReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var diagnostics = new DiagnosticSink(diagnostic =>
+        {
+            if (diagnostic.Identity is null)
+            {
+                manager!.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                Assert.True(manager.LifetimeDisposed);
+                Assert.True(manager.DisposeCompletion.IsCompleted);
+                callbackReturned.TrySetResult();
+            }
+        });
+        manager = Create(new QueueResolver(StyleAssetResult.FromNotFound()), diagnostics,
+            options: GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue - 1));
+        Assert.Equal(GlyphLoadResultKind.NotFound,
+            (await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None)).Kind);
+        await callbackReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(manager.LifetimeDisposed);
+        Assert.True(manager.DisposeCompletion.IsCompletedSuccessfully);
+        await manager.DisposeAsync();
+        Assert.True(manager.DisposeCompletion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task A7_M25_RecordStateAndInvalidateExceptionsAreBoundedAndDoNotBlockWaiter()
+    {
+        var diagnostics = new DiagnosticSink(_ => throw new OperationCanceledException("callback"));
+        var invalidations = 0;
+        var manager = Create(new QueueResolver(StyleAssetResult.FromNotFound()), diagnostics,
+            invalidate: () => { invalidations++; throw new InvalidOperationException("invalidate"); });
+        var result = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(GlyphLoadResultKind.NotFound, result.Kind);
+        Assert.Equal(1, invalidations);
+        Assert.IsType<OperationCanceledException>(manager.AssetCallbackFault!.Exception);
+        await manager.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A7_M19_RecordStateAndInvalidateReenterOnlyOutsideGate()
+    {
+        GlyphAssetManager? manager = null;
+        var reentries = 0;
+        var diagnostics = new DiagnosticSink(_ =>
+        {
+            Task.Run(() => manager!.GetControlState()).WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            Interlocked.Increment(ref reentries);
+        });
+        manager = Create(new QueueResolver(StyleAssetResult.FromNotFound()), diagnostics,
+            invalidate: () =>
+            {
+                Task.Run(() => manager!.TryGetGlyph(["Noto Sans"], 65, out _))
+                    .WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+                Interlocked.Increment(ref reentries);
+            });
+        var result = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(GlyphLoadResultKind.NotFound, result.Kind);
+        Assert.Equal(2, reentries);
+        await manager.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A10_A14_P1_2_DisposeCallbackExceptionsNeverEscapeAndCleanupContinues(bool operationCanceled)
+    {
+        GlyphAssetManager? manager = null;
+        var events = new List<GlyphAssetManagerControlEventEnvelope>();
+        var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new DelegateResolver(async (_, token) =>
+        {
+            token.Register(() =>
+            {
+                manager!.GetControlState();
+                if (operationCanceled) throw new OperationCanceledException("cancel callback");
+                throw new InvalidOperationException("cancel callback");
+            });
+            registered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return StyleAssetResult.FromNotFound();
+        });
+        manager = Create(resolver, new DiagnosticSink(), control: envelope => events.Add(envelope));
+        var waiter = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        await registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await manager.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(GlyphLoadResultKind.Disposed, (await waiter).Kind);
+        Assert.NotNull(manager.DisposeCallbackFault);
+        Assert.Single(events);
+        await manager.DisposeAsync();
+        Assert.Single(events);
+    }
+
+    [Fact]
+    public async Task A12_M20_StartPermitPreventsSuppressedFlightAfterEpochTransition()
+    {
+        var blocked = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new DelegateResolver((request, _) => request.Range switch
+        {
+            "0-255" => new(StyleAssetResult.FromNotFound()),
+            "256-511" => new(blocked.Task),
+            _ => new(StyleAssetResult.FromNotFound()),
+        });
+        var options = GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue - 1,
+            maxPendingFlights: 1, maxReadyEntries: 2, maxFailureStates: 3, maxSuppressedKeys: 2);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+        await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        var second = manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None).AsTask();
+        Assert.Equal(GlyphEnsureResult.EpochExhausted, manager.EnsureRangeRequested(["Noto Sans"], 600));
+        blocked.SetResult(StyleAssetResult.FromNotFound());
+        Assert.Equal(GlyphLoadResultKind.EpochExhausted, (await second).Kind);
+        await Task.Delay(50);
+        Assert.Equal(1, resolver.Calls);
+        Assert.Equal(GlyphEnsureResult.EpochExhausted, manager.EnsureRangeRequested(["Noto Sans"], 600));
+    }
+
+    [Fact]
+    public async Task A14_M20_DisposeBeforeStartPermitPreventsResolverInvocation()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var resolver = new QueueResolver(StyleAssetResult.FromNotFound());
+        var options = GlyphAssetManagerOptions.Create(beforeFlightStart: () =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        });
+        var manager = Create(resolver, new DiagnosticSink(), options: options);
+        var ensure = Task.Run(() => manager.EnsureRangeRequested(["Noto Sans"], 65));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        var dispose = manager.DisposeAsync().AsTask();
+        release.Set();
+        Assert.Equal(GlyphEnsureResult.Accepted, await ensure.WaitAsync(TimeSpan.FromSeconds(5)));
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, resolver.Calls);
+    }
+
+    [Fact]
+    public async Task A10_M21_ControlCallbackThrowDoesNotStopNextSequence()
+    {
+        var calls = new List<GlyphAssetManagerControlEventEnvelope>();
+        var options = GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue - 1);
+        var manager = Create(new QueueResolver(StyleAssetResult.FromNotFound(), StyleAssetResult.FromNotFound()),
+            new DiagnosticSink(), options: options, control: envelope =>
+            {
+                lock (calls) calls.Add(envelope);
+                throw new InvalidOperationException("control");
+            });
+        await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None);
+        await manager.DisposeAsync();
+        Assert.Equal(new[] { GlyphAssetManagerControlEventKind.EpochExhausted, GlyphAssetManagerControlEventKind.Disposed }, calls.Select(item => item.Kind));
+        Assert.IsType<InvalidOperationException>(manager.AssetCallbackFault!.Exception);
+    }
+
+    [Fact]
+    public async Task A7_M19_M25_ManagerDiagnosticThrowStillCompletesEpochAndDispose()
+    {
+        var diagnostics = new DiagnosticSink(item =>
+        {
+            if (item.Identity is null) throw new OperationCanceledException("manager diagnostic");
+        });
+        var options = GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue - 1);
+        var manager = Create(new QueueResolver(StyleAssetResult.FromNotFound(), StyleAssetResult.FromNotFound()), diagnostics, options: options);
+        await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.EpochExhausted,
+            (await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None)).Kind);
+        await WaitUntilAsync(() => manager.AssetCallbackFault is not null);
+        Assert.IsType<OperationCanceledException>(manager.AssetCallbackFault!.Exception);
+        await manager.DisposeAsync();
+    }
+
+    [Fact]
+    public void A7_M18_InitialMaxFailureGenerationIsRejected()
+        => Assert.Throws<ArgumentOutOfRangeException>(() => GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue));
+
+    private static GlyphAssetManager Create(
+        IStyleAssetResolver resolver,
+        DiagnosticSink sink,
+        Action? invalidate = null,
+        Action<GlyphAssetManagerControlEventEnvelope>? control = null,
+        GlyphAssetManagerOptions? options = null,
+        StyleDocumentContext? context = null) =>
+        new(context ?? Context(), resolver, GlyphBitmapLayout.Create(0, 0), invalidate ?? (() => { }), sink, control ?? (_ => { }), options);
+
+    private static StyleDocumentContext Context() => StyleDocumentContext.Load(
+        Encoding.UTF8.GetBytes("{\"version\":8,\"glyphs\":\"opaque-glyph\",\"sources\":{},\"layers\":[]}"),
+        new StyleBaseLocation("opaque-base"));
+
+    private static byte[] Pbf(string fontstack, uint id, byte[] bitmap)
+    {
+        static byte[] Var(ulong value)
+        {
+            var bytes = new List<byte>();
+            while (value >= 0x80) { bytes.Add((byte)(value | 0x80)); value >>= 7; }
+            bytes.Add((byte)value);
+            return bytes.ToArray();
+        }
+        static void Field(List<byte> target, uint field, byte[] value)
+        {
+            target.AddRange(Var((field << 3) | 2)); target.AddRange(Var((ulong)value.Length)); target.AddRange(value);
+        }
+        var glyph = new List<byte>();
+        glyph.AddRange(Var(8)); glyph.AddRange(Var(id));
+        Field(glyph, 2, bitmap);
+        glyph.AddRange(Var(24)); glyph.AddRange(Var(2));
+        glyph.AddRange(Var(32)); glyph.AddRange(Var(2));
+        glyph.AddRange(Var(56)); glyph.AddRange(Var(1));
+        var stack = new List<byte>();
+        Field(stack, 1, Encoding.UTF8.GetBytes(fontstack));
+        Field(stack, 3, glyph.ToArray());
+        var root = new List<byte>();
+        Field(root, 1, stack.ToArray());
+        return root.ToArray();
+    }
+
+    private static async Task ObserveCancellation(Task task, CancellationTokenSource source)
+    {
+        source.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await task);
+        source.Dispose();
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (!predicate())
+        {
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException("Condition was not reached.");
+            await Task.Delay(10);
+        }
+    }
+
+    private static int CodePoint(int rangeIndex)
+    {
+        var value = rangeIndex * 256;
+        return value >= 0xD800 ? value + 0x800 : value;
+    }
+
+    private sealed class DiagnosticSink(Action<GlyphAssetDiagnostic>? record = null) : IGlyphAssetDiagnosticSink
+    {
+        internal List<GlyphAssetDiagnostic> Items { get; } = [];
+        public void RecordState(GlyphAssetDiagnostic diagnostic)
+        {
+            lock (Items) Items.Add(diagnostic);
+            record?.Invoke(diagnostic);
+        }
+    }
+
+    private sealed class DelegateResolver(
+        Func<GlyphAssetBindingRequest, CancellationToken, ValueTask<StyleAssetResult>> resolve) : IStyleAssetResolver
+    {
+        internal int Calls { get; private set; }
+        internal GlyphAssetBindingRequest? LastRequest { get; private set; }
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            LastRequest = request;
+            return resolve(request, cancellationToken);
+        }
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class QueueResolver(params StyleAssetResult[] results) : IStyleAssetResolver
+    {
+        private readonly Queue<StyleAssetResult> _results = new(results);
+        internal int Calls { get; private set; }
+        internal GlyphAssetBindingRequest? LastRequest { get; private set; }
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
+        {
+            Calls++; LastRequest = request;
+            return new(_results.Count == 0 ? StyleAssetResult.FromNotFound() : _results.Dequeue());
+        }
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class BlockingResolver(TaskCompletionSource<StyleAssetResult> completion) : IStyleAssetResolver
+    {
+        internal TaskCompletionSource<bool> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Calls { get; private set; }
+        internal CancellationToken CallerToken { get; private set; }
+        public async ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
+        {
+            Calls++; CallerToken = cancellationToken; Started.TrySetResult(true);
+            return await completion.Task.ConfigureAwait(false);
+        }
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class ProbeMessageException(string? message, bool throws = false) : Exception
+    {
+        internal int ReadCount { get; private set; }
+        internal string Expected => !throws && message is { Length: > 0 } && !string.IsNullOrWhiteSpace(message) && message == message.Trim()
+            ? message : "resolver exception";
+        public override string Message
+        {
+            get
+            {
+                ReadCount++;
+                if (throws) throw new InvalidOperationException("message getter");
+                return message!;
+            }
+        }
+    }
+}

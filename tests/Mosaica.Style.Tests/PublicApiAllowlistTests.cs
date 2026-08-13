@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Mosaica.Core.Mvt;
 using Mosaica.Core.Sources;
 
@@ -6,6 +7,18 @@ namespace Mosaica.Style.Tests;
 
 public sealed class PublicApiAllowlistTests
 {
+    [Fact]
+    public void StyleAssemblyHasExactlyTheApprovedFriendAssemblies()
+    {
+        var friends = typeof(CompiledStyle).Assembly
+            .GetCustomAttributes<InternalsVisibleToAttribute>()
+            .Select(attribute => attribute.AssemblyName)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(["Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style.Tests"], friends);
+    }
+
     [Fact]
     public void StyleAssemblyExposesOnlyTheApprovedTypesAndMembers()
     {
@@ -202,7 +215,7 @@ public sealed class PublicApiAllowlistTests
                 "C:.ctor(System.Double," + typeof(DecodedFeature).FullName + ")",
                 "P:Feature", "P:Zoom",
             ],
-            [typeof(StyleLayerType)] = ["F:Fill", "F:Line", "F:value__"],
+            [typeof(StyleLayerType)] = ["F:Fill", "F:Line", "F:Symbol", "F:value__"],
             [typeof(SourceBindingRequest)] =
             ["P:Base", "P:Reference", "P:SourceId"],
             [typeof(SourceReferenceDescriptor)] =

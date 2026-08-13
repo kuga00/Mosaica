@@ -487,7 +487,6 @@ public class StyleCompilerTests
     }
 
     [Theory]
-    [InlineData("symbol")]
     [InlineData("circle")]
     [InlineData("background")]
     [InlineData("fill-extrusion")]

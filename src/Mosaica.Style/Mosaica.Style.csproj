@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Mosaica.Rendering.Skia" />
+    <InternalsVisibleTo Include="Mosaica.Rendering" />
   </ItemGroup>
 
 </Project>

@@ -73,6 +73,9 @@ internal abstract class StyleValue<T>
         Func<T, T, double, T> interpolate) =>
         new CameraStopsStyleValue<T>(stops, @base, interpolate);
 
+    internal static StyleValue<T> DiscreteStops(IReadOnlyList<CameraStop<T>> stops) =>
+        new DiscreteStopsStyleValue<T>(stops);
+
     internal static StyleValue<string> FeatureToken(IReadOnlyList<FeatureTokenSegment> segments) =>
         new FeatureTokenStyleValue(segments);
 }
@@ -165,6 +168,50 @@ internal sealed class CameraStopsStyleValue<T> : StyleValue<T>
         return double.IsFinite(factor)
             ? factor
             : (zoom - lower) / (upper - lower);
+    }
+}
+
+internal sealed class DiscreteStopsStyleValue<T> : StyleValue<T>
+{
+    private readonly IReadOnlyList<CameraStop<T>> _stops;
+
+    internal DiscreteStopsStyleValue(IReadOnlyList<CameraStop<T>> stops)
+    {
+        ArgumentNullException.ThrowIfNull(stops);
+        if (stops.Count == 0)
+        {
+            throw new ArgumentException("At least one stop is required.", nameof(stops));
+        }
+
+        _stops = stops.ToArray();
+    }
+
+    internal override StyleDependencies Dependencies => StyleDependencies.Zoom;
+
+    internal override bool IsConstant => false;
+
+    internal override bool TryGetConstant(out T constant)
+    {
+        constant = default!;
+        return false;
+    }
+
+    internal override EvaluationResult<T> Evaluate(StyleEvaluationContext context)
+    {
+        var value = _stops[0].Value;
+        for (var i = 1; i < _stops.Count; i++)
+        {
+            if (context.Zoom < _stops[i].Zoom)
+            {
+                break;
+            }
+
+            // Deliberately overwrite on equal zoom: discrete duplicate stops
+            // use the last declaration (Mapbox style semantics).
+            value = _stops[i].Value;
+        }
+
+        return EvaluationResult<T>.Success(value);
     }
 }
 

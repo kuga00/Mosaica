@@ -15,6 +15,7 @@ public enum StyleLayerType
 {
     Fill = 0,
     Line = 1,
+    Symbol = 2,
 }
 
 // These are deliberately internal: the public style surface keeps the
@@ -168,6 +169,7 @@ public sealed class CompiledLayer
     private readonly StyleValue<LineCap>? _lineCap;
     private readonly StyleValue<LineJoin>? _lineJoin;
     private readonly StyleValue<IReadOnlyList<double>>? _lineDashArray;
+    private readonly CompiledSymbolStyle? _symbol;
 
     private CompiledLayer(
         string id,
@@ -188,7 +190,8 @@ public sealed class CompiledLayer
         StyleValue<double>? lineWidth,
         StyleValue<LineCap>? lineCap,
         StyleValue<LineJoin>? lineJoin,
-        StyleValue<IReadOnlyList<double>>? lineDashArray)
+        StyleValue<IReadOnlyList<double>>? lineDashArray,
+        CompiledSymbolStyle? symbol = null)
     {
         Id = id;
         Type = type;
@@ -207,6 +210,7 @@ public sealed class CompiledLayer
         _lineCap = lineCap;
         _lineJoin = lineJoin;
         _lineDashArray = lineDashArray;
+        _symbol = symbol;
         var paintDependencies = StyleDependencies.None;
         paintDependencies |= fillColor?.Dependencies ?? StyleDependencies.None;
         paintDependencies |= fillOpacity?.Dependencies ?? StyleDependencies.None;
@@ -367,6 +371,37 @@ public sealed class CompiledLayer
             dashArray);
     }
 
+    internal static CompiledLayer CreateSymbol(
+        string id,
+        string sourceId,
+        string sourceLayer,
+        double minZoom,
+        double maxZoom,
+        bool visible,
+        CompiledFilter filter,
+        CompiledSymbolStyle symbol) =>
+        new(
+            id,
+            StyleLayerType.Symbol,
+            sourceId,
+            sourceLayer,
+            minZoom,
+            maxZoom,
+            visible,
+            filter,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            symbol);
+
     public string Id { get; }
     public StyleLayerType Type { get; }
     public string SourceId { get; }
@@ -379,6 +414,12 @@ public sealed class CompiledLayer
     public StyleDependencies PaintDependencies { get; }
     public FillPaint? Fill { get; }
     public LinePaint? Line { get; }
+
+    internal CompiledSymbolStyle? Symbol => _symbol;
+
+    internal StyleDependencies SymbolDependencies => _symbol?.Dependencies ?? StyleDependencies.None;
+
+    internal ExpressionClass SymbolClass => _symbol?.Class ?? ExpressionClass.Constant;
 
     public bool IsVisibleAt(double zoom) => Visible && zoom >= MinZoom && zoom < MaxZoom;
 
@@ -459,6 +500,16 @@ public sealed class CompiledLayer
             new LinePaint(color.Value, opacity.Value, width.Value, cap.Value, join.Value, dashArray.Value));
     }
 
+    internal EvaluatedSymbolStyle EvaluateSymbol(StyleEvaluationContext context)
+    {
+        if (Type != StyleLayerType.Symbol || _symbol is null)
+        {
+            throw new InvalidOperationException("EvaluateSymbol can only be called for symbol layers.");
+        }
+
+        return _symbol.Evaluate(context);
+    }
+
     internal bool TryGetConstantFillColor(out StyleColor value) => TryGetConstant(_fillColor, out value);
 
     internal bool TryGetConstantFillOpacity(out double value) => TryGetConstant(_fillOpacity, out value);
@@ -479,7 +530,7 @@ public sealed class CompiledLayer
     internal bool TryGetConstantLineDashArray(out IReadOnlyList<double> value) =>
         TryGetConstant(_lineDashArray, out value);
 
-    /// <summary>Matches both the layer geometry type and its filter.</summary>
+    /// <summary>Matches geometry plus filter for fill/line layers, and filter only for symbol layers.</summary>
     public bool Matches(DecodedFeature feature)
     {
         ArgumentNullException.ThrowIfNull(feature);
@@ -488,6 +539,7 @@ public sealed class CompiledLayer
         {
             StyleLayerType.Fill => feature.Kind == MvtGeometryKind.Polygon,
             StyleLayerType.Line => feature.Kind == MvtGeometryKind.LineString,
+            StyleLayerType.Symbol => true,
             _ => false,
         };
 

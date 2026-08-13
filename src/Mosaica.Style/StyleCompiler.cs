@@ -356,6 +356,7 @@ public static class StyleCompiler
         {
             "fill" => StyleLayerType.Fill,
             "line" => StyleLayerType.Line,
+            "symbol" => StyleLayerType.Symbol,
             _ => (StyleLayerType?)null,
         };
         if (type is null)
@@ -465,6 +466,8 @@ public static class StyleCompiler
         ParsedFillPaint? fillPaint = null;
         ParsedLinePaint? linePaint = null;
         var lineLayout = ParsedLineLayout.Default;
+        var symbolLayout = type == StyleLayerType.Symbol ? ParsedSymbolLayout.CreateDefault() : null;
+        var symbolPaint = type == StyleLayerType.Symbol ? ParsedSymbolPaint.CreateDefault() : null;
         foreach (var property in element.EnumerateObject())
         {
             if (property.Name == "filter")
@@ -486,13 +489,21 @@ public static class StyleCompiler
             }
             else if (property.Name == "layout")
             {
-                lineLayout = ParseLayout(
-                    property.Value,
-                    $"{path}.layout",
-                    diagnostics,
-                    ref skipLayer,
-                    type == StyleLayerType.Line);
-                visible = lineLayout.Visible;
+                if (type == StyleLayerType.Symbol)
+                {
+                    ParseSymbolLayout(property.Value, $"{path}.layout", symbolLayout!, diagnostics, ref skipLayer);
+                    visible = symbolLayout!.Visible;
+                }
+                else
+                {
+                    lineLayout = ParseLayout(
+                        property.Value,
+                        $"{path}.layout",
+                        diagnostics,
+                        ref skipLayer,
+                        type == StyleLayerType.Line);
+                    visible = lineLayout.Visible;
+                }
             }
             else if (property.Name == "paint")
             {
@@ -500,9 +511,13 @@ public static class StyleCompiler
                 {
                     fillPaint = ParseFillPaint(property.Value, $"{path}.paint", diagnostics, ref skipLayer);
                 }
-                else
+                else if (type == StyleLayerType.Line)
                 {
                     linePaint = ParseLinePaint(property.Value, $"{path}.paint", diagnostics, ref skipLayer);
+                }
+                else
+                {
+                    ParseSymbolPaint(property.Value, $"{path}.paint", symbolPaint!, diagnostics, ref skipLayer);
                 }
             }
         }
@@ -526,6 +541,19 @@ public static class StyleCompiler
                 parsed.Color,
                 parsed.Opacity,
                 parsed.OutlineColor);
+        }
+
+        if (type == StyleLayerType.Symbol)
+        {
+            return CompiledLayer.CreateSymbol(
+                id,
+                sourceId,
+                sourceLayer,
+                minZoom,
+                maxZoom,
+                visible,
+                filter,
+                symbolLayout!.Create(symbolPaint!));
         }
 
         var parsedLine = linePaint ?? ParsedLinePaint.Default;
@@ -614,6 +642,447 @@ public static class StyleCompiler
         }
 
         return new ParsedLineLayout(visible, cap, join);
+    }
+
+    private static void ParseSymbolLayout(
+        JsonElement layout,
+        string path,
+        ParsedSymbolLayout values,
+        List<StyleDiagnostic> diagnostics,
+        ref bool skipLayer)
+    {
+        try
+        {
+            RequireKind(layout, JsonValueKind.Object, path);
+            _ = ReadObject(layout, path);
+        }
+        catch (StyleCompileException exception)
+        {
+            AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+            skipLayer = true;
+            return;
+        }
+
+        foreach (var property in layout.EnumerateObject())
+        {
+            var propertyPath = $"{path}.{property.Name}";
+            try
+            {
+                switch (property.Name)
+                {
+                    case "visibility":
+                        values.Visible = ReadVisibility(property.Value, propertyPath);
+                        break;
+                    case "symbol-placement":
+                        values.Placement = ParseSymbolPlacement(property.Value, propertyPath);
+                        break;
+                    case "symbol-spacing":
+                        values.Spacing = ParseConstantNumeric(property.Value, propertyPath, 1.0, double.MaxValue);
+                        break;
+                    case "symbol-avoid-edges":
+                        values.AvoidEdges = StyleValue<bool>.Constant(ReadBoolean(property.Value, propertyPath));
+                        break;
+                    case "symbol-sort-key":
+                        values.SortKey = ParseConstantNullableNumeric(property.Value, propertyPath);
+                        break;
+                    case "symbol-z-order":
+                        values.ZOrder = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolZOrder>(StringComparer.Ordinal)
+                        {
+                            ["auto"] = SymbolZOrder.Auto, ["viewport-y"] = SymbolZOrder.ViewportY, ["source"] = SymbolZOrder.Source,
+                        });
+                        break;
+                    case "text-field":
+                        values.TextField = ParseTemplate(property.Value, propertyPath);
+                        break;
+                    case "text-font":
+                        values.TextFont = ParseFont(property.Value, propertyPath);
+                        break;
+                    case "text-size":
+                        values.TextSize = ParseRequiredNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        break;
+                    case "text-max-width":
+                        values.TextMaxWidth = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        break;
+                    case "text-line-height":
+                        values.TextLineHeight = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        break;
+                    case "text-letter-spacing":
+                        values.TextLetterSpacing = ParseConstantNumeric(property.Value, propertyPath, double.MinValue, double.MaxValue);
+                        break;
+                    case "text-justify":
+                        values.TextJustify = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolJustify>(StringComparer.Ordinal)
+                        {
+                            ["auto"] = SymbolJustify.Auto, ["left"] = SymbolJustify.Left, ["center"] = SymbolJustify.Center, ["right"] = SymbolJustify.Right,
+                        });
+                        break;
+                    case "text-anchor":
+                        values.TextAnchor = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolAnchor>(StringComparer.Ordinal)
+                        {
+                            ["center"] = SymbolAnchor.Center, ["top"] = SymbolAnchor.Top, ["bottom"] = SymbolAnchor.Bottom,
+                            ["left"] = SymbolAnchor.Left, ["right"] = SymbolAnchor.Right, ["top-left"] = SymbolAnchor.TopLeft,
+                            ["top-right"] = SymbolAnchor.TopRight, ["bottom-left"] = SymbolAnchor.BottomLeft, ["bottom-right"] = SymbolAnchor.BottomRight,
+                        });
+                        break;
+                    case "text-offset":
+                        values.TextOffset = ParseOffset(property.Value, propertyPath);
+                        break;
+                    case "text-rotate":
+                        values.TextRotate = ParseConstantNumeric(property.Value, propertyPath, double.MinValue, double.MaxValue);
+                        break;
+                    case "text-padding":
+                        values.TextPadding = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        break;
+                    case "text-rotation-alignment":
+                        values.TextRotationAlignment = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolRotationAlignment>(StringComparer.Ordinal)
+                        {
+                            ["auto"] = SymbolRotationAlignment.Auto, ["map"] = SymbolRotationAlignment.Map, ["viewport"] = SymbolRotationAlignment.Viewport,
+                        });
+                        break;
+                    case "text-transform":
+                        values.TextTransform = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolTransform>(StringComparer.Ordinal)
+                        {
+                            ["none"] = SymbolTransform.None, ["uppercase"] = SymbolTransform.Uppercase, ["lowercase"] = SymbolTransform.Lowercase,
+                        });
+                        break;
+                    case "text-allow-overlap":
+                        values.TextAllowOverlap = StyleValue<bool>.Constant(ReadBoolean(property.Value, propertyPath));
+                        break;
+                    case "text-ignore-placement":
+                        values.TextIgnorePlacement = StyleValue<bool>.Constant(ReadBoolean(property.Value, propertyPath));
+                        break;
+                    case "text-optional":
+                        values.TextOptional = StyleValue<bool>.Constant(ReadBoolean(property.Value, propertyPath));
+                        break;
+                    case "icon-image":
+                        values.IconImage = ParseIconImage(property.Value, propertyPath);
+                        break;
+                    case "icon-size":
+                        values.IconSize = ParseRequiredNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        break;
+                    case "icon-rotate":
+                        values.IconRotate = ParseConstantNumeric(property.Value, propertyPath, double.MinValue, double.MaxValue);
+                        break;
+                    case "icon-padding":
+                        values.IconPadding = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        break;
+                    case "icon-rotation-alignment":
+                        values.IconRotationAlignment = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolRotationAlignment>(StringComparer.Ordinal)
+                        {
+                            ["auto"] = SymbolRotationAlignment.Auto, ["map"] = SymbolRotationAlignment.Map, ["viewport"] = SymbolRotationAlignment.Viewport,
+                        });
+                        break;
+                    case "icon-allow-overlap":
+                        values.IconAllowOverlap = StyleValue<bool>.Constant(ReadBoolean(property.Value, propertyPath));
+                        break;
+                    case "icon-ignore-placement":
+                        values.IconIgnorePlacement = StyleValue<bool>.Constant(ReadBoolean(property.Value, propertyPath));
+                        break;
+                    case "icon-optional":
+                        values.IconOptional = StyleValue<bool>.Constant(ReadBoolean(property.Value, propertyPath));
+                        break;
+                    default:
+                        throw Error(StyleErrorCode.Unsupported, propertyPath, $"Layout property '{property.Name}' is unsupported; the layer was skipped.");
+                }
+            }
+            catch (StyleCompileException exception)
+            {
+                AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+                skipLayer = true;
+            }
+        }
+    }
+
+    private static void ParseSymbolPaint(
+        JsonElement paint,
+        string path,
+        ParsedSymbolPaint values,
+        List<StyleDiagnostic> diagnostics,
+        ref bool skipLayer)
+    {
+        try
+        {
+            RequireKind(paint, JsonValueKind.Object, path);
+            _ = ReadObject(paint, path);
+        }
+        catch (StyleCompileException exception)
+        {
+            AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+            skipLayer = true;
+            return;
+        }
+
+        foreach (var property in paint.EnumerateObject())
+        {
+            var propertyPath = $"{path}.{property.Name}";
+            try
+            {
+                switch (property.Name)
+                {
+                    case "icon-opacity":
+                        values.IconOpacity = ParseConstantNumeric(property.Value, propertyPath, 0.0, 1.0);
+                        break;
+                    case "text-opacity":
+                        values.TextOpacity = ParseConstantNumeric(property.Value, propertyPath, 0.0, 1.0);
+                        break;
+                    case "text-color":
+                        values.TextColor = ParseConstantColor(property.Value, propertyPath);
+                        break;
+                    case "text-halo-color":
+                        values.TextHaloColor = ParseConstantColor(property.Value, propertyPath);
+                        break;
+                    case "text-halo-width":
+                        values.TextHaloWidth = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        break;
+                    case "text-halo-blur":
+                        values.TextHaloBlur = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        break;
+                    default:
+                        throw Error(StyleErrorCode.Unsupported, propertyPath, $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
+                }
+            }
+            catch (StyleCompileException exception)
+            {
+                AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+                skipLayer = true;
+            }
+        }
+    }
+
+    private static bool ReadVisibility(JsonElement element, string path)
+    {
+        var value = RequiredStringValue(element, path);
+        return value switch
+        {
+            "visible" => true,
+            "none" => false,
+            _ => throw Error(StyleErrorCode.InvalidValue, path, "visibility must be 'visible' or 'none'."),
+        };
+    }
+
+    private static bool ReadBoolean(JsonElement element, string path)
+    {
+        if (element.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            return element.GetBoolean();
+        }
+
+        throw Error(StyleErrorCode.InvalidValue, path, "Expected a boolean.");
+    }
+
+    private static string RequiredStringValue(JsonElement element, string path)
+    {
+        if (element.ValueKind != JsonValueKind.String)
+        {
+            throw Error(StyleErrorCode.InvalidValue, path, "Expected a string.");
+        }
+
+        return element.GetString()!;
+    }
+
+    private static StyleValue<T> ParseEnum<T>(JsonElement element, string path, IReadOnlyDictionary<string, T> values)
+    {
+        var text = RequiredStringValue(element, path);
+        if (!values.TryGetValue(text, out var value))
+        {
+            throw Error(StyleErrorCode.InvalidValue, path, $"Unknown enum value '{text}'.");
+        }
+
+        return StyleValue<T>.Constant(value);
+    }
+
+    private static StyleValue<double> ParseRequiredNumeric(JsonElement element, string path, double minimum, double maximum)
+    {
+        if (!TryParseNumericValue(element, path, minimum, maximum, out var value, out var errorPath, out var code, out var message))
+        {
+            throw Error(code, errorPath, message);
+        }
+
+        return value;
+    }
+
+    private static StyleValue<double> ParseConstantNumeric(JsonElement element, string path, double minimum, double maximum)
+    {
+        if (element.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+        {
+            ThrowUnsupportedExpression(element, path);
+        }
+
+        return StyleValue<double>.Constant(ReadRangeValue(element, path, minimum, maximum));
+    }
+
+    private static StyleValue<StyleColor> ParseConstantColor(JsonElement element, string path)
+    {
+        if (element.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+        {
+            ThrowUnsupportedExpression(element, path);
+        }
+
+        if (!TryParseColor(element, path, out var color, out var code, out var message))
+        {
+            throw Error(code, path, message);
+        }
+
+        return StyleValue<StyleColor>.Constant(color);
+    }
+
+    private static StyleValue<string> ParseTemplate(JsonElement element, string path)
+    {
+        if (element.ValueKind != JsonValueKind.String)
+        {
+            if (element.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+            {
+                ThrowUnsupportedExpression(element, path);
+            }
+
+            throw Error(StyleErrorCode.InvalidValue, path, "Expected a string.");
+        }
+
+        return FeatureTokenParser.ParseStringTemplate(element.GetString()!, path);
+    }
+
+    private static StyleValue<IReadOnlyList<string>> ParseFont(JsonElement element, string path)
+    {
+        var values = new List<string>();
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(item.GetString()))
+                {
+                    throw Error(StyleErrorCode.InvalidValue, path, "text-font entries must be non-blank strings.");
+                }
+
+                values.Add(item.GetString()!);
+            }
+
+            if (values.Count == 0)
+            {
+                throw Error(StyleErrorCode.InvalidValue, path, "text-font must not be empty.");
+            }
+        }
+        else
+        {
+            throw Error(StyleErrorCode.InvalidValue, path, "text-font must be a non-empty array of non-blank strings.");
+        }
+
+        return StyleValue<IReadOnlyList<string>>.Constant(Array.AsReadOnly(values.ToArray()));
+    }
+
+    private static StyleValue<IReadOnlyList<double>> ParseOffset(JsonElement element, string path)
+    {
+        if (element.ValueKind != JsonValueKind.Array)
+        {
+            ThrowUnsupportedExpression(element, path);
+        }
+
+        var items = element.EnumerateArray().ToArray();
+        if (items.Length != 2)
+        {
+            throw Error(StyleErrorCode.InvalidValue, path, "text-offset must contain exactly two finite numbers.");
+        }
+
+        var result = new double[2];
+        for (var i = 0; i < result.Length; i++)
+        {
+            result[i] = ReadFiniteDouble(items[i], $"{path}[{i}]");
+        }
+
+        return StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(result));
+    }
+
+    private static StyleValue<SymbolPlacement> ParseSymbolPlacement(JsonElement element, string path)
+    {
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            return ParseEnum(element, path, new Dictionary<string, SymbolPlacement>(StringComparer.Ordinal)
+            {
+                ["point"] = SymbolPlacement.Point, ["line"] = SymbolPlacement.Line,
+            });
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            ThrowUnsupportedExpression(element, path);
+        }
+
+        if (!TryReadStopsHeader(element, path, out var stopElements, out _, out var code, out var errorPath, out var message))
+        {
+            throw Error(code, errorPath, message);
+        }
+
+        var stops = new List<CameraStop<SymbolPlacement>>();
+        var previous = double.NegativeInfinity;
+        foreach (var stop in stopElements)
+        {
+            var stopPath = $"{path}.stops[{stops.Count}]";
+            var tuple = stop.ValueKind == JsonValueKind.Array ? stop.EnumerateArray().ToArray() : [];
+            if (tuple.Length != 2 || !TryReadFiniteStopNumber(tuple[0], out var zoom) || zoom < previous)
+            {
+                throw Error(StyleErrorCode.InvalidValue, stopPath, "symbol-placement stops must contain a finite, non-decreasing zoom and a value.");
+            }
+
+            var value = RequiredStringValue(tuple[1], $"{stopPath}[1]");
+            if (value is not ("point" or "line"))
+            {
+                throw Error(StyleErrorCode.InvalidValue, $"{stopPath}[1]", "symbol-placement stop values must be 'point' or 'line'.");
+            }
+
+            stops.Add(new CameraStop<SymbolPlacement>(zoom, value == "point" ? SymbolPlacement.Point : SymbolPlacement.Line));
+            previous = zoom;
+        }
+
+        return StyleValue<SymbolPlacement>.DiscreteStops(stops.AsReadOnly());
+    }
+
+    private static StyleValue<string> ParseIconImage(JsonElement element, string path)
+    {
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            return FeatureTokenParser.ParseStringTemplate(element.GetString()!, path);
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            ThrowUnsupportedExpression(element, path);
+        }
+
+        if (!TryReadStopsHeader(element, path, out var stopElements, out _, out var code, out var errorPath, out var message))
+        {
+            throw Error(code, errorPath, message);
+        }
+
+        var stops = new List<CameraStop<string>>();
+        var previous = double.NegativeInfinity;
+        foreach (var stop in stopElements)
+        {
+            var stopPath = $"{path}.stops[{stops.Count}]";
+            var tuple = stop.ValueKind == JsonValueKind.Array ? stop.EnumerateArray().ToArray() : [];
+            if (tuple.Length != 2 || !TryReadFiniteStopNumber(tuple[0], out var zoom) || zoom < previous)
+            {
+                throw Error(StyleErrorCode.InvalidValue, stopPath, "icon-image stops must contain a finite, non-decreasing zoom and a value.");
+            }
+
+            var value = RequiredStringValue(tuple[1], $"{stopPath}[1]");
+            stops.Add(new CameraStop<string>(zoom, value));
+            previous = zoom;
+        }
+
+        return StyleValue<string>.DiscreteStops(stops.AsReadOnly());
+    }
+
+    private static StyleValue<double?> ParseConstantNullableNumeric(JsonElement element, string path)
+    {
+        if (element.ValueKind == JsonValueKind.Null)
+        {
+            return StyleValue<double?>.Constant(null);
+        }
+
+        if (element.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+        {
+            ThrowUnsupportedExpression(element, path);
+        }
+
+        return StyleValue<double?>.Constant(ReadFiniteDouble(element, path));
     }
 
     private static ParsedFillPaint ParseFillPaint(
@@ -2072,6 +2541,63 @@ public static class StyleCompiler
 
     private static ReadOnlyCollection<T> ReadOnly<T>(IList<T> values) =>
         new(values);
+
+    private sealed class ParsedSymbolLayout
+    {
+        internal bool Visible { get; set; } = true;
+        internal StyleValue<SymbolPlacement> Placement { get; set; } = StyleValue<SymbolPlacement>.Constant(SymbolPlacement.Point);
+        internal StyleValue<double> Spacing { get; set; } = StyleValue<double>.Constant(250.0);
+        internal StyleValue<bool> AvoidEdges { get; set; } = StyleValue<bool>.Constant(false);
+        internal StyleValue<double?> SortKey { get; set; } = StyleValue<double?>.Constant(null);
+        internal StyleValue<SymbolZOrder> ZOrder { get; set; } = StyleValue<SymbolZOrder>.Constant(SymbolZOrder.Auto);
+        internal StyleValue<string> TextField { get; set; } = StyleValue<string>.Constant(string.Empty);
+        internal StyleValue<IReadOnlyList<string>> TextFont { get; set; } = StyleValue<IReadOnlyList<string>>.Constant(Array.AsReadOnly(new[] { "Open Sans Regular", "Arial Unicode MS Regular" }));
+        internal StyleValue<double> TextSize { get; set; } = StyleValue<double>.Constant(16.0);
+        internal StyleValue<double> TextMaxWidth { get; set; } = StyleValue<double>.Constant(10.0);
+        internal StyleValue<double> TextLineHeight { get; set; } = StyleValue<double>.Constant(1.2);
+        internal StyleValue<double> TextLetterSpacing { get; set; } = StyleValue<double>.Constant(0.0);
+        internal StyleValue<SymbolJustify> TextJustify { get; set; } = StyleValue<SymbolJustify>.Constant(SymbolJustify.Center);
+        internal StyleValue<SymbolAnchor> TextAnchor { get; set; } = StyleValue<SymbolAnchor>.Constant(SymbolAnchor.Center);
+        internal StyleValue<IReadOnlyList<double>> TextOffset { get; set; } = StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(new[] { 0.0, 0.0 }));
+        internal StyleValue<double> TextRotate { get; set; } = StyleValue<double>.Constant(0.0);
+        internal StyleValue<double> TextPadding { get; set; } = StyleValue<double>.Constant(2.0);
+        internal StyleValue<SymbolRotationAlignment> TextRotationAlignment { get; set; } = StyleValue<SymbolRotationAlignment>.Constant(SymbolRotationAlignment.Auto);
+        internal StyleValue<SymbolTransform> TextTransform { get; set; } = StyleValue<SymbolTransform>.Constant(SymbolTransform.None);
+        internal StyleValue<bool> TextAllowOverlap { get; set; } = StyleValue<bool>.Constant(false);
+        internal StyleValue<bool> TextIgnorePlacement { get; set; } = StyleValue<bool>.Constant(false);
+        internal StyleValue<bool> TextOptional { get; set; } = StyleValue<bool>.Constant(false);
+        internal StyleValue<string> IconImage { get; set; } = StyleValue<string>.Constant(string.Empty);
+        internal StyleValue<double> IconSize { get; set; } = StyleValue<double>.Constant(1.0);
+        internal StyleValue<double> IconRotate { get; set; } = StyleValue<double>.Constant(0.0);
+        internal StyleValue<double> IconPadding { get; set; } = StyleValue<double>.Constant(2.0);
+        internal StyleValue<SymbolRotationAlignment> IconRotationAlignment { get; set; } = StyleValue<SymbolRotationAlignment>.Constant(SymbolRotationAlignment.Auto);
+        internal StyleValue<bool> IconAllowOverlap { get; set; } = StyleValue<bool>.Constant(false);
+        internal StyleValue<bool> IconIgnorePlacement { get; set; } = StyleValue<bool>.Constant(false);
+        internal StyleValue<bool> IconOptional { get; set; } = StyleValue<bool>.Constant(false);
+
+        internal static ParsedSymbolLayout CreateDefault() => new();
+
+        internal CompiledSymbolStyle Create(ParsedSymbolPaint paint) => new(
+            Placement, Spacing, AvoidEdges, SortKey, ZOrder,
+            TextField, TextFont, TextSize, TextMaxWidth, TextLineHeight, TextLetterSpacing,
+            TextJustify, TextAnchor, TextOffset, TextRotate, TextPadding, TextRotationAlignment,
+            TextTransform, TextAllowOverlap, TextIgnorePlacement, TextOptional,
+            IconImage, IconSize, IconRotate, IconPadding, IconRotationAlignment,
+            IconAllowOverlap, IconIgnorePlacement, IconOptional,
+            paint.TextColor, paint.TextOpacity, paint.TextHaloColor, paint.TextHaloWidth, paint.TextHaloBlur, paint.IconOpacity);
+    }
+
+    private sealed class ParsedSymbolPaint
+    {
+        internal StyleValue<StyleColor> TextColor { get; set; } = StyleValue<StyleColor>.Constant(Black);
+        internal StyleValue<double> TextOpacity { get; set; } = StyleValue<double>.Constant(1.0);
+        internal StyleValue<StyleColor> TextHaloColor { get; set; } = StyleValue<StyleColor>.Constant(new StyleColor(0, 0, 0, 0));
+        internal StyleValue<double> TextHaloWidth { get; set; } = StyleValue<double>.Constant(0.0);
+        internal StyleValue<double> TextHaloBlur { get; set; } = StyleValue<double>.Constant(0.0);
+        internal StyleValue<double> IconOpacity { get; set; } = StyleValue<double>.Constant(1.0);
+
+        internal static ParsedSymbolPaint CreateDefault() => new();
+    }
 
     private readonly record struct ParsedFillPaint(
         StyleValue<StyleColor> Color,

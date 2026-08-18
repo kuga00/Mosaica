@@ -1,0 +1,669 @@
+using Mosaica.Core;
+using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
+using Mosaica.Style;
+using System.Runtime.CompilerServices;
+
+namespace Mosaica.Rendering;
+
+/// <summary>Internal deterministic seams used by the S6b-3 acceptance tests.</summary>
+internal sealed class SymbolPreparationRuntimeTestHooks
+{
+    internal Action? BeforeCommitPermit { get; init; }
+    internal Action<int>? BeforeEnsureCommit { get; init; }
+    internal Action? BeforeRegistration { get; init; }
+    internal Action<PreparedSymbolTileData.RetryPermit>? AfterRetryPermitAcquired { get; init; }
+    internal Func<IReadOnlyList<string>, int, GlyphEnsureResult>? EnsureRangeRequested { get; init; }
+}
+
+/// <summary>Runtime owner for viewport-independent symbol preparation.</summary>
+internal sealed class SymbolPreparationRuntime : IAsyncDisposable
+{
+    private readonly object _gate = new();
+    private readonly StyleDocumentContext _context;
+    private readonly IStyleAssetResolver _resolver;
+    private readonly RuntimeDiagnosticCollector _collector;
+    private readonly GlyphAssetManager _glyphManager;
+    private readonly SymbolPreparationRuntimeTestHooks? _testHooks;
+    private readonly Func<IReadOnlyList<string>, int, GlyphEnsureResult> _ensureRangeRequested;
+    private readonly object _ownerToken = new();
+    private readonly HashSet<PreparedSymbolTileData> _live =
+        new(ReferenceComparer<PreparedSymbolTileData>.Instance);
+    private readonly TaskCompletionSource _disposeCompletion =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private RuntimeState _state = RuntimeState.Active;
+    private int _activeOperations;
+    private bool _managerDisposeStarted;
+    private int _retryTileCursor;
+
+    internal SymbolPreparationRuntime(
+        StyleDocumentContext context,
+        IStyleAssetResolver resolver,
+        GlyphBitmapLayout layout,
+        Action invalidate,
+        IRuntimeDiagnosticSink? sink = null,
+        GlyphAssetManagerOptions? options = null,
+        SymbolPreparationRuntimeTestHooks? testHooks = null)
+    {
+        _context = context ?? throw new ArgumentNullException(nameof(context));
+        _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
+        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(invalidate);
+        _collector = new RuntimeDiagnosticCollector(context.Style, sink);
+        _glyphManager = new GlyphAssetManager(
+            context,
+            resolver,
+            layout,
+            invalidate,
+            NullGlyphAssetDiagnosticSink.Instance,
+            OnControlEvent,
+            options);
+        _testHooks = testHooks;
+        _ensureRangeRequested = testHooks?.EnsureRangeRequested
+            ?? ((fontStack, codePoint) => _glyphManager.EnsureRangeRequested(fontStack, codePoint));
+    }
+
+    internal StyleDocumentContext Context => _context;
+    internal CompiledStyle Style => _context.Style;
+    internal RuntimeDiagnosticCollector Collector => _collector;
+    internal Task DisposeCompletion => _disposeCompletion.Task;
+    internal int LiveRegistrationCount
+    {
+        get
+        {
+            lock (_gate) return _live.Count;
+        }
+    }
+
+    internal PreparedSymbolTileData PrepareTile(
+        string sourceId,
+        TileId tile,
+        DecodedVectorTile decoded,
+        TileContentRevision contentRevision)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
+        ArgumentNullException.ThrowIfNull(decoded);
+
+        // All input work is deliberately local. No collector, manager, or live
+        // registration is touched until the operation permit below succeeds.
+        var build = BuildPrepared(sourceId, tile, decoded, contentRevision);
+        _testHooks?.BeforeCommitPermit?.Invoke();
+        if (!TryEnterOperation())
+        {
+            throw new ObjectDisposedException(nameof(SymbolPreparationRuntime));
+        }
+
+        var prepared = new PreparedSymbolTileData(
+            sourceId,
+            tile,
+            contentRevision,
+            _context.Style.Revision,
+            build.Labels,
+            build.Requests,
+            _ownerToken,
+            OnPreparedDisposed);
+        var registered = false;
+        try
+        {
+            // External callbacks (collector sinks, manager callbacks and
+            // invalidate) are all outside this runtime's gate.
+            foreach (var occurrence in build.SymbolOccurrences)
+            {
+                _collector.RecordOccurrence(occurrence);
+            }
+
+            var retire = false;
+            for (var requestIndex = 0; requestIndex < build.Requests.Count; requestIndex++)
+            {
+                _testHooks?.BeforeEnsureCommit?.Invoke(requestIndex);
+                var request = build.Requests[requestIndex];
+                var result = _ensureRangeRequested(
+                    request.FontStack,
+                    request.RepresentativeCodePoint);
+                switch (result)
+                {
+                    case GlyphEnsureResult.SuppressedRetryRequired:
+                        prepared.TrySetRetryRequired(build.RequestIndex[request]);
+                        break;
+                    case GlyphEnsureResult.EpochExhausted:
+                    case GlyphEnsureResult.Disposed:
+                        retire = true;
+                        break;
+                    case GlyphEnsureResult.Accepted:
+                    case GlyphEnsureResult.AlreadyTracked:
+                    case GlyphEnsureResult.SuppressedQueuedInternally:
+                        break;
+                    default:
+                        throw new InvalidOperationException("Unknown glyph ensure result.");
+                }
+            }
+
+            if (retire)
+            {
+                prepared.RetireRetries();
+            }
+
+            _testHooks?.BeforeRegistration?.Invoke();
+            lock (_gate)
+            {
+                // The permit linearizes before a concurrent RequestDispose;
+                // therefore this registration is completed even when disposal
+                // is now waiting for this operation to leave.
+                _live.Add(prepared);
+                registered = true;
+            }
+
+            return prepared;
+        }
+        finally
+        {
+            if (!registered)
+            {
+                prepared.Dispose();
+            }
+
+            LeaveOperation();
+        }
+    }
+
+    internal void ObserveGlyphFailures(PreparedSymbolTileData prepared)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        ValidateOwnedPrepared(prepared);
+        if (prepared.IsDisposed || !TryEnterOperation()) return;
+
+        var occurrences = new List<RuntimeDiagnosticOccurrence>();
+        try
+        {
+            foreach (var label in prepared.Labels)
+            {
+                if (prepared.IsDisposed) break;
+                if (label.Text is null) continue;
+                foreach (var request in label.Text.GlyphRequests)
+                {
+                    foreach (var codePoint in label.Text.CodePoints)
+                    {
+                        if (!IsInRange(codePoint, request.Range)) continue;
+                        if (!_glyphManager.TryGetFailure(request.FontStack, codePoint, out var failure))
+                        {
+                            break;
+                        }
+
+                        if (!prepared.TryRecordGlyphEpoch(label.Identity, request, failure.FailureEpoch))
+                        {
+                            break;
+                        }
+
+                        occurrences.Add(GlyphRuntimeDiagnosticFactory.Create(failure));
+                        break;
+                    }
+                }
+            }
+
+            foreach (var occurrence in occurrences)
+            {
+                _collector.RecordOccurrence(occurrence);
+            }
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+    }
+
+    /// <summary>Retries at most 32 prepared, externally suppressed requests.</summary>
+    internal int RetrySuppressedRanges(
+        IReadOnlyList<PreparedSymbolTileData> visiblePreparedTiles,
+        int maxAttempts = 32)
+    {
+        ArgumentNullException.ThrowIfNull(visiblePreparedTiles);
+        if (maxAttempts is < 1 or > 32)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxAttempts), maxAttempts, "Attempts must be in [1, 32].");
+        }
+
+        ValidateVisiblePrepared(visiblePreparedTiles);
+        if (visiblePreparedTiles.Count == 0 || !TryEnterOperation()) return 0;
+
+        try
+        {
+            var attempts = 0;
+            if (_glyphManager.GetControlState() is not GlyphAssetManagerControlState.Active)
+            {
+                RetireAllRetries();
+                return 0;
+            }
+
+            var tileCount = visiblePreparedTiles.Count;
+            var start = _retryTileCursor % tileCount;
+            var attemptedByTile = new Dictionary<PreparedSymbolTileData, HashSet<int>>(
+                ReferenceComparer<PreparedSymbolTileData>.Instance);
+            while (attempts < maxAttempts)
+            {
+                (PreparedSymbolTileData Tile, PreparedSymbolTileData.RetryPermit Permit)? candidate = null;
+                var found = false;
+                for (var offset = 0; offset < tileCount && !found; offset++)
+                {
+                    var tile = visiblePreparedTiles[(start + offset) % tileCount];
+                    if (!attemptedByTile.TryGetValue(tile, out var excluded))
+                    {
+                        excluded = [];
+                        attemptedByTile.Add(tile, excluded);
+                    }
+
+                    if (!tile.TryAcquireRetryPermit(excluded, out var permit) || permit is null) continue;
+                    excluded.Add(permit.Index);
+                    candidate = (tile, permit);
+                    found = true;
+                    _retryTileCursor = (start + offset + 1) % tileCount;
+                    start = _retryTileCursor;
+                }
+
+                if (!found) break;
+                var selected = candidate!.Value;
+                attempts++;
+                try
+                {
+                    _testHooks?.AfterRetryPermitAcquired?.Invoke(selected.Permit);
+                    var request = selected.Tile.GetRequest(selected.Permit.Index);
+                    var result = _ensureRangeRequested(
+                        request.FontStack,
+                        request.RepresentativeCodePoint);
+                    selected.Permit.Complete(result);
+                    if (result is GlyphEnsureResult.EpochExhausted or GlyphEnsureResult.Disposed)
+                    {
+                        RetireAllRetries();
+                        return attempts;
+                    }
+
+                    if (result is not GlyphEnsureResult.Accepted
+                        and not GlyphEnsureResult.AlreadyTracked
+                        and not GlyphEnsureResult.SuppressedQueuedInternally
+                        and not GlyphEnsureResult.SuppressedRetryRequired)
+                    {
+                        throw new InvalidOperationException("Unknown glyph ensure result.");
+                    }
+                }
+                finally
+                {
+                    selected.Permit.Release();
+                }
+            }
+
+            return attempts;
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+    }
+
+    /// <summary>Synchronously requests disposal; it never waits for cleanup.</summary>
+    internal void RequestDispose()
+    {
+        var start = false;
+        lock (_gate)
+        {
+            if (_state != RuntimeState.Active) return;
+            _state = RuntimeState.Disposing;
+            if (_activeOperations == 0 && !_managerDisposeStarted)
+            {
+                _managerDisposeStarted = true;
+                start = true;
+            }
+        }
+
+        if (start) StartManagerDispose();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        RequestDispose();
+        return new ValueTask(_disposeCompletion.Task);
+    }
+
+    private PreparedBuild BuildPrepared(
+        string sourceId,
+        TileId tile,
+        DecodedVectorTile decoded,
+        TileContentRevision contentRevision)
+    {
+        var labels = new List<PreparedLabelData>();
+        var requests = new List<PreparedGlyphRequest>();
+        var requestMap = new Dictionary<PreparedGlyphRequest, PreparedGlyphRequest>();
+        var requestIndex = new Dictionary<PreparedGlyphRequest, int>();
+        var occurrences = new List<RuntimeDiagnosticOccurrence>();
+
+        foreach (var layer in _context.Style.Layers)
+        {
+            if (layer.Type != StyleLayerType.Symbol
+                || !string.Equals(layer.SourceId, sourceId, StringComparison.Ordinal)) continue;
+
+            foreach (var decodedLayer in decoded.Layers)
+            {
+                if (!string.Equals(decodedLayer.Name, layer.SourceLayer, StringComparison.Ordinal)) continue;
+                for (var featureOrdinal = 0; featureOrdinal < decodedLayer.Features.Count; featureOrdinal++)
+                {
+                    var feature = decodedLayer.Features[featureOrdinal];
+                    if (!layer.Matches(feature) || feature.Geometry is not MvtPointGeometry points) continue;
+
+                    for (var pointOrdinal = 0; pointOrdinal < points.Points.Count; pointOrdinal++)
+                    {
+                        var candidate = PreparePoint(
+                            layer,
+                            feature,
+                            points.Points[pointOrdinal],
+                            decodedLayer.Extent,
+                            featureOrdinal,
+                            pointOrdinal,
+                            sourceId,
+                            tile,
+                            contentRevision,
+                            requestMap,
+                            requestIndex,
+                            requests);
+                        if (candidate is null) continue;
+                        occurrences.AddRange(candidate.Occurrences);
+                        if (candidate.Label is not null)
+                        {
+                            labels.Add(candidate.Label);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (requests.Count > 0 && _context.Style.Glyphs is null)
+        {
+            throw new InvalidOperationException("The style does not define a glyphs descriptor.");
+        }
+
+        return new PreparedBuild(labels, requests, requestIndex, occurrences);
+    }
+
+    private PointBuild? PreparePoint(
+        CompiledLayer layer,
+        DecodedFeature feature,
+        TileLocalPoint anchor,
+        uint extent,
+        int featureOrdinal,
+        int pointOrdinal,
+        string sourceId,
+        TileId tile,
+        TileContentRevision contentRevision,
+        Dictionary<PreparedGlyphRequest, PreparedGlyphRequest> requestMap,
+        Dictionary<PreparedGlyphRequest, int> requestIndex,
+        List<PreparedGlyphRequest> requests)
+    {
+        var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
+        var context = new StyleEvaluationContext(0, feature);
+        var failures = new List<RuntimeDiagnosticOccurrence>();
+        PreparedTextData? text = null;
+
+        var textField = EvaluateFeatureOnly(symbol.TextField, context);
+        if (textField.IsSuccess)
+        {
+            var font = EvaluateFeatureOnly(symbol.TextFont, context);
+            var transform = EvaluateFeatureOnly(symbol.TextTransform, context);
+            if (!font.IsSuccess)
+            {
+                failures.Add(SymbolRuntimeDiagnosticFactory.Create(
+                    layer.DocumentLayerIndex, SymbolDiagnosticRole.Text, font.Failure));
+            }
+            else if (!transform.IsSuccess)
+            {
+                failures.Add(SymbolRuntimeDiagnosticFactory.Create(
+                    layer.DocumentLayerIndex, SymbolDiagnosticRole.Text, transform.Failure));
+            }
+            else
+            {
+                var resolved = ApplyTransform(textField.Value, transform.Value);
+                var codePoints = EnumerateScalars(resolved);
+                var labelRequests = new List<PreparedGlyphRequest>();
+                var seen = new HashSet<PreparedGlyphRequest>();
+                foreach (var codePoint in codePoints)
+                {
+                    var request = new PreparedGlyphRequest(
+                        font.Value,
+                        GlyphAssetManager.GenerateRange(codePoint),
+                        codePoint);
+                    if (!seen.Add(request)) continue;
+                    if (!requestMap.TryGetValue(request, out var canonical))
+                    {
+                        canonical = request;
+                        requestMap.Add(request, canonical);
+                        requestIndex.Add(canonical, requests.Count);
+                        requests.Add(canonical);
+                    }
+                    labelRequests.Add(canonical);
+                }
+
+                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests);
+            }
+        }
+        else
+        {
+            failures.Add(SymbolRuntimeDiagnosticFactory.Create(
+                layer.DocumentLayerIndex, SymbolDiagnosticRole.Text, textField.Failure));
+        }
+
+        PreparedIconValue icon;
+        if ((symbol.IconImage.Dependencies & StyleDependencies.Zoom) != 0)
+        {
+            icon = PreparedIconValue.DeferredCamera;
+        }
+        else
+        {
+            var image = symbol.IconImage.Evaluate(context);
+            if (!image.IsSuccess)
+            {
+                failures.Add(SymbolRuntimeDiagnosticFactory.Create(
+                    layer.DocumentLayerIndex, SymbolDiagnosticRole.Icon, image.Failure));
+                icon = PreparedIconValue.None;
+            }
+            else
+            {
+                icon = PreparedIconValue.Resolved(image.Value);
+            }
+        }
+
+        if (text is null && icon.IsNone)
+        {
+            return new PointBuild(null, failures);
+        }
+        var identity = new PreparedLabelIdentity(
+            sourceId,
+            tile,
+            contentRevision,
+            _context.Style.Revision,
+            layer.Id,
+            layer.DocumentLayerIndex,
+            layer.SourceLayer,
+            featureOrdinal,
+            pointOrdinal);
+        var label = new PreparedLabelData(identity, layer, feature, anchor, extent, text, icon);
+        return new PointBuild(label, failures);
+    }
+
+    private static EvaluationResult<T> EvaluateFeatureOnly<T>(
+        StyleValue<T> value,
+        StyleEvaluationContext context)
+    {
+        if ((value.Dependencies & StyleDependencies.Zoom) != 0)
+        {
+            return EvaluationResult<T>.Failed(FailureKind.FeatureRequiredButNull);
+        }
+
+        return value.Evaluate(context);
+    }
+
+    private static string ApplyTransform(string value, SymbolTransform transform) => transform switch
+    {
+        SymbolTransform.None => value,
+        SymbolTransform.Uppercase => value.ToUpperInvariant(),
+        SymbolTransform.Lowercase => value.ToLowerInvariant(),
+        _ => throw new InvalidOperationException("Unknown symbol text transform."),
+    };
+
+    private static IReadOnlyList<int> EnumerateScalars(string value)
+    {
+        var scalars = new List<int>(value.Length);
+        for (var index = 0; index < value.Length; index++)
+        {
+            var current = value[index];
+            if (char.IsHighSurrogate(current))
+            {
+                if (index + 1 >= value.Length || !char.IsLowSurrogate(value[index + 1]))
+                    throw new ArgumentException("Text contains an unpaired high surrogate.", nameof(value));
+                scalars.Add(char.ConvertToUtf32(current, value[++index]));
+            }
+            else if (char.IsLowSurrogate(current))
+            {
+                throw new ArgumentException("Text contains an unpaired low surrogate.", nameof(value));
+            }
+            else
+            {
+                scalars.Add(current);
+            }
+        }
+
+        return Array.AsReadOnly(scalars.ToArray());
+    }
+
+    private static bool IsInRange(int codePoint, string range)
+    {
+        var separator = range.IndexOf('-');
+        if (separator <= 0 || separator == range.Length - 1) return false;
+        return int.TryParse(range.AsSpan(0, separator), out var start)
+            && int.TryParse(range.AsSpan(separator + 1), out var end)
+            && codePoint >= start && codePoint <= end;
+    }
+
+    private bool TryEnterOperation()
+    {
+        lock (_gate)
+        {
+            if (_state != RuntimeState.Active) return false;
+            _activeOperations++;
+            return true;
+        }
+    }
+
+    private void LeaveOperation()
+    {
+        var start = false;
+        lock (_gate)
+        {
+            if (_activeOperations <= 0) throw new InvalidOperationException("Operation permit underflow.");
+            _activeOperations--;
+            if (_state == RuntimeState.Disposing && _activeOperations == 0 && !_managerDisposeStarted)
+            {
+                _managerDisposeStarted = true;
+                start = true;
+            }
+        }
+
+        if (start) StartManagerDispose();
+    }
+
+    private void StartManagerDispose()
+    {
+        _ = CompleteDisposeAsync();
+    }
+
+    private async Task CompleteDisposeAsync()
+    {
+        try
+        {
+            await _glyphManager.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            PreparedSymbolTileData[] retired;
+            lock (_gate)
+            {
+                retired = _live.ToArray();
+                _live.Clear();
+                _state = RuntimeState.Disposed;
+            }
+
+            foreach (var prepared in retired) prepared.Dispose();
+            _disposeCompletion.TrySetResult();
+        }
+    }
+
+    private void OnPreparedDisposed(PreparedSymbolTileData prepared)
+    {
+        var start = false;
+        lock (_gate)
+        {
+            _live.Remove(prepared);
+            if (_state == RuntimeState.Disposing && _activeOperations == 0
+                && _live.Count == 0 && !_managerDisposeStarted)
+            {
+                _managerDisposeStarted = true;
+                start = true;
+            }
+        }
+
+        if (start) StartManagerDispose();
+    }
+
+    private void OnControlEvent(GlyphAssetManagerControlEventEnvelope envelope)
+    {
+        if (envelope.Kind is GlyphAssetManagerControlEventKind.EpochExhausted
+            or GlyphAssetManagerControlEventKind.Disposed)
+        {
+            RetireAllRetries();
+        }
+    }
+
+    private void RetireAllRetries()
+    {
+        PreparedSymbolTileData[] live;
+        lock (_gate) live = _live.ToArray();
+        foreach (var prepared in live) prepared.RetireRetries();
+    }
+
+    private void ValidateOwnedPrepared(PreparedSymbolTileData prepared)
+    {
+        if (!ReferenceEquals(prepared.OwnerToken, _ownerToken))
+            throw new ArgumentException("Prepared data belongs to another runtime.", nameof(prepared));
+    }
+
+    private void ValidateVisiblePrepared(IReadOnlyList<PreparedSymbolTileData> preparedTiles)
+    {
+        var seen = new HashSet<PreparedSymbolTileData>(ReferenceComparer<PreparedSymbolTileData>.Instance);
+        foreach (var prepared in preparedTiles)
+        {
+            ArgumentNullException.ThrowIfNull(prepared);
+            ValidateOwnedPrepared(prepared);
+            if (prepared.IsDisposed || !seen.Add(prepared))
+                throw new ArgumentException("Visible prepared tiles must be unique and live.", nameof(preparedTiles));
+        }
+    }
+
+    private enum RuntimeState
+    {
+        Active = 0,
+        Disposing,
+        Disposed,
+    }
+
+    private sealed record PreparedBuild(
+        IReadOnlyList<PreparedLabelData> Labels,
+        IReadOnlyList<PreparedGlyphRequest> Requests,
+        IReadOnlyDictionary<PreparedGlyphRequest, int> RequestIndex,
+        IReadOnlyList<RuntimeDiagnosticOccurrence> SymbolOccurrences);
+
+    private sealed record PointBuild(
+        PreparedLabelData? Label,
+        IReadOnlyList<RuntimeDiagnosticOccurrence> Occurrences);
+
+    private sealed class ReferenceComparer<T> : IEqualityComparer<T> where T : class
+    {
+        internal static readonly ReferenceComparer<T> Instance = new();
+        public bool Equals(T? x, T? y) => ReferenceEquals(x, y);
+        public int GetHashCode(T obj) => RuntimeHelpers.GetHashCode(obj);
+    }
+}

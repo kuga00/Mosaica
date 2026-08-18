@@ -323,7 +323,7 @@ public static class StyleCompiler
         foreach (var layerElement in element.EnumerateArray())
         {
             var path = $"layers[{index}]";
-            var layer = ParseLayer(layerElement, path, ids, sourceStatuses, diagnostics);
+            var layer = ParseLayer(layerElement, path, index, ids, sourceStatuses, diagnostics);
             if (layer is not null)
             {
                 layers.Add(layer);
@@ -338,6 +338,7 @@ public static class StyleCompiler
     private static CompiledLayer? ParseLayer(
         JsonElement element,
         string path,
+        int documentLayerIndex,
         HashSet<string> ids,
         IReadOnlyDictionary<string, StyleErrorCode?> sourceStatuses,
         List<StyleDiagnostic> diagnostics)
@@ -540,7 +541,8 @@ public static class StyleCompiler
                 filter,
                 parsed.Color,
                 parsed.Opacity,
-                parsed.OutlineColor);
+                parsed.OutlineColor,
+                documentLayerIndex);
         }
 
         if (type == StyleLayerType.Symbol)
@@ -553,7 +555,8 @@ public static class StyleCompiler
                 maxZoom,
                 visible,
                 filter,
-                symbolLayout!.Create(symbolPaint!));
+                symbolLayout!.Create(symbolPaint!),
+                documentLayerIndex);
         }
 
         var parsedLine = linePaint ?? ParsedLinePaint.Default;
@@ -570,7 +573,8 @@ public static class StyleCompiler
             parsedLine.Width,
             lineLayout.Cap,
             lineLayout.Join,
-            parsedLine.DashArray);
+            parsedLine.DashArray,
+            documentLayerIndex);
     }
 
     private static ParsedLineLayout ParseLayout(

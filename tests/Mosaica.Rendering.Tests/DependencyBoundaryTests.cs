@@ -339,4 +339,39 @@ public sealed class DependencyBoundaryTests
         Assert.NotEqual(key, key with { ContentRevision = new TileContentRevision(2) });
         Assert.NotEqual(key, key with { StyleRevision = 8 });
     }
+
+    [Fact]
+    public void PreparedSymbolTypesRemainInternalAndViewportFree()
+    {
+        var assembly = typeof(ScreenProjector).Assembly;
+        foreach (var name in new[]
+                 {
+                     "PreparedLabelIdentity", "PreparedLabelData", "PreparedTextData",
+                     "PreparedGlyphRequest", "PreparedIconValue", "PreparedSymbolTileData",
+                     "SymbolPreparationRuntime",
+                 })
+        {
+            var type = assembly.GetType($"Mosaica.Rendering.{name}", throwOnError: true)!;
+            Assert.False(type.IsPublic);
+            Assert.DoesNotContain(type.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static),
+                property => property.PropertyType.FullName?.Contains("SkiaSharp", StringComparison.Ordinal) == true);
+        }
+
+        var label = assembly.GetType("Mosaica.Rendering.PreparedLabelData", throwOnError: true)!;
+        Assert.DoesNotContain(label.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic),
+            property => property.Name is "WorldXY" or "ScreenPoint" or "CollisionBounds" or "GlyphRecord"
+                or "Bitmap" or "PixelSize" or "TextSize" or "Placement" or "SortKey");
+    }
+
+    [Fact]
+    public void CompiledLayerRetainsOriginalDocumentLayerIndexAcrossSkippedLayers()
+    {
+        var style = StyleDocumentContext.Load(
+            "{\"version\":8,\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"skip\",\"type\":\"unsupported\"},{\"id\":\"symbol\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\"}]}"u8,
+            new StyleBaseLocation("base"));
+        var layer = Assert.Single(style.Style.Layers);
+        var property = typeof(CompiledLayer).GetProperty("DocumentLayerIndex", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(property);
+        Assert.Equal(1, property!.GetValue(layer));
+    }
 }

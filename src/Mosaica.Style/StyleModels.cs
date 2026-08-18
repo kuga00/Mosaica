@@ -191,7 +191,8 @@ public sealed class CompiledLayer
         StyleValue<LineCap>? lineCap,
         StyleValue<LineJoin>? lineJoin,
         StyleValue<IReadOnlyList<double>>? lineDashArray,
-        CompiledSymbolStyle? symbol = null)
+        CompiledSymbolStyle? symbol = null,
+        int documentLayerIndex = -1)
     {
         Id = id;
         Type = type;
@@ -211,6 +212,7 @@ public sealed class CompiledLayer
         _lineJoin = lineJoin;
         _lineDashArray = lineDashArray;
         _symbol = symbol;
+        DocumentLayerIndex = documentLayerIndex;
         var paintDependencies = StyleDependencies.None;
         paintDependencies |= fillColor?.Dependencies ?? StyleDependencies.None;
         paintDependencies |= fillOpacity?.Dependencies ?? StyleDependencies.None;
@@ -235,7 +237,8 @@ public sealed class CompiledLayer
         double maxZoom,
         bool visible,
         CompiledFilter filter,
-        FillPaint fill) =>
+        FillPaint fill,
+        int documentLayerIndex = -1) =>
         CreateFill(
             id,
             sourceId,
@@ -246,7 +249,8 @@ public sealed class CompiledLayer
             filter,
             StyleValue<StyleColor>.Constant(fill.Color),
             StyleValue<double>.Constant(fill.Opacity),
-            StyleValue<StyleColor>.Constant(fill.OutlineColor));
+            StyleValue<StyleColor>.Constant(fill.OutlineColor),
+            documentLayerIndex);
 
     internal static CompiledLayer CreateFill(
         string id,
@@ -258,7 +262,8 @@ public sealed class CompiledLayer
         CompiledFilter filter,
         StyleValue<StyleColor> color,
         StyleValue<double> opacity,
-        StyleValue<StyleColor> outlineColor)
+        StyleValue<StyleColor> outlineColor,
+        int documentLayerIndex = -1)
     {
         var fill = TryCreateConstantFill(color, opacity, outlineColor);
         return new CompiledLayer(
@@ -280,7 +285,9 @@ public sealed class CompiledLayer
             null,
             null,
             null,
-            null);
+            null,
+            null,
+            documentLayerIndex);
     }
 
     internal static CompiledLayer CreateLine(
@@ -291,7 +298,8 @@ public sealed class CompiledLayer
         double maxZoom,
         bool visible,
         CompiledFilter filter,
-        LinePaint line) =>
+        LinePaint line,
+        int documentLayerIndex = -1) =>
         CreateLine(
             id,
             sourceId,
@@ -305,7 +313,8 @@ public sealed class CompiledLayer
             StyleValue<double>.Constant(line.Width),
             line.Cap,
             line.Join,
-            StyleValue<IReadOnlyList<double>>.Constant(line.DashArray));
+            StyleValue<IReadOnlyList<double>>.Constant(line.DashArray),
+            documentLayerIndex);
 
     internal static CompiledLayer CreateLine(
         string id,
@@ -317,7 +326,8 @@ public sealed class CompiledLayer
         CompiledFilter filter,
         StyleValue<StyleColor> color,
         StyleValue<double> opacity,
-        StyleValue<double> width) =>
+        StyleValue<double> width,
+        int documentLayerIndex = -1) =>
         CreateLine(
             id,
             sourceId,
@@ -331,7 +341,8 @@ public sealed class CompiledLayer
             width,
             LineCap.Butt,
             LineJoin.Miter,
-            StyleValue<IReadOnlyList<double>>.Constant(Array.Empty<double>()));
+            StyleValue<IReadOnlyList<double>>.Constant(Array.Empty<double>()),
+            documentLayerIndex);
 
     internal static CompiledLayer CreateLine(
         string id,
@@ -346,7 +357,8 @@ public sealed class CompiledLayer
         StyleValue<double> width,
         LineCap cap,
         LineJoin join,
-        StyleValue<IReadOnlyList<double>> dashArray)
+        StyleValue<IReadOnlyList<double>> dashArray,
+        int documentLayerIndex = -1)
     {
         var line = TryCreateConstantLine(color, opacity, width, cap, join, dashArray);
         return new CompiledLayer(
@@ -368,7 +380,8 @@ public sealed class CompiledLayer
             width,
             StyleValue<LineCap>.Constant(cap),
             StyleValue<LineJoin>.Constant(join),
-            dashArray);
+            dashArray,
+            documentLayerIndex: documentLayerIndex);
     }
 
     internal static CompiledLayer CreateSymbol(
@@ -379,7 +392,8 @@ public sealed class CompiledLayer
         double maxZoom,
         bool visible,
         CompiledFilter filter,
-        CompiledSymbolStyle symbol) =>
+        CompiledSymbolStyle symbol,
+        int documentLayerIndex = -1) =>
         new(
             id,
             StyleLayerType.Symbol,
@@ -400,12 +414,14 @@ public sealed class CompiledLayer
             null,
             null,
             null,
-            symbol);
+            symbol,
+            documentLayerIndex);
 
     public string Id { get; }
     public StyleLayerType Type { get; }
     public string SourceId { get; }
     public string SourceLayer { get; }
+    internal int DocumentLayerIndex { get; }
     public double MinZoom { get; }
     public double MaxZoom { get; }
     public bool Visible { get; }

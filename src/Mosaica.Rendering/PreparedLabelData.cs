@@ -170,6 +170,40 @@ internal sealed class PreparedLabelData
     internal PreparedIconValue Icon { get; }
 }
 
+/// <summary>Geometry kinds which can be deferred past the first point-label wave.</summary>
+internal enum DeferredGeometryKind
+{
+    LineString = 0,
+}
+
+/// <summary>Immutable symbol geometry retained for a later placement stage.</summary>
+internal sealed class PreparedDeferredSymbolData
+{
+    internal PreparedDeferredSymbolData(
+        PreparedLabelIdentity identity,
+        CompiledLayer layer,
+        DecodedFeature feature,
+        DeferredGeometryKind geometryKind)
+    {
+        Identity = identity;
+        Layer = layer ?? throw new ArgumentNullException(nameof(layer));
+        Feature = feature ?? throw new ArgumentNullException(nameof(feature));
+        if (!Enum.IsDefined(geometryKind))
+        {
+            throw new ArgumentOutOfRangeException(nameof(geometryKind), geometryKind, "Unknown deferred geometry kind.");
+        }
+
+        GeometryKind = geometryKind;
+    }
+
+    internal PreparedLabelIdentity Identity { get; }
+    internal CompiledLayer Layer { get; }
+    internal DecodedFeature Feature { get; }
+    internal DeferredGeometryKind GeometryKind { get; }
+    internal DeferredGeometryKind DeferredGeometryKind => GeometryKind;
+    internal DeferredGeometryKind DeferredGeometry => GeometryKind;
+}
+
 /// <summary>Immutable prepared labels plus private retry/ledger state for one tile.</summary>
 internal sealed class PreparedSymbolTileData : IDisposable
 {
@@ -183,6 +217,8 @@ internal sealed class PreparedSymbolTileData : IDisposable
     private ulong _retryGeneration;
     private ulong _retryRetirementGeneration;
     private readonly Dictionary<PreparedGlyphLedgerKey, ulong> _glyphLedger = [];
+    private readonly HashSet<PreparedCapabilityKey> _capabilityLedger = [];
+    private readonly int _capabilityLedgerLimit;
 
     internal PreparedSymbolTileData(
         string sourceId,
@@ -192,7 +228,8 @@ internal sealed class PreparedSymbolTileData : IDisposable
         IReadOnlyList<PreparedLabelData> labels,
         IReadOnlyList<PreparedGlyphRequest> requests,
         object? ownerToken = null,
-        Action<PreparedSymbolTileData>? onDispose = null)
+        Action<PreparedSymbolTileData>? onDispose = null,
+        IReadOnlyList<PreparedDeferredSymbolData>? deferredSymbols = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
         ArgumentNullException.ThrowIfNull(labels);
@@ -201,7 +238,28 @@ internal sealed class PreparedSymbolTileData : IDisposable
         Tile = tile;
         ContentRevision = contentRevision;
         StyleRevision = styleRevision;
-        Labels = Array.AsReadOnly(labels.ToArray());
+        var labelSnapshot = labels.ToArray();
+        if (labelSnapshot.Any(static label => label is null))
+        {
+            throw new ArgumentException("Labels must not contain null entries.", nameof(labels));
+        }
+
+        var deferredSnapshot = (deferredSymbols ?? Array.Empty<PreparedDeferredSymbolData>()).ToArray();
+        if (deferredSnapshot.Any(static deferred => deferred is null))
+        {
+            throw new ArgumentException("DeferredSymbols must not contain null entries.", nameof(deferredSymbols));
+        }
+
+        Labels = Array.AsReadOnly(labelSnapshot);
+        DeferredSymbols = Array.AsReadOnly(deferredSnapshot);
+        var capabilityOwners = checked((long)Labels.Count + DeferredSymbols.Count);
+        var capabilityLimit = checked(capabilityOwners * 2L);
+        if (capabilityLimit > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(labels), "Capability ledger limit is too large.");
+        }
+
+        _capabilityLedgerLimit = (int)capabilityLimit;
         _requests = requests.ToArray();
         _requestStates = _requests.Select(static request => new RequestState(request)).ToArray();
         _ownerToken = ownerToken;
@@ -213,6 +271,7 @@ internal sealed class PreparedSymbolTileData : IDisposable
     internal TileContentRevision ContentRevision { get; }
     internal long StyleRevision { get; }
     internal IReadOnlyList<PreparedLabelData> Labels { get; }
+    internal IReadOnlyList<PreparedDeferredSymbolData> DeferredSymbols { get; }
     internal object? OwnerToken => _ownerToken;
     internal bool IsDisposed { get { lock (_gate) return _disposed; } }
     internal int RequestCount => _requests.Length;
@@ -310,6 +369,25 @@ internal sealed class PreparedSymbolTileData : IDisposable
 
     internal int GlyphLedgerCount { get { lock (_gate) return _glyphLedger.Count; } }
 
+    internal int CapabilityLedgerCount { get { lock (_gate) return _capabilityLedger.Count; } }
+
+    internal bool TryRecordCapabilityOnce(PreparedLabelIdentity identity, FrameCapability capability)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            var key = new PreparedCapabilityKey(identity, capability);
+            if (_capabilityLedger.Contains(key)) return false;
+            if (_capabilityLedger.Count >= _capabilityLedgerLimit)
+            {
+                throw new InvalidOperationException("Prepared capability ledger limit exceeded.");
+            }
+
+            _capabilityLedger.Add(key);
+            return true;
+        }
+    }
+
     public void Dispose()
     {
         var notify = false;
@@ -323,6 +401,7 @@ internal sealed class PreparedSymbolTileData : IDisposable
                 if (!state.RetryInFlight) state.RetryRequired = false;
             }
             _glyphLedger.Clear();
+            _capabilityLedger.Clear();
             notify = true;
         }
 
@@ -404,4 +483,8 @@ internal sealed class PreparedSymbolTileData : IDisposable
     private readonly record struct PreparedGlyphLedgerKey(
         PreparedLabelIdentity Label,
         PreparedGlyphRequest Request);
+
+    private readonly record struct PreparedCapabilityKey(
+        PreparedLabelIdentity Label,
+        FrameCapability Capability);
 }

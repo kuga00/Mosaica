@@ -14,6 +14,7 @@ internal sealed class SymbolPreparationRuntimeTestHooks
     internal Action? BeforeRegistration { get; init; }
     internal Action<PreparedSymbolTileData.RetryPermit>? AfterRetryPermitAcquired { get; init; }
     internal Func<IReadOnlyList<string>, int, GlyphEnsureResult>? EnsureRangeRequested { get; init; }
+    internal Func<IReadOnlyList<string>, int, GlyphRecord?>? TryGetGlyph { get; init; }
 }
 
 /// <summary>Runtime owner for viewport-independent symbol preparation.</summary>
@@ -26,6 +27,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private readonly GlyphAssetManager _glyphManager;
     private readonly SymbolPreparationRuntimeTestHooks? _testHooks;
     private readonly Func<IReadOnlyList<string>, int, GlyphEnsureResult> _ensureRangeRequested;
+    private readonly Func<IReadOnlyList<string>, int, GlyphRecord?> _tryGetGlyph;
     private readonly object _ownerToken = new();
     private readonly HashSet<PreparedSymbolTileData> _live =
         new(ReferenceComparer<PreparedSymbolTileData>.Instance);
@@ -61,6 +63,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         _testHooks = testHooks;
         _ensureRangeRequested = testHooks?.EnsureRangeRequested
             ?? ((fontStack, codePoint) => _glyphManager.EnsureRangeRequested(fontStack, codePoint));
+        _tryGetGlyph = testHooks?.TryGetGlyph
+            ?? ((fontStack, codePoint) => _glyphManager.TryGetGlyph(fontStack, codePoint, out var glyph) ? glyph : null);
     }
 
     internal StyleDocumentContext Context => _context;
@@ -101,7 +105,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             build.Labels,
             build.Requests,
             _ownerToken,
-            OnPreparedDisposed);
+            OnPreparedDisposed,
+            build.DeferredSymbols);
         var registered = false;
         try
         {
@@ -210,6 +215,61 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             LeaveOperation();
         }
     }
+
+    internal bool TryGetGlyph(
+        PreparedSymbolTileData prepared,
+        IReadOnlyList<string> fontStack,
+        int codePoint,
+        out GlyphRecord glyph)
+    {
+        glyph = null!;
+        ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(fontStack);
+        if (!IsOwnedPrepared(prepared) || prepared.IsDisposed || !TryEnterOperation()) return false;
+
+        try
+        {
+            if (prepared.IsDisposed || !IsActive()) return false;
+            var result = _tryGetGlyph(fontStack, codePoint);
+            if (prepared.IsDisposed || result is null) return false;
+            glyph = result;
+            return true;
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+    }
+
+    internal bool RecordFrameCapabilityOnce(
+        PreparedSymbolTileData prepared,
+        PreparedLabelIdentity labelIdentity,
+        FrameCapability capability)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        if (!Enum.IsDefined(capability))
+        {
+            throw new ArgumentOutOfRangeException(nameof(capability), capability, "Unknown frame capability.");
+        }
+        if (!IsOwnedPrepared(prepared) || prepared.IsDisposed || !TryEnterOperation()) return false;
+
+        bool recorded;
+        try
+        {
+            recorded = !prepared.IsDisposed && prepared.TryRecordCapabilityOnce(labelIdentity, capability);
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+
+        if (!recorded || prepared.IsDisposed) return false;
+        _collector.RecordOccurrence(CreateCapabilityOccurrence(labelIdentity, capability));
+        return true;
+    }
+
+    internal bool IsOwnedPrepared(PreparedSymbolTileData prepared) =>
+        prepared is not null && ReferenceEquals(prepared.OwnerToken, _ownerToken);
 
     /// <summary>Retries at most 32 prepared, externally suppressed requests.</summary>
     internal int RetrySuppressedRanges(
@@ -330,6 +390,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         var labels = new List<PreparedLabelData>();
         var requests = new List<PreparedGlyphRequest>();
+        var deferredSymbols = new List<PreparedDeferredSymbolData>();
         var requestMap = new Dictionary<PreparedGlyphRequest, PreparedGlyphRequest>();
         var requestIndex = new Dictionary<PreparedGlyphRequest, int>();
         var occurrences = new List<RuntimeDiagnosticOccurrence>();
@@ -345,7 +406,28 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 for (var featureOrdinal = 0; featureOrdinal < decodedLayer.Features.Count; featureOrdinal++)
                 {
                     var feature = decodedLayer.Features[featureOrdinal];
-                    if (!layer.Matches(feature) || feature.Geometry is not MvtPointGeometry points) continue;
+                    if (!layer.Matches(feature)) continue;
+
+                    if (feature.Geometry is MvtLineGeometry)
+                    {
+                        deferredSymbols.Add(new PreparedDeferredSymbolData(
+                            new PreparedLabelIdentity(
+                                sourceId,
+                                tile,
+                                contentRevision,
+                                _context.Style.Revision,
+                                layer.Id,
+                                layer.DocumentLayerIndex,
+                                layer.SourceLayer,
+                                featureOrdinal,
+                                0),
+                            layer,
+                            feature,
+                            DeferredGeometryKind.LineString));
+                        continue;
+                    }
+
+                    if (feature.Geometry is not MvtPointGeometry points) continue;
 
                     for (var pointOrdinal = 0; pointOrdinal < points.Points.Count; pointOrdinal++)
                     {
@@ -378,7 +460,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             throw new InvalidOperationException("The style does not define a glyphs descriptor.");
         }
 
-        return new PreparedBuild(labels, requests, requestIndex, occurrences);
+        return new PreparedBuild(labels, requests, requestIndex, occurrences, deferredSymbols);
     }
 
     private PointBuild? PreparePoint(
@@ -423,6 +505,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 var seen = new HashSet<PreparedGlyphRequest>();
                 foreach (var codePoint in codePoints)
                 {
+                    if (codePoint == 0x000A) continue;
                     var request = new PreparedGlyphRequest(
                         font.Value,
                         GlyphAssetManager.GenerateRange(codePoint),
@@ -549,6 +632,11 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
     }
 
+    private bool IsActive()
+    {
+        lock (_gate) return _state == RuntimeState.Active;
+    }
+
     private void LeaveOperation()
     {
         var start = false;
@@ -618,6 +706,28 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
     }
 
+    private static RuntimeDiagnosticOccurrence CreateCapabilityOccurrence(
+        PreparedLabelIdentity identity,
+        FrameCapability capability)
+    {
+        var (path, message) = capability switch
+        {
+            FrameCapability.LinePlacementDeferredToS8 =>
+                ($"layers[{identity.DocumentLayerIndex}].layout.symbol-placement",
+                    "LineString symbol placement is deferred to S8"),
+            FrameCapability.IconDeferredToS7 =>
+                ($"layers[{identity.DocumentLayerIndex}].layout.icon-image",
+                    "Icon placement is deferred to S7"),
+            _ => throw new ArgumentOutOfRangeException(nameof(capability), capability, "Unknown frame capability."),
+        };
+        return RuntimeDiagnosticOccurrence.Create(new StyleDiagnostic(
+            StyleErrorCode.Unsupported,
+            path,
+            message,
+            RecoveryScope.Feature,
+            DiagnosticDisposition.SkipLabel));
+    }
+
     private void RetireAllRetries()
     {
         PreparedSymbolTileData[] live;
@@ -638,8 +748,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         {
             ArgumentNullException.ThrowIfNull(prepared);
             ValidateOwnedPrepared(prepared);
-            if (prepared.IsDisposed || !seen.Add(prepared))
-                throw new ArgumentException("Visible prepared tiles must be unique and live.", nameof(preparedTiles));
+            if (!seen.Add(prepared))
+                throw new ArgumentException("Visible prepared tiles must be unique.", nameof(preparedTiles));
         }
     }
 
@@ -654,7 +764,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         IReadOnlyList<PreparedLabelData> Labels,
         IReadOnlyList<PreparedGlyphRequest> Requests,
         IReadOnlyDictionary<PreparedGlyphRequest, int> RequestIndex,
-        IReadOnlyList<RuntimeDiagnosticOccurrence> SymbolOccurrences);
+        IReadOnlyList<RuntimeDiagnosticOccurrence> SymbolOccurrences,
+        IReadOnlyList<PreparedDeferredSymbolData> DeferredSymbols);
 
     private sealed record PointBuild(
         PreparedLabelData? Label,

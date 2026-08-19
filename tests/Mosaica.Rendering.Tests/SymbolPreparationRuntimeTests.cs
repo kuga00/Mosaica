@@ -105,7 +105,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.InRange(secondRetry, 0, 32);
         runtime.RequestDispose();
         await runtime.DisposeAsync();
-        Assert.Throws<ArgumentException>(() => runtime.RetrySuppressedRanges(new[] { prepared }));
+        Assert.Equal(0, runtime.RetrySuppressedRanges(new[] { prepared }));
     }
 
     [Fact]
@@ -215,7 +215,7 @@ public sealed class SymbolPreparationRuntimeTests
         var callsBefore = resolver.GlyphCalls;
         prepared.Dispose();
 
-        Assert.Throws<ArgumentException>(() => runtime.RetrySuppressedRanges(new[] { prepared }));
+        Assert.Equal(0, runtime.RetrySuppressedRanges(new[] { prepared }));
         Assert.Equal(callsBefore, resolver.GlyphCalls);
         barrier.Set();
     }
@@ -354,7 +354,7 @@ public sealed class SymbolPreparationRuntimeTests
         using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0), Tile(Feature("unused", "value")), new TileContentRevision(1));
         prepared.Dispose();
 
-        Assert.Throws<ArgumentException>(() => runtime.RetrySuppressedRanges(new[] { prepared }));
+        Assert.Equal(0, runtime.RetrySuppressedRanges(new[] { prepared }));
         Assert.Equal(1, ensureCalls);
     }
 

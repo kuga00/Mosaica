@@ -1,0 +1,1213 @@
+using System.Text;
+using System.Text.Json;
+using Mosaica.Core;
+using Mosaica.Core.Mvt;
+using Mosaica.Rendering;
+using Mosaica.Style;
+
+namespace Mosaica.Rendering.Tests;
+
+public sealed class PointLabelCandidateTests
+{
+    [Fact]
+    public async Task PrepareFrame_WrapsOnePreparedTileWithoutDroppingWrapIdentity()
+    {
+        await using var runtime = CreateRuntime("AB");
+        using var prepared = Prepare(runtime, "AB");
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var canonical = new TileId(0, 0, 0);
+        var result = planner.PrepareFrame(
+            new[]
+            {
+                new VisiblePreparedSymbolTile(prepared, new TilePlacement(canonical, -1)),
+                new VisiblePreparedSymbolTile(prepared, new TilePlacement(canonical, 0)),
+                new VisiblePreparedSymbolTile(prepared, new TilePlacement(canonical, 1)),
+            },
+            Viewport(0, new WorldXY(0, 0)));
+
+        Assert.Equal(3, result.Candidates.Count);
+        Assert.Equal(3, result.Candidates.Select(candidate => candidate.Candidate.GroupId).Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(3, result.Candidates.Select(candidate => candidate.Candidate.StableGroupOrderKey.TilePlacement.Wrap).Distinct().Count());
+        Assert.Equal(3, result.Candidates.Select(candidate => candidate.Candidate.AnchorWorld).Distinct().Count());
+        Assert.Equal(3, result.Candidates.Select(candidate => candidate.Candidate.ScreenAnchor).Distinct().Count());
+        Assert.All(result.Candidates, candidate => Assert.Equal(candidate.Candidate.GroupId, candidate.Layout.GroupId));
+    }
+
+    [Fact]
+    public async Task PrepareFrame_UsesPreparedTextAndGlyphReferencesWithoutFeatureReevaluation()
+    {
+        var properties = new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("AB") };
+        await using var runtime = CreateRuntime("{name}");
+        using var prepared = Prepare(runtime, "{name}", properties);
+        properties["name"] = MvtValue.FromString("ZZ");
+
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0)));
+
+        var candidate = Assert.Single(result.Candidates);
+        Assert.Equal("AB", candidate.Layout.Text);
+        Assert.Equal(2, candidate.Layout.Glyphs.Count);
+        Assert.All(candidate.Layout.Glyphs, glyph => Assert.NotNull(glyph.Glyph));
+    }
+
+    [Fact]
+    public async Task PrepareFrame_NeverReadsPreparedFeaturePropertiesAfterPrepare()
+    {
+        var properties = new ThrowingProperties(new Dictionary<string, MvtValue>
+        {
+            ["name"] = MvtValue.FromString("AB"),
+        });
+        await using var runtime = CreateRuntime("{name}");
+        using var prepared = Prepare(runtime, "{name}", properties);
+        properties.ResetAccessCount();
+        properties.ThrowOnAccess = true;
+
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0)));
+
+        var candidate = Assert.Single(result.Candidates);
+        Assert.Equal("AB", candidate.Layout.Text);
+        Assert.Equal(0, properties.AccessCount);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_ReevaluatesZoomFieldsButNeverFeatureText()
+    {
+        var style = StyleJson(
+            "{name}",
+            "",
+            textSizeJson: "{\"stops\":[[0,12],[10,24]]}");
+        var properties = new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("AB") };
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "{name}", properties);
+        properties["name"] = MvtValue.FromString("ZZ");
+        var placement = new TilePlacement(prepared.Tile, 0);
+        var planner = new PointLabelCandidatePlanner(runtime);
+
+        var low = Assert.Single(planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, placement) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        var high = Assert.Single(planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, placement) },
+            Viewport(10, new WorldXY(0, 0))).Candidates);
+
+        Assert.Equal("AB", low.Layout.Text);
+        Assert.Equal("AB", high.Layout.Text);
+        Assert.Equal(12, low.Layout.TextSizeLogical);
+        Assert.Equal(24, high.Layout.TextSizeLogical);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_HonorsLayerVisibilityMinInclusiveMaxExclusive()
+    {
+        var style = StyleJson("A", "").Replace(
+            "\"source-layer\":\"roads\",",
+            "\"source-layer\":\"roads\",\"minzoom\":1,\"maxzoom\":2,",
+            StringComparison.Ordinal);
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A");
+        var item = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
+        var planner = new PointLabelCandidatePlanner(runtime);
+        Assert.Empty(planner.PrepareFrame(item, Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Single(planner.PrepareFrame(item, Viewport(1, new WorldXY(0, 0))).Candidates);
+        Assert.Empty(planner.PrepareFrame(item, Viewport(2, new WorldXY(0, 0))).Candidates);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_UsesMetricsScaleBaselineAndLogicalOverhang()
+    {
+        await using var runtime = CreateRuntime("A", glyph => new GlyphRecord(
+            65,
+            ReadOnlyMemory<byte>.Empty,
+            10,
+            12,
+            10,
+            12,
+            -2,
+            9,
+            14));
+        using var prepared = Prepare(runtime, "A");
+
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0)));
+
+        var candidate = Assert.Single(result.Candidates);
+        var glyph = Assert.Single(candidate.Layout.Glyphs);
+        Assert.Equal(24, candidate.Layout.TextSizeLogical);
+        Assert.Equal(10.5, glyph.BaselineY, precision: 10);
+        Assert.Equal(-6, glyph.BaselineX, precision: 10);
+        Assert.Equal(-2, glyph.Glyph.Left);
+        Assert.True(candidate.Candidate.CollisionBounds.Left < candidate.Candidate.ScreenAnchor.X);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_UsesHardLfAndTreatsCrAsDrawable()
+    {
+        var lookedUp = new List<int>();
+        var ensured = new List<int>();
+        await using var runtime = CreateRuntimeFromStyle(StyleJson("A\nA", ""), codePoint =>
+        {
+            lookedUp.Add(codePoint);
+            return new GlyphRecord((uint)codePoint, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, 8);
+        }, (_, codePoint) =>
+        {
+            ensured.Add(codePoint);
+            return GlyphEnsureResult.Accepted;
+        });
+        using var prepared = Prepare(runtime, "A\nA");
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Equal(2, candidate.Layout.Glyphs.Count);
+        Assert.Equal(new[] { 0, 1 }, candidate.Layout.Glyphs.Select(glyph => glyph.LineIndex));
+        Assert.DoesNotContain(0x000A, lookedUp);
+        Assert.DoesNotContain(0x000A, ensured);
+
+        lookedUp.Clear();
+        await runtime.DisposeAsync();
+        await using var crRuntime = CreateRuntime("A\rA", codePoint =>
+        {
+            lookedUp.Add(codePoint);
+            return new GlyphRecord((uint)codePoint, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, 8);
+        });
+        using var crPrepared = Prepare(crRuntime, "A\rA");
+        var crCandidate = Assert.Single(new PointLabelCandidatePlanner(crRuntime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(crPrepared, new TilePlacement(crPrepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Equal(3, crCandidate.Layout.Glyphs.Count);
+        Assert.Contains(0x000D, lookedUp);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_WrapsAtSpacesAndRetainsEmptyLineHeight()
+    {
+        var style = StyleJson("A A", "", textMaxWidthJson: "0.9");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A A");
+        var wrapped = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Equal(2, wrapped.Layout.LineWidths.Count);
+        Assert.Equal(2, wrapped.Layout.Glyphs.Count);
+        Assert.Equal(new[] { 0, 1 }, wrapped.Layout.Glyphs.Select(glyph => glyph.LineIndex));
+
+        await runtime.DisposeAsync();
+        await using var emptyRuntime = CreateRuntime("\n");
+        using var emptyPrepared = Prepare(emptyRuntime, "\n");
+        var empty = Assert.Single(new PointLabelCandidatePlanner(emptyRuntime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(emptyPrepared, new TilePlacement(emptyPrepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Empty(empty.Layout.Glyphs);
+        Assert.Equal(2, empty.Layout.LineWidths.Count);
+        Assert.Equal(24, empty.Layout.LineAdvance);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_RechecksSpaceSuffixAndPreservesSpaceOnlyLfLines()
+    {
+        var style = StyleJson("A BC D\n \nA", "", textMaxWidthJson: "0.9");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A BC D\n \nA");
+
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+
+        Assert.Equal(5, candidate.Layout.LineWidths.Count);
+        Assert.Equal(new[] { 0, 1, 1, 2, 4 }, candidate.Layout.Glyphs.Select(glyph => glyph.LineIndex));
+        Assert.Equal(new[] { "A", "BC", "D", "A" }, candidate.Layout.Glyphs
+            .GroupBy(glyph => glyph.LineIndex)
+            .OrderBy(group => group.Key)
+            .Select(group => new string(group.Select(glyph => (char)glyph.CodePoint).ToArray())));
+        Assert.Equal(0, candidate.Layout.LineWidths[3]);
+    }
+
+    [Theory]
+    [InlineData("center")]
+    [InlineData("top")]
+    [InlineData("bottom")]
+    [InlineData("left")]
+    [InlineData("right")]
+    [InlineData("top-left")]
+    [InlineData("top-right")]
+    [InlineData("bottom-left")]
+    [InlineData("bottom-right")]
+    public async Task PrepareFrame_AcceptsAllAnchorShapesAndAppliesRotationOffsetPadding(string anchor)
+    {
+        var style = StyleJson(
+            "A",
+            "",
+            extraLayout: $"\"text-anchor\":\"{anchor}\",\"text-offset\":[1,2],\"text-rotate\":90,\"text-padding\":3,\"text-rotation-alignment\":\"map\"");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A");
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0), bearing: 20)).Candidates);
+        Assert.Equal(70, candidate.Layout.RotationDegreesScreen, precision: 10);
+        Assert.True(double.IsFinite(candidate.Candidate.CollisionBounds.Left));
+        Assert.True(candidate.Candidate.CollisionBounds.Right > candidate.Candidate.CollisionBounds.Left);
+        var glyph = Assert.Single(candidate.Layout.Glyphs);
+        if (anchor == "top-left") Assert.Equal(24, glyph.BaselineX, precision: 10);
+        if (anchor == "center") Assert.Equal(20, glyph.BaselineX, precision: 10);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_SkipsWhenAnyGlyphIsNotReadyWithoutWaiting()
+    {
+        var calls = 0;
+        await using var runtime = CreateRuntime("AB", codePoint =>
+        {
+            Interlocked.Increment(ref calls);
+            return codePoint == 'B'
+                ? null
+                : new GlyphRecord((uint)codePoint, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, 8);
+        });
+        using var prepared = Prepare(runtime, "AB");
+        var task = Task.Run(() => new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))));
+        var result = await task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Empty(result.Candidates);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_RetriesOneSuppressedRequestPerPreparedReference()
+    {
+        var calls = 0;
+        await using var runtime = CreateRuntimeFromStyle(
+            StyleJson("A", ""),
+            glyphFactory: null,
+            ensure: (_, _) => Interlocked.Increment(ref calls) == 1
+                ? GlyphEnsureResult.SuppressedRetryRequired
+                : GlyphEnsureResult.Accepted);
+        using var prepared = Prepare(runtime, "A");
+        var retryCalls = 0;
+        var result = new PointLabelCandidatePlanner(runtime, new PointLabelCandidatePlannerTestHooks
+        {
+            BeforeRetry = () => Interlocked.Increment(ref retryCalls),
+        }).PrepareFrame(
+            new[]
+            {
+                new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, -1)),
+                new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)),
+                new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 1)),
+            },
+            Viewport(0, new WorldXY(0, 0)));
+        Assert.Equal(1, result.RetryAttempts);
+        Assert.Equal(2, calls);
+        Assert.Equal(1, retryCalls);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_RecordsLineAndIconCapabilitiesOnceAndKeepsTextOnly()
+    {
+        var lineObserved = 0;
+        var style = StyleJson("A", "marker", extraLayout: "\"symbol-placement\":\"line\"");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A", geometry: new MvtLineGeometry(new[]
+        {
+            new[] { new TileLocalPoint(0, 0), new TileLocalPoint(10, 10) },
+        }));
+
+        var visible = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
+        var planner = new PointLabelCandidatePlanner(runtime, new PointLabelCandidatePlannerTestHooks
+        {
+            DeferredPlacementEvaluated = _ => Interlocked.Increment(ref lineObserved),
+        });
+        var first = planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0)));
+        var second = planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0)));
+
+        Assert.Empty(first.Candidates);
+        Assert.Empty(second.Candidates);
+        Assert.Equal(2, lineObserved);
+        var diagnostics = runtime.Collector.GetSnapshot();
+        var line = Assert.Single(diagnostics, entry => entry.Diagnostic.JsonPath.EndsWith("symbol-placement", StringComparison.Ordinal));
+        Assert.Equal(1, line.OccurrenceCount);
+        Assert.Equal(StyleErrorCode.Unsupported, line.Diagnostic.Code);
+        Assert.Equal(DiagnosticDisposition.SkipLabel, line.Diagnostic.Disposition);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_VisitsBothDeferredLinePlacementBranchesWithStableDiagnostics()
+    {
+        const string style = "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":["
+            + "{\"id\":\"line\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"A\"],\"symbol-placement\":\"line\"}},"
+            + "{\"id\":\"point\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"A\"],\"symbol-placement\":\"point\"}}]}";
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A", geometry: new MvtLineGeometry(new[]
+        {
+            (IReadOnlyList<TileLocalPoint>)new[] { new TileLocalPoint(0, 0), new TileLocalPoint(10, 10) },
+        }));
+        var branches = new List<bool>();
+        var planner = new PointLabelCandidatePlanner(runtime, new PointLabelCandidatePlannerTestHooks
+        {
+            DeferredBranchEvaluated = (_, isPoint) => branches.Add(isPoint),
+        });
+        var visible = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
+        Assert.Empty(planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Equal(new[] { false, true }, branches);
+        var entries = runtime.Collector.GetSnapshot()
+            .Where(entry => entry.Diagnostic.Message == "LineString symbol placement is deferred to S8")
+            .ToArray();
+        Assert.Equal(2, entries.Length);
+        Assert.All(entries, entry =>
+        {
+            Assert.Equal(StyleErrorCode.Unsupported, entry.Diagnostic.Code);
+            Assert.Equal(RecoveryScope.Feature, entry.Diagnostic.Scope);
+            Assert.Equal(DiagnosticDisposition.SkipLabel, entry.Diagnostic.Disposition);
+            Assert.Equal(1, entry.OccurrenceCount);
+        });
+    }
+
+    [Fact]
+    public async Task PrepareFrame_ViewportYUsesNegativeCollisionSortAndPositiveDrawOrder()
+    {
+        var style = StyleJson("A", "", extraLayout: "\"symbol-z-order\":\"viewport-y\",\"text-allow-overlap\":true");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A", anchor: new TileLocalPoint(2048, 2048));
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0)));
+
+        var candidate = Assert.Single(result.Candidates);
+        Assert.Equal(PointLabelOrderMode.ViewportY, candidate.Layout.OrderMode);
+        Assert.Equal(-candidate.Candidate.ScreenAnchor.Y, candidate.Candidate.SortKey);
+        Assert.Equal(candidate.Candidate.ScreenAnchor.Y, candidate.Layout.ViewportYDrawOrder);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_ResolverLetsTheLowerScreenCandidateWinCollision()
+    {
+        await using var runtime = CreateRuntime("A");
+        using var prepared = PreparePoints(runtime,
+            new TileLocalPoint(2048, 2048),
+            new TileLocalPoint(2048, 2050));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var candidates = planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates;
+
+        Assert.Equal(2, candidates.Count);
+        Assert.True(candidates[0].Candidate.CollisionBounds.Intersects(candidates[1].Candidate.CollisionBounds));
+        var resolved = LabelCandidateResolver.Resolve(
+            candidates.Select(candidate => candidate.Candidate).ToArray(),
+            new LabelCollisionIndex());
+
+        var winner = Assert.Single(resolved).Candidate;
+        var expected = candidates.MaxBy(candidate => candidate.Candidate.ScreenAnchor.Y)!.Candidate;
+        Assert.Equal(expected.GroupId, winner.GroupId);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_AllowOverlapKeepsBothAndExposesPositiveDrawOrder()
+    {
+        var style = StyleJson(
+            "A",
+            "",
+            extraLayout: "\"symbol-z-order\":\"viewport-y\",\"text-allow-overlap\":true");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = PreparePoints(runtime,
+            new TileLocalPoint(2048, 2048),
+            new TileLocalPoint(2048, 2050));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var candidates = planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates;
+
+        var resolved = LabelCandidateResolver.Resolve(
+            candidates.Select(candidate => candidate.Candidate).ToArray(),
+            new LabelCollisionIndex());
+        Assert.Equal(2, resolved.Count);
+        Assert.All(candidates, candidate =>
+        {
+            Assert.Equal(PointLabelOrderMode.ViewportY, candidate.Layout.OrderMode);
+            Assert.Equal(candidate.Candidate.ScreenAnchor.Y, candidate.Layout.ViewportYDrawOrder);
+        });
+
+        var drawOrder = candidates
+            .OrderBy(candidate => candidate.Layout.ViewportYDrawOrder)
+            .Select(candidate => candidate.Layout.ViewportYDrawOrder!.Value)
+            .ToArray();
+        Assert.True(drawOrder[0] < drawOrder[1]);
+    }
+
+    [Theory]
+    [InlineData("source", false, false, "Source")]
+    [InlineData("source", true, false, "ExplicitSortKey")]
+    [InlineData("auto", false, true, "ViewportY")]
+    [InlineData("auto", false, false, "Source")]
+    [InlineData("auto", true, false, "ExplicitSortKey")]
+    [InlineData("viewport-y", true, true, "ViewportY")]
+    [InlineData("viewport-y", true, false, "Source")]
+    public async Task PrepareFrame_ResolvesEverySymbolZOrderDecisionRow(
+        string zOrder,
+        bool explicitSortKey,
+        bool viewportCondition,
+        string expectedMode)
+    {
+        var properties = viewportCondition
+            ? "\"text-allow-overlap\":true"
+            : "\"text-ignore-placement\":true,\"icon-ignore-placement\":true";
+        var sort = explicitSortKey ? ",\"symbol-sort-key\":4" : string.Empty;
+        var style = StyleJson("A", "", extraLayout: $"\"symbol-z-order\":\"{zOrder}\"{sort},{properties}");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A");
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Equal(Enum.Parse<PointLabelOrderMode>(expectedMode), candidate.Layout.OrderMode);
+        Assert.Equal(LabelRole.Text, candidate.Candidate.Role);
+        Assert.Equal(0, candidate.Candidate.VariantId);
+        Assert.Equal(0, candidate.Candidate.LayerIndex);
+        Assert.Equal(new StableSourceLayerIdentity("src", "label"), candidate.Candidate.StableGroupOrderKey.SourceLayerIdentity);
+        if (expectedMode == nameof(PointLabelOrderMode.ViewportY))
+        {
+            Assert.Equal(-candidate.Candidate.ScreenAnchor.Y, candidate.Candidate.SortKey);
+            Assert.Equal(candidate.Candidate.ScreenAnchor.Y, candidate.Layout.ViewportYDrawOrder);
+        }
+        else if (expectedMode == nameof(PointLabelOrderMode.ExplicitSortKey))
+        {
+            Assert.Equal(4, candidate.Candidate.SortKey);
+            Assert.Null(candidate.Layout.ViewportYDrawOrder);
+        }
+        else
+        {
+            Assert.Null(candidate.Candidate.SortKey);
+            Assert.Null(candidate.Layout.ViewportYDrawOrder);
+        }
+    }
+
+    [Fact]
+    public async Task PrepareFrame_PreservesCandidateIdentityFlagsSortAndPaintMetadata()
+    {
+        var style = StyleJson(
+            "A",
+            "",
+            extraLayout: "\"symbol-sort-key\":7,\"symbol-z-order\":\"source\",\"text-optional\":true,\"text-allow-overlap\":true,\"text-ignore-placement\":true",
+            paintJson: "{\"text-color\":\"#12345678\",\"text-opacity\":0.25,\"text-halo-color\":\"#90abcdef\",\"text-halo-width\":2,\"text-halo-blur\":3,\"icon-opacity\":0.5}");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A");
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+
+        Assert.Equal("src", candidate.Layout.LabelIdentity.SourceId);
+        Assert.Equal("label", candidate.Layout.LabelIdentity.StyleLayerId);
+        Assert.Equal(prepared.Tile, candidate.Layout.LabelIdentity.Tile);
+        Assert.Equal(new TilePlacement(prepared.Tile, 0), candidate.Layout.Placement);
+        Assert.Equal(candidate.Candidate.GroupId, candidate.Layout.GroupId);
+        Assert.Equal(0, candidate.Candidate.LayerIndex);
+        Assert.Equal(7, candidate.Candidate.SortKey);
+        Assert.True(candidate.Candidate.Optional);
+        Assert.True(candidate.Candidate.AllowOverlap);
+        Assert.True(candidate.Candidate.IgnorePlacement);
+        Assert.Equal(PointLabelOrderMode.ExplicitSortKey, candidate.Layout.OrderMode);
+        Assert.Null(candidate.Layout.ViewportYDrawOrder);
+        Assert.Equal((byte)0x12, candidate.Layout.Color.R);
+        Assert.Equal((byte)0x34, candidate.Layout.Color.G);
+        Assert.Equal((byte)0x56, candidate.Layout.Color.B);
+        Assert.Equal((byte)0x78, candidate.Layout.Color.A);
+        Assert.Equal(0.25, candidate.Layout.Opacity);
+        Assert.Equal((byte)0x90, candidate.Layout.HaloColor.R);
+        Assert.Equal((byte)0xab, candidate.Layout.HaloColor.G);
+        Assert.Equal((byte)0xcd, candidate.Layout.HaloColor.B);
+        Assert.Equal((byte)0xef, candidate.Layout.HaloColor.A);
+        Assert.Equal(2, candidate.Layout.HaloWidth);
+        Assert.Equal(3, candidate.Layout.HaloBlur);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_IconOnlyIsDeferredAndTextIconKeepsTextOnly()
+    {
+        await using var runtime = CreateRuntimeFromStyle(StyleJson("", "marker"));
+        using var prepared = Prepare(runtime, "");
+        var visible = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
+        var planner = new PointLabelCandidatePlanner(runtime);
+        Assert.Empty(planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Empty(planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0))).Candidates);
+        var icon = Assert.Single(runtime.Collector.GetSnapshot(), entry =>
+            entry.Diagnostic.JsonPath.EndsWith("layout.icon-image", StringComparison.Ordinal));
+        Assert.Equal(StyleErrorCode.Unsupported, icon.Diagnostic.Code);
+        Assert.Equal(DiagnosticDisposition.SkipLabel, icon.Diagnostic.Disposition);
+        Assert.Equal(RecoveryScope.Feature, icon.Diagnostic.Scope);
+        Assert.Equal("Icon placement is deferred to S7", icon.Diagnostic.Message);
+        Assert.Equal(1, icon.OccurrenceCount);
+
+        await runtime.DisposeAsync();
+        await using var mixedRuntime = CreateRuntimeFromStyle(StyleJson("A", "marker"));
+        using var mixed = Prepare(mixedRuntime, "A");
+        var mixedCandidate = Assert.Single(new PointLabelCandidatePlanner(mixedRuntime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(mixed, new TilePlacement(mixed.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Equal("A", mixedCandidate.Layout.Text);
+        Assert.Equal(LabelRole.Text, mixedCandidate.Candidate.Role);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_CameraIconIsEvaluatedAtFrameZoomAndCapabilityIsSticky()
+    {
+        var style = StyleJson("A", "").Replace(
+            "\"icon-image\":\"\"",
+            "\"icon-image\":{\"stops\":[[0,\"marker\"],[10,\"marker-zoom\"]]}",
+            StringComparison.Ordinal);
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A");
+        var item = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
+        var planner = new PointLabelCandidatePlanner(runtime);
+        Assert.Single(planner.PrepareFrame(item, Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Single(planner.PrepareFrame(item, Viewport(10, new WorldXY(0, 0))).Candidates);
+        var icon = Assert.Single(runtime.Collector.GetSnapshot(), entry =>
+            entry.Diagnostic.JsonPath.EndsWith("layout.icon-image", StringComparison.Ordinal));
+        Assert.Equal(1, icon.OccurrenceCount);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_AvoidEdgesUsesTileLocalInverseAndNonDefaultExtent()
+    {
+        const uint extent = 1024;
+        var style = StyleJson("A", "", extraLayout: "\"symbol-avoid-edges\":true");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var interior = Prepare(runtime, "A", anchor: new TileLocalPoint(extent / 2.0, extent / 2.0), extent: extent);
+        var interiorPlacement = new TilePlacement(interior.Tile, 0);
+        var interiorCenter = TileGrid.TileLocalToWorld(
+            new TileLocalPoint(extent / 2.0, extent / 2.0),
+            new TileGeometryContext(interiorPlacement, extent));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        Assert.Single(planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(interior, interiorPlacement) },
+            Viewport(0, interiorCenter)).Candidates);
+
+        using var edge = Prepare(runtime, "A", anchor: new TileLocalPoint(0, 0), extent: extent,
+            tile: new TileId(1, 0, 0));
+        var edgePlacement = new TilePlacement(edge.Tile, 0);
+        var edgeCenter = TileGrid.TileLocalToWorld(
+            new TileLocalPoint(0, 0), new TileGeometryContext(edgePlacement, extent));
+        Assert.Empty(planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(edge, edgePlacement) },
+            Viewport(0, edgeCenter)).Candidates);
+    }
+
+    [Theory]
+    [InlineData(false, "viewport", 0.0, 4096u)]
+    [InlineData(true, "viewport", 17.0, 1024u)]
+    [InlineData(true, "map", 23.0, 1024u)]
+    public async Task PrepareFrame_AvoidEdgesCombinesBearingRotationOffsetAndExtent(
+        bool avoidEdges,
+        string rotationAlignment,
+        double bearing,
+        uint extent)
+    {
+        var style = StyleJson(
+            "A",
+            "",
+            extraLayout: $"\"symbol-avoid-edges\":{avoidEdges.ToString().ToLowerInvariant()},\"text-rotation-alignment\":\"{rotationAlignment}\",\"text-rotate\":31,\"text-offset\":[-0.25,-0.25],\"text-padding\":2");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var interior = Prepare(runtime, "A",
+            anchor: new TileLocalPoint(extent / 2.0, extent / 2.0), extent: extent);
+        var interiorPlacement = new TilePlacement(interior.Tile, 0);
+        var interiorCenter = TileGrid.TileLocalToWorld(
+            new TileLocalPoint(extent / 2.0, extent / 2.0),
+            new TileGeometryContext(interiorPlacement, extent));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        Assert.Single(planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(interior, interiorPlacement) },
+            Viewport(0, interiorCenter, bearing)).Candidates);
+
+        using var edge = Prepare(runtime, "A", anchor: new TileLocalPoint(0, 0), extent: extent,
+            tile: new TileId(1, 0, 0));
+        var edgePlacement = new TilePlacement(edge.Tile, 0);
+        var edgeCenter = TileGrid.TileLocalToWorld(
+            new TileLocalPoint(0, 0), new TileGeometryContext(edgePlacement, extent));
+        var edgeCandidates = planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(edge, edgePlacement) },
+            Viewport(0, edgeCenter, bearing)).Candidates;
+        if (avoidEdges)
+        {
+            Assert.Empty(edgeCandidates);
+        }
+        else
+        {
+            Assert.Single(edgeCandidates);
+        }
+    }
+
+    [Fact]
+    public async Task PrepareFrame_AvoidEdgesRotationThresholdUsesAllRotatedCorners()
+    {
+        const uint extent = 1024;
+        const double edgeX = 16;
+        const double edgeY = 512;
+        var anchor = new TileLocalPoint(edgeX, edgeY);
+        var style = StyleJson(
+            "A",
+            "",
+            extraLayout: "\"symbol-avoid-edges\":true,\"text-rotation-alignment\":\"viewport\",\"text-rotate\":0");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A", anchor: anchor, extent: extent);
+        var placement = new TilePlacement(prepared.Tile, 0);
+        var center = TileGrid.TileLocalToWorld(anchor, new TileGeometryContext(placement, extent));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        Assert.Single(planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, placement) },
+            Viewport(0, center, bearing: 0)).Candidates);
+
+        var rotatedStyle = StyleJson(
+            "A",
+            "",
+            extraLayout: "\"symbol-avoid-edges\":true,\"text-rotation-alignment\":\"viewport\",\"text-rotate\":30");
+        await using var rotatedRuntime = CreateRuntimeFromStyle(rotatedStyle);
+        using var rotated = Prepare(rotatedRuntime, "A", anchor: anchor, extent: extent);
+        var rotatedPlacement = new TilePlacement(rotated.Tile, 0);
+        var rotatedCenter = TileGrid.TileLocalToWorld(anchor, new TileGeometryContext(rotatedPlacement, extent));
+        Assert.Empty(new PointLabelCandidatePlanner(rotatedRuntime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(rotated, rotatedPlacement) },
+            Viewport(0, rotatedCenter, bearing: 0)).Candidates);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_AvoidEdgesMapBearingThresholdUsesBearingInRotation()
+    {
+        const uint extent = 1024;
+        var anchor = new TileLocalPoint(16, 512);
+        var style = StyleJson(
+            "A",
+            "",
+            extraLayout: "\"symbol-avoid-edges\":true,\"text-rotation-alignment\":\"map\",\"text-rotate\":0");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A", anchor: anchor, extent: extent);
+        var placement = new TilePlacement(prepared.Tile, 0);
+        var center = TileGrid.TileLocalToWorld(anchor, new TileGeometryContext(placement, extent));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        Assert.Single(planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, placement) },
+            Viewport(0, center, bearing: 0)).Candidates);
+        Assert.Empty(planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, placement) },
+            Viewport(0, center, bearing: 30)).Candidates);
+
+        var observableStyle = StyleJson(
+            "A",
+            "",
+            extraLayout: "\"text-rotation-alignment\":\"map\",\"text-rotate\":0");
+        await using var observableRuntime = CreateRuntimeFromStyle(observableStyle);
+        using var observable = Prepare(observableRuntime, "A", anchor: new TileLocalPoint(512, 512), extent: extent);
+        var observablePlacement = new TilePlacement(observable.Tile, 0);
+        var observableCenter = TileGrid.TileLocalToWorld(
+            new TileLocalPoint(512, 512), new TileGeometryContext(observablePlacement, extent));
+        var observableCandidate = Assert.Single(new PointLabelCandidatePlanner(observableRuntime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(observable, observablePlacement) },
+            Viewport(0, observableCenter, bearing: 30)).Candidates);
+        Assert.Equal(-30, observableCandidate.Layout.RotationDegreesScreen, precision: 10);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_AvoidEdgesOffsetThresholdUsesOffsetWithoutChangingGeometry()
+    {
+        const uint extent = 1024;
+        var anchor = new TileLocalPoint(16, 512);
+        var noOffsetStyle = StyleJson(
+            "A",
+            "",
+            extraLayout: "\"symbol-avoid-edges\":true,\"text-offset\":[0,0]");
+        await using var noOffsetRuntime = CreateRuntimeFromStyle(noOffsetStyle);
+        using var noOffset = Prepare(noOffsetRuntime, "A", anchor: anchor, extent: extent);
+        var noOffsetPlacement = new TilePlacement(noOffset.Tile, 0);
+        var noOffsetCenter = TileGrid.TileLocalToWorld(anchor,
+            new TileGeometryContext(noOffsetPlacement, extent));
+        Assert.Single(new PointLabelCandidatePlanner(noOffsetRuntime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(noOffset, noOffsetPlacement) },
+            Viewport(0, noOffsetCenter)).Candidates);
+
+        var offsetStyle = StyleJson(
+            "A",
+            "",
+            extraLayout: "\"symbol-avoid-edges\":true,\"text-offset\":[-0.5,0]");
+        await using var offsetRuntime = CreateRuntimeFromStyle(offsetStyle);
+        using var offset = Prepare(offsetRuntime, "A", anchor: anchor, extent: extent);
+        var offsetPlacement = new TilePlacement(offset.Tile, 0);
+        var offsetCenter = TileGrid.TileLocalToWorld(anchor,
+            new TileGeometryContext(offsetPlacement, extent));
+        Assert.Empty(new PointLabelCandidatePlanner(offsetRuntime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(offset, offsetPlacement) },
+            Viewport(0, offsetCenter)).Candidates);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_AvoidEdgesThresholdUsesThePreparedExtent()
+    {
+        const uint extent = 1024;
+        var anchor = new TileLocalPoint(16, 512);
+        var style = StyleJson("A", "", extraLayout: "\"symbol-avoid-edges\":true");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A", anchor: anchor, extent: extent);
+        var placement = new TilePlacement(prepared.Tile, 0);
+        var center = TileGrid.TileLocalToWorld(anchor, new TileGeometryContext(placement, extent));
+
+        Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, placement) },
+            Viewport(0, center)).Candidates);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_IsPermutationInvariantAndSnapshotsLayoutCollections()
+    {
+        var sharedGlyph = new GlyphRecord(65, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, 8);
+        await using var runtime = CreateRuntime("A", _ => sharedGlyph);
+        using var first = Prepare(runtime, "A", tile: new TileId(1, 0, 0));
+        using var second = Prepare(runtime, "A", tile: new TileId(1, 1, 0));
+        var firstItem = new VisiblePreparedSymbolTile(first, new TilePlacement(first.Tile, 0));
+        var secondItem = new VisiblePreparedSymbolTile(second, new TilePlacement(second.Tile, 0));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var ordered = planner.PrepareFrame(new[] { secondItem, firstItem }, Viewport(0, new WorldXY(0, 0)));
+        var reversed = planner.PrepareFrame(new[] { firstItem, secondItem }, Viewport(0, new WorldXY(0, 0)));
+        Assert.Equal(
+            ordered.Candidates.Select(candidate => candidate.Candidate.GroupId),
+            reversed.Candidates.Select(candidate => candidate.Candidate.GroupId));
+        Assert.All(ordered.Candidates, candidate =>
+        {
+            Assert.Same(sharedGlyph, Assert.Single(candidate.Layout.Glyphs).Glyph);
+            var glyphs = Assert.IsAssignableFrom<IList<PositionedGlyph>>(candidate.Layout.Glyphs);
+            Assert.Throws<NotSupportedException>(() => glyphs.Add(Assert.Single(candidate.Layout.Glyphs)));
+        });
+    }
+
+    [Fact]
+    public async Task PrepareFrame_CapabilityLedgerIsBoundedAndClearedOnDispose()
+    {
+        var style = StyleJson("A", "", extraLayout: "\"symbol-placement\":\"line\"");
+        await using var runtime = CreateRuntimeFromStyle(style);
+        var line = new MvtLineGeometry(new[]
+        {
+            (IReadOnlyList<TileLocalPoint>)new[] { new TileLocalPoint(0, 0), new TileLocalPoint(10, 10) },
+        });
+        var secondLine = new MvtLineGeometry(new[]
+        {
+            (IReadOnlyList<TileLocalPoint>)new[] { new TileLocalPoint(20, 20), new TileLocalPoint(30, 30) },
+        });
+        using var prepared = runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            new DecodedVectorTile(new[]
+            {
+                new DecodedLayer("roads", 2, 4096, new[]
+                {
+                    new DecodedFeature(null, line, new Dictionary<string, MvtValue>()),
+                    new DecodedFeature(null, secondLine, new Dictionary<string, MvtValue>()),
+                }),
+            }),
+            new TileContentRevision(1));
+        var placement = new TilePlacement(prepared.Tile, 0);
+        var planner = new PointLabelCandidatePlanner(runtime);
+        planner.PrepareFrame(new[] { new VisiblePreparedSymbolTile(prepared, placement) }, Viewport(0, new WorldXY(0, 0)));
+        Assert.Equal(2, prepared.CapabilityLedgerCount);
+        var diagnostic = Assert.Single(runtime.Collector.GetSnapshot());
+        Assert.Equal(2, diagnostic.OccurrenceCount);
+        Assert.True(prepared.CapabilityLedgerCount <= (prepared.Labels.Count + prepared.DeferredSymbols.Count) * 2);
+        prepared.Dispose();
+        Assert.Equal(0, prepared.CapabilityLedgerCount);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_FixtureGateCoversAllSymbolZOrderAndRuntimeCandidates()
+    {
+        var path = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
+        if (string.IsNullOrWhiteSpace(path)) return;
+        Assert.True(File.Exists(path));
+
+        using var document = JsonDocument.Parse(File.ReadAllBytes(path));
+        var symbolLayers = document.RootElement.GetProperty("layers")
+            .EnumerateArray()
+            .Where(layer => layer.TryGetProperty("type", out var type)
+                && type.GetString() == "symbol")
+            .ToArray();
+        Assert.Equal(45, symbolLayers.Length);
+        Assert.Equal(45, symbolLayers.Count(layer =>
+            !layer.GetProperty("layout").TryGetProperty("symbol-z-order", out _)));
+        Assert.Equal(0, symbolLayers.Count(layer =>
+            layer.GetProperty("layout").TryGetProperty("symbol-sort-key", out _)));
+        Assert.Equal(2, symbolLayers.Count(layer =>
+            layer.GetProperty("layout").TryGetProperty("text-allow-overlap", out var text)
+                && text.ValueKind == JsonValueKind.True
+            || layer.GetProperty("layout").TryGetProperty("icon-allow-overlap", out var icon)
+                && icon.ValueKind == JsonValueKind.True));
+        Assert.Equal(43, symbolLayers.Count(layer =>
+            !(layer.GetProperty("layout").TryGetProperty("text-allow-overlap", out var text)
+                && text.ValueKind == JsonValueKind.True)
+            && !(layer.GetProperty("layout").TryGetProperty("icon-allow-overlap", out var icon)
+                && icon.ValueKind == JsonValueKind.True)));
+
+        await using var runtime = CreateRuntimeFromContext(
+            StyleDocumentContext.Load(File.ReadAllBytes(path), new StyleBaseLocation("fixture")));
+        var evaluateSymbol = typeof(CompiledLayer).GetMethod(
+            "EvaluateSymbol",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("CompiledLayer.EvaluateSymbol seam is missing.");
+        var typedFlags = runtime.Style.Layers
+            .Where(layer => layer.Type == StyleLayerType.Symbol)
+            .Select(layer =>
+            {
+                var evaluated = evaluateSymbol.Invoke(
+                    layer,
+                    new object[] { new StyleEvaluationContext(10, null) })
+                    ?? throw new InvalidOperationException("EvaluateSymbol returned null.");
+                var evaluatedType = evaluated.GetType();
+                return new
+                {
+                    layer.Id,
+                    TextAllowOverlap = (bool)evaluatedType.GetProperty(
+                        "TextAllowOverlap", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .GetValue(evaluated)!,
+                    TextIgnorePlacement = (bool)evaluatedType.GetProperty(
+                        "TextIgnorePlacement", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .GetValue(evaluated)!,
+                    IconAllowOverlap = (bool)evaluatedType.GetProperty(
+                        "IconAllowOverlap", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .GetValue(evaluated)!,
+                    IconIgnorePlacement = (bool)evaluatedType.GetProperty(
+                        "IconIgnorePlacement", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .GetValue(evaluated)!,
+                };
+            })
+            .ToArray();
+        Assert.Equal(45, typedFlags.Length);
+        Assert.All(typedFlags, flags => Assert.True(
+            flags.TextAllowOverlap
+                || flags.IconAllowOverlap
+                || !flags.TextIgnorePlacement
+                || !flags.IconIgnorePlacement,
+            $"{flags.Id} must participate in viewport-y ordering."));
+        Assert.Equal(43, typedFlags.Count(flags =>
+            !flags.TextAllowOverlap
+            && !flags.IconAllowOverlap
+            && (!flags.TextIgnorePlacement || !flags.IconIgnorePlacement)));
+        Assert.Equal(43, typedFlags.Count(flags =>
+            !flags.TextAllowOverlap
+            && !flags.IconAllowOverlap
+            && !flags.TextIgnorePlacement));
+        Assert.Equal(43, typedFlags.Count(flags =>
+            !flags.TextAllowOverlap
+            && !flags.IconAllowOverlap
+            && !flags.IconIgnorePlacement));
+
+        var pointFeature = new DecodedFeature(
+            null,
+            new MvtPointGeometry(new[] { new TileLocalPoint(2048, 2048) }),
+            new Dictionary<string, MvtValue>
+            {
+                ["name"] = MvtValue.FromString("Fixture name"),
+            });
+        using var pointPrepared = runtime.PrepareTile(
+            "openmaptiles",
+            new TileId(0, 0, 0),
+            new DecodedVectorTile(new[]
+            {
+                new DecodedLayer("water_name", 2, 4096, new[] { pointFeature }),
+            }),
+            new TileContentRevision(1));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var pointCandidates = planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(pointPrepared, new TilePlacement(pointPrepared.Tile, 0)) },
+            Viewport(10, new WorldXY(0, 0))).Candidates;
+        Assert.NotEmpty(pointCandidates);
+        Assert.Contains(pointCandidates, candidate => candidate.Layout.Text == "Fixture name");
+        Assert.All(pointCandidates, candidate => Assert.Equal(PointLabelOrderMode.ViewportY, candidate.Layout.OrderMode));
+
+        var lineGeometry = new MvtLineGeometry(new[]
+        {
+            (IReadOnlyList<TileLocalPoint>)new[] { new TileLocalPoint(100, 100), new TileLocalPoint(200, 200) },
+        });
+        var lineFeatures = new[]
+        {
+            new DecodedFeature(null, lineGeometry, new Dictionary<string, MvtValue>
+            {
+                ["ref"] = MvtValue.FromString("12"),
+                ["ref_length"] = MvtValue.FromDouble(2),
+                ["network"] = MvtValue.FromString("local"),
+            }),
+            new DecodedFeature(null, lineGeometry, new Dictionary<string, MvtValue>
+            {
+                ["ref"] = MvtValue.FromString("34"),
+                ["ref_length"] = MvtValue.FromDouble(2),
+                ["network"] = MvtValue.FromString("local"),
+            }),
+        };
+        using var linePrepared = runtime.PrepareTile(
+            "openmaptiles",
+            new TileId(1, 0, 1),
+            new DecodedVectorTile(new[]
+            {
+                new DecodedLayer("transportation_name", 2, 4096, lineFeatures),
+            }),
+            new TileContentRevision(1));
+        Assert.True(linePrepared.DeferredSymbols.Count >= 2);
+        var linePlacement = new TilePlacement(linePrepared.Tile, 0);
+        var first = planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(linePrepared, linePlacement) },
+            Viewport(10, new WorldXY(0, 0)));
+        var before = runtime.Collector.GetSnapshot()
+            .Where(entry => entry.Diagnostic.Message == "LineString symbol placement is deferred to S8")
+            .ToArray();
+        var second = planner.PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(linePrepared, linePlacement) },
+            Viewport(10, new WorldXY(0, 0)));
+        var after = runtime.Collector.GetSnapshot()
+            .Where(entry => entry.Diagnostic.Message == "LineString symbol placement is deferred to S8")
+            .ToArray();
+
+        Assert.Empty(first.Candidates);
+        Assert.Empty(second.Candidates);
+        Assert.NotEmpty(before);
+        Assert.Equal(before.Sum(entry => entry.OccurrenceCount), after.Sum(entry => entry.OccurrenceCount));
+        Assert.Equal(linePrepared.CapabilityLedgerCount, after.Sum(entry => entry.OccurrenceCount));
+        Assert.True(linePrepared.CapabilityLedgerCount <=
+            (linePrepared.Labels.Count + linePrepared.DeferredSymbols.Count) * 2);
+        Assert.All(after, entry =>
+        {
+            Assert.Equal(StyleErrorCode.Unsupported, entry.Diagnostic.Code);
+            Assert.Equal(RecoveryScope.Feature, entry.Diagnostic.Scope);
+            Assert.Equal(DiagnosticDisposition.SkipLabel, entry.Diagnostic.Disposition);
+            Assert.Null(entry.AssetRequest);
+            Assert.Contains(".layout.symbol-placement", entry.Diagnostic.JsonPath, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
+    public async Task PrepareFrame_DisposedPreparedIsFrameSafeAndForeignOrDuplicateIsRejected()
+    {
+        await using var runtime = CreateRuntime("A");
+        using var prepared = Prepare(runtime, "A");
+        prepared.Dispose();
+        var placement = new TilePlacement(prepared.Tile, 0);
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, placement) },
+            Viewport(0, new WorldXY(0, 0)));
+        Assert.Empty(result.Candidates);
+
+        using var live = Prepare(runtime, "A");
+        var visible = new[] { new VisiblePreparedSymbolTile(live, placement) };
+        Assert.Throws<ArgumentException>(() => new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            visible.Append(visible[0]).ToArray(), Viewport(0, new WorldXY(0, 0))));
+
+        Assert.Throws<ArgumentException>(() => new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(live, new TilePlacement(new TileId(1, 0, 0), 0)) },
+            Viewport(0, new WorldXY(0, 0))));
+
+        await using var otherRuntime = CreateRuntime("A");
+        using var foreign = Prepare(otherRuntime, "A");
+        Assert.Throws<ArgumentException>(() => new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(foreign, new TilePlacement(foreign.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))));
+    }
+
+    [Fact]
+    public async Task PrepareFrame_DisposalBarrierDropsOnlyTheDisposedPreparedOwner()
+    {
+        await using var runtime = CreateRuntime("A");
+        using var first = Prepare(runtime, "A", tile: new TileId(1, 0, 0));
+        using var second = Prepare(runtime, "A", tile: new TileId(1, 1, 0));
+        var firstItem = new VisiblePreparedSymbolTile(first, new TilePlacement(first.Tile, 0));
+        var secondItem = new VisiblePreparedSymbolTile(second, new TilePlacement(second.Tile, 0));
+        var planner = new PointLabelCandidatePlanner(runtime, new PointLabelCandidatePlannerTestHooks
+        {
+            BeforePreparedCandidateCommit = prepared =>
+            {
+                if (ReferenceEquals(prepared, first)) first.Dispose();
+            },
+        });
+        var result = planner.PrepareFrame(new[] { firstItem, secondItem }, Viewport(0, new WorldXY(0, 0)));
+        var candidate = Assert.Single(result.Candidates);
+        Assert.Equal(second.Tile, candidate.Candidate.StableGroupOrderKey.TilePlacement.Tile);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_GroupIdUsesUtf8LengthPrefixesForOpaqueIdentity()
+    {
+        var style = StyleJson("A", "").Replace("\"id\":\"label\"", "\"id\":\"a:b日本\"", StringComparison.Ordinal);
+        await using var runtime = CreateRuntimeFromStyle(style);
+        using var prepared = Prepare(runtime, "A");
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        var byteLength = Encoding.UTF8.GetByteCount("a:b日本").ToString(System.Globalization.CultureInfo.InvariantCulture);
+        Assert.StartsWith("15;", candidate.Candidate.GroupId, StringComparison.Ordinal);
+        Assert.Contains($"{byteLength}:a:b日本", candidate.Candidate.GroupId, StringComparison.Ordinal);
+        Assert.Equal(LabelRole.Text, candidate.Candidate.Role);
+        Assert.Equal(0, candidate.Candidate.VariantId);
+        Assert.Equal(0, candidate.Candidate.LayerIndex);
+    }
+
+    private static SymbolPreparationRuntime CreateRuntime(
+        string text,
+        Func<int, GlyphRecord?>? glyphFactory = null)
+    {
+        var style = StyleJson(text, "");
+        return CreateRuntimeFromStyle(style, glyphFactory);
+    }
+
+    private static SymbolPreparationRuntime CreateRuntimeFromStyle(
+        string styleJson,
+        Func<int, GlyphRecord?>? glyphFactory = null,
+        Func<IReadOnlyList<string>, int, GlyphEnsureResult>? ensure = null)
+    {
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(styleJson), new StyleBaseLocation("base"));
+        return CreateRuntimeFromContext(context, glyphFactory, ensure);
+    }
+
+    private static SymbolPreparationRuntime CreateRuntimeFromContext(
+        StyleDocumentContext context,
+        Func<int, GlyphRecord?>? glyphFactory = null,
+        Func<IReadOnlyList<string>, int, GlyphEnsureResult>? ensure = null)
+    {
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = ensure ?? ((_, _) => GlyphEnsureResult.Accepted),
+            TryGetGlyph = (_, codePoint) => glyphFactory is null
+                ? new GlyphRecord(
+                    (uint)codePoint,
+                    ReadOnlyMemory<byte>.Empty,
+                    8,
+                    12,
+                    8,
+                    12,
+                    0,
+                    10,
+                    8)
+                : glyphFactory(codePoint),
+        };
+        var runtime = new SymbolPreparationRuntime(
+            context,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            testHooks: hooks);
+        return runtime;
+    }
+
+    private static PreparedSymbolTileData PreparePoints(
+        SymbolPreparationRuntime runtime,
+        params TileLocalPoint[] anchors)
+    {
+        var features = anchors
+            .Select(anchor => new DecodedFeature(
+                null,
+                new MvtPointGeometry(new[] { anchor }),
+                new Dictionary<string, MvtValue>()))
+            .ToArray();
+        return runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            new DecodedVectorTile(new[]
+            {
+                new DecodedLayer("roads", 2, 4096, features),
+            }),
+            new TileContentRevision(1));
+    }
+
+    private static PreparedSymbolTileData Prepare(
+        SymbolPreparationRuntime runtime,
+        string text,
+        IReadOnlyDictionary<string, MvtValue>? properties = null,
+        MvtGeometry? geometry = null,
+        TileLocalPoint? anchor = null,
+        TileId? tile = null,
+        TileContentRevision? contentRevision = null,
+        uint extent = 4096)
+    {
+        var feature = new DecodedFeature(
+            null,
+            geometry ?? new MvtPointGeometry(new[] { anchor ?? new TileLocalPoint(2048, 2048) }),
+            properties ?? new Dictionary<string, MvtValue>());
+        return runtime.PrepareTile(
+            "src",
+            tile ?? new TileId(0, 0, 0),
+            new DecodedVectorTile(new[] { new DecodedLayer("roads", 2, extent, new[] { feature }) }),
+            contentRevision ?? new TileContentRevision(1));
+    }
+
+    private static ViewportSnapshot Viewport(double zoom, WorldXY center, double bearing = 0) => new(
+        new CameraState(center, zoom, bearing, Insets.Zero),
+        new ViewportMetrics(new SizeD(512, 512), 1));
+
+    private static string StyleJson(
+        string text,
+            string icon,
+            string extraLayout = "",
+        string? textSizeJson = null,
+        string? textMaxWidthJson = null,
+        string? paintJson = null)
+    {
+        var textJson = JsonSerializer.Serialize(text);
+        var iconJson = JsonSerializer.Serialize(icon);
+        textSizeJson ??= "24";
+        textMaxWidthJson ??= "0";
+        var paint = string.IsNullOrWhiteSpace(paintJson) ? string.Empty : ",\"paint\":" + paintJson;
+        return string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            "{\"id\":\"label\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"layout\":{\"text-field\":", textJson,
+            ",\"text-font\":[\"A\"],\"text-size\":", textSizeJson, ",\"text-line-height\":1,\"text-max-width\":", textMaxWidthJson, ",\"icon-image\":",
+            iconJson,
+            string.IsNullOrEmpty(extraLayout) ? "" : "," + extraLayout,
+            "}", paint, "}]}" );
+    }
+
+    private sealed class ThrowingProperties : IReadOnlyDictionary<string, MvtValue>
+    {
+        private readonly IReadOnlyDictionary<string, MvtValue> _values;
+
+        internal ThrowingProperties(IReadOnlyDictionary<string, MvtValue> values) => _values = values;
+
+        internal bool ThrowOnAccess { get; set; }
+        internal int AccessCount { get; private set; }
+
+        internal void ResetAccessCount() => AccessCount = 0;
+
+        public MvtValue this[string key]
+        {
+            get
+            {
+                Guard();
+                return _values[key];
+            }
+        }
+
+        public IEnumerable<string> Keys => _values.Keys;
+        public IEnumerable<MvtValue> Values => _values.Values;
+        public int Count => _values.Count;
+
+        public bool ContainsKey(string key)
+        {
+            Guard();
+            return _values.ContainsKey(key);
+        }
+
+        public bool TryGetValue(string key, out MvtValue value)
+        {
+            Guard();
+            AccessCount++;
+            return _values.TryGetValue(key, out value);
+        }
+
+        public IEnumerator<KeyValuePair<string, MvtValue>> GetEnumerator() => _values.GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+        private void Guard()
+        {
+            if (ThrowOnAccess) throw new InvalidOperationException("Prepared feature properties were accessed during frame preparation.");
+        }
+    }
+
+    private sealed class NoopResolver : IStyleAssetResolver
+    {
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken) =>
+            ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) =>
+            ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+    }
+}

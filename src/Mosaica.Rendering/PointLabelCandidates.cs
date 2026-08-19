@@ -1,0 +1,960 @@
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
+using Mosaica.Core;
+using Mosaica.Core.Mvt;
+using Mosaica.Style;
+
+namespace Mosaica.Rendering;
+
+/// <summary>Frame capabilities which are deliberately deferred to later stages.</summary>
+internal enum FrameCapability
+{
+    LinePlacementDeferredToS8 = 0,
+    IconDeferredToS7 = 1,
+}
+
+internal enum PointLabelOrderMode
+{
+    Source = 0,
+    ExplicitSortKey,
+    ViewportY,
+}
+
+/// <summary>A prepared tile and one of its visible world-copy placements.</summary>
+internal sealed class VisiblePreparedSymbolTile
+{
+    internal VisiblePreparedSymbolTile(PreparedSymbolTileData prepared, TilePlacement placement)
+    {
+        Prepared = prepared ?? throw new ArgumentNullException(nameof(prepared));
+        Placement = placement;
+    }
+
+    internal PreparedSymbolTileData Prepared { get; }
+    internal TilePlacement Placement { get; }
+}
+
+/// <summary>Immutable result of one point-label frame preparation.</summary>
+internal sealed class PointLabelFrameResult
+{
+    internal PointLabelFrameResult(IReadOnlyList<PointTextCandidate> candidates, int retryAttempts)
+    {
+        ArgumentNullException.ThrowIfNull(candidates);
+        if (retryAttempts < 0) throw new ArgumentOutOfRangeException(nameof(retryAttempts));
+        var snapshot = candidates.ToArray();
+        if (snapshot.Any(static candidate => candidate is null))
+        {
+            throw new ArgumentException("Candidates must not contain null entries.", nameof(candidates));
+        }
+
+        Candidates = Array.AsReadOnly(snapshot);
+        RetryAttempts = retryAttempts;
+    }
+
+    internal IReadOnlyList<PointTextCandidate> Candidates { get; }
+    internal int RetryAttempts { get; }
+}
+
+/// <summary>Text candidate and its immutable backend-neutral layout payload.</summary>
+internal sealed class PointTextCandidate
+{
+    internal PointTextCandidate(FrameLabelCandidate candidate, PointTextLayout layout)
+    {
+        if (!string.Equals(candidate.GroupId, layout?.GroupId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Candidate and layout must share GroupId.", nameof(layout));
+        }
+
+        Candidate = candidate;
+        Layout = layout ?? throw new ArgumentNullException(nameof(layout));
+    }
+
+    internal FrameLabelCandidate Candidate { get; }
+    internal FrameLabelCandidate FrameCandidate => Candidate;
+    internal PointTextLayout Layout { get; }
+}
+
+/// <summary>Immutable first-wave horizontal text layout for one point candidate.</summary>
+internal sealed class PointTextLayout
+{
+    internal PointTextLayout(
+        PreparedLabelIdentity labelIdentity,
+        TilePlacement placement,
+        string groupId,
+        string text,
+        IReadOnlyList<string> fontStack,
+        IReadOnlyList<PositionedGlyph> glyphs,
+        double textSizeLogical,
+        double rotationDegreesScreen,
+        StyleColor color,
+        StyleColor haloColor,
+        double opacity,
+        double haloWidth,
+        double haloBlur,
+        PointLabelOrderMode orderMode,
+        double? viewportYDrawOrder,
+        IReadOnlyList<double>? lineWidths = null,
+        double lineAdvance = 0.0,
+        CollisionBounds? unrotatedBounds = null)
+    {
+        LabelIdentity = labelIdentity;
+        Placement = placement;
+        GroupId = string.IsNullOrWhiteSpace(groupId)
+            ? throw new ArgumentException("GroupId must not be empty.", nameof(groupId))
+            : groupId;
+        Text = text ?? throw new ArgumentNullException(nameof(text));
+        FontStack = Snapshot(fontStack);
+        Glyphs = Snapshot(glyphs);
+        RequireFinite(textSizeLogical, nameof(textSizeLogical));
+        RequireFinite(rotationDegreesScreen, nameof(rotationDegreesScreen));
+        RequireFinite(opacity, nameof(opacity));
+        RequireFinite(haloWidth, nameof(haloWidth));
+        RequireFinite(haloBlur, nameof(haloBlur));
+        RequireFinite(lineAdvance, nameof(lineAdvance));
+        TextSizeLogical = textSizeLogical;
+        RotationDegreesScreen = rotationDegreesScreen;
+        Color = color;
+        HaloColor = haloColor;
+        Opacity = opacity;
+        HaloWidth = haloWidth;
+        HaloBlur = haloBlur;
+        if (!Enum.IsDefined(orderMode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(orderMode), orderMode, "Unknown order mode.");
+        }
+        OrderMode = orderMode;
+        if (viewportYDrawOrder is { } drawOrder && !double.IsFinite(drawOrder))
+        {
+            throw new ArgumentOutOfRangeException(nameof(viewportYDrawOrder));
+        }
+        ViewportYDrawOrder = viewportYDrawOrder;
+        LineWidths = Snapshot(lineWidths ?? Array.Empty<double>());
+        LineAdvance = lineAdvance;
+        UnrotatedBounds = unrotatedBounds;
+    }
+
+    internal PreparedLabelIdentity LabelIdentity { get; }
+    internal TilePlacement Placement { get; }
+    internal string GroupId { get; }
+    internal string Text { get; }
+    internal IReadOnlyList<string> FontStack { get; }
+    internal IReadOnlyList<PositionedGlyph> Glyphs { get; }
+    internal double TextSizeLogical { get; }
+    internal double RotationDegreesScreen { get; }
+    internal StyleColor Color { get; }
+    internal StyleColor HaloColor { get; }
+    internal double Opacity { get; }
+    internal double HaloWidth { get; }
+    internal double HaloBlur { get; }
+    internal PointLabelOrderMode OrderMode { get; }
+    internal double? ViewportYDrawOrder { get; }
+    internal IReadOnlyList<double> LineWidths { get; }
+    internal double LineAdvance { get; }
+    internal CollisionBounds? UnrotatedBounds { get; }
+
+    internal PointTextLayout WithOrder(PointLabelOrderMode orderMode, double? viewportYDrawOrder) => new(
+        LabelIdentity,
+        Placement,
+        GroupId,
+        Text,
+        FontStack,
+        Glyphs,
+        TextSizeLogical,
+        RotationDegreesScreen,
+        Color,
+        HaloColor,
+        Opacity,
+        HaloWidth,
+        HaloBlur,
+        orderMode,
+        viewportYDrawOrder,
+        LineWidths,
+        LineAdvance,
+        UnrotatedBounds);
+
+    private static IReadOnlyList<T> Snapshot<T>(IReadOnlyList<T> values)
+    {
+        ArgumentNullException.ThrowIfNull(values);
+        return Array.AsReadOnly(values.ToArray());
+    }
+
+    private static void RequireFinite(double value, string name)
+    {
+        if (!double.IsFinite(value)) throw new ArgumentOutOfRangeException(name, "Value must be finite.");
+    }
+}
+
+/// <summary>One positioned glyph; the Glyph reference is the S5 ready-cache entry.</summary>
+internal sealed class PositionedGlyph
+{
+    internal PositionedGlyph(int codePoint, GlyphRecord glyph, double baselineX, double baselineY, int lineIndex)
+    {
+        if (codePoint < 0 || codePoint > 0x10FFFF
+            || codePoint is >= 0xD800 and <= 0xDFFF)
+        {
+            throw new ArgumentOutOfRangeException(nameof(codePoint));
+        }
+
+        Glyph = glyph ?? throw new ArgumentNullException(nameof(glyph));
+        if (!double.IsFinite(baselineX) || !double.IsFinite(baselineY))
+        {
+            throw new ArgumentOutOfRangeException(nameof(baselineX));
+        }
+
+        if (lineIndex < 0) throw new ArgumentOutOfRangeException(nameof(lineIndex));
+        CodePoint = codePoint;
+        BaselineX = baselineX;
+        BaselineY = baselineY;
+        LineIndex = lineIndex;
+    }
+
+    internal int CodePoint { get; }
+    internal GlyphRecord Glyph { get; }
+    internal double BaselineX { get; }
+    internal double BaselineY { get; }
+    internal int LineIndex { get; }
+}
+
+/// <summary>Optional deterministic seams used by the acceptance tests.</summary>
+internal sealed class PointLabelCandidatePlannerTestHooks
+{
+    internal Action? BeforeRetry { get; init; }
+    internal Action<PreparedSymbolTileData>? BeforePreparedCandidateCommit { get; init; }
+    internal Action<PreparedLabelData>? BeforeCandidateCommit { get; init; }
+    internal Action<PreparedDeferredSymbolData>? DeferredPlacementEvaluated { get; init; }
+    internal Action<PreparedDeferredSymbolData, bool>? DeferredBranchEvaluated { get; init; }
+}
+
+/// <summary>Builds backend-neutral point text candidates from ready glyphs.</summary>
+internal sealed class PointLabelCandidatePlanner
+{
+    private readonly SymbolPreparationRuntime _runtime;
+    private readonly PointLabelCandidatePlannerTestHooks? _testHooks;
+
+    internal PointLabelCandidatePlanner(
+        SymbolPreparationRuntime runtime,
+        PointLabelCandidatePlannerTestHooks? testHooks = null)
+    {
+        _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
+        _testHooks = testHooks;
+    }
+
+    internal PointLabelFrameResult PrepareFrame(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible,
+        ViewportSnapshot viewport,
+        int maxRetryAttempts = 32)
+    {
+        ArgumentNullException.ThrowIfNull(visible);
+        ArgumentNullException.ThrowIfNull(viewport);
+        if (maxRetryAttempts is < 1 or > 32)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxRetryAttempts), maxRetryAttempts, "Attempts must be in [1, 32].");
+        }
+
+        var pairs = new HashSet<PreparedPlacementKey>();
+        var distinctLive = new List<PreparedSymbolTileData>();
+        var distinctSet = new HashSet<PreparedSymbolTileData>(ReferenceComparer<PreparedSymbolTileData>.Instance);
+        foreach (var item in visible)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            if (!_runtime.IsOwnedPrepared(item.Prepared))
+            {
+                throw new ArgumentException("The prepared tile belongs to another runtime.", nameof(visible));
+            }
+
+            if (item.Prepared.Tile != item.Placement.Tile)
+            {
+                throw new ArgumentException("Placement must reference the prepared canonical tile.", nameof(visible));
+            }
+
+            if (!pairs.Add(new PreparedPlacementKey(item.Prepared, item.Placement)))
+            {
+                throw new ArgumentException("The same prepared/placement pair was supplied twice.", nameof(visible));
+            }
+
+            if (!item.Prepared.IsDisposed && distinctSet.Add(item.Prepared))
+            {
+                distinctLive.Add(item.Prepared);
+            }
+        }
+
+        _testHooks?.BeforeRetry?.Invoke();
+        var retryAttempts = _runtime.RetrySuppressedRanges(distinctLive, maxRetryAttempts);
+        foreach (var prepared in distinctLive)
+        {
+            _runtime.ObserveGlyphFailures(prepared);
+        }
+
+        var projector = new ScreenProjector(viewport);
+        var candidates = new List<PointTextCandidate>();
+        var candidateOwners = new List<PreparedSymbolTileData>();
+
+        foreach (var item in visible)
+        {
+            if (item.Prepared.IsDisposed) continue;
+
+            _testHooks?.BeforePreparedCandidateCommit?.Invoke(item.Prepared);
+            if (item.Prepared.IsDisposed) continue;
+
+            foreach (var deferred in item.Prepared.DeferredSymbols)
+            {
+                if (deferred.Layer.IsVisibleAt(viewport.Camera.Zoom))
+                {
+                    var placement = EvaluatePlacement(deferred.Layer, viewport.Camera.Zoom);
+                    _testHooks?.DeferredPlacementEvaluated?.Invoke(deferred);
+                    _testHooks?.DeferredBranchEvaluated?.Invoke(deferred, placement == SymbolPlacement.Point);
+                    _runtime.RecordFrameCapabilityOnce(
+                        item.Prepared,
+                        deferred.Identity,
+                        FrameCapability.LinePlacementDeferredToS8);
+                }
+            }
+
+            foreach (var label in item.Prepared.Labels)
+            {
+                if (item.Prepared.IsDisposed) break;
+                if (!label.Layer.IsVisibleAt(viewport.Camera.Zoom)) continue;
+
+                _testHooks?.BeforeCandidateCommit?.Invoke(label);
+                if (item.Prepared.IsDisposed) break;
+                var candidate = BuildCandidate(item.Prepared, label, item.Placement, viewport, projector);
+                if (candidate is not null)
+                {
+                    candidates.Add(candidate);
+                    candidateOwners.Add(item.Prepared);
+                }
+            }
+
+            if (item.Prepared.IsDisposed)
+            {
+                for (var candidateIndex = candidates.Count - 1; candidateIndex >= 0; candidateIndex--)
+                {
+                    if (!ReferenceEquals(candidateOwners[candidateIndex], item.Prepared)) continue;
+                    candidates.RemoveAt(candidateIndex);
+                    candidateOwners.RemoveAt(candidateIndex);
+                }
+            }
+        }
+
+        var ordered = candidates
+            .Where((candidate, index) => !candidateOwners[index].IsDisposed)
+            .OrderBy(static candidate => candidate.Candidate.StableGroupOrderKey)
+            .ThenBy(static candidate => candidate.Candidate.Role)
+            .ThenBy(static candidate => candidate.Candidate.VariantId)
+            .ThenBy(static candidate => candidate.Candidate.GroupId, StringComparer.Ordinal)
+            .ToArray();
+        return new PointLabelFrameResult(ordered, retryAttempts);
+    }
+
+    private PointTextCandidate? BuildCandidate(
+        PreparedSymbolTileData prepared,
+        PreparedLabelData label,
+        TilePlacement placement,
+        ViewportSnapshot viewport,
+        ScreenProjector projector)
+    {
+        var symbol = label.Layer.Symbol;
+        if (symbol is null) return null;
+        if (!TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)) return null;
+
+        var iconPresent = IsIconPresent(label, symbol, viewport.Camera.Zoom);
+        if (iconPresent)
+        {
+            _runtime.RecordFrameCapabilityOnce(prepared, label.Identity, FrameCapability.IconDeferredToS7);
+        }
+
+        if (style.Placement != SymbolPlacement.Point)
+        {
+            _runtime.RecordFrameCapabilityOnce(prepared, label.Identity, FrameCapability.LinePlacementDeferredToS8);
+            return null;
+        }
+
+        if (label.Text is null || label.Text.ResolvedText.Length == 0) return null;
+        var geometry = new TileGeometryContext(placement, label.Extent);
+        var anchorWorld = TileGrid.TileLocalToWorld(label.Anchor, geometry);
+        var screenAnchor = projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
+        var groupId = GroupIdEncoder.Encode(label.Identity, placement);
+        var stable = new StableGroupOrderKey(
+            label.Identity.SourceId,
+            label.Identity.StyleLayerId,
+            placement,
+            label.Identity.FeatureStableOrdinal,
+            label.Identity.LabelInstanceOrdinal);
+
+        if (!TryBuildTextLayout(prepared, label, style, groupId, placement, viewport, projector, out var layout, out var bounds))
+        {
+            return null;
+        }
+
+        var (sortKey, orderMode, drawOrder) = ResolveOrder(style, screenAnchor.Y);
+        var candidate = new FrameLabelCandidate(
+            groupId,
+            0,
+            LabelRole.Text,
+            anchorWorld,
+            screenAnchor,
+            bounds,
+            sortKey,
+            label.Identity.DocumentLayerIndex,
+            stable,
+            style.TextOptional,
+            style.TextAllowOverlap,
+            style.TextIgnorePlacement);
+
+        return new PointTextCandidate(candidate, layout.WithOrder(orderMode, drawOrder));
+    }
+
+    private static bool IsIconPresent(PreparedLabelData label, CompiledSymbolStyle symbol, double zoom)
+    {
+        if (label.Icon.IsResolved) return !string.IsNullOrEmpty(label.Icon.Image);
+        if (!label.Icon.IsDeferredCamera) return false;
+        var result = symbol.IconImage.Evaluate(new StyleEvaluationContext(zoom, null));
+        return result.IsSuccess && !string.IsNullOrEmpty(result.Value);
+    }
+
+    private bool TryBuildTextLayout(
+        PreparedSymbolTileData prepared,
+        PreparedLabelData label,
+        FrameSymbolStyle style,
+        string groupId,
+        TilePlacement placement,
+        ViewportSnapshot viewport,
+        ScreenProjector projector,
+        out PointTextLayout layout,
+        out CollisionBounds bounds)
+    {
+        layout = null!;
+        bounds = default;
+        var text = label.Text!;
+        if (!double.IsFinite(style.TextSize) || style.TextSize <= 0.0
+            || !double.IsFinite(style.TextLineHeight) || style.TextLineHeight <= 0.0
+            || !double.IsFinite(style.TextLetterSpacing)
+            || !double.IsFinite(style.TextMaxWidth) || style.TextMaxWidth < 0.0
+            || !double.IsFinite(style.TextPadding) || style.TextPadding < 0.0)
+        {
+            return false;
+        }
+
+        var scale = style.TextSize / 24.0;
+        var lineAdvance = style.TextLineHeight * style.TextSize;
+        var letterGap = style.TextLetterSpacing * style.TextSize;
+        var drawable = new List<GlyphItem>();
+        foreach (var codePoint in text.CodePoints)
+        {
+            if (codePoint == 0x000A)
+            {
+                drawable.Add(GlyphItem.LineBreak);
+                continue;
+            }
+
+            if (!_runtime.TryGetGlyph(prepared, text.FontStack, codePoint, out var glyph)) return false;
+            drawable.Add(new GlyphItem(codePoint, glyph, codePoint == 0x0020));
+        }
+
+        var lines = WrapLines(drawable, style.TextMaxWidth * style.TextSize, scale, letterGap);
+        if (lines.Count == 0) return false;
+        var glyphs = new List<PositionedGlyph>();
+        var lineWidths = new double[lines.Count];
+        var minX = double.PositiveInfinity;
+        var minY = double.PositiveInfinity;
+        var maxX = double.NegativeInfinity;
+        var maxY = double.NegativeInfinity;
+        var lineCells = new List<RectD>();
+        var baselineRecords = new List<BaselineRecord>();
+
+        for (var lineIndex = 0; lineIndex < lines.Count; lineIndex++)
+        {
+            var line = lines[lineIndex];
+            var width = MeasureLine(line, scale, letterGap);
+            lineWidths[lineIndex] = width;
+            var startX = JustifyStart(style.TextJustify, style.TextAnchor, width);
+            var top = lineIndex * lineAdvance;
+            var baseline = top + style.TextSize;
+            AddRect(new RectD(startX, top, startX + width, top + lineAdvance), ref minX, ref minY, ref maxX, ref maxY);
+            lineCells.Add(new RectD(startX, top, startX + width, top + lineAdvance));
+
+            var penX = startX;
+            for (var glyphIndex = 0; glyphIndex < line.Count; glyphIndex++)
+            {
+                if (glyphIndex > 0) penX += letterGap;
+                var item = line[glyphIndex];
+                var x0 = penX + item.Glyph.Left * scale;
+                var x1 = x0 + item.Glyph.Width * scale;
+                var y0 = baseline - item.Glyph.Top * scale;
+                var y1 = y0 + item.Glyph.Height * scale;
+                AddRect(new RectD(x0, y0, x1, y1), ref minX, ref minY, ref maxX, ref maxY);
+                baselineRecords.Add(new BaselineRecord(item.CodePoint, item.Glyph, penX, baseline, lineIndex));
+                penX += item.Glyph.Advance * scale;
+            }
+        }
+
+        if (!double.IsFinite(minX) || !double.IsFinite(minY)) return false;
+        var widthTotal = maxX - minX;
+        var heightTotal = maxY - minY;
+        var (anchorX, anchorY) = AnchorOffset(style.TextAnchor, widthTotal, heightTotal);
+        var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] * style.TextSize : 0.0;
+        var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] * style.TextSize : 0.0;
+        var angle = style.TextRotationAlignment == SymbolRotationAlignment.Map
+            ? style.TextRotate - viewport.Camera.BearingDegrees
+            : style.TextRotate;
+        var radians = angle * Math.PI / 180.0;
+        var cos = Math.Cos(radians);
+        var sin = Math.Sin(radians);
+        var localMinX = double.PositiveInfinity;
+        var localMinY = double.PositiveInfinity;
+        var localMaxX = double.NegativeInfinity;
+        var localMaxY = double.NegativeInfinity;
+        foreach (var corner in BoxCorners(minX, minY, maxX, maxY))
+        {
+            var x = corner.X - minX + anchorX + offsetX;
+            var y = corner.Y - minY + anchorY + offsetY;
+            var rotated = Rotate(x, y, cos, sin);
+            AddPoint(rotated, ref localMinX, ref localMinY, ref localMaxX, ref localMaxY);
+        }
+
+        foreach (var record in baselineRecords)
+        {
+            var x = record.X - minX + anchorX + offsetX;
+            var y = record.Y - minY + anchorY + offsetY;
+            glyphs.Add(new PositionedGlyph(record.CodePoint, record.Glyph, x, y, record.LineIndex));
+        }
+
+        var geometry = new TileGeometryContext(placement, label.Extent);
+        var screenAnchor = projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
+        bounds = new CollisionBounds(
+            screenAnchor.X + localMinX - style.TextPadding,
+            screenAnchor.Y + localMinY - style.TextPadding,
+            screenAnchor.X + localMaxX + style.TextPadding,
+            screenAnchor.Y + localMaxY + style.TextPadding);
+        if (style.AvoidEdges && !InsideTileEdges(bounds, viewport, geometry, projector)) return false;
+
+        layout = new PointTextLayout(
+            label.Identity,
+            placement,
+            groupId,
+            text.ResolvedText,
+            text.FontStack,
+            glyphs,
+            style.TextSize,
+            angle,
+            style.TextColor,
+            style.TextHaloColor,
+            style.TextOpacity,
+            style.TextHaloWidth,
+            style.TextHaloBlur,
+            PointLabelOrderMode.Source,
+            null,
+            lineWidths,
+            lineAdvance,
+            new CollisionBounds(minX, minY, maxX, maxY));
+        return true;
+    }
+
+    private static bool InsideTileEdges(
+        CollisionBounds bounds,
+        ViewportSnapshot viewport,
+        TileGeometryContext geometry,
+        ScreenProjector projector)
+    {
+        foreach (var corner in new[]
+        {
+            new ScreenPoint(bounds.Left, bounds.Top),
+            new ScreenPoint(bounds.Right, bounds.Top),
+            new ScreenPoint(bounds.Right, bounds.Bottom),
+            new ScreenPoint(bounds.Left, bounds.Bottom),
+        })
+        {
+            var world = projector.Unproject(corner);
+            var local = TileGrid.WorldToTileLocal(world, geometry);
+            if (local.X < 0.0 || local.X > geometry.Extent || local.Y < 0.0 || local.Y > geometry.Extent)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static (double? SortKey, PointLabelOrderMode Mode, double? DrawOrder) ResolveOrder(
+        FrameSymbolStyle style,
+        double screenY)
+    {
+        var viewportCondition = style.TextAllowOverlap
+            || style.IconAllowOverlap
+            || !style.TextIgnorePlacement
+            || !style.IconIgnorePlacement;
+        return style.ZOrder switch
+        {
+            SymbolZOrder.Source when style.SortKey.HasValue =>
+                (style.SortKey, PointLabelOrderMode.ExplicitSortKey, null),
+            SymbolZOrder.Source => (null, PointLabelOrderMode.Source, null),
+            SymbolZOrder.Auto when style.SortKey.HasValue =>
+                (style.SortKey, PointLabelOrderMode.ExplicitSortKey, null),
+            SymbolZOrder.Auto when viewportCondition =>
+                (-screenY, PointLabelOrderMode.ViewportY, screenY),
+            SymbolZOrder.Auto => (null, PointLabelOrderMode.Source, null),
+            SymbolZOrder.ViewportY when viewportCondition =>
+                (-screenY, PointLabelOrderMode.ViewportY, screenY),
+            SymbolZOrder.ViewportY => (null, PointLabelOrderMode.Source, null),
+            _ => (null, PointLabelOrderMode.Source, null),
+        };
+    }
+
+    private static SymbolPlacement EvaluatePlacement(CompiledLayer layer, double zoom)
+    {
+        var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
+        var result = symbol.Placement.Evaluate(new StyleEvaluationContext(zoom, null));
+        return result.IsSuccess ? result.Value : SymbolPlacement.Point;
+    }
+
+    private static bool TryEvaluateFrameStyle(
+        CompiledSymbolStyle symbol,
+        double zoom,
+        out FrameSymbolStyle style)
+    {
+        var context = new StyleEvaluationContext(zoom, null);
+        if (!Try(symbol.Placement, context, out var placement)
+            || !Try(symbol.Spacing, context, out var spacing)
+            || !Try(symbol.AvoidEdges, context, out var avoidEdges)
+            || !Try(symbol.SortKey, context, out var sortKey)
+            || !Try(symbol.ZOrder, context, out var zOrder)
+            || !Try(symbol.TextSize, context, out var textSize)
+            || !Try(symbol.TextMaxWidth, context, out var textMaxWidth)
+            || !Try(symbol.TextLineHeight, context, out var textLineHeight)
+            || !Try(symbol.TextLetterSpacing, context, out var textLetterSpacing)
+            || !Try(symbol.TextJustify, context, out var textJustify)
+            || !Try(symbol.TextAnchor, context, out var textAnchor)
+            || !Try(symbol.TextOffset, context, out var textOffset)
+            || !Try(symbol.TextRotate, context, out var textRotate)
+            || !Try(symbol.TextPadding, context, out var textPadding)
+            || !Try(symbol.TextRotationAlignment, context, out var textRotationAlignment)
+            || !Try(symbol.TextAllowOverlap, context, out var textAllowOverlap)
+            || !Try(symbol.TextIgnorePlacement, context, out var textIgnorePlacement)
+            || !Try(symbol.TextOptional, context, out var textOptional)
+            || !Try(symbol.IconSize, context, out var iconSize)
+            || !Try(symbol.IconRotate, context, out var iconRotate)
+            || !Try(symbol.IconPadding, context, out var iconPadding)
+            || !Try(symbol.IconRotationAlignment, context, out var iconRotationAlignment)
+            || !Try(symbol.IconAllowOverlap, context, out var iconAllowOverlap)
+            || !Try(symbol.IconIgnorePlacement, context, out var iconIgnorePlacement)
+            || !Try(symbol.IconOptional, context, out var iconOptional)
+            || !Try(symbol.TextColor, context, out var textColor)
+            || !Try(symbol.TextOpacity, context, out var textOpacity)
+            || !Try(symbol.TextHaloColor, context, out var textHaloColor)
+            || !Try(symbol.TextHaloWidth, context, out var textHaloWidth)
+            || !Try(symbol.TextHaloBlur, context, out var textHaloBlur)
+            || !Try(symbol.IconOpacity, context, out var iconOpacity))
+        {
+            style = null!;
+            return false;
+        }
+
+        style = new FrameSymbolStyle(
+            placement, spacing, avoidEdges, sortKey, zOrder,
+            textSize, textMaxWidth, textLineHeight, textLetterSpacing,
+            textJustify, textAnchor, textOffset, textRotate, textPadding,
+            textRotationAlignment, textAllowOverlap, textIgnorePlacement, textOptional,
+            iconSize, iconRotate, iconPadding, iconRotationAlignment,
+            iconAllowOverlap, iconIgnorePlacement, iconOptional,
+            textColor, textOpacity, textHaloColor, textHaloWidth, textHaloBlur, iconOpacity);
+        return true;
+    }
+
+    private static bool Try<T>(StyleValue<T> value, StyleEvaluationContext context, out T result)
+    {
+        var evaluation = value.Evaluate(context);
+        result = evaluation.Value;
+        return evaluation.IsSuccess;
+    }
+
+    private static List<List<GlyphItem>> WrapLines(
+        IReadOnlyList<GlyphItem> values,
+        double maxWidth,
+        double scale,
+        double letterGap)
+    {
+        var lines = new List<List<GlyphItem>>();
+        var segment = new List<GlyphItem>();
+
+        static IReadOnlyList<GlyphItem> TrimSpaces(IReadOnlyList<GlyphItem> source)
+        {
+            var first = 0;
+            while (first < source.Count && source[first].IsSpace) first++;
+            var last = source.Count - 1;
+            while (last >= first && source[last].IsSpace) last--;
+            return first > last
+                ? Array.Empty<GlyphItem>()
+                : source.Skip(first).Take(last - first + 1).ToArray();
+        }
+
+        void WrapSegment(IReadOnlyList<GlyphItem> source)
+        {
+            var trimmed = TrimSpaces(source);
+            if (trimmed.Count == 0)
+            {
+                // Every explicit LF-delimited segment contributes one line,
+                // including a segment containing only spaces.
+                lines.Add(new List<GlyphItem>());
+                return;
+            }
+
+            var current = new List<GlyphItem>();
+
+            void Emit()
+            {
+                while (current.Count > 0 && current[^1].IsSpace) current.RemoveAt(current.Count - 1);
+                lines.Add(current);
+                current = new List<GlyphItem>();
+            }
+
+            foreach (var item in trimmed)
+            {
+                if (item.IsSpace && current.Count == 0) continue;
+
+                // A space split can move a suffix which is itself too wide.
+                // Keep applying the same scalar/break decision until the
+                // suffix and the pending item are both in a valid line.
+                while (maxWidth > 0.0 && current.Count > 0
+                    && MeasureLine(current.Append(item).ToArray(), scale, letterGap) > maxWidth)
+                {
+                    var spaceIndex = current.FindLastIndex(static value => value.IsSpace);
+                    if (spaceIndex >= 0)
+                    {
+                        var suffix = current.Skip(spaceIndex + 1).ToArray();
+                        current.RemoveRange(spaceIndex, current.Count - spaceIndex);
+                        Emit();
+                        current.AddRange(suffix);
+                    }
+                    else
+                    {
+                        // No break opportunity: fold at a scalar boundary.
+                        // A single scalar may exceed maxWidth by contract.
+                        Emit();
+                    }
+
+                    if (item.IsSpace && current.Count == 0) break;
+                }
+
+                if (!item.IsSpace || current.Count > 0)
+                {
+                    current.Add(item);
+                }
+            }
+
+            while (current.Count > 0 && current[^1].IsSpace) current.RemoveAt(current.Count - 1);
+            if (current.Count > 0 || lines.Count == 0 || trimmed.Count > 0)
+            {
+                lines.Add(current);
+            }
+        }
+
+        foreach (var value in values)
+        {
+            if (value.IsLineBreak)
+            {
+                WrapSegment(segment);
+                segment.Clear();
+            }
+            else
+            {
+                segment.Add(value);
+            }
+        }
+
+        WrapSegment(segment);
+        if (lines.Count == 0) lines.Add(new List<GlyphItem>());
+        return lines;
+    }
+
+    private static double MeasureLine(IReadOnlyList<GlyphItem> line, double scale, double letterGap)
+    {
+        var width = 0.0;
+        for (var index = 0; index < line.Count; index++)
+        {
+            if (index > 0) width += letterGap;
+            width += line[index].Glyph.Advance * scale;
+        }
+
+        return width;
+    }
+
+    private static double JustifyStart(SymbolJustify justify, SymbolAnchor anchor, double width)
+    {
+        if (justify == SymbolJustify.Auto)
+        {
+            justify = anchor switch
+            {
+                SymbolAnchor.Left or SymbolAnchor.TopLeft or SymbolAnchor.BottomLeft => SymbolJustify.Left,
+                SymbolAnchor.Right or SymbolAnchor.TopRight or SymbolAnchor.BottomRight => SymbolJustify.Right,
+                _ => SymbolJustify.Center,
+            };
+        }
+
+        return justify switch
+        {
+            SymbolJustify.Left => 0.0,
+            SymbolJustify.Right => -width,
+            _ => -width / 2.0,
+        };
+    }
+
+    private static (double X, double Y) AnchorOffset(SymbolAnchor anchor, double width, double height) => anchor switch
+    {
+        SymbolAnchor.Center => (-width / 2.0, -height / 2.0),
+        SymbolAnchor.Top => (-width / 2.0, 0.0),
+        SymbolAnchor.Bottom => (-width / 2.0, -height),
+        SymbolAnchor.Left => (0.0, -height / 2.0),
+        SymbolAnchor.Right => (-width, -height / 2.0),
+        SymbolAnchor.TopLeft => (0.0, 0.0),
+        SymbolAnchor.TopRight => (-width, 0.0),
+        SymbolAnchor.BottomLeft => (0.0, -height),
+        SymbolAnchor.BottomRight => (-width, -height),
+        _ => (-width / 2.0, -height / 2.0),
+    };
+
+    private static IEnumerable<PointD> BoxCorners(double left, double top, double right, double bottom)
+    {
+        yield return new PointD(left, top);
+        yield return new PointD(right, top);
+        yield return new PointD(right, bottom);
+        yield return new PointD(left, bottom);
+    }
+
+    private static PointD Rotate(double x, double y, double cos, double sin) =>
+        new(cos * x - sin * y, sin * x + cos * y);
+
+    private static void AddRect(
+        RectD rect,
+        ref double minX,
+        ref double minY,
+        ref double maxX,
+        ref double maxY)
+    {
+        minX = Math.Min(minX, rect.Left);
+        minY = Math.Min(minY, rect.Top);
+        maxX = Math.Max(maxX, rect.Right);
+        maxY = Math.Max(maxY, rect.Bottom);
+    }
+
+    private static void AddPoint(
+        PointD point,
+        ref double minX,
+        ref double minY,
+        ref double maxX,
+        ref double maxY)
+    {
+        minX = Math.Min(minX, point.X);
+        minY = Math.Min(minY, point.Y);
+        maxX = Math.Max(maxX, point.X);
+        maxY = Math.Max(maxY, point.Y);
+    }
+
+    private sealed record FrameSymbolStyle(
+        SymbolPlacement Placement,
+        double Spacing,
+        bool AvoidEdges,
+        double? SortKey,
+        SymbolZOrder ZOrder,
+        double TextSize,
+        double TextMaxWidth,
+        double TextLineHeight,
+        double TextLetterSpacing,
+        SymbolJustify TextJustify,
+        SymbolAnchor TextAnchor,
+        IReadOnlyList<double> TextOffset,
+        double TextRotate,
+        double TextPadding,
+        SymbolRotationAlignment TextRotationAlignment,
+        bool TextAllowOverlap,
+        bool TextIgnorePlacement,
+        bool TextOptional,
+        double IconSize,
+        double IconRotate,
+        double IconPadding,
+        SymbolRotationAlignment IconRotationAlignment,
+        bool IconAllowOverlap,
+        bool IconIgnorePlacement,
+        bool IconOptional,
+        StyleColor TextColor,
+        double TextOpacity,
+        StyleColor TextHaloColor,
+        double TextHaloWidth,
+        double TextHaloBlur,
+        double IconOpacity);
+
+    private sealed class GlyphItem
+    {
+        internal static GlyphItem LineBreak { get; } = new();
+
+        private GlyphItem()
+        {
+            IsLineBreak = true;
+        }
+
+        internal GlyphItem(int codePoint, GlyphRecord glyph, bool isSpace)
+        {
+            CodePoint = codePoint;
+            Glyph = glyph;
+            IsSpace = isSpace;
+        }
+
+        internal int CodePoint { get; }
+        internal GlyphRecord Glyph { get; } = null!;
+        internal bool IsSpace { get; }
+        internal bool IsLineBreak { get; }
+    }
+
+    private readonly record struct BaselineRecord(
+        int CodePoint,
+        GlyphRecord Glyph,
+        double X,
+        double Y,
+        int LineIndex);
+
+    private readonly record struct RectD(double Left, double Top, double Right, double Bottom);
+    private readonly record struct PointD(double X, double Y);
+    private readonly record struct PreparedPlacementKey(PreparedSymbolTileData Prepared, TilePlacement Placement);
+
+    private sealed class ReferenceComparer<T> : IEqualityComparer<T> where T : class
+    {
+        internal static readonly ReferenceComparer<T> Instance = new();
+        public bool Equals(T? x, T? y) => ReferenceEquals(x, y);
+        public int GetHashCode(T obj) => RuntimeHelpers.GetHashCode(obj);
+    }
+
+    private static class GroupIdEncoder
+    {
+        internal static string Encode(PreparedLabelIdentity identity, TilePlacement placement)
+        {
+            var components = new[]
+            {
+                identity.SourceId,
+                identity.Tile.Z.ToString(CultureInfo.InvariantCulture),
+                identity.Tile.X.ToString(CultureInfo.InvariantCulture),
+                identity.Tile.Y.ToString(CultureInfo.InvariantCulture),
+                identity.ContentRevision.Value.ToString(CultureInfo.InvariantCulture),
+                identity.StyleRevision.ToString(CultureInfo.InvariantCulture),
+                identity.StyleLayerId,
+                identity.DocumentLayerIndex.ToString(CultureInfo.InvariantCulture),
+                identity.SourceLayer,
+                identity.FeatureStableOrdinal.ToString(CultureInfo.InvariantCulture),
+                identity.LabelInstanceOrdinal.ToString(CultureInfo.InvariantCulture),
+                placement.Tile.Z.ToString(CultureInfo.InvariantCulture),
+                placement.Tile.X.ToString(CultureInfo.InvariantCulture),
+                placement.Tile.Y.ToString(CultureInfo.InvariantCulture),
+                placement.Wrap.ToString(CultureInfo.InvariantCulture),
+            };
+            var builder = new StringBuilder();
+            builder.Append(components.Length.ToString(CultureInfo.InvariantCulture)).Append(';');
+            foreach (var component in components)
+            {
+                var value = component ?? string.Empty;
+                builder.Append(Encoding.UTF8.GetByteCount(value).ToString(CultureInfo.InvariantCulture))
+                    .Append(':')
+                    .Append(value);
+            }
+
+            return builder.ToString();
+        }
+    }
+}

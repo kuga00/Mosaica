@@ -348,6 +348,10 @@ public sealed class DependencyBoundaryTests
                  {
                      "PreparedLabelIdentity", "PreparedLabelData", "PreparedTextData",
                      "PreparedGlyphRequest", "PreparedIconValue", "PreparedSymbolTileData",
+                     "PreparedDeferredSymbolData", "DeferredGeometryKind",
+                     "VisiblePreparedSymbolTile", "PointLabelFrameResult", "PointTextCandidate",
+                     "PointTextLayout", "PositionedGlyph", "PointLabelCandidatePlanner",
+                     "PointLabelCandidatePlannerTestHooks", "PointLabelOrderMode", "FrameCapability",
                      "SymbolPreparationRuntime",
                  })
         {

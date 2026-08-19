@@ -81,6 +81,12 @@ public sealed class DependencyBoundaryTests
             typeof(TileLoadCoordinatorOptions),
             typeof(TileSnapshotHandle<>),
             typeof(TileLoadCoordinator<>),
+            typeof(LabelFrameItem<>),
+            typeof(ILabelFramePlanner<>),
+            typeof(ResolvedLabelFramePlan<>),
+            typeof(LabelPlacementResult),
+            typeof(LabelGlyphDrawCommand),
+            typeof(ILabelRenderer<,>),
         };
         var actual = typeof(ScreenProjector).Assembly
             .GetExportedTypes()
@@ -352,7 +358,7 @@ public sealed class DependencyBoundaryTests
                      "VisiblePreparedSymbolTile", "PointLabelFrameResult", "PointTextCandidate",
                      "PointTextLayout", "PositionedGlyph", "PointLabelCandidatePlanner",
                      "PointLabelCandidatePlannerTestHooks", "PointLabelOrderMode", "FrameCapability",
-                     "SymbolPreparationRuntime",
+                     "SymbolPreparationRuntime", "PointTextLabelFramePlanner`1", "LabelFramePlannerTestHooks",
                  })
         {
             var type = assembly.GetType($"Mosaica.Rendering.{name}", throwOnError: true)!;

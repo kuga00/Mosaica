@@ -1,0 +1,648 @@
+using System.Diagnostics;
+using System.Runtime.ExceptionServices;
+using System.Runtime.CompilerServices;
+using Mosaica.Core;
+
+namespace Mosaica.Rendering;
+
+/// <summary>One canonical tile lease and one visible world-copy placement.</summary>
+public readonly record struct LabelFrameItem<TPrepared>
+    where TPrepared : IPreparedTile
+{
+    public LabelFrameItem(TilePlacement Placement, PreparedTileLease<TPrepared> Lease)
+    {
+        this.Placement = Placement;
+        this.Lease = Lease;
+    }
+
+    public TilePlacement Placement { get; }
+    public PreparedTileLease<TPrepared> Lease { get; }
+
+    public void Deconstruct(
+        out TilePlacement Placement,
+        out PreparedTileLease<TPrepared> Lease)
+    {
+        Placement = this.Placement;
+        Lease = this.Lease;
+    }
+}
+
+/// <summary>Builds one backend-neutral label plan for a visible frame.</summary>
+public interface ILabelFramePlanner<TPrepared>
+    where TPrepared : IPreparedTile
+{
+    ResolvedLabelFramePlan<TPrepared> PrepareFrame(
+        IReadOnlyList<LabelFrameItem<TPrepared>> items,
+        ViewportSnapshot viewport,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>Consumes a resolved backend-neutral label plan.</summary>
+public interface ILabelRenderer<TPrepared, TFrame>
+    where TPrepared : IPreparedTile
+    where TFrame : IRenderFrame
+{
+    void DrawLabels(TFrame frame, ResolvedLabelFramePlan<TPrepared> plan);
+}
+
+/// <summary>An immutable draw payload for one resolved label.</summary>
+public sealed class LabelPlacementResult
+{
+    internal LabelPlacementResult(
+        string groupId,
+        ScreenPoint screenPosition,
+        double textSizeLogical,
+        double rotationDegreesScreen,
+        Mosaica.Style.StyleColor color,
+        Mosaica.Style.StyleColor haloColor,
+        double opacity,
+        double haloWidth,
+        double haloBlur,
+        IReadOnlyList<LabelGlyphDrawCommand> glyphs)
+    {
+        if (string.IsNullOrWhiteSpace(groupId))
+        {
+            throw new ArgumentException("GroupId must not be empty.", nameof(groupId));
+        }
+
+        RequireFinite(textSizeLogical, nameof(textSizeLogical));
+        RequireFinite(rotationDegreesScreen, nameof(rotationDegreesScreen));
+        RequireFinite(opacity, nameof(opacity));
+        RequireFinite(haloWidth, nameof(haloWidth));
+        RequireFinite(haloBlur, nameof(haloBlur));
+        ArgumentNullException.ThrowIfNull(glyphs);
+        var snapshot = glyphs.ToArray();
+        if (snapshot.Any(static glyph => glyph is null))
+        {
+            throw new ArgumentException("Glyphs must not contain null entries.", nameof(glyphs));
+        }
+
+        GroupId = groupId;
+        ScreenPosition = screenPosition;
+        TextSizeLogical = textSizeLogical;
+        RotationDegreesScreen = rotationDegreesScreen;
+        Color = color;
+        HaloColor = haloColor;
+        Opacity = opacity;
+        HaloWidth = haloWidth;
+        HaloBlur = haloBlur;
+        Glyphs = Array.AsReadOnly(snapshot);
+    }
+
+    public string GroupId { get; }
+    public ScreenPoint ScreenPosition { get; }
+    public double TextSizeLogical { get; }
+    public double RotationDegreesScreen { get; }
+    public Mosaica.Style.StyleColor Color { get; }
+    public Mosaica.Style.StyleColor HaloColor { get; }
+    public double Opacity { get; }
+    public double HaloWidth { get; }
+    public double HaloBlur { get; }
+    public IReadOnlyList<LabelGlyphDrawCommand> Glyphs { get; }
+
+    private static void RequireFinite(double value, string name)
+    {
+        if (!double.IsFinite(value))
+        {
+            throw new ArgumentOutOfRangeException(name, "Value must be finite.");
+        }
+    }
+}
+
+/// <summary>An immutable draw payload for one glyph.</summary>
+public sealed class LabelGlyphDrawCommand
+{
+    internal LabelGlyphDrawCommand(
+        int codePoint,
+        ReadOnlyMemory<byte> bitmap,
+        int bitmapWidth,
+        int bitmapHeight,
+        uint width,
+        uint height,
+        int left,
+        int top,
+        uint advance,
+        double baselineX,
+        double baselineY,
+        int lineIndex)
+    {
+        if (codePoint < 0 || codePoint > 0x10FFFF
+            || codePoint is >= 0xD800 and <= 0xDFFF)
+        {
+            throw new ArgumentOutOfRangeException(nameof(codePoint));
+        }
+
+        if (bitmapWidth < 0 || bitmapHeight < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(bitmapWidth));
+        }
+
+        if (!double.IsFinite(baselineX) || !double.IsFinite(baselineY))
+        {
+            throw new ArgumentOutOfRangeException(nameof(baselineX));
+        }
+
+        if (lineIndex < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(lineIndex));
+        }
+
+        CodePoint = codePoint;
+        Bitmap = bitmap;
+        BitmapWidth = bitmapWidth;
+        BitmapHeight = bitmapHeight;
+        Width = width;
+        Height = height;
+        Left = left;
+        Top = top;
+        Advance = advance;
+        BaselineX = baselineX;
+        BaselineY = baselineY;
+        LineIndex = lineIndex;
+    }
+
+    public int CodePoint { get; }
+    public ReadOnlyMemory<byte> Bitmap { get; }
+    public int BitmapWidth { get; }
+    public int BitmapHeight { get; }
+    public uint Width { get; }
+    public uint Height { get; }
+    public int Left { get; }
+    public int Top { get; }
+    public uint Advance { get; }
+    public double BaselineX { get; }
+    public double BaselineY { get; }
+    public int LineIndex { get; }
+}
+
+/// <summary>
+/// An immutable frame result. Disposal releases only the draw pins; the value
+/// snapshot remains readable for consumers that finish synchronously.
+/// </summary>
+/// <remarks>
+/// The caller owns this frame plan and must invoke <see cref="Dispose"/> from a
+/// <c>finally</c> block after drawing, including when drawing or submission fails.
+/// </remarks>
+public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
+    where TPrepared : IPreparedTile
+{
+    private readonly LeaseDrawPin<TPrepared>[] _pins;
+    private int _disposed;
+
+    internal ResolvedLabelFramePlan(
+        IReadOnlyList<LabelPlacementResult> placements,
+        IReadOnlyList<LeaseDrawPin<TPrepared>> pins)
+    {
+        ArgumentNullException.ThrowIfNull(placements);
+        ArgumentNullException.ThrowIfNull(pins);
+        var placementSnapshot = placements.ToArray();
+        if (placementSnapshot.Any(static placement => placement is null))
+        {
+            throw new ArgumentException("Placements must not contain null entries.", nameof(placements));
+        }
+
+        _pins = pins.ToArray();
+        if (_pins.Any(static pin => pin is null))
+        {
+            throw new ArgumentException("Pins must not contain null entries.", nameof(pins));
+        }
+
+        Placements = Array.AsReadOnly(placementSnapshot);
+    }
+
+    public IReadOnlyList<LabelPlacementResult> Placements { get; }
+
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        ExceptionDispatchInfo? firstFailure = null;
+        for (var index = _pins.Length - 1; index >= 0; index--)
+        {
+            try
+            {
+                _pins[index].Dispose();
+            }
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                firstFailure ??= ExceptionDispatchInfo.Capture(exception);
+                TryWriteCleanupDiagnostic(exception, "Label frame pin disposal failed");
+            }
+        }
+
+        firstFailure?.Throw();
+    }
+
+    private static void TryWriteCleanupDiagnostic(Exception exception, string prefix)
+    {
+        try
+        {
+            // Keep exception formatting inside the guarded region.  A custom
+            // Exception.ToString override is user code and may itself throw.
+            Debug.WriteLine($"{prefix}: {exception}");
+        }
+        catch (Exception)
+        {
+            // Debug/Trace listeners are external code.  Listener failures
+            // must not interrupt cleanup or replace the primary exception.
+        }
+    }
+
+    private static bool IsProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException
+            or StackOverflowException
+            or AccessViolationException
+            or BadImageFormatException;
+}
+
+/// <summary>Internal seams used to exercise synchronous rollback boundaries.</summary>
+internal sealed class LabelFramePlannerTestHooks
+{
+    internal Action<int>? AfterPinAcquired { get; init; }
+    internal Action? BeforeCandidatePlanner { get; init; }
+    internal Action? BeforeResolver { get; init; }
+    internal Action<int>? BeforeCommand { get; init; }
+    internal Func<IReadOnlyList<VisiblePreparedSymbolTile>, ViewportSnapshot, PointLabelFrameResult>? CandidateFrameFactory { get; set; }
+    internal Func<IReadOnlyList<FrameLabelCandidate>, LabelCollisionIndex, IReadOnlyList<ResolvedLabelPlacement>>? Resolver { get; set; }
+}
+
+/// <summary>Builds a frame plan from prepared symbol data without backend dependencies.</summary>
+internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner<TPrepared>
+    where TPrepared : IPreparedTile
+{
+    private readonly PointLabelCandidatePlanner _candidatePlanner;
+    private readonly Func<TPrepared, PreparedSymbolTileData?> _preparedSymbols;
+    private readonly LabelFramePlannerTestHooks? _testHooks;
+
+    internal PointTextLabelFramePlanner(
+        PointLabelCandidatePlanner candidatePlanner,
+        Func<TPrepared, PreparedSymbolTileData?> preparedSymbols,
+        LabelFramePlannerTestHooks? testHooks = null)
+    {
+        _candidatePlanner = candidatePlanner ?? throw new ArgumentNullException(nameof(candidatePlanner));
+        _preparedSymbols = preparedSymbols ?? throw new ArgumentNullException(nameof(preparedSymbols));
+        _testHooks = testHooks;
+    }
+
+    public ResolvedLabelFramePlan<TPrepared> PrepareFrame(
+        IReadOnlyList<LabelFrameItem<TPrepared>> items,
+        ViewportSnapshot viewport,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        ArgumentNullException.ThrowIfNull(viewport);
+
+        var itemSnapshot = items.ToArray();
+        var distinctLeases = new List<PreparedTileLease<TPrepared>>();
+        var seenLeases = new HashSet<PreparedTileLease<TPrepared>>(ReferenceComparer<PreparedTileLease<TPrepared>>.Instance);
+        var seenPlacements = new HashSet<ItemPlacementKey>();
+        foreach (var item in itemSnapshot)
+        {
+            if (item.Lease is null)
+            {
+                throw new ArgumentException("Each frame item must have a lease.", nameof(items));
+            }
+
+            if (item.Placement.Tile != item.Lease.Key.Tile)
+            {
+                throw new ArgumentException(
+                    "Placement.Tile must equal Lease.Key.Tile before pin acquisition.",
+                    nameof(items));
+            }
+
+            if (!seenPlacements.Add(new ItemPlacementKey(item.Lease, item.Placement)))
+            {
+                throw new ArgumentException(
+                    "The same lease/placement pair was supplied twice.",
+                    nameof(items));
+            }
+
+            if (seenLeases.Add(item.Lease))
+            {
+                distinctLeases.Add(item.Lease);
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (itemSnapshot.Length == 0)
+        {
+            return new ResolvedLabelFramePlan<TPrepared>(
+                Array.Empty<LabelPlacementResult>(),
+                Array.Empty<LeaseDrawPin<TPrepared>>());
+        }
+
+        var pins = new List<LeaseDrawPin<TPrepared>>(distinctLeases.Count);
+        try
+        {
+            var pinByLease = new Dictionary<PreparedTileLease<TPrepared>, LeaseDrawPin<TPrepared>>(
+                ReferenceComparer<PreparedTileLease<TPrepared>>.Instance);
+            foreach (var lease in distinctLeases)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var pin = lease.AcquireDrawPin();
+                pins.Add(pin);
+                pinByLease.Add(lease, pin);
+                _testHooks?.AfterPinAcquired?.Invoke(pins.Count);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var preparedByLease = new Dictionary<PreparedTileLease<TPrepared>, PreparedSymbolTileData?>(
+                ReferenceComparer<PreparedTileLease<TPrepared>>.Instance);
+            foreach (var lease in distinctLeases)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                preparedByLease.Add(lease, _preparedSymbols(pinByLease[lease].Raw));
+            }
+
+            var visible = new List<VisiblePreparedSymbolTile>(itemSnapshot.Length);
+            foreach (var item in itemSnapshot)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (preparedByLease[item.Lease] is { } prepared)
+                {
+                    visible.Add(new VisiblePreparedSymbolTile(prepared, item.Placement));
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (visible.Count == 0)
+            {
+                // The plan still owns all acquired pins, but neither frame
+                // stage has work to perform for an all-null extraction.
+                return new ResolvedLabelFramePlan<TPrepared>(
+                    Array.Empty<LabelPlacementResult>(),
+                    pins);
+            }
+
+            _testHooks?.BeforeCandidatePlanner?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            var frame = _testHooks?.CandidateFrameFactory?.Invoke(visible, viewport)
+                ?? _candidatePlanner.PrepareFrame(visible, viewport);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            _testHooks?.BeforeResolver?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            var candidates = frame.Candidates;
+            var collisionIndex = new LabelCollisionIndex();
+            var resolved = _testHooks?.Resolver?.Invoke(
+                    candidates.Select(static candidate => candidate.FrameCandidate).ToArray(),
+                    collisionIndex)
+                ?? LabelCandidateResolver.Resolve(
+                    candidates.Select(static candidate => candidate.FrameCandidate).ToArray(),
+                    collisionIndex);
+
+            var byKey = new Dictionary<WinnerKey, PointTextCandidate>();
+            foreach (var candidate in candidates)
+            {
+                var key = WinnerKey.Create(candidate.FrameCandidate);
+                if (!byKey.TryAdd(key, candidate))
+                {
+                    throw new InvalidOperationException(
+                        "Duplicate (GroupId, VariantId, Role) candidate cannot be joined.");
+                }
+            }
+
+            var winnerPayloads = new List<(ResolvedLabelPlacement Winner, PointTextCandidate Candidate)>(resolved.Count);
+            var seenWinners = new HashSet<WinnerKey>();
+            foreach (var winner in resolved)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var key = WinnerKey.Create(winner.Candidate);
+                if (!byKey.TryGetValue(key, out var pointCandidate)
+                    || !pointCandidate.FrameCandidate.Equals(winner.Candidate))
+                {
+                    throw new InvalidOperationException("Resolver returned a foreign or missing winner.");
+                }
+
+                if (!seenWinners.Add(key))
+                {
+                    throw new InvalidOperationException("Resolver returned a duplicate winner.");
+                }
+
+                winnerPayloads.Add((winner, pointCandidate));
+            }
+
+            foreach (var winnerPayload in winnerPayloads)
+            {
+                // Validate singleton payloads before OrderBy can bypass the
+                // comparer and leave a mode key contract unchecked.
+                DrawOrderComparer.ValidatePayload(winnerPayload);
+            }
+
+            var placements = new List<LabelPlacementResult>(winnerPayloads.Count);
+            foreach (var winnerPayload in winnerPayloads.OrderBy(static payload => payload, DrawOrderComparer.Instance))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                _testHooks?.BeforeCommand?.Invoke(placements.Count);
+                cancellationToken.ThrowIfCancellationRequested();
+                placements.Add(CreatePlacement(winnerPayload.Winner, winnerPayload.Candidate.Layout));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return new ResolvedLabelFramePlan<TPrepared>(placements, pins);
+        }
+        catch (Exception primary) when (!IsProcessFatal(primary))
+        {
+            ReleasePinsForRollback(pins);
+            ExceptionDispatchInfo.Capture(primary).Throw();
+            throw;
+        }
+    }
+
+    private static LabelPlacementResult CreatePlacement(
+        ResolvedLabelPlacement winner,
+        PointTextLayout layout)
+    {
+        var glyphs = layout.Glyphs
+            .Select(glyph => new LabelGlyphDrawCommand(
+                glyph.CodePoint,
+                glyph.Glyph.Bitmap,
+                glyph.Glyph.BitmapWidth,
+                glyph.Glyph.BitmapHeight,
+                glyph.Glyph.Width,
+                glyph.Glyph.Height,
+                glyph.Glyph.Left,
+                glyph.Glyph.Top,
+                glyph.Glyph.Advance,
+                glyph.BaselineX,
+                glyph.BaselineY,
+                glyph.LineIndex))
+            .ToArray();
+        return new LabelPlacementResult(
+            winner.Candidate.GroupId,
+            winner.ScreenPosition,
+            layout.TextSizeLogical,
+            layout.RotationDegreesScreen,
+            layout.Color,
+            layout.HaloColor,
+            layout.Opacity,
+            layout.HaloWidth,
+            layout.HaloBlur,
+            glyphs);
+    }
+
+    private static void ReleasePinsForRollback<T>(IReadOnlyList<LeaseDrawPin<T>> pins)
+        where T : IPreparedTile
+    {
+        for (var index = pins.Count - 1; index >= 0; index--)
+        {
+            try
+            {
+                pins[index].Dispose();
+            }
+            catch (Exception cleanup) when (!IsProcessFatal(cleanup))
+            {
+                TryWriteCleanupDiagnostic(cleanup, "Label frame rollback pin disposal failed");
+            }
+        }
+    }
+
+    private static void TryWriteCleanupDiagnostic(Exception exception, string prefix)
+    {
+        try
+        {
+            // Keep exception formatting inside the guarded region.  A custom
+            // Exception.ToString override is user code and may itself throw.
+            Debug.WriteLine($"{prefix}: {exception}");
+        }
+        catch (Exception)
+        {
+            // Listener failures are bounded diagnostics and must not alter
+            // rollback or primary exception propagation.
+        }
+    }
+
+    private static bool IsProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException
+            or StackOverflowException
+            or AccessViolationException
+            or BadImageFormatException;
+
+    private readonly record struct WinnerKey(string GroupId, int VariantId, LabelRole Role)
+    {
+        internal static WinnerKey Create(FrameLabelCandidate candidate) =>
+            new(candidate.GroupId, candidate.VariantId, candidate.Role);
+    }
+
+    private readonly record struct ItemPlacementKey(
+        PreparedTileLease<TPrepared> Lease,
+        TilePlacement Placement);
+
+    private sealed class DrawOrderComparer : IComparer<(ResolvedLabelPlacement Winner, PointTextCandidate Candidate)>
+    {
+        internal static readonly DrawOrderComparer Instance = new();
+
+        internal static void ValidatePayload(
+            (ResolvedLabelPlacement Winner, PointTextCandidate Candidate) payload)
+            => ValidatePayload(payload.Winner.Candidate, payload.Candidate.Layout);
+
+        private static void ValidatePayload(FrameLabelCandidate candidate, PointTextLayout layout)
+        {
+            switch (layout.OrderMode)
+            {
+                case PointLabelOrderMode.Source:
+                    if (candidate.SortKey is not null)
+                    {
+                        throw new InvalidOperationException("Source order must not carry a sort key.");
+                    }
+
+                    if (layout.ViewportYDrawOrder is not null)
+                    {
+                        throw new InvalidOperationException("Source order must not carry a viewport-Y key.");
+                    }
+
+                    break;
+                case PointLabelOrderMode.ExplicitSortKey:
+                    if (candidate.SortKey is not { } sortKey || !double.IsFinite(sortKey))
+                    {
+                        throw new InvalidOperationException("ExplicitSortKey must be finite and present.");
+                    }
+
+                    if (layout.ViewportYDrawOrder is not null)
+                    {
+                        throw new InvalidOperationException("ExplicitSortKey must not carry a viewport-Y key.");
+                    }
+
+                    break;
+                case PointLabelOrderMode.ViewportY:
+                    if (candidate.SortKey is not { } collisionOrder
+                        || !double.IsFinite(collisionOrder))
+                    {
+                        throw new InvalidOperationException("ViewportY collision order must be finite and present.");
+                    }
+
+                    if (layout.ViewportYDrawOrder is not { } viewportY
+                        || !double.IsFinite(viewportY))
+                    {
+                        throw new InvalidOperationException("ViewportYDrawOrder must be finite and present.");
+                    }
+
+                    break;
+                default:
+                    throw new InvalidOperationException("Unknown point label order mode.");
+            }
+        }
+
+        public int Compare(
+            (ResolvedLabelPlacement Winner, PointTextCandidate Candidate) x,
+            (ResolvedLabelPlacement Winner, PointTextCandidate Candidate) y)
+        {
+            var left = x.Winner.Candidate;
+            var right = y.Winner.Candidate;
+            var result = left.LayerIndex.CompareTo(right.LayerIndex);
+            if (result != 0) return result;
+
+            var leftLayout = x.Candidate.Layout;
+            var rightLayout = y.Candidate.Layout;
+            result = ((int)leftLayout.OrderMode).CompareTo((int)rightLayout.OrderMode);
+            if (result != 0) return result;
+
+            result = CompareModeKey(left, leftLayout, right, rightLayout);
+            if (result != 0) return result;
+
+            result = left.StableGroupOrderKey.CompareTo(right.StableGroupOrderKey);
+            if (result != 0) return result;
+
+            result = left.VariantId.CompareTo(right.VariantId);
+            if (result != 0) return result;
+            return left.Role.CompareTo(right.Role);
+        }
+
+        private static int CompareModeKey(
+            FrameLabelCandidate left,
+            PointTextLayout leftLayout,
+            FrameLabelCandidate right,
+            PointTextLayout rightLayout)
+        {
+            ValidatePayload(left, leftLayout);
+            ValidatePayload(right, rightLayout);
+            if (leftLayout.OrderMode != rightLayout.OrderMode)
+            {
+                return 0;
+            }
+
+            return leftLayout.OrderMode switch
+            {
+                PointLabelOrderMode.Source => 0,
+                PointLabelOrderMode.ExplicitSortKey => left.SortKey!.Value.CompareTo(right.SortKey!.Value),
+                PointLabelOrderMode.ViewportY => leftLayout.ViewportYDrawOrder!.Value.CompareTo(rightLayout.ViewportYDrawOrder!.Value),
+                _ => throw new InvalidOperationException("Unknown point label order mode."),
+            };
+        }
+    }
+
+    private sealed class ReferenceComparer<T> : IEqualityComparer<T>
+        where T : class
+    {
+        internal static readonly ReferenceComparer<T> Instance = new();
+
+        public bool Equals(T? x, T? y) => ReferenceEquals(x, y);
+
+        public int GetHashCode(T obj) => RuntimeHelpers.GetHashCode(obj);
+    }
+}

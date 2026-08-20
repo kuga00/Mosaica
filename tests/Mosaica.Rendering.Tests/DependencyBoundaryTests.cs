@@ -87,6 +87,7 @@ public sealed class DependencyBoundaryTests
             typeof(LabelPlacementResult),
             typeof(LabelGlyphDrawCommand),
             typeof(ILabelRenderer<,>),
+            typeof(StyleRuntimeBinding),
         };
         var actual = typeof(ScreenProjector).Assembly
             .GetExportedTypes()

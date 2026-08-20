@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Runtime.ExceptionServices;
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
 using Mosaica.Rendering;
@@ -81,20 +82,57 @@ public sealed class SkiaPreparedDrawable : IPreparedDrawable
 /// Prepared Skia paths. Preparation may run on a background thread; drawing is
 /// safe from multiple surfaces because no mutable paint is retained here.
 /// </summary>
+internal sealed class SkiaPreparedTileTestHooks
+{
+    internal Action<SKPath>? PathRelease { get; init; }
+    internal Action<PreparedSymbolTileData>? SymbolRelease { get; init; }
+    internal Action? BeforeOwnershipCommit { get; init; }
+    internal Action? BeforeDisposeAttempt { get; init; }
+    internal Func<PreparedTileKey, PreparedTileKey>? KeyOverride { get; init; }
+}
+
 public sealed class SkiaPreparedTile : IPreparedTile
 {
     private int _disposed;
+    private readonly PreparedSymbolTileData? _preparedSymbols;
+    private readonly Action<SKPath> _pathRelease;
+    private readonly Action<PreparedSymbolTileData> _symbolRelease;
+    private readonly Action? _beforeDisposeAttempt;
 
-    internal SkiaPreparedTile(PreparedTileKey key, IReadOnlyList<SkiaPreparedDrawable> drawables)
+    internal SkiaPreparedTile(
+        PreparedTileKey key,
+        IReadOnlyList<SkiaPreparedDrawable> drawables,
+        PreparedSymbolTileData? preparedSymbols = null,
+        SkiaPreparedTileTestHooks? testHooks = null)
     {
+        ArgumentNullException.ThrowIfNull(drawables);
+        if (preparedSymbols is not null)
+        {
+            if (!string.Equals(preparedSymbols.SourceId, key.SourceId, StringComparison.Ordinal)
+                || preparedSymbols.Tile != key.Tile
+                || preparedSymbols.ContentRevision != key.ContentRevision
+                || preparedSymbols.StyleRevision != key.StyleRevision)
+            {
+                throw new ArgumentException(
+                    "Prepared symbol data identity does not match the prepared tile key.",
+                    nameof(preparedSymbols));
+            }
+        }
+
         Key = key;
         TypedDrawables = drawables;
         Drawables = new ReadOnlyCollection<IPreparedDrawable>(drawables.Cast<IPreparedDrawable>().ToList());
+        _pathRelease = testHooks?.PathRelease ?? (static path => path.Dispose());
+        _symbolRelease = testHooks?.SymbolRelease ?? (static symbols => symbols.Dispose());
+        _beforeDisposeAttempt = testHooks?.BeforeDisposeAttempt;
+        testHooks?.BeforeOwnershipCommit?.Invoke();
+        _preparedSymbols = preparedSymbols;
     }
 
     public PreparedTileKey Key { get; }
     public IReadOnlyList<SkiaPreparedDrawable> TypedDrawables { get; }
     public IReadOnlyList<IPreparedDrawable> Drawables { get; }
+    internal PreparedSymbolTileData? PreparedSymbols => _preparedSymbols;
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     internal void ThrowIfDisposed()
@@ -107,25 +145,62 @@ public sealed class SkiaPreparedTile : IPreparedTile
 
     public void Dispose()
     {
+        // The seam is invoked before the atomic gate so a parallel test can
+        // deliberately align competing callers without changing production
+        // ownership semantics.
+        _beforeDisposeAttempt?.Invoke();
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        foreach (var drawable in TypedDrawables)
+        ExceptionDispatchInfo? firstFailure = null;
+        for (var drawableIndex = TypedDrawables.Count - 1; drawableIndex >= 0; drawableIndex--)
         {
-            foreach (var batch in drawable.Batches)
+            var drawable = TypedDrawables[drawableIndex];
+            for (var batchIndex = drawable.Batches.Count - 1; batchIndex >= 0; batchIndex--)
             {
-                foreach (var feature in batch.Features)
+                var batch = drawable.Batches[batchIndex];
+                for (var featureIndex = batch.Features.Count - 1; featureIndex >= 0; featureIndex--)
                 {
-                    foreach (var path in feature.Paths)
+                    var feature = batch.Features[featureIndex];
+                    for (var pathIndex = feature.Paths.Count - 1; pathIndex >= 0; pathIndex--)
                     {
-                        path.Dispose();
+                        var path = feature.Paths[pathIndex];
+                        try
+                        {
+                            _pathRelease(path);
+                        }
+                        catch (Exception exception) when (!IsProcessFatal(exception))
+                        {
+                            firstFailure ??= ExceptionDispatchInfo.Capture(exception);
+                        }
                     }
                 }
             }
         }
+
+        if (_preparedSymbols is not null)
+        {
+            try
+            {
+                _symbolRelease(_preparedSymbols);
+            }
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                firstFailure ??= ExceptionDispatchInfo.Capture(exception);
+            }
+        }
+
+        firstFailure?.Throw();
     }
+
+    private static bool IsProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException
+            or StackOverflowException
+            or AccessViolationException
+            or BadImageFormatException
+            or AppDomainUnloadedException;
 }
 
 internal static class SkiaPathBuilder

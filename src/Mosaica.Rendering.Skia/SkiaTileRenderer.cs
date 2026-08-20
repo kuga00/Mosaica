@@ -21,6 +21,7 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
     private static readonly AsyncLocal<Action<SkiaPaintSnapshot>?> PaintSnapshotObserver = new();
     private static readonly AsyncLocal<Action<SKPaint>?> PaintDisposedObserver = new();
     private static readonly AsyncLocal<Action<SKPathEffect>?> PathEffectDisposedObserver = new();
+    private static readonly AsyncLocal<Action<SKPath>?> PathDisposedObserver = new();
 
     public RenderBackendKind BackendKind => RenderBackendKind.Skia;
 
@@ -42,12 +43,45 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
         set => PathEffectDisposedObserver.Value = value;
     }
 
+    internal static Action<SKPath>? PathDisposedForTesting
+    {
+        get => PathDisposedObserver.Value;
+        set => PathDisposedObserver.Value = value;
+    }
+
     public SkiaPreparedTile PrepareTile(
         string sourceId,
         TileId tile,
         DecodedVectorTile decoded,
         CompiledStyle style,
         TileContentRevision contentRevision)
+        => PrepareTileCore(sourceId, tile, decoded, style, contentRevision, null);
+
+    internal SkiaPreparedTile PrepareTileWithSymbols(
+        string sourceId,
+        TileId tile,
+        DecodedVectorTile decoded,
+        CompiledStyle style,
+        TileContentRevision contentRevision,
+        PreparedSymbolTileData preparedSymbols,
+        SkiaPreparedTileTestHooks? testHooks = null) =>
+        PrepareTileCore(
+            sourceId,
+            tile,
+            decoded,
+            style,
+            contentRevision,
+            preparedSymbols ?? throw new ArgumentNullException(nameof(preparedSymbols)),
+            testHooks);
+
+    private SkiaPreparedTile PrepareTileCore(
+        string sourceId,
+        TileId tile,
+        DecodedVectorTile decoded,
+        CompiledStyle style,
+        TileContentRevision contentRevision,
+        PreparedSymbolTileData? preparedSymbols,
+        SkiaPreparedTileTestHooks? testHooks = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
         ArgumentNullException.ThrowIfNull(decoded);
@@ -69,6 +103,13 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
             foreach (var layer in style.Layers)
             {
                 if (!string.Equals(layer.SourceId, sourceId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                // Symbol geometry is prepared by the backend-neutral runtime.
+                // The Skia path preparer owns only fill/line native paths.
+                if (layer.Type == StyleLayerType.Symbol)
                 {
                     continue;
                 }
@@ -127,7 +168,8 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
                 }
             }
 
-            return new SkiaPreparedTile(key, drawables.AsReadOnly());
+            var ownershipKey = testHooks?.KeyOverride?.Invoke(key) ?? key;
+            return new SkiaPreparedTile(ownershipKey, drawables.AsReadOnly(), preparedSymbols, testHooks);
         }
         catch
         {
@@ -886,6 +928,7 @@ public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRende
             foreach (var path in feature.Paths)
             {
                 path.Dispose();
+                PathDisposedForTesting?.Invoke(path);
             }
         }
     }

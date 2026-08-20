@@ -1,10 +1,25 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Mosaica.Rendering;
 
 namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed class PublicApiAllowlistTests
 {
+    [Fact]
+    public void FriendAssembliesAreExact()
+    {
+        var friends = typeof(SkiaTileRenderer).Assembly
+            .GetCustomAttributes<InternalsVisibleToAttribute>()
+            .Select(attribute => attribute.AssemblyName)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(
+            ["Mosaica.Rendering.Skia.Tests", "Mosaica.UI.Avalonia"],
+            friends);
+    }
+
     [Fact]
     public void SkiaAssemblyExposesOnlyTheApprovedTypesAndMembers()
     {

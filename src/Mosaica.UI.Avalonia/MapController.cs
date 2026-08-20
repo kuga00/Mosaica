@@ -24,6 +24,7 @@ internal sealed class MapController : IAsyncDisposable
     private readonly Action<ReadyNotification>? _readyNotification;
     private readonly Action<TileVisibilityNotification>? _tileVisibilityNotification;
     private readonly Action<bool>? _tileVisibilityMonitorPathObserver;
+    private readonly Action<long>? _runtimeInvalidate;
     private readonly TimeProvider _timeProvider;
     private TileVisibilityReducer? _tileVisibilityReducer;
     private readonly List<Task> _shutdownTasks = new();
@@ -33,6 +34,8 @@ internal sealed class MapController : IAsyncDisposable
     private CameraState? _coverageCamera;
     private IMvtTileSource? _source;
     private CompiledStyle? _style;
+    private StyleRuntimeBinding? _styleRuntimeBinding;
+    private StyleRuntimeOwner? _runtimeOwner;
     private string? _sourceStyleDiagnostic;
     private TileLoadCoordinator<SkiaPreparedTile>? _coordinator;
     private TileSnapshotHandle<SkiaPreparedTile>? _currentHandle;
@@ -45,8 +48,10 @@ internal sealed class MapController : IAsyncDisposable
     private CancellationTokenSource? _tileVisibilityPollCts;
     private Task? _tileVisibilityPollTask;
     private readonly List<Task> _tileVisibilityPollTasks = new();
+    private static readonly AsyncLocal<Func<StyleRuntimeBinding, Action, SymbolPreparationRuntime>?> RuntimeFactoryObserver = new();
     private TileVisibilitySnapshot? _tileVisibilitySnapshot;
     private long _tileVisibilityRevision;
+    private long _runtimeGeneration;
     private bool _tileVisibilityDiagnosticsEnabled;
 
     private enum TileVisibilityResetMode
@@ -56,6 +61,12 @@ internal sealed class MapController : IAsyncDisposable
     }
 
     internal static readonly TimeSpan TileVisibilityPollInterval = TimeSpan.FromSeconds(1);
+
+    internal static Func<StyleRuntimeBinding, Action, SymbolPreparationRuntime>? RuntimeFactoryForTesting
+    {
+        get => RuntimeFactoryObserver.Value;
+        set => RuntimeFactoryObserver.Value = value;
+    }
 
     internal readonly record struct ReadyNotification(
         long Epoch,
@@ -92,7 +103,8 @@ internal sealed class MapController : IAsyncDisposable
         Action<ReadyNotification>? readyNotification,
         TimeProvider? timeProvider = null,
         Action<TileVisibilityNotification>? tileVisibilityNotification = null,
-        Action<bool>? tileVisibilityMonitorPathObserver = null)
+        Action<bool>? tileVisibilityMonitorPathObserver = null,
+        Action<long>? runtimeInvalidate = null)
     {
         ArgumentNullException.ThrowIfNull(viewport);
         _viewport = viewport;
@@ -102,6 +114,7 @@ internal sealed class MapController : IAsyncDisposable
         _timeProvider = timeProvider ?? TimeProvider.System;
         _tileVisibilityNotification = tileVisibilityNotification;
         _tileVisibilityMonitorPathObserver = tileVisibilityMonitorPathObserver;
+        _runtimeInvalidate = runtimeInvalidate;
     }
 
     public ViewportSnapshot Viewport
@@ -122,6 +135,49 @@ internal sealed class MapController : IAsyncDisposable
     public CompiledStyle? Style
     {
         get { lock (_gate) return _style; }
+    }
+
+    internal StyleRuntimeBinding? StyleRuntimeBinding
+    {
+        get { lock (_gate) return _styleRuntimeBinding; }
+    }
+
+    internal SymbolPreparationRuntime? SymbolRuntime
+    {
+        get { lock (_gate) return _runtimeOwner?.Runtime; }
+    }
+
+    internal Task? RuntimeOwnerCompletion
+    {
+        get { lock (_gate) return _runtimeOwner?.Completion; }
+    }
+
+    internal int UncompletedShutdownTaskCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                RemoveCompletedShutdownsLocked();
+                return _shutdownTasks.Count;
+            }
+        }
+    }
+
+    internal IReadOnlyList<Task> ShutdownTasksForTesting
+    {
+        get { lock (_gate) return _shutdownTasks.ToArray(); }
+    }
+
+    internal long RuntimeGeneration
+    {
+        get { lock (_gate) return _runtimeGeneration; }
+    }
+
+    internal PreparedSymbolTileData? GetPreparedSymbolsForTesting(SkiaPreparedTile tile)
+    {
+        ArgumentNullException.ThrowIfNull(tile);
+        return tile.PreparedSymbols;
     }
 
     internal string? SourceStyleDiagnostic
@@ -337,6 +393,15 @@ internal sealed class MapController : IAsyncDisposable
         lock (_gate)
         {
             ThrowIfDisposedLocked();
+
+            if (_styleRuntimeBinding is not null
+                && !ReferenceEquals(_styleRuntimeBinding.Context.Style, style))
+            {
+                StopCoordinatorLocked();
+                RetireRuntimeOwnerLocked();
+                _styleRuntimeBinding = null;
+            }
+
             if (ReferenceEquals(_style, style))
             {
                 return;
@@ -346,10 +411,12 @@ internal sealed class MapController : IAsyncDisposable
             _style = style;
             UpdateSourceStyleDiagnosticLocked();
 
-            if (!_attached || _source is null || _coordinator is null)
+            if (!_attached || _source is null || (_coordinator is null && style is null))
             {
                 return;
             }
+
+            EnsureCoordinatorLocked();
 
             if (style is null)
             {
@@ -380,6 +447,39 @@ internal sealed class MapController : IAsyncDisposable
             }
 
             SubmitCoverageFreshLocked();
+        }
+    }
+
+    internal void SetStyleRuntimeBinding(StyleRuntimeBinding? binding)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (ReferenceEquals(_styleRuntimeBinding, binding))
+            {
+                return;
+            }
+
+            StopCoordinatorLocked();
+            RetireRuntimeOwnerLocked();
+            _styleRuntimeBinding = binding;
+            if (binding is not null)
+            {
+                _style = binding.Context.Style;
+                var generation = checked(++_runtimeGeneration);
+                _runtimeOwner = new StyleRuntimeOwner(
+                    binding,
+                    _renderer,
+                    generation,
+                    _runtimeInvalidate);
+            }
+
+            UpdateSourceStyleDiagnosticLocked();
+            if (_attached && _source is not null && _style is not null)
+            {
+                EnsureCoordinatorLocked();
+                SubmitCoverageFreshLocked();
+            }
         }
     }
 
@@ -494,6 +594,7 @@ internal sealed class MapController : IAsyncDisposable
                 checked { _epoch++; }
                 _currentHandle = null;
                 StopCoordinatorLocked();
+                RetireRuntimeOwnerLocked();
             }
 
             RemoveCompletedShutdownsLocked();
@@ -937,10 +1038,16 @@ internal sealed class MapController : IAsyncDisposable
     {
         if (_coordinator is null && _source is not null)
         {
-            _coordinator = new TileLoadCoordinator<SkiaPreparedTile>(
-                _renderer,
-                _source,
-                _coordinatorOptions);
+            var preparer = _runtimeOwner?.Preparer;
+            _coordinator = preparer is null
+                ? new TileLoadCoordinator<SkiaPreparedTile>(
+                    _renderer,
+                    _source,
+                    _coordinatorOptions)
+                : new TileLoadCoordinator<SkiaPreparedTile>(
+                    preparer,
+                    _source,
+                    _coordinatorOptions);
         }
     }
 
@@ -959,6 +1066,7 @@ internal sealed class MapController : IAsyncDisposable
 
         var shutdown = coordinator.DisposeAsync().AsTask();
         _shutdownTasks.Add(shutdown);
+        _runtimeOwner?.TrackShutdown(shutdown);
         _ = shutdown.ContinueWith(
             static (task, state) =>
             {
@@ -974,6 +1082,45 @@ internal sealed class MapController : IAsyncDisposable
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
         RemoveCompletedShutdownsLocked();
+    }
+
+    private void RetireRuntimeOwnerLocked()
+    {
+        var owner = _runtimeOwner;
+        _runtimeOwner = null;
+        if (owner is null)
+        {
+            return;
+        }
+
+        owner.Retire();
+        var completion = owner.Completion;
+        _shutdownTasks.Add(completion);
+        _ = completion.ContinueWith(
+            static (task, state) =>
+            {
+                _ = task.Exception;
+                var controller = (MapController)state!;
+                lock (controller._gate)
+                {
+                    controller.RemoveCompletedShutdownsLocked();
+                }
+            },
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        RemoveCompletedShutdownsLocked();
+    }
+
+    internal bool IsCurrentRuntimeGeneration(long generation)
+    {
+        lock (_gate)
+        {
+            return !_disposed
+                && _runtimeOwner is not null
+                && _runtimeOwner.Generation == generation;
+        }
     }
 
     private void StartReadyMonitorLocked(
@@ -1227,6 +1374,125 @@ internal sealed class MapController : IAsyncDisposable
             or StackOverflowException
             or AccessViolationException
             or BadImageFormatException;
+
+    private sealed class StyleRuntimeOwner
+    {
+        private readonly object _gate = new();
+        private readonly HashSet<Task> _shutdowns = [];
+        private readonly TaskCompletionSource _completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private OwnerState _state = OwnerState.Active;
+
+        internal StyleRuntimeOwner(
+            StyleRuntimeBinding binding,
+            SkiaTileRenderer renderer,
+            long generation,
+            Action<long>? invalidate)
+        {
+            ArgumentNullException.ThrowIfNull(binding);
+            ArgumentNullException.ThrowIfNull(renderer);
+            Generation = generation;
+            var invalidateCallback = () => invalidate?.Invoke(generation);
+            Runtime = RuntimeFactoryForTesting?.Invoke(binding, invalidateCallback)
+                ?? new SymbolPreparationRuntime(
+                    binding.Context,
+                    binding.AssetResolver,
+                    GlyphBitmapLayout.Create(binding.GlyphPaddingX, binding.GlyphPaddingY),
+                    invalidateCallback,
+                    binding.DiagnosticSink);
+            Preparer = new SkiaSymbolTilePreparer(renderer, Runtime);
+            _ = Runtime.ExternalRetirementCompletion.ContinueWith(
+                static (_, state) => ((StyleRuntimeOwner)state!).TryComplete(),
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        internal long Generation { get; }
+        internal SymbolPreparationRuntime Runtime { get; }
+        internal SkiaSymbolTilePreparer Preparer { get; }
+        internal Task Completion => _completion.Task;
+
+        internal void TrackShutdown(Task shutdown)
+        {
+            ArgumentNullException.ThrowIfNull(shutdown);
+            lock (_gate)
+            {
+                if (_state == OwnerState.Disposed)
+                {
+                    _ = shutdown.Exception;
+                    return;
+                }
+
+                _shutdowns.Add(shutdown);
+            }
+
+            _ = shutdown.ContinueWith(
+                static (task, state) =>
+                {
+                    _ = task.Exception;
+                    var owner = (StyleRuntimeOwner)state!;
+                    lock (owner._gate)
+                    {
+                        owner._shutdowns.Remove(task);
+                    }
+
+                    owner.TryComplete();
+                },
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        internal void Retire()
+        {
+            var request = false;
+            lock (_gate)
+            {
+                if (_state == OwnerState.Active)
+                {
+                    _state = OwnerState.Retiring;
+                    request = true;
+                }
+            }
+
+            if (request)
+            {
+                Runtime.RequestExternalRetirement();
+            }
+
+            TryComplete();
+        }
+
+        private void TryComplete()
+        {
+            bool complete;
+            lock (_gate)
+            {
+                complete = _state == OwnerState.Retiring
+                    && _shutdowns.Count == 0
+                    && Runtime.ExternalRetirementCompletion.IsCompleted;
+                if (complete)
+                {
+                    _state = OwnerState.Disposed;
+                }
+            }
+
+            if (complete)
+            {
+                _completion.TrySetResult();
+            }
+        }
+
+        private enum OwnerState
+        {
+            Active,
+            Retiring,
+            Disposed,
+        }
+    }
 
     private sealed class ReadyMonitor
     {

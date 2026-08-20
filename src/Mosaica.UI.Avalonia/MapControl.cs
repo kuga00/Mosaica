@@ -19,6 +19,9 @@ public sealed class MapControl : Control
     private readonly CameraRefreshCoalescer _interactiveRefresh;
     private bool _cameraBatch;
     private bool _disposed;
+    private bool _runtimeBindingTransition;
+    private static readonly AsyncLocal<Func<bool>?> StyleControllerDispatchObserver = new();
+    private static readonly AsyncLocal<Func<Action, Action>?> RuntimeInvalidatePostWrapperObserver = new();
     private string? _sourceStyleDiagnostic;
     private TileVisibilitySnapshot? _tileVisibilitySnapshot;
     private long _appliedTileVisibilityRevision = -1;
@@ -36,6 +39,8 @@ public sealed class MapControl : Control
         CenterProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnCenterChanged(args));
         ZoomProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnZoomChanged(args));
         StyleProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnStyleChanged(args));
+        StyleRuntimeBindingProperty.Changed.AddClassHandler<MapControl>(
+            static (control, args) => control.OnStyleRuntimeBindingChanged(args));
         SourceProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnSourceChanged(args));
         IsTileVisibilityDiagnosticsEnabledProperty.Changed.AddClassHandler<MapControl>(
             static (control, args) => control.OnTileVisibilityDiagnosticsEnabledChanged(args));
@@ -70,7 +75,8 @@ public sealed class MapControl : Control
             coordinatorOptions,
             readyNotification: OnReadyNotification,
             timeProvider: timeProvider,
-            tileVisibilityNotification: OnTileVisibilityNotification);
+            tileVisibilityNotification: OnTileVisibilityNotification,
+            runtimeInvalidate: OnRuntimeInvalidate);
         _interactiveRefresh = new CameraRefreshCoalescer(
             animationFrameScheduler ?? new AvaloniaAnimationFrameScheduler(this),
             _controller.Refresh);
@@ -87,6 +93,21 @@ public sealed class MapControl : Control
 
     public static readonly StyledProperty<CompiledStyle?> StyleProperty =
         AvaloniaProperty.Register<MapControl, CompiledStyle?>(nameof(Style));
+
+    public static readonly StyledProperty<StyleRuntimeBinding?> StyleRuntimeBindingProperty =
+            AvaloniaProperty.Register<MapControl, StyleRuntimeBinding?>(nameof(StyleRuntimeBinding));
+
+    internal static Func<bool>? StyleControllerDispatchForTesting
+    {
+        get => StyleControllerDispatchObserver.Value;
+        set => StyleControllerDispatchObserver.Value = value;
+    }
+
+    internal static Func<Action, Action>? RuntimeInvalidatePostWrapperForTesting
+    {
+        get => RuntimeInvalidatePostWrapperObserver.Value;
+        set => RuntimeInvalidatePostWrapperObserver.Value = value;
+    }
 
     public static readonly StyledProperty<IMvtTileSource?> SourceProperty =
         AvaloniaProperty.Register<MapControl, IMvtTileSource?>(nameof(Source));
@@ -135,6 +156,16 @@ public sealed class MapControl : Control
         {
             EnsureUiThread();
             SetValue(StyleProperty, value);
+        }
+    }
+
+    public StyleRuntimeBinding? StyleRuntimeBinding
+    {
+        get => GetValue(StyleRuntimeBindingProperty);
+        set
+        {
+            EnsureUiThread();
+            SetValue(StyleRuntimeBindingProperty, value);
         }
     }
 
@@ -194,6 +225,8 @@ public sealed class MapControl : Control
     internal long Epoch => _controller.Epoch;
     internal long SubmitCount => _controller.SubmitCount;
     internal int InvalidateRequestCount => Volatile.Read(ref _invalidateRequestCount);
+
+    internal void RuntimeInvalidateForTesting(long generation) => OnRuntimeInvalidate(generation);
     internal int RenderPassCountForTesting => Volatile.Read(ref _renderPassCount);
     internal bool IsAnimationFramePendingForTesting => _interactiveRefresh.IsFramePending;
 
@@ -480,7 +513,54 @@ public sealed class MapControl : Control
     {
         EnsureUiThread();
         _interactiveRefresh.CancelWithoutRefresh();
-        _controller.SetStyle(args.GetNewValue<CompiledStyle?>());
+        var style = args.GetNewValue<CompiledStyle?>();
+        if (!_runtimeBindingTransition
+            && _controller.StyleRuntimeBinding is { } binding
+            && !ReferenceEquals(binding.Context.Style, style))
+        {
+            _runtimeBindingTransition = true;
+            try
+            {
+                SetValue(StyleRuntimeBindingProperty, null);
+            }
+            finally
+            {
+                _runtimeBindingTransition = false;
+            }
+        }
+
+        if (StyleControllerDispatchForTesting?.Invoke() != false)
+        {
+            _controller.SetStyle(style);
+        }
+        UpdateSourceStyleDiagnostic();
+        RequestInvalidate();
+    }
+
+    private void OnStyleRuntimeBindingChanged(AvaloniaPropertyChangedEventArgs args)
+    {
+        EnsureUiThread();
+        if (_runtimeBindingTransition)
+        {
+            return;
+        }
+
+        var binding = args.GetNewValue<StyleRuntimeBinding?>();
+        _interactiveRefresh.CancelWithoutRefresh();
+        _controller.SetStyleRuntimeBinding(binding);
+        if (binding is not null && !ReferenceEquals(Style, binding.Context.Style))
+        {
+            _runtimeBindingTransition = true;
+            try
+            {
+                SetValue(StyleProperty, binding.Context.Style);
+            }
+            finally
+            {
+                _runtimeBindingTransition = false;
+            }
+        }
+
         UpdateSourceStyleDiagnostic();
         RequestInvalidate();
     }
@@ -637,6 +717,34 @@ public sealed class MapControl : Control
     {
         Interlocked.Increment(ref _invalidateRequestCount);
         InvalidateVisual();
+    }
+
+    private void OnRuntimeInvalidate(long generation)
+    {
+        if (_disposed || !_controller.IsCurrentRuntimeGeneration(generation))
+        {
+            return;
+        }
+
+        void Apply()
+        {
+            if (_disposed || !_controller.IsCurrentRuntimeGeneration(generation))
+            {
+                return;
+            }
+
+            RequestInvalidate();
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            Apply();
+        }
+        else
+        {
+            var callback = RuntimeInvalidatePostWrapperForTesting?.Invoke(Apply) ?? Apply;
+            Dispatcher.UIThread.Post(callback);
+        }
     }
 
     private static void EnsureUiThread()

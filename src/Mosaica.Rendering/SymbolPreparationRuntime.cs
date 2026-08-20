@@ -12,6 +12,8 @@ internal sealed class SymbolPreparationRuntimeTestHooks
     internal Action? BeforeCommitPermit { get; init; }
     internal Action<int>? BeforeEnsureCommit { get; init; }
     internal Action? BeforeRegistration { get; init; }
+    internal Action<PreparedSymbolTileData>? AfterRegistration { get; init; }
+    internal Action<PreparedSymbolTileData>? AfterPreparedDisposed { get; init; }
     internal Action<PreparedSymbolTileData.RetryPermit>? AfterRetryPermitAcquired { get; init; }
     internal Func<IReadOnlyList<string>, int, GlyphEnsureResult>? EnsureRangeRequested { get; init; }
     internal Func<IReadOnlyList<string>, int, GlyphRecord?>? TryGetGlyph { get; init; }
@@ -32,6 +34,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private readonly HashSet<PreparedSymbolTileData> _live =
         new(ReferenceComparer<PreparedSymbolTileData>.Instance);
     private readonly TaskCompletionSource _disposeCompletion =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _externalRetirementCompletion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private RuntimeState _state = RuntimeState.Active;
     private int _activeOperations;
@@ -71,6 +75,14 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal CompiledStyle Style => _context.Style;
     internal RuntimeDiagnosticCollector Collector => _collector;
     internal Task DisposeCompletion => _disposeCompletion.Task;
+    internal Task ExternalRetirementCompletion => _externalRetirementCompletion.Task;
+    internal bool IsExternalRetiring
+    {
+        get
+        {
+            lock (_gate) return _state == RuntimeState.ExternalRetiring;
+        }
+    }
     internal int LiveRegistrationCount
     {
         get
@@ -92,7 +104,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         // registration is touched until the operation permit below succeeds.
         var build = BuildPrepared(sourceId, tile, decoded, contentRevision);
         _testHooks?.BeforeCommitPermit?.Invoke();
-        if (!TryEnterOperation())
+        if (!TryEnterPrepareOperation())
         {
             throw new ObjectDisposedException(nameof(SymbolPreparationRuntime));
         }
@@ -157,6 +169,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 _live.Add(prepared);
                 registered = true;
             }
+
+            _testHooks?.AfterRegistration?.Invoke(prepared);
 
             return prepared;
         }
@@ -229,7 +243,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
         try
         {
-            if (prepared.IsDisposed || !IsActive()) return false;
+            if (prepared.IsDisposed || !IsOperational()) return false;
             var result = _tryGetGlyph(fontStack, codePoint);
             if (prepared.IsDisposed || result is null) return false;
             glyph = result;
@@ -364,7 +378,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         var start = false;
         lock (_gate)
         {
-            if (_state != RuntimeState.Active) return;
+            if (_state is RuntimeState.Disposing or RuntimeState.Disposed) return;
             _state = RuntimeState.Disposing;
             if (_activeOperations == 0 && !_managerDisposeStarted)
             {
@@ -374,6 +388,32 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
 
         if (start) StartManagerDispose();
+    }
+
+    /// <summary>
+    /// Retires this runtime as an externally-owned binding generation. Unlike
+    /// the final <see cref="DisposeAsync"/> path it does not force-dispose
+    /// prepared payloads; the tile/cache owner remains responsible for them.
+    /// </summary>
+    internal void RequestExternalRetirement()
+    {
+        var start = false;
+        lock (_gate)
+        {
+            if (_state is RuntimeState.ExternalRetiring or RuntimeState.Disposing or RuntimeState.Disposed)
+            {
+                return;
+            }
+
+            _state = RuntimeState.ExternalRetiring;
+            if (_activeOperations == 0 && _live.Count == 0 && !_managerDisposeStarted)
+            {
+                _managerDisposeStarted = true;
+                start = true;
+            }
+        }
+
+        if (start) StartExternalManagerDispose();
     }
 
     public ValueTask DisposeAsync()
@@ -626,15 +666,25 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         lock (_gate)
         {
+            if (_state is RuntimeState.Disposing or RuntimeState.Disposed) return false;
+            _activeOperations++;
+            return true;
+        }
+    }
+
+    private bool TryEnterPrepareOperation()
+    {
+        lock (_gate)
+        {
             if (_state != RuntimeState.Active) return false;
             _activeOperations++;
             return true;
         }
     }
 
-    private bool IsActive()
+    private bool IsOperational()
     {
-        lock (_gate) return _state == RuntimeState.Active;
+        lock (_gate) return _state is RuntimeState.Active or RuntimeState.ExternalRetiring;
     }
 
     private void LeaveOperation()
@@ -649,9 +699,21 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 _managerDisposeStarted = true;
                 start = true;
             }
+            else if (_state == RuntimeState.ExternalRetiring
+                && _activeOperations == 0
+                && _live.Count == 0
+                && !_managerDisposeStarted)
+            {
+                _managerDisposeStarted = true;
+                start = true;
+            }
         }
 
-        if (start) StartManagerDispose();
+        if (start)
+        {
+            if (IsExternalRetiring) StartExternalManagerDispose();
+            else StartManagerDispose();
+        }
     }
 
     private void StartManagerDispose()
@@ -677,6 +739,35 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
             foreach (var prepared in retired) prepared.Dispose();
             _disposeCompletion.TrySetResult();
+            _externalRetirementCompletion.TrySetResult();
+        }
+    }
+
+    private void StartExternalManagerDispose()
+    {
+        _ = CompleteExternalRetirementAsync();
+    }
+
+    private async Task CompleteExternalRetirementAsync()
+    {
+        try
+        {
+            await _glyphManager.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _state = RuntimeState.Disposed;
+            }
+
+            // External retirement is a complete terminal disposal of the
+            // manager, even though it deliberately leaves tile-owned payloads
+            // alone. A later standalone DisposeAsync must therefore be an
+            // already-completed no-op rather than waiting on the standalone
+            // completion source forever.
+            _disposeCompletion.TrySetResult();
+            _externalRetirementCompletion.TrySetResult();
         }
     }
 
@@ -692,9 +783,22 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 _managerDisposeStarted = true;
                 start = true;
             }
+            else if (_state == RuntimeState.ExternalRetiring && _activeOperations == 0
+                && _live.Count == 0 && !_managerDisposeStarted)
+            {
+                _managerDisposeStarted = true;
+                start = true;
+            }
+
         }
 
-        if (start) StartManagerDispose();
+        _testHooks?.AfterPreparedDisposed?.Invoke(prepared);
+
+        if (start)
+        {
+            if (IsExternalRetiring) StartExternalManagerDispose();
+            else StartManagerDispose();
+        }
     }
 
     private void OnControlEvent(GlyphAssetManagerControlEventEnvelope envelope)
@@ -756,6 +860,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private enum RuntimeState
     {
         Active = 0,
+        ExternalRetiring,
         Disposing,
         Disposed,
     }

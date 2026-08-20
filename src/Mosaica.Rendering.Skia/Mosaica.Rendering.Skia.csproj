@@ -5,5 +5,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Mosaica.Rendering.Skia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.UI.Avalonia" />
   </ItemGroup>
 </Project>

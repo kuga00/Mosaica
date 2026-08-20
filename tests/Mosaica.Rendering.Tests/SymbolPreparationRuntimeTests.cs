@@ -660,6 +660,154 @@ public sealed class SymbolPreparationRuntimeTests
     }
 
     [Fact]
+    public async Task ExternalRetirementRejectsNewPrepareButKeepsExistingPayloadOperational()
+    {
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            TryGetGlyph = (_, _) => new GlyphRecord(
+                65,
+                new byte[] { 1 },
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1),
+        };
+        var runtime = new SymbolPreparationRuntime(
+            Style("A", ""),
+            new FakeResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            testHooks: hooks);
+        using var prepared = runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            Tile(Feature("unused", "value")),
+            new TileContentRevision(1));
+
+        runtime.RequestExternalRetirement();
+
+        Assert.True(runtime.IsExternalRetiring);
+        Assert.Throws<ObjectDisposedException>(() => runtime.PrepareTile(
+            "src",
+            new TileId(1, 0, 0),
+            Tile(Feature("unused", "value")),
+            new TileContentRevision(2)));
+        Assert.True(runtime.TryGetGlyph(prepared, ["A"], 65, out var glyph));
+        Assert.Equal((uint)65, glyph.Id);
+        Assert.False(runtime.ExternalRetirementCompletion.IsCompleted);
+
+        prepared.Dispose();
+        await runtime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(runtime.ExternalRetirementCompletion.IsCompletedSuccessfully);
+        await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task ExternalRetirementAfterPreparePermitAllowsRegistrationUntilPayloadRelease()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            BeforeRegistration = () =>
+            {
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(5));
+            },
+        };
+        var runtime = new SymbolPreparationRuntime(
+            Style("A", ""),
+            new FakeResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            testHooks: hooks);
+        var prepareTask = Task.Run(() => runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            Tile(Feature("unused", "value")),
+            new TileContentRevision(1)));
+
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
+        runtime.RequestExternalRetirement();
+        release.Set();
+        using var prepared = await prepareTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(runtime.IsExternalRetiring);
+        Assert.Equal(1, runtime.LiveRegistrationCount);
+        Assert.False(runtime.ExternalRetirementCompletion.IsCompleted);
+        prepared.Dispose();
+        await runtime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, runtime.LiveRegistrationCount);
+        Assert.True(runtime.ExternalRetirementCompletion.IsCompletedSuccessfully);
+        await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task ExternalRetirementBeforePreparePermitHasNoEnsureOrLiveRegistration()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var resolver = new FakeResolver();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            BeforeCommitPermit = () =>
+            {
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(5));
+            },
+        };
+        var runtime = new SymbolPreparationRuntime(
+            Style("A", ""),
+            resolver,
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            testHooks: hooks);
+        var prepareTask = Task.Run(() => runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            Tile(Feature("unused", "value")),
+            new TileContentRevision(1)));
+
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
+        runtime.RequestExternalRetirement();
+        release.Set();
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
+            await prepareTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(0, resolver.GlyphCalls);
+        Assert.Equal(0, runtime.LiveRegistrationCount);
+        await runtime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task StandaloneDisposeEscalatesExternalRetirementAndForceReleasesPayload()
+    {
+        var runtime = new SymbolPreparationRuntime(
+            Style("A", ""),
+            new FakeResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { });
+        var prepared = runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            Tile(Feature("unused", "value")),
+            new TileContentRevision(1));
+        runtime.RequestExternalRetirement();
+
+        await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(prepared.IsDisposed);
+        Assert.Equal(0, runtime.LiveRegistrationCount);
+        Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
+        Assert.True(runtime.ExternalRetirementCompletion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
     public async Task PrepareTile_SinkReentryCanSnapshotPrepareAndRequestDispose()
     {
         SymbolPreparationRuntime? runtime = null;
@@ -681,6 +829,55 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(entered.IsSet);
         await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task PreparedDisposeCallbackDoesNotHoldRuntimeGate()
+    {
+        SymbolPreparationRuntime? runtime = null;
+        var callbackCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reentryDone = new ManualResetEventSlim(false);
+        Exception? reentryError = null;
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            AfterPreparedDisposed = prepared =>
+            {
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        runtime!.RequestExternalRetirement();
+                    }
+                    catch (Exception exception)
+                    {
+                        reentryError = exception;
+                    }
+                    finally
+                    {
+                        reentryDone.Set();
+                    }
+                });
+                Assert.True(reentryDone.Wait(TimeSpan.FromSeconds(2)));
+                Assert.Null(reentryError);
+                callbackCompleted.TrySetResult(true);
+            },
+        };
+        runtime = new SymbolPreparationRuntime(
+            Style("A", ""),
+            new FakeResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            testHooks: hooks);
+
+        var prepared = runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            Tile(Feature("name", "A")),
+            new TileContentRevision(1));
+        prepared.Dispose();
+
+        await callbackCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Fact]

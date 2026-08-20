@@ -26,6 +26,8 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly object _gate = new();
     private readonly ViewportSnapshot _viewport;
     private readonly FrameDrawItem[] _items;
+    private readonly AvaloniaLabelFramePass? _labelPass;
+    private readonly LabelFrameItem<SkiaPreparedTile>[]? _labelItems;
     private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
     private readonly SkiaTileRenderer _renderer;
     private readonly SizeD _backingSize;
@@ -44,7 +46,8 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             new SizeD(
                 Math.Max(1.0, viewport.Metrics.PhysicalSize.Width),
                 Math.Max(1.0, viewport.Metrics.PhysicalSize.Height)),
-            new PhysicalPoint(0, 0))
+            new PhysicalPoint(0, 0),
+            labelPass: null)
     {
     }
 
@@ -54,7 +57,8 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         IEnumerable<PreparedTileLease<SkiaPreparedTile>> leases,
         SkiaTileRenderer renderer,
         SizeD backingSize,
-        PhysicalPoint viewportOriginPhysical)
+        PhysicalPoint viewportOriginPhysical,
+        AvaloniaLabelFramePass? labelPass = null)
     {
         ArgumentNullException.ThrowIfNull(viewport);
         ArgumentNullException.ThrowIfNull(items);
@@ -62,6 +66,12 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         ArgumentNullException.ThrowIfNull(renderer);
         _viewport = viewport;
         _items = items.ToArray();
+        _labelPass = labelPass;
+        _labelItems = labelPass is null
+            ? null
+            : _items
+                .Select(static item => new LabelFrameItem<SkiaPreparedTile>(item.Placement, item.Lease))
+                .ToArray();
         var uniqueLeases = new List<PreparedTileLease<SkiaPreparedTile>>();
         var seenLeases = new HashSet<PreparedTileLease<SkiaPreparedTile>>(ReferenceEqualityComparer.Instance);
         foreach (var lease in leases)
@@ -86,7 +96,28 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     public Rect Bounds { get; }
 
     internal IReadOnlyList<FrameDrawItem> ItemsForTesting => _items;
+    internal AvaloniaLabelFramePass? LabelPassForTesting => _labelPass;
+    internal IReadOnlyList<LabelFrameItem<SkiaPreparedTile>>? LabelItemsForTesting => _labelItems;
     internal IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> LeasesForTesting => _leases;
+
+    internal static Action<string>? RenderStageObserverForTesting { get; set; }
+    internal static Action<FrameDrawOperation>? RenderOperationObserverForTesting { get; set; }
+    internal static Action<Exception>? RenderFailureObserverForTesting { get; set; }
+    internal static Action<string>? CleanupDiagnosticObserverForTesting { get; set; }
+    internal static Action<IReadOnlyList<PreparedTileLease<SkiaPreparedTile>>>?
+        RenderLeaseStateObserverForTesting { get; set; }
+
+    private static Func<
+        global::Avalonia.Media.ImmediateDrawingContext,
+        ISkiaSharpApiLeaseFeature?>? FeatureLookupObserver;
+
+    internal static Func<
+        global::Avalonia.Media.ImmediateDrawingContext,
+        ISkiaSharpApiLeaseFeature?>? FeatureLookupForTesting
+    {
+        get => Volatile.Read(ref FeatureLookupObserver);
+        set => Volatile.Write(ref FeatureLookupObserver, value);
+    }
 
     public bool HitTest(Point p) => Bounds.Contains(p);
 
@@ -98,39 +129,130 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         {
             RunRenderBodyLocked(() =>
             {
-            ArgumentNullException.ThrowIfNull(context);
+                RenderOperationObserverForTesting?.Invoke(this);
+                RenderCore(context);
+            });
+        }
+    }
 
-            var feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
-            if (feature is null)
+    private void RenderCore(global::Avalonia.Media.ImmediateDrawingContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        var featureLookup = FeatureLookupForTesting;
+        var feature = featureLookup is null
+            ? context.TryGetFeature<ISkiaSharpApiLeaseFeature>()
+            : featureLookup(context);
+        if (feature is null)
+        {
+            return;
+        }
+
+        ResolvedLabelFramePlan<SkiaPreparedTile>? labelPlan = null;
+        ExceptionDispatchInfo? primary = null;
+        ExceptionDispatchInfo? fatalCleanup = null;
+        try
+        {
+            if (_labelPass is not null)
             {
-                return;
+                RenderStageObserverForTesting?.Invoke("PrepareFrame");
+                labelPlan = _labelPass.Planner.PrepareFrame(
+                    _labelItems!,
+                    _viewport,
+                    CancellationToken.None);
             }
 
+            RenderStageObserverForTesting?.Invoke("FeatureLease");
             using var apiLease = feature.Lease();
             CanvasMatrixForTesting?.Invoke(
                 apiLease.SkCanvas.TotalMatrix,
                 apiLease.SkCanvas.DeviceClipBounds,
                 false);
+            RenderStageObserverForTesting?.Invoke("SurfaceBorrow");
             using var surface = SkiaRenderSurface.Borrow(
                 apiLease.SkCanvas,
                 _backingSize,
                 _viewportOriginPhysical,
                 canvasHasDeviceScale: true);
             using var frame = _renderer.BeginFrame(surface, _viewport);
+            RenderStageObserverForTesting?.Invoke("BeginFrame");
             CanvasMatrixForTesting?.Invoke(
                 apiLease.SkCanvas.TotalMatrix,
                 apiLease.SkCanvas.DeviceClipBounds,
                 true);
-            if (frame.IsNoOp)
+            if (!frame.IsNoOp)
             {
-                return;
+                foreach (var item in _items)
+                {
+                    RenderStageObserverForTesting?.Invoke("DrawTile");
+                    _renderer.DrawTile(frame, item.Lease, item.Placement);
+                }
+
+                if (_labelPass is not null)
+                {
+                    RenderStageObserverForTesting?.Invoke("DrawLabels");
+                    _labelPass.Renderer.DrawLabels(frame, labelPlan!);
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            primary = ExceptionDispatchInfo.Capture(exception);
+        }
+        finally
+        {
+            if (labelPlan is not null)
+            {
+                try
+                {
+                    RenderStageObserverForTesting?.Invoke("PlanDispose");
+                    labelPlan.Dispose();
+                }
+                catch (Exception cleanup) when (!IsProcessFatal(cleanup))
+                {
+                    if (primary is null)
+                    {
+                        primary = ExceptionDispatchInfo.Capture(cleanup);
+                    }
+                    else
+                    {
+                        ReportCleanupFailureNoThrow(
+                            "Label frame plan disposal failed after render failure",
+                            cleanup);
+                    }
+                }
+                catch (Exception cleanup)
+                {
+                    // Fatal cleanup failures are never downgraded to a
+                    // diagnostic, even when the render already has a primary
+                    // failure.  Preserve the fatal exception until all outer
+                    // bookkeeping is complete, then rethrow it below.
+                    fatalCleanup ??= ExceptionDispatchInfo.Capture(cleanup);
+                }
+            }
+        }
+
+        if (fatalCleanup is not null)
+        {
+            try
+            {
+                RenderFailureObserverForTesting?.Invoke(fatalCleanup.SourceException);
+            }
+            catch
+            {
+                // Failure observers are test-only diagnostics and cannot mask
+                // the fatal cleanup exception that must escape.
             }
 
-            foreach (var item in _items)
-            {
-                _renderer.DrawTile(frame, item.Lease, item.Placement);
-            }
-            });
+            fatalCleanup.Throw();
+        }
+
+        RenderLeaseStateObserverForTesting?.Invoke(_leases);
+
+        if (primary is not null)
+        {
+            RenderFailureObserverForTesting?.Invoke(primary.SourceException);
+            primary.Throw();
         }
     }
 
@@ -164,12 +286,14 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
 
     /// <summary>Test-only notification emitted before Dispose waits on _gate.</summary>
     internal Action? BeforeDisposeLockForTesting { get; set; }
+    internal Action? AfterDisposeLockForTesting { get; set; }
 
     public void Dispose()
     {
         BeforeDisposeLockForTesting?.Invoke();
         lock (_gate)
         {
+            AfterDisposeLockForTesting?.Invoke();
             if (_disposed)
             {
                 return;
@@ -185,7 +309,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 }
                 catch (Exception exception) when (!IsProcessFatal(exception))
                 {
-                    Debug.WriteLine($"Prepared tile lease disposal failed: {exception}");
+                    ReportCleanupFailureNoThrow("Prepared tile lease disposal failed", exception);
                 }
                 catch (Exception exception)
                 {
@@ -213,6 +337,40 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             or StackOverflowException
             or AccessViolationException
             or BadImageFormatException;
+
+    private static void ReportCleanupFailureNoThrow(string prefix, Exception exception)
+    {
+        try
+        {
+            string formatted;
+            try
+            {
+                // Exception.ToString is user-overridable and may throw.
+                formatted = exception.ToString();
+            }
+            catch
+            {
+                formatted = exception.GetType().FullName ?? "Exception";
+            }
+
+            try
+            {
+                var diagnostic = prefix + ": " + formatted;
+                CleanupDiagnosticObserverForTesting?.Invoke(diagnostic);
+
+                Debug.WriteLine(diagnostic);
+            }
+            catch
+            {
+                // Debug/Trace listeners are external code.  A listener failure
+                // must never replace the render primary or interrupt cleanup.
+            }
+        }
+        catch
+        {
+            // Formatting/diagnostic code is strictly best effort.
+        }
+    }
 }
 
 /// <summary>
@@ -229,7 +387,8 @@ internal static class FrameDrawPlanBuilder
         SkiaTileRenderer renderer,
         SizeD backingSize,
         PhysicalPoint viewportOriginPhysical,
-        FrameDrawPlanBuildHooks? hooks = null)
+        FrameDrawPlanBuildHooks? hooks = null,
+        AvaloniaLabelFramePass? labelPass = null)
     {
         ArgumentNullException.ThrowIfNull(viewport);
         ArgumentNullException.ThrowIfNull(placements);
@@ -304,7 +463,8 @@ internal static class FrameDrawPlanBuilder
                     byTile.Values,
                     renderer,
                     backingSize,
-                    viewportOriginPhysical);
+                    viewportOriginPhysical,
+                    labelPass);
             return new FrameDrawPlan(operation, byTile.Values);
         }
         catch
@@ -323,6 +483,48 @@ internal static class FrameDrawPlanBuilder
 
             throw;
         }
+    }
+}
+
+/// <summary>
+/// Internal Avalonia adapter for the S6c-3 frame label pass. It owns exactly
+/// one planner/renderer pair for one runtime generation and is intentionally
+/// replaced by the real Skia label renderer in S6d.
+/// </summary>
+internal sealed class AvaloniaLabelFramePass
+{
+    internal AvaloniaLabelFramePass(
+        ILabelFramePlanner<SkiaPreparedTile> planner,
+        ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame> renderer)
+    {
+        Planner = planner ?? throw new ArgumentNullException(nameof(planner));
+        Renderer = renderer ?? throw new ArgumentNullException(nameof(renderer));
+    }
+
+    internal ILabelFramePlanner<SkiaPreparedTile> Planner { get; }
+    internal ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame> Renderer { get; }
+
+    internal static AvaloniaLabelFramePass Create(SymbolPreparationRuntime runtime)
+    {
+        ArgumentNullException.ThrowIfNull(runtime);
+        return new AvaloniaLabelFramePass(
+            new PointTextLabelFramePlanner<SkiaPreparedTile>(
+                new PointLabelCandidatePlanner(runtime),
+                static tile => tile.IsDisposed ? null : tile.PreparedSymbols),
+            new DeferredSkiaLabelRenderer());
+    }
+}
+
+/// <summary>
+/// S6c-3 deferred consumer. It receives the exact resolved plan but performs
+/// no Skia draw and retains no plan; S6d replaces this service at one seam.
+/// </summary>
+internal sealed class DeferredSkiaLabelRenderer : ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame>
+{
+    public void DrawLabels(SkiaRenderFrame frame, ResolvedLabelFramePlan<SkiaPreparedTile> plan)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        ArgumentNullException.ThrowIfNull(plan);
     }
 }
 

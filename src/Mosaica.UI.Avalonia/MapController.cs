@@ -68,6 +68,15 @@ internal sealed class MapController : IAsyncDisposable
         set => RuntimeFactoryObserver.Value = value;
     }
 
+    private static readonly AsyncLocal<Func<SymbolPreparationRuntime, AvaloniaLabelFramePass>?>
+        LabelPassFactoryObserver = new();
+
+    internal static Func<SymbolPreparationRuntime, AvaloniaLabelFramePass>? LabelPassFactoryForTesting
+    {
+        get => LabelPassFactoryObserver.Value;
+        set => LabelPassFactoryObserver.Value = value;
+    }
+
     internal readonly record struct ReadyNotification(
         long Epoch,
         TileSnapshotHandle<SkiaPreparedTile> Handle,
@@ -145,6 +154,11 @@ internal sealed class MapController : IAsyncDisposable
     internal SymbolPreparationRuntime? SymbolRuntime
     {
         get { lock (_gate) return _runtimeOwner?.Runtime; }
+    }
+
+    internal AvaloniaLabelFramePass? LabelPassForTesting
+    {
+        get { lock (_gate) return _runtimeOwner?.Pass; }
     }
 
     internal Task? RuntimeOwnerCompletion
@@ -569,6 +583,7 @@ internal sealed class MapController : IAsyncDisposable
                         ApplyTileVisibilityFrameLocked(_currentHandle!, observations),
                 }
                 : null;
+            var labelPass = _runtimeOwner?.Pass;
             return FrameDrawPlanBuilder.Build(
                 _viewport,
                 _placements,
@@ -576,7 +591,8 @@ internal sealed class MapController : IAsyncDisposable
                 _renderer,
                 backing,
                 new PhysicalPoint(0, 0),
-                hooks);
+                hooks,
+                labelPass);
         }
     }
 
@@ -1401,6 +1417,8 @@ internal sealed class MapController : IAsyncDisposable
                     invalidateCallback,
                     binding.DiagnosticSink);
             Preparer = new SkiaSymbolTilePreparer(renderer, Runtime);
+            Pass = LabelPassFactoryForTesting?.Invoke(Runtime)
+                ?? AvaloniaLabelFramePass.Create(Runtime);
             _ = Runtime.ExternalRetirementCompletion.ContinueWith(
                 static (_, state) => ((StyleRuntimeOwner)state!).TryComplete(),
                 this,
@@ -1412,6 +1430,7 @@ internal sealed class MapController : IAsyncDisposable
         internal long Generation { get; }
         internal SymbolPreparationRuntime Runtime { get; }
         internal SkiaSymbolTilePreparer Preparer { get; }
+        internal AvaloniaLabelFramePass Pass { get; }
         internal Task Completion => _completion.Task;
 
         internal void TrackShutdown(Task shutdown)

@@ -436,22 +436,27 @@ public sealed class Stage1ControllerTests
         var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var disposeStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposeEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         operation.BeforeRenderForTesting = () =>
         {
             entered.TrySetResult(true);
             release.Task.GetAwaiter().GetResult();
         };
         operation.BeforeDisposeLockForTesting = () => disposeStarted.TrySetResult(true);
+        operation.AfterDisposeLockForTesting = () => disposeEntered.TrySetResult(true);
 
         var render = Task.Run(() => Assert.Throws<ArgumentNullException>(() => operation.Render(null!)));
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
         var dispose = Task.Run(operation.Dispose);
         await disposeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await Task.Delay(50);
         Assert.False(dispose.IsCompleted);
+        Assert.False(disposeEntered.Task.IsCompleted);
 
         release.SetResult(true);
         await render;
         await dispose;
+        Assert.True(disposeEntered.Task.IsCompletedSuccessfully);
         Assert.Equal(1, disposed);
     }
 

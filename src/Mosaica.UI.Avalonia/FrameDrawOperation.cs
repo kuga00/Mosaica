@@ -149,7 +149,11 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         }
 
         ResolvedLabelFramePlan<SkiaPreparedTile>? labelPlan = null;
+        IDisposable? apiLeaseForCleanup = null;
+        SkiaRenderSurface? surfaceForCleanup = null;
+        SkiaRenderFrame? frameForCleanup = null;
         ExceptionDispatchInfo? primary = null;
+        ExceptionDispatchInfo? cleanupFailure = null;
         ExceptionDispatchInfo? fatalCleanup = null;
         try
         {
@@ -163,18 +167,21 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             }
 
             RenderStageObserverForTesting?.Invoke("FeatureLease");
-            using var apiLease = feature.Lease();
+            var apiLease = feature.Lease();
+            apiLeaseForCleanup = apiLease;
             CanvasMatrixForTesting?.Invoke(
                 apiLease.SkCanvas.TotalMatrix,
                 apiLease.SkCanvas.DeviceClipBounds,
                 false);
             RenderStageObserverForTesting?.Invoke("SurfaceBorrow");
-            using var surface = SkiaRenderSurface.Borrow(
+            var surface = SkiaRenderSurface.Borrow(
                 apiLease.SkCanvas,
                 _backingSize,
                 _viewportOriginPhysical,
                 canvasHasDeviceScale: true);
-            using var frame = _renderer.BeginFrame(surface, _viewport);
+            surfaceForCleanup = surface;
+            var frame = _renderer.BeginFrame(surface, _viewport);
+            frameForCleanup = frame;
             RenderStageObserverForTesting?.Invoke("BeginFrame");
             CanvasMatrixForTesting?.Invoke(
                 apiLease.SkCanvas.TotalMatrix,
@@ -201,58 +208,130 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         }
         finally
         {
+            if (frameForCleanup is not null)
+            {
+                try
+                {
+                    frameForCleanup.Dispose();
+                }
+                catch (Exception cleanup)
+                {
+                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, cleanup);
+                }
+            }
+
+            if (surfaceForCleanup is not null)
+            {
+                try
+                {
+                    surfaceForCleanup.Dispose();
+                }
+                catch (Exception cleanup)
+                {
+                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, cleanup);
+                }
+            }
+
+            if (apiLeaseForCleanup is not null)
+            {
+                try
+                {
+                    apiLeaseForCleanup.Dispose();
+                }
+                catch (Exception cleanup)
+                {
+                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, cleanup);
+                }
+            }
+
             if (labelPlan is not null)
             {
                 try
                 {
                     RenderStageObserverForTesting?.Invoke("PlanDispose");
-                    labelPlan.Dispose();
                 }
-                catch (Exception cleanup) when (!IsProcessFatal(cleanup))
+                catch (Exception observerFailure)
                 {
-                    if (primary is null)
-                    {
-                        primary = ExceptionDispatchInfo.Capture(cleanup);
-                    }
-                    else
-                    {
-                        ReportCleanupFailureNoThrow(
-                            "Label frame plan disposal failed after render failure",
-                            cleanup);
-                    }
+                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, observerFailure);
+                }
+
+                try
+                {
+                    labelPlan.Dispose();
                 }
                 catch (Exception cleanup)
                 {
-                    // Fatal cleanup failures are never downgraded to a
-                    // diagnostic, even when the render already has a primary
-                    // failure.  Preserve the fatal exception until all outer
-                    // bookkeeping is complete, then rethrow it below.
-                    fatalCleanup ??= ExceptionDispatchInfo.Capture(cleanup);
+                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, cleanup);
                 }
             }
         }
 
         if (fatalCleanup is not null)
         {
-            try
-            {
-                RenderFailureObserverForTesting?.Invoke(fatalCleanup.SourceException);
-            }
-            catch
-            {
-                // Failure observers are test-only diagnostics and cannot mask
-                // the fatal cleanup exception that must escape.
-            }
-
+            InvokeRenderFailureObserverNoThrow(fatalCleanup.SourceException);
             fatalCleanup.Throw();
         }
 
-        RenderLeaseStateObserverForTesting?.Invoke(_leases);
+        try
+        {
+            RenderLeaseStateObserverForTesting?.Invoke(_leases);
+        }
+        catch (Exception observerFailure)
+        {
+            CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, observerFailure);
+        }
+
+        if (fatalCleanup is not null)
+        {
+            InvokeRenderFailureObserverNoThrow(fatalCleanup.SourceException);
+            fatalCleanup.Throw();
+        }
 
         if (primary is not null)
         {
-            RenderFailureObserverForTesting?.Invoke(primary.SourceException);
+            if (cleanupFailure is not null)
+            {
+                ReportCleanupFailureNoThrow(
+                    "Render resource cleanup failed after render failure",
+                    cleanupFailure.SourceException);
+            }
+
+            InvokeRenderFailureObserverNoThrow(primary.SourceException);
             primary.Throw();
+        }
+
+        if (cleanupFailure is not null)
+        {
+            InvokeRenderFailureObserverNoThrow(cleanupFailure.SourceException);
+            cleanupFailure.Throw();
+        }
+    }
+
+    private static void CaptureCleanupFailure(
+        ref ExceptionDispatchInfo? firstNonFatal,
+        ref ExceptionDispatchInfo? firstFatal,
+        Exception exception)
+    {
+        if (IsProcessFatal(exception))
+        {
+            firstFatal ??= ExceptionDispatchInfo.Capture(exception);
+        }
+        else
+        {
+            firstNonFatal ??= ExceptionDispatchInfo.Capture(exception);
+        }
+    }
+
+    private static void InvokeRenderFailureObserverNoThrow(Exception exception)
+    {
+        try
+        {
+            RenderFailureObserverForTesting?.Invoke(exception);
+        }
+        catch
+        {
+            // Failure observers are diagnostics and cannot replace the
+            // render or cleanup exception that is being delivered.
         }
     }
 
@@ -504,27 +583,17 @@ internal sealed class AvaloniaLabelFramePass
     internal ILabelFramePlanner<SkiaPreparedTile> Planner { get; }
     internal ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame> Renderer { get; }
 
-    internal static AvaloniaLabelFramePass Create(SymbolPreparationRuntime runtime)
+    internal static AvaloniaLabelFramePass Create(
+        SymbolPreparationRuntime runtime,
+        SkiaTileRenderer renderer)
     {
         ArgumentNullException.ThrowIfNull(runtime);
+        ArgumentNullException.ThrowIfNull(renderer);
         return new AvaloniaLabelFramePass(
             new PointTextLabelFramePlanner<SkiaPreparedTile>(
                 new PointLabelCandidatePlanner(runtime),
                 static tile => tile.IsDisposed ? null : tile.PreparedSymbols),
-            new DeferredSkiaLabelRenderer());
-    }
-}
-
-/// <summary>
-/// S6c-3 deferred consumer. It receives the exact resolved plan but performs
-/// no Skia draw and retains no plan; S6d replaces this service at one seam.
-/// </summary>
-internal sealed class DeferredSkiaLabelRenderer : ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame>
-{
-    public void DrawLabels(SkiaRenderFrame frame, ResolvedLabelFramePlan<SkiaPreparedTile> plan)
-    {
-        ArgumentNullException.ThrowIfNull(frame);
-        ArgumentNullException.ThrowIfNull(plan);
+            renderer);
     }
 }
 

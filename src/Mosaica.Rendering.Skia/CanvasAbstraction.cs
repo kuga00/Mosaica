@@ -11,6 +11,12 @@ internal interface ICanvasAdapter
     void RotateDegrees(float degrees);
     void ClipRect(float left, float top, float right, float bottom);
     void DrawPath(SKPath path, SKPaint paint);
+    void DrawImage(
+        SKImage image,
+        SKRect source,
+        SKRect destination,
+        SKSamplingOptions sampling,
+        SKPaint paint) => throw new NotSupportedException("This canvas adapter does not support image drawing.");
     void Concat(SKMatrix matrix);
     SKMatrix TotalMatrix { get; }
     bool IsClipRect { get; }
@@ -28,6 +34,12 @@ internal sealed class SkiaCanvasAdapter(SKCanvas canvas) : ICanvasAdapter
     public void RotateDegrees(float degrees) => canvas.RotateDegrees(degrees);
     public void ClipRect(float left, float top, float right, float bottom) => canvas.ClipRect(new SKRect(left, top, right, bottom));
     public void DrawPath(SKPath path, SKPaint paint) => canvas.DrawPath(path, paint);
+    public void DrawImage(
+        SKImage image,
+        SKRect source,
+        SKRect destination,
+        SKSamplingOptions sampling,
+        SKPaint paint) => canvas.DrawImage(image, source, destination, sampling, paint);
     public void Concat(SKMatrix matrix) => canvas.Concat(matrix);
     public SKMatrix TotalMatrix => canvas.TotalMatrix;
     public bool IsClipRect => canvas.IsClipRect;

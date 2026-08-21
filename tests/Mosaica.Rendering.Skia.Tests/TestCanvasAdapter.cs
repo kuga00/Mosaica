@@ -9,7 +9,11 @@ internal sealed class TestCanvasAdapter : ICanvasAdapter
     public bool ThrowOnSave { get; set; }
     public bool ThrowOnClip { get; set; }
     public bool ThrowOnDraw { get; set; }
+    public bool ThrowOnTranslate { get; set; }
+    public bool ThrowOnRotate { get; set; }
+    public bool ThrowOnImageDraw { get; set; }
     public Action? BeforeDraw { get; set; }
+    public Action? BeforeImageDraw { get; set; }
     public Func<int, Exception?>? RestoreFailure { get; set; }
     public List<string> Operations { get; } = [];
     public List<SKPaint> DrawnPaints { get; } = [];
@@ -19,6 +23,11 @@ internal sealed class TestCanvasAdapter : ICanvasAdapter
     public List<SKMatrix> ConcatenatedMatrices { get; } = [];
     public List<SKRect> ClipRects { get; } = [];
     public List<SKRect> DrawnPathBounds { get; } = [];
+    public List<SKImage> DrawnImages { get; } = [];
+    public List<SKRect> DrawnImageSources { get; } = [];
+    public List<SKRect> DrawnImageDestinations { get; } = [];
+    public List<SKPaint> DrawnImagePaints { get; } = [];
+    public List<SKColor> DrawnImageColors { get; } = [];
     public int SaveCount => _saveCount;
     public SKMatrix TotalMatrix { get; set; } = SKMatrix.Identity;
     public bool IsClipRect { get; set; } = true;
@@ -47,11 +56,25 @@ internal sealed class TestCanvasAdapter : ICanvasAdapter
         _saveCount = count;
     }
 
-    public void Translate(float x, float y) => Operations.Add($"translate:{x}:{y}");
+    public void Translate(float x, float y)
+    {
+        Operations.Add($"translate:{x}:{y}");
+        if (ThrowOnTranslate)
+        {
+            throw new InvalidOperationException("injected translate failure");
+        }
+    }
 
     public void Scale(float scale) => Operations.Add($"scale:{scale}");
 
-    public void RotateDegrees(float degrees) => Operations.Add($"rotate:{degrees}");
+    public void RotateDegrees(float degrees)
+    {
+        Operations.Add($"rotate:{degrees}");
+        if (ThrowOnRotate)
+        {
+            throw new InvalidOperationException("injected rotate failure");
+        }
+    }
 
     public void ClipRect(float left, float top, float right, float bottom)
     {
@@ -75,6 +98,26 @@ internal sealed class TestCanvasAdapter : ICanvasAdapter
         if (ThrowOnDraw)
         {
             throw new InvalidOperationException("injected draw failure");
+        }
+    }
+
+    public void DrawImage(
+        SKImage image,
+        SKRect source,
+        SKRect destination,
+        SKSamplingOptions sampling,
+        SKPaint paint)
+    {
+        BeforeImageDraw?.Invoke();
+        Operations.Add("draw-image");
+        DrawnImages.Add(image);
+        DrawnImageSources.Add(source);
+        DrawnImageDestinations.Add(destination);
+        DrawnImagePaints.Add(paint);
+        DrawnImageColors.Add(paint.Color);
+        if (ThrowOnImageDraw)
+        {
+            throw new InvalidOperationException("injected image draw failure");
         }
     }
 

@@ -16,7 +16,9 @@ internal readonly record struct SkiaPaintSnapshot(
     bool HasPathEffect);
 
 /// <summary>Skia implementation of the tile-local renderer contract.</summary>
-public sealed class SkiaTileRenderer : ITileRenderer<SkiaPreparedTile, SkiaRenderSurface, SkiaRenderFrame>
+public sealed partial class SkiaTileRenderer :
+    ITileRenderer<SkiaPreparedTile, SkiaRenderSurface, SkiaRenderFrame>,
+    ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame>
 {
     private static readonly AsyncLocal<Action<SkiaPaintSnapshot>?> PaintSnapshotObserver = new();
     private static readonly AsyncLocal<Action<SKPaint>?> PaintDisposedObserver = new();

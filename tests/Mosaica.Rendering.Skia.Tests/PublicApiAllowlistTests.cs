@@ -109,6 +109,7 @@ public sealed class PublicApiAllowlistTests
                 "C:.ctor()",
                 "P:BackendKind",
                 "M:BeginFrame(" + typeof(SkiaRenderSurface).FullName + "," + typeof(Mosaica.Core.ViewportSnapshot).FullName + ")",
+                "M:DrawLabels(" + typeof(SkiaRenderFrame).FullName + "," + typeof(ResolvedLabelFramePlan<SkiaPreparedTile>).FullName + ")",
                 "M:DrawTile(" + typeof(SkiaRenderFrame).FullName + "," + typeof(SkiaPreparedTile).FullName + "," + typeof(Mosaica.Core.TilePlacement).FullName + ")",
                 "M:DrawTile(" + typeof(SkiaRenderFrame).FullName + "," + typeof(PreparedTileLease<SkiaPreparedTile>).FullName + "," + typeof(Mosaica.Core.TilePlacement).FullName + ")",
                 "M:PrepareTile(System.String," + typeof(Mosaica.Core.TileId).FullName + "," + typeof(Mosaica.Core.Mvt.DecodedVectorTile).FullName + "," + typeof(Mosaica.Style.CompiledStyle).FullName + "," + typeof(Mosaica.Core.TileContentRevision).FullName + ")",

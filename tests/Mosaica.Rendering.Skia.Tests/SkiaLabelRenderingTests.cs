@@ -1,0 +1,1431 @@
+using System.Text;
+using Mosaica.Core;
+using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
+using Mosaica.Rendering;
+using Mosaica.Style;
+using SkiaSharp;
+
+namespace Mosaica.Rendering.Skia.Tests;
+
+public sealed class SkiaLabelRenderingTests
+{
+    [Fact]
+    public void A1_SkiaRendererImplementsExactLabelInterface()
+    {
+        Assert.Contains(
+            typeof(SkiaTileRenderer).GetInterfaces(),
+            static type => type == typeof(ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame>));
+        Assert.Equal(
+            typeof(void),
+            typeof(SkiaTileRenderer).GetMethod(
+                nameof(SkiaTileRenderer.DrawLabels),
+                [typeof(SkiaRenderFrame), typeof(ResolvedLabelFramePlan<SkiaPreparedTile>)])!.ReturnType);
+    }
+
+    [Fact]
+    public void A2_NoOpEmptyAndMetricsOnlyTouchNoNativeImageOperations()
+    {
+        var renderer = new SkiaTileRenderer();
+        var adapter = new TestCanvasAdapter();
+        var snapshots = new List<SkiaGlyphAtlasSnapshot>();
+        var previousSnapshot = SkiaTileRenderer.GlyphAtlasSnapshotForTesting;
+        SkiaTileRenderer.GlyphAtlasSnapshotForTesting = snapshots.Add;
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        try
+        {
+            var noOpViewport = SkiaTestFixtures.Viewport(new SizeD(0, 32));
+            using (var noOp = renderer.BeginFrame(surface, noOpViewport))
+            using (var plan = Plan(Placement([MetricsGlyph()])))
+            {
+                renderer.DrawLabels(noOp, plan);
+            }
+
+            using (var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32))))
+            using (var empty = EmptyPlan())
+            {
+                adapter.Operations.Clear();
+                renderer.DrawLabels(frame, empty);
+            }
+
+            using (var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32))))
+            using (var metrics = Plan(Placement([MetricsGlyph()])))
+            {
+                adapter.Operations.Clear();
+                renderer.DrawLabels(frame, metrics);
+            }
+
+            Assert.Empty(adapter.DrawnImages);
+            Assert.Empty(snapshots);
+        }
+        finally
+        {
+            SkiaTileRenderer.GlyphAtlasSnapshotForTesting = previousSnapshot;
+        }
+    }
+
+    [Fact]
+    public void A2_InvalidBitmapIsRejectedBeforeCanvasTouch()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        adapter.Operations.Clear();
+        using var plan = Plan(Placement([Glyph(bitmap: [1, 2, 3], bitmapWidth: 2, bitmapHeight: 2)]));
+
+        Assert.Throws<InvalidOperationException>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+        Assert.Empty(adapter.Operations);
+        Assert.False(frame.IsFaulted);
+    }
+
+    [Fact]
+    public void A3_AtlasDeduplicatesBytesAndKeepsSourceGutters()
+    {
+        var adapter = new TestCanvasAdapter();
+        var snapshots = new List<SkiaGlyphAtlasSnapshot>();
+        var disposedBitmaps = new List<SKBitmap>();
+        var disposedImages = new List<SKImage>();
+        var previous = SkiaTileRenderer.GlyphAtlasSnapshotForTesting;
+        var previousBitmapDispose = SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting;
+        var previousImageDispose = SkiaTileRenderer.GlyphAtlasImageDisposedForTesting;
+        SkiaTileRenderer.GlyphAtlasSnapshotForTesting = snapshots.Add;
+        SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = disposedBitmaps.Add;
+        SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = disposedImages.Add;
+        try
+        {
+            using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(64, 64), new PhysicalPoint(0, 0));
+            using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(64, 64)));
+            var first = Glyph(bitmap: [0, 128, 255, 128], bitmapWidth: 2, bitmapHeight: 2, width: 2, height: 2);
+            var second = Glyph(bitmap: [0, 128, 255, 128], bitmapWidth: 2, bitmapHeight: 2, width: 2, height: 2, codePoint: 66);
+            using var plan = Plan(
+                Placement([first]),
+                Placement([second], new ScreenPoint(10, 4)));
+            new SkiaTileRenderer().DrawLabels(frame, plan);
+
+            Assert.Single(snapshots);
+            Assert.Equal(1, snapshots[0].PageCount);
+            Assert.Equal(16, snapshots[0].AllocatedPixels);
+            Assert.Equal(2, adapter.DrawnImageSources.Count);
+            Assert.Same(adapter.DrawnImages[0], adapter.DrawnImages[1]);
+            Assert.Equal(adapter.DrawnImageSources[0], adapter.DrawnImageSources[1]);
+            Assert.Equal(1, adapter.DrawnImageSources[0].Left);
+            Assert.Equal(1, adapter.DrawnImageSources[0].Top);
+            Assert.Single(disposedBitmaps);
+            Assert.Single(disposedImages);
+        }
+        finally
+        {
+            SkiaTileRenderer.GlyphAtlasSnapshotForTesting = previous;
+            SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = previousBitmapDispose;
+            SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = previousImageDispose;
+        }
+    }
+
+    [Fact]
+    public void A3_HashCollisionAndSameCodePointDifferentBytesRemainDistinct()
+    {
+        var adapter = new TestCanvasAdapter();
+        var snapshots = new List<SkiaGlyphAtlasSnapshot>();
+        var previousSnapshot = SkiaTileRenderer.GlyphAtlasSnapshotForTesting;
+        var previousHash = SkiaTileRenderer.GlyphBitmapHashForTesting;
+        SkiaTileRenderer.GlyphAtlasSnapshotForTesting = snapshots.Add;
+        SkiaTileRenderer.GlyphBitmapHashForTesting = _ => 7;
+        try
+        {
+            using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+            using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+            var first = Glyph(bitmap: [255], codePoint: 65);
+            var second = Glyph(bitmap: [127], codePoint: 65);
+            using var plan = Plan(Placement([first, second]));
+            new SkiaTileRenderer().DrawLabels(frame, plan);
+
+            Assert.Single(snapshots);
+            Assert.True(snapshots[0].AllocatedPixels > 9);
+            Assert.Equal(2, adapter.DrawnImageSources.Count);
+            Assert.NotEqual(adapter.DrawnImageSources[0], adapter.DrawnImageSources[1]);
+        }
+        finally
+        {
+            SkiaTileRenderer.GlyphAtlasSnapshotForTesting = previousSnapshot;
+            SkiaTileRenderer.GlyphBitmapHashForTesting = previousHash;
+        }
+    }
+
+    [Fact]
+    public void A3_AtlasZeroGutterAndCallerBufferSnapshotAreStable()
+    {
+        var firstBytes = new byte[] { 255, 0 };
+        var secondBytes = new byte[] { 0, 255 };
+        var works = new[]
+        {
+            AtlasWork(firstBytes, 2, 1),
+            AtlasWork(secondBytes, 2, 1),
+        };
+
+        using var atlas = SkiaGlyphAtlasLease.Build(works);
+        var page = Assert.Single(atlas.PagesForTesting);
+        firstBytes[0] = 0;
+
+        Assert.Equal((byte)255, page.Bitmap.GetPixel(1, 1).Alpha);
+        Assert.Equal((byte)0, page.Bitmap.GetPixel(3, 1).Alpha);
+        Assert.Equal((byte)0, page.Bitmap.GetPixel(6, 1).Alpha);
+    }
+
+    [Fact]
+    public void A3_MultiPageAndSingleEdgeBoundaryAreValidatedBeforeDraw()
+    {
+        var accepted = AtlasWork(new byte[2046], 2046, 1);
+        using (var atlas = SkiaGlyphAtlasLease.Build([accepted]))
+        {
+            var page = Assert.Single(atlas.PagesForTesting);
+            Assert.Equal(2048, page.Width);
+            Assert.Equal(3, page.Height);
+        }
+
+        var tooWide = AtlasWork(new byte[2047], 2047, 1);
+        Assert.Throws<InvalidOperationException>(() => SkiaGlyphAtlasLease.Build([tooWide]));
+
+        var first = AtlasWork(new byte[2046 * 2046], 2046, 2046);
+        var secondBytes = new byte[2046 * 2046];
+        secondBytes[0] = 1;
+        var second = AtlasWork(secondBytes, 2046, 2046, codePoint: 66);
+        using var multiPage = SkiaGlyphAtlasLease.Build([first, second]);
+        Assert.Equal(2, multiPage.PagesForTesting.Count);
+        Assert.Equal(2L * 2048 * 2048, multiPage.AllocatedPixels);
+    }
+
+    [Fact]
+    public void A3_PackedPixelLimitRejectsBeforeNativePageAllocation()
+    {
+        var works = Enumerable.Range(0, 5)
+            .Select(index =>
+            {
+                var bytes = new byte[2046 * 2046];
+                bytes[0] = (byte)(index + 1);
+                return AtlasWork(bytes, 2046, 2046, codePoint: 65 + index);
+            })
+            .ToArray();
+        var snapshots = new List<SkiaGlyphAtlasSnapshot>();
+        var previous = SkiaTileRenderer.GlyphAtlasSnapshotForTesting;
+        SkiaTileRenderer.GlyphAtlasSnapshotForTesting = snapshots.Add;
+        try
+        {
+            Assert.Throws<InvalidOperationException>(() => SkiaGlyphAtlasLease.Build(works));
+            Assert.Empty(snapshots);
+        }
+        finally
+        {
+            SkiaTileRenderer.GlyphAtlasSnapshotForTesting = previous;
+        }
+    }
+
+    [Fact]
+    public void A3_PageCountBoundaryAndFragmentedRowsUseBoundedPacking()
+    {
+        Assert.True(SkiaGlyphAtlasLease.IsPageCountAllowedForTesting(64));
+        Assert.False(SkiaGlyphAtlasLease.IsPageCountAllowedForTesting(65));
+        Assert.Equal(64, SkiaGlyphAtlasLease.MaxPageCount);
+        Assert.Equal(16L * 1024 * 1024, SkiaGlyphAtlasLease.MaxPixels);
+
+        var fragmented = new SkiaAtlasPagePlan();
+        var wide = new SkiaBitmapIdentity(1023, 1023, new byte[1023 * 1023]);
+        var narrow = new SkiaBitmapIdentity(1, 1023, new byte[1023]);
+        Assert.True(fragmented.TryPlace(wide, out var first));
+        Assert.True(fragmented.TryPlace(narrow, out var second));
+        Assert.Equal(1026, first.X + wide.Width + 2);
+        Assert.Equal(first.Y, second.Y);
+        Assert.Equal(1027, fragmented.Width);
+        Assert.Equal(1025, fragmented.Height);
+    }
+
+    [Fact]
+    public void A3_ActualSixtyFourPageBoundaryIsAcceptedAndSixtyFiveIsRejected()
+    {
+        var works = new List<SkiaLabelGlyphWork>();
+        for (var index = 0; index < 32; index++)
+        {
+            var tallBytes = new byte[2046];
+            tallBytes[0] = (byte)(index + 1);
+            works.Add(AtlasWork(tallBytes, 1, 2046, codePoint: 200 + index * 2));
+
+            var wideBytes = new byte[2046];
+            wideBytes[0] = (byte)(index + 101);
+            works.Add(AtlasWork(wideBytes, 2046, 1, codePoint: 201 + index * 2));
+        }
+
+        using (var atlas = SkiaGlyphAtlasLease.Build(works))
+        {
+            Assert.Equal(64, atlas.PagesForTesting.Count);
+            Assert.Equal(64L * 2048 * 3, atlas.AllocatedPixels);
+        }
+
+        var extraBytes = new byte[2046];
+        extraBytes[0] = 250;
+        works.Add(AtlasWork(extraBytes, 1, 2046, codePoint: 999));
+        Assert.Throws<InvalidOperationException>(() => SkiaGlyphAtlasLease.Build(works));
+    }
+
+    [Fact]
+    public void A3_FragmentedPackedAreaRejectsBeforeNativeAllocationEvenWhenBytesAreSmall()
+    {
+        var works = new List<SkiaLabelGlyphWork>();
+        for (var index = 0; index < 5; index++)
+        {
+            var wideBytes = new byte[2046];
+            wideBytes[0] = (byte)(index + 1);
+            works.Add(AtlasWork(wideBytes, 2046, 1, codePoint: 100 + index * 2));
+
+            var tallBytes = new byte[2044];
+            tallBytes[0] = (byte)(index + 11);
+            works.Add(AtlasWork(tallBytes, 1, 2044, codePoint: 101 + index * 2));
+        }
+
+        Assert.True(works.Sum(static work => work.Identity.Bytes.Length) < SkiaGlyphAtlasLease.MaxPixels);
+        var snapshots = new List<SkiaGlyphAtlasSnapshot>();
+        var previous = SkiaTileRenderer.GlyphAtlasSnapshotForTesting;
+        SkiaTileRenderer.GlyphAtlasSnapshotForTesting = snapshots.Add;
+        try
+        {
+            Assert.Throws<InvalidOperationException>(() => SkiaGlyphAtlasLease.Build(works));
+            Assert.Empty(snapshots);
+        }
+        finally
+        {
+            SkiaTileRenderer.GlyphAtlasSnapshotForTesting = previous;
+        }
+    }
+
+    [Fact]
+    public void A4_ProfileLookupUsesMapLibreGammaAndToEven()
+    {
+        var color = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"line\",\"type\":\"line\",\"source\":\"s\",\"source-layer\":\"roads\"}]}"u8)
+            .Layers[0].Line!.Color;
+        var profile = SkiaSdfTextProfile.Default;
+        var snapshot = SkiaTileRenderer.BuildLookup(24, 2, color, color, 0.5, 2, 3, profile);
+
+        Assert.Equal(0.105 / 2.0, snapshot.FillGamma, 12);
+        Assert.Equal(0.75 - 2.0 / 8.0, snapshot.HaloCenter!.Value, 12);
+        Assert.Equal(0.105 / 2.0 + 3.0 * 1.19 / 8.0, snapshot.HaloGamma!.Value, 12);
+        Assert.Equal((byte)126, SkiaTileRenderer.FinalAlpha(0.5, 126.5 / 127.5));
+        Assert.Equal((byte)0, SkiaTileRenderer.FinalAlpha(0, 1));
+        Assert.Equal((byte)255, SkiaTileRenderer.FinalAlpha(1, 1));
+        Assert.Equal((byte)0, snapshot.FillLookup[0]);
+        Assert.True(snapshot.FillLookup[^1] > snapshot.FillLookup[0]);
+    }
+
+    [Theory]
+    [InlineData(12, 1)]
+    [InlineData(24, 1)]
+    [InlineData(48, 1)]
+    [InlineData(12, 2)]
+    [InlineData(24, 2)]
+    [InlineData(48, 2)]
+    public void A4_AllProfileSizesAndDeviceScalesProduceMonotonic256Tables(double textSize, double deviceScale)
+    {
+        var color = LabelColor("#804020");
+        var snapshot = SkiaTileRenderer.BuildLookup(
+            textSize,
+            deviceScale,
+            color,
+            color,
+            0.5,
+            1,
+            2,
+            SkiaSdfTextProfile.Default);
+
+        Assert.Equal(256, snapshot.FillLookup.Count);
+        Assert.NotNull(snapshot.HaloLookup);
+        Assert.Equal(0.105 / ((textSize / 24.0) * deviceScale), snapshot.FillGamma, 12);
+        Assert.True(snapshot.FillLookup.Zip(snapshot.FillLookup.Skip(1)).All(static pair => pair.First <= pair.Second));
+        Assert.True(snapshot.HaloLookup!.Zip(snapshot.HaloLookup.Skip(1)).All(static pair => pair.First <= pair.Second));
+    }
+
+    [Fact]
+    public void A4_TransparentHaloAndFillOpacitySkipTheirPasses()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        using var transparentHalo = Plan(Placement(
+            [Glyph(bitmap: [255])],
+            haloWidth: 2,
+            fillColor: LabelColor("#ff0000"),
+            haloColor: LabelColor("#00000000")));
+        new SkiaTileRenderer().DrawLabels(frame, transparentHalo);
+        Assert.Single(adapter.DrawnImageColors);
+
+        adapter.DrawnImageColors.Clear();
+        using var transparentFill = Plan(Placement(
+            [Glyph(bitmap: [255])],
+            fillColor: LabelColor("#00000000"),
+            haloColor: LabelColor("#0000ff"),
+            haloWidth: 2));
+        new SkiaTileRenderer().DrawLabels(frame, transparentFill);
+        Assert.Single(adapter.DrawnImageColors);
+        Assert.Equal(new SKColor(0, 0, 255), adapter.DrawnImageColors[0]);
+    }
+
+    [Theory]
+    [InlineData(0.0, 0.0, 0.0)]
+    [InlineData(1.0, 0.0, 0.0)]
+    [InlineData(0.25, 2.0, 3.0)]
+    public void A4_RgbaAlphaAndBoundaryValuesReachBothLookupTables(
+        double opacity,
+        double haloWidth,
+        double haloBlur)
+    {
+        var fill = LabelColor("#12345680");
+        var halo = LabelColor("#abcdef40");
+        var snapshot = SkiaTileRenderer.BuildLookup(
+            24,
+            1,
+            fill,
+            halo,
+            opacity,
+            haloWidth,
+            haloBlur,
+            SkiaSdfTextProfile.Default);
+
+        Assert.Equal(fill.A / 255.0 * opacity, snapshot.FillCombinedAlpha, 12);
+        Assert.Equal(halo.A / 255.0 * opacity, snapshot.HaloCombinedAlpha, 12);
+        Assert.Equal(256, snapshot.FillLookup.Count);
+        Assert.Equal(haloWidth > 0 || haloBlur > 0, snapshot.HaloLookup is not null);
+    }
+
+    [Theory]
+    [InlineData(double.NaN, 0.0, 0.0)]
+    [InlineData(double.PositiveInfinity, 0.0, 0.0)]
+    [InlineData(double.NegativeInfinity, 0.0, 0.0)]
+    [InlineData(1.1, 0.0, 0.0)]
+    [InlineData(-0.1, 0.0, 0.0)]
+    [InlineData(1.0, -1.0, 0.0)]
+    [InlineData(1.0, 0.0, -1.0)]
+    public void A4_NonFiniteAndOutOfRangeLookupInputsAreRejected(
+        double opacity,
+        double haloWidth,
+        double haloBlur)
+    {
+        Assert.Throws<InvalidOperationException>(() => SkiaTileRenderer.BuildLookup(
+            24,
+            1,
+            LabelColor("#010203"),
+            LabelColor("#040506"),
+            opacity,
+            haloWidth,
+            haloBlur,
+            SkiaSdfTextProfile.Default));
+    }
+
+    [Fact]
+    public void A5_AnchorRelativeDestinationAndSingleTranslateAreRecorded()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(64, 64), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(64, 64)));
+        using var plan = Plan(Placement(
+            [Glyph(bitmap: [255], bitmapWidth: 1, bitmapHeight: 1, left: -1, top: 2, baselineX: 3, baselineY: 4)],
+            new ScreenPoint(11, 13)));
+
+        new SkiaTileRenderer().DrawLabels(frame, plan);
+
+        Assert.Contains("translate:11:13", adapter.Operations);
+        Assert.Single(adapter.DrawnImageDestinations);
+        Assert.Equal(2, adapter.DrawnImageDestinations[0].Left);
+        Assert.Equal(2, adapter.DrawnImageDestinations[0].Top);
+        Assert.Equal(3, adapter.DrawnImageDestinations[0].Right);
+        Assert.Equal(3, adapter.DrawnImageDestinations[0].Bottom);
+    }
+
+    [Fact]
+    public void A5_RotationDeviceScaleAndNoLabelClipAreRecordedSeparately()
+    {
+        var adapter = new TestCanvasAdapter { DeviceClipBounds = new SKRectI(0, 0, 128, 128) };
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(128, 128), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(
+            surface,
+            SkiaTestFixtures.Viewport(new SizeD(64, 64), deviceScale: 2));
+        adapter.Operations.Clear();
+        using var plan = Plan(Placement(
+            [Glyph(bitmap: [255], bitmapWidth: 1, bitmapHeight: 1)],
+            new ScreenPoint(7, 9),
+            rotation: 90));
+
+        new SkiaTileRenderer().DrawLabels(frame, plan);
+
+        Assert.Contains("translate:7:9", adapter.Operations);
+        Assert.Contains("rotate:90", adapter.Operations);
+        Assert.DoesNotContain(adapter.Operations, static operation => operation.StartsWith("clip:", StringComparison.Ordinal));
+        Assert.Single(adapter.DrawnImageDestinations);
+        Assert.Equal(1, adapter.DrawnImageDestinations[0].Width);
+        Assert.Equal(1, adapter.DrawnImageDestinations[0].Height);
+    }
+
+    [Fact]
+    public void A5_NonSymmetricPaddingNegativeMetricsAndSizeScalingAreExact()
+    {
+        var glyph = Glyph(
+            new byte[8 * 5],
+            bitmapWidth: 8,
+            bitmapHeight: 5,
+            width: 2,
+            height: 3,
+            left: -2,
+            top: -4,
+            baselineX: 10,
+            baselineY: 20);
+
+        var destination = SkiaTileRenderer.ComputeGlyphDestination(glyph, 2, paddingX: 3, paddingY: 1);
+
+        Assert.Equal(0, destination.Left);
+        Assert.Equal(26, destination.Top);
+        Assert.Equal(16, destination.Right);
+        Assert.Equal(36, destination.Bottom);
+        var half = SkiaTileRenderer.ComputeGlyphDestination(glyph, 1, paddingX: 3, paddingY: 1);
+        Assert.Equal(destination.Width / 2, half.Width);
+        Assert.Equal(destination.Height / 2, half.Height);
+    }
+
+    [Theory]
+    [InlineData(-315)]
+    [InlineData(-45)]
+    [InlineData(0)]
+    [InlineData(45)]
+    [InlineData(90)]
+    [InlineData(180)]
+    [InlineData(270)]
+    [InlineData(405)]
+    public void A5_MultilineGlyphsPreservePaddingAndEveryRotation(double rotation)
+    {
+        var adapter = new TestCanvasAdapter { DeviceClipBounds = new SKRectI(0, 0, 128, 128) };
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(128, 128), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(128, 128)));
+        adapter.Operations.Clear();
+        using var plan = Plan(Placement(
+            [
+                Glyph([255, 128, 64], bitmapWidth: 3, bitmapHeight: 1, width: 1, height: 1, left: -1, top: -2, baselineX: 2, baselineY: 4),
+                Glyph([64, 32, 16], bitmapWidth: 3, bitmapHeight: 1, width: 1, height: 1, left: 3, top: 5, baselineX: 6, baselineY: 9),
+            ],
+            new ScreenPoint(11, 13),
+            rotation: rotation));
+
+        new SkiaTileRenderer().DrawLabels(frame, plan);
+
+        Assert.Contains($"translate:11:13", adapter.Operations);
+        Assert.Contains($"rotate:{rotation:0.#########}", adapter.Operations);
+        Assert.Equal(2, adapter.DrawnImageDestinations.Count);
+        Assert.All(adapter.DrawnImageDestinations, static destination =>
+        {
+            Assert.True(destination.Width > 0);
+            Assert.True(destination.Height > 0);
+        });
+    }
+
+    [Fact]
+    public void A6_PlacementOrderAndHaloBeforeFillAreStable()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(64, 64), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(64, 64)));
+        adapter.Operations.Clear();
+        using var plan = Plan(
+            Placement([Glyph(bitmap: [255])], new ScreenPoint(5, 5), haloWidth: 1, fillColor: LabelColor("#ff0000"), haloColor: LabelColor("#0000ff")),
+            Placement([Glyph(bitmap: [128])], new ScreenPoint(20, 5), haloWidth: 1, fillColor: LabelColor("#ff0000"), haloColor: LabelColor("#0000ff")));
+
+        new SkiaTileRenderer().DrawLabels(frame, plan);
+
+        Assert.Equal(4, adapter.Operations.Count(static operation => operation == "draw-image"));
+        Assert.Equal(["save", "translate:5:5", "rotate:0", "draw-image", "draw-image", "restore:2"], adapter.Operations.Take(6));
+        Assert.Equal("translate:20:5", adapter.Operations[7]);
+        Assert.Equal(
+            [new SKColor(0, 0, 255), new SKColor(255, 0, 0), new SKColor(0, 0, 255), new SKColor(255, 0, 0)],
+            adapter.DrawnImageColors);
+    }
+
+    [Fact]
+    public void A7_DrawFailureRestoresPlacementAndFaultsOnlyOnRestoreFailure()
+    {
+        var adapter = new TestCanvasAdapter { ThrowOnImageDraw = true };
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+
+        Assert.Throws<InvalidOperationException>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+        Assert.Contains(adapter.Operations, static operation => operation.StartsWith("restore:", StringComparison.Ordinal));
+        Assert.False(frame.IsFaulted);
+    }
+
+    [Fact]
+    public void A7_RestoreFailureFaultsFrameAndSurface()
+    {
+        var adapter = new TestCanvasAdapter
+        {
+        };
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        adapter.RestoreFailure = _ => new InvalidOperationException("restore");
+        using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+
+        Assert.Throws<InvalidOperationException>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+        Assert.True(frame.IsFaulted);
+        Assert.True(surface.IsFaulted);
+    }
+
+    [Fact]
+    public void A7_DrawPrimaryWinsRestoreFailureByIdentity()
+    {
+        var adapter = new TestCanvasAdapter { ThrowOnImageDraw = true };
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        var drawFailure = new InvalidOperationException("draw-primary");
+        var restoreFailure = new InvalidOperationException("restore-secondary");
+        adapter.BeforeImageDraw = () => throw drawFailure;
+        adapter.RestoreFailure = _ => restoreFailure;
+        using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+
+        var thrown = Assert.Throws<InvalidOperationException>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+
+        Assert.Same(drawFailure, thrown);
+        Assert.True(frame.IsFaulted);
+        Assert.True(surface.IsFaulted);
+    }
+
+    [Fact]
+    public void A7_WrongThreadDisposedAndFaultedFramesAreRejectedBeforeCanvas()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        var renderer = new SkiaTileRenderer();
+        using var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+        adapter.Operations.Clear();
+
+        Exception? wrongThread = null;
+        var thread = new Thread(() => wrongThread = Record.Exception(() => renderer.DrawLabels(frame, plan)));
+        thread.Start();
+        thread.Join();
+        Assert.IsType<InvalidOperationException>(wrongThread);
+        Assert.Empty(adapter.Operations);
+
+        frame.MarkFaulted();
+        Assert.Throws<InvalidOperationException>(() => renderer.DrawLabels(frame, plan));
+        Assert.Empty(adapter.Operations);
+    }
+
+    [Fact]
+    public void A7_DisposedFrameIsRejectedBeforeCanvas()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        var renderer = new SkiaTileRenderer();
+        var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+        frame.Dispose();
+        adapter.Operations.Clear();
+
+        Assert.Throws<ObjectDisposedException>(() => renderer.DrawLabels(frame, plan));
+        Assert.Empty(adapter.Operations);
+    }
+
+    [Fact]
+    public void A7_TranslateAndRotateFailuresAlwaysRestore()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        var renderer = new SkiaTileRenderer();
+        using (var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32))))
+        using (var plan = Plan(Placement([Glyph(bitmap: [255])])))
+        {
+            adapter.ThrowOnTranslate = true;
+            adapter.Operations.Clear();
+            Assert.Throws<InvalidOperationException>(() => renderer.DrawLabels(frame, plan));
+            Assert.Contains(adapter.Operations, static operation => operation.StartsWith("restore:", StringComparison.Ordinal));
+        }
+
+        adapter.ThrowOnTranslate = false;
+        adapter.ThrowOnRotate = true;
+        using (var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32))))
+        using (var plan = Plan(Placement([Glyph(bitmap: [255])], rotation: 17)))
+        {
+            adapter.Operations.Clear();
+            Assert.Throws<InvalidOperationException>(() => renderer.DrawLabels(frame, plan));
+            Assert.Contains(adapter.Operations, static operation => operation.StartsWith("restore:", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public void A7_DrawPrimaryWinsPaintAndFilterCleanupFailuresAndReleasesEveryHandle()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        var drawFailure = new InvalidOperationException("draw-primary");
+        var paintCleanup = new InvalidOperationException("paint-cleanup");
+        var filterCleanup = new InvalidOperationException("filter-cleanup");
+        var paintFaults = 0;
+        var filterFaults = 0;
+        var paintDisposed = 0;
+        var filterDisposed = 0;
+        var bitmapDisposed = 0;
+        var imageDisposed = 0;
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        var previousPaint = SkiaTileRenderer.LabelPaintDisposedForTesting;
+        var previousFilter = SkiaTileRenderer.LabelFilterDisposedForTesting;
+        var previousBitmap = SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting;
+        var previousImage = SkiaTileRenderer.GlyphAtlasImageDisposedForTesting;
+        SkiaTileRenderer.LabelResourceFaultForTesting = kind => kind switch
+        {
+            SkiaLabelResourceKind.Paint when Interlocked.Exchange(ref paintFaults, 1) == 0 => paintCleanup,
+            SkiaLabelResourceKind.ColorFilter when Interlocked.Exchange(ref filterFaults, 1) == 0 => filterCleanup,
+            _ => null,
+        };
+        SkiaTileRenderer.LabelPaintDisposedForTesting = _ => Interlocked.Increment(ref paintDisposed);
+        SkiaTileRenderer.LabelFilterDisposedForTesting = _ => Interlocked.Increment(ref filterDisposed);
+        SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = _ => Interlocked.Increment(ref bitmapDisposed);
+        SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = _ => Interlocked.Increment(ref imageDisposed);
+        adapter.BeforeImageDraw = () => throw drawFailure;
+        try
+        {
+            using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+            var thrown = Assert.Throws<InvalidOperationException>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+
+            Assert.Same(drawFailure, thrown);
+            Assert.Equal(1, paintDisposed);
+            Assert.Equal(1, filterDisposed);
+            Assert.Equal(1, bitmapDisposed);
+            Assert.Equal(1, imageDisposed);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+            SkiaTileRenderer.LabelPaintDisposedForTesting = previousPaint;
+            SkiaTileRenderer.LabelFilterDisposedForTesting = previousFilter;
+            SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = previousBitmap;
+            SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = previousImage;
+        }
+    }
+
+    [Fact]
+    public void A7_PrimaryNoneReturnsFirstPaintCleanupAndStillDisposesFilterAndAtlas()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        var paintCleanup = new InvalidOperationException("paint-cleanup");
+        var filterCleanup = new InvalidOperationException("filter-cleanup");
+        var paintFaults = 0;
+        var filterFaults = 0;
+        var paintDisposed = 0;
+        var filterDisposed = 0;
+        var bitmapDisposed = 0;
+        var imageDisposed = 0;
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        var previousPaint = SkiaTileRenderer.LabelPaintDisposedForTesting;
+        var previousFilter = SkiaTileRenderer.LabelFilterDisposedForTesting;
+        var previousBitmap = SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting;
+        var previousImage = SkiaTileRenderer.GlyphAtlasImageDisposedForTesting;
+        SkiaTileRenderer.LabelResourceFaultForTesting = kind => kind switch
+        {
+            SkiaLabelResourceKind.Paint when Interlocked.Exchange(ref paintFaults, 1) == 0 => paintCleanup,
+            SkiaLabelResourceKind.ColorFilter when Interlocked.Exchange(ref filterFaults, 1) == 0 => filterCleanup,
+            _ => null,
+        };
+        SkiaTileRenderer.LabelPaintDisposedForTesting = _ => Interlocked.Increment(ref paintDisposed);
+        SkiaTileRenderer.LabelFilterDisposedForTesting = _ => Interlocked.Increment(ref filterDisposed);
+        SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = _ => Interlocked.Increment(ref bitmapDisposed);
+        SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = _ => Interlocked.Increment(ref imageDisposed);
+        try
+        {
+            using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+            var thrown = Assert.Throws<InvalidOperationException>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+
+            Assert.Same(paintCleanup, thrown);
+            Assert.Equal(1, paintDisposed);
+            Assert.Equal(1, filterDisposed);
+            Assert.Equal(1, bitmapDisposed);
+            Assert.Equal(1, imageDisposed);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+            SkiaTileRenderer.LabelPaintDisposedForTesting = previousPaint;
+            SkiaTileRenderer.LabelFilterDisposedForTesting = previousFilter;
+            SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = previousBitmap;
+            SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = previousImage;
+        }
+    }
+
+    [Fact]
+    public void A7_RestorePrimaryWinsNonFatalAtlasCleanupFailure()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        var restoreFailure = new InvalidOperationException("restore-primary");
+        var atlasCleanup = new InvalidOperationException("atlas-cleanup");
+        var atlasFaults = 0;
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        SkiaTileRenderer.LabelResourceFaultForTesting = kind =>
+            kind == SkiaLabelResourceKind.AtlasBitmap
+            && Interlocked.Exchange(ref atlasFaults, 1) == 0
+                ? atlasCleanup
+                : null;
+        adapter.RestoreFailure = _ => restoreFailure;
+        try
+        {
+            using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+            var thrown = Assert.Throws<InvalidOperationException>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+            Assert.Same(restoreFailure, thrown);
+            Assert.True(frame.IsFaulted);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+        }
+    }
+
+    [Fact]
+    public void A7_FatalAtlasCleanupIsNotSuppressedByDrawPrimary()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        var drawFailure = new InvalidOperationException("draw-primary");
+        var fatalCleanup = new OutOfMemoryException("fatal-cleanup");
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        SkiaTileRenderer.LabelResourceFaultForTesting = kind =>
+            kind == SkiaLabelResourceKind.AtlasBitmap ? fatalCleanup : null;
+        adapter.BeforeImageDraw = () => throw drawFailure;
+        try
+        {
+            using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+            var thrown = Assert.Throws<OutOfMemoryException>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+            Assert.Same(fatalCleanup, thrown);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+        }
+    }
+
+    [Fact]
+    public void A7_AllocationRollbackPreservesCreatePrimaryAndReleasesBitmap()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        var createFailure = new InvalidOperationException("atlas-create-primary");
+        var rollbackFailure = new InvalidOperationException("rollback-cleanup");
+        var rollbackFaults = 0;
+        var bitmapDisposed = 0;
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        var previousBitmap = SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting;
+        SkiaTileRenderer.LabelResourceFaultForTesting = kind => kind switch
+        {
+            SkiaLabelResourceKind.AtlasImageCreate => createFailure,
+            SkiaLabelResourceKind.AtlasBitmapRollback when Interlocked.Exchange(ref rollbackFaults, 1) == 0 => rollbackFailure,
+            _ => null,
+        };
+        SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = _ => Interlocked.Increment(ref bitmapDisposed);
+        try
+        {
+            adapter.Operations.Clear();
+            using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+            var thrown = Assert.Throws<InvalidOperationException>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+            Assert.Same(createFailure, thrown);
+            Assert.Equal(1, bitmapDisposed);
+            Assert.Empty(adapter.Operations);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+            SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = previousBitmap;
+        }
+    }
+
+    [Fact]
+    public void A7_ImagePublishFailureRollsBackImageAndBitmapWithoutReplacingPrimary()
+    {
+        var imageDisposed = 0;
+        var bitmapDisposed = 0;
+        var primary = new InvalidOperationException("image-publish-primary");
+        var rollbackFailure = new InvalidOperationException("image-rollback-cleanup");
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        var previousImage = SkiaTileRenderer.GlyphAtlasImageDisposedForTesting;
+        var previousBitmap = SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting;
+        var publishFaults = 0;
+        var rollbackFaults = 0;
+        SkiaTileRenderer.LabelResourceFaultForTesting = kind =>
+            kind switch
+            {
+                SkiaLabelResourceKind.AtlasImagePublish
+                    when Interlocked.Exchange(ref publishFaults, 1) == 0 => primary,
+                SkiaLabelResourceKind.AtlasImageRollback
+                    when Interlocked.Exchange(ref rollbackFaults, 1) == 0 => rollbackFailure,
+                _ => null,
+            };
+        SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = _ => Interlocked.Increment(ref imageDisposed);
+        SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = _ => Interlocked.Increment(ref bitmapDisposed);
+        try
+        {
+            var thrown = Assert.Throws<InvalidOperationException>(() =>
+                SkiaGlyphAtlasLease.Build([AtlasWork([255], 1, 1)]));
+            Assert.Same(primary, thrown);
+            Assert.Equal(1, imageDisposed);
+            Assert.Equal(1, bitmapDisposed);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+            SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = previousImage;
+            SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = previousBitmap;
+        }
+    }
+
+    [Fact]
+    public void A7_OperationCanceledAndAggregateCleanupFailuresStillReleaseEveryNativeHandle()
+    {
+        foreach (var cleanupFailure in new Exception[]
+                 {
+                     new OperationCanceledException("cancelled cleanup"),
+                     new AggregateException("aggregate cleanup", new InvalidOperationException("inner")),
+                 })
+        {
+            var paintDisposed = 0;
+            var filterDisposed = 0;
+            var bitmapDisposed = 0;
+            var imageDisposed = 0;
+            var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+            var previousPaint = SkiaTileRenderer.LabelPaintDisposedForTesting;
+            var previousFilter = SkiaTileRenderer.LabelFilterDisposedForTesting;
+            var previousBitmap = SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting;
+            var previousImage = SkiaTileRenderer.GlyphAtlasImageDisposedForTesting;
+            var faulted = 0;
+            SkiaTileRenderer.LabelResourceFaultForTesting = kind =>
+                kind == SkiaLabelResourceKind.Paint
+                && Interlocked.Exchange(ref faulted, 1) == 0
+                    ? cleanupFailure
+                    : null;
+            SkiaTileRenderer.LabelPaintDisposedForTesting = _ => Interlocked.Increment(ref paintDisposed);
+            SkiaTileRenderer.LabelFilterDisposedForTesting = _ => Interlocked.Increment(ref filterDisposed);
+            SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = _ => Interlocked.Increment(ref bitmapDisposed);
+            SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = _ => Interlocked.Increment(ref imageDisposed);
+            try
+            {
+                var adapter = new TestCanvasAdapter();
+                using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+                using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+                using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+                var thrown = Assert.ThrowsAny<Exception>(() => new SkiaTileRenderer().DrawLabels(frame, plan));
+                Assert.Same(cleanupFailure, thrown);
+                Assert.Equal(1, paintDisposed);
+                Assert.Equal(1, filterDisposed);
+                Assert.Equal(1, bitmapDisposed);
+                Assert.Equal(1, imageDisposed);
+            }
+            finally
+            {
+                SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+                SkiaTileRenderer.LabelPaintDisposedForTesting = previousPaint;
+                SkiaTileRenderer.LabelFilterDisposedForTesting = previousFilter;
+                SkiaTileRenderer.GlyphAtlasBitmapDisposedForTesting = previousBitmap;
+                SkiaTileRenderer.GlyphAtlasImageDisposedForTesting = previousImage;
+            }
+        }
+    }
+
+    [Fact]
+    public void A8_OffscreenPngReadbackContainsRenderedPixels()
+    {
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(32, 32), 1);
+        var viewport = SkiaTestFixtures.Viewport(new SizeD(32, 32));
+        var renderer = new SkiaTileRenderer();
+        using var frame = renderer.BeginFrame(surface, viewport);
+        using var plan = Plan(Placement([Glyph(bitmap: [255, 255, 255, 255], bitmapWidth: 2, bitmapHeight: 2, width: 2, height: 2)]));
+        renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        Assert.NotNull(data);
+        using var decoded = SKBitmap.Decode(data);
+        Assert.NotNull(decoded);
+        Assert.Contains(
+            Enumerable.Range(0, decoded!.Width * decoded.Height),
+            index => decoded.GetPixel(index % decoded.Width, index / decoded.Width).Alpha > 0);
+        Assert.True(decoded.GetPixel(0, 1).Alpha > 0);
+        Assert.Equal(0, decoded.GetPixel(decoded.Width - 1, decoded.Height - 1).Alpha);
+    }
+
+    [Fact]
+    public void A8_ColoredOpacityReadbackAndPlacementOrderAreObservable()
+    {
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(32, 32), 1);
+        var renderer = new SkiaTileRenderer();
+        using var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        using var plan = Plan(
+            Placement(
+                [Glyph(bitmap: [255])],
+                new ScreenPoint(3, 3),
+                fillColor: LabelColor("#0000ff")),
+            Placement(
+                [Glyph(bitmap: [255])],
+                new ScreenPoint(3, 3),
+                fillColor: LabelColor("#ff0000"),
+                opacity: 0.5),
+            Placement(
+                [Glyph(bitmap: [255])],
+                new ScreenPoint(10, 3),
+                fillColor: LabelColor("#ff0000"),
+                opacity: 0.5));
+
+        renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        using var decoded = SKBitmap.Decode(data);
+        Assert.NotNull(decoded);
+        var overlap = decoded!.GetPixel(3, 4);
+        var lone = decoded.GetPixel(10, 4);
+        Assert.True(overlap.Red > overlap.Blue);
+        Assert.Equal(255, overlap.Alpha);
+        Assert.True(lone.Red > lone.Blue);
+        Assert.InRange(lone.Alpha, 100, 180);
+    }
+
+    [Fact]
+    public void A8_HaloAndFillRgbAndOpacityAreVisibleInPngReadback()
+    {
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(64, 64), 1);
+        var renderer = new SkiaTileRenderer();
+        using var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(64, 64)));
+        using var plan = Plan(Placement(
+            [Glyph(
+                [0, 128, 0, 128, 255, 128, 0, 128, 0],
+                bitmapWidth: 3,
+                bitmapHeight: 3,
+                width: 3,
+                height: 3)],
+            new ScreenPoint(20, 20),
+            haloWidth: 2,
+            fillColor: LabelColor("#ff0000"),
+            haloColor: LabelColor("#0000ff"),
+            opacity: 0.5));
+        renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        using var decoded = SKBitmap.Decode(data);
+        Assert.NotNull(decoded);
+
+        var pixels = new List<SKColor>();
+        for (var y = 0; y < decoded!.Height; y++)
+        {
+            for (var x = 0; x < decoded.Width; x++)
+            {
+                var pixel = decoded.GetPixel(x, y);
+                if (pixel.Alpha > 0) pixels.Add(pixel);
+            }
+        }
+
+        var center = decoded.GetPixel(21, 22);
+        var ring = decoded.GetPixel(21, 21);
+        var outside = decoded.GetPixel(18, 18);
+        Assert.True(center.Red > center.Blue, $"center should be fill-dominant: {center}");
+        Assert.True(ring.Blue > ring.Red, $"ring should be halo-dominant: {ring}");
+        Assert.Equal(0, outside.Alpha);
+        Assert.Contains(pixels, static pixel => pixel.Red > pixel.Blue);
+        Assert.Contains(pixels, static pixel => pixel.Blue > pixel.Red);
+        Assert.Contains(pixels, static pixel => pixel.Alpha < 255);
+    }
+
+    [Fact]
+    public void A8_AdjacentAtlasEntriesKeepZeroGutterDuringLinearPngSampling()
+    {
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(32, 16), 1);
+        var renderer = new SkiaTileRenderer();
+        using var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 16)));
+        using var plan = Plan(
+            Placement(
+                [Glyph([255, 255, 255, 255], bitmapWidth: 2, bitmapHeight: 2, width: 2, height: 2, codePoint: 65)],
+                new ScreenPoint(4, 4),
+                fillColor: LabelColor("#ff0000"),
+                textSize: 48),
+            Placement(
+                [Glyph([254, 254, 254, 254], bitmapWidth: 2, bitmapHeight: 2, width: 2, height: 2, codePoint: 66)],
+                new ScreenPoint(8, 4),
+                fillColor: LabelColor("#00ff00"),
+                textSize: 48));
+
+        renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        using var decoded = SKBitmap.Decode(data);
+        Assert.NotNull(decoded);
+
+        var firstInterior = decoded!.GetPixel(7, 6);
+        var secondInterior = decoded.GetPixel(10, 6);
+        var leftBoundary = decoded.GetPixel(7, 6);
+        var rightBoundary = decoded.GetPixel(8, 6);
+        Assert.Equal(124, leftBoundary.Alpha);
+        Assert.Equal(124, rightBoundary.Alpha);
+        Assert.True(firstInterior.Red > firstInterior.Green, $"first entry bled: {firstInterior}");
+        Assert.True(secondInterior.Green > secondInterior.Red, $"second entry missing: {secondInterior}");
+        Assert.True(rightBoundary.Green > rightBoundary.Red, $"second entry boundary missing: {rightBoundary}");
+        Assert.Equal(0, decoded.GetPixel(3, 6).Alpha);
+    }
+
+    [Fact]
+    public void A8_NinetyDegreeRotationChangesThePngBoundsWithoutLosingTheGlyph()
+    {
+        var unrotated = RenderPngBounds(0);
+        var rotated = RenderPngBounds(90);
+
+        Assert.True(unrotated.PixelCount > 0);
+        Assert.True(rotated.PixelCount > 0);
+        Assert.True(unrotated.Width > unrotated.Height);
+        Assert.True(rotated.Height > rotated.Width);
+    }
+
+    private static (int Width, int Height, int PixelCount) RenderPngBounds(double rotation)
+    {
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(64, 64), 1);
+        var renderer = new SkiaTileRenderer();
+        using var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(64, 64)));
+        using var plan = Plan(Placement(
+            [Glyph(
+                Enumerable.Repeat((byte)255, 12).ToArray(),
+                bitmapWidth: 6,
+                bitmapHeight: 2,
+                width: 6,
+                height: 2)],
+            new ScreenPoint(28, 28),
+            rotation: rotation));
+        renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        using var decoded = SKBitmap.Decode(data);
+        Assert.NotNull(decoded);
+
+        var minX = decoded!.Width;
+        var minY = decoded.Height;
+        var maxX = -1;
+        var maxY = -1;
+        var count = 0;
+        for (var y = 0; y < decoded.Height; y++)
+        {
+            for (var x = 0; x < decoded.Width; x++)
+            {
+                if (decoded.GetPixel(x, y).Alpha == 0) continue;
+                count++;
+                minX = Math.Min(minX, x);
+                minY = Math.Min(minY, y);
+                maxX = Math.Max(maxX, x);
+                maxY = Math.Max(maxY, y);
+            }
+        }
+
+        return (maxX - minX + 1, maxY - minY + 1, count);
+    }
+
+    [Fact]
+    public void A9_DisposedPlanRemainsReadableAndRendererDoesNotDisposeIt()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+        plan.Dispose();
+
+        new SkiaTileRenderer().DrawLabels(frame, plan);
+
+        Assert.True(plan.IsDisposed);
+        Assert.Single(adapter.DrawnImages);
+    }
+
+    [Fact]
+    public void A9_FreshPlanIsNotDisposedOrRetainedByDrawLabels()
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        using var plan = Plan(Placement([Glyph(bitmap: [255])]));
+
+        new SkiaTileRenderer().DrawLabels(frame, plan);
+
+        Assert.False(plan.IsDisposed);
+    }
+
+    [Fact]
+    public void A10_SkiaAssemblyDoesNotReferenceUiAndDeferredRendererIsGone()
+    {
+        var assembly = typeof(SkiaTileRenderer).Assembly;
+        Assert.DoesNotContain(
+            assembly.GetReferencedAssemblies(),
+            static reference => reference.Name == "Mosaica.UI.Avalonia");
+        Assert.DoesNotContain(
+            assembly.GetTypes(),
+            static type => string.Equals(type.Name, "DeferredSkiaLabelRenderer", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A10_FixtureResolverManagerCandidatePlannerAndSkiaPngVerticalSlice()
+    {
+        var fixturePath = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
+        if (string.IsNullOrWhiteSpace(fixturePath))
+        {
+            return;
+        }
+
+        Assert.True(File.Exists(fixturePath), $"Fixture does not exist: {fixturePath}");
+        var context = StyleDocumentContext.Load(
+            File.ReadAllBytes(fixturePath),
+            new StyleBaseLocation("fixture"));
+        var layer = Assert.Single(context.Style.Layers, layer => layer.Id == "water_name_point");
+        Assert.Equal(StyleLayerType.Symbol, layer.Type);
+        Assert.Equal("openmaptiles", layer.SourceId);
+        Assert.Equal("water_name", layer.SourceLayer);
+
+        const string resolvedText = "Fixture label";
+        var fontStack = new[] { "Roboto Regular", "Noto Sans Regular" };
+        var resolver = new FixtureGlyphResolver(CreateFixtureGlyphPbf());
+        await using var runtime = new SymbolPreparationRuntime(
+            context,
+            resolver,
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { });
+
+        var decoded = new DecodedVectorTile(
+        [
+            new DecodedLayer(
+                "water_name",
+                2,
+                4096,
+                [
+                    new DecodedFeature(
+                        null,
+                        new MvtPointGeometry([new TileLocalPoint(2048, 2048)]),
+                        new Dictionary<string, MvtValue>
+                        {
+                            ["name"] = MvtValue.FromString(resolvedText),
+                            ["class"] = MvtValue.FromString("lake"),
+                        }),
+                ]),
+        ]);
+
+        var renderer = new SkiaTileRenderer();
+        var preparer = new SkiaSymbolTilePreparer(renderer, runtime);
+        using var prepared = preparer.PrepareTile(
+            "openmaptiles",
+            new TileId(0, 0, 0),
+            decoded,
+            context.Style,
+            new TileContentRevision(1));
+        Assert.NotNull(prepared.PreparedSymbols);
+        var symbols = prepared.PreparedSymbols!;
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (!runtime.TryGetGlyph(symbols, fontStack, resolvedText[0], out _))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Fixture glyph resolver did not complete the manager flight.");
+            await Task.Delay(10);
+        }
+
+        var requests = resolver.GlyphRequests;
+        Assert.Single(requests);
+        Assert.Contains(
+            requests,
+            request => request.Range == "0-255"
+                && request.FontStack.SequenceEqual(fontStack));
+        Assert.True(runtime.TryGetGlyph(symbols, fontStack, resolvedText[^1], out var lastGlyph));
+        Assert.Equal(64, lastGlyph.Bitmap.Length);
+
+        var lease = new PreparedTileLease<SkiaPreparedTile>(
+            prepared.Key,
+            _ => new LeaseDrawPin<SkiaPreparedTile>(prepared, static () => { }),
+            static _ => { });
+        using (lease)
+        {
+            var planner = new PointTextLabelFramePlanner<SkiaPreparedTile>(
+                new PointLabelCandidatePlanner(runtime),
+                tile => tile.IsDisposed ? null : tile.PreparedSymbols);
+            var viewport = new ViewportSnapshot(
+                new CameraState(new WorldXY(0, 0), 10, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(128, 128), 1));
+            using var plan = planner.PrepareFrame(
+                [new LabelFrameItem<SkiaPreparedTile>(
+                    new TilePlacement(prepared.Key.Tile, 0),
+                    lease)],
+                viewport,
+                CancellationToken.None);
+
+            var placement = Assert.Single(plan.Placements);
+            Assert.Equal(resolvedText.Length, placement.Glyphs.Count);
+            Assert.Equal(
+                resolvedText.EnumerateRunes().Select(static rune => rune.Value),
+                placement.Glyphs.Select(static glyph => glyph.CodePoint));
+
+            using var surface = SkiaRenderSurface.CreateOwned(new SizeD(128, 128), 1);
+            using var frame = renderer.BeginFrame(surface, viewport);
+            renderer.DrawLabels(frame, plan);
+            using var image = surface.OwnedSurface!.Snapshot();
+            using var png = image.Encode(SKEncodedImageFormat.Png, 100);
+            using var decodedPng = SKBitmap.Decode(png);
+            Assert.NotNull(decodedPng);
+            Assert.Contains(
+                Enumerable.Range(0, decodedPng!.Width * decodedPng.Height),
+                index => decodedPng.GetPixel(index % decodedPng.Width, index / decodedPng.Width).Alpha > 0);
+        }
+    }
+
+    private static ResolvedLabelFramePlan<SkiaPreparedTile> EmptyPlan() =>
+        new(Array.Empty<LabelPlacementResult>(), Array.Empty<LeaseDrawPin<SkiaPreparedTile>>());
+
+    private static ResolvedLabelFramePlan<SkiaPreparedTile> Plan(params LabelPlacementResult[] placements) =>
+        new(placements, Array.Empty<LeaseDrawPin<SkiaPreparedTile>>());
+
+    private static LabelPlacementResult Placement(
+        IReadOnlyList<LabelGlyphDrawCommand> glyphs,
+        ScreenPoint? screenPosition = null,
+        double textSize = 24,
+        double haloWidth = 0,
+        double haloBlur = 0,
+        double rotation = 0,
+        StyleColor? fillColor = null,
+        StyleColor? haloColor = null,
+        double opacity = 1) =>
+        new(
+            "label",
+            screenPosition ?? new ScreenPoint(0, 0),
+            textSize,
+            rotation,
+            fillColor ?? LabelColor(),
+            haloColor ?? LabelColor(),
+            opacity,
+            haloWidth,
+            haloBlur,
+            glyphs);
+
+    private static LabelGlyphDrawCommand Glyph(
+        byte[] bitmap,
+        int bitmapWidth = 1,
+        int bitmapHeight = 1,
+        int codePoint = 65,
+        uint width = 1,
+        uint height = 1,
+        int left = 0,
+        int top = 0,
+        double baselineX = 0,
+        double baselineY = 1) =>
+        new(
+            codePoint,
+            bitmap,
+            bitmapWidth,
+            bitmapHeight,
+            width,
+            height,
+            left,
+            top,
+            1,
+            baselineX,
+            baselineY,
+            0);
+
+    private static LabelGlyphDrawCommand MetricsGlyph() =>
+        Glyph(Array.Empty<byte>(), bitmapWidth: 0, bitmapHeight: 0);
+
+    private static SkiaLabelGlyphWork AtlasWork(
+        byte[] bytes,
+        int width,
+        int height,
+        int codePoint = 65) =>
+        new(
+            Glyph(bytes, bitmapWidth: width, bitmapHeight: height, codePoint: codePoint, width: (uint)width, height: (uint)height),
+            new SkiaBitmapIdentity(width, height, bytes),
+            new SKRect(0, 0, width, height));
+
+    private static StyleColor LabelColor() =>
+        LabelColor("#000000");
+
+    private static StyleColor LabelColor(string color) =>
+        StyleCompiler.Compile(
+            Encoding.UTF8.GetBytes(
+                $"{{\"version\":8,\"sources\":{{\"s\":{{\"type\":\"vector\",\"tiles\":[\"x\"]}}}},\"layers\":[{{\"id\":\"line\",\"type\":\"line\",\"source\":\"s\",\"source-layer\":\"roads\",\"paint\":{{\"line-color\":\"{color}\"}}}}]}}"))
+            .Layers[0].Line!.Color;
+
+    private static byte[] CreateFixtureGlyphPbf()
+    {
+        var stack = new List<byte>();
+        WriteStringField(stack, 1, "fixture-font");
+        WriteStringField(stack, 2, "0-255");
+        for (var codePoint = 0; codePoint <= byte.MaxValue; codePoint++)
+        {
+            var glyph = new List<byte>();
+            WriteVarintField(glyph, 1, (ulong)codePoint);
+            WriteBytesField(glyph, 2, Enumerable.Repeat((byte)255, 64).ToArray());
+            WriteVarintField(glyph, 3, 8);
+            WriteVarintField(glyph, 4, 8);
+            WriteVarintField(glyph, 5, ZigZag(0));
+            WriteVarintField(glyph, 6, ZigZag(8));
+            WriteVarintField(glyph, 7, 8);
+            WriteBytesField(stack, 3, glyph.ToArray());
+        }
+
+        var root = new List<byte>();
+        WriteBytesField(root, 1, stack.ToArray());
+        return root.ToArray();
+    }
+
+    private static void WriteStringField(List<byte> output, int field, string value) =>
+        WriteBytesField(output, field, Encoding.UTF8.GetBytes(value));
+
+    private static void WriteBytesField(List<byte> output, int field, byte[] value)
+    {
+        WriteVarint(output, (ulong)((field << 3) | 2));
+        WriteVarint(output, (ulong)value.Length);
+        output.AddRange(value);
+    }
+
+    private static void WriteVarintField(List<byte> output, int field, ulong value)
+    {
+        WriteVarint(output, (ulong)(field << 3));
+        WriteVarint(output, value);
+    }
+
+    private static void WriteVarint(List<byte> output, ulong value)
+    {
+        while (value >= 0x80)
+        {
+            output.Add((byte)(value | 0x80));
+            value >>= 7;
+        }
+
+        output.Add((byte)value);
+    }
+
+    private static ulong ZigZag(int value) => (ulong)((value << 1) ^ (value >> 31));
+
+    private sealed class FixtureGlyphResolver(byte[] payload) : IStyleAssetResolver
+    {
+        private readonly byte[] _payload = payload.ToArray();
+        private readonly object _gate = new();
+        private readonly List<GlyphAssetBindingRequest> _glyphRequests = [];
+
+        internal IReadOnlyList<GlyphAssetBindingRequest> GlyphRequests
+        {
+            get
+            {
+                lock (_gate) return _glyphRequests.ToArray();
+            }
+        }
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            GlyphAssetBindingRequest request,
+            CancellationToken cancellationToken)
+        {
+            lock (_gate) _glyphRequests.Add(request);
+            return ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromFound(_payload));
+        }
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            SpriteAssetBindingRequest request,
+            CancellationToken cancellationToken) =>
+            ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+    }
+}

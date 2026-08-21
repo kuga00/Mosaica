@@ -161,6 +161,8 @@ internal sealed class MapController : IAsyncDisposable
         get { lock (_gate) return _runtimeOwner?.Pass; }
     }
 
+    internal SkiaTileRenderer RendererForTesting => _renderer;
+
     internal Task? RuntimeOwnerCompletion
     {
         get { lock (_gate) return _runtimeOwner?.Completion; }
@@ -1418,7 +1420,7 @@ internal sealed class MapController : IAsyncDisposable
                     binding.DiagnosticSink);
             Preparer = new SkiaSymbolTilePreparer(renderer, Runtime);
             Pass = LabelPassFactoryForTesting?.Invoke(Runtime)
-                ?? AvaloniaLabelFramePass.Create(Runtime);
+                ?? AvaloniaLabelFramePass.Create(Runtime, renderer);
             _ = Runtime.ExternalRetirementCompletion.ContinueWith(
                 static (_, state) => ((StyleRuntimeOwner)state!).TryComplete(),
                 this,

@@ -15,7 +15,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class LabelFramePassTests
 {
     [Fact]
-    public async Task DefaultOwnerWiresExactProductionPlannerAndDeferredRenderer()
+    public async Task DefaultOwnerWiresExactProductionPlannerAndExactSkiaRenderer()
     {
         var controller = new MapController(TestViewport());
         try
@@ -24,7 +24,8 @@ public sealed class LabelFramePassTests
             var pass = controller.LabelPassForTesting;
             Assert.NotNull(pass);
             var planner = Assert.IsType<PointTextLabelFramePlanner<SkiaPreparedTile>>(pass!.Planner);
-            Assert.IsType<DeferredSkiaLabelRenderer>(pass.Renderer);
+            Assert.Same(controller.RendererForTesting, pass.Renderer);
+            Assert.IsType<SkiaTileRenderer>(pass.Renderer);
 
             var candidateField = typeof(PointTextLabelFramePlanner<SkiaPreparedTile>)
                 .GetField("_candidatePlanner", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -47,23 +48,19 @@ public sealed class LabelFramePassTests
     }
 
     [Fact]
-    public void PassRequiresBothPlannerAndRendererAndDeferredConsumerRetainsNothing()
+    public void PassRequiresBothPlannerAndRendererAndExactConsumerRetainsNothing()
     {
         var planner = new RecordingPlanner(acquirePins: false);
         var renderer = new RecordingRenderer();
         Assert.Throws<ArgumentNullException>(() => new AvaloniaLabelFramePass(null!, renderer));
         Assert.Throws<ArgumentNullException>(() => new AvaloniaLabelFramePass(planner, null!));
 
-        var pass = new AvaloniaLabelFramePass(planner, new DeferredSkiaLabelRenderer());
+        var exactRenderer = new SkiaTileRenderer();
+        var pass = new AvaloniaLabelFramePass(planner, exactRenderer);
         Assert.Same(planner, pass.Planner);
-        Assert.IsType<DeferredSkiaLabelRenderer>(pass.Renderer);
+        Assert.Same(exactRenderer, pass.Renderer);
         Assert.False(typeof(AvaloniaLabelFramePass).IsPublic);
-        Assert.False(typeof(DeferredSkiaLabelRenderer).IsPublic);
-        Assert.Empty(typeof(DeferredSkiaLabelRenderer).GetFields(
-            System.Reflection.BindingFlags.Instance
-            | System.Reflection.BindingFlags.NonPublic
-            | System.Reflection.BindingFlags.Public));
-        Assert.DoesNotContain(
+        Assert.Contains(
             typeof(SkiaTileRenderer).GetInterfaces(),
             static type => type.IsGenericType
                 && type.GetGenericTypeDefinition() == typeof(ILabelRenderer<,>));
@@ -122,7 +119,7 @@ public sealed class LabelFramePassTests
         {
             MapController.LabelPassFactoryForTesting = _ => new AvaloniaLabelFramePass(
                 new RecordingPlanner(acquirePins: false),
-                new DeferredSkiaLabelRenderer());
+                new RecordingRenderer());
             controller.SetStyleRuntimeBinding(firstBinding);
             Assert.NotNull(controller.LabelPassForTesting);
             var firstPass = controller.LabelPassForTesting!;
@@ -154,13 +151,13 @@ public sealed class LabelFramePassTests
     }
 
     [Fact]
-    public void DeferredConsumerRejectsMissingFrameWithoutRetainingPlan()
+    public void SkiaRendererRejectsMissingFrameWithoutRetainingPlan()
     {
-        var deferred = new DeferredSkiaLabelRenderer();
+        var renderer = new SkiaTileRenderer();
         var plan = new ResolvedLabelFramePlan<SkiaPreparedTile>(
             Array.Empty<LabelPlacementResult>(),
             Array.Empty<LeaseDrawPin<SkiaPreparedTile>>());
-        Assert.Throws<ArgumentNullException>(() => deferred.DrawLabels(null!, plan));
+        Assert.Throws<ArgumentNullException>(() => renderer.DrawLabels(null!, plan));
         Assert.False(plan.IsDisposed);
         plan.Dispose();
     }
@@ -855,6 +852,46 @@ public sealed class LabelFramePassTests
                 window.Measure(new Size(16, 16));
                 window.Arrange(new Rect(0, 0, 16, 16));
                 await WaitForReadyAsync(control);
+                planner.Reset();
+                observedFailure = null;
+                diagnosticListenerCalls = 0;
+                control.InvalidateVisual();
+
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+                Exception? lastCaptureFailure = null;
+                while (DateTime.UtcNow < deadline
+                    && (planner.LastPlan is null || observedFailure is null || diagnosticListenerCalls == 0))
+                {
+                    try
+                    {
+                        using var frame = HeadlessWindowExtensions.CaptureRenderedFrame(window);
+                    }
+                    catch (Exception exception)
+                    {
+                        lastCaptureFailure = exception;
+                    }
+
+                    if (planner.LastPlan is not null
+                        && observedFailure is not null
+                        && diagnosticListenerCalls > 0)
+                    {
+                        break;
+                    }
+
+                    control.InvalidateVisual();
+                    await Task.Delay(10);
+                }
+
+                var observedState = $"plan={planner.LastPlan is not null},"
+                    + $"disposed={planner.LastPlan?.IsDisposed},"
+                    + $"failure={observedFailure is not null},"
+                    + $"diagnostics={diagnosticListenerCalls},"
+                    + $"captureFailure={lastCaptureFailure?.GetType().Name ?? "none"}";
+                Assert.True(
+                    planner.LastPlan is not null
+                        && observedFailure is not null
+                        && diagnosticListenerCalls > 0,
+                    $"Timed out waiting for the rendered cleanup observation: {observedState}");
                 try
                 {
                     using var frame = HeadlessWindowExtensions.CaptureRenderedFrame(window);

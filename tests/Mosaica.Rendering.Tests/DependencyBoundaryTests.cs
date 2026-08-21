@@ -45,6 +45,28 @@ public sealed class DependencyBoundaryTests
         Assert.DoesNotContain("GlyphAssetManager", exportedNames);
         Assert.DoesNotContain("GlyphPbfDecoder", exportedNames);
         Assert.DoesNotContain("GlyphRange", exportedNames);
+        Assert.DoesNotContain("SpriteAssetManager", exportedNames);
+        Assert.DoesNotContain("SpriteAtlas", exportedNames);
+        Assert.DoesNotContain("SpriteImageSlice", exportedNames);
+        Assert.DoesNotContain("SpriteIndexDecoder", exportedNames);
+        Assert.DoesNotContain("SpritePngDecoder", exportedNames);
+    }
+
+    [Fact]
+    public void SpriteAssetImplementationRemainsBackendAndCacheIndependent()
+    {
+        var assembly = typeof(ScreenProjector).Assembly;
+        foreach (var name in new[] { "SpriteAssetManager", "SpriteAtlas", "SpriteImageSlice", "SpriteIndexDecoder", "SpritePngDecoder" })
+        {
+            var type = assembly.GetType($"Mosaica.Rendering.{name}", throwOnError: true)!;
+            Assert.False(type.IsPublic);
+            Assert.DoesNotContain(
+                type.GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static),
+                member => member.ToString()?.Contains("SkiaSharp", StringComparison.Ordinal) == true);
+        }
+        Assert.DoesNotContain(
+            assembly.GetReferencedAssemblies(),
+            reference => reference.Name is "SkiaSharp" or "SixLabors.ImageSharp" or "System.Drawing.Common");
     }
 
     [Fact]

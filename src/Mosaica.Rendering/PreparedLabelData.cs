@@ -1,5 +1,6 @@
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
 using Mosaica.Style;
 
 namespace Mosaica.Rendering;
@@ -149,7 +150,8 @@ internal sealed class PreparedLabelData
         TileLocalPoint anchor,
         uint extent,
         PreparedTextData? text,
-        PreparedIconValue icon)
+        PreparedIconValue icon,
+        bool iconRequested = false)
     {
         Identity = identity;
         Layer = layer ?? throw new ArgumentNullException(nameof(layer));
@@ -159,6 +161,10 @@ internal sealed class PreparedLabelData
         Extent = extent;
         Text = text;
         Icon = icon ?? throw new ArgumentNullException(nameof(icon));
+        IconRequested = iconRequested
+            || (icon.IsResolved && !string.IsNullOrEmpty(icon.Image))
+            || icon.IsDeferredCamera;
+        IconRequiresAtlas = IconRequested && (icon.IsResolved || icon.IsDeferredCamera);
     }
 
     internal PreparedLabelIdentity Identity { get; }
@@ -168,6 +174,8 @@ internal sealed class PreparedLabelData
     internal uint Extent { get; }
     internal PreparedTextData? Text { get; }
     internal PreparedIconValue Icon { get; }
+    internal bool IconRequested { get; }
+    internal bool IconRequiresAtlas { get; }
 }
 
 /// <summary>Geometry kinds which can be deferred past the first point-label wave.</summary>
@@ -217,8 +225,11 @@ internal sealed class PreparedSymbolTileData : IDisposable
     private ulong _retryGeneration;
     private ulong _retryRetirementGeneration;
     private readonly Dictionary<PreparedGlyphLedgerKey, ulong> _glyphLedger = [];
+    private readonly Dictionary<PreparedSpriteLedgerKey, ulong> _spriteLedger = [];
     private readonly HashSet<PreparedCapabilityKey> _capabilityLedger = [];
+    private readonly HashSet<PreparedIconCapabilityKey> _iconCapabilityLedger = [];
     private readonly int _capabilityLedgerLimit;
+    private readonly int _iconCapabilityLedgerLimit;
 
     internal PreparedSymbolTileData(
         string sourceId,
@@ -254,12 +265,19 @@ internal sealed class PreparedSymbolTileData : IDisposable
         DeferredSymbols = Array.AsReadOnly(deferredSnapshot);
         var capabilityOwners = checked((long)Labels.Count + DeferredSymbols.Count);
         var capabilityLimit = checked(capabilityOwners * 2L);
+        var iconCapabilityLimit = checked((long)Labels.Count * 4L);
         if (capabilityLimit > int.MaxValue)
         {
             throw new ArgumentOutOfRangeException(nameof(labels), "Capability ledger limit is too large.");
         }
 
         _capabilityLedgerLimit = (int)capabilityLimit;
+        if (iconCapabilityLimit > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(labels), "Icon capability ledger limit is too large.");
+        }
+
+        _iconCapabilityLedgerLimit = (int)iconCapabilityLimit;
         _requests = requests.ToArray();
         _requestStates = _requests.Select(static request => new RequestState(request)).ToArray();
         _ownerToken = ownerToken;
@@ -369,7 +387,38 @@ internal sealed class PreparedSymbolTileData : IDisposable
 
     internal int GlyphLedgerCount { get { lock (_gate) return _glyphLedger.Count; } }
 
-    internal int CapabilityLedgerCount { get { lock (_gate) return _capabilityLedger.Count; } }
+    internal bool TryGetLastSpriteEpoch(
+        PreparedLabelIdentity label,
+        SpritePixelRatio ratio,
+        out ulong epoch)
+    {
+        lock (_gate) return _spriteLedger.TryGetValue(new PreparedSpriteLedgerKey(label, ratio), out epoch);
+    }
+
+    internal bool TryRecordSpriteEpoch(
+        PreparedLabelIdentity label,
+        SpritePixelRatio ratio,
+        ulong epoch)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            var key = new PreparedSpriteLedgerKey(label, ratio);
+            if (_spriteLedger.TryGetValue(key, out var previous) && previous == epoch) return false;
+            _spriteLedger[key] = epoch;
+            return true;
+        }
+    }
+
+    internal int SpriteLedgerCount { get { lock (_gate) return _spriteLedger.Count; } }
+
+    internal int CapabilityLedgerCount
+    {
+        get
+        {
+            lock (_gate) return _capabilityLedger.Count + _iconCapabilityLedger.Count;
+        }
+    }
 
     internal bool TryRecordCapabilityOnce(PreparedLabelIdentity identity, FrameCapability capability)
     {
@@ -388,6 +437,31 @@ internal sealed class PreparedSymbolTileData : IDisposable
         }
     }
 
+    internal bool TryRecordIconCapabilityOnce(
+        PreparedLabelIdentity identity,
+        SpritePixelRatio ratio,
+        IconCapability capability)
+    {
+        if (!Enum.IsDefined(capability))
+        {
+            throw new ArgumentOutOfRangeException(nameof(capability), capability, "Unknown icon capability.");
+        }
+
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            var key = new PreparedIconCapabilityKey(identity, ratio, capability);
+            if (_iconCapabilityLedger.Contains(key)) return false;
+            if (_iconCapabilityLedger.Count >= _iconCapabilityLedgerLimit)
+            {
+                throw new InvalidOperationException("Prepared icon capability ledger limit exceeded.");
+            }
+
+            _iconCapabilityLedger.Add(key);
+            return true;
+        }
+    }
+
     public void Dispose()
     {
         var notify = false;
@@ -401,7 +475,9 @@ internal sealed class PreparedSymbolTileData : IDisposable
                 if (!state.RetryInFlight) state.RetryRequired = false;
             }
             _glyphLedger.Clear();
+            _spriteLedger.Clear();
             _capabilityLedger.Clear();
+            _iconCapabilityLedger.Clear();
             notify = true;
         }
 
@@ -484,7 +560,16 @@ internal sealed class PreparedSymbolTileData : IDisposable
         PreparedLabelIdentity Label,
         PreparedGlyphRequest Request);
 
+    private readonly record struct PreparedSpriteLedgerKey(
+        PreparedLabelIdentity Label,
+        SpritePixelRatio PixelRatio);
+
     private readonly record struct PreparedCapabilityKey(
         PreparedLabelIdentity Label,
         FrameCapability Capability);
+
+    private readonly record struct PreparedIconCapabilityKey(
+        PreparedLabelIdentity Label,
+        SpritePixelRatio PixelRatio,
+        IconCapability Capability);
 }

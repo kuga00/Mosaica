@@ -148,6 +148,16 @@ public sealed class RuntimeDiagnosticCollector
         }
     }
 
+    internal IReadOnlyList<RuntimeDiagnosticOccurrenceSnapshot> GetOccurrenceSnapshot()
+    {
+        lock (_gate)
+        {
+            return Array.AsReadOnly(_order
+                .Select(static entry => entry.ToOccurrenceSnapshot())
+                .ToArray());
+        }
+    }
+
     internal void RecordOccurrence(RuntimeDiagnosticOccurrence occurrence)
     {
         ArgumentNullException.ThrowIfNull(occurrence);
@@ -161,7 +171,10 @@ public sealed class RuntimeDiagnosticCollector
 
         lock (_gate)
         {
-            var key = new DiagnosticAggregateKey(occurrence.Diagnostic, occurrence.AssetRequest);
+            var key = new DiagnosticAggregateKey(
+                occurrence.Diagnostic,
+                occurrence.AssetKey,
+                occurrence.FeatureIdentity);
             if (_entries.TryGetValue(key, out entry))
             {
                 if (entry.OccurrenceCount < long.MaxValue)
@@ -172,7 +185,7 @@ public sealed class RuntimeDiagnosticCollector
             }
             else
             {
-                entry = new MutableEntry(occurrence.Diagnostic, occurrence.AssetRequest, firstSeen);
+                entry = new MutableEntry(occurrence, firstSeen);
                 _entries.Add(key, entry);
                 _order.Add(entry);
 
@@ -213,10 +226,20 @@ public sealed class RuntimeDiagnosticCollector
         string JsonPath,
         RecoveryScope Scope,
         DiagnosticDisposition Disposition,
-        RuntimeAssetRequestIdentity? AssetRequest)
+        RuntimeDiagnosticAssetKey AssetKey,
+        PreparedLabelIdentity? FeatureIdentity)
     {
-        internal DiagnosticAggregateKey(StyleDiagnostic diagnostic, RuntimeAssetRequestIdentity? assetRequest)
-            : this(diagnostic.Code, diagnostic.JsonPath, diagnostic.Scope, diagnostic.Disposition, assetRequest)
+        internal DiagnosticAggregateKey(
+            StyleDiagnostic diagnostic,
+            RuntimeDiagnosticAssetKey assetKey,
+            PreparedLabelIdentity? featureIdentity)
+            : this(
+                diagnostic.Code,
+                diagnostic.JsonPath,
+                diagnostic.Scope,
+                diagnostic.Disposition,
+                assetKey,
+                featureIdentity)
         {
         }
     }
@@ -224,16 +247,17 @@ public sealed class RuntimeDiagnosticCollector
     private sealed class MutableEntry
     {
         internal MutableEntry(
-            StyleDiagnostic diagnostic,
-            RuntimeAssetRequestIdentity? assetRequest,
+            RuntimeDiagnosticOccurrence occurrence,
             DateTimeOffset firstSeen)
         {
-            Diagnostic = diagnostic;
-            AssetRequest = assetRequest;
+            Occurrence = occurrence ?? throw new ArgumentNullException(nameof(occurrence));
+            Diagnostic = occurrence.Diagnostic;
+            AssetRequest = occurrence.AssetRequest;
             FirstSeen = firstSeen;
             OccurrenceCount = 1;
         }
 
+        internal RuntimeDiagnosticOccurrence Occurrence { get; }
         internal StyleDiagnostic Diagnostic { get; }
         internal RuntimeAssetRequestIdentity? AssetRequest { get; }
         internal DateTimeOffset FirstSeen { get; }
@@ -252,5 +276,16 @@ public sealed class RuntimeDiagnosticCollector
                 suppressed,
                 NotificationCount);
         }
+
+        internal RuntimeDiagnosticOccurrenceSnapshot ToOccurrenceSnapshot() =>
+            new(
+                Occurrence.AssetKey,
+                Occurrence.SpriteIdentity,
+                Occurrence.Failure,
+                Occurrence.RetryDisposition,
+                Occurrence.FailureEpoch,
+                Occurrence.IsNotFound,
+                Occurrence.FeatureIdentity,
+                OccurrenceCount);
     }
 }

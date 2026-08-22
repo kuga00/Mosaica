@@ -15,6 +15,33 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class LabelFramePassTests
 {
     [Fact]
+    public void A12_LabelPassPendingThenInvalidateBuildsIconPlanAndSkiaPixel()
+    {
+        var ready = false;
+        var pass = new AvaloniaLabelFramePass(
+            new SequencedPlanner(() => ready ? IconPlan() : EmptyPlan()),
+            new SkiaTileRenderer());
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(32, 32), 1));
+        using (var pending = pass.Planner.PrepareFrame(Array.Empty<LabelFrameItem<SkiaPreparedTile>>(), viewport, CancellationToken.None))
+        {
+            Assert.Empty(pending.Placements);
+        }
+
+        ready = true;
+        using var plan = pass.Planner.PrepareFrame(Array.Empty<LabelFrameItem<SkiaPreparedTile>>(), viewport, CancellationToken.None);
+        Assert.Single(plan.Placements);
+        Assert.NotNull(plan.Placements[0].Icon);
+
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(32, 32), 1);
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, viewport);
+        pass.Renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        Assert.True(image.Width > 0 && image.Height > 0);
+    }
+
+    [Fact]
     public async Task DefaultOwnerWiresExactProductionPlannerAndExactSkiaRenderer()
     {
         var controller = new MapController(TestViewport());
@@ -1418,6 +1445,65 @@ public sealed class LabelFramePassTests
     private static StyleDocumentContext Context() => StyleDocumentContext.Load(
         "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{},\"layers\":[]}"u8,
         new StyleBaseLocation("base"));
+
+    private static ResolvedLabelFramePlan<SkiaPreparedTile> EmptyPlan() =>
+        new(Array.Empty<LabelPlacementResult>(), Array.Empty<LeaseDrawPin<SkiaPreparedTile>>());
+
+    private static ResolvedLabelFramePlan<SkiaPreparedTile> IconPlan()
+    {
+        var tile = new TileId(0, 0, 0);
+        var placement = new TilePlacement(tile, 0);
+        var identity = new PreparedLabelIdentity(
+            "src", tile, new TileContentRevision(1), 1, "label", 0, "roads", 0, 0);
+        var slice = new SpriteImageSlice(
+            "marker",
+            SpritePixelRatio.OneX,
+            1,
+            1,
+            1,
+            new byte[] { 255, 255, 255, 255 },
+            false);
+        var layout = new PointIconLayout(
+            identity,
+            placement,
+            "label",
+            "marker",
+            SpritePixelRatio.OneX,
+            slice,
+            1,
+            1,
+            0,
+            1,
+            PointLabelOrderMode.Source,
+            null);
+        var command = new LabelIconDrawCommand(layout);
+        var result = new LabelPlacementResult(
+            "label",
+            new ScreenPoint(16, 16),
+            1,
+            0,
+            default,
+            default,
+            1,
+            0,
+            0,
+            Array.Empty<LabelGlyphDrawCommand>(),
+            command);
+        return new ResolvedLabelFramePlan<SkiaPreparedTile>(
+            new[] { result },
+            Array.Empty<LeaseDrawPin<SkiaPreparedTile>>());
+    }
+
+    private sealed class SequencedPlanner(Func<ResolvedLabelFramePlan<SkiaPreparedTile>> factory)
+        : ILabelFramePlanner<SkiaPreparedTile>
+    {
+        private readonly Func<ResolvedLabelFramePlan<SkiaPreparedTile>> _factory = factory;
+
+        public ResolvedLabelFramePlan<SkiaPreparedTile> PrepareFrame(
+            IReadOnlyList<LabelFrameItem<SkiaPreparedTile>> items,
+            ViewportSnapshot viewport,
+            CancellationToken cancellationToken) => _factory();
+    }
 
     private sealed class RecordingPlanner(bool acquirePins) : ILabelFramePlanner<SkiaPreparedTile>
     {

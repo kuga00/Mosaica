@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
 using Mosaica.Style;
 
 namespace Mosaica.Rendering;
@@ -37,7 +38,10 @@ internal sealed class VisiblePreparedSymbolTile
 /// <summary>Immutable result of one point-label frame preparation.</summary>
 internal sealed class PointLabelFrameResult
 {
-    internal PointLabelFrameResult(IReadOnlyList<PointTextCandidate> candidates, int retryAttempts)
+    internal PointLabelFrameResult(
+        IReadOnlyList<PointTextCandidate> candidates,
+        int retryAttempts,
+        IReadOnlyList<PointIconCandidate>? iconCandidates = null)
     {
         ArgumentNullException.ThrowIfNull(candidates);
         if (retryAttempts < 0) throw new ArgumentOutOfRangeException(nameof(retryAttempts));
@@ -48,10 +52,22 @@ internal sealed class PointLabelFrameResult
         }
 
         Candidates = Array.AsReadOnly(snapshot);
+        var iconSnapshot = (iconCandidates ?? Array.Empty<PointIconCandidate>()).ToArray();
+        if (iconSnapshot.Any(static candidate => candidate is null))
+        {
+            throw new ArgumentException("Icon candidates must not contain null entries.", nameof(iconCandidates));
+        }
+
+        IconCandidates = Array.AsReadOnly(iconSnapshot);
         RetryAttempts = retryAttempts;
     }
 
     internal IReadOnlyList<PointTextCandidate> Candidates { get; }
+    internal IReadOnlyList<PointIconCandidate> IconCandidates { get; }
+    internal IReadOnlyList<FrameLabelCandidate> AllCandidates =>
+        Candidates.Select(static candidate => candidate.FrameCandidate)
+            .Concat(IconCandidates.Select(static candidate => candidate.FrameCandidate))
+            .ToArray();
     internal int RetryAttempts { get; }
 }
 
@@ -72,6 +88,35 @@ internal sealed class PointTextCandidate
     internal FrameLabelCandidate Candidate { get; }
     internal FrameLabelCandidate FrameCandidate => Candidate;
     internal PointTextLayout Layout { get; }
+    internal PointIconLayout? IconLayout { get; }
+
+    internal PointTextCandidate(
+        FrameLabelCandidate candidate,
+        PointTextLayout layout,
+        PointIconLayout? iconLayout)
+        : this(candidate, layout)
+    {
+        IconLayout = iconLayout;
+    }
+}
+
+/// <summary>Icon candidate paired with the same group transaction as text.</summary>
+internal sealed class PointIconCandidate
+{
+    internal PointIconCandidate(FrameLabelCandidate candidate, PointIconLayout layout)
+    {
+        if (!string.Equals(candidate.GroupId, layout?.GroupId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Candidate and layout must share GroupId.", nameof(layout));
+        }
+
+        Candidate = candidate;
+        Layout = layout ?? throw new ArgumentNullException(nameof(layout));
+    }
+
+    internal FrameLabelCandidate Candidate { get; }
+    internal FrameLabelCandidate FrameCandidate => Candidate;
+    internal PointIconLayout Layout { get; }
 }
 
 /// <summary>Immutable first-wave horizontal text layout for one point candidate.</summary>
@@ -287,7 +332,41 @@ internal sealed class PointLabelCandidatePlanner
 
         var projector = new ScreenProjector(viewport);
         var candidates = new List<PointTextCandidate>();
+        var iconCandidates = new List<PointIconCandidate>();
         var candidateOwners = new List<PreparedSymbolTileData>();
+        var iconCandidateOwners = new List<PreparedSymbolTileData>();
+        var frameIconIntents = new Dictionary<PreparedLabelData, FrameIconIntent>(
+            ReferenceComparer<PreparedLabelData>.Instance);
+        foreach (var item in visible)
+        {
+            if (item.Prepared.IsDisposed) continue;
+            foreach (var label in item.Prepared.Labels)
+            {
+                if (!label.Layer.IsVisibleAt(viewport.Camera.Zoom)) continue;
+                var intent = ResolveFrameIconIntent(label, viewport.Camera.Zoom);
+                if (intent is not null)
+                {
+                    frameIconIntents.TryAdd(label, intent);
+                }
+            }
+        }
+
+        var frameIconIdentities = frameIconIntents.Values
+            .Select(static intent => intent.Label.Identity)
+            .ToHashSet();
+        SpritePixelRatio? spriteRatio = null;
+        if (frameIconIntents.Count > 0)
+        {
+            spriteRatio = SpriteAssetManager.SelectPixelRatio(viewport.Metrics.DeviceScale);
+            if (_runtime.SpriteManager is not null)
+            {
+                _runtime.EnsureSpriteAtlasRequested(spriteRatio.Value);
+                foreach (var prepared in distinctLive)
+                {
+                    _runtime.ObserveSpriteFailures(prepared, spriteRatio.Value, frameIconIdentities);
+                }
+            }
+        }
 
         foreach (var item in visible)
         {
@@ -317,11 +396,24 @@ internal sealed class PointLabelCandidatePlanner
 
                 _testHooks?.BeforeCandidateCommit?.Invoke(label);
                 if (item.Prepared.IsDisposed) break;
-                var candidate = BuildCandidate(item.Prepared, label, item.Placement, viewport, projector);
-                if (candidate is not null)
+                var candidate = BuildCandidate(
+                    item.Prepared,
+                    label,
+                    item.Placement,
+                    viewport,
+                    projector,
+                    spriteRatio,
+                    frameIconIntents.TryGetValue(label, out var iconIntent) ? iconIntent : null);
+                if (candidate?.Text is not null)
                 {
-                    candidates.Add(candidate);
+                    candidates.Add(candidate.Text);
                     candidateOwners.Add(item.Prepared);
+                }
+
+                if (candidate?.Icon is not null)
+                {
+                    iconCandidates.Add(candidate.Icon);
+                    iconCandidateOwners.Add(item.Prepared);
                 }
             }
 
@@ -333,6 +425,13 @@ internal sealed class PointLabelCandidatePlanner
                     candidates.RemoveAt(candidateIndex);
                     candidateOwners.RemoveAt(candidateIndex);
                 }
+
+                for (var candidateIndex = iconCandidates.Count - 1; candidateIndex >= 0; candidateIndex--)
+                {
+                    if (!ReferenceEquals(iconCandidateOwners[candidateIndex], item.Prepared)) continue;
+                    iconCandidates.RemoveAt(candidateIndex);
+                    iconCandidateOwners.RemoveAt(candidateIndex);
+                }
             }
         }
 
@@ -343,33 +442,76 @@ internal sealed class PointLabelCandidatePlanner
             .ThenBy(static candidate => candidate.Candidate.VariantId)
             .ThenBy(static candidate => candidate.Candidate.GroupId, StringComparer.Ordinal)
             .ToArray();
-        return new PointLabelFrameResult(ordered, retryAttempts);
+        var orderedIcons = iconCandidates
+            .Where((candidate, index) => !iconCandidateOwners[index].IsDisposed)
+            .OrderBy(static candidate => candidate.Candidate.StableGroupOrderKey)
+            .ThenBy(static candidate => candidate.Candidate.Role)
+            .ThenBy(static candidate => candidate.Candidate.VariantId)
+            .ThenBy(static candidate => candidate.Candidate.GroupId, StringComparer.Ordinal)
+            .ToArray();
+        return new PointLabelFrameResult(ordered, retryAttempts, orderedIcons);
     }
 
-    private PointTextCandidate? BuildCandidate(
+    private FrameIconIntent? ResolveFrameIconIntent(
+        PreparedLabelData label,
+        double zoom)
+    {
+        if (!label.IconRequested) return null;
+
+        string? name;
+        if (label.Icon.IsResolved)
+        {
+            name = label.Icon.Image;
+        }
+        else if (label.Icon.IsDeferredCamera)
+        {
+            var symbol = label.Layer.Symbol;
+            if (symbol is null) return null;
+            var context = new StyleEvaluationContext(zoom, label.Feature);
+            var placement = symbol.Placement.Evaluate(context);
+            if (!placement.IsSuccess || placement.Value != SymbolPlacement.Point)
+            {
+                return null;
+            }
+
+            var evaluated = symbol.IconImage.Evaluate(context);
+            if (!evaluated.IsSuccess) return null;
+            name = evaluated.Value;
+        }
+        else
+        {
+            return null;
+        }
+
+        var resolvedPlacement = label.Layer.Symbol?.Placement.Evaluate(
+            new StyleEvaluationContext(zoom, label.Feature));
+        if (resolvedPlacement is { IsSuccess: false }
+            || resolvedPlacement is { IsSuccess: true, Value: not SymbolPlacement.Point })
+        {
+            return null;
+        }
+
+        return string.IsNullOrEmpty(name) ? null : new FrameIconIntent(label, name);
+    }
+
+    private CandidatePair? BuildCandidate(
         PreparedSymbolTileData prepared,
         PreparedLabelData label,
         TilePlacement placement,
         ViewportSnapshot viewport,
-        ScreenProjector projector)
+        ScreenProjector projector,
+        SpritePixelRatio? spriteRatio,
+        FrameIconIntent? iconIntent)
     {
         var symbol = label.Layer.Symbol;
         if (symbol is null) return null;
         if (!TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)) return null;
-
-        var iconPresent = IsIconPresent(label, symbol, viewport.Camera.Zoom);
-        if (iconPresent)
-        {
-            _runtime.RecordFrameCapabilityOnce(prepared, label.Identity, FrameCapability.IconDeferredToS7);
-        }
 
         if (style.Placement != SymbolPlacement.Point)
         {
             _runtime.RecordFrameCapabilityOnce(prepared, label.Identity, FrameCapability.LinePlacementDeferredToS8);
             return null;
         }
-
-        if (label.Text is null || label.Text.ResolvedText.Length == 0) return null;
         var geometry = new TileGeometryContext(placement, label.Extent);
         var anchorWorld = TileGrid.TileLocalToWorld(label.Anchor, geometry);
         var screenAnchor = projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
@@ -381,35 +523,254 @@ internal sealed class PointLabelCandidatePlanner
             label.Identity.FeatureStableOrdinal,
             label.Identity.LabelInstanceOrdinal);
 
-        if (!TryBuildTextLayout(prepared, label, style, groupId, placement, viewport, projector, out var layout, out var bounds))
+        PointTextLayout? layout = null;
+        PointTextLayout builtLayout = null!;
+        CollisionBounds textBounds = default;
+        var textReady = label.Text is not null
+            && label.Text.ResolvedText.Length > 0
+            && TryBuildTextLayout(
+                prepared,
+                label,
+                style,
+                groupId,
+                placement,
+                viewport,
+                projector,
+                out builtLayout,
+                out textBounds);
+        if (textReady)
+        {
+            layout = builtLayout;
+        }
+
+        var (sortKey, orderMode, drawOrder) = ResolveOrder(style, screenAnchor.Y);
+        PointIconLayout? iconLayout = null;
+        var iconBounds = default(CollisionBounds);
+        var iconReady = false;
+        if (iconIntent is not null && spriteRatio is { } ratio)
+        {
+            iconReady = TryBuildIconLayout(
+                prepared,
+                label,
+                style,
+                groupId,
+                placement,
+                viewport,
+                projector,
+                ratio,
+                orderMode,
+                drawOrder,
+                iconIntent.Name,
+                out iconLayout,
+                out iconBounds);
+            if (iconReady)
+            {
+                // The icon and text are one transaction and must share the
+                // projected anchor and all group-level ordering fields.
+                if (textReady && iconBounds != textBounds)
+                {
+                    // Distinct role geometry is expected; only the anchor and
+                    // group/order identity are shared. Keep the two bounds.
+                }
+            }
+        }
+
+        var textRequested = label.Text is not null && label.Text.ResolvedText.Length > 0;
+        var iconRequested = iconIntent is not null;
+        if (!textRequested && !iconRequested) return null;
+        if (!textReady && (!iconReady || !style.TextOptional))
+        {
+            if (textRequested && !textReady && iconReady && style.TextOptional)
+            {
+                // optional text can be omitted while the icon survives
+            }
+            else if (!textRequested && iconReady)
+            {
+                // icon-only labels have no text transaction requirement
+            }
+            else if (!textReady && !iconReady)
+            {
+                return null;
+            }
+        }
+
+        if (!iconReady && iconRequested && textReady && !style.IconOptional)
         {
             return null;
         }
 
-        var (sortKey, orderMode, drawOrder) = ResolveOrder(style, screenAnchor.Y);
-        var candidate = new FrameLabelCandidate(
-            groupId,
-            0,
-            LabelRole.Text,
-            anchorWorld,
-            screenAnchor,
-            bounds,
-            sortKey,
-            label.Identity.DocumentLayerIndex,
-            stable,
-            style.TextOptional,
-            style.TextAllowOverlap,
-            style.TextIgnorePlacement);
+        PointTextCandidate? textCandidate = null;
+        if (textReady && layout is not null
+            && (iconReady || !iconRequested || style.IconOptional))
+        {
+            var candidate = new FrameLabelCandidate(
+                groupId,
+                0,
+                LabelRole.Text,
+                anchorWorld,
+                screenAnchor,
+                textBounds,
+                sortKey,
+                label.Identity.DocumentLayerIndex,
+                stable,
+                style.TextOptional,
+                style.TextAllowOverlap,
+                style.TextIgnorePlacement);
+            textCandidate = new PointTextCandidate(candidate, layout.WithOrder(orderMode, drawOrder));
+        }
 
-        return new PointTextCandidate(candidate, layout.WithOrder(orderMode, drawOrder));
+        PointIconCandidate? iconCandidate = null;
+        if (iconReady && iconLayout is not null
+            && (textReady || !textRequested || style.TextOptional))
+        {
+            var iconCandidateValue = new FrameLabelCandidate(
+                groupId,
+                0,
+                LabelRole.Icon,
+                anchorWorld,
+                screenAnchor,
+                iconBounds,
+                sortKey,
+                label.Identity.DocumentLayerIndex,
+                stable,
+                style.IconOptional,
+                style.IconAllowOverlap,
+                style.IconIgnorePlacement);
+            iconCandidate = new PointIconCandidate(iconCandidateValue, iconLayout);
+        }
+
+        return textCandidate is null && iconCandidate is null
+            ? null
+            : new CandidatePair(textCandidate, iconCandidate);
     }
 
-    private static bool IsIconPresent(PreparedLabelData label, CompiledSymbolStyle symbol, double zoom)
+    private bool TryBuildIconLayout(
+        PreparedSymbolTileData prepared,
+        PreparedLabelData label,
+        FrameSymbolStyle style,
+        string groupId,
+        TilePlacement placement,
+        ViewportSnapshot viewport,
+        ScreenProjector projector,
+        SpritePixelRatio ratio,
+        PointLabelOrderMode orderMode,
+        double? viewportYDrawOrder,
+        string name,
+        out PointIconLayout? layout,
+        out CollisionBounds bounds)
     {
-        if (label.Icon.IsResolved) return !string.IsNullOrEmpty(label.Icon.Image);
-        if (!label.Icon.IsDeferredCamera) return false;
-        var result = symbol.IconImage.Evaluate(new StyleEvaluationContext(zoom, null));
-        return result.IsSuccess && !string.IsNullOrEmpty(result.Value);
+        layout = null;
+        bounds = default;
+        if (!double.IsFinite(style.IconSize) || style.IconSize <= 0.0
+            || !double.IsFinite(style.IconRotate)
+            || !double.IsFinite(style.IconPadding) || style.IconPadding < 0.0
+            || !double.IsFinite(style.IconOpacity) || style.IconOpacity is < 0.0 or > 1.0)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(name)) return false;
+        if (_runtime.SpriteManager is null)
+        {
+            _runtime.RecordIconCapabilityOnce(
+                prepared,
+                label.Identity,
+                ratio,
+                IconCapability.MissingSpriteRoot,
+                name);
+            return false;
+        }
+
+        if (!_runtime.TryGetSprite(prepared, ratio, name, out var slice))
+        {
+            if (_runtime.IsSpriteAtlasReady(ratio))
+            {
+                _runtime.RecordIconCapabilityOnce(
+                    prepared,
+                    label.Identity,
+                    ratio,
+                    IconCapability.MissingName,
+                    name);
+            }
+
+            return false;
+        }
+        var expectedPixelRatio = ratio == SpritePixelRatio.OneX ? 1d : 2d;
+        if (!string.Equals(slice.Name, name, StringComparison.Ordinal)
+            || slice.RequestedRatio != ratio
+            || slice.PixelRatio != expectedPixelRatio)
+        {
+            return false;
+        }
+        if (slice.IsSdf)
+        {
+            _runtime.RecordIconCapabilityOnce(
+                prepared,
+                label.Identity,
+                ratio,
+                IconCapability.UnsupportedSdf,
+                name);
+            return false;
+        }
+
+        var intrinsicWidth = slice.PixelWidth / slice.PixelRatio;
+        var intrinsicHeight = slice.PixelHeight / slice.PixelRatio;
+        var width = intrinsicWidth * style.IconSize;
+        var height = intrinsicHeight * style.IconSize;
+        if (!double.IsFinite(width) || width <= 0.0
+            || !double.IsFinite(height) || height <= 0.0)
+        {
+            return false;
+        }
+
+        var angle = style.IconRotationAlignment == SymbolRotationAlignment.Map
+            ? style.IconRotate - viewport.Camera.BearingDegrees
+            : style.IconRotate;
+        if (!double.IsFinite(angle)) return false;
+        var radians = angle * Math.PI / 180.0;
+        var cos = Math.Cos(radians);
+        var sin = Math.Sin(radians);
+        var screenAnchor = projector.Project(new RenderInputPoint.TileLocal(
+            label.Anchor,
+            new TileGeometryContext(placement, label.Extent)));
+        var minX = double.PositiveInfinity;
+        var minY = double.PositiveInfinity;
+        var maxX = double.NegativeInfinity;
+        var maxY = double.NegativeInfinity;
+        foreach (var corner in BoxCorners(-width / 2.0, -height / 2.0, width / 2.0, height / 2.0))
+        {
+            AddPoint(Rotate(corner.X, corner.Y, cos, sin), ref minX, ref minY, ref maxX, ref maxY);
+        }
+
+        bounds = new CollisionBounds(
+            screenAnchor.X + minX - style.IconPadding,
+            screenAnchor.Y + minY - style.IconPadding,
+            screenAnchor.X + maxX + style.IconPadding,
+            screenAnchor.Y + maxY + style.IconPadding);
+        if (style.AvoidEdges
+            && !InsideTileEdges(
+                bounds,
+                viewport,
+                new TileGeometryContext(placement, label.Extent),
+                projector))
+        {
+            return false;
+        }
+
+        layout = new PointIconLayout(
+            label.Identity,
+            placement,
+            groupId,
+            name,
+            ratio,
+            slice,
+            width,
+            height,
+            angle,
+            style.IconOpacity,
+            orderMode,
+            viewportYDrawOrder);
+        return true;
     }
 
     private bool TryBuildTextLayout(
@@ -914,6 +1275,8 @@ internal sealed class PointLabelCandidatePlanner
     private readonly record struct RectD(double Left, double Top, double Right, double Bottom);
     private readonly record struct PointD(double X, double Y);
     private readonly record struct PreparedPlacementKey(PreparedSymbolTileData Prepared, TilePlacement Placement);
+
+    private sealed record CandidatePair(PointTextCandidate? Text, PointIconCandidate? Icon);
 
     private sealed class ReferenceComparer<T> : IEqualityComparer<T> where T : class
     {

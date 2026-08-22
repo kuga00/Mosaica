@@ -63,6 +63,14 @@ internal sealed record SkiaGlyphAtlasSnapshot(
     long AllocatedPixels,
     IReadOnlyList<(int Width, int Height)> Pages);
 
+internal sealed record SkiaSpriteCopySnapshot(
+    string Name,
+    int Width,
+    int Height,
+    IntPtr SourceAddress,
+    IntPtr NativeAddress,
+    IReadOnlyList<byte> NativeBytes);
+
 /// <summary>Internal-only fault points for native wrapper disposal tests.</summary>
 internal enum SkiaLabelResourceKind
 {
@@ -74,6 +82,12 @@ internal enum SkiaLabelResourceKind
     AtlasBitmap,
     Paint,
     ColorFilter,
+    SpriteImageCreate,
+    SpriteBitmap,
+    SpriteImage,
+    SpriteCopy,
+    SpritePaintCreate,
+    SpriteImageDraw,
 }
 
 internal sealed class SkiaGlyphAtlasLease : IDisposable
@@ -543,16 +557,31 @@ internal sealed class SkiaValidatedPlacement
     internal SkiaValidatedPlacement(
         LabelPlacementResult placement,
         IReadOnlyList<SkiaLabelGlyphWork> glyphs,
+        IReadOnlyList<SkiaLabelIconWork> icons,
         SkiaSdfLookupSnapshot lookup)
     {
         Placement = placement;
         Glyphs = glyphs;
+        Icons = icons;
         Lookup = lookup;
     }
 
     internal LabelPlacementResult Placement { get; }
     internal IReadOnlyList<SkiaLabelGlyphWork> Glyphs { get; }
+    internal IReadOnlyList<SkiaLabelIconWork> Icons { get; }
     internal SkiaSdfLookupSnapshot Lookup { get; }
+}
+
+internal sealed class SkiaLabelIconWork
+{
+    internal SkiaLabelIconWork(LabelIconDrawCommand command, SKRect destination)
+    {
+        Command = command;
+        Destination = destination;
+    }
+
+    internal LabelIconDrawCommand Command { get; }
+    internal SKRect Destination { get; }
 }
 
 public sealed partial class SkiaTileRenderer
@@ -567,6 +596,9 @@ public sealed partial class SkiaTileRenderer
     private static readonly AsyncLocal<Action<SKPaint>?> LabelPaintDisposedObserver = new();
     private static readonly AsyncLocal<Action<SKColorFilter>?> LabelFilterDisposedObserver = new();
     private static readonly AsyncLocal<Func<SkiaLabelResourceKind, Exception?>?> LabelResourceFaultObserver = new();
+    private static readonly AsyncLocal<Action<SkiaSpriteCopySnapshot>?> SpriteCopyObserver = new();
+    private static readonly AsyncLocal<Action<SKImage>?> SpriteImageDisposedObserver = new();
+    private static readonly AsyncLocal<Action<SKBitmap>?> SpriteBitmapDisposedObserver = new();
 
     internal static SkiaSdfTextProfile? SdfProfileForTesting
     {
@@ -622,6 +654,24 @@ public sealed partial class SkiaTileRenderer
         set => LabelResourceFaultObserver.Value = value;
     }
 
+    internal static Action<SkiaSpriteCopySnapshot>? SpriteCopyForTesting
+    {
+        get => SpriteCopyObserver.Value;
+        set => SpriteCopyObserver.Value = value;
+    }
+
+    internal static Action<SKImage>? SpriteImageDisposedForTesting
+    {
+        get => SpriteImageDisposedObserver.Value;
+        set => SpriteImageDisposedObserver.Value = value;
+    }
+
+    internal static Action<SKBitmap>? SpriteBitmapDisposedForTesting
+    {
+        get => SpriteBitmapDisposedObserver.Value;
+        set => SpriteBitmapDisposedObserver.Value = value;
+    }
+
     public void DrawLabels(
         SkiaRenderFrame frame,
         ResolvedLabelFramePlan<SkiaPreparedTile> plan)
@@ -641,22 +691,35 @@ public sealed partial class SkiaTileRenderer
 
         var profile = SdfProfileForTesting ?? SkiaSdfTextProfile.Default;
         var validated = ValidatePlacements(plan, frame, profile);
-        if (validated.Count == 0 || validated.All(static item => item.Glyphs.Count == 0))
+        if (validated.Count == 0 || validated.All(static item => item.Glyphs.Count == 0 && item.Icons.Count == 0))
         {
             return;
         }
 
         SkiaGlyphAtlasLease? atlas = null;
+        SkiaSpriteImageLease? spriteLease = null;
         ExceptionDispatchInfo? primary = null;
         ExceptionDispatchInfo? cleanupFailure = null;
         ExceptionDispatchInfo? fatalCleanup = null;
         try
         {
             var glyphs = validated.SelectMany(static item => item.Glyphs).ToArray();
-            atlas = SkiaGlyphAtlasLease.Build(glyphs);
+            if (glyphs.Length > 0)
+            {
+                atlas = SkiaGlyphAtlasLease.Build(glyphs);
+            }
+
+            var icons = validated.SelectMany(static item => item.Icons)
+                .Select(static item => item.Command)
+                .ToArray();
+            if (icons.Length > 0)
+            {
+                spriteLease = SkiaSpriteImageLease.Build(icons);
+            }
+
             foreach (var placement in validated)
             {
-                DrawPlacement(frame, placement, atlas);
+                DrawPlacement(frame, placement, atlas, spriteLease);
             }
         }
         catch (Exception exception)
@@ -670,6 +733,18 @@ public sealed partial class SkiaTileRenderer
                 try
                 {
                     atlas.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    CaptureLabelFailure(ref cleanupFailure, ref fatalCleanup, exception);
+                }
+            }
+
+            if (spriteLease is not null)
+            {
+                try
+                {
+                    spriteLease.Dispose();
                 }
                 catch (Exception exception)
                 {
@@ -912,7 +987,25 @@ public sealed partial class SkiaTileRenderer
                 glyphs.Add(new SkiaLabelGlyphWork(glyph, identity, destination));
             }
 
-            validated.Add(new SkiaValidatedPlacement(placement, glyphs.AsReadOnly(), lookup));
+            var icons = new List<SkiaLabelIconWork>();
+            if (placement.Icon is { } icon)
+            {
+                RequirePositiveFinite(icon.WidthLogical, nameof(icon.WidthLogical));
+                RequirePositiveFinite(icon.HeightLogical, nameof(icon.HeightLogical));
+                RequireUnit(icon.Opacity, nameof(icon.Opacity));
+                RequireFinite(icon.RotationDegreesScreen, nameof(icon.RotationDegreesScreen));
+                var left = ToFiniteFloat(-icon.WidthLogical / 2.0, nameof(icon.WidthLogical));
+                var top = ToFiniteFloat(-icon.HeightLogical / 2.0, nameof(icon.HeightLogical));
+                var right = ToFiniteFloat(icon.WidthLogical / 2.0, nameof(icon.WidthLogical));
+                var bottom = ToFiniteFloat(icon.HeightLogical / 2.0, nameof(icon.HeightLogical));
+                icons.Add(new SkiaLabelIconWork(icon, new SKRect(left, top, right, bottom)));
+            }
+
+            validated.Add(new SkiaValidatedPlacement(
+                placement,
+                glyphs.AsReadOnly(),
+                icons.AsReadOnly(),
+                lookup));
         }
 
         return validated;
@@ -921,7 +1014,8 @@ public sealed partial class SkiaTileRenderer
     private static void DrawPlacement(
         SkiaRenderFrame frame,
         SkiaValidatedPlacement placement,
-        SkiaGlyphAtlasLease atlas)
+        SkiaGlyphAtlasLease? atlas,
+        SkiaSpriteImageLease? spriteLease)
     {
         var canvas = frame.Surface.Adapter;
         var checkpoint = canvas.Save();
@@ -931,6 +1025,7 @@ public sealed partial class SkiaTileRenderer
             canvas.Translate(
                 ToFiniteFloat(placement.Placement.ScreenPosition.X, nameof(placement.Placement.ScreenPosition)),
                 ToFiniteFloat(placement.Placement.ScreenPosition.Y, nameof(placement.Placement.ScreenPosition)));
+            DrawIconPass(frame, placement, spriteLease);
             canvas.RotateDegrees(
                 ToFiniteFloat(placement.Placement.RotationDegreesScreen, nameof(placement.Placement.RotationDegreesScreen)));
             DrawGlyphPass(frame, placement, atlas, halo: true);
@@ -964,9 +1059,14 @@ public sealed partial class SkiaTileRenderer
     private static void DrawGlyphPass(
         SkiaRenderFrame frame,
         SkiaValidatedPlacement placement,
-        SkiaGlyphAtlasLease atlas,
+        SkiaGlyphAtlasLease? atlas,
         bool halo)
     {
+        if (placement.Glyphs.Count > 0 && atlas is null)
+        {
+            throw new InvalidOperationException("The glyph atlas is missing for a glyph placement.");
+        }
+
         var lookup = halo ? placement.Lookup.HaloLookup : placement.Lookup.FillLookup;
         if (lookup is null || (halo && placement.Lookup.HaloCombinedAlpha <= 0.0)
             || (!halo && placement.Lookup.FillCombinedAlpha <= 0.0))
@@ -977,7 +1077,7 @@ public sealed partial class SkiaTileRenderer
         var color = halo ? placement.Placement.HaloColor : placement.Placement.Color;
         foreach (var glyph in placement.Glyphs)
         {
-            if (!atlas.TryGetEntry(glyph.Identity, out var entry))
+            if (!atlas!.TryGetEntry(glyph.Identity, out var entry))
             {
                 throw new InvalidOperationException("The glyph bitmap was not present in the frame-local atlas.");
             }
@@ -1051,6 +1151,113 @@ public sealed partial class SkiaTileRenderer
             cleanupFailure?.Throw();
         }
     }
+
+    private static void DrawIconPass(
+        SkiaRenderFrame frame,
+        SkiaValidatedPlacement placement,
+        SkiaSpriteImageLease? spriteLease)
+    {
+        if (placement.Icons.Count == 0) return;
+        if (spriteLease is null)
+        {
+            throw new InvalidOperationException("The sprite image lease is missing for an icon placement.");
+        }
+
+        var canvas = frame.Surface.Adapter;
+        foreach (var icon in placement.Icons)
+        {
+            if (!spriteLease.TryGetEntry(icon.Command.Slice, out var entry))
+            {
+                throw new InvalidOperationException("The sprite slice was not present in the frame-local lease.");
+            }
+
+            var checkpoint = canvas.Save();
+            ExceptionDispatchInfo? drawFailure = null;
+            SKPaint? paint = null;
+            try
+            {
+                canvas.RotateDegrees(ToFiniteFloat(
+                    icon.Command.RotationDegreesScreen,
+                    nameof(icon.Command.RotationDegreesScreen)));
+                ThrowLabelResourceFaultForTesting(SkiaLabelResourceKind.SpritePaintCreate);
+                paint = new SKPaint
+                {
+                    IsAntialias = true,
+                    Color = SKColors.White.WithAlpha(ToAlpha(icon.Command.Opacity)),
+                };
+                ThrowLabelResourceFaultForTesting(SkiaLabelResourceKind.SpriteImageDraw);
+                canvas.DrawImage(
+                    entry.Image,
+                    entry.Source,
+                    icon.Destination,
+                    new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
+                    paint);
+            }
+            catch (Exception exception)
+            {
+                drawFailure = ExceptionDispatchInfo.Capture(exception);
+            }
+            finally
+            {
+                if (paint is not null)
+                {
+                    ExceptionDispatchInfo? paintCleanupFailure = null;
+                    ExceptionDispatchInfo? fatalPaintCleanup = null;
+                    try
+                    {
+                        InvokeLabelObserver(LabelPaintDisposedForTesting, paint);
+                        ThrowLabelResourceFaultForTesting(SkiaLabelResourceKind.Paint);
+                    }
+                    catch (Exception cleanup)
+                    {
+                        CaptureLabelFailure(ref paintCleanupFailure, ref fatalPaintCleanup, cleanup);
+                    }
+
+                    try
+                    {
+                        paint.Dispose();
+                    }
+                    catch (Exception cleanup)
+                    {
+                        CaptureLabelFailure(ref paintCleanupFailure, ref fatalPaintCleanup, cleanup);
+                    }
+
+                    if (fatalPaintCleanup is not null)
+                    {
+                        fatalPaintCleanup.Throw();
+                    }
+
+                    if (paintCleanupFailure is not null)
+                    {
+                        if (drawFailure is null)
+                        {
+                            drawFailure = paintCleanupFailure;
+                        }
+                        else
+                        {
+                            ReportLabelCleanupFailureNoThrow(paintCleanupFailure.SourceException);
+                        }
+                    }
+                }
+
+                try
+                {
+                    canvas.RestoreToCount(checkpoint);
+                }
+                catch (Exception restore)
+                {
+                    frame.Surface.MarkFaulted(restore);
+                    frame.MarkFaulted();
+                    if (drawFailure is null) drawFailure = ExceptionDispatchInfo.Capture(restore);
+                }
+            }
+
+            drawFailure?.Throw();
+        }
+    }
+
+    private static byte ToAlpha(double opacity) =>
+        checked((byte)Math.Round(Math.Clamp(opacity, 0.0, 1.0) * 255.0, MidpointRounding.ToEven));
 
     private static byte[] BuildLookupTable(double center, double gamma, double combinedAlpha)
     {

@@ -58,7 +58,8 @@ public sealed class LabelPlacementResult
         double opacity,
         double haloWidth,
         double haloBlur,
-        IReadOnlyList<LabelGlyphDrawCommand> glyphs)
+        IReadOnlyList<LabelGlyphDrawCommand> glyphs,
+        LabelIconDrawCommand? icon = null)
     {
         if (string.IsNullOrWhiteSpace(groupId))
         {
@@ -87,6 +88,7 @@ public sealed class LabelPlacementResult
         HaloWidth = haloWidth;
         HaloBlur = haloBlur;
         Glyphs = Array.AsReadOnly(snapshot);
+        Icon = icon;
     }
 
     public string GroupId { get; }
@@ -99,6 +101,9 @@ public sealed class LabelPlacementResult
     public double HaloWidth { get; }
     public double HaloBlur { get; }
     public IReadOnlyList<LabelGlyphDrawCommand> Glyphs { get; }
+
+    /// <summary>Internal raster icon payload; null for glyph-only labels.</summary>
+    internal LabelIconDrawCommand? Icon { get; }
 
     private static void RequireFinite(double value, string name)
     {
@@ -388,33 +393,54 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             _testHooks?.BeforeResolver?.Invoke();
             cancellationToken.ThrowIfCancellationRequested();
             var candidates = frame.Candidates;
+            var iconCandidates = frame.IconCandidates;
+            var allFrameCandidates = candidates
+                .Select(static candidate => candidate.FrameCandidate)
+                .Concat(iconCandidates.Select(static candidate => candidate.FrameCandidate))
+                .ToArray();
             var collisionIndex = new LabelCollisionIndex();
             var resolved = _testHooks?.Resolver?.Invoke(
-                    candidates.Select(static candidate => candidate.FrameCandidate).ToArray(),
+                    allFrameCandidates,
                     collisionIndex)
                 ?? LabelCandidateResolver.Resolve(
-                    candidates.Select(static candidate => candidate.FrameCandidate).ToArray(),
+                    allFrameCandidates,
                     collisionIndex);
 
-            var byKey = new Dictionary<WinnerKey, PointTextCandidate>();
+            var byKey = new Dictionary<WinnerKey, CandidatePayload>();
             foreach (var candidate in candidates)
             {
                 var key = WinnerKey.Create(candidate.FrameCandidate);
-                if (!byKey.TryAdd(key, candidate))
+                if (!byKey.TryAdd(key, CandidatePayload.ForText(candidate)))
                 {
                     throw new InvalidOperationException(
                         "Duplicate (GroupId, VariantId, Role) candidate cannot be joined.");
                 }
             }
 
-            var winnerPayloads = new List<(ResolvedLabelPlacement Winner, PointTextCandidate Candidate)>(resolved.Count);
+            foreach (var candidate in iconCandidates)
+            {
+                var key = WinnerKey.Create(candidate.FrameCandidate);
+                if (!byKey.TryAdd(key, CandidatePayload.ForIcon(candidate)))
+                {
+                    throw new InvalidOperationException(
+                        "Duplicate (GroupId, VariantId, Role) candidate cannot be joined.");
+                }
+            }
+
+            var winnerPayloads = new List<(ResolvedLabelPlacement Winner, CandidatePayload Payload)>(resolved.Count);
             var seenWinners = new HashSet<WinnerKey>();
             foreach (var winner in resolved)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (winner.ScreenPosition != winner.Candidate.ScreenAnchor)
+                {
+                    throw new InvalidOperationException(
+                        "Resolver returned a winner with a foreign screen position.");
+                }
+
                 var key = WinnerKey.Create(winner.Candidate);
-                if (!byKey.TryGetValue(key, out var pointCandidate)
-                    || !pointCandidate.FrameCandidate.Equals(winner.Candidate))
+                if (!byKey.TryGetValue(key, out var payload)
+                    || !payload.FrameCandidate.Equals(winner.Candidate))
                 {
                     throw new InvalidOperationException("Resolver returned a foreign or missing winner.");
                 }
@@ -424,23 +450,55 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                     throw new InvalidOperationException("Resolver returned a duplicate winner.");
                 }
 
-                winnerPayloads.Add((winner, pointCandidate));
+                winnerPayloads.Add((winner, payload));
             }
 
-            foreach (var winnerPayload in winnerPayloads)
+            var joinedPayloads = new List<(ResolvedLabelPlacement Winner, CandidatePayload Payload)>();
+            foreach (var group in winnerPayloads.GroupBy(
+                static payload => (payload.Winner.Candidate.GroupId, payload.Winner.Candidate.VariantId)))
+            {
+                if (group.Count() < 2 || !group.Any(static payload => payload.Payload.IconLayout is not null))
+                {
+                    joinedPayloads.AddRange(group);
+                    continue;
+                }
+
+                var first = group.First();
+                var joined = CandidatePayload.Join(group.Select(static payload => payload.Payload).ToArray());
+                foreach (var member in group.Skip(1))
+                {
+                    var left = first.Winner.Candidate;
+                    var right = member.Winner.Candidate;
+                    if (left.LayerIndex != right.LayerIndex
+                        || left.SortKey != right.SortKey
+                        || left.StableGroupOrderKey != right.StableGroupOrderKey
+                        || left.ScreenAnchor != right.ScreenAnchor
+                        || first.Winner.ScreenPosition != member.Winner.ScreenPosition)
+                    {
+                        throw new InvalidOperationException(
+                            "Text and icon winners must share screen position and group ordering identity.");
+                    }
+                }
+
+                joinedPayloads.Add((
+                    new ResolvedLabelPlacement(joined.FrameCandidate, first.Winner.ScreenPosition),
+                    joined));
+            }
+
+            foreach (var winnerPayload in joinedPayloads)
             {
                 // Validate singleton payloads before OrderBy can bypass the
                 // comparer and leave a mode key contract unchecked.
                 DrawOrderComparer.ValidatePayload(winnerPayload);
             }
 
-            var placements = new List<LabelPlacementResult>(winnerPayloads.Count);
-            foreach (var winnerPayload in winnerPayloads.OrderBy(static payload => payload, DrawOrderComparer.Instance))
+            var placements = new List<LabelPlacementResult>(joinedPayloads.Count);
+            foreach (var winnerPayload in joinedPayloads.OrderBy(static payload => payload, DrawOrderComparer.Instance))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 _testHooks?.BeforeCommand?.Invoke(placements.Count);
                 cancellationToken.ThrowIfCancellationRequested();
-                placements.Add(CreatePlacement(winnerPayload.Winner, winnerPayload.Candidate.Layout));
+                placements.Add(CreatePlacement(winnerPayload.Winner, winnerPayload.Payload));
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -456,9 +514,10 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
 
     private static LabelPlacementResult CreatePlacement(
         ResolvedLabelPlacement winner,
-        PointTextLayout layout)
+        CandidatePayload payload)
     {
-        var glyphs = layout.Glyphs
+        var layout = payload.TextLayout;
+        var glyphs = layout?.Glyphs
             .Select(glyph => new LabelGlyphDrawCommand(
                 glyph.CodePoint,
                 glyph.Glyph.Bitmap,
@@ -472,18 +531,118 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 glyph.BaselineX,
                 glyph.BaselineY,
                 glyph.LineIndex))
-            .ToArray();
+            .ToArray()
+            ?? Array.Empty<LabelGlyphDrawCommand>();
+        var icon = payload.IconLayout is null ? null : new LabelIconDrawCommand(payload.IconLayout);
+        var textSize = layout?.TextSizeLogical ?? 1.0;
+        var textRotation = layout?.RotationDegreesScreen ?? payload.IconLayout?.RotationDegreesScreen ?? 0.0;
+        var color = layout?.Color ?? default;
+        var haloColor = layout?.HaloColor ?? default;
+        var opacity = layout?.Opacity ?? payload.IconLayout?.Opacity ?? 1.0;
+        var haloWidth = layout?.HaloWidth ?? 0.0;
+        var haloBlur = layout?.HaloBlur ?? 0.0;
         return new LabelPlacementResult(
             winner.Candidate.GroupId,
             winner.ScreenPosition,
-            layout.TextSizeLogical,
-            layout.RotationDegreesScreen,
-            layout.Color,
-            layout.HaloColor,
-            layout.Opacity,
-            layout.HaloWidth,
-            layout.HaloBlur,
-            glyphs);
+            textSize,
+            textRotation,
+            color,
+            haloColor,
+            opacity,
+            haloWidth,
+            haloBlur,
+            glyphs,
+            icon);
+    }
+
+    private sealed class CandidatePayload
+    {
+        private CandidatePayload(
+            FrameLabelCandidate frameCandidate,
+            PointTextLayout? textLayout,
+            PointIconLayout? iconLayout)
+        {
+            FrameCandidate = frameCandidate;
+            TextLayout = textLayout;
+            IconLayout = iconLayout;
+        }
+
+        internal FrameLabelCandidate FrameCandidate { get; }
+        internal PointTextLayout? TextLayout { get; }
+        internal PointIconLayout? IconLayout { get; }
+
+        internal static CandidatePayload ForText(PointTextCandidate candidate) =>
+            new(candidate.FrameCandidate, candidate.Layout, null);
+
+        internal static CandidatePayload ForIcon(PointIconCandidate candidate) =>
+            new(candidate.FrameCandidate, null, candidate.Layout);
+
+        internal static CandidatePayload Join(IReadOnlyList<CandidatePayload> payloads)
+        {
+            ArgumentNullException.ThrowIfNull(payloads);
+            if (payloads.Count == 0) throw new ArgumentException("At least one payload is required.", nameof(payloads));
+            var first = payloads[0];
+            var text = first.TextLayout;
+            var icon = first.IconLayout;
+            foreach (var payload in payloads.Skip(1))
+            {
+                EnsureCompatible(first, payload);
+                if (payload.FrameCandidate.Role == LabelRole.Text)
+                {
+                    if (text is not null) throw new InvalidOperationException("Duplicate text winner in one group.");
+                    text = payload.TextLayout;
+                }
+                else
+                {
+                    if (icon is not null) throw new InvalidOperationException("Duplicate icon winner in one group.");
+                    icon = payload.IconLayout;
+                }
+            }
+
+            var representative = text is not null
+                ? payloads.First(payload => payload.FrameCandidate.Role == LabelRole.Text).FrameCandidate
+                : payloads.First(payload => payload.FrameCandidate.Role == LabelRole.Icon).FrameCandidate;
+            return new CandidatePayload(representative, text, icon);
+        }
+
+        private static void EnsureCompatible(CandidatePayload first, CandidatePayload other)
+        {
+            var left = first.FrameCandidate;
+            var right = other.FrameCandidate;
+            if (left.LayerIndex != right.LayerIndex
+                || left.SortKey != right.SortKey
+                || left.StableGroupOrderKey != right.StableGroupOrderKey
+                || left.ScreenAnchor != right.ScreenAnchor
+                || left.AnchorWorld != right.AnchorWorld)
+            {
+                throw new InvalidOperationException(
+                    "Text and icon winners must share group, anchor, ordering, and role flags.");
+            }
+
+            if (first.TextLayout is { } firstText && other.IconLayout is { } otherIcon)
+            {
+                if (firstText.LabelIdentity != otherIcon.LabelIdentity
+                    || firstText.Placement != otherIcon.Placement
+                    || firstText.OrderMode != otherIcon.OrderMode
+                    || firstText.ViewportYDrawOrder != otherIcon.ViewportYDrawOrder)
+                {
+                    throw new InvalidOperationException(
+                        "Text and icon winners must share placement and draw-order mode.");
+                }
+            }
+
+            if (first.IconLayout is { } firstIcon && other.TextLayout is { } otherText)
+            {
+                if (firstIcon.LabelIdentity != otherText.LabelIdentity
+                    || firstIcon.Placement != otherText.Placement
+                    || firstIcon.OrderMode != otherText.OrderMode
+                    || firstIcon.ViewportYDrawOrder != otherText.ViewportYDrawOrder)
+                {
+                    throw new InvalidOperationException(
+                        "Text and icon winners must share placement and draw-order mode.");
+                }
+            }
+        }
     }
 
     private static void ReleasePinsForRollback<T>(IReadOnlyList<LeaseDrawPin<T>> pins)
@@ -533,17 +692,27 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         PreparedTileLease<TPrepared> Lease,
         TilePlacement Placement);
 
-    private sealed class DrawOrderComparer : IComparer<(ResolvedLabelPlacement Winner, PointTextCandidate Candidate)>
+    private sealed class DrawOrderComparer : IComparer<(ResolvedLabelPlacement Winner, CandidatePayload Payload)>
     {
         internal static readonly DrawOrderComparer Instance = new();
 
         internal static void ValidatePayload(
-            (ResolvedLabelPlacement Winner, PointTextCandidate Candidate) payload)
-            => ValidatePayload(payload.Winner.Candidate, payload.Candidate.Layout);
-
-        private static void ValidatePayload(FrameLabelCandidate candidate, PointTextLayout layout)
+            (ResolvedLabelPlacement Winner, CandidatePayload Payload) payload)
         {
-            switch (layout.OrderMode)
+            var mode = payload.Payload.TextLayout?.OrderMode
+                ?? payload.Payload.IconLayout?.OrderMode
+                ?? throw new InvalidOperationException("Candidate payload has no layout.");
+            var viewportOrder = payload.Payload.TextLayout?.ViewportYDrawOrder
+                ?? payload.Payload.IconLayout?.ViewportYDrawOrder;
+            ValidatePayload(payload.Winner.Candidate, mode, viewportOrder);
+        }
+
+        private static void ValidatePayload(
+            FrameLabelCandidate candidate,
+            PointLabelOrderMode orderMode,
+            double? viewportYDrawOrder)
+        {
+            switch (orderMode)
             {
                 case PointLabelOrderMode.Source:
                     if (candidate.SortKey is not null)
@@ -551,7 +720,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                         throw new InvalidOperationException("Source order must not carry a sort key.");
                     }
 
-                    if (layout.ViewportYDrawOrder is not null)
+                    if (viewportYDrawOrder is not null)
                     {
                         throw new InvalidOperationException("Source order must not carry a viewport-Y key.");
                     }
@@ -563,7 +732,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                         throw new InvalidOperationException("ExplicitSortKey must be finite and present.");
                     }
 
-                    if (layout.ViewportYDrawOrder is not null)
+                    if (viewportYDrawOrder is not null)
                     {
                         throw new InvalidOperationException("ExplicitSortKey must not carry a viewport-Y key.");
                     }
@@ -576,7 +745,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                         throw new InvalidOperationException("ViewportY collision order must be finite and present.");
                     }
 
-                    if (layout.ViewportYDrawOrder is not { } viewportY
+                    if (viewportYDrawOrder is not { } viewportY
                         || !double.IsFinite(viewportY))
                     {
                         throw new InvalidOperationException("ViewportYDrawOrder must be finite and present.");
@@ -589,20 +758,24 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         }
 
         public int Compare(
-            (ResolvedLabelPlacement Winner, PointTextCandidate Candidate) x,
-            (ResolvedLabelPlacement Winner, PointTextCandidate Candidate) y)
+            (ResolvedLabelPlacement Winner, CandidatePayload Payload) x,
+            (ResolvedLabelPlacement Winner, CandidatePayload Payload) y)
         {
             var left = x.Winner.Candidate;
             var right = y.Winner.Candidate;
             var result = left.LayerIndex.CompareTo(right.LayerIndex);
             if (result != 0) return result;
 
-            var leftLayout = x.Candidate.Layout;
-            var rightLayout = y.Candidate.Layout;
-            result = ((int)leftLayout.OrderMode).CompareTo((int)rightLayout.OrderMode);
+            var leftMode = x.Payload.TextLayout?.OrderMode
+                ?? x.Payload.IconLayout?.OrderMode
+                ?? throw new InvalidOperationException("Candidate payload has no layout.");
+            var rightMode = y.Payload.TextLayout?.OrderMode
+                ?? y.Payload.IconLayout?.OrderMode
+                ?? throw new InvalidOperationException("Candidate payload has no layout.");
+            result = ((int)leftMode).CompareTo((int)rightMode);
             if (result != 0) return result;
 
-            result = CompareModeKey(left, leftLayout, right, rightLayout);
+            result = CompareModeKey(left, x.Payload, right, y.Payload);
             if (result != 0) return result;
 
             result = left.StableGroupOrderKey.CompareTo(right.StableGroupOrderKey);
@@ -615,22 +788,32 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
 
         private static int CompareModeKey(
             FrameLabelCandidate left,
-            PointTextLayout leftLayout,
+            CandidatePayload leftPayload,
             FrameLabelCandidate right,
-            PointTextLayout rightLayout)
+            CandidatePayload rightPayload)
         {
-            ValidatePayload(left, leftLayout);
-            ValidatePayload(right, rightLayout);
-            if (leftLayout.OrderMode != rightLayout.OrderMode)
+            var leftMode = leftPayload.TextLayout?.OrderMode
+                ?? leftPayload.IconLayout?.OrderMode
+                ?? throw new InvalidOperationException("Candidate payload has no layout.");
+            var rightMode = rightPayload.TextLayout?.OrderMode
+                ?? rightPayload.IconLayout?.OrderMode
+                ?? throw new InvalidOperationException("Candidate payload has no layout.");
+            var leftViewportOrder = leftPayload.TextLayout?.ViewportYDrawOrder
+                ?? leftPayload.IconLayout?.ViewportYDrawOrder;
+            var rightViewportOrder = rightPayload.TextLayout?.ViewportYDrawOrder
+                ?? rightPayload.IconLayout?.ViewportYDrawOrder;
+            ValidatePayload(left, leftMode, leftViewportOrder);
+            ValidatePayload(right, rightMode, rightViewportOrder);
+            if (leftMode != rightMode)
             {
                 return 0;
             }
 
-            return leftLayout.OrderMode switch
+            return leftMode switch
             {
                 PointLabelOrderMode.Source => 0,
                 PointLabelOrderMode.ExplicitSortKey => left.SortKey!.Value.CompareTo(right.SortKey!.Value),
-                PointLabelOrderMode.ViewportY => leftLayout.ViewportYDrawOrder!.Value.CompareTo(rightLayout.ViewportYDrawOrder!.Value),
+                PointLabelOrderMode.ViewportY => leftViewportOrder!.Value.CompareTo(rightViewportOrder!.Value),
                 _ => throw new InvalidOperationException("Unknown point label order mode."),
             };
         }

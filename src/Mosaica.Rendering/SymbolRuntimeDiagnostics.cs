@@ -9,6 +9,33 @@ internal enum SymbolDiagnosticRole
     Icon,
 }
 
+/// <summary>Internal closed identity union used to keep glyph and sprite failures distinct.</summary>
+internal abstract record RuntimeDiagnosticAssetKey
+{
+    internal static RuntimeDiagnosticAssetKey None { get; } = new NoneKey();
+
+    internal sealed record NoneKey : RuntimeDiagnosticAssetKey;
+    internal sealed record GlyphKey : RuntimeDiagnosticAssetKey
+    {
+        internal GlyphKey(AssetRequestIdentity identity)
+        {
+            Identity = identity ?? throw new ArgumentNullException(nameof(identity));
+        }
+
+        internal AssetRequestIdentity Identity { get; }
+    }
+
+    internal sealed record SpriteKey : RuntimeDiagnosticAssetKey
+    {
+        internal SpriteKey(SpriteAssetIdentity identity)
+        {
+            Identity = identity ?? throw new ArgumentNullException(nameof(identity));
+        }
+
+        internal SpriteAssetIdentity Identity { get; }
+    }
+}
+
 /// <summary>Internal occurrence payload retained until S6b-3 supplies feature identity.</summary>
 internal sealed class RuntimeDiagnosticOccurrence
 {
@@ -20,7 +47,10 @@ internal sealed class RuntimeDiagnosticOccurrence
         FailureInfo? failure,
         StyleAssetRetryDisposition? retryDisposition,
         ulong? failureEpoch,
-        bool isNotFound)
+        bool isNotFound,
+        RuntimeDiagnosticAssetKey assetKey,
+        SpriteAssetIdentity? spriteIdentity,
+        PreparedLabelIdentity? featureIdentity)
     {
         Diagnostic = diagnostic ?? throw new ArgumentNullException(nameof(diagnostic));
         AssetRequest = assetRequest;
@@ -30,6 +60,9 @@ internal sealed class RuntimeDiagnosticOccurrence
         RetryDisposition = retryDisposition;
         FailureEpoch = failureEpoch;
         IsNotFound = isNotFound;
+        AssetKey = assetKey ?? throw new ArgumentNullException(nameof(assetKey));
+        SpriteIdentity = spriteIdentity;
+        FeatureIdentity = featureIdentity;
     }
 
     internal StyleDiagnostic Diagnostic { get; }
@@ -40,16 +73,43 @@ internal sealed class RuntimeDiagnosticOccurrence
     internal StyleAssetRetryDisposition? RetryDisposition { get; }
     internal ulong? FailureEpoch { get; }
     internal bool IsNotFound { get; }
+    internal RuntimeDiagnosticAssetKey AssetKey { get; }
+    internal SpriteAssetIdentity? SpriteIdentity { get; }
+    internal PreparedLabelIdentity? FeatureIdentity { get; }
 
     internal static RuntimeDiagnosticOccurrence Create(
         StyleDiagnostic diagnostic,
-        RuntimeAssetRequestIdentity? assetRequest = null) =>
-        new(diagnostic, assetRequest, null, null, null, null, null, false);
+        RuntimeAssetRequestIdentity? assetRequest = null)
+    {
+        var key = assetRequest is null
+            ? RuntimeDiagnosticAssetKey.None
+            : new RuntimeDiagnosticAssetKey.GlyphKey(
+                AssetRequestIdentity.Create(assetRequest.FontStack, assetRequest.Range));
+        return new RuntimeDiagnosticOccurrence(
+            diagnostic,
+            assetRequest,
+            null,
+            null,
+            null,
+            null,
+            null,
+            false,
+            key,
+            null,
+            null);
+    }
 
     internal static RuntimeDiagnosticOccurrence Symbol(
         StyleDiagnostic diagnostic,
         FailureKind failureKind) =>
-        new(diagnostic, null, failureKind, null, null, null, null, false);
+        new(diagnostic, null, failureKind, null, null, null, null, false,
+            RuntimeDiagnosticAssetKey.None, null, null);
+
+    internal static RuntimeDiagnosticOccurrence Feature(
+        StyleDiagnostic diagnostic,
+        PreparedLabelIdentity identity) =>
+        new(diagnostic, null, null, null, null, null, null, false,
+            RuntimeDiagnosticAssetKey.None, null, identity);
 
     internal static RuntimeDiagnosticOccurrence Glyph(
         StyleDiagnostic diagnostic,
@@ -59,8 +119,31 @@ internal sealed class RuntimeDiagnosticOccurrence
         StyleAssetRetryDisposition retryDisposition,
         ulong failureEpoch,
         bool isNotFound) =>
-        new(diagnostic, assetRequest, null, identity, failure, retryDisposition, failureEpoch, isNotFound);
+        new(diagnostic, assetRequest, null, identity, failure, retryDisposition, failureEpoch, isNotFound,
+            new RuntimeDiagnosticAssetKey.GlyphKey(identity), null, null);
+
+    internal static RuntimeDiagnosticOccurrence Sprite(
+        StyleDiagnostic diagnostic,
+        SpriteAssetIdentity identity,
+        FailureInfo? failure,
+        StyleAssetRetryDisposition? retryDisposition,
+        ulong? failureEpoch,
+        bool isNotFound,
+        PreparedLabelIdentity? featureIdentity = null) =>
+        new(diagnostic, null, null, null, failure, retryDisposition, failureEpoch, isNotFound,
+            new RuntimeDiagnosticAssetKey.SpriteKey(identity), identity, featureIdentity);
 }
+
+/// <summary>Internal diagnostic payload snapshot used by S7 runtime acceptance gates.</summary>
+internal sealed record RuntimeDiagnosticOccurrenceSnapshot(
+    RuntimeDiagnosticAssetKey AssetKey,
+    SpriteAssetIdentity? SpriteIdentity,
+    FailureInfo? Failure,
+    StyleAssetRetryDisposition? RetryDisposition,
+    ulong? FailureEpoch,
+    bool IsNotFound,
+    PreparedLabelIdentity? FeatureIdentity,
+    long OccurrenceCount);
 
 /// <summary>Converts a symbol evaluation failure into a runtime occurrence.</summary>
 internal static class SymbolRuntimeDiagnosticFactory
@@ -126,4 +209,32 @@ internal static class GlyphRuntimeDiagnosticFactory
     }
 
     internal static RuntimeDiagnosticOccurrence CreateOccurrence(GlyphFailureSnapshot snapshot) => Create(snapshot);
+}
+
+/// <summary>Converts an S7a sprite failure snapshot into a runtime occurrence.</summary>
+internal static class SpriteRuntimeDiagnosticFactory
+{
+    internal static RuntimeDiagnosticOccurrence Create(
+        SpriteFailureSnapshot snapshot,
+        string path = "layout.icon-image",
+        string? message = null,
+        StyleErrorCode code = StyleErrorCode.InvalidValue,
+        PreparedLabelIdentity? featureIdentity = null)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var diagnostic = new StyleDiagnostic(
+            code,
+            path,
+            message ?? snapshot.Failure.Message,
+            RecoveryScope.Feature,
+            DiagnosticDisposition.SkipLabel);
+        return RuntimeDiagnosticOccurrence.Sprite(
+            diagnostic,
+            snapshot.AssetIdentity,
+            snapshot.Failure,
+            snapshot.RetryDisposition,
+            snapshot.FailureEpoch,
+            snapshot.IsNotFound,
+            featureIdentity);
+    }
 }

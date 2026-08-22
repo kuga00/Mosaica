@@ -521,7 +521,7 @@ public sealed class PointLabelCandidateTests
     }
 
     [Fact]
-    public async Task PrepareFrame_IconOnlyIsDeferredAndTextIconKeepsTextOnly()
+    public async Task PrepareFrame_IconOnlyWithoutSpriteRootIsUnavailableAndTextIconKeepsTextOnly()
     {
         await using var runtime = CreateRuntimeFromStyle(StyleJson("", "marker"));
         using var prepared = Prepare(runtime, "");
@@ -531,20 +531,19 @@ public sealed class PointLabelCandidateTests
         Assert.Empty(planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0))).Candidates);
         var icon = Assert.Single(runtime.Collector.GetSnapshot(), entry =>
             entry.Diagnostic.JsonPath.EndsWith("layout.icon-image", StringComparison.Ordinal));
-        Assert.Equal(StyleErrorCode.Unsupported, icon.Diagnostic.Code);
+        Assert.Equal(StyleErrorCode.InvalidValue, icon.Diagnostic.Code);
         Assert.Equal(DiagnosticDisposition.SkipLabel, icon.Diagnostic.Disposition);
         Assert.Equal(RecoveryScope.Feature, icon.Diagnostic.Scope);
-        Assert.Equal("Icon placement is deferred to S7", icon.Diagnostic.Message);
+        Assert.Equal("The style does not define a sprite descriptor.", icon.Diagnostic.Message);
         Assert.Equal(1, icon.OccurrenceCount);
 
         await runtime.DisposeAsync();
         await using var mixedRuntime = CreateRuntimeFromStyle(StyleJson("A", "marker"));
         using var mixed = Prepare(mixedRuntime, "A");
-        var mixedCandidate = Assert.Single(new PointLabelCandidatePlanner(mixedRuntime).PrepareFrame(
+        var mixedCandidates = new PointLabelCandidatePlanner(mixedRuntime).PrepareFrame(
             new[] { new VisiblePreparedSymbolTile(mixed, new TilePlacement(mixed.Tile, 0)) },
-            Viewport(0, new WorldXY(0, 0))).Candidates);
-        Assert.Equal("A", mixedCandidate.Layout.Text);
-        Assert.Equal(LabelRole.Text, mixedCandidate.Candidate.Role);
+            Viewport(0, new WorldXY(0, 0))).Candidates;
+        Assert.Empty(mixedCandidates);
     }
 
     [Fact]
@@ -558,11 +557,72 @@ public sealed class PointLabelCandidateTests
         using var prepared = Prepare(runtime, "A");
         var item = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
         var planner = new PointLabelCandidatePlanner(runtime);
-        Assert.Single(planner.PrepareFrame(item, Viewport(0, new WorldXY(0, 0))).Candidates);
-        Assert.Single(planner.PrepareFrame(item, Viewport(10, new WorldXY(0, 0))).Candidates);
-        var icon = Assert.Single(runtime.Collector.GetSnapshot(), entry =>
+        Assert.Empty(planner.PrepareFrame(item, Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Empty(planner.PrepareFrame(item, Viewport(10, new WorldXY(0, 0))).Candidates);
+        Assert.Contains(runtime.Collector.GetSnapshot(), entry =>
             entry.Diagnostic.JsonPath.EndsWith("layout.icon-image", StringComparison.Ordinal));
-        Assert.Equal(1, icon.OccurrenceCount);
+    }
+
+    [Fact]
+    public async Task PrepareFrame_SpriteReadyEmitsTextAndIconRolesWithSharedGroupIdentity()
+    {
+        var styleJson = StyleJson("A", "marker")
+            .Replace("{\"version\":8,", "{\"version\":8,\"sprite\":\"opaque-sprite\",", StringComparison.Ordinal);
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(styleJson),
+            new StyleBaseLocation("base"));
+        var slice = new SpriteImageSlice(
+            "marker",
+            SpritePixelRatio.OneX,
+            1,
+            2,
+            2,
+            new byte[]
+            {
+                255, 0, 0, 255, 0, 255, 0, 255,
+                0, 0, 255, 255, 255, 255, 255, 255,
+            },
+            isSdf: false);
+        var atlasIdentity = new SpriteAtlasIdentity(
+            new object(),
+            context.Base,
+            context.Style.Sprite!,
+            SpritePixelRatio.OneX);
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+            EnsureAtlasRequested = _ => SpriteEnsureResult.Accepted(atlasIdentity),
+            TryGetSprite = (_, name) => string.Equals(name, "marker", StringComparison.Ordinal) ? slice : null,
+        };
+        await using var runtime = new SymbolPreparationRuntime(
+            context,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            testHooks: hooks);
+        using var prepared = Prepare(runtime, "A");
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) },
+            Viewport(0, new WorldXY(0, 0)));
+
+        var text = Assert.Single(result.Candidates);
+        var icon = Assert.Single(result.IconCandidates);
+        Assert.Equal(text.Candidate.GroupId, icon.Candidate.GroupId);
+        Assert.Equal(text.Candidate.VariantId, icon.Candidate.VariantId);
+        Assert.Equal(text.Candidate.ScreenAnchor, icon.Candidate.ScreenAnchor);
+        Assert.Equal((2.0, 2.0), (icon.Layout.WidthLogical, icon.Layout.HeightLogical));
+        Assert.Equal("marker", icon.Layout.Name);
+        Assert.Equal(SpritePixelRatio.OneX, icon.Layout.PixelRatio);
     }
 
     [Fact]

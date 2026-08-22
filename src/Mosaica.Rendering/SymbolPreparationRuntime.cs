@@ -17,6 +17,9 @@ internal sealed class SymbolPreparationRuntimeTestHooks
     internal Action<PreparedSymbolTileData.RetryPermit>? AfterRetryPermitAcquired { get; init; }
     internal Func<IReadOnlyList<string>, int, GlyphEnsureResult>? EnsureRangeRequested { get; init; }
     internal Func<IReadOnlyList<string>, int, GlyphRecord?>? TryGetGlyph { get; init; }
+    internal Func<SpritePixelRatio, SpriteEnsureResult>? EnsureAtlasRequested { get; init; }
+    internal Func<SpritePixelRatio, string, SpriteImageSlice?>? TryGetSprite { get; init; }
+    internal Func<SpritePixelRatio, SpriteFailureSnapshot?>? TryGetSpriteFailure { get; init; }
 }
 
 /// <summary>Runtime owner for viewport-independent symbol preparation.</summary>
@@ -27,9 +30,13 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private readonly IStyleAssetResolver _resolver;
     private readonly RuntimeDiagnosticCollector _collector;
     private readonly GlyphAssetManager _glyphManager;
+    private readonly SpriteAssetManager? _spriteManager;
     private readonly SymbolPreparationRuntimeTestHooks? _testHooks;
     private readonly Func<IReadOnlyList<string>, int, GlyphEnsureResult> _ensureRangeRequested;
     private readonly Func<IReadOnlyList<string>, int, GlyphRecord?> _tryGetGlyph;
+    private readonly Func<SpritePixelRatio, SpriteEnsureResult>? _ensureAtlasRequested;
+    private readonly Func<SpritePixelRatio, string, SpriteImageSlice?>? _tryGetSprite;
+    private readonly Func<SpritePixelRatio, SpriteFailureSnapshot?>? _tryGetSpriteFailure;
     private readonly object _ownerToken = new();
     private readonly HashSet<PreparedSymbolTileData> _live =
         new(ReferenceComparer<PreparedSymbolTileData>.Instance);
@@ -49,7 +56,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         Action invalidate,
         IRuntimeDiagnosticSink? sink = null,
         GlyphAssetManagerOptions? options = null,
-        SymbolPreparationRuntimeTestHooks? testHooks = null)
+        SymbolPreparationRuntimeTestHooks? testHooks = null,
+        SpriteAssetManagerOptions? spriteOptions = null)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
@@ -64,16 +72,36 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             NullGlyphAssetDiagnosticSink.Instance,
             OnControlEvent,
             options);
+        if (context.Style.Sprite is not null)
+        {
+            _spriteManager = new SpriteAssetManager(
+                context,
+                resolver,
+                invalidate,
+                NullSpriteAssetDiagnosticSink.Instance,
+                OnSpriteControlEvent,
+                spriteOptions);
+        }
         _testHooks = testHooks;
         _ensureRangeRequested = testHooks?.EnsureRangeRequested
             ?? ((fontStack, codePoint) => _glyphManager.EnsureRangeRequested(fontStack, codePoint));
         _tryGetGlyph = testHooks?.TryGetGlyph
             ?? ((fontStack, codePoint) => _glyphManager.TryGetGlyph(fontStack, codePoint, out var glyph) ? glyph : null);
+        _ensureAtlasRequested = _spriteManager is null
+            ? null
+            : testHooks?.EnsureAtlasRequested ?? (ratio => _spriteManager.EnsureAtlasRequested(ratio));
+        _tryGetSprite = _spriteManager is null
+            ? null
+            : testHooks?.TryGetSprite ?? ((ratio, name) => _spriteManager.TryGetSprite(ratio, name, out var slice) ? slice : null);
+        _tryGetSpriteFailure = _spriteManager is null
+            ? null
+            : testHooks?.TryGetSpriteFailure ?? (ratio => _spriteManager.TryGetFailure(ratio, out var failure) ? failure : null);
     }
 
     internal StyleDocumentContext Context => _context;
     internal CompiledStyle Style => _context.Style;
     internal RuntimeDiagnosticCollector Collector => _collector;
+    internal SpriteAssetManager? SpriteManager => _spriteManager;
     internal Task DisposeCompletion => _disposeCompletion.Task;
     internal Task ExternalRetirementCompletion => _externalRetirementCompletion.Task;
     internal bool IsExternalRetiring
@@ -253,6 +281,159 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         {
             LeaveOperation();
         }
+    }
+
+    internal SpriteEnsureResult? EnsureSpriteAtlasRequested(SpritePixelRatio ratio)
+    {
+        if (_spriteManager is null || !Enum.IsDefined(ratio)) return null;
+        if (!TryEnterOperation())
+        {
+            return _spriteManager.GetControlState() == SpriteAssetManagerControlState.Disposed
+                ? SpriteEnsureResult.Disposed(new SpriteAtlasIdentity(_resolver, _context.Base, _context.Style.Sprite!, ratio))
+                : null;
+        }
+
+        try
+        {
+            if (!IsActive()) return SpriteEnsureResult.Disposed(
+                new SpriteAtlasIdentity(_resolver, _context.Base, _context.Style.Sprite!, ratio));
+            return _ensureAtlasRequested!(ratio);
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+    }
+
+    internal bool TryGetSprite(
+        PreparedSymbolTileData prepared,
+        SpritePixelRatio ratio,
+        string name,
+        out SpriteImageSlice slice)
+    {
+        slice = null!;
+        ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(name);
+        if (_spriteManager is null || !IsOwnedPrepared(prepared) || prepared.IsDisposed || !TryEnterOperation())
+        {
+            return false;
+        }
+
+        try
+        {
+            if (prepared.IsDisposed || !IsOperational()) return false;
+            var result = _tryGetSprite!(ratio, name);
+            if (prepared.IsDisposed || result is null) return false;
+            slice = result;
+            return true;
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+    }
+
+    internal bool IsSpriteAtlasReady(SpritePixelRatio ratio) =>
+        _spriteManager is not null && _spriteManager.TryGetAtlasForTesting(ratio) is not null;
+
+    internal bool TryGetSpriteFailure(SpritePixelRatio ratio, out SpriteFailureSnapshot failure)
+    {
+        failure = null!;
+        if (_spriteManager is null || !Enum.IsDefined(ratio) || !TryEnterOperation()) return false;
+        try
+        {
+            if (!IsOperational()) return false;
+            var result = _tryGetSpriteFailure!(ratio);
+            if (result is null) return false;
+            failure = result;
+            return true;
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+    }
+
+    internal void ObserveSpriteFailures(
+        PreparedSymbolTileData prepared,
+        SpritePixelRatio ratio,
+        IReadOnlySet<PreparedLabelIdentity> frameIconIdentities)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(frameIconIdentities);
+        ValidateOwnedPrepared(prepared);
+        if (_spriteManager is null || prepared.IsDisposed || !TryEnterOperation()) return;
+
+        try
+        {
+            var failure = _tryGetSpriteFailure!(ratio);
+            if (failure is null) return;
+            foreach (var label in prepared.Labels)
+            {
+                if (prepared.IsDisposed || !frameIconIdentities.Contains(label.Identity)) continue;
+                if (!prepared.TryRecordSpriteEpoch(label.Identity, ratio, failure.FailureEpoch)) continue;
+                _collector.RecordOccurrence(SpriteRuntimeDiagnosticFactory.Create(
+                    failure,
+                    path: $"layers[{label.Identity.DocumentLayerIndex}].layout.icon-image",
+                    featureIdentity: label.Identity));
+            }
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+    }
+
+    internal bool RecordIconCapabilityOnce(
+        PreparedSymbolTileData prepared,
+        PreparedLabelIdentity identity,
+        SpritePixelRatio ratio,
+        IconCapability capability,
+        string? detail = null)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        if (!Enum.IsDefined(ratio))
+        {
+            throw new ArgumentOutOfRangeException(nameof(ratio), ratio, "Unknown sprite pixel ratio.");
+        }
+
+        if (!Enum.IsDefined(capability)
+            || !IsOwnedPrepared(prepared)
+            || prepared.IsDisposed
+            || !TryEnterOperation()) return false;
+
+        bool recorded;
+        try
+        {
+            recorded = !prepared.IsDisposed
+                && prepared.TryRecordIconCapabilityOnce(identity, ratio, capability);
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+
+        if (!recorded || prepared.IsDisposed) return false;
+        var message = capability switch
+        {
+            IconCapability.MissingSpriteRoot => "The style does not define a sprite descriptor.",
+            IconCapability.MissingName => detail is null
+                ? "The requested sprite image was not found."
+                : $"The requested sprite image '{detail}' was not found.",
+            IconCapability.UnsupportedSdf => detail is null
+                ? "SDF sprite images are unsupported for raster icon drawing."
+                : $"SDF sprite image '{detail}' is unsupported for raster icon drawing.",
+            _ => throw new ArgumentOutOfRangeException(nameof(capability), (object)capability, "Unknown icon capability."),
+        };
+        _collector.RecordOccurrence(RuntimeDiagnosticOccurrence.Feature(
+            new StyleDiagnostic(
+                capability == IconCapability.UnsupportedSdf ? StyleErrorCode.Unsupported : StyleErrorCode.InvalidValue,
+                $"layers[{identity.DocumentLayerIndex}].layout.icon-image",
+                message,
+                RecoveryScope.Feature,
+                DiagnosticDisposition.SkipLabel),
+            identity));
+        return true;
     }
 
     internal bool RecordFrameCapabilityOnce(
@@ -571,9 +752,11 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
 
         PreparedIconValue icon;
+        var iconRequested = false;
         if ((symbol.IconImage.Dependencies & StyleDependencies.Zoom) != 0)
         {
             icon = PreparedIconValue.DeferredCamera;
+            iconRequested = true;
         }
         else
         {
@@ -583,13 +766,19 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 failures.Add(SymbolRuntimeDiagnosticFactory.Create(
                     layer.DocumentLayerIndex, SymbolDiagnosticRole.Icon, image.Failure));
                 icon = PreparedIconValue.None;
+                iconRequested = true;
             }
             else
             {
                 icon = PreparedIconValue.Resolved(image.Value);
+                iconRequested = image.Value.Length > 0;
             }
         }
 
+        if (text is null && !iconRequested)
+        {
+            return new PointBuild(null, failures);
+        }
         if (text is null && icon.IsNone)
         {
             return new PointBuild(null, failures);
@@ -604,7 +793,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             layer.SourceLayer,
             featureOrdinal,
             pointOrdinal);
-        var label = new PreparedLabelData(identity, layer, feature, anchor, extent, text, icon);
+        var label = new PreparedLabelData(identity, layer, feature, anchor, extent, text, icon, iconRequested);
         return new PointBuild(label, failures);
     }
 
@@ -687,9 +876,21 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         lock (_gate) return _state is RuntimeState.Active or RuntimeState.ExternalRetiring;
     }
 
+    private bool IsActive()
+    {
+        lock (_gate) return _state == RuntimeState.Active;
+    }
+
+    private static bool IsProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException
+            or StackOverflowException
+            or AccessViolationException
+            or BadImageFormatException;
+
     private void LeaveOperation()
     {
         var start = false;
+        var external = false;
         lock (_gate)
         {
             if (_activeOperations <= 0) throw new InvalidOperationException("Operation permit underflow.");
@@ -706,12 +907,13 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             {
                 _managerDisposeStarted = true;
                 start = true;
+                external = true;
             }
         }
 
         if (start)
         {
-            if (IsExternalRetiring) StartExternalManagerDispose();
+            if (external) StartExternalManagerDispose();
             else StartManagerDispose();
         }
     }
@@ -723,9 +925,19 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
     private async Task CompleteDisposeAsync()
     {
+        // Start both managers before observing either result so one manager's
+        // disposal fault cannot prevent the other manager from beginning.
+        var glyphDispose = DisposeManagerAsync(_glyphManager);
+        var spriteDispose = _spriteManager is null
+            ? Task.CompletedTask
+            : DisposeManagerAsync(_spriteManager);
+        var failures = new List<Exception>();
         try
         {
-            await _glyphManager.DisposeAsync().ConfigureAwait(false);
+            try { await glyphDispose.ConfigureAwait(false); }
+            catch (Exception exception) { failures.Add(exception); }
+            try { await spriteDispose.ConfigureAwait(false); }
+            catch (Exception exception) { failures.Add(exception); }
         }
         finally
         {
@@ -737,9 +949,18 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 _state = RuntimeState.Disposed;
             }
 
-            foreach (var prepared in retired) prepared.Dispose();
-            _disposeCompletion.TrySetResult();
-            _externalRetirementCompletion.TrySetResult();
+            foreach (var prepared in retired)
+            {
+                try
+                {
+                    prepared.Dispose();
+                }
+                catch (Exception exception) when (!IsProcessFatal(exception))
+                {
+                    failures.Add(exception);
+                }
+            }
+            CompleteRuntimeCompletions(failures);
         }
     }
 
@@ -750,9 +971,17 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
     private async Task CompleteExternalRetirementAsync()
     {
+        var glyphDispose = DisposeManagerAsync(_glyphManager);
+        var spriteDispose = _spriteManager is null
+            ? Task.CompletedTask
+            : DisposeManagerAsync(_spriteManager);
+        var failures = new List<Exception>();
         try
         {
-            await _glyphManager.DisposeAsync().ConfigureAwait(false);
+            try { await glyphDispose.ConfigureAwait(false); }
+            catch (Exception exception) { failures.Add(exception); }
+            try { await spriteDispose.ConfigureAwait(false); }
+            catch (Exception exception) { failures.Add(exception); }
         }
         finally
         {
@@ -766,14 +995,30 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             // alone. A later standalone DisposeAsync must therefore be an
             // already-completed no-op rather than waiting on the standalone
             // completion source forever.
+            CompleteRuntimeCompletions(failures);
+        }
+    }
+
+    private void CompleteRuntimeCompletions(IReadOnlyList<Exception> failures)
+    {
+        if (failures.Count == 0)
+        {
             _disposeCompletion.TrySetResult();
             _externalRetirementCompletion.TrySetResult();
+            return;
         }
+
+        var error = failures.Count == 1
+            ? failures[0]
+            : new AggregateException(failures);
+        _disposeCompletion.TrySetException(error);
+        _externalRetirementCompletion.TrySetException(error);
     }
 
     private void OnPreparedDisposed(PreparedSymbolTileData prepared)
     {
         var start = false;
+        var external = false;
         lock (_gate)
         {
             _live.Remove(prepared);
@@ -788,6 +1033,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             {
                 _managerDisposeStarted = true;
                 start = true;
+                external = true;
             }
 
         }
@@ -796,7 +1042,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
         if (start)
         {
-            if (IsExternalRetiring) StartExternalManagerDispose();
+            if (external) StartExternalManagerDispose();
             else StartManagerDispose();
         }
     }
@@ -808,6 +1054,20 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         {
             RetireAllRetries();
         }
+    }
+
+    private void OnSpriteControlEvent(SpriteAssetManagerControlEventEnvelope envelope)
+    {
+        if (envelope.Kind is SpriteAssetManagerControlEventKind.EpochExhausted
+            or SpriteAssetManagerControlEventKind.Disposed)
+        {
+            RetireAllRetries();
+        }
+    }
+
+    private static async Task DisposeManagerAsync(IAsyncDisposable manager)
+    {
+        await manager.DisposeAsync().ConfigureAwait(false);
     }
 
     private static RuntimeDiagnosticOccurrence CreateCapabilityOccurrence(

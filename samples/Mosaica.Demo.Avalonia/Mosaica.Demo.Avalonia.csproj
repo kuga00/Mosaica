@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Mosaica.Demo.Avalonia</RootNamespace>
+    <AssemblyName>Mosaica.Demo.Avalonia</AssemblyName>
+    <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Mosaica.Core/Mosaica.Core.csproj" />
+    <ProjectReference Include="../../src/Mosaica.PmTiles/Mosaica.PmTiles.csproj" />
+    <ProjectReference Include="../../src/Mosaica.PmTiles.Io/Mosaica.PmTiles.Io.csproj" />
+    <ProjectReference Include="../../src/Mosaica.Rendering/Mosaica.Rendering.csproj" />
+    <ProjectReference Include="../../src/Mosaica.Style/Mosaica.Style.csproj" />
+    <ProjectReference Include="../../src/Mosaica.Style.Http/Mosaica.Style.Http.csproj" />
+    <ProjectReference Include="../../src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.1.1" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia.Tests" />
+  </ItemGroup>
+</Project>

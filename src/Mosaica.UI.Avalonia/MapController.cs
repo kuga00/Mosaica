@@ -34,6 +34,7 @@ internal sealed class MapController : IAsyncDisposable
 
     private ViewportSnapshot _viewport;
     private IReadOnlyList<TilePlacement> _placements = Array.Empty<TilePlacement>();
+    private IReadOnlyList<TilePlacement> _targetPlacements = Array.Empty<TilePlacement>();
     private CameraState? _coverageCamera;
     private IMvtTileSource? _source;
     private CompiledStyle? _style;
@@ -55,6 +56,7 @@ internal sealed class MapController : IAsyncDisposable
     private TileVisibilitySnapshot? _tileVisibilitySnapshot;
     private long _tileVisibilityRevision;
     private long _runtimeGeneration;
+    private long _presentationRevision = -1;
     private bool _tileVisibilityDiagnosticsEnabled;
 
     private enum TileVisibilityResetMode
@@ -144,13 +146,7 @@ internal sealed class MapController : IAsyncDisposable
 
     public IReadOnlyList<TilePlacement> Placements
     {
-        get
-        {
-            lock (_gate)
-            {
-                return _sessionBridge?.Placements ?? _placements;
-            }
-        }
+        get { lock (_gate) return _placements; }
     }
 
     public IMvtTileSource? Source
@@ -269,6 +265,16 @@ internal sealed class MapController : IAsyncDisposable
     public long SubmitCount
     {
         get { lock (_gate) return _submitCount; }
+    }
+
+    internal long SessionGenerationForTesting => _sessionBridge!.Generation;
+
+    internal void RaiseCurrentSessionFrameInvalidatedForTesting()
+    {
+        var bridge = _sessionBridge!;
+        OnSessionFrameInvalidated(
+            _session,
+            new MapFrameInvalidatedEventArgs(bridge.Generation, bridge.SubmissionRevision));
     }
 
     internal void SetTileVisibilityDiagnosticsEnabled(bool enabled)
@@ -465,6 +471,7 @@ internal sealed class MapController : IAsyncDisposable
                 // the session owns coordinator disposal and the handle.
                 checked { _submitCount++; }
                 _placements = Array.Empty<TilePlacement>();
+                _targetPlacements = Array.Empty<TilePlacement>();
                 _coverageCamera = null;
                 _currentHandle = null;
                 _coordinator = null;
@@ -540,7 +547,7 @@ internal sealed class MapController : IAsyncDisposable
             }
 
             _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
-            _session.SetCamera(camera);
+            _sessionBridge!.SetCamera(camera, refreshCoverage);
             if (refreshCoverage) SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
         }
     }
@@ -693,13 +700,19 @@ internal sealed class MapController : IAsyncDisposable
     private void SyncSessionLocked(TileVisibilityResetMode resetMode)
     {
         var bridge = _sessionBridge!;
+        var presentation = bridge.PresentationSnapshot;
         var previousHandle = _currentHandle;
-        _currentHandle = bridge.CurrentHandleObject as TileSnapshotHandle<SkiaPreparedTile>;
-        _coordinator = bridge.CoordinatorObject as TileLoadCoordinator<SkiaPreparedTile>;
-        _placements = bridge.Placements.ToArray();
-        _coverageCamera = _placements.Count == 0 ? null : _viewport.Camera;
+        var previousPresentationRevision = _presentationRevision;
+        _currentHandle = presentation.SubmittedHandleObject as TileSnapshotHandle<SkiaPreparedTile>;
+        _coordinator = presentation.CoordinatorObject as TileLoadCoordinator<SkiaPreparedTile>;
+        _targetPlacements = presentation.TargetPlacements.ToArray();
+        _placements = presentation.DrawablePlacements
+            .Select(static item => item.Placement)
+            .ToArray();
+        _presentationRevision = presentation.PresentationRevision;
+        _coverageCamera = _targetPlacements.Count == 0 ? null : _viewport.Camera;
 
-        var sessionRuntime = bridge.RuntimeObject as SymbolPreparationRuntime;
+        var sessionRuntime = presentation.RuntimeObject as SymbolPreparationRuntime;
         if (!ReferenceEquals(sessionRuntime, _frameAdapter.Runtime))
         {
             _frameAdapter.SetRuntime(sessionRuntime, LabelPassFactoryForTesting);
@@ -707,6 +720,13 @@ internal sealed class MapController : IAsyncDisposable
 
         if (ReferenceEquals(previousHandle, _currentHandle))
         {
+            if (previousPresentationRevision != _presentationRevision
+                && _tileVisibilityDiagnosticsEnabled
+                && _currentHandle is not null
+                && _coordinator is not null)
+            {
+                ApplyTileVisibilityCaptureLocked(_currentHandle, _coordinator);
+            }
             return;
         }
 
@@ -731,7 +751,7 @@ internal sealed class MapController : IAsyncDisposable
             _currentHandle,
             _source,
             _style,
-            _placements.Select(static placement => placement.Tile).Distinct().ToArray());
+            _targetPlacements.Select(static placement => placement.Tile).Distinct().ToArray());
     }
 
     private void SyncRuntimeTestPassLocked()
@@ -765,14 +785,16 @@ internal sealed class MapController : IAsyncDisposable
         TileSnapshotHandle<SkiaPreparedTile>? handle;
         IMvtTileSource? source;
         CompiledStyle? style;
+        long notificationEpoch;
         lock (_gate)
         {
+            var bridge = _sessionBridge!;
+            SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
             if (_disposed
                 || !_attached
-                || _sessionBridge?.CurrentHandleObject is not TileSnapshotHandle<SkiaPreparedTile> current
-                || !ReferenceEquals(current, _currentHandle)
-                || args.Generation != _sessionBridge.Generation
-                || args.SubmissionRevision != _sessionBridge.SubmissionRevision)
+                || _currentHandle is not { } current
+                || args.Generation != bridge.Generation
+                || args.SubmissionRevision != bridge.SubmissionRevision)
             {
                 return;
             }
@@ -781,6 +803,7 @@ internal sealed class MapController : IAsyncDisposable
             handle = current;
             source = _source;
             style = _style;
+            notificationEpoch = _epoch;
         }
 
         if (callback is null || handle is null || source is null || style is null)
@@ -790,7 +813,7 @@ internal sealed class MapController : IAsyncDisposable
 
         try
         {
-            callback(new ReadyNotification(args.Generation, handle, source, style));
+            callback(new ReadyNotification(notificationEpoch, handle, source, style));
         }
         catch (Exception exception) when (!IsProcessFatal(exception))
         {
@@ -862,7 +885,7 @@ internal sealed class MapController : IAsyncDisposable
         reducer.FreshInitialize(
             _submitCount,
             handle.Generation,
-            _placements,
+            _targetPlacements,
             now,
             _coverageCamera);
         var capture = coordinator.CaptureWorkDiagnostics(handle);
@@ -893,7 +916,7 @@ internal sealed class MapController : IAsyncDisposable
             reducer.FreshInitialize(
                 _submitCount,
                 handle.Generation,
-                _placements,
+                _targetPlacements,
                 now,
                 _coverageCamera);
         }
@@ -902,7 +925,7 @@ internal sealed class MapController : IAsyncDisposable
             reducer.ReconcileSameContext(
                 _submitCount,
                 handle.Generation,
-                _placements,
+                _targetPlacements,
                 capture,
                 now,
                 _coverageCamera);

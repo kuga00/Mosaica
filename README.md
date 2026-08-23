@@ -4,7 +4,7 @@ MapLibre Style Spec を理解できる、C# ファーストなネイティブ地
 
 ベクタータイル（MVT）と Style JSON のエコシステムを活かしつつ、API は .NET 開発者にとって自然な形にすることを目指す。設計の全体像は EpoxySample リポジトリの `DESIGN.md` にある。
 
-> **現状**: ソリューションの骨組みのみ。ロジックは未実装。
+> **現状**: コア・スタイル・レンダリング基盤と、ローカル Style/PMTiles を表示する正式 Avalonia サンプルを実装中。
 
 ## ターゲットフレームワーク
 
@@ -28,7 +28,7 @@ SDK は `global.json` で **10.0.302 を下限とし、.NET 10 系の最新へ�
 Mosaica/
 ├── src/                          ライブラリ本体（配布対象、MVVM ライブラリ非依存）
 │   └── Mosaica.Core/             投影・タイルグリッド・MVT デコード・フェッチ調停
-├── samples/                      サンプルアプリ（配布対象外）
+├── samples/                      Avalonia デスクトップサンプル（配布対象外）
 └── tests/
     └── Mosaica.Core.Tests/       投影往復・MVT フィクスチャ・タイル被覆・スタイル評価
 ```
@@ -37,18 +37,37 @@ Mosaica/
 
 `samples/` はこの制約の対象外とする。サンプルは利用者コードの実例であって配布物ではない。
 
-### 予定している構成
+### 正式 Avalonia サンプル
 
-以下は未作成。実際に中身を書く段階で追加する（空の csproj は置かない）。
+`samples/Mosaica.Demo.Avalonia` は、ローカル Style JSON と PMTiles を読み込み、
+`MapControl` へ一度の UI コミットで接続するデスクトップ実行例である。Style の glyph/sprite
+参照は HTTP(S) のみを受け付け、ファイル所有権はサンプル側で逆順に解放する。
+
+```powershell
+dotnet run --project samples/Mosaica.Demo.Avalonia -- `
+  --style C:\path\style.json `
+  --pmtiles C:\path\map.pmtiles `
+  --source-id openmaptiles `
+  --longitude 135.593256889419 `
+  --latitude 34.8376352201565 `
+  --zoom 16
+```
+
+`MapControl.DisposeAsync()` は UI スレッド上で呼び出す公開ライフタイム境界であり、
+呼び出し元が所有する source/style/resolver を破棄しない。
+
+### 構成と今後の追加予定
+
+コアからAvaloniaサンプルまでの次のプロジェクトは実装済みで、空のプレースホルダーではない。
 
 | プロジェクト | 役割 | 追加時期 |
 |---|---|---|
-| `src/Mosaica.Style` | style.json のパース／コンパイル、Sprite 索引 | ステップ3 |
-| `src/Mosaica.Rendering` | 抽象描画面、タイルスケジューラ、ラベル／アイコン衝突判定 | ステップ4 |
-| `src/Mosaica.Rendering.Skia` | SkiaSharp 実装 | ステップ4 |
-| `src/Mosaica.UI.Avalonia` | Avalonia アダプタ | ステップ6 |
-| `samples/Mosaica.Demo.Avalonia` | 動作確認アプリ | ステップ6 |
-| `src/Mosaica.Control` | 公開 API（Map / Markers / Shapes / Bind） | ステップ10 |
+| `src/Mosaica.Style` | style.json のパース／コンパイル、Sprite 索引 | 実装済み |
+| `src/Mosaica.Rendering` | 抽象描画面、タイルスケジューラ、ラベル／アイコン衝突判定 | 実装済み |
+| `src/Mosaica.Rendering.Skia` | SkiaSharp 実装 | 実装済み |
+| `src/Mosaica.UI.Avalonia` | Avalonia アダプタ | 実装済み |
+| `samples/Mosaica.Demo.Avalonia` | 動作確認アプリ | 実装済み |
+| `src/Mosaica.Control` | 公開 API（Map / Markers / Shapes / Bind） | 将来のステップ |
 | `src/Mosaica.UI.Wpf` | WPF アダプタ（`net10.0-windows`） | Avalonia 版の後 |
 
 ステップ番号は `DESIGN.md` §6.1 の着手順に対応する。

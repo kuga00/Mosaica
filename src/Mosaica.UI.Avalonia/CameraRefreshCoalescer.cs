@@ -37,8 +37,7 @@ internal sealed class CameraRefreshCoalescer
         if (!_burstActive)
         {
             _burstActive = true;
-            _dirty = false;
-            SubmitLatest();
+            _dirty = _latest != _lastSubmitted;
             ArmFrame();
             return;
         }
@@ -109,13 +108,9 @@ internal sealed class CameraRefreshCoalescer
         if (_dirty && _latest != _lastSubmitted)
         {
             SubmitLatest();
-            _dirty = false;
-            ArmFrame();
-            return;
         }
 
-        // A callback with no newer camera closes the burst. The next input
-        // starts a fresh first-immediate sequence.
+        // One frame submits only the latest camera observed in this burst.
         ClearBurst();
     }
 

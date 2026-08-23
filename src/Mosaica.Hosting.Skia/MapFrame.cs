@@ -28,7 +28,9 @@ public sealed class MapFrame : IDisposable
         SkiaTileRenderer renderer,
         IReadOnlyList<FrameItem> items,
         IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> leases,
-        ResolvedLabelFramePlan<SkiaPreparedTile>? labelPlan)
+        ResolvedLabelFramePlan<SkiaPreparedTile>? labelPlan,
+        ViewportSnapshot? labelPlanViewport = null,
+        IReadOnlyList<MapPresentationOrigin>? labelOrigins = null)
     {
         Generation = generation;
         SubmissionRevision = submissionRevision;
@@ -37,6 +39,8 @@ public sealed class MapFrame : IDisposable
         _items = items?.ToArray() ?? throw new ArgumentNullException(nameof(items));
         _leases = leases?.ToArray() ?? throw new ArgumentNullException(nameof(leases));
         _labelPlan = labelPlan;
+        LabelPlanViewportForTesting = labelPlanViewport;
+        LabelOriginsForTesting = labelOrigins?.ToArray() ?? Array.Empty<MapPresentationOrigin>();
     }
 
     public long Generation { get; }
@@ -44,6 +48,10 @@ public sealed class MapFrame : IDisposable
     public ViewportSnapshot Viewport { get; }
 
     internal bool HasResolvedLabelPlanForTesting => _labelPlan is not null;
+    internal ViewportSnapshot? LabelPlanViewportForTesting { get; }
+    internal IReadOnlyList<MapPresentationOrigin> LabelOriginsForTesting { get; }
+    internal IReadOnlyList<MapPresentationOrigin> OriginsForTesting =>
+        _items.Select(static item => item.Origin).ToArray();
     internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
 
     /// <summary>Renders the already-resolved snapshot on the caller's surface.</summary>
@@ -135,5 +143,8 @@ public sealed class MapFrame : IDisposable
         }
     }
 
-    internal readonly record struct FrameItem(TilePlacement Placement, PreparedTileLease<SkiaPreparedTile> Lease);
+    internal readonly record struct FrameItem(
+        TilePlacement Placement,
+        PreparedTileLease<SkiaPreparedTile> Lease,
+        MapPresentationOrigin Origin = MapPresentationOrigin.Target);
 }

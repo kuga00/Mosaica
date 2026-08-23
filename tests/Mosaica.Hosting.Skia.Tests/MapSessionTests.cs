@@ -267,8 +267,10 @@ public sealed class MapSessionTests
         Assert.Null(bridge.CurrentHandleObject);
         Assert.Null(bridge.CoordinatorObject);
         var shutdowns = bridge.ShutdownTasks;
-        Assert.NotEmpty(shutdowns);
-        await Task.WhenAll(shutdowns).WaitAsync(TimeSpan.FromSeconds(5));
+        if (shutdowns.Count > 0)
+        {
+            await Task.WhenAll(shutdowns).WaitAsync(TimeSpan.FromSeconds(5));
+        }
 
         session.Stop();
         Assert.False(session.IsRunning);
@@ -309,6 +311,13 @@ public sealed class MapSessionTests
         Assert.True(callbacks.Count >= 3);
         var newCallback = callbacks[^1];
         await oldRuntime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        var monitorDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (session.ActiveTargetCancellationCountForTesting != 0
+            && DateTime.UtcNow < monitorDeadline)
+        {
+            await Task.Delay(10);
+        }
+        Volatile.Write(ref notifications, 0);
 
         oldCallback();
         Assert.Equal(0, Volatile.Read(ref notifications));
@@ -396,14 +405,15 @@ public sealed class MapSessionTests
         await source.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         var bridge = (IMapSessionDiagnosticsBridge)session;
-        Assert.NotEmpty(bridge.ShutdownTasks);
+        Assert.Equal(1, session.MonitorPumpCountForTesting);
         var first = session.DisposeAsync().AsTask();
         source.Release.TrySetResult(true);
         await first.WaitAsync(TimeSpan.FromSeconds(5));
         await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(1, session.ReadyMonitorCancellationCountForTesting);
+        Assert.InRange(session.ReadyMonitorCancellationCountForTesting, 0, 1);
         Assert.Equal(1, session.ReadyMonitorCancellationDisposeCountForTesting);
+        Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
     }
 
     [Fact]
@@ -439,9 +449,308 @@ public sealed class MapSessionTests
         {
             await Task.Delay(10);
         }
-        Assert.Equal(
-            session.ReadyMonitorCancellationCountForTesting,
-            session.ReadyMonitorCancellationDisposeCountForTesting);
+        Assert.InRange(session.ReadyMonitorCancellationDisposeCountForTesting, 1, 2);
+        Assert.True(
+            session.ReadyMonitorCancellationDisposeCountForTesting
+            >= session.ReadyMonitorCancellationCountForTesting);
+        Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
+    }
+
+    [Fact]
+    public async Task ThousandsOfRapidSubmissionsKeepOnlyLatestTargetAndOneMonitorPump()
+    {
+        var source = new BlockingSource();
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        await using var session = new MapSession(Viewport());
+        session.SetSource(source);
+        session.SetStyle(style);
+        session.Start();
+        await source.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var baseline = session.Viewport.Camera;
+        for (var index = 1; index <= 1_000; index++)
+        {
+            session.SetCamera(new CameraState(
+                new WorldXY(
+                    baseline.CenterWorld.X + (index * 0.000_001),
+                    baseline.CenterWorld.Y),
+                baseline.Zoom,
+                baseline.BearingDegrees,
+                baseline.PaddingLogical));
+        }
+
+        Assert.Equal(1, session.MonitorPumpCountForTesting);
+        Assert.Equal(1, session.MonitorCaptureRetentionCountForTesting);
+        Assert.InRange(session.ActiveTargetCancellationCountForTesting, 0, 1);
+        Assert.True(session.StablePlacementsForTesting.Count <= TileCoverage.MaxTileCount);
+        Assert.True(session.TargetPlacementsForTesting.Count <= TileCoverage.MaxTileCount);
+        Assert.True(session.SubmittedPlacementsForTesting.Count <= 2 * TileCoverage.MaxTileCount);
+
+        source.Release.TrySetResult(true);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (session.ActiveTargetCancellationCountForTesting != 0
+               && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
+        var shutdownDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (session.RawShutdownTaskCountForTesting != 0
+               && DateTime.UtcNow < shutdownDeadline)
+        {
+            await Task.Delay(10);
+        }
+        Assert.Equal(0, session.RawShutdownTaskCountForTesting);
+        Assert.Empty(((IMapSessionDiagnosticsBridge)session).ShutdownTasks);
+    }
+
+    [Fact]
+    public async Task CompletedShutdownTasksAreRemovedAndContinuationCanReenterOutsideGate()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        await using var session = new MapSession(Viewport());
+        session.SetSource(new EmptySource());
+        session.SetStyle(style);
+        session.Start();
+        await WaitForEmptyPromotionAsync(session);
+
+        var reentered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var once = 0;
+        session.ShutdownContinuationBeforeGateForTesting = () =>
+        {
+            if (Interlocked.Exchange(ref once, 1) != 0) return;
+            var refresh = Task.Run(session.Refresh);
+            reentered.TrySetResult(refresh.Wait(TimeSpan.FromSeconds(1)));
+        };
+        session.SetSource(new EmptySource());
+
+        Assert.True(await reentered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (session.RawShutdownTaskCountForTesting != 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+        Assert.Equal(0, session.RawShutdownTaskCountForTesting);
+        session.ShutdownContinuationBeforeGateForTesting = null;
+    }
+
+    [Fact]
+    public async Task CompletedOldTargetCannotPromoteAfterNewSubmissionLinearizes()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        var source = new ZoomGateSource(blockedZoom: 4);
+        await using var session = new MapSession(Viewport());
+        session.SetSource(source);
+        session.SetStyle(style);
+        session.Start();
+        await WaitForPromotionAsync(session, 2);
+
+        var reached = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var once = 0;
+        session.ReadyMonitorBeforePromotionForTesting = () =>
+        {
+            if (Interlocked.Exchange(ref once, 1) != 0) return;
+            reached.TrySetResult(true);
+            release.Task.GetAwaiter().GetResult();
+        };
+        var observed = new List<long>();
+        session.FrameInvalidated += (_, args) => { lock (observed) observed.Add(args.SubmissionRevision); };
+
+        var camera = session.Viewport.Camera;
+        session.SetCamera(new CameraState(camera.CenterWorld, 4, camera.BearingDegrees, camera.PaddingLogical));
+        var oldRevision = session.SubmissionRevision;
+        await source.BlockedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        source.ReleaseBlocked.TrySetResult(true);
+        await reached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        lock (observed) observed.Clear();
+
+        session.SetCamera(new CameraState(camera.CenterWorld, 3, camera.BearingDegrees, camera.PaddingLogical));
+        var newRevision = session.SubmissionRevision;
+        release.TrySetResult(true);
+        await WaitForPromotionAsync(session, 3);
+        session.ReadyMonitorBeforePromotionForTesting = null;
+
+        lock (observed)
+        {
+            Assert.DoesNotContain(oldRevision, observed);
+            Assert.Contains(newRevision, observed);
+        }
+        Assert.All(session.StablePlacementsForTesting, static item => Assert.Equal(3, item.Tile.Z));
+    }
+
+    [Fact]
+    public async Task SourceGenerationChangeClearsOldStableImmediately()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        await using var session = new MapSession(Viewport());
+        session.SetSource(new HeadlessRenderTests.DataSource());
+        session.SetStyle(style);
+        session.Start();
+        await WaitForPromotionAsync(session, 2);
+
+        var next = new BlockingSource();
+        session.SetSource(next);
+        await next.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(session.StablePlacementsForTesting);
+        Assert.DoesNotContain(
+            ((IMapSessionDiagnosticsBridge)session).PresentationSnapshot.DrawablePlacements,
+            static item => item.Origin == MapPresentationOrigin.StableFallback);
+        next.Release.TrySetResult(true);
+    }
+
+    [Fact]
+    public async Task RepeatedPromotionsKeepOnlyTheLatestStableCoverage()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        await using var session = new MapSession(Viewport());
+        session.SetSource(new HeadlessRenderTests.DataSource());
+        session.SetStyle(style);
+        session.Start();
+        await WaitForPromotionAsync(session, 2);
+
+        for (var zoom = 3; zoom <= 4; zoom++)
+        {
+            var camera = session.Viewport.Camera;
+            session.SetCamera(new CameraState(
+                camera.CenterWorld,
+                zoom,
+                camera.BearingDegrees,
+                camera.PaddingLogical));
+            await WaitForPromotionAsync(session, zoom);
+            Assert.All(session.StablePlacementsForTesting, item => Assert.Equal(zoom, item.Tile.Z));
+            Assert.True(session.StablePlacementsForTesting.Count <= TileCoverage.MaxTileCount);
+            Assert.Equal(1, session.MonitorCaptureRetentionCountForTesting);
+        }
+    }
+
+    [Fact]
+    public async Task FallbackFrameRebuildsLabelPlanAtCurrentViewportWithTargetFirstInputs()
+    {
+        var context = StyleDocumentContext.Load(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}"u8,
+            new StyleBaseLocation("base"));
+        var source = new PartialZoomGateSource(blockedZoom: 4);
+        await using var session = new MapSession(Viewport());
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));
+        session.SetSource(source);
+        session.Start();
+        await WaitForPromotionAsync(session, 2);
+
+        var camera = session.Viewport.Camera;
+        session.SetCamera(new CameraState(camera.CenterWorld, 4, camera.BearingDegrees, camera.PaddingLogical));
+        await source.BlockedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        MapFrame? frame = null;
+        for (var attempt = 0; attempt < 100 && frame is null; attempt++)
+        {
+            var candidate = session.TryAcquireFrame();
+            if (candidate is not null
+                && candidate.LabelOriginsForTesting.Contains(MapPresentationOrigin.Target)
+                && candidate.LabelOriginsForTesting.Contains(MapPresentationOrigin.StableFallback))
+            {
+                frame = candidate;
+                break;
+            }
+            candidate?.Dispose();
+            await Task.Delay(10);
+        }
+        using (frame)
+        {
+            Assert.NotNull(frame);
+            Assert.Equal(4, frame!.Viewport.Camera.Zoom);
+            Assert.Equal(frame.Viewport, frame.LabelPlanViewportForTesting);
+            Assert.NotEmpty(frame.LabelOriginsForTesting);
+            var origins = frame.LabelOriginsForTesting.ToArray();
+            Assert.Contains(MapPresentationOrigin.Target, origins);
+            Assert.Contains(MapPresentationOrigin.StableFallback, origins);
+            Assert.True(
+                Array.LastIndexOf(origins, MapPresentationOrigin.Target)
+                < Array.IndexOf(origins, MapPresentationOrigin.StableFallback));
+        }
+        source.ReleaseBlocked.TrySetResult(true);
+    }
+
+    [Fact]
+    public async Task DisposeWhilePromotionIsCapturedSuppressesLateStateAndInvalidation()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        var source = new ZoomGateSource(blockedZoom: 4);
+        var session = new MapSession(Viewport());
+        session.SetSource(source);
+        session.SetStyle(style);
+        session.Start();
+        await WaitForPromotionAsync(session, 2);
+
+        var reached = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var once = 0;
+        session.ReadyMonitorBeforePromotionForTesting = () =>
+        {
+            if (Interlocked.Exchange(ref once, 1) != 0) return;
+            reached.TrySetResult(true);
+            release.Task.GetAwaiter().GetResult();
+        };
+        var notifications = 0;
+        session.FrameInvalidated += (_, _) => Interlocked.Increment(ref notifications);
+        var camera = session.Viewport.Camera;
+        session.SetCamera(new CameraState(camera.CenterWorld, 4, camera.BearingDegrees, camera.PaddingLogical));
+        await source.BlockedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        source.ReleaseBlocked.TrySetResult(true);
+        await reached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Volatile.Write(ref notifications, 0);
+
+        var dispose = session.DisposeAsync().AsTask();
+        release.TrySetResult(true);
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, Volatile.Read(ref notifications));
+        Assert.Empty(session.StablePlacementsForTesting);
+        Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
+    }
+
+    [Fact]
+    public async Task ShutdownFaultStillAwaitsPumpAndDisposesOwnedResourcesExactlyOnce()
+    {
+        var session = new MapSession(Viewport());
+        var pumpReached = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePump = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.MonitorPumpBeforeExitForTesting = () =>
+        {
+            pumpReached.TrySetResult(true);
+            releasePump.Task.GetAwaiter().GetResult();
+        };
+        var shutdown = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.TrackShutdownForTesting(shutdown.Task);
+
+        var dispose = session.DisposeAsync().AsTask();
+        await pumpReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var fault = new InvalidOperationException("shutdown fault");
+        shutdown.TrySetException(fault);
+        await Task.Delay(50);
+        Assert.False(dispose.IsCompleted);
+
+        releasePump.TrySetResult(true);
+        var observed = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => dispose.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("shutdown fault", observed.Message);
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.DisposeAsync().AsTask());
+
+        Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
+        Assert.Equal(0, session.MonitorCaptureRetentionCountForTesting);
+        Assert.Equal(0, session.RawShutdownTaskCountForTesting);
+        Assert.Equal(1, session.MonitorLifetimeDisposeCountForTesting);
+        Assert.Equal(1, session.MonitorSignalDisposeCountForTesting);
+        Assert.True(session.MonitorLifetimeDisposedForTesting);
+        Assert.True(session.MonitorSignalDisposedForTesting);
     }
 
     [Fact]
@@ -512,7 +821,7 @@ public sealed class MapSessionTests
             Field(session, "_runtimeOwner"),
             Field(session, "_coordinator"),
             Field(session, "_currentHandle"),
-            Field(session, "_placements"),
+            Field(session, "_drawablePlacements"),
             ((IMapSessionDiagnosticsBridge)session).ShutdownTasks.Count);
     }
 
@@ -576,6 +885,332 @@ public sealed class MapSessionTests
         Assert.True(await reentry.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [Fact]
+    public async Task DeferredCameraUpdatesViewportWithoutSubmittingUntilRefresh()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        await using var session = new MapSession(Viewport());
+        session.SetSource(new EmptySource());
+        session.SetStyle(style);
+        session.Start();
+        await WaitForEmptyPromotionAsync(session);
+
+        var bridge = (IMapSessionDiagnosticsBridge)session;
+        var before = bridge.PresentationSnapshot;
+        var camera = new CameraState(
+            session.Viewport.Camera.CenterWorld,
+            session.Viewport.Camera.Zoom + 0.25,
+            session.Viewport.Camera.BearingDegrees,
+            session.Viewport.Camera.PaddingLogical);
+
+        bridge.SetCamera(camera, refreshCoverage: false);
+
+        var deferred = bridge.PresentationSnapshot;
+        Assert.Equal(camera, session.Viewport.Camera);
+        Assert.Equal(before.SubmissionRevision, deferred.SubmissionRevision);
+        Assert.Equal(before.PresentationRevision, deferred.PresentationRevision);
+        Assert.Same(before.SubmittedHandleObject, deferred.SubmittedHandleObject);
+
+        session.Refresh();
+        var committed = bridge.PresentationSnapshot;
+        Assert.Equal(before.SubmissionRevision + 1, committed.SubmissionRevision);
+        Assert.NotSame(before.SubmittedHandleObject, committed.SubmittedHandleObject);
+    }
+
+    [Fact]
+    public async Task PendingTargetKeepsStableReadyCoverageUntilExactPromotion()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"land\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#ff0000\"}}]}");
+        var source = new ZoomGateSource(blockedZoom: 4);
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.SetSource(source);
+        session.SetStyle(style);
+        session.Start();
+
+        await WaitForPromotionAsync(session, expectedStableZoom: 3);
+        var stable = session.StablePlacementsForTesting;
+        Assert.NotEmpty(stable);
+        Assert.All(stable, static placement => Assert.Equal(3, placement.Tile.Z));
+
+        session.SetCamera(new CameraState(
+            session.Viewport.Camera.CenterWorld,
+            4,
+            session.Viewport.Camera.BearingDegrees,
+            session.Viewport.Camera.PaddingLogical));
+        await source.BlockedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var bridge = (IMapSessionDiagnosticsBridge)session;
+        var pending = bridge.PresentationSnapshot;
+        Assert.All(pending.TargetPlacements, static placement => Assert.Equal(4, placement.Tile.Z));
+        Assert.Contains(pending.DrawablePlacements, static placement =>
+            placement.Origin == MapPresentationOrigin.StableFallback
+            && placement.Placement.Tile.Z == 3);
+        Assert.Contains(pending.DrawablePlacements, static placement =>
+            placement.Origin == MapPresentationOrigin.Target
+            && placement.Placement.Tile.Z == 4);
+        Assert.True(session.SubmittedPlacementsForTesting.Count
+            <= stable.Count + pending.TargetPlacements.Count);
+        using (var fallbackFrame = session.TryAcquireFrame())
+        {
+            Assert.NotNull(fallbackFrame);
+            Assert.Equal(4, fallbackFrame!.Viewport.Camera.Zoom);
+        }
+
+        var pendingPresentationRevision = pending.PresentationRevision;
+        source.ReleaseBlocked.TrySetResult(true);
+        await WaitForPromotionAsync(session, expectedStableZoom: 4);
+        var promoted = bridge.PresentationSnapshot;
+        Assert.True(promoted.PresentationRevision > pendingPresentationRevision);
+        Assert.All(promoted.DrawablePlacements, static placement =>
+        {
+            Assert.Equal(MapPresentationOrigin.Target, placement.Origin);
+            Assert.Equal(4, placement.Placement.Tile.Z);
+        });
+        Assert.Contains(session.SubmittedPlacementsForTesting, static placement => placement.Tile.Z == 3);
+    }
+
+    [Fact]
+    public async Task OneReadyTargetTileCannotPromoteWhileAnotherTargetTileIsPending()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        var source = new PartialZoomGateSource(blockedZoom: 4);
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.SetSource(source);
+        session.SetStyle(style);
+        session.Start();
+        await WaitForPromotionAsync(session, expectedStableZoom: 3);
+
+        var camera = session.Viewport.Camera;
+        session.SetCamera(new CameraState(
+            camera.CenterWorld,
+            4,
+            camera.BearingDegrees,
+            camera.PaddingLogical));
+        await source.BlockedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var handle = session.CurrentHandleForTesting!;
+        var readyDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        var observedReady = false;
+        while (!observedReady && DateTime.UtcNow < readyDeadline)
+        {
+            foreach (var tile in session.TargetPlacementsForTesting.Select(static p => p.Tile).Distinct())
+            {
+                var acquired = handle.TryAcquire(tile);
+                if (acquired.IsReady)
+                {
+                    acquired.Lease?.Dispose();
+                    observedReady = true;
+                    break;
+                }
+            }
+
+            if (!observedReady) await Task.Delay(10);
+        }
+
+        Assert.True(observedReady);
+        using (var mixedFrame = session.TryAcquireFrame())
+        {
+            Assert.NotNull(mixedFrame);
+            var origins = mixedFrame!.OriginsForTesting.ToArray();
+            Assert.Contains(MapPresentationOrigin.StableFallback, origins);
+            Assert.Contains(MapPresentationOrigin.Target, origins);
+            Assert.True(
+                Array.LastIndexOf(origins, MapPresentationOrigin.StableFallback)
+                < Array.IndexOf(origins, MapPresentationOrigin.Target));
+        }
+
+        Assert.All(
+            session.StablePlacementsForTesting,
+            static placement => Assert.Equal(3, placement.Tile.Z));
+
+        source.ReleaseBlocked.TrySetResult(true);
+        await WaitForPromotionAsync(session, expectedStableZoom: 4);
+    }
+
+    [Fact]
+    public async Task SameCoverageSubmissionDoesNotDuplicateStableAndTargetPlacement()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.SetSource(new HeadlessRenderTests.DataSource());
+        session.SetStyle(style);
+        session.Start();
+        await WaitForPromotionAsync(session, expectedStableZoom: 3);
+
+        var camera = session.Viewport.Camera;
+        session.SetCamera(new CameraState(
+            new WorldXY(camera.CenterWorld.X + 0.000_000_1, camera.CenterWorld.Y),
+            camera.Zoom,
+            camera.BearingDegrees,
+            camera.PaddingLogical));
+
+        Assert.Equal(
+            session.SubmittedPlacementsForTesting.Count,
+            session.SubmittedPlacementsForTesting.Distinct().Count());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedTargetKeepsLastSuccessfulStableCoverage(bool transient)
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"land\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#ff0000\"}}]}");
+        var source = new ZoomFailureSource(failedZoom: 4, transient);
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.SetSource(source);
+        session.SetStyle(style);
+        session.Start();
+        await WaitForPromotionAsync(session, expectedStableZoom: 3);
+
+        var camera = session.Viewport.Camera;
+        session.SetCamera(new CameraState(
+            camera.CenterWorld,
+            4,
+            camera.BearingDegrees,
+            camera.PaddingLogical));
+        var handle = session.CurrentHandleForTesting!;
+        foreach (var tile in session.TargetPlacementsForTesting.Select(static p => p.Tile).Distinct())
+        {
+            var outcome = await handle.WaitForOutcomeAsync(tile)
+                .AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(
+                transient ? TileLoadOutcomeKind.TransientFailure : TileLoadOutcomeKind.PermanentFailure,
+                outcome.Kind);
+        }
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (session.ActiveTargetCancellationCountForTesting != 0
+               && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.All(
+            session.StablePlacementsForTesting,
+            static placement => Assert.Equal(3, placement.Tile.Z));
+        Assert.Contains(
+            ((IMapSessionDiagnosticsBridge)session).PresentationSnapshot.DrawablePlacements,
+            static placement => placement.Origin == MapPresentationOrigin.StableFallback);
+    }
+
+    [Fact]
+    public async Task AllNoDataPromotesToEmptyWithoutCarryingOldRequests()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
+        var source = new EmptySource();
+        await using var session = new MapSession(Viewport());
+        session.SetSource(source);
+        session.SetStyle(style);
+        session.Start();
+        await WaitForEmptyPromotionAsync(session);
+
+        Assert.Empty(session.StablePlacementsForTesting);
+        Assert.Empty(((IMapSessionDiagnosticsBridge)session).PresentationSnapshot.DrawablePlacements);
+        var firstFetches = source.FetchCount;
+
+        session.SetCamera(new CameraState(
+            session.Viewport.Camera.CenterWorld,
+            session.Viewport.Camera.Zoom + 1,
+            session.Viewport.Camera.BearingDegrees,
+            session.Viewport.Camera.PaddingLogical));
+        await WaitForEmptyPromotionAsync(session);
+
+        Assert.Empty(session.StablePlacementsForTesting);
+        Assert.Equal(
+            session.TargetPlacementsForTesting.Select(static placement => placement.Tile).Distinct().Count(),
+            source.FetchCount - firstFetches);
+    }
+
+    [Fact]
+    public async Task LateBlockedTargetCannotReplaceNewerPromotedCoverage()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"land\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#ff0000\"}}]}");
+        var source = new ZoomGateSource(blockedZoom: 4);
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.SetSource(source);
+        session.SetStyle(style);
+        session.Start();
+        await WaitForPromotionAsync(session, expectedStableZoom: 3);
+
+        var baseline = session.Viewport.Camera;
+        session.SetCamera(new CameraState(
+            baseline.CenterWorld,
+            4,
+            baseline.BearingDegrees,
+            baseline.PaddingLogical));
+        await source.BlockedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        session.SetCamera(new CameraState(
+            baseline.CenterWorld,
+            2,
+            baseline.BearingDegrees,
+            baseline.PaddingLogical));
+        await WaitForPromotionAsync(session, expectedStableZoom: 2);
+        var promotedRevision = session.PresentationRevisionForTesting;
+        Assert.DoesNotContain(
+            session.SubmittedPlacementsForTesting,
+            static placement => placement.Tile.Z == 4);
+
+        source.ReleaseBlocked.TrySetResult(true);
+        await Task.Delay(100);
+
+        Assert.Equal(promotedRevision, session.PresentationRevisionForTesting);
+        Assert.All(
+            session.StablePlacementsForTesting,
+            static placement => Assert.Equal(2, placement.Tile.Z));
+        Assert.All(
+            ((IMapSessionDiagnosticsBridge)session).PresentationSnapshot.DrawablePlacements,
+            static placement => Assert.Equal(2, placement.Placement.Tile.Z));
+    }
+
+    private static async Task WaitForPromotionAsync(MapSession session, int expectedStableZoom)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (session.StablePlacementsForTesting.Count > 0
+                && session.StablePlacementsForTesting.All(placement => placement.Tile.Z == expectedStableZoom))
+            {
+                return;
+            }
+
+            await Task.Delay(10);
+        }
+
+        throw new TimeoutException(
+            $"The target did not promote within the test timeout. "
+            + $"target=[{string.Join(',', session.TargetPlacementsForTesting.Select(p => p.Tile.Z))}] "
+            + $"stable=[{string.Join(',', session.StablePlacementsForTesting.Select(p => p.Tile.Z))}] "
+            + $"active={session.ActiveTargetCancellationCountForTesting}.");
+    }
+
+    private static async Task WaitForEmptyPromotionAsync(MapSession session)
+    {
+        var bridge = (IMapSessionDiagnosticsBridge)session;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            var current = bridge.PresentationSnapshot;
+            if (current.TargetPlacements.Count > 0
+                && current.DrawablePlacements.Count == 0)
+            {
+                return;
+            }
+
+            await Task.Delay(10);
+        }
+
+        throw new TimeoutException("The all-NoData target did not promote within the test timeout.");
+    }
+
     private static ViewportSnapshot Viewport() =>
         new(
             new CameraState(
@@ -590,8 +1225,84 @@ public sealed class MapSessionTests
         public MvtTileSourceDescriptor Descriptor { get; } =
             new("source", new TilePyramidSpec(0, 4, wrapX: true));
 
-        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) =>
-            new(MvtFetchResult.FromNoData(tile, NoDataReason.Empty));
+        internal int FetchCount;
+
+        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref FetchCount);
+            return new(MvtFetchResult.FromNoData(tile, NoDataReason.Empty));
+        }
+    }
+
+    private sealed class ZoomGateSource(int blockedZoom) : IMvtTileSource
+    {
+        private readonly HeadlessRenderTests.DataSource _inner = new();
+
+        public MvtTileSourceDescriptor Descriptor => _inner.Descriptor;
+        internal TaskCompletionSource<bool> BlockedStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<bool> ReleaseBlocked { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<MvtFetchResult> FetchAsync(
+            TileId tile,
+            CancellationToken cancellationToken)
+        {
+            if (tile.Z == blockedZoom)
+            {
+                BlockedStarted.TrySetResult(true);
+                await ReleaseBlocked.Task.WaitAsync(cancellationToken);
+            }
+
+            return await _inner.FetchAsync(tile, cancellationToken);
+        }
+    }
+
+    private sealed class ZoomFailureSource(int failedZoom, bool transient) : IMvtTileSource
+    {
+        private readonly HeadlessRenderTests.DataSource _inner = new();
+
+        public MvtTileSourceDescriptor Descriptor => _inner.Descriptor;
+
+        public ValueTask<MvtFetchResult> FetchAsync(
+            TileId tile,
+            CancellationToken cancellationToken)
+        {
+            if (tile.Z == failedZoom)
+            {
+                var failure = new FailureInfo("target failed");
+                return new(transient
+                    ? MvtFetchResult.FromTransientFailure(tile, failure)
+                    : MvtFetchResult.FromPermanentFailure(tile, failure));
+            }
+
+            return _inner.FetchAsync(tile, cancellationToken);
+        }
+    }
+
+    private sealed class PartialZoomGateSource(int blockedZoom) : IMvtTileSource
+    {
+        private readonly HeadlessRenderTests.DataSource _inner = new();
+        private int _claimed;
+
+        public MvtTileSourceDescriptor Descriptor => _inner.Descriptor;
+        internal TaskCompletionSource<bool> BlockedStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<bool> ReleaseBlocked { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<MvtFetchResult> FetchAsync(
+            TileId tile,
+            CancellationToken cancellationToken)
+        {
+            if (tile.Z == blockedZoom && Interlocked.CompareExchange(ref _claimed, 1, 0) == 0)
+            {
+                BlockedStarted.TrySetResult(true);
+                await ReleaseBlocked.Task.WaitAsync(cancellationToken);
+            }
+
+            return await _inner.FetchAsync(tile, cancellationToken);
+        }
     }
 
     private sealed class BlockingSource : IMvtTileSource

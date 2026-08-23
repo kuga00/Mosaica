@@ -8,6 +8,7 @@ using Mosaica.Rendering;
 using Mosaica.Style;
 using Mosaica.UI.Avalonia;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Reflection;
 
 namespace Mosaica.UI.Avalonia.Tests;
@@ -720,14 +721,14 @@ public sealed class TileVisibilityDiagnosticTests
     [Fact]
     public async Task DiagnosticsOffUpdatesCoverageWithoutPublishingSnapshots()
     {
-        var notifications = new List<TileVisibilityNotification>();
+        var notifications = new ConcurrentQueue<TileVisibilityNotification>();
         var controller = new MapController(
             TestViewport(),
             renderer: null,
             new TileLoadCoordinatorOptions(1, 1, 1),
             readyNotification: null,
             timeProvider: null,
-            tileVisibilityNotification: notifications.Add);
+            tileVisibilityNotification: notifications.Enqueue);
         controller.SetSource(new NoDataSource());
         controller.SetStyle(CreateStyle());
         controller.Attach();
@@ -744,7 +745,7 @@ public sealed class TileVisibilityDiagnosticTests
         Assert.NotEmpty(notifications);
         Assert.Equal(
             movedCamera,
-            notifications[^1].Snapshot!.CoverageCamera!.Value);
+            notifications.Last().Snapshot!.CoverageCamera!.Value);
 
         await controller.DisposeAsync();
     }
@@ -823,7 +824,7 @@ public sealed class TileVisibilityDiagnosticTests
 
         Assert.NotNull(controller.CurrentHandle);
         var handle = controller.CurrentHandle!;
-        var tile = controller.Placements[0].Tile;
+        var tile = Assert.Single(controller.TileVisibilitySnapshot!.Entries).Placement.Tile;
         var outcome = await handle.WaitForOutcomeAsync(tile);
         Assert.Equal(TileLoadOutcomeKind.NoData, outcome.Kind);
 
@@ -861,7 +862,7 @@ public sealed class TileVisibilityDiagnosticTests
         controller.SetTileVisibilityDiagnosticsEnabled(true);
 
         var handle = controller.CurrentHandle!;
-        var tile = controller.Placements[0].Tile;
+        var tile = Assert.Single(controller.TileVisibilitySnapshot!.Entries).Placement.Tile;
         Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(tile)).Kind);
 
         for (var attempt = 0; attempt < 100; attempt++)
@@ -1045,7 +1046,7 @@ public sealed class TileVisibilityDiagnosticTests
         Assert.NotSame(oldHandle, currentHandle);
         Assert.NotSame(oldSnapshot, controller.TileVisibilitySnapshot);
 
-        var tile = controller.Placements[0].Tile;
+        var tile = Assert.Single(controller.TileVisibilitySnapshot!.Entries).Placement.Tile;
         Assert.Equal(TileLoadOutcomeKind.NoData, (await currentHandle.WaitForOutcomeAsync(tile)).Kind);
         await controller.WaitForReadyMonitorQuiescenceForTesting();
         var terminal = controller.TileVisibilitySnapshot!;
@@ -1081,7 +1082,8 @@ public sealed class TileVisibilityDiagnosticTests
         controller.SetSource(new NoDataSource());
         var currentHandle = controller.CurrentHandle!;
         Assert.NotSame(oldHandle, currentHandle);
-        await currentHandle.WaitForOutcomeAsync(controller.Placements[0].Tile);
+        var currentTarget = Assert.Single(controller.TileVisibilitySnapshot!.Entries).Placement.Tile;
+        await currentHandle.WaitForOutcomeAsync(currentTarget);
         await controller.WaitForReadyMonitorQuiescenceForTesting();
         await WaitUntilAsync(() => controller.PendingShutdownCount == 0);
 

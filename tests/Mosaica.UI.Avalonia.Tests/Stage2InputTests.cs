@@ -45,20 +45,20 @@ public sealed class Stage2InputTests
                 Assert.Equal(0, afterFirst.BearingDegrees);
                 Assert.Equal(10.0 / pixelsPerMeter, firstDeltaMeters, precision: 8);
                 Assert.True(afterFirst.CenterWorld.Y > beforeWorld.Y);
-                Assert.Equal(beforeSubmits + 1, control.SubmitCount);
+                Assert.Equal(beforeSubmits, control.SubmitCount);
                 Assert.Equal(1, events);
 
                 window.MouseMove(new Point(50, 70));
                 var afterSecond = control.Viewport.Camera;
                 Assert.Equal(before.Zoom, afterSecond.Zoom);
-                Assert.Equal(beforeSubmits + 1, control.SubmitCount);
+                Assert.Equal(beforeSubmits, control.SubmitCount);
                 Assert.Equal(2, events);
 
                 window.MouseUp(new Point(50, 70), MouseButton.Left);
-                Assert.Equal(beforeSubmits + 2, control.SubmitCount);
+                Assert.Equal(beforeSubmits + 1, control.SubmitCount);
                 Assert.Equal(afterSecond, control.Viewport.Camera);
                 scheduler.AdvanceFrame(); // the released callback is stale
-                Assert.Equal(beforeSubmits + 2, control.SubmitCount);
+                Assert.Equal(beforeSubmits + 1, control.SubmitCount);
             }
             finally
             {
@@ -92,14 +92,16 @@ public sealed class Stage2InputTests
 
                 window.MouseWheel(pointer, new Vector(0, 1));
 
-                Assert.True(control.Zoom > beforeViewport.Camera.Zoom);
-                Assert.Equal(beforeSubmits + 1, control.SubmitCount);
+                Assert.Equal(1.25, control.Zoom, precision: 12);
+                Assert.Equal(beforeSubmits, control.SubmitCount);
                 Assert.Equal(1, events);
                 Assert.Equal(0, control.Viewport.Camera.BearingDegrees);
                 var afterWorld = new ScreenProjector(control.Viewport)
                     .Unproject(new ScreenPoint(pointer.X, pointer.Y));
                 Assert.Equal(beforeWorld.X, afterWorld.X, precision: 6);
                 Assert.Equal(beforeWorld.Y, afterWorld.Y, precision: 6);
+                scheduler.AdvanceFrame();
+                Assert.Equal(beforeSubmits + 1, control.SubmitCount);
             }
             finally
             {
@@ -107,14 +109,14 @@ public sealed class Stage2InputTests
                 control.DisposeAsync().AsTask().GetAwaiter().GetResult();
             }
 
-            // The requested value (1.5 + 1) exceeds the source maximum. The
+            // The requested value (1.9 + 0.25) exceeds the source maximum. The
             // anchor must be solved at the clamped effective zoom (2), not at
-            // the out-of-range provisional value (2.5).
+            // the out-of-range provisional value (2.15).
             var clampedAnchorScheduler = new ManualAnimationFrameScheduler();
             var clampedAnchor = CreateControl(
                 clampedAnchorScheduler,
                 new TilePyramidSpec(0, 2, wrapX: true));
-            clampedAnchor.Zoom = 1.5;
+            clampedAnchor.Zoom = 1.9;
             var clampedAnchorWindow = new Window
             {
                 Width = 100,
@@ -165,19 +167,66 @@ public sealed class Stage2InputTests
                 Assert.Equal(0, initialEvents);
 
                 clampedWindow.MouseWheel(new Point(50, 50), new Vector(0, -1));
+                Assert.Equal(1.75, clamped.Zoom, precision: 12);
+                Assert.Equal(initialSubmits, clamped.SubmitCount);
+                Assert.Equal(1, initialEvents);
+                clampedScheduler.AdvanceFrame();
+                Assert.Equal(initialSubmits + 1, clamped.SubmitCount);
+
+                clampedWindow.MouseWheel(new Point(50, 50), new Vector(0, -3));
                 Assert.Equal(1, clamped.Zoom);
                 Assert.Equal(initialSubmits + 1, clamped.SubmitCount);
-                Assert.Equal(1, initialEvents);
+                Assert.Equal(2, initialEvents);
+                clampedScheduler.AdvanceFrame();
+                Assert.Equal(initialSubmits + 2, clamped.SubmitCount);
 
                 clampedWindow.MouseWheel(new Point(50, 50), new Vector(0, -1));
                 Assert.Equal(1, clamped.Zoom);
-                Assert.Equal(initialSubmits + 1, clamped.SubmitCount);
-                Assert.Equal(1, initialEvents);
+                Assert.Equal(initialSubmits + 2, clamped.SubmitCount);
+                Assert.Equal(2, initialEvents);
             }
             finally
             {
                 clampedWindow.Close();
                 clamped.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(1.0, 2.25)]
+    [InlineData(-1.0, 1.75)]
+    [InlineData(0.5, 2.125)]
+    [InlineData(-0.5, 1.875)]
+    public void FractionalWheelDeltaScalesByQuarterWithoutImmediateSubmission(
+        double delta,
+        double expectedZoom)
+    {
+        Stage1AcceptanceTests.RunOnHeadlessUi(() =>
+        {
+            var scheduler = new ManualAnimationFrameScheduler();
+            var control = CreateControl(scheduler, new TilePyramidSpec(0, 4, wrapX: true));
+            control.Zoom = 2;
+            var window = new Window { Width = 100, Height = 100, Content = control };
+            try
+            {
+                window.Show();
+                Layout(window, 100, 100);
+                Assert.Equal(2, control.Viewport.Camera.Zoom, precision: 12);
+                var beforeSubmits = control.SubmitCount;
+
+                Assert.True(control.ApplyWheelForTesting(delta, new Point(50, 50)));
+
+                Assert.Equal(expectedZoom, control.Zoom, precision: 12);
+                Assert.Equal(expectedZoom, control.Viewport.Camera.Zoom, precision: 12);
+                Assert.Equal(beforeSubmits, control.SubmitCount);
+                scheduler.AdvanceFrame();
+                Assert.Equal(beforeSubmits + 1, control.SubmitCount);
+            }
+            finally
+            {
+                window.Close();
+                control.DisposeAsync().AsTask().GetAwaiter().GetResult();
             }
         });
     }
@@ -201,7 +250,7 @@ public sealed class Stage2InputTests
 
                 window.MouseWheel(new Point(50, 50), new Vector(0, 1));
                 window.MouseWheel(new Point(50, 50), new Vector(0, 1));
-                Assert.Equal(initialSubmits + 1, control.SubmitCount);
+                Assert.Equal(initialSubmits, control.SubmitCount);
                 Assert.True(control.IsAnimationFramePendingForTesting);
 
                 control.SetCamera(new LngLat(10, 10), 3);
@@ -209,7 +258,7 @@ public sealed class Stage2InputTests
                 var afterProgrammaticSubmit = control.SubmitCount;
                 var afterProgrammaticEvents = events;
 
-                Assert.Equal(initialSubmits + 2, afterProgrammaticSubmit);
+                Assert.Equal(initialSubmits + 1, afterProgrammaticSubmit);
                 Assert.Equal(3, afterProgrammaticEvents);
 
                 // The callback armed by the interactive burst is stale. It
@@ -251,16 +300,16 @@ public sealed class Stage2InputTests
                 // remove A from the scheduler.
                 control.SetCamera(new LngLat(5, 5), 2);
                 var afterProgrammaticSubmits = control.SubmitCount;
-                Assert.Equal(initialSubmits + 2, afterProgrammaticSubmits);
+                Assert.Equal(initialSubmits + 1, afterProgrammaticSubmits);
                 Assert.True(control.IsAnimationFramePendingForTesting);
 
                 // Start the next burst before stale A fires. RequestFrame must
                 // not overwrite/re-request the single physical callback.
                 window.MouseWheel(new Point(50, 50), new Vector(0, 1));
-                Assert.Equal(afterProgrammaticSubmits + 1, control.SubmitCount);
+                Assert.Equal(afterProgrammaticSubmits, control.SubmitCount);
 
                 scheduler.AdvanceFrame(); // stale A fires and arms callback B
-                Assert.Equal(afterProgrammaticSubmits + 1, control.SubmitCount);
+                Assert.Equal(afterProgrammaticSubmits, control.SubmitCount);
                 Assert.True(control.IsAnimationFramePendingForTesting);
 
                 scheduler.AdvanceFrame(); // current B closes the burst
@@ -291,31 +340,31 @@ public sealed class Stage2InputTests
 
         latest = first;
         coalescer.Commit(first);
-        Assert.Equal(new[] { first }, submitted);
+        Assert.Empty(submitted);
         Assert.True(coalescer.IsFramePending);
 
         latest = second;
         coalescer.Commit(second);
         latest = third;
         coalescer.Commit(third);
-        Assert.Single(submitted);
+        Assert.Empty(submitted);
 
         scheduler.AdvanceFrame();
-        Assert.Equal(new[] { first, third }, submitted);
+        Assert.Equal(new[] { third }, submitted);
 
         latest = fourth;
         coalescer.Commit(fourth);
         coalescer.Release();
-        Assert.Equal(new[] { first, third, fourth }, submitted);
+        Assert.Equal(new[] { third, fourth }, submitted);
 
         scheduler.AdvanceFrame();
-        Assert.Equal(3, submitted.Count);
+        Assert.Equal(2, submitted.Count);
 
         // Releasing an already-submitted latest state is a no-op.
         latest = fourth;
         coalescer.Commit(fourth);
         var afterCommit = submitted.Count;
-        Assert.Equal(4, afterCommit);
+        Assert.Equal(2, afterCommit);
         coalescer.Release();
         Assert.Equal(afterCommit, submitted.Count);
         Assert.Equal(fourth, submitted[^1]);
@@ -362,14 +411,26 @@ public sealed class Stage2InputTests
                 // Queue detach before the Ready callback is posted. The
                 // callback waits for the actual Ready outcome and monitor
                 // quiescence, proving that ApplyReadyNotification is stale.
-                Dispatcher.UIThread.Post(() =>
+                // Never synchronously block the UI dispatcher while waiting
+                // for the worker-side ready monitor.  In the full suite a
+                // preceding test may leave one continuation queued on the
+                // same headless dispatcher; GetResult() here used to make
+                // that otherwise bounded race a permanent deadlock.
+                Dispatcher.UIThread.Post(async () =>
                 {
-                    var kind = readyAndQuiesced.GetAwaiter().GetResult();
-                    window.Close();
-                    closeResult.TrySetResult((
-                        kind,
-                        control.InvalidateRequestCount,
-                        control.SubmitCount));
+                    try
+                    {
+                        var kind = await readyAndQuiesced.ConfigureAwait(true);
+                        window.Close();
+                        closeResult.TrySetResult((
+                            kind,
+                            control.InvalidateRequestCount,
+                            control.SubmitCount));
+                    }
+                    catch (Exception exception)
+                    {
+                        closeResult.TrySetException(exception);
+                    }
                 });
                 source.Release.TrySetResult(true);
                 var closed = await closeResult.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -412,9 +473,9 @@ public sealed class Stage2InputTests
         // The callback from the released burst is deliberately fired before
         // the callback for the current burst. It must be inert.
         scheduler.Run(0);
-        Assert.Equal(new[] { first, second }, submitted);
+        Assert.Equal(new[] { first }, submitted);
         scheduler.Run(1);
-        Assert.Equal(new[] { first, second, third }, submitted);
+        Assert.Equal(new[] { first, third }, submitted);
     }
 
     private static MapControl CreateControl(

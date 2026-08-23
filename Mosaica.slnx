@@ -12,6 +12,9 @@
     <Project Path="src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj" />
     <Project Path="src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj" />
   </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj" />
+  </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Mosaica.Core.Tests/Mosaica.Core.Tests.csproj" />
     <Project Path="tests/Mosaica.Core.Http.Tests/Mosaica.Core.Http.Tests.csproj" />
@@ -24,5 +27,6 @@
     <Project Path="tests/Mosaica.Rendering.Skia.Tests/Mosaica.Rendering.Skia.Tests.csproj" />
     <Project Path="tests/Mosaica.UI.Avalonia.Tests/Mosaica.UI.Avalonia.Tests.csproj" />
     <Project Path="tests/Mosaica.Hosting.Skia.Tests/Mosaica.Hosting.Skia.Tests.csproj" />
+    <Project Path="tests/Mosaica.Demo.Avalonia.Tests/Mosaica.Demo.Avalonia.Tests.csproj" />
   </Folder>
 </Solution>

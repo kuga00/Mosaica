@@ -237,9 +237,11 @@ public sealed class StyleRuntimeBindingTests
 
         controller.SetStyleRuntimeBinding(secondBinding);
         var shutdowns = controller.ShutdownTasksForTesting;
-        Assert.True(shutdowns.Count >= 1);
-        var coordinatorShutdown = await Task.WhenAny(shutdowns).WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.True(coordinatorShutdown.IsCompletedSuccessfully);
+        if (shutdowns.Count > 0)
+        {
+            var coordinatorShutdown = await Task.WhenAny(shutdowns).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(coordinatorShutdown.IsCompletedSuccessfully);
+        }
         await oldRuntime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(oldRuntime.ExternalRetirementCompletion.IsCompletedSuccessfully);
         Assert.False(raw.IsDisposed);
@@ -346,6 +348,35 @@ public sealed class StyleRuntimeBindingTests
             finally
             {
                 MapControl.RuntimeInvalidatePostWrapperForTesting = previousWrapper;
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task CurrentSessionInvalidationUsesControllerEpochAndRequestsAUiFrame()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl
+            {
+                Source = new DataSource(),
+                StyleRuntimeBinding = new StyleRuntimeBinding(SymbolContext(), new NoopResolver()),
+            };
+
+            try
+            {
+                control.Controller.Attach();
+                Assert.NotNull(control.Controller.CurrentHandle);
+                Assert.NotEqual(control.Controller.Epoch, control.Controller.SessionGenerationForTesting);
+
+                var before = control.InvalidateRequestCount;
+                control.Controller.RaiseCurrentSessionFrameInvalidatedForTesting();
+
+                Assert.Equal(before + 1, control.InvalidateRequestCount);
+            }
+            finally
+            {
                 await control.DisposeAsync();
             }
         });

@@ -28,7 +28,7 @@ public sealed class PublicApiAllowlistTests
         Assert.Equal(
             expectedTypes.OrderBy(static type => type.FullName),
             actualTypes);
-        Assert.DoesNotContain(typeof(IAsyncDisposable), typeof(MapControl).GetInterfaces());
+        Assert.Contains(typeof(IAsyncDisposable), typeof(MapControl).GetInterfaces());
 
         Assert.Equal(
             new[]
@@ -43,6 +43,7 @@ public sealed class PublicApiAllowlistTests
                 "F:StyleRuntimeBindingProperty",
                 "F:TileVisibilitySnapshotProperty",
                 "F:ZoomProperty",
+                "M:DisposeAsync()",
                 "M:Render(" + typeof(DrawingContext).FullName + ")",
                 "P:Center",
                 "P:IsTileVisibilityDiagnosticsEnabled",

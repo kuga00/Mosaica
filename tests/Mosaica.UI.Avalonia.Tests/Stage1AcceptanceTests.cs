@@ -575,7 +575,7 @@ public sealed class Stage1AcceptanceTests
     {
         var session = HeadlessUnitTestSession.GetOrStartForAssembly(
             typeof(TestApplication).Assembly);
-        session.Dispatch(callback, CancellationToken.None);
+        session.Dispatch(callback, CancellationToken.None).GetAwaiter().GetResult();
     }
 
     internal sealed class TestApplication : Application

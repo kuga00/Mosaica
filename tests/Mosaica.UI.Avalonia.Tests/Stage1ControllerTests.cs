@@ -292,12 +292,18 @@ public sealed class Stage1ControllerTests
         controller.Attach();
         await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
-        controller.SetSource(new FakeSource());
+        var second = new FakeSource();
+        controller.SetSource(second);
         first.Release.TrySetResult(true);
         await first.Completed.Task.WaitAsync(TimeSpan.FromSeconds(2));
         await WaitForReadyMonitorDrain(controller);
 
-        Assert.Empty(notifications);
+        Assert.DoesNotContain(
+            notifications,
+            notification => ReferenceEquals(notification.Source, first));
+        Assert.All(
+            notifications,
+            notification => Assert.Same(second, notification.Source));
         await controller.DisposeAsync();
     }
 

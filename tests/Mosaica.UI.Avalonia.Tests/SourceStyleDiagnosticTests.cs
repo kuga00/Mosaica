@@ -281,7 +281,7 @@ public sealed class SourceStyleDiagnosticTests
             control.Style = CreateStyle(["omt"], ["omt"]);
             var before = control.SourceStyleDiagnostic;
 
-            var exception = Assert.Throws<InvalidOperationException>(() =>
+            var exception = Assert.Throws<ArgumentException>(() =>
                 control.SetValue(MapControl.SourceStyleDiagnosticProperty, "x"));
 
             Assert.Equal(before, control.SourceStyleDiagnostic);

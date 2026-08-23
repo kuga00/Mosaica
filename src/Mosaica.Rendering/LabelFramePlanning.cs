@@ -15,11 +15,13 @@ namespace Mosaica.Rendering;
 /// </summary>
 internal interface IMapSessionDiagnosticsBridge
 {
+    MapSessionPresentationSnapshot PresentationSnapshot { get; }
     object? CurrentHandleObject { get; }
     object? CoordinatorObject { get; }
     object? RuntimeObject { get; }
-    void SetSource(IMvtTileSource? source, bool refresh);
     IReadOnlyList<TilePlacement> Placements { get; }
+    void SetSource(IMvtTileSource? source, bool refresh);
+    void SetCamera(CameraState camera, bool refreshCoverage);
     bool IsRunning { get; }
     bool IsDisposed { get; }
     long Generation { get; }
@@ -28,6 +30,48 @@ internal interface IMapSessionDiagnosticsBridge
     void SetCoordinatorOptions(TileLoadCoordinatorOptions? options);
     void SetRuntimeFactory(Func<StyleRuntimeBinding, Action, object>? factory);
     void SetFrameObserver(Action<IReadOnlyList<MapSessionFrameObservation>>? observer);
+}
+
+internal enum MapPresentationOrigin
+{
+    StableFallback = 0,
+    Target = 1,
+}
+
+internal readonly record struct MapPresentationPlacement(
+    TilePlacement Placement,
+    MapPresentationOrigin Origin);
+
+internal sealed class MapSessionPresentationSnapshot
+{
+    internal MapSessionPresentationSnapshot(
+        long generation,
+        long submissionRevision,
+        long presentationRevision,
+        object? submittedHandleObject,
+        object? coordinatorObject,
+        object? runtimeObject,
+        IReadOnlyList<TilePlacement> targetPlacements,
+        IReadOnlyList<MapPresentationPlacement> drawablePlacements)
+    {
+        Generation = generation;
+        SubmissionRevision = submissionRevision;
+        PresentationRevision = presentationRevision;
+        SubmittedHandleObject = submittedHandleObject;
+        CoordinatorObject = coordinatorObject;
+        RuntimeObject = runtimeObject;
+        TargetPlacements = Array.AsReadOnly(targetPlacements.ToArray());
+        DrawablePlacements = Array.AsReadOnly(drawablePlacements.ToArray());
+    }
+
+    internal long Generation { get; }
+    internal long SubmissionRevision { get; }
+    internal long PresentationRevision { get; }
+    internal object? SubmittedHandleObject { get; }
+    internal object? CoordinatorObject { get; }
+    internal object? RuntimeObject { get; }
+    internal IReadOnlyList<TilePlacement> TargetPlacements { get; }
+    internal IReadOnlyList<MapPresentationPlacement> DrawablePlacements { get; }
 }
 
 /// <summary>Backend-neutral frame observation for a UI diagnostic reducer.</summary>

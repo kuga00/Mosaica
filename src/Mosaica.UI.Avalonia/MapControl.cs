@@ -13,15 +13,18 @@ using Avalonia.Threading;
 namespace Mosaica.UI.Avalonia;
 
 /// <summary>Avalonia map control for the Stage1 camera and display adapter.</summary>
-public sealed class MapControl : Control
+public sealed class MapControl : Control, IAsyncDisposable
 {
     private readonly MapController _controller;
     private readonly CameraRefreshCoalescer _interactiveRefresh;
     private bool _cameraBatch;
     private bool _disposed;
+    private Task? _disposeTask;
+    private Exception? _disposeFault;
     private bool _runtimeBindingTransition;
     private static readonly AsyncLocal<Func<bool>?> StyleControllerDispatchObserver = new();
     private static readonly AsyncLocal<Func<Action, Action>?> RuntimeInvalidatePostWrapperObserver = new();
+    private static readonly AsyncLocal<Func<Task>?> DisposeControllerObserver = new();
     private string? _sourceStyleDiagnostic;
     private TileVisibilitySnapshot? _tileVisibilitySnapshot;
     private long _appliedTileVisibilityRevision = -1;
@@ -31,7 +34,7 @@ public sealed class MapControl : Control
     private int _invalidateRequestCount;
     private int _renderPassCount;
 
-    private const double WheelZoomStep = 1.0;
+    private const double WheelZoomStep = 0.25;
 
     static MapControl()
     {
@@ -109,6 +112,12 @@ public sealed class MapControl : Control
         set => RuntimeInvalidatePostWrapperObserver.Value = value;
     }
 
+    internal static Func<Task>? DisposeControllerForTesting
+    {
+        get => DisposeControllerObserver.Value;
+        set => DisposeControllerObserver.Value = value;
+    }
+
     public static readonly StyledProperty<IMvtTileSource?> SourceProperty =
         AvaloniaProperty.Register<MapControl, IMvtTileSource?>(nameof(Source));
 
@@ -135,6 +144,11 @@ public sealed class MapControl : Control
         set
         {
             EnsureUiThread();
+            if (_disposed)
+            {
+                return;
+            }
+
             SetValue(CenterProperty, value);
         }
     }
@@ -145,6 +159,11 @@ public sealed class MapControl : Control
         set
         {
             EnsureUiThread();
+            if (_disposed)
+            {
+                return;
+            }
+
             SetValue(ZoomProperty, value);
         }
     }
@@ -155,6 +174,11 @@ public sealed class MapControl : Control
         set
         {
             EnsureUiThread();
+            if (_disposed)
+            {
+                return;
+            }
+
             SetValue(StyleProperty, value);
         }
     }
@@ -165,6 +189,11 @@ public sealed class MapControl : Control
         set
         {
             EnsureUiThread();
+            if (_disposed)
+            {
+                return;
+            }
+
             SetValue(StyleRuntimeBindingProperty, value);
         }
     }
@@ -175,6 +204,11 @@ public sealed class MapControl : Control
         set
         {
             EnsureUiThread();
+            if (_disposed)
+            {
+                return;
+            }
+
             SetValue(SourceProperty, value);
         }
     }
@@ -190,6 +224,11 @@ public sealed class MapControl : Control
         set
         {
             EnsureUiThread();
+            if (_disposed)
+            {
+                return;
+            }
+
             SetValue(IsTileVisibilityDiagnosticsEnabledProperty, value);
         }
     }
@@ -229,11 +268,17 @@ public sealed class MapControl : Control
     internal void RuntimeInvalidateForTesting(long generation) => OnRuntimeInvalidate(generation);
     internal int RenderPassCountForTesting => Volatile.Read(ref _renderPassCount);
     internal bool IsAnimationFramePendingForTesting => _interactiveRefresh.IsFramePending;
+    internal Exception? DisposeFaultForTesting => _disposeFault;
 
     /// <summary>Sets Center and Zoom as one camera transaction.</summary>
     internal void SetCamera(LngLat center, double zoom)
     {
         EnsureUiThread();
+        if (_disposed)
+        {
+            return;
+        }
+
         ApplyCamera(center, zoom);
     }
 
@@ -248,6 +293,11 @@ public sealed class MapControl : Control
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         EnsureUiThread();
+        if (_disposed)
+        {
+            return;
+        }
+
         base.OnAttachedToVisualTree(e);
         _interactiveRefresh.CancelWithoutRefresh();
         _controller.Attach();
@@ -260,6 +310,11 @@ public sealed class MapControl : Control
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         EnsureUiThread();
+        if (_disposed)
+        {
+            return;
+        }
+
         StopPointerInteraction(refreshCoverage: false);
         _controller.Detach();
         RequestInvalidate();
@@ -269,6 +324,11 @@ public sealed class MapControl : Control
     public override void Render(DrawingContext context)
     {
         EnsureUiThread();
+        if (_disposed)
+        {
+            return;
+        }
+
         Interlocked.Increment(ref _renderPassCount);
         UpdateViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
         base.Render(context);
@@ -371,24 +431,33 @@ public sealed class MapControl : Control
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
     {
         base.OnPointerWheelChanged(e);
-        EnsureUiThread();
-        if (_disposed || !double.IsFinite(e.Delta.Y) || e.Delta.Y == 0)
+        if (ApplyWheelDelta(e.Delta.Y, e.GetPosition(this)))
         {
-            return;
+            e.Handled = true;
+        }
+    }
+
+    internal bool ApplyWheelForTesting(double delta, Point pointer) =>
+        ApplyWheelDelta(delta, pointer);
+
+    private bool ApplyWheelDelta(double delta, Point pointer)
+    {
+        EnsureUiThread();
+        if (_disposed || !double.IsFinite(delta) || delta == 0)
+        {
+            return false;
         }
 
         var viewport = _controller.Viewport;
-        var requestedZoom = viewport.Camera.Zoom
-            + (e.Delta.Y > 0 ? WheelZoomStep : -WheelZoomStep);
+        var requestedZoom = viewport.Camera.Zoom + delta * WheelZoomStep;
         // Clamp before constructing the provisional projector. The anchor is
         // solved against the effective zoom, not the out-of-range request.
         var effectiveZoom = CoerceZoom(requestedZoom);
         if (effectiveZoom == viewport.Camera.Zoom)
         {
-            return;
+            return false;
         }
 
-        var pointer = e.GetPosition(this);
         var screen = new ScreenPoint(pointer.X, pointer.Y);
         var oldProjector = new ScreenProjector(viewport);
         var worldBefore = oldProjector.Unproject(screen);
@@ -410,20 +479,53 @@ public sealed class MapControl : Control
             WebMercator.Unproject(newCenterWorld),
             effectiveZoom,
             refreshCoverage: false);
-        e.Handled = true;
+        return true;
     }
 
-    internal async ValueTask DisposeAsync()
+    /// <summary>
+    /// Asynchronously shuts down the controller.  The control is deliberately
+    /// UI-thread-affine: callers must invoke this method from the Avalonia UI
+    /// thread, and repeated/concurrent calls on that thread share one
+    /// controller shutdown task.
+    /// </summary>
+    public ValueTask DisposeAsync()
     {
         EnsureUiThread();
-        if (_disposed)
+
+        if (_disposeTask is { } existing)
         {
-            return;
+            return new ValueTask(existing);
         }
 
         StopPointerInteraction(refreshCoverage: false);
-        await _controller.DisposeAsync().ConfigureAwait(false);
         _disposed = true;
+
+        var shutdown = DisposeControllerAsync();
+        _disposeTask = shutdown;
+        return new ValueTask(shutdown);
+    }
+
+    private async Task DisposeControllerAsync()
+    {
+        try
+        {
+            if (DisposeControllerObserver.Value is { } observer)
+            {
+                await observer().ConfigureAwait(false);
+            }
+            else
+            {
+                await _controller.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        catch (Exception exception)
+        {
+            // A control is a UI lifetime boundary. Controller/coordinator
+            // cleanup faults are retained for diagnostics, but never escape
+            // the public DisposeAsync completion or stop the caller-owned
+            // resource cleanup that follows it.
+            Interlocked.CompareExchange(ref _disposeFault, exception, null);
+        }
     }
 
     private void OnReadyNotification(MapController.ReadyNotification notification)
@@ -490,7 +592,7 @@ public sealed class MapControl : Control
     private void OnCenterChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
-        if (_cameraBatch)
+        if (_disposed || _cameraBatch)
         {
             return;
         }
@@ -501,7 +603,7 @@ public sealed class MapControl : Control
     private void OnZoomChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
-        if (_cameraBatch)
+        if (_disposed || _cameraBatch)
         {
             return;
         }
@@ -512,6 +614,11 @@ public sealed class MapControl : Control
     private void OnStyleChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
+        if (_disposed)
+        {
+            return;
+        }
+
         _interactiveRefresh.CancelWithoutRefresh();
         var style = args.GetNewValue<CompiledStyle?>();
         if (!_runtimeBindingTransition
@@ -540,7 +647,7 @@ public sealed class MapControl : Control
     private void OnStyleRuntimeBindingChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
-        if (_runtimeBindingTransition)
+        if (_disposed || _runtimeBindingTransition)
         {
             return;
         }
@@ -568,6 +675,11 @@ public sealed class MapControl : Control
     private void OnSourceChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
+        if (_disposed)
+        {
+            return;
+        }
+
         _interactiveRefresh.CancelWithoutRefresh();
         var source = args.GetNewValue<IMvtTileSource?>();
 
@@ -597,6 +709,11 @@ public sealed class MapControl : Control
     private void OnTileVisibilityDiagnosticsEnabledChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
+        if (_disposed)
+        {
+            return;
+        }
+
         _controller.SetTileVisibilityDiagnosticsEnabled(
             args.GetNewValue<bool>());
         RequestInvalidate();
@@ -669,6 +786,11 @@ public sealed class MapControl : Control
 
     private void UpdateViewportMetrics(SizeD logicalSize, double deviceScale)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         var old = _controller.Viewport.Metrics;
         var metrics = new ViewportMetrics(logicalSize, deviceScale);
         if (old == metrics)

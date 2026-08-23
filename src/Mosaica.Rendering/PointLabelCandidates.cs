@@ -284,10 +284,46 @@ internal sealed class PointLabelCandidatePlanner
         _testHooks = testHooks;
     }
 
+    internal SymbolPreparationRuntime Runtime => _runtime;
+
     internal PointLabelFrameResult PrepareFrame(
         IReadOnlyList<VisiblePreparedSymbolTile> visible,
         ViewportSnapshot viewport,
         int maxRetryAttempts = 32)
+    {
+        if (!_runtime.TryAcquireFrameBuildPermit(out var permit) || permit is null)
+        {
+            throw new ObjectDisposedException(nameof(SymbolPreparationRuntime));
+        }
+
+        using (permit)
+        using (_runtime.EnterFrameBuildPermit(permit))
+        {
+            return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts);
+        }
+    }
+
+    internal PointLabelFrameResult PrepareFrame(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible,
+        ViewportSnapshot viewport,
+        FrameBuildPermit permit,
+        int maxRetryAttempts = 32)
+    {
+        ArgumentNullException.ThrowIfNull(permit);
+        if (!_runtime.ValidateFrameBuildPermit(permit))
+        {
+            throw new ObjectDisposedException(nameof(FrameBuildPermit));
+        }
+
+        using var scope = _runtime.EnterFrameBuildPermit(permit);
+        return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts);
+    }
+
+    private PointLabelFrameResult PrepareFrameCore(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible,
+        ViewportSnapshot viewport,
+        FrameBuildPermit? permit,
+        int maxRetryAttempts)
     {
         ArgumentNullException.ThrowIfNull(visible);
         ArgumentNullException.ThrowIfNull(viewport);

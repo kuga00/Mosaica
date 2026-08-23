@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Encodings.Web;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using Mosaica.Style;
@@ -12,13 +13,15 @@ namespace Mosaica.UI.Avalonia;
 /// UI-independent orchestration for the Avalonia map adapter.
 /// </summary>
 /// <remarks>
-/// The controller owns coordinators and snapshot handles, but never owns the
+/// The controller is a thin Avalonia diagnostic/reducer adapter over the
+/// framework-independent <see cref="MapSession"/> owner. It never owns the
 /// caller supplied source or style. All methods are synchronous state
-/// transitions; tile work continues on the coordinator workers.
+/// transitions; tile work continues on the session's coordinator workers.
 /// </remarks>
 internal sealed class MapController : IAsyncDisposable
 {
     private readonly object _gate = new();
+    private readonly MapSession _session;
     private readonly SkiaTileRenderer _renderer;
     private readonly TileLoadCoordinatorOptions? _coordinatorOptions;
     private readonly Action<ReadyNotification>? _readyNotification;
@@ -35,7 +38,7 @@ internal sealed class MapController : IAsyncDisposable
     private IMvtTileSource? _source;
     private CompiledStyle? _style;
     private StyleRuntimeBinding? _styleRuntimeBinding;
-    private StyleRuntimeOwner? _runtimeOwner;
+    private readonly MapControllerFrameAdapter _frameAdapter;
     private string? _sourceStyleDiagnostic;
     private TileLoadCoordinator<SkiaPreparedTile>? _coordinator;
     private TileSnapshotHandle<SkiaPreparedTile>? _currentHandle;
@@ -118,6 +121,12 @@ internal sealed class MapController : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(viewport);
         _viewport = viewport;
         _renderer = renderer ?? new SkiaTileRenderer();
+        _frameAdapter = new MapControllerFrameAdapter(_renderer);
+        _session = new MapSession(viewport, _renderer);
+        _session.FrameInvalidated += OnSessionFrameInvalidated;
+        _sessionBridge = (IMapSessionDiagnosticsBridge)_session;
+        _sessionBridge.SetCoordinatorOptions(coordinatorOptions);
+        _sessionBridge.SetFrameObserver(OnSessionFrameObserved);
         _coordinatorOptions = coordinatorOptions;
         _readyNotification = readyNotification;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -126,6 +135,8 @@ internal sealed class MapController : IAsyncDisposable
         _runtimeInvalidate = runtimeInvalidate;
     }
 
+    private readonly IMapSessionDiagnosticsBridge? _sessionBridge;
+
     public ViewportSnapshot Viewport
     {
         get { lock (_gate) return _viewport; }
@@ -133,7 +144,13 @@ internal sealed class MapController : IAsyncDisposable
 
     public IReadOnlyList<TilePlacement> Placements
     {
-        get { lock (_gate) return _placements; }
+        get
+        {
+            lock (_gate)
+            {
+                return _sessionBridge?.Placements ?? _placements;
+            }
+        }
     }
 
     public IMvtTileSource? Source
@@ -153,19 +170,32 @@ internal sealed class MapController : IAsyncDisposable
 
     internal SymbolPreparationRuntime? SymbolRuntime
     {
-        get { lock (_gate) return _runtimeOwner?.Runtime; }
+        get
+        {
+            lock (_gate)
+            {
+                return _sessionBridge?.RuntimeObject as SymbolPreparationRuntime
+                    ?? _frameAdapter.Runtime;
+            }
+        }
     }
 
     internal AvaloniaLabelFramePass? LabelPassForTesting
     {
-        get { lock (_gate) return _runtimeOwner?.Pass; }
+        get { lock (_gate) return _frameAdapter.LabelPass; }
     }
 
     internal SkiaTileRenderer RendererForTesting => _renderer;
 
     internal Task? RuntimeOwnerCompletion
     {
-        get { lock (_gate) return _runtimeOwner?.Completion; }
+        get
+        {
+            lock (_gate)
+            {
+                return _frameAdapter.RuntimeOwnerCompletion;
+            }
+        }
     }
 
     internal int UncompletedShutdownTaskCount
@@ -174,15 +204,21 @@ internal sealed class MapController : IAsyncDisposable
         {
             lock (_gate)
             {
-                RemoveCompletedShutdownsLocked();
-                return _shutdownTasks.Count;
+                return _sessionBridge?.ShutdownTasks.Count(static task => !task.IsCompleted)
+                    ?? _shutdownTasks.Count(static task => !task.IsCompleted);
             }
         }
     }
 
     internal IReadOnlyList<Task> ShutdownTasksForTesting
     {
-        get { lock (_gate) return _shutdownTasks.ToArray(); }
+        get
+        {
+            lock (_gate)
+            {
+                return _sessionBridge?.ShutdownTasks ?? _shutdownTasks.ToArray();
+            }
+        }
     }
 
     internal long RuntimeGeneration
@@ -203,7 +239,14 @@ internal sealed class MapController : IAsyncDisposable
 
     public TileSnapshotHandle<SkiaPreparedTile>? CurrentHandle
     {
-        get { lock (_gate) return _currentHandle; }
+        get
+        {
+            lock (_gate)
+            {
+                return _sessionBridge?.CurrentHandleObject as TileSnapshotHandle<SkiaPreparedTile>
+                    ?? _currentHandle;
+            }
+        }
     }
 
     public SkiaTileRenderer Renderer => _renderer;
@@ -260,8 +303,8 @@ internal sealed class MapController : IAsyncDisposable
         {
             lock (_gate)
             {
-                RemoveCompletedShutdownsLocked();
-                return _shutdownTasks.Count;
+                return _sessionBridge?.ShutdownTasks.Count(static task => !task.IsCompleted)
+                    ?? _shutdownTasks.Count(static task => !task.IsCompleted);
             }
         }
     }
@@ -335,8 +378,8 @@ internal sealed class MapController : IAsyncDisposable
             }
 
             _attached = true;
-            EnsureCoordinatorLocked();
-            SubmitCoverageFreshLocked();
+            _session.Start();
+            SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
         }
     }
 
@@ -352,8 +395,8 @@ internal sealed class MapController : IAsyncDisposable
 
             _attached = false;
             checked { _epoch++; }
-            _currentHandle = null;
-            StopCoordinatorLocked();
+            _session.Stop();
+            SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
         }
     }
 
@@ -379,27 +422,18 @@ internal sealed class MapController : IAsyncDisposable
             checked { _epoch++; }
             _source = source;
             UpdateSourceStyleDiagnosticLocked();
-            _currentHandle = null;
-            StopCoordinatorLocked();
+            _sessionBridge!.SetSource(source, refresh);
+            if (!refresh && _attached)
+            {
+                // The public session boundary keeps source changes atomic. A
+                // deferred UI refresh is represented by clearing only the
+                // adapter's diagnostic snapshot until the next camera refresh.
+                ClearTileVisibilityLocked();
+            }
 
-            if (_attached && _source is not null)
-            {
-                EnsureCoordinatorLocked();
-                if (refresh)
-                {
-                    SubmitCoverageFreshLocked();
-                }
-                else
-                {
-                    _placements = Array.Empty<TilePlacement>();
-                    _coverageCamera = null;
-                }
-            }
-            else
-            {
-                _placements = Array.Empty<TilePlacement>();
-                _coverageCamera = null;
-            }
+            SyncSessionLocked(refresh
+                ? TileVisibilityResetMode.FreshInitialize
+                : TileVisibilityResetMode.ReconcileSameContext);
         }
     }
 
@@ -410,59 +444,50 @@ internal sealed class MapController : IAsyncDisposable
         {
             ThrowIfDisposedLocked();
 
-            if (_styleRuntimeBinding is not null
-                && !ReferenceEquals(_styleRuntimeBinding.Context.Style, style))
-            {
-                StopCoordinatorLocked();
-                RetireRuntimeOwnerLocked();
-                _styleRuntimeBinding = null;
-            }
-
             if (ReferenceEquals(_style, style))
             {
                 return;
             }
 
-            var oldStyle = _style;
+            checked { _epoch++; }
             _style = style;
-            UpdateSourceStyleDiagnosticLocked();
-
-            if (!_attached || _source is null || (_coordinator is null && style is null))
+            if (_styleRuntimeBinding is not null
+                && !ReferenceEquals(_styleRuntimeBinding.Context.Style, style))
             {
-                return;
+                _styleRuntimeBinding = null;
+                _frameAdapter.ClearRuntime();
             }
-
-            EnsureCoordinatorLocked();
-
+            UpdateSourceStyleDiagnosticLocked();
+            _session.SetStyle(style);
             if (style is null)
             {
-                // SubmitSnapshot intentionally does not accept a null style. A
-                // non-null -> null transition retires the old desired set by
-                // sending an empty snapshot with the old immutable style.
-                if (oldStyle is not null && _currentHandle is not null)
+                // Keep the adapter's terminal empty-coverage snapshot while
+                // the session owns coordinator disposal and the handle.
+                checked { _submitCount++; }
+                _placements = Array.Empty<TilePlacement>();
+                _coverageCamera = null;
+                _currentHandle = null;
+                _coordinator = null;
+                CancelTileVisibilityPollLocked();
+                if (_tileVisibilityDiagnosticsEnabled)
                 {
-                    try
-                    {
-                        SubmitEmptyLocked(oldStyle);
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        checked { _epoch++; }
-                        _currentHandle = null;
-                        StopCoordinatorLocked();
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        checked { _epoch++; }
-                        _currentHandle = null;
-                        StopCoordinatorLocked();
-                    }
+                    var reducer = _tileVisibilityReducer ??= new TileVisibilityReducer();
+                    reducer.FreshInitialize(
+                        _submitCount,
+                        handleGeneration: 0,
+                        Array.Empty<TilePlacement>(),
+                        _timeProvider.GetUtcNow(),
+                        coverageCamera: null);
+                    PublishTileVisibilityLocked(reducer.Snapshot, handle: null);
                 }
-
+                else
+                {
+                    ClearTileVisibilityLocked();
+                }
                 return;
             }
 
-            SubmitCoverageFreshLocked();
+            SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
         }
     }
 
@@ -476,26 +501,23 @@ internal sealed class MapController : IAsyncDisposable
                 return;
             }
 
-            StopCoordinatorLocked();
-            RetireRuntimeOwnerLocked();
             _styleRuntimeBinding = binding;
             if (binding is not null)
             {
                 _style = binding.Context.Style;
                 var generation = checked(++_runtimeGeneration);
-                _runtimeOwner = new StyleRuntimeOwner(
-                    binding,
-                    _renderer,
-                    generation,
-                    _runtimeInvalidate);
+                _ = generation;
             }
 
             UpdateSourceStyleDiagnosticLocked();
-            if (_attached && _source is not null && _style is not null)
-            {
-                EnsureCoordinatorLocked();
-                SubmitCoverageFreshLocked();
-            }
+            var runtimeFactory = RuntimeFactoryForTesting;
+            _sessionBridge!.SetRuntimeFactory(
+                runtimeFactory is null
+                    ? null
+                    : (current, invalidate) => runtimeFactory(current, invalidate));
+            _session.SetRuntimeBinding(binding);
+            SyncRuntimeTestPassLocked();
+            SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
         }
     }
 
@@ -518,17 +540,16 @@ internal sealed class MapController : IAsyncDisposable
             }
 
             _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
-            if (refreshCoverage)
-            {
-                SubmitCoverageLocked();
-            }
+            _session.SetCamera(camera);
+            if (refreshCoverage) SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
         }
     }
 
     /// <summary>
     /// Replaces viewport metrics while retaining the exact camera state. A
-    /// logical-size change recomputes coverage; a device-scale-only change does
-    /// not, because TileCoverage is explicitly logical-size based.
+    /// logical-size or device-scale change publishes a new session snapshot.
+    /// Device scale does not alter tile coverage, but it does alter frame
+    /// planning/rendering metrics and therefore advances submission identity.
     /// </summary>
     public void SetViewportMetrics(ViewportMetrics metrics)
     {
@@ -543,9 +564,11 @@ internal sealed class MapController : IAsyncDisposable
             }
 
             _viewport = _viewport.WithMetrics(metrics);
-            if (!oldMetrics.LogicalSize.Equals(metrics.LogicalSize))
+            _session.SetViewportMetrics(metrics);
+            if (!oldMetrics.LogicalSize.Equals(metrics.LogicalSize)
+                || oldMetrics.DeviceScale != metrics.DeviceScale)
             {
-                SubmitCoverageLocked();
+                SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
             }
         }
     }
@@ -556,13 +579,15 @@ internal sealed class MapController : IAsyncDisposable
         lock (_gate)
         {
             ThrowIfDisposedLocked();
-            SubmitCoverageLocked();
+            _session.Refresh();
+            SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
         }
     }
 
     /// <summary>
-    /// Creates an immutable draw plan. The returned plan owns any acquired
-    /// leases until ownership is transferred to its operation by the caller.
+    /// Legacy test-compatibility draw plan. Production MapControl rendering
+    /// uses <see cref="TryCreateMapFramePlan"/>; this seam remains for the
+    /// pre-session operation contract tests.
     /// </summary>
     internal FrameDrawPlan? TryCreateFramePlan()
     {
@@ -585,24 +610,49 @@ internal sealed class MapController : IAsyncDisposable
                         ApplyTileVisibilityFrameLocked(_currentHandle!, observations),
                 }
                 : null;
-            var labelPass = _runtimeOwner?.Pass;
-            return FrameDrawPlanBuilder.Build(
+            return _frameAdapter.BuildLegacyPlan(
                 _viewport,
                 _placements,
                 _currentHandle.TryAcquire,
-                _renderer,
                 backing,
                 new PhysicalPoint(0, 0),
-                hooks,
-                labelPass);
+                hooks);
         }
+    }
+
+    /// <summary>Creates the session-owned immutable frame for production UI rendering.</summary>
+    internal FrameDrawPlan? TryCreateMapFramePlan()
+    {
+        // Existing operation tests install deterministic observers/factories;
+        // keep their legacy stage contract isolated from the production path.
+        if (FrameDrawOperation.TestingHooksActive || LabelPassFactoryForTesting is not null)
+        {
+            return TryCreateFramePlan();
+        }
+
+        MapFrame? frame;
+        lock (_gate)
+        {
+            if (_disposed || !_attached || _source is null || _style is null)
+            {
+                return null;
+            }
+
+            frame = _session.TryAcquireFrame();
+            if (frame is null)
+            {
+                return null;
+            }
+        }
+
+        return new FrameDrawPlan(new FrameDrawOperation(frame), frame);
     }
 
     public async ValueTask DisposeAsync()
     {
-        Task[] shutdowns;
         Task? readyMonitor;
         Task[] tileVisibilityPolls;
+        Task sessionDispose;
         lock (_gate)
         {
             if (!_disposed)
@@ -610,17 +660,22 @@ internal sealed class MapController : IAsyncDisposable
                 _disposed = true;
                 _attached = false;
                 checked { _epoch++; }
+                ClearTileVisibilityLocked();
                 _currentHandle = null;
-                StopCoordinatorLocked();
-                RetireRuntimeOwnerLocked();
+                _coordinator = null;
+                _frameAdapter.ClearRuntime();
             }
 
-            RemoveCompletedShutdownsLocked();
-            shutdowns = _shutdownTasks.ToArray();
             readyMonitor = _readyMonitorTask;
             RemoveCompletedTileVisibilityPollsLocked();
             tileVisibilityPolls = _tileVisibilityPollTasks.ToArray();
         }
+
+        // Cancel the session-owned ready monitor/coordinator before awaiting
+        // the adapter's view of that monitor.  The session is the lifecycle
+        // owner; awaiting the adapter monitor first would deadlock on a source
+        // that is still waiting for its session cancellation token.
+        sessionDispose = _session.DisposeAsync().AsTask();
 
         if (readyMonitor is not null)
         {
@@ -632,52 +687,36 @@ internal sealed class MapController : IAsyncDisposable
             await Task.WhenAll(tileVisibilityPolls).ConfigureAwait(false);
         }
 
-        if (shutdowns.Length > 0)
-        {
-            await Task.WhenAll(shutdowns).ConfigureAwait(false);
-        }
+        await sessionDispose.ConfigureAwait(false);
     }
 
-    private void SubmitCoverageFreshLocked() =>
-        SubmitCoverageLocked(TileVisibilityResetMode.FreshInitialize);
-
-    private void SubmitCoverageLocked() =>
-        SubmitCoverageLocked(TileVisibilityResetMode.ReconcileSameContext);
-
-    private void SubmitCoverageLocked(TileVisibilityResetMode resetMode)
+    private void SyncSessionLocked(TileVisibilityResetMode resetMode)
     {
-        if (!_attached || _source is null)
+        var bridge = _sessionBridge!;
+        var previousHandle = _currentHandle;
+        _currentHandle = bridge.CurrentHandleObject as TileSnapshotHandle<SkiaPreparedTile>;
+        _coordinator = bridge.CoordinatorObject as TileLoadCoordinator<SkiaPreparedTile>;
+        _placements = bridge.Placements.ToArray();
+        _coverageCamera = _placements.Count == 0 ? null : _viewport.Camera;
+
+        var sessionRuntime = bridge.RuntimeObject as SymbolPreparationRuntime;
+        if (!ReferenceEquals(sessionRuntime, _frameAdapter.Runtime))
         {
-            CancelReadyMonitorLocked();
-            ClearTileVisibilityLocked();
-            _placements = Array.Empty<TilePlacement>();
-            _coverageCamera = null;
-            _currentHandle = null;
+            _frameAdapter.SetRuntime(sessionRuntime, LabelPassFactoryForTesting);
+        }
+
+        if (ReferenceEquals(previousHandle, _currentHandle))
+        {
             return;
         }
 
-        EnsureCoordinatorLocked();
-        if (_style is null)
+        CancelReadyMonitorLocked();
+        if (_currentHandle is null || _coordinator is null || _source is null || _style is null)
         {
-            CancelReadyMonitorLocked();
             ClearTileVisibilityLocked();
-            _placements = Array.Empty<TilePlacement>();
-            _coverageCamera = null;
             return;
         }
 
-        var coverageCamera = _viewport.Camera;
-        _placements = TileCoverage.ComputeNorthUp(
-            coverageCamera.CenterWorld,
-            coverageCamera.Zoom,
-            _viewport.Metrics,
-            _source.Descriptor.Pyramid);
-        _coverageCamera = _placements.Count == 0 ? null : coverageCamera;
-
-        var source = _source!;
-        var style = _style!;
-        var items = _placements.Select(static placement => new TileSnapshotItem(placement, 0));
-        _currentHandle = _coordinator!.SubmitSnapshot(items, style);
         checked { _submitCount++; }
         if (resetMode == TileVisibilityResetMode.FreshInitialize)
         {
@@ -687,11 +726,76 @@ internal sealed class MapController : IAsyncDisposable
         {
             ReconcileTileVisibilityLocked(_currentHandle, _coordinator);
         }
+
         StartReadyMonitorLocked(
             _currentHandle,
-            source,
-            style,
+            _source,
+            _style,
             _placements.Select(static placement => placement.Tile).Distinct().ToArray());
+    }
+
+    private void SyncRuntimeTestPassLocked()
+    {
+        var runtime = _sessionBridge?.RuntimeObject as SymbolPreparationRuntime;
+        _frameAdapter.SetRuntime(runtime, LabelPassFactoryForTesting);
+    }
+
+    private void OnSessionFrameObserved(IReadOnlyList<MapSessionFrameObservation> observations)
+    {
+        lock (_gate)
+        {
+            if (!_tileVisibilityDiagnosticsEnabled || _currentHandle is null)
+            {
+                return;
+            }
+
+            var converted = observations
+                .Select(static observation => new TileVisibilityFrameObservation(
+                    observation.Placement,
+                    observation.Outcome,
+                    observation.Included))
+                .ToArray();
+            ApplyTileVisibilityFrameLocked(_currentHandle, converted);
+        }
+    }
+
+    private void OnSessionFrameInvalidated(object? sender, MapFrameInvalidatedEventArgs args)
+    {
+        Action<ReadyNotification>? callback;
+        TileSnapshotHandle<SkiaPreparedTile>? handle;
+        IMvtTileSource? source;
+        CompiledStyle? style;
+        lock (_gate)
+        {
+            if (_disposed
+                || !_attached
+                || _sessionBridge?.CurrentHandleObject is not TileSnapshotHandle<SkiaPreparedTile> current
+                || !ReferenceEquals(current, _currentHandle)
+                || args.Generation != _sessionBridge.Generation
+                || args.SubmissionRevision != _sessionBridge.SubmissionRevision)
+            {
+                return;
+            }
+
+            callback = _readyNotification;
+            handle = current;
+            source = _source;
+            style = _style;
+        }
+
+        if (callback is null || handle is null || source is null || style is null)
+        {
+            return;
+        }
+
+        try
+        {
+            callback(new ReadyNotification(args.Generation, handle, source, style));
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            Debug.WriteLine($"Ready notification callback failed: {exception}");
+        }
     }
 
     private void UpdateSourceStyleDiagnosticLocked() =>
@@ -742,16 +846,6 @@ internal sealed class MapController : IAsyncDisposable
 
     private static string Quote(string id) =>
         "\"" + JavaScriptEncoder.UnsafeRelaxedJsonEscaping.Encode(id) + "\"";
-
-    private void SubmitEmptyLocked(CompiledStyle style)
-    {
-        CancelReadyMonitorLocked();
-        _placements = Array.Empty<TilePlacement>();
-        _coverageCamera = null;
-        _currentHandle = _coordinator!.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
-        checked { _submitCount++; }
-        FreshInitializeTileVisibilityLocked(_currentHandle, _coordinator);
-    }
 
     private void FreshInitializeTileVisibilityLocked(
         TileSnapshotHandle<SkiaPreparedTile> handle,
@@ -1054,19 +1148,7 @@ internal sealed class MapController : IAsyncDisposable
 
     private void EnsureCoordinatorLocked()
     {
-        if (_coordinator is null && _source is not null)
-        {
-            var preparer = _runtimeOwner?.Preparer;
-            _coordinator = preparer is null
-                ? new TileLoadCoordinator<SkiaPreparedTile>(
-                    _renderer,
-                    _source,
-                    _coordinatorOptions)
-                : new TileLoadCoordinator<SkiaPreparedTile>(
-                    preparer,
-                    _source,
-                    _coordinatorOptions);
-        }
+        SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
     }
 
     private void StopCoordinatorLocked()
@@ -1075,60 +1157,12 @@ internal sealed class MapController : IAsyncDisposable
         CancelTileVisibilityPollLocked();
         ClearTileVisibilityLocked();
         _coverageCamera = null;
-        var coordinator = _coordinator;
         _coordinator = null;
-        if (coordinator is null)
-        {
-            return;
-        }
-
-        var shutdown = coordinator.DisposeAsync().AsTask();
-        _shutdownTasks.Add(shutdown);
-        _runtimeOwner?.TrackShutdown(shutdown);
-        _ = shutdown.ContinueWith(
-            static (task, state) =>
-            {
-                var owner = (MapController)state!;
-                _ = task.Exception;
-                lock (owner._gate)
-                {
-                    owner.RemoveCompletedShutdownsLocked();
-                }
-            },
-            this,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-        RemoveCompletedShutdownsLocked();
     }
 
     private void RetireRuntimeOwnerLocked()
     {
-        var owner = _runtimeOwner;
-        _runtimeOwner = null;
-        if (owner is null)
-        {
-            return;
-        }
-
-        owner.Retire();
-        var completion = owner.Completion;
-        _shutdownTasks.Add(completion);
-        _ = completion.ContinueWith(
-            static (task, state) =>
-            {
-                _ = task.Exception;
-                var controller = (MapController)state!;
-                lock (controller._gate)
-                {
-                    controller.RemoveCompletedShutdownsLocked();
-                }
-            },
-            this,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-        RemoveCompletedShutdownsLocked();
+        _frameAdapter.ClearRuntime();
     }
 
     internal bool IsCurrentRuntimeGeneration(long generation)
@@ -1136,8 +1170,8 @@ internal sealed class MapController : IAsyncDisposable
         lock (_gate)
         {
             return !_disposed
-                && _runtimeOwner is not null
-                && _runtimeOwner.Generation == generation;
+                && _sessionBridge?.RuntimeObject is not null
+                && _runtimeGeneration == generation;
         }
     }
 
@@ -1393,128 +1427,6 @@ internal sealed class MapController : IAsyncDisposable
             or AccessViolationException
             or BadImageFormatException;
 
-    private sealed class StyleRuntimeOwner
-    {
-        private readonly object _gate = new();
-        private readonly HashSet<Task> _shutdowns = [];
-        private readonly TaskCompletionSource _completion =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private OwnerState _state = OwnerState.Active;
-
-        internal StyleRuntimeOwner(
-            StyleRuntimeBinding binding,
-            SkiaTileRenderer renderer,
-            long generation,
-            Action<long>? invalidate)
-        {
-            ArgumentNullException.ThrowIfNull(binding);
-            ArgumentNullException.ThrowIfNull(renderer);
-            Generation = generation;
-            var invalidateCallback = () => invalidate?.Invoke(generation);
-            Runtime = RuntimeFactoryForTesting?.Invoke(binding, invalidateCallback)
-                ?? new SymbolPreparationRuntime(
-                    binding.Context,
-                    binding.AssetResolver,
-                    GlyphBitmapLayout.Create(binding.GlyphPaddingX, binding.GlyphPaddingY),
-                    invalidateCallback,
-                    binding.DiagnosticSink);
-            Preparer = new SkiaSymbolTilePreparer(renderer, Runtime);
-            Pass = LabelPassFactoryForTesting?.Invoke(Runtime)
-                ?? AvaloniaLabelFramePass.Create(Runtime, renderer);
-            _ = Runtime.ExternalRetirementCompletion.ContinueWith(
-                static (_, state) => ((StyleRuntimeOwner)state!).TryComplete(),
-                this,
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-        }
-
-        internal long Generation { get; }
-        internal SymbolPreparationRuntime Runtime { get; }
-        internal SkiaSymbolTilePreparer Preparer { get; }
-        internal AvaloniaLabelFramePass Pass { get; }
-        internal Task Completion => _completion.Task;
-
-        internal void TrackShutdown(Task shutdown)
-        {
-            ArgumentNullException.ThrowIfNull(shutdown);
-            lock (_gate)
-            {
-                if (_state == OwnerState.Disposed)
-                {
-                    _ = shutdown.Exception;
-                    return;
-                }
-
-                _shutdowns.Add(shutdown);
-            }
-
-            _ = shutdown.ContinueWith(
-                static (task, state) =>
-                {
-                    _ = task.Exception;
-                    var owner = (StyleRuntimeOwner)state!;
-                    lock (owner._gate)
-                    {
-                        owner._shutdowns.Remove(task);
-                    }
-
-                    owner.TryComplete();
-                },
-                this,
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-        }
-
-        internal void Retire()
-        {
-            var request = false;
-            lock (_gate)
-            {
-                if (_state == OwnerState.Active)
-                {
-                    _state = OwnerState.Retiring;
-                    request = true;
-                }
-            }
-
-            if (request)
-            {
-                Runtime.RequestExternalRetirement();
-            }
-
-            TryComplete();
-        }
-
-        private void TryComplete()
-        {
-            bool complete;
-            lock (_gate)
-            {
-                complete = _state == OwnerState.Retiring
-                    && _shutdowns.Count == 0
-                    && Runtime.ExternalRetirementCompletion.IsCompleted;
-                if (complete)
-                {
-                    _state = OwnerState.Disposed;
-                }
-            }
-
-            if (complete)
-            {
-                _completion.TrySetResult();
-            }
-        }
-
-        private enum OwnerState
-        {
-            Active,
-            Retiring,
-            Disposed,
-        }
-    }
-
     private sealed class ReadyMonitor
     {
         internal ReadyMonitor(
@@ -1578,6 +1490,8 @@ internal sealed class MapController : IAsyncDisposable
 /// <summary>Immutable operation plus the lease set adopted by that operation.</summary>
 internal sealed class FrameDrawPlan
 {
+    private readonly MapFrame? _mapFrame;
+
     internal FrameDrawPlan(
         FrameDrawOperation operation,
         IEnumerable<PreparedTileLease<SkiaPreparedTile>> leases)
@@ -1586,11 +1500,24 @@ internal sealed class FrameDrawPlan
         Leases = leases.ToArray();
     }
 
+    internal FrameDrawPlan(FrameDrawOperation operation, MapFrame mapFrame)
+    {
+        Operation = operation ?? throw new ArgumentNullException(nameof(operation));
+        _mapFrame = mapFrame ?? throw new ArgumentNullException(nameof(mapFrame));
+        Leases = Array.Empty<PreparedTileLease<SkiaPreparedTile>>();
+    }
+
     internal FrameDrawOperation Operation { get; }
     internal IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> Leases { get; }
 
     internal void DisposeLeases()
     {
+        if (_mapFrame is not null)
+        {
+            Operation.Dispose();
+            return;
+        }
+
         foreach (var lease in Leases)
         {
             lease.Dispose();

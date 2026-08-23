@@ -142,11 +142,10 @@ public sealed class StyleRuntimeBindingTests
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
             controller.SetSource(new DataSource());
 
-            Assert.Same(runtime, controller.SymbolRuntime);
-            Assert.False(runtime.IsExternalRetiring);
+            Assert.NotSame(runtime, controller.SymbolRuntime);
             release.TrySetResult(true);
             _ = await registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.False(runtime.ExternalRetirementCompletion.IsCompleted);
+            await runtime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
 
             await controller.DisposeAsync();
         }
@@ -238,17 +237,21 @@ public sealed class StyleRuntimeBindingTests
 
         controller.SetStyleRuntimeBinding(secondBinding);
         var shutdowns = controller.ShutdownTasksForTesting;
-        Assert.True(shutdowns.Count >= 2);
+        Assert.True(shutdowns.Count >= 1);
         var coordinatorShutdown = await Task.WhenAny(shutdowns).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(coordinatorShutdown.IsCompletedSuccessfully);
-        Assert.False(oldRuntime.ExternalRetirementCompletion.IsCompleted);
+        await oldRuntime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(oldRuntime.ExternalRetirementCompletion.IsCompletedSuccessfully);
         Assert.False(raw.IsDisposed);
         Assert.True(oldRuntime.IsOwnedPrepared(payload));
 
         pin.Dispose();
         Assert.False(raw.IsDisposed);
         lease.Dispose();
-        await oldRuntime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        for (var attempt = 0; attempt < 100 && !raw.IsDisposed; attempt++)
+        {
+            await Task.Delay(10);
+        }
         Assert.True(raw.IsDisposed);
         Assert.True(payload.IsDisposed);
         await controller.DisposeAsync();

@@ -1,0 +1,846 @@
+using Mosaica.Core;
+using Mosaica.Core.Sources;
+using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
+using Mosaica.Style;
+
+namespace Mosaica.Hosting.Skia;
+
+/// <summary>
+/// UI-framework-independent owner of Skia tile generations and frame leases.
+/// Caller-owned source, style, binding, renderer, and viewport inputs are
+/// never disposed by this type.
+/// </summary>
+public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
+{
+    private readonly object _gate = new();
+    private readonly SkiaTileRenderer _renderer;
+    private TileLoadCoordinatorOptions? _coordinatorOptions;
+    private readonly TimeProvider _timeProvider;
+    private readonly TaskCompletionSource _disposeCompletion =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly List<Task> _shutdowns = [];
+
+    private ViewportSnapshot _viewport;
+    private IMvtTileSource? _source;
+    private CompiledStyle? _style;
+    private StyleRuntimeBinding? _runtimeBinding;
+    private RuntimeOwner? _runtimeOwner;
+    private TileLoadCoordinator<SkiaPreparedTile>? _coordinator;
+    private TileSnapshotHandle<SkiaPreparedTile>? _currentHandle;
+    private IReadOnlyList<TilePlacement> _placements = Array.Empty<TilePlacement>();
+    private CancellationTokenSource? _readyMonitorCancellation;
+    private Task? _readyMonitor;
+    private int _readyMonitorCancellationCount;
+    private int _readyMonitorCancellationDisposeCount;
+    private long _tryAcquireFrameCount;
+    private Action? _readyMonitorBeforeCaptureForTesting;
+    private bool _running;
+    private bool _disposed;
+    private long _generation;
+    private long _submissionRevision;
+    private Func<StyleRuntimeBinding, Action, object>? _runtimeFactory;
+    private Action<IReadOnlyList<MapSessionFrameObservation>>? _frameObserver;
+
+    public MapSession(ViewportSnapshot viewport)
+        : this(viewport, renderer: null)
+    {
+    }
+
+    public MapSession(ViewportSnapshot viewport, SkiaTileRenderer? renderer)
+        : this(viewport, renderer, coordinatorOptions: null, timeProvider: null)
+    {
+    }
+
+    internal MapSession(
+        ViewportSnapshot viewport,
+        SkiaTileRenderer? renderer,
+        TileLoadCoordinatorOptions? coordinatorOptions,
+        TimeProvider? timeProvider)
+    {
+        _viewport = viewport ?? throw new ArgumentNullException(nameof(viewport));
+        _renderer = renderer ?? new SkiaTileRenderer();
+        _coordinatorOptions = coordinatorOptions;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    public ViewportSnapshot Viewport { get { lock (_gate) return _viewport; } }
+    public IMvtTileSource? Source { get { lock (_gate) return _source; } }
+    public CompiledStyle? Style { get { lock (_gate) return _style; } }
+    public StyleRuntimeBinding? RuntimeBinding { get { lock (_gate) return _runtimeBinding; } }
+    public bool IsRunning { get { lock (_gate) return _running && !_disposed; } }
+    public long Generation { get { lock (_gate) return _generation; } }
+    public long SubmissionRevision { get { lock (_gate) return _submissionRevision; } }
+    public SkiaTileRenderer Renderer => _renderer;
+
+    internal TileSnapshotHandle<SkiaPreparedTile>? CurrentHandleForTesting
+    {
+        get { lock (_gate) return _currentHandle; }
+    }
+
+    internal IReadOnlyList<TilePlacement> PlacementsForTesting
+    {
+        get { lock (_gate) return _placements; }
+    }
+
+    internal int ReadyMonitorCancellationCountForTesting =>
+        Volatile.Read(ref _readyMonitorCancellationCount);
+
+    internal int ReadyMonitorCancellationDisposeCountForTesting =>
+        Volatile.Read(ref _readyMonitorCancellationDisposeCount);
+
+    internal long TryAcquireFrameCountForTesting =>
+        Interlocked.Read(ref _tryAcquireFrameCount);
+
+    internal Action? ReadyMonitorBeforeCaptureForTesting
+    {
+        get
+        {
+            lock (_gate) return _readyMonitorBeforeCaptureForTesting;
+        }
+        set
+        {
+            lock (_gate) _readyMonitorBeforeCaptureForTesting = value;
+        }
+    }
+
+    object? IMapSessionDiagnosticsBridge.CurrentHandleObject
+    {
+        get { lock (_gate) return _currentHandle; }
+    }
+
+    object? IMapSessionDiagnosticsBridge.CoordinatorObject
+    {
+        get { lock (_gate) return _coordinator; }
+    }
+
+    object? IMapSessionDiagnosticsBridge.RuntimeObject
+    {
+        get { lock (_gate) return _runtimeOwner?.Runtime; }
+    }
+
+    IReadOnlyList<TilePlacement> IMapSessionDiagnosticsBridge.Placements
+    {
+        get { lock (_gate) return _placements; }
+    }
+
+    bool IMapSessionDiagnosticsBridge.IsRunning => IsRunning;
+    bool IMapSessionDiagnosticsBridge.IsDisposed
+    {
+        get { lock (_gate) return _disposed; }
+    }
+    long IMapSessionDiagnosticsBridge.Generation => Generation;
+    long IMapSessionDiagnosticsBridge.SubmissionRevision => SubmissionRevision;
+
+    IReadOnlyList<Task> IMapSessionDiagnosticsBridge.ShutdownTasks
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _shutdowns.ToArray();
+            }
+        }
+    }
+
+    void IMapSessionDiagnosticsBridge.SetCoordinatorOptions(
+        TileLoadCoordinatorOptions? options)
+    {
+        lock (_gate)
+        {
+            if (_coordinator is not null)
+            {
+                throw new InvalidOperationException("Coordinator options are already in use.");
+            }
+
+            _coordinatorOptions = options;
+        }
+    }
+
+    void IMapSessionDiagnosticsBridge.SetRuntimeFactory(
+        Func<StyleRuntimeBinding, Action, object>? factory)
+    {
+        lock (_gate)
+        {
+            _runtimeFactory = factory;
+        }
+    }
+
+    void IMapSessionDiagnosticsBridge.SetFrameObserver(
+        Action<IReadOnlyList<MapSessionFrameObservation>>? observer)
+    {
+        lock (_gate)
+        {
+            _frameObserver = observer;
+        }
+    }
+
+    public event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated;
+
+    public void Start()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (_running) return;
+            var nextGeneration = CheckedNext(_generation);
+            var nextRevision = _source is not null && _style is not null
+                ? CheckedNext(_submissionRevision)
+                : (long?)null;
+
+            _generation = nextGeneration;
+            _running = true;
+            SubmitCoverageLocked(nextRevision);
+        }
+    }
+
+    public void Stop()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (!_running) return;
+            _running = false;
+            _currentHandle = null;
+            CancelReadyMonitorLocked();
+            StopCoordinatorLocked();
+            RetireRuntimeOwnerLocked();
+        }
+    }
+
+    public void SetSource(IMvtTileSource? source)
+    {
+        SetSourceCore(source, refresh: true);
+    }
+
+    void IMapSessionDiagnosticsBridge.SetSource(IMvtTileSource? source, bool refresh)
+    {
+        SetSourceCore(source, refresh);
+    }
+
+    private void SetSourceCore(IMvtTileSource? source, bool refresh)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (ReferenceEquals(_source, source)) return;
+            var nextGeneration = CheckedNext(_generation);
+            var nextRevision = _running && refresh && source is not null && _style is not null
+                ? CheckedNext(_submissionRevision)
+                : (long?)null;
+
+            _generation = nextGeneration;
+            _source = source;
+            _currentHandle = null;
+            if (!refresh)
+            {
+                _placements = Array.Empty<TilePlacement>();
+            }
+            CancelReadyMonitorLocked();
+            StopCoordinatorLocked();
+            RetireRuntimeOwnerLocked();
+            if (_running && refresh) SubmitCoverageLocked(nextRevision);
+        }
+    }
+
+    public void SetStyle(CompiledStyle? style)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            var detachBinding = _runtimeBinding is not null
+                && !ReferenceEquals(_runtimeBinding.Context.Style, style);
+            if (!detachBinding && ReferenceEquals(_style, style)) return;
+
+            var nextGeneration = CheckedNext(_generation);
+            var nextRevision = _running && _source is not null && style is not null
+                ? CheckedNext(_submissionRevision)
+                : (long?)null;
+
+            _generation = nextGeneration;
+            if (detachBinding) _runtimeBinding = null;
+            _style = style;
+            _currentHandle = null;
+            CancelReadyMonitorLocked();
+            StopCoordinatorLocked();
+            RetireRuntimeOwnerLocked();
+            if (_running) SubmitCoverageLocked(nextRevision);
+        }
+    }
+
+    public void SetRuntimeBinding(StyleRuntimeBinding? binding)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (ReferenceEquals(_runtimeBinding, binding)) return;
+            var nextGeneration = CheckedNext(_generation);
+            var boundStyle = binding?.Context.Style ?? _style;
+            var nextRevision = _running && _source is not null && boundStyle is not null
+                ? CheckedNext(_submissionRevision)
+                : (long?)null;
+
+            _generation = nextGeneration;
+            _runtimeBinding = binding;
+            if (binding is not null)
+            {
+                _style = binding.Context.Style;
+            }
+            _currentHandle = null;
+            CancelReadyMonitorLocked();
+            StopCoordinatorLocked();
+            RetireRuntimeOwnerLocked();
+            if (binding is not null)
+            {
+                // Keep the bound runtime available even before a source is
+                // attached.  The session still owns it; coverage submission
+                // merely decides when the coordinator/preparer begins work.
+                EnsureRuntimeOwnerLocked();
+            }
+            if (_running) SubmitCoverageLocked(nextRevision);
+        }
+    }
+
+    public void SetCamera(CameraState camera)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (_viewport.Camera == camera) return;
+            var nextRevision = HasCoverageInputsLocked()
+                ? CheckedNext(_submissionRevision)
+                : (long?)null;
+            _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
+            if (_running) SubmitCoverageLocked(nextRevision);
+        }
+    }
+
+    public void SetViewportMetrics(ViewportMetrics metrics)
+    {
+        ArgumentNullException.ThrowIfNull(metrics);
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (_viewport.Metrics == metrics) return;
+            var logicalChanged = !_viewport.Metrics.LogicalSize.Equals(metrics.LogicalSize);
+            var deviceScaleChanged = _viewport.Metrics.DeviceScale != metrics.DeviceScale;
+            var nextRevision = _running && (logicalChanged || deviceScaleChanged)
+                && _source is not null && _style is not null
+                ? CheckedNext(_submissionRevision)
+                : (long?)null;
+            _viewport = _viewport.WithMetrics(metrics);
+            if (_running && (logicalChanged || deviceScaleChanged))
+            {
+                SubmitCoverageLocked(nextRevision);
+            }
+        }
+    }
+
+    public void Refresh()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            var nextRevision = HasCoverageInputsLocked()
+                ? CheckedNext(_submissionRevision)
+                : (long?)null;
+            if (_running) SubmitCoverageLocked(nextRevision);
+        }
+    }
+
+    /// <summary>Returns a fully resolved frame without waiting for tile work.</summary>
+    public MapFrame? TryAcquireFrame()
+    {
+        Interlocked.Increment(ref _tryAcquireFrameCount);
+        BuildCapture? capture;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(MapSession));
+            }
+
+            if (!_running || _source is null || _style is null
+                || _coordinator is null || _currentHandle is null || _placements.Count == 0)
+            {
+                return null;
+            }
+
+            FrameBuildPermit? permit = null;
+            if (_runtimeOwner is not null
+                && !_runtimeOwner.Runtime.TryAcquireFrameBuildPermit(out permit))
+            {
+                return null;
+            }
+
+            capture = new BuildCapture(
+                _generation,
+                _submissionRevision,
+                _viewport,
+                _placements.ToArray(),
+                _currentHandle,
+                _coordinator,
+                _runtimeOwner,
+                permit);
+        }
+
+        var leases = new Dictionary<TileId, PreparedTileLease<SkiaPreparedTile>>();
+        var items = new List<MapFrame.FrameItem>();
+        var observations = new List<MapSessionFrameObservation>();
+        ResolvedLabelFramePlan<SkiaPreparedTile>? labelPlan = null;
+        try
+        {
+            foreach (var group in capture.Placements.GroupBy(static placement => placement.Tile))
+            {
+                var acquired = capture.Handle.TryAcquire(group.Key);
+                foreach (var placement in group)
+                {
+                    observations.Add(new MapSessionFrameObservation(
+                        placement,
+                        acquired.Outcome,
+                        acquired.IsReady && acquired.Lease is not null));
+                }
+                if (!acquired.IsReady || acquired.Lease is null) continue;
+                leases.Add(group.Key, acquired.Lease);
+                foreach (var placement in group)
+                {
+                    items.Add(new MapFrame.FrameItem(placement, acquired.Lease));
+                }
+            }
+
+            if (items.Count == 0)
+            {
+                foreach (var lease in leases.Values.Reverse()) lease.Dispose();
+                leases.Clear();
+                NotifyFrameObserver(observations);
+                return null;
+            }
+
+            if (capture.RuntimeOwner is not null && capture.Permit is not null)
+            {
+                var labelItems = items
+                    .Select(static item => new LabelFrameItem<SkiaPreparedTile>(item.Placement, item.Lease))
+                    .ToArray();
+                labelPlan = capture.RuntimeOwner.Pass.Planner.PrepareFrame(
+                    labelItems,
+                    capture.Viewport,
+                    capture.Permit,
+                    CancellationToken.None);
+
+            }
+
+            var frame = new MapFrame(
+                capture.Generation,
+                capture.SubmissionRevision,
+                capture.Viewport,
+                _renderer,
+                items,
+                leases.Values.ToArray(),
+                labelPlan);
+            NotifyFrameObserver(observations);
+            return frame;
+        }
+        catch (ObjectDisposedException)
+        {
+            labelPlan?.Dispose();
+            foreach (var lease in leases.Values.Reverse()) lease.Dispose();
+            return null;
+        }
+        catch
+        {
+            labelPlan?.Dispose();
+            foreach (var lease in leases.Values.Reverse()) lease.Dispose();
+            throw;
+        }
+        finally
+        {
+            capture.Permit?.Dispose();
+        }
+    }
+
+    private void NotifyFrameObserver(IReadOnlyList<MapSessionFrameObservation> observations)
+    {
+        Action<IReadOnlyList<MapSessionFrameObservation>>? observer;
+        lock (_gate)
+        {
+            observer = _frameObserver;
+        }
+
+        if (observer is null || observations.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            observer(observations);
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            // Diagnostics are advisory and must never change frame ownership.
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return new ValueTask(_disposeCompletion.Task);
+            }
+
+            _disposed = true;
+            _running = false;
+            _currentHandle = null;
+            CancelReadyMonitorLocked();
+            StopCoordinatorLocked();
+            RetireRuntimeOwnerLocked();
+            _ = CompleteDisposeAsync();
+            return new ValueTask(_disposeCompletion.Task);
+        }
+    }
+
+    private async Task CompleteDisposeAsync()
+    {
+        try
+        {
+            Task[] tasks;
+            lock (_gate) tasks = _shutdowns.ToArray();
+            if (tasks.Length > 0) await Task.WhenAll(tasks).ConfigureAwait(false);
+            _disposeCompletion.TrySetResult();
+        }
+        catch (Exception exception)
+        {
+            _disposeCompletion.TrySetException(exception);
+        }
+    }
+
+    private void SubmitCoverageLocked(long? reservedRevision = null)
+    {
+        if (!_running || _source is null || _style is null)
+        {
+            _placements = Array.Empty<TilePlacement>();
+            _currentHandle = null;
+            CancelReadyMonitorLocked();
+            return;
+        }
+
+        var nextRevision = reservedRevision ?? CheckedNext(_submissionRevision);
+
+        EnsureRuntimeOwnerLocked();
+        if (_coordinator is null)
+        {
+            var preparer = _runtimeOwner?.Preparer;
+            _coordinator = preparer is null
+                ? new TileLoadCoordinator<SkiaPreparedTile>(_renderer, _source, _coordinatorOptions)
+                : new TileLoadCoordinator<SkiaPreparedTile>(preparer, _source, _coordinatorOptions);
+        }
+
+        var placements = TileCoverage.ComputeNorthUp(
+            _viewport.Camera.CenterWorld,
+            _viewport.Camera.Zoom,
+            _viewport.Metrics,
+            _source.Descriptor.Pyramid);
+        _submissionRevision = nextRevision;
+        _placements = placements;
+        _currentHandle = _coordinator.SubmitSnapshot(
+            placements.Select(static placement => new TileSnapshotItem(placement, 0)),
+            _style);
+        StartReadyMonitorLocked(_currentHandle, _generation, _submissionRevision);
+    }
+
+    private bool HasCoverageInputsLocked() =>
+        _running && _source is not null && _style is not null;
+
+    private static long CheckedNext(long value) =>
+        value == long.MaxValue
+            ? throw new OverflowException("MapSession counter reached Int64.MaxValue.")
+            : value + 1;
+
+    private void EnsureRuntimeOwnerLocked()
+    {
+        if (_runtimeOwner is not null || _runtimeBinding is null) return;
+        _runtimeOwner = new RuntimeOwner(
+            _runtimeBinding,
+            _renderer,
+            RaiseInvalidatedForOwner,
+            _generation,
+            _runtimeFactory);
+    }
+
+    private void StopCoordinatorLocked()
+    {
+        var coordinator = _coordinator;
+        _coordinator = null;
+        if (coordinator is null) return;
+        var task = coordinator.DisposeAsync().AsTask();
+        _shutdowns.Add(task);
+        _runtimeOwner?.TrackShutdown(task);
+    }
+
+    private void RetireRuntimeOwnerLocked()
+    {
+        var owner = _runtimeOwner;
+        _runtimeOwner = null;
+        if (owner is null) return;
+        owner.Retire();
+        _shutdowns.Add(owner.Completion);
+    }
+
+    private void StartReadyMonitorLocked(
+        TileSnapshotHandle<SkiaPreparedTile> handle,
+        long generation,
+        long submissionRevision)
+    {
+        CancelReadyMonitorLocked();
+        var cancellation = new CancellationTokenSource();
+        _readyMonitorCancellation = cancellation;
+        var placements = _placements.ToArray();
+        var cancellationDisposeCompletion = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var monitor = Task.Run(async () =>
+        {
+            try
+            {
+                foreach (var placement in placements.GroupBy(static item => item.Tile).Select(static group => group.Key))
+                {
+                    var outcome = await handle.WaitForOutcomeAsync(placement, cancellation.Token).ConfigureAwait(false);
+                    if (outcome.Kind == TileLoadOutcomeKind.Ready)
+                    {
+                        var beforeCapture = ReadyMonitorBeforeCaptureForTesting;
+                        beforeCapture?.Invoke();
+
+                        EventHandler<MapFrameInvalidatedEventArgs>? handlers;
+                        MapFrameInvalidatedEventArgs? args;
+                        lock (_gate)
+                        {
+                            if (!_disposed && _running
+                                && _generation == generation
+                                && ReferenceEquals(_currentHandle, handle)
+                                && _submissionRevision == submissionRevision)
+                            {
+                                handlers = FrameInvalidated;
+                                args = new MapFrameInvalidatedEventArgs(
+                                    generation,
+                                    submissionRevision);
+                            }
+                            else
+                            {
+                                handlers = null;
+                                args = null;
+                            }
+                        }
+
+                        if (args is not null) DeliverInvalidation(handlers, args);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            catch (ObjectDisposedException) { }
+            finally
+            {
+                try
+                {
+                    Interlocked.Increment(ref _readyMonitorCancellationDisposeCount);
+                    cancellation.Dispose();
+                }
+                finally
+                {
+                    cancellationDisposeCompletion.TrySetResult();
+                }
+            }
+        });
+        _readyMonitor = monitor;
+        _shutdowns.Add(monitor);
+        _shutdowns.Add(cancellationDisposeCompletion.Task);
+    }
+
+    private void CancelReadyMonitorLocked()
+    {
+        var cancellation = _readyMonitorCancellation;
+        _readyMonitorCancellation = null;
+        _readyMonitor = null;
+        if (cancellation is null) return;
+
+        Interlocked.Increment(ref _readyMonitorCancellationCount);
+        _ = Task.Run(() =>
+        {
+            try { cancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+        });
+    }
+
+    private void RaiseInvalidated(long revision)
+    {
+        EventHandler<MapFrameInvalidatedEventArgs>? handlers;
+        long generation;
+        lock (_gate)
+        {
+            if (_disposed || !_running) return;
+            generation = _generation;
+            handlers = FrameInvalidated;
+        }
+
+        if (handlers is null) return;
+        var args = new MapFrameInvalidatedEventArgs(generation, revision);
+        foreach (EventHandler<MapFrameInvalidatedEventArgs> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, args); }
+            catch (Exception exception) when (!IsProcessFatal(exception)) { System.Diagnostics.Debug.WriteLine(exception); }
+        }
+    }
+
+    private void RaiseInvalidatedForOwner(RuntimeOwner owner)
+    {
+        EventHandler<MapFrameInvalidatedEventArgs>? handlers;
+        MapFrameInvalidatedEventArgs args;
+        lock (_gate)
+        {
+            if (_disposed || !_running
+                || !ReferenceEquals(_runtimeOwner, owner)
+                || _generation != owner.Generation)
+            {
+                return;
+            }
+
+            handlers = FrameInvalidated;
+            args = new MapFrameInvalidatedEventArgs(_generation, _submissionRevision);
+        }
+
+        DeliverInvalidation(handlers, args);
+    }
+
+    private void DeliverInvalidation(
+        EventHandler<MapFrameInvalidatedEventArgs>? handlers,
+        MapFrameInvalidatedEventArgs args)
+    {
+        if (handlers is null) return;
+        foreach (EventHandler<MapFrameInvalidatedEventArgs> handler in handlers.GetInvocationList())
+        {
+            try { handler(this, args); }
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                System.Diagnostics.Debug.WriteLine(exception);
+            }
+        }
+    }
+
+    private void ThrowIfDisposedLocked()
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(MapSession));
+    }
+
+    private static bool IsProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException or StackOverflowException or AccessViolationException;
+
+    private sealed record BuildCapture(
+        long Generation,
+        long SubmissionRevision,
+        ViewportSnapshot Viewport,
+        IReadOnlyList<TilePlacement> Placements,
+        TileSnapshotHandle<SkiaPreparedTile> Handle,
+        TileLoadCoordinator<SkiaPreparedTile> Coordinator,
+        RuntimeOwner? RuntimeOwner,
+        FrameBuildPermit? Permit);
+
+    private sealed class RuntimeOwner
+    {
+        private readonly object _gate = new();
+        private readonly HashSet<Task> _shutdowns = [];
+        private readonly TaskCompletionSource _completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private bool _retired;
+
+        internal RuntimeOwner(
+            StyleRuntimeBinding binding,
+            SkiaTileRenderer renderer,
+            Action<RuntimeOwner> invalidate,
+            long generation,
+            Func<StyleRuntimeBinding, Action, object>? runtimeFactory)
+        {
+            Generation = generation;
+            Runtime = CreateRuntime(binding, () => invalidate(this), runtimeFactory);
+            Preparer = new SkiaSymbolTilePreparer(renderer, Runtime);
+            Pass = new SkiaLabelFramePass(Runtime, renderer);
+            _ = Runtime.ExternalRetirementCompletion.ContinueWith(
+                static (_, state) => ((RuntimeOwner)state!).TryComplete(),
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        internal SymbolPreparationRuntime Runtime { get; }
+        internal SkiaSymbolTilePreparer Preparer { get; }
+        internal SkiaLabelFramePass Pass { get; }
+        internal long Generation { get; }
+        internal Task Completion => _completion.Task;
+
+        private static SymbolPreparationRuntime CreateRuntime(
+            StyleRuntimeBinding binding,
+            Action invalidate,
+            Func<StyleRuntimeBinding, Action, object>? factory)
+        {
+            if (factory is not null
+                && factory(binding, invalidate) is SymbolPreparationRuntime custom)
+            {
+                return custom;
+            }
+
+            return new SymbolPreparationRuntime(
+                binding.Context,
+                binding.AssetResolver,
+                GlyphBitmapLayout.Create(binding.GlyphPaddingX, binding.GlyphPaddingY),
+                invalidate,
+                binding.DiagnosticSink);
+        }
+
+        internal void TrackShutdown(Task task)
+        {
+            lock (_gate) _shutdowns.Add(task);
+            _ = task.ContinueWith(
+                static (_, state) => ((RuntimeOwner)state!).TryComplete(),
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        internal void Retire()
+        {
+            lock (_gate)
+            {
+                if (_retired) return;
+                _retired = true;
+            }
+
+            Runtime.RequestExternalRetirement();
+            TryComplete();
+        }
+
+        private void TryComplete()
+        {
+            bool done;
+            lock (_gate)
+            {
+                _shutdowns.RemoveWhere(static task => task.IsCompleted);
+                done = _retired && _shutdowns.Count == 0 && Runtime.ExternalRetirementCompletion.IsCompleted;
+            }
+
+            if (done) _completion.TrySetResult();
+        }
+    }
+}
+
+public sealed class MapFrameInvalidatedEventArgs : EventArgs
+{
+    public MapFrameInvalidatedEventArgs(long generation, long submissionRevision)
+    {
+        Generation = generation;
+        SubmissionRevision = submissionRevision;
+    }
+
+    public long Generation { get; }
+    public long SubmissionRevision { get; }
+}

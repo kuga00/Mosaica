@@ -2,8 +2,39 @@ using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.CompilerServices;
 using Mosaica.Core;
+using Mosaica.Core.Sources;
 
 namespace Mosaica.Rendering;
+
+/// <summary>
+/// Internal bridge used by UI adapters to observe a hosting-owned session
+/// without exposing the hosting implementation or its coordinator ownership.
+/// The bridge deliberately transports coordinator/runtime values as objects;
+/// concrete hosts may inspect them only through their existing friend-bound
+/// backend types.
+/// </summary>
+internal interface IMapSessionDiagnosticsBridge
+{
+    object? CurrentHandleObject { get; }
+    object? CoordinatorObject { get; }
+    object? RuntimeObject { get; }
+    void SetSource(IMvtTileSource? source, bool refresh);
+    IReadOnlyList<TilePlacement> Placements { get; }
+    bool IsRunning { get; }
+    bool IsDisposed { get; }
+    long Generation { get; }
+    long SubmissionRevision { get; }
+    IReadOnlyList<Task> ShutdownTasks { get; }
+    void SetCoordinatorOptions(TileLoadCoordinatorOptions? options);
+    void SetRuntimeFactory(Func<StyleRuntimeBinding, Action, object>? factory);
+    void SetFrameObserver(Action<IReadOnlyList<MapSessionFrameObservation>>? observer);
+}
+
+/// <summary>Backend-neutral frame observation for a UI diagnostic reducer.</summary>
+internal readonly record struct MapSessionFrameObservation(
+    TilePlacement Placement,
+    TileLoadOutcome Outcome,
+    bool Included);
 
 /// <summary>One canonical tile lease and one visible world-copy placement.</summary>
 public readonly record struct LabelFrameItem<TPrepared>
@@ -299,6 +330,40 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         ViewportSnapshot viewport,
         CancellationToken cancellationToken)
     {
+        if (!_candidatePlanner.Runtime.TryAcquireFrameBuildPermit(out var permit) || permit is null)
+        {
+            throw new ObjectDisposedException(nameof(SymbolPreparationRuntime));
+        }
+
+        using (permit)
+        using (_candidatePlanner.Runtime.EnterFrameBuildPermit(permit))
+        {
+            return PrepareFrameCore(items, viewport, cancellationToken, permit);
+        }
+    }
+
+    internal ResolvedLabelFramePlan<TPrepared> PrepareFrame(
+        IReadOnlyList<LabelFrameItem<TPrepared>> items,
+        ViewportSnapshot viewport,
+        FrameBuildPermit permit,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(permit);
+        if (!_candidatePlanner.Runtime.ValidateFrameBuildPermit(permit))
+        {
+            throw new ObjectDisposedException(nameof(FrameBuildPermit));
+        }
+
+        using var scope = _candidatePlanner.Runtime.EnterFrameBuildPermit(permit);
+        return PrepareFrameCore(items, viewport, cancellationToken, permit);
+    }
+
+    private ResolvedLabelFramePlan<TPrepared> PrepareFrameCore(
+        IReadOnlyList<LabelFrameItem<TPrepared>> items,
+        ViewportSnapshot viewport,
+        CancellationToken cancellationToken,
+        FrameBuildPermit? permit)
+    {
         ArgumentNullException.ThrowIfNull(items);
         ArgumentNullException.ThrowIfNull(viewport);
 
@@ -387,7 +452,9 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             _testHooks?.BeforeCandidatePlanner?.Invoke();
             cancellationToken.ThrowIfCancellationRequested();
             var frame = _testHooks?.CandidateFrameFactory?.Invoke(visible, viewport)
-                ?? _candidatePlanner.PrepareFrame(visible, viewport);
+                ?? (permit is null
+                    ? _candidatePlanner.PrepareFrame(visible, viewport)
+                    : _candidatePlanner.PrepareFrame(visible, viewport, permit));
 
             cancellationToken.ThrowIfCancellationRequested();
             _testHooks?.BeforeResolver?.Invoke();

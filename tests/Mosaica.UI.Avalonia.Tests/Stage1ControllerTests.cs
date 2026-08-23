@@ -15,7 +15,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class Stage1ControllerTests
 {
     [Fact]
-    public async Task ResizeChangesCoverageButDpiOnlyKeepsCoverageAndCamera()
+    public async Task ResizeAndDpiChangesAdvanceSubmissionButKeepCoverageAndCamera()
     {
         var initialViewport = new ViewportSnapshot(
             new CameraState(WebMercator.Project(new LngLat(0, 0)), 1, 0, Insets.Zero),
@@ -43,8 +43,12 @@ public sealed class Stage1ControllerTests
 
         Assert.Equal(initialCamera, controller.Viewport.Camera);
         Assert.Equal(logicalPlacements, controller.Placements.Count);
-        Assert.Equal(logicalResizeSubmits, controller.SubmitCount);
+        Assert.Equal(logicalResizeSubmits + 1, controller.SubmitCount);
         Assert.Equal(2, controller.Viewport.Metrics.DeviceScale);
+
+        var stableSubmitCount = controller.SubmitCount;
+        controller.SetViewportMetrics(new ViewportMetrics(new SizeD(2048, 256), 2));
+        Assert.Equal(stableSubmitCount, controller.SubmitCount);
 
         await controller.DisposeAsync();
     }
@@ -323,6 +327,38 @@ public sealed class Stage1ControllerTests
     }
 
     [Fact]
+    public async Task DelayedReadyNotificationRejectsOldHandleWithinSameEpoch()
+    {
+        var controller = new MapController(TestViewport());
+        var source = new FakeSource();
+        var style = CreateStyle();
+        controller.SetSource(source);
+        controller.SetStyle(style);
+        controller.Attach();
+
+        var oldHandle = controller.CurrentHandle;
+        Assert.NotNull(oldHandle);
+        var epoch = controller.Epoch;
+        var delayed = new MapController.ReadyNotification(epoch, oldHandle!, source, style);
+
+        controller.SetCamera(new CameraState(
+            WebMercator.Project(new LngLat(11, 0)),
+            controller.Viewport.Camera.Zoom,
+            controller.Viewport.Camera.BearingDegrees,
+            controller.Viewport.Camera.PaddingLogical));
+
+        var currentHandle = controller.CurrentHandle;
+        Assert.NotNull(currentHandle);
+        Assert.NotSame(oldHandle, currentHandle);
+        Assert.Equal(epoch, controller.Epoch);
+        Assert.False(controller.IsCurrentReadyNotification(delayed));
+        Assert.True(controller.IsCurrentReadyNotification(
+            new MapController.ReadyNotification(epoch, currentHandle, source, style)));
+
+        await controller.DisposeAsync();
+    }
+
+    [Fact]
     public async Task ReadyMonitorsDoNotAccumulateAcrossRapidCoverageUpdates()
     {
         var options = ReadyTestOptions();
@@ -403,6 +439,72 @@ public sealed class Stage1ControllerTests
         // The old coordinator is now disposing, but the immutable operation
         // still owns its lease until its own disposal.
         plan.Operation.Dispose();
+        await controller.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task ProductionMapFramePlanUsesHostingFrameOwner()
+    {
+        var options = new TileLoadCoordinatorOptions(
+            maxConcurrentFetches: 1,
+            maxConcurrentDecodePrepares: 1,
+            workerCount: 1)
+        {
+            Decoder = static _ => new DecodedVectorTile([]),
+        };
+        var controller = new MapController(TestViewport(), renderer: null, options);
+        var source = new FakeSource(returnData: true);
+        controller.SetSource(source);
+        controller.SetStyle(CreateStyle());
+        controller.Attach();
+        var handle = controller.CurrentHandle;
+        Assert.NotNull(handle);
+        var tile = controller.Placements[0].Tile;
+        Assert.Equal(TileLoadOutcomeKind.Ready,
+            (await handle!.WaitForOutcomeAsync(tile)).Kind);
+
+        var plan = controller.TryCreateMapFramePlan();
+        Assert.NotNull(plan);
+        Assert.True(plan!.Operation.UsesHostingMapFrameForTesting);
+        plan.Operation.Dispose();
+        plan.DisposeLeases();
+        await controller.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task HostingMapFrameOperationDisposesCapturedFrame()
+    {
+        var options = new TileLoadCoordinatorOptions(
+            maxConcurrentFetches: 1,
+            maxConcurrentDecodePrepares: 1,
+            workerCount: 1)
+        {
+            Decoder = static _ => new DecodedVectorTile([]),
+        };
+        var controller = new MapController(TestViewport(), renderer: null, options);
+        var source = new FakeSource(returnData: true);
+        controller.SetSource(source);
+        controller.SetStyle(CreateStyle());
+        controller.Attach();
+        var handle = controller.CurrentHandle;
+        Assert.NotNull(handle);
+        Assert.Equal(TileLoadOutcomeKind.Ready,
+            (await handle!.WaitForOutcomeAsync(controller.Placements[0].Tile)).Kind);
+
+        var plan = controller.TryCreateMapFramePlan();
+        Assert.NotNull(plan);
+        Assert.True(plan!.Operation.UsesHostingMapFrameForTesting);
+        var mapFrameField = typeof(FrameDrawOperation).GetField(
+            "_mapFrame",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var mapFrame = mapFrameField!.GetValue(plan.Operation);
+        Assert.NotNull(mapFrame);
+        var disposedField = mapFrame!.GetType().GetField(
+            "_disposed",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        plan.Operation.Dispose();
+        Assert.Equal(1, (int)disposedField!.GetValue(mapFrame)!);
+        plan.DisposeLeases();
         await controller.DisposeAsync();
     }
 
@@ -504,6 +606,9 @@ public sealed class Stage1ControllerTests
         Assert.NotNull(plan);
         Assert.Equal(1, acquireCount);
         Assert.Equal(2, plan.Operation.ItemsForTesting.Count);
+        Assert.Equal(
+            new[] { -1, 1 },
+            plan.Operation.ItemsForTesting.Select(static item => item.Placement.Wrap));
         Assert.Single(plan.Operation.LeasesForTesting);
         plan.Operation.Dispose();
         plan.DisposeLeases();

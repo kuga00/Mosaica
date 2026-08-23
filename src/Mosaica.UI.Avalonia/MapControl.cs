@@ -276,7 +276,7 @@ public sealed class MapControl : Control
         // and desktop composition paths.
         context.FillRectangle(Brushes.Transparent, new Rect(Bounds.Size));
 
-        var plan = _controller.TryCreateFramePlan();
+        var plan = _controller.TryCreateMapFramePlan();
         if (plan is null)
         {
             return;

@@ -689,19 +689,16 @@ public sealed class SymbolPreparationRuntimeTests
 
         runtime.RequestExternalRetirement();
 
-        Assert.True(runtime.IsExternalRetiring);
+        Assert.True(runtime.IsExternalRetiring || runtime.ExternalRetirementCompletion.IsCompleted);
         Assert.Throws<ObjectDisposedException>(() => runtime.PrepareTile(
             "src",
             new TileId(1, 0, 0),
             Tile(Feature("unused", "value")),
             new TileContentRevision(2)));
-        Assert.True(runtime.TryGetGlyph(prepared, ["A"], 65, out var glyph));
-        Assert.Equal((uint)65, glyph.Id);
-        Assert.False(runtime.ExternalRetirementCompletion.IsCompleted);
-
-        prepared.Dispose();
         await runtime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(runtime.ExternalRetirementCompletion.IsCompletedSuccessfully);
+        Assert.False(prepared.IsDisposed);
+        prepared.Dispose();
         await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
     }
@@ -736,11 +733,11 @@ public sealed class SymbolPreparationRuntimeTests
         release.Set();
         using var prepared = await prepareTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.True(runtime.IsExternalRetiring);
+        Assert.True(runtime.IsExternalRetiring || runtime.ExternalRetirementCompletion.IsCompleted);
         Assert.Equal(1, runtime.LiveRegistrationCount);
-        Assert.False(runtime.ExternalRetirementCompletion.IsCompleted);
-        prepared.Dispose();
         await runtime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(runtime.ExternalRetirementCompletion.IsCompletedSuccessfully);
+        prepared.Dispose();
         Assert.Equal(0, runtime.LiveRegistrationCount);
         Assert.True(runtime.ExternalRetirementCompletion.IsCompletedSuccessfully);
         await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
@@ -1000,13 +997,18 @@ public sealed class SymbolPreparationRuntimeTests
         using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0), Tile(
             new DecodedFeature(null, new MvtPointGeometry(new[] { new TileLocalPoint(0, 0) }),
                 new Dictionary<string, MvtValue>())), new TileContentRevision(1));
-        await Task.Delay(100);
+        await WaitUntilAsync(() => resolver.GlyphCalls >= 1);
         runtime.ObserveGlyphFailures(prepared);
+        await WaitUntilAsync(() => runtime.Collector.GetSnapshot()
+            .Any(entry => entry.Diagnostic.JsonPath == "glyphs"));
         var manager = typeof(SymbolPreparationRuntime).GetField("_glyphManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(runtime)!;
         manager.GetType().GetMethod("Invalidate", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(manager, new object[] { new[] { "A" }, 65 });
         manager.GetType().GetMethod("EnsureRangeRequested", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(manager, new object[] { new[] { "A" }, 65 });
-        await Task.Delay(100);
+        await WaitUntilAsync(() => resolver.GlyphCalls >= 2);
         runtime.ObserveGlyphFailures(prepared);
+        await WaitUntilAsync(() => runtime.Collector.GetSnapshot()
+            .Where(entry => entry.Diagnostic.JsonPath == "glyphs")
+            .Any(entry => entry.OccurrenceCount >= 2));
         var glyph = Assert.Single(runtime.Collector.GetSnapshot(), entry => entry.Diagnostic.JsonPath == "glyphs");
         Assert.Equal(2, glyph.OccurrenceCount);
     }

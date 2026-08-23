@@ -22,6 +22,37 @@ internal sealed class SymbolPreparationRuntimeTestHooks
     internal Func<SpritePixelRatio, SpriteFailureSnapshot?>? TryGetSpriteFailure { get; init; }
 }
 
+/// <summary>
+/// Runtime-owned admission token for one synchronous frame build.  The token
+/// is intentionally internal: hosts must obtain it from the runtime and pass
+/// it through the concrete planner; it is never part of the public planner
+/// contract.
+/// </summary>
+internal sealed class FrameBuildPermit : IDisposable
+{
+    private int _disposed;
+
+    internal FrameBuildPermit(SymbolPreparationRuntime owner, long id, int ownerThreadId)
+    {
+        Owner = owner;
+        Id = id;
+        OwnerThreadId = ownerThreadId;
+    }
+
+    internal SymbolPreparationRuntime Owner { get; }
+    internal long Id { get; }
+    internal int OwnerThreadId { get; }
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            Owner.ReleaseFrameBuildPermit(this);
+        }
+    }
+}
+
 /// <summary>Runtime owner for viewport-independent symbol preparation.</summary>
 internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 {
@@ -47,7 +78,13 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private RuntimeState _state = RuntimeState.Active;
     private int _activeOperations;
     private bool _managerDisposeStarted;
+    private bool _forceReleaseAfterExternal;
     private int _retryTileCursor;
+    private long _nextFramePermitId;
+    private readonly HashSet<long> _activeFramePermits = [];
+    private readonly AsyncLocal<FrameBuildPermit?> _framePermitScope = new();
+    private long _framePermitGateAcquires;
+    private long _framePermitGateReleases;
 
     internal SymbolPreparationRuntime(
         StyleDocumentContext context,
@@ -116,6 +153,123 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         get
         {
             lock (_gate) return _live.Count;
+        }
+    }
+
+    internal bool TryAcquireFrameBuildPermit(out FrameBuildPermit? permit)
+    {
+        lock (_gate)
+        {
+            if (_state is not RuntimeState.Active)
+            {
+                permit = null;
+                return false;
+            }
+
+            var id = checked(++_nextFramePermitId);
+            permit = new FrameBuildPermit(this, id, Environment.CurrentManagedThreadId);
+            _activeFramePermits.Add(id);
+            _activeOperations++;
+            _framePermitGateAcquires++;
+            return true;
+        }
+    }
+
+    internal long FramePermitGateAcquireCount => Interlocked.Read(ref _framePermitGateAcquires);
+    internal long FramePermitGateReleaseCount => Interlocked.Read(ref _framePermitGateReleases);
+    internal int ActiveFramePermitCount
+    {
+        get { lock (_gate) return _activeFramePermits.Count; }
+    }
+
+    internal IDisposable EnterFrameBuildPermit(FrameBuildPermit permit)
+    {
+        ArgumentNullException.ThrowIfNull(permit);
+        ValidateFrameBuildPermit(permit);
+        var previous = _framePermitScope.Value;
+        _framePermitScope.Value = permit;
+        return new PermitScope(this, previous);
+    }
+
+    internal bool ValidateFrameBuildPermit(FrameBuildPermit permit)
+    {
+        ArgumentNullException.ThrowIfNull(permit);
+        if (permit.Owner != this
+            || permit.IsDisposed
+            || permit.OwnerThreadId != Environment.CurrentManagedThreadId)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            var stateAllows = _state is RuntimeState.Active
+                or RuntimeState.ExternalRetiring
+                or RuntimeState.Disposing;
+            return stateAllows && _activeFramePermits.Contains(permit.Id);
+        }
+    }
+
+    private bool HasCurrentFramePermitLocked()
+    {
+        var permit = _framePermitScope.Value;
+        return permit is not null
+            && !permit.IsDisposed
+            && permit.Owner == this
+            && permit.OwnerThreadId == Environment.CurrentManagedThreadId
+            && _activeFramePermits.Contains(permit.Id);
+    }
+
+    internal void ReleaseFrameBuildPermit(FrameBuildPermit permit)
+    {
+        var start = false;
+        lock (_gate)
+        {
+            if (!_activeFramePermits.Remove(permit.Id))
+            {
+                return;
+            }
+
+            _activeOperations--;
+            _framePermitGateReleases++;
+            if (_activeOperations == 0
+                && (_state is RuntimeState.ExternalRetiring or RuntimeState.Disposing)
+                && !_managerDisposeStarted)
+            {
+                _managerDisposeStarted = true;
+                start = true;
+            }
+        }
+
+        if (!start) return;
+        if (IsExternalRetiring)
+        {
+            StartExternalManagerDispose();
+        }
+        else
+        {
+            StartManagerDispose();
+        }
+    }
+
+    private sealed class PermitScope : IDisposable
+    {
+        private readonly SymbolPreparationRuntime _owner;
+        private readonly FrameBuildPermit? _previous;
+        private int _disposed;
+
+        internal PermitScope(SymbolPreparationRuntime owner, FrameBuildPermit? previous)
+        {
+            _owner = owner;
+            _previous = previous;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _owner._framePermitScope.Value = _previous;
+            }
         }
     }
 
@@ -557,14 +711,42 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal void RequestDispose()
     {
         var start = false;
+        PreparedSymbolTileData[]? forceRelease = null;
         lock (_gate)
         {
-            if (_state is RuntimeState.Disposing or RuntimeState.Disposed) return;
-            _state = RuntimeState.Disposing;
-            if (_activeOperations == 0 && !_managerDisposeStarted)
+            if (_state == RuntimeState.Disposed)
             {
-                _managerDisposeStarted = true;
-                start = true;
+                if (_live.Count > 0)
+                {
+                    forceRelease = _live.ToArray();
+                    _live.Clear();
+                }
+            }
+            else if (_state == RuntimeState.Disposing)
+            {
+                return;
+            }
+            else
+            {
+                if (_state == RuntimeState.ExternalRetiring)
+                {
+                    _forceReleaseAfterExternal = true;
+                }
+                _state = RuntimeState.Disposing;
+                if (_activeOperations == 0 && !_managerDisposeStarted)
+                {
+                    _managerDisposeStarted = true;
+                    start = true;
+                }
+            }
+        }
+
+        if (forceRelease is not null)
+        {
+            foreach (var prepared in forceRelease)
+            {
+                try { prepared.Dispose(); }
+                catch (Exception exception) when (!IsProcessFatal(exception)) { }
             }
         }
 
@@ -587,7 +769,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             }
 
             _state = RuntimeState.ExternalRetiring;
-            if (_activeOperations == 0 && _live.Count == 0 && !_managerDisposeStarted)
+            if (_activeOperations == 0 && !_managerDisposeStarted)
             {
                 _managerDisposeStarted = true;
                 start = true;
@@ -855,7 +1037,13 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         lock (_gate)
         {
-            if (_state is RuntimeState.Disposing or RuntimeState.Disposed) return false;
+            if (_state == RuntimeState.Disposed) return false;
+            if ((_state is RuntimeState.ExternalRetiring or RuntimeState.Disposing)
+                && !HasCurrentFramePermitLocked())
+            {
+                return false;
+            }
+
             _activeOperations++;
             return true;
         }
@@ -865,7 +1053,13 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         lock (_gate)
         {
-            if (_state != RuntimeState.Active) return false;
+            if (_state != RuntimeState.Active
+                && !((_state is RuntimeState.ExternalRetiring or RuntimeState.Disposing)
+                    && HasCurrentFramePermitLocked()))
+            {
+                return false;
+            }
+
             _activeOperations++;
             return true;
         }
@@ -873,12 +1067,18 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
     private bool IsOperational()
     {
-        lock (_gate) return _state is RuntimeState.Active or RuntimeState.ExternalRetiring;
+        lock (_gate)
+        {
+            return _state is RuntimeState.Active or RuntimeState.ExternalRetiring
+                || (_state == RuntimeState.Disposing && HasCurrentFramePermitLocked());
+        }
     }
 
     private bool IsActive()
     {
-        lock (_gate) return _state == RuntimeState.Active;
+        lock (_gate) return _state == RuntimeState.Active
+            || ((_state is RuntimeState.ExternalRetiring or RuntimeState.Disposing)
+                && HasCurrentFramePermitLocked());
     }
 
     private static bool IsProcessFatal(Exception exception) =>
@@ -902,7 +1102,6 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             }
             else if (_state == RuntimeState.ExternalRetiring
                 && _activeOperations == 0
-                && _live.Count == 0
                 && !_managerDisposeStarted)
             {
                 _managerDisposeStarted = true;
@@ -985,9 +1184,25 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
         finally
         {
+            PreparedSymbolTileData[]? retired = null;
             lock (_gate)
             {
+                if (_forceReleaseAfterExternal && _live.Count > 0)
+                {
+                    retired = _live.ToArray();
+                    _live.Clear();
+                }
+
                 _state = RuntimeState.Disposed;
+            }
+
+            if (retired is not null)
+            {
+                foreach (var prepared in retired)
+                {
+                    try { prepared.Dispose(); }
+                    catch (Exception exception) when (!IsProcessFatal(exception)) { failures.Add(exception); }
+                }
             }
 
             // External retirement is a complete terminal disposal of the
@@ -1029,7 +1244,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 start = true;
             }
             else if (_state == RuntimeState.ExternalRetiring && _activeOperations == 0
-                && _live.Count == 0 && !_managerDisposeStarted)
+                && !_managerDisposeStarted)
             {
                 _managerDisposeStarted = true;
                 start = true;

@@ -6,6 +6,7 @@ using Avalonia.Rendering;
 using Avalonia.Rendering.SceneGraph;
 using Avalonia.Skia;
 using Mosaica.Core;
+using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using SkiaSharp;
@@ -30,6 +31,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly LabelFrameItem<SkiaPreparedTile>[]? _labelItems;
     private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
     private readonly SkiaTileRenderer _renderer;
+    private readonly MapFrame? _mapFrame;
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
     private bool _disposed;
@@ -93,12 +95,37 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             viewport.Metrics.LogicalSize.Height);
     }
 
+    /// <summary>
+    /// Hosting-backed adapter path.  The frame is already fully resolved;
+    /// Avalonia only borrows its canvas and delegates rendering.
+    /// </summary>
+    internal FrameDrawOperation(MapFrame frame)
+    {
+        _mapFrame = frame ?? throw new ArgumentNullException(nameof(frame));
+        _viewport = frame.Viewport;
+        _items = Array.Empty<FrameDrawItem>();
+        _labelPass = null;
+        _labelItems = null;
+        _leases = Array.Empty<PreparedTileLease<SkiaPreparedTile>>();
+        _renderer = new SkiaTileRenderer();
+        _backingSize = new SizeD(
+            Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Width),
+            Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Height));
+        _viewportOriginPhysical = new PhysicalPoint(0, 0);
+        Bounds = new Rect(
+            0,
+            0,
+            frame.Viewport.Metrics.LogicalSize.Width,
+            frame.Viewport.Metrics.LogicalSize.Height);
+    }
+
     public Rect Bounds { get; }
 
     internal IReadOnlyList<FrameDrawItem> ItemsForTesting => _items;
     internal AvaloniaLabelFramePass? LabelPassForTesting => _labelPass;
     internal IReadOnlyList<LabelFrameItem<SkiaPreparedTile>>? LabelItemsForTesting => _labelItems;
     internal IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> LeasesForTesting => _leases;
+    internal bool UsesHostingMapFrameForTesting => _mapFrame is not null;
 
     internal static Action<string>? RenderStageObserverForTesting { get; set; }
     internal static Action<FrameDrawOperation>? RenderOperationObserverForTesting { get; set; }
@@ -106,6 +133,15 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     internal static Action<string>? CleanupDiagnosticObserverForTesting { get; set; }
     internal static Action<IReadOnlyList<PreparedTileLease<SkiaPreparedTile>>>?
         RenderLeaseStateObserverForTesting { get; set; }
+
+    internal static bool TestingHooksActive =>
+        RenderStageObserverForTesting is not null
+        || RenderOperationObserverForTesting is not null
+        || RenderFailureObserverForTesting is not null
+        || CleanupDiagnosticObserverForTesting is not null
+        || RenderLeaseStateObserverForTesting is not null
+        || FeatureLookupForTesting is not null
+        || CanvasMatrixForTesting is not null;
 
     private static Func<
         global::Avalonia.Media.ImmediateDrawingContext,
@@ -145,6 +181,39 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             : featureLookup(context);
         if (feature is null)
         {
+            return;
+        }
+
+        if (_mapFrame is not null)
+        {
+            IDisposable? mapApiLeaseForCleanup = null;
+            SkiaRenderSurface? mapSurfaceForCleanup = null;
+            ExceptionDispatchInfo? mapPrimary = null;
+            try
+            {
+                var apiLease = feature.Lease();
+                mapApiLeaseForCleanup = apiLease;
+                var surface = SkiaRenderSurface.Borrow(
+                    apiLease.SkCanvas,
+                    _backingSize,
+                    _viewportOriginPhysical,
+                    canvasHasDeviceScale: true);
+                mapSurfaceForCleanup = surface;
+                _mapFrame.Render(surface);
+            }
+            catch (Exception exception)
+            {
+                mapPrimary = ExceptionDispatchInfo.Capture(exception);
+            }
+            finally
+            {
+                try { mapSurfaceForCleanup?.Dispose(); }
+                catch (Exception exception) { mapPrimary ??= ExceptionDispatchInfo.Capture(exception); }
+                try { mapApiLeaseForCleanup?.Dispose(); }
+                catch (Exception exception) { mapPrimary ??= ExceptionDispatchInfo.Capture(exception); }
+            }
+
+            mapPrimary?.Throw();
             return;
         }
 
@@ -379,6 +448,14 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             }
 
             _disposed = true;
+            try
+            {
+                _mapFrame?.Dispose();
+            }
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                ReportCleanupFailureNoThrow("MapFrame disposal failed", exception);
+            }
             ExceptionDispatchInfo? fatal = null;
             foreach (var lease in _leases)
             {
@@ -594,6 +671,60 @@ internal sealed class AvaloniaLabelFramePass
                 new PointLabelCandidatePlanner(runtime),
                 static tile => tile.IsDisposed ? null : tile.PreparedSymbols),
             renderer);
+    }
+}
+
+/// <summary>
+/// Compatibility-only rendering seam for deterministic Avalonia tests.  The
+/// controller delegates this obsolete plan builder to keep production
+/// ownership in <see cref="MapSession"/> while the old operation tests retain
+/// their injected failure points.
+/// </summary>
+internal sealed class MapControllerFrameAdapter
+{
+    private readonly SkiaTileRenderer _renderer;
+
+    internal MapControllerFrameAdapter(SkiaTileRenderer renderer) =>
+        _renderer = renderer ?? throw new ArgumentNullException(nameof(renderer));
+
+    internal SymbolPreparationRuntime? Runtime { get; private set; }
+    internal AvaloniaLabelFramePass? LabelPass { get; private set; }
+
+    internal Task? RuntimeOwnerCompletion => Runtime?.ExternalRetirementCompletion;
+
+    internal void SetRuntime(
+        SymbolPreparationRuntime? runtime,
+        Func<SymbolPreparationRuntime, AvaloniaLabelFramePass>? labelFactory)
+    {
+        Runtime = runtime;
+        LabelPass = runtime is null
+            ? null
+            : labelFactory?.Invoke(runtime) ?? AvaloniaLabelFramePass.Create(runtime, _renderer);
+    }
+
+    internal void ClearRuntime()
+    {
+        Runtime = null;
+        LabelPass = null;
+    }
+
+    internal FrameDrawPlan? BuildLegacyPlan(
+        ViewportSnapshot viewport,
+        IReadOnlyList<TilePlacement> placements,
+        Func<TileId, TileAcquireResult<SkiaPreparedTile>> tryAcquire,
+        SizeD backingSize,
+        PhysicalPoint viewportOriginPhysical,
+        FrameDrawPlanBuildHooks? hooks)
+    {
+        return FrameDrawPlanBuilder.Build(
+            viewport,
+            placements,
+            tryAcquire,
+            _renderer,
+            backingSize,
+            viewportOriginPhysical,
+            hooks,
+            LabelPass);
     }
 }
 

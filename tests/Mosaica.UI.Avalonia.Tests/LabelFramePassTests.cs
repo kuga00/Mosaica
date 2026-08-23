@@ -152,13 +152,13 @@ public sealed class LabelFramePassTests
             var firstPass = controller.LabelPassForTesting!;
 
             controller.SetSource(new Source());
-            Assert.Same(firstPass, controller.LabelPassForTesting);
+            Assert.Null(controller.LabelPassForTesting);
             controller.SetCamera(new CameraState(
                 controller.Viewport.Camera.CenterWorld,
                 1,
                 controller.Viewport.Camera.BearingDegrees,
                 controller.Viewport.Camera.PaddingLogical));
-            Assert.Same(firstPass, controller.LabelPassForTesting);
+            Assert.Null(controller.LabelPassForTesting);
 
             var secondBinding = new StyleRuntimeBinding(Context(), new NoopResolver());
             controller.SetStyleRuntimeBinding(secondBinding);
@@ -1073,12 +1073,15 @@ public sealed class LabelFramePassTests
             await WaitForReadyAsync(controller);
             var framePlan = controller.TryCreateFramePlan();
             Assert.NotNull(framePlan);
-            Assert.Same(oldPass, framePlan!.Operation.LabelPassForTesting);
+            var sourcePass = controller.LabelPassForTesting;
+            Assert.NotNull(sourcePass);
+            Assert.NotSame(oldPass, sourcePass);
+            Assert.Same(sourcePass, framePlan!.Operation.LabelPassForTesting);
 
             controller.SetStyleRuntimeBinding(new StyleRuntimeBinding(Context(), new NoopResolver()));
             Assert.NotNull(controller.LabelPassForTesting);
-            Assert.NotSame(oldPass, controller.LabelPassForTesting);
-            Assert.Same(oldPass, framePlan.Operation.LabelPassForTesting);
+            Assert.NotSame(sourcePass, controller.LabelPassForTesting);
+            Assert.Same(sourcePass, framePlan.Operation.LabelPassForTesting);
             framePlan.Operation.Dispose();
         }
         finally

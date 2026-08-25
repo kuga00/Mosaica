@@ -146,15 +146,35 @@ internal readonly record struct ResolvedLabelPlacement(
     FrameLabelCandidate Candidate,
     ScreenPoint ScreenPosition);
 
+internal readonly record struct LabelCollisionObservation(
+    string GroupId,
+    int VariantId,
+    LabelRole Role,
+    bool Placeable,
+    bool Optional,
+    bool AllowOverlap,
+    bool IgnorePlacement,
+    int OccupiedCount,
+    bool Selected,
+    FrameLabelCandidate? BlockingCandidate = null);
+
 internal sealed class LabelCollisionIndex
 {
     private readonly List<CollisionBounds> _occupied = [];
+    private readonly List<FrameLabelCandidate?>? _owners;
 
-    internal LabelCollisionIndex(IEnumerable<CollisionBounds>? initial = null)
+    internal LabelCollisionIndex(
+        IEnumerable<CollisionBounds>? initial = null,
+        bool trackOwners = false)
     {
+        _owners = trackOwners ? [] : null;
         if (initial is not null)
         {
-            _occupied.AddRange(initial);
+            foreach (var bounds in initial)
+            {
+                _occupied.Add(bounds);
+                _owners?.Add(null);
+            }
         }
     }
 
@@ -175,14 +195,42 @@ internal sealed class LabelCollisionIndex
         return true;
     }
 
-    internal void Insert(CollisionBounds bounds) => _occupied.Add(bounds);
+    internal bool TryGetFirstBlocking(
+        CollisionBounds bounds,
+        out FrameLabelCandidate? blockingCandidate)
+    {
+        blockingCandidate = null;
+        for (var index = 0; index < _occupied.Count; index++)
+        {
+            if (!_occupied[index].Intersects(bounds)) continue;
+            blockingCandidate = _owners is null || index >= _owners.Count
+                ? null
+                : _owners[index];
+            return true;
+        }
+
+        return false;
+    }
+
+    internal void Insert(CollisionBounds bounds)
+    {
+        _occupied.Add(bounds);
+        _owners?.Add(null);
+    }
+
+    internal void Insert(FrameLabelCandidate candidate)
+    {
+        _occupied.Add(candidate.CollisionBounds);
+        _owners?.Add(candidate);
+    }
 }
 
 internal static class LabelCandidateResolver
 {
     internal static IReadOnlyList<ResolvedLabelPlacement> Resolve(
         IReadOnlyList<FrameLabelCandidate> candidates,
-        LabelCollisionIndex collisionIndex)
+        LabelCollisionIndex collisionIndex,
+        Action<LabelCollisionObservation>? observer = null)
     {
         ArgumentNullException.ThrowIfNull(candidates);
         ArgumentNullException.ThrowIfNull(collisionIndex);
@@ -195,7 +243,7 @@ internal static class LabelCandidateResolver
 
         foreach (var group in groups)
         {
-            var selected = SelectVariant(group, collisionIndex);
+            var selected = SelectVariant(group, collisionIndex, observer);
             if (selected is null)
             {
                 continue;
@@ -206,7 +254,7 @@ internal static class LabelCandidateResolver
                 resolved.Add(new ResolvedLabelPlacement(candidate, candidate.ScreenAnchor));
                 if (!candidate.IgnorePlacement)
                 {
-                    collisionIndex.Insert(candidate.CollisionBounds);
+                    collisionIndex.Insert(candidate);
                 }
             }
         }
@@ -333,24 +381,40 @@ internal static class LabelCandidateResolver
 
     private static CandidateVariantSelection? SelectVariant(
         CandidateGroup group,
-        LabelCollisionIndex collisionIndex)
+        LabelCollisionIndex collisionIndex,
+        Action<LabelCollisionObservation>? observer)
     {
         var evaluations = group.Variants
-            .Select(variant => EvaluateVariant(variant, collisionIndex))
+            .Select(variant => EvaluateVariant(variant, collisionIndex, observer))
             .ToArray();
 
         var complete = evaluations.FirstOrDefault(evaluation => evaluation.IsComplete);
         if (complete is not null)
         {
+            NotifySelection(observer, complete);
             return complete;
         }
 
-        return evaluations.FirstOrDefault(evaluation => evaluation.IsValidPartial);
+        var partial = evaluations.FirstOrDefault(evaluation => evaluation.IsValidPartial);
+        if (partial is not null)
+        {
+            NotifySelection(observer, partial);
+        }
+        else
+        {
+            foreach (var evaluation in evaluations)
+            {
+                NotifySelection(observer, evaluation, rejected: true);
+            }
+        }
+
+        return partial;
     }
 
     private static CandidateVariantSelection EvaluateVariant(
         CandidateVariant variant,
-        LabelCollisionIndex collisionIndex)
+        LabelCollisionIndex collisionIndex,
+        Action<LabelCollisionObservation>? observer)
     {
         var survivors = new List<FrameLabelCandidate>(variant.Candidates.Count);
         var requiredFailure = false;
@@ -358,6 +422,22 @@ internal static class LabelCandidateResolver
         {
             var placeable = candidate.AllowOverlap
                 || collisionIndex.IsPlaceable(candidate.CollisionBounds);
+            FrameLabelCandidate? blockingCandidate = null;
+            if (!placeable)
+            {
+                collisionIndex.TryGetFirstBlocking(candidate.CollisionBounds, out blockingCandidate);
+            }
+            Notify(observer, new LabelCollisionObservation(
+                candidate.GroupId,
+                variant.VariantId,
+                candidate.Role,
+                placeable,
+                candidate.Optional,
+                candidate.AllowOverlap,
+                candidate.IgnorePlacement,
+                collisionIndex.Count,
+                false,
+                blockingCandidate));
             if (placeable)
             {
                 survivors.Add(candidate);
@@ -373,6 +453,42 @@ internal static class LabelCandidateResolver
             survivors,
             survivors.Count == variant.Candidates.Count,
             !requiredFailure && survivors.Count > 0);
+    }
+
+    private static void NotifySelection(
+        Action<LabelCollisionObservation>? observer,
+        CandidateVariantSelection selection,
+        bool rejected = false)
+    {
+        foreach (var candidate in selection.Survivors)
+        {
+            Notify(observer, new LabelCollisionObservation(
+                candidate.GroupId,
+                selection.VariantId,
+                candidate.Role,
+                Placeable: true,
+                Optional: candidate.Optional,
+                AllowOverlap: candidate.AllowOverlap,
+                IgnorePlacement: candidate.IgnorePlacement,
+                OccupiedCount: 0,
+                Selected: !rejected));
+        }
+    }
+
+    private static void Notify(
+        Action<LabelCollisionObservation>? observer,
+        LabelCollisionObservation observation)
+    {
+        if (observer is null) return;
+        try
+        {
+            observer(observation);
+        }
+        catch
+        {
+            // The observer is diagnostics only and cannot affect collision
+            // selection or the rendering result.
+        }
     }
 
     private sealed record CandidateGroup(

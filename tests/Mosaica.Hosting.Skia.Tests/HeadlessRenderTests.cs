@@ -208,6 +208,111 @@ public sealed class HeadlessRenderTests
             stage is "PrepareFrame" or "FeatureLease" or "AssetResolve" or "Decode" or "Fetch");
     }
 
+    [Theory]
+    [InlineData("BeginFrame")]
+    [InlineData("DrawTile")]
+    [InlineData("DrawLabels")]
+    public async Task A2_RenderStageFailureKeepsTheExactTerminalBoundary(string failingStage)
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        var context = StyleDocumentContext.Load(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"land\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#ff0000\"}}]}"u8,
+            new StyleBaseLocation("base"));
+        await using var session = new MapSession(Viewport());
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver(), diagnosticSink: sink));
+        session.SetSource(new DataSource());
+        session.Start();
+        try
+        {
+            var handle = session.CurrentHandleForTesting;
+            Assert.NotNull(handle);
+            foreach (var placement in session.PlacementsForTesting.DistinctBy(static item => item.Tile))
+            {
+                await handle!.WaitForOutcomeAsync(placement.Tile).AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            using var frame = session.TryAcquireFrame();
+            Assert.NotNull(frame);
+            Assert.True(frame!.HasResolvedLabelPlanForTesting);
+            var previous = MapFrame.RenderStageObserverForTesting;
+            MapFrame.RenderStageObserverForTesting = stage =>
+            {
+                if (stage == failingStage)
+                {
+                    throw new InvalidOperationException(failingStage + " failure");
+                }
+            };
+            try
+            {
+                using var surface = SkiaRenderSurface.CreateOwned(session.Viewport.Metrics);
+                Assert.Throws<InvalidOperationException>(() => frame.Render(surface));
+            }
+            finally
+            {
+                MapFrame.RenderStageObserverForTesting = previous;
+            }
+
+            var bundle = Assert.Single(collector.GetExport().PresentationFrameBundles);
+            var expected = failingStage == "DrawLabels"
+                ? LabelPresentationTerminalReason.LabelDrawFailed
+                : LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels;
+            Assert.Equal(expected, bundle.PresentationSnapshot.TerminalReason);
+            Assert.DoesNotContain(
+                bundle.PresentationSnapshot.Events,
+                static @event => @event.Stage == LabelDiagnosticStage.D9Skia);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task A2_MapFrameConstructorFailureIsAControlAndNotFrameUnavailable()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        var context = StyleDocumentContext.Load(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"land\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"land\"}]}"u8,
+            new StyleBaseLocation("base"));
+        await using var session = new MapSession(Viewport());
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver(), diagnosticSink: sink));
+        session.SetSource(new DataSource());
+        session.Start();
+        var previous = MapFrame.ConstructorObserverForTesting;
+        MapFrame.ConstructorObserverForTesting = () =>
+            throw new InvalidOperationException("constructor failure");
+        try
+        {
+            var handle = session.CurrentHandleForTesting;
+            Assert.NotNull(handle);
+            foreach (var placement in session.PlacementsForTesting.DistinctBy(static item => item.Tile))
+            {
+                await handle!.WaitForOutcomeAsync(placement.Tile).AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            Assert.Throws<InvalidOperationException>(() => session.TryAcquireFrame());
+            var export = collector.GetExport();
+            Assert.Empty(export.PresentationFrameBundles);
+            Assert.Equal(1, export.PresentationControlState.ConstructorFailureCount);
+            Assert.Equal(0, export.PresentationControlState.FrameUnavailableCount);
+            Assert.Contains(collector.PresentationControls, static control =>
+                control.Reason == LabelPresentationTerminalReason.ConstructorFailure);
+        }
+        finally
+        {
+            MapFrame.ConstructorObserverForTesting = previous;
+            Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+            collector.Retire();
+        }
+    }
+
     [Fact]
     public void MapFrameDisposeReleasesEveryCapturedLeaseExactlyOnce()
     {
@@ -336,6 +441,11 @@ public sealed class HeadlessRenderTests
             SpriteAssetBindingRequest request,
             CancellationToken cancellationToken) =>
             ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+    }
+
+    private sealed class Sink : IRuntimeDiagnosticSink
+    {
+        public void Report(RuntimeDiagnosticEvent @event) { }
     }
 
     private sealed class PermitGateFixture : IAsyncDisposable

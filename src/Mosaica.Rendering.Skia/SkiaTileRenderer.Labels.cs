@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using Mosaica.Core;
 using Mosaica.Rendering;
 using Mosaica.Style;
 using SkiaSharp;
@@ -558,18 +559,21 @@ internal sealed class SkiaValidatedPlacement
         LabelPlacementResult placement,
         IReadOnlyList<SkiaLabelGlyphWork> glyphs,
         IReadOnlyList<SkiaLabelIconWork> icons,
-        SkiaSdfLookupSnapshot lookup)
+        SkiaSdfLookupSnapshot lookup,
+        IReadOnlyList<LabelTraceId> diagnosticLabels)
     {
         Placement = placement;
         Glyphs = glyphs;
         Icons = icons;
         Lookup = lookup;
+        DiagnosticLabels = diagnosticLabels;
     }
 
     internal LabelPlacementResult Placement { get; }
     internal IReadOnlyList<SkiaLabelGlyphWork> Glyphs { get; }
     internal IReadOnlyList<SkiaLabelIconWork> Icons { get; }
     internal SkiaSdfLookupSnapshot Lookup { get; }
+    internal IReadOnlyList<LabelTraceId> DiagnosticLabels { get; }
 }
 
 internal sealed class SkiaLabelIconWork
@@ -675,6 +679,25 @@ public sealed partial class SkiaTileRenderer
     public void DrawLabels(
         SkiaRenderFrame frame,
         ResolvedLabelFramePlan<SkiaPreparedTile> plan)
+        => DrawLabelsCore(frame, plan, diagnostics: null, hostingFrame: null);
+
+    /// <summary>
+    /// Hosting-only diagnostic seam.  The public ILabelRenderer contract stays
+    /// unchanged; MapFrame supplies the captured frame identity so D9 is
+    /// emitted at the native draw sites rather than around the whole render.
+    /// </summary>
+    internal void DrawLabels(
+        SkiaRenderFrame frame,
+        ResolvedLabelFramePlan<SkiaPreparedTile> plan,
+        LabelPathDiagnosticCollector? diagnostics,
+        HostingFrameId? hostingFrame)
+        => DrawLabelsCore(frame, plan, diagnostics, hostingFrame);
+
+    private void DrawLabelsCore(
+        SkiaRenderFrame frame,
+        ResolvedLabelFramePlan<SkiaPreparedTile> plan,
+        LabelPathDiagnosticCollector? diagnostics,
+        HostingFrameId? hostingFrame)
     {
         ArgumentNullException.ThrowIfNull(frame);
         ArgumentNullException.ThrowIfNull(plan);
@@ -684,15 +707,100 @@ public sealed partial class SkiaTileRenderer
             throw new InvalidOperationException("The frame is faulted and cannot draw labels.");
         }
 
-        if (frame.IsNoOp || plan.Placements.Count == 0)
+        if (plan.Placements.Count == 0)
         {
             return;
         }
 
-        var profile = SdfProfileForTesting ?? SkiaSdfTextProfile.Default;
-        var validated = ValidatePlacements(plan, frame, profile);
-        if (validated.Count == 0 || validated.All(static item => item.Glyphs.Count == 0 && item.Icons.Count == 0))
+        if (frame.IsNoOp)
         {
+            if (diagnostics is not null && hostingFrame is not null)
+            {
+                foreach (var placement in plan.Placements)
+                {
+                    RecordSkiaForLabels(
+                        diagnostics,
+                        hostingFrame,
+                        placement.DiagnosticLabels,
+                        LabelRole.Text,
+                        LabelDiagnosticOutcome.Terminal,
+                        LabelDiagnosticReason.EmptyPayload,
+                        detail: "Skia render frame is no-op");
+                    RecordSkiaForLabels(
+                        diagnostics,
+                        hostingFrame,
+                        placement.DiagnosticLabels,
+                        LabelRole.Icon,
+                        LabelDiagnosticOutcome.Terminal,
+                        LabelDiagnosticReason.EmptyPayload,
+                        detail: "Skia render frame is no-op");
+                }
+            }
+
+            return;
+        }
+
+        var profile = SdfProfileForTesting ?? SkiaSdfTextProfile.Default;
+        var diagnosticLabelsEnabled = diagnostics is not null && hostingFrame is not null;
+        List<SkiaValidatedPlacement> validated;
+        try
+        {
+            validated = ValidatePlacements(plan, frame, profile, diagnosticLabelsEnabled);
+        }
+        catch
+        {
+            if (diagnosticLabelsEnabled)
+            {
+                foreach (var placement in plan.Placements)
+                {
+                    RecordSkiaForLabels(
+                        diagnostics,
+                        hostingFrame,
+                        placement.DiagnosticLabels,
+                        LabelRole.Text,
+                        LabelDiagnosticOutcome.Terminal,
+                        LabelDiagnosticReason.DrawException,
+                        detail: "placement validation failed");
+                    RecordSkiaForLabels(
+                        diagnostics,
+                        hostingFrame,
+                        placement.DiagnosticLabels,
+                        LabelRole.Icon,
+                        LabelDiagnosticOutcome.Terminal,
+                        LabelDiagnosticReason.DrawException,
+                        detail: "placement validation failed");
+                }
+            }
+
+            throw;
+        }
+        if (validated.Count == 0)
+        {
+            return;
+        }
+
+        if (validated.All(static item => item.Glyphs.Count == 0 && item.Icons.Count == 0))
+        {
+            foreach (var item in validated)
+            {
+                RecordSkiaForLabels(
+                    diagnostics,
+                    hostingFrame,
+                    item.DiagnosticLabels,
+                    LabelRole.Text,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.EmptyPayload,
+                    detail: "placement has no glyph or icon payload");
+                RecordSkiaForLabels(
+                    diagnostics,
+                    hostingFrame,
+                    item.DiagnosticLabels,
+                    LabelRole.Icon,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.EmptyPayload,
+                    detail: "placement has no glyph or icon payload");
+            }
+
             return;
         }
 
@@ -719,7 +827,7 @@ public sealed partial class SkiaTileRenderer
 
             foreach (var placement in validated)
             {
-                DrawPlacement(frame, placement, atlas, spriteLease);
+                DrawPlacement(frame, placement, atlas, spriteLease, diagnostics, hostingFrame);
             }
         }
         catch (Exception exception)
@@ -909,7 +1017,8 @@ public sealed partial class SkiaTileRenderer
     private static List<SkiaValidatedPlacement> ValidatePlacements(
         ResolvedLabelFramePlan<SkiaPreparedTile> plan,
         SkiaRenderFrame frame,
-        SkiaSdfTextProfile profile)
+        SkiaSdfTextProfile profile,
+        bool diagnosticLabelsEnabled)
     {
         var deviceScale = frame.Viewport.Metrics.DeviceScale;
         var validated = new List<SkiaValidatedPlacement>(plan.Placements.Count);
@@ -1005,7 +1114,10 @@ public sealed partial class SkiaTileRenderer
                 placement,
                 glyphs.AsReadOnly(),
                 icons.AsReadOnly(),
-                lookup));
+                lookup,
+                diagnosticLabelsEnabled
+                    ? placement.DiagnosticLabels
+                    : Array.Empty<LabelTraceId>()));
         }
 
         return validated;
@@ -1015,7 +1127,9 @@ public sealed partial class SkiaTileRenderer
         SkiaRenderFrame frame,
         SkiaValidatedPlacement placement,
         SkiaGlyphAtlasLease? atlas,
-        SkiaSpriteImageLease? spriteLease)
+        SkiaSpriteImageLease? spriteLease,
+        LabelPathDiagnosticCollector? diagnostics,
+        HostingFrameId? hostingFrame)
     {
         var canvas = frame.Surface.Adapter;
         var checkpoint = canvas.Save();
@@ -1025,15 +1139,31 @@ public sealed partial class SkiaTileRenderer
             canvas.Translate(
                 ToFiniteFloat(placement.Placement.ScreenPosition.X, nameof(placement.Placement.ScreenPosition)),
                 ToFiniteFloat(placement.Placement.ScreenPosition.Y, nameof(placement.Placement.ScreenPosition)));
-            DrawIconPass(frame, placement, spriteLease);
+            DrawIconPass(frame, placement, spriteLease, diagnostics, hostingFrame);
             canvas.RotateDegrees(
                 ToFiniteFloat(placement.Placement.RotationDegreesScreen, nameof(placement.Placement.RotationDegreesScreen)));
-            DrawGlyphPass(frame, placement, atlas, halo: true);
-            DrawGlyphPass(frame, placement, atlas, halo: false);
+            DrawGlyphPass(frame, placement, atlas, halo: true, diagnostics, hostingFrame);
+            DrawGlyphPass(frame, placement, atlas, halo: false, diagnostics, hostingFrame);
         }
         catch (Exception exception)
         {
             drawFailure = ExceptionDispatchInfo.Capture(exception);
+            RecordSkiaForLabels(
+                diagnostics,
+                hostingFrame,
+                placement.DiagnosticLabels,
+                LabelRole.Text,
+                LabelDiagnosticOutcome.Terminal,
+                LabelDiagnosticReason.DrawException,
+                detail: "label placement draw failed");
+            RecordSkiaForLabels(
+                diagnostics,
+                hostingFrame,
+                placement.DiagnosticLabels,
+                LabelRole.Icon,
+                LabelDiagnosticOutcome.Terminal,
+                LabelDiagnosticReason.DrawException,
+                detail: "label placement draw failed");
         }
 
         ExceptionDispatchInfo? restoreFailure = null;
@@ -1060,17 +1190,39 @@ public sealed partial class SkiaTileRenderer
         SkiaRenderFrame frame,
         SkiaValidatedPlacement placement,
         SkiaGlyphAtlasLease? atlas,
-        bool halo)
+        bool halo,
+        LabelPathDiagnosticCollector? diagnostics,
+        HostingFrameId? hostingFrame)
     {
         if (placement.Glyphs.Count > 0 && atlas is null)
         {
             throw new InvalidOperationException("The glyph atlas is missing for a glyph placement.");
         }
 
+        if (placement.Glyphs.Count == 0)
+        {
+            RecordSkiaForLabels(
+                diagnostics,
+                hostingFrame,
+                placement.DiagnosticLabels,
+                LabelRole.Text,
+                LabelDiagnosticOutcome.Terminal,
+                LabelDiagnosticReason.EmptyPayload,
+                detail: "text has no glyph payload");
+        }
+
         var lookup = halo ? placement.Lookup.HaloLookup : placement.Lookup.FillLookup;
         if (lookup is null || (halo && placement.Lookup.HaloCombinedAlpha <= 0.0)
             || (!halo && placement.Lookup.FillCombinedAlpha <= 0.0))
         {
+            RecordSkiaForLabels(
+                diagnostics,
+                hostingFrame,
+                placement.DiagnosticLabels,
+                LabelRole.Text,
+                LabelDiagnosticOutcome.Terminal,
+                LabelDiagnosticReason.EmptyPayload,
+                detail: halo ? "halo alpha work is empty" : "fill alpha work is empty");
             return;
         }
 
@@ -1102,10 +1254,32 @@ public sealed partial class SkiaTileRenderer
                     glyph.Destination,
                     new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
                     paint.Paint);
+                RecordSkiaForLabels(
+                    diagnostics,
+                    hostingFrame,
+                    placement.DiagnosticLabels,
+                    LabelRole.Text,
+                    LabelDiagnosticOutcome.Reached,
+                    IntersectsLogicalClip(glyph.Destination, placement.Placement.ScreenPosition, frame.Viewport)
+                        ? LabelDiagnosticReason.Drawn
+                        : LabelDiagnosticReason.ClipOutside,
+                    drawMetrics: CreateDrawMetrics(
+                        glyph.Destination,
+                        placement.Placement.ScreenPosition,
+                        halo ? placement.Lookup.HaloCombinedAlpha : placement.Lookup.FillCombinedAlpha),
+                    detail: "glyph draw call");
             }
             catch (Exception exception)
             {
                 bodyFailure = ExceptionDispatchInfo.Capture(exception);
+                RecordSkiaForLabels(
+                    diagnostics,
+                    hostingFrame,
+                    placement.DiagnosticLabels,
+                    LabelRole.Text,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.DrawException,
+                    detail: "glyph draw call failed");
             }
             finally
             {
@@ -1155,9 +1329,22 @@ public sealed partial class SkiaTileRenderer
     private static void DrawIconPass(
         SkiaRenderFrame frame,
         SkiaValidatedPlacement placement,
-        SkiaSpriteImageLease? spriteLease)
+        SkiaSpriteImageLease? spriteLease,
+        LabelPathDiagnosticCollector? diagnostics,
+        HostingFrameId? hostingFrame)
     {
-        if (placement.Icons.Count == 0) return;
+        if (placement.Icons.Count == 0)
+        {
+            RecordSkiaForLabels(
+                diagnostics,
+                hostingFrame,
+                placement.DiagnosticLabels,
+                LabelRole.Icon,
+                LabelDiagnosticOutcome.Terminal,
+                LabelDiagnosticReason.EmptyPayload,
+                detail: "icon has no payload");
+            return;
+        }
         if (spriteLease is null)
         {
             throw new InvalidOperationException("The sprite image lease is missing for an icon placement.");
@@ -1192,10 +1379,32 @@ public sealed partial class SkiaTileRenderer
                     icon.Destination,
                     new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
                     paint);
+                RecordSkiaForLabels(
+                    diagnostics,
+                    hostingFrame,
+                    placement.DiagnosticLabels,
+                    LabelRole.Icon,
+                    LabelDiagnosticOutcome.Reached,
+                    IntersectsLogicalClip(icon.Destination, placement.Placement.ScreenPosition, frame.Viewport)
+                        ? LabelDiagnosticReason.Drawn
+                        : LabelDiagnosticReason.ClipOutside,
+                    drawMetrics: CreateDrawMetrics(
+                        icon.Destination,
+                        placement.Placement.ScreenPosition,
+                        icon.Command.Opacity),
+                    detail: "icon draw call");
             }
             catch (Exception exception)
             {
                 drawFailure = ExceptionDispatchInfo.Capture(exception);
+                RecordSkiaForLabels(
+                    diagnostics,
+                    hostingFrame,
+                    placement.DiagnosticLabels,
+                    LabelRole.Icon,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.DrawException,
+                    detail: "icon draw call failed");
             }
             finally
             {
@@ -1254,6 +1463,71 @@ public sealed partial class SkiaTileRenderer
 
             drawFailure?.Throw();
         }
+    }
+
+    private static void RecordSkiaForLabels(
+        LabelPathDiagnosticCollector? diagnostics,
+        HostingFrameId? hostingFrame,
+        IReadOnlyList<LabelTraceId> labels,
+        LabelRole role,
+        LabelDiagnosticOutcome outcome,
+        LabelDiagnosticReason reason,
+        string detail,
+        LabelDrawMetrics? drawMetrics = null)
+    {
+        // This guard intentionally precedes the identity loop and event
+        // construction.  The disabled path must not allocate diagnostic
+        // identities, strings, or event objects.
+        if (diagnostics is null || hostingFrame is null)
+        {
+            return;
+        }
+
+        foreach (var label in labels)
+        {
+            if (label.Role != role)
+            {
+                continue;
+            }
+
+            diagnostics.RecordFrame(
+                hostingFrame.Value,
+                reason == LabelDiagnosticReason.ClipOutside
+                    ? LabelDiagnosticOutcome.Terminal
+                    : outcome,
+                reason,
+                label: label,
+                drawMetrics: drawMetrics,
+                detail: detail);
+        }
+    }
+
+    private static LabelDrawMetrics CreateDrawMetrics(
+        SKRect destination,
+        ScreenPoint origin,
+        double alphaWork) =>
+        new(
+            destination.Left + origin.X,
+            destination.Top + origin.Y,
+            destination.Right + origin.X,
+            destination.Bottom + origin.Y,
+            alphaWork);
+
+    private static bool IntersectsLogicalClip(
+        SKRect destination,
+        ScreenPoint origin,
+        ViewportSnapshot viewport)
+    {
+        var width = viewport.Metrics.LogicalSize.Width;
+        var height = viewport.Metrics.LogicalSize.Height;
+        var left = destination.Left + (float)origin.X;
+        var top = destination.Top + (float)origin.Y;
+        var right = destination.Right + (float)origin.X;
+        var bottom = destination.Bottom + (float)origin.Y;
+        return right > 0
+            && bottom > 0
+            && left < width
+            && top < height;
     }
 
     private static byte ToAlpha(double opacity) =>

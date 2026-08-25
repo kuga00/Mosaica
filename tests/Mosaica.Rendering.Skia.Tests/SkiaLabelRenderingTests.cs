@@ -24,6 +24,149 @@ public sealed class SkiaLabelRenderingTests
     }
 
     [Fact]
+    public void D9_NativeDrawSiteRecordsPerLabelDrawAndClipOutcome()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var viewport = SkiaTestFixtures.Viewport(new SizeD(32, 32));
+        var frameIdentity = HostingFrameId.Create(1, 2, 3, viewport);
+        using var diagnosticScope = collector.BeginPresentation(frameIdentity);
+        var label = new LabelTraceId(
+            new PreparedLabelIdentity(
+                "source",
+                new TileId(0, 0, 0),
+                new TileContentRevision(1),
+                1,
+                "label",
+                0,
+                "roads",
+                0,
+                0),
+            new TilePlacement(new TileId(0, 0, 0), 0),
+            MapPresentationOrigin.Target,
+            LabelRole.Text);
+        var placement = new LabelPlacementResult(
+            "label",
+            new ScreenPoint(2, 2),
+            24,
+            0,
+            LabelColor("#ff0000"),
+            LabelColor("#000000"),
+            1,
+            0,
+            0,
+            [Glyph(bitmap: [255])],
+            diagnosticLabels: [label]);
+
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, viewport);
+        using var plan = Plan(placement);
+        new SkiaTileRenderer().DrawLabels(frame, plan, collector, frameIdentity);
+        diagnosticScope.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+
+        var events = collector.GetSnapshot()
+            .SelectMany(static snapshot => snapshot.Events)
+            .Where(static @event => @event.Stage == LabelDiagnosticStage.D9Skia)
+            .ToArray();
+        Assert.Contains(events, @event =>
+            @event.Label == label
+            && @event.Reason == LabelDiagnosticReason.Drawn
+            && @event.DrawMetrics is { AlphaWork: > 0 }
+            && @event.DrawMetrics.Value.Right > @event.DrawMetrics.Value.Left);
+        Assert.Contains(adapter.Operations, static operation => operation == "draw-image");
+    }
+
+    [Fact]
+    public void D9_RecordsClipOutsideEmptyAlphaAndValidationFailureAtTheNativeBoundary()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var viewport = SkiaTestFixtures.Viewport(new SizeD(32, 32));
+        var frameIdentity = HostingFrameId.Create(1, 2, 3, viewport);
+        using var diagnosticScope = collector.BeginPresentation(frameIdentity);
+        var label = new LabelTraceId(
+            new PreparedLabelIdentity(
+                "source",
+                new TileId(0, 0, 0),
+                new TileContentRevision(1),
+                1,
+                "label",
+                0,
+                "roads",
+                0,
+                0),
+            new TilePlacement(new TileId(0, 0, 0), 0),
+            MapPresentationOrigin.Target,
+            LabelRole.Text);
+
+        var adapter = new TestCanvasAdapter();
+        using (var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0)))
+        using (var frame = new SkiaTileRenderer().BeginFrame(surface, viewport))
+        using (var plan = Plan(new LabelPlacementResult(
+            "outside",
+            new ScreenPoint(-100, -100),
+            24,
+            0,
+            LabelColor("#ff0000"),
+            LabelColor("#000000"),
+            1,
+            0,
+            0,
+            [Glyph(bitmap: [255])],
+            diagnosticLabels: [label])))
+        {
+            new SkiaTileRenderer().DrawLabels(frame, plan, collector, frameIdentity);
+        }
+
+        using (var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0)))
+        using (var frame = new SkiaTileRenderer().BeginFrame(surface, viewport))
+        using (var plan = Plan(new LabelPlacementResult(
+            "empty",
+            new ScreenPoint(2, 2),
+            24,
+            0,
+            LabelColor("#ff0000"),
+            LabelColor("#000000"),
+            0,
+            0,
+            0,
+            [Glyph(bitmap: [255])],
+            diagnosticLabels: [label])))
+        {
+            new SkiaTileRenderer().DrawLabels(frame, plan, collector, frameIdentity);
+        }
+
+        using (var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0)))
+        using (var frame = new SkiaTileRenderer().BeginFrame(surface, viewport))
+        using (var plan = Plan(new LabelPlacementResult(
+            "invalid",
+            new ScreenPoint(2, 2),
+            24,
+            0,
+            LabelColor("#ff0000"),
+            LabelColor("#000000"),
+            1,
+            0,
+            0,
+            [Glyph(bitmap: [1, 2, 3], bitmapWidth: 2, bitmapHeight: 2)],
+            diagnosticLabels: [label])))
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                new SkiaTileRenderer().DrawLabels(frame, plan, collector, frameIdentity));
+        }
+
+        diagnosticScope.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+
+        var events = collector.GetSnapshot()
+            .SelectMany(static snapshot => snapshot.Events)
+            .Where(static @event => @event.Stage == LabelDiagnosticStage.D9Skia)
+            .ToArray();
+        Assert.Contains(events, @event => @event.Label == label && @event.Reason == LabelDiagnosticReason.ClipOutside
+            && @event.DrawMetrics is { AlphaWork: > 0 });
+        Assert.Contains(events, @event => @event.Label == label && @event.Reason == LabelDiagnosticReason.EmptyPayload);
+        Assert.Contains(events, @event => @event.Label == label && @event.Reason == LabelDiagnosticReason.DrawException);
+    }
+
+    [Fact]
     public void A2_NoOpEmptyAndMetricsOnlyTouchNoNativeImageOperations()
     {
         var renderer = new SkiaTileRenderer();

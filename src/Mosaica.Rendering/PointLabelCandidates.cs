@@ -25,14 +25,19 @@ internal enum PointLabelOrderMode
 /// <summary>A prepared tile and one of its visible world-copy placements.</summary>
 internal sealed class VisiblePreparedSymbolTile
 {
-    internal VisiblePreparedSymbolTile(PreparedSymbolTileData prepared, TilePlacement placement)
+    internal VisiblePreparedSymbolTile(
+        PreparedSymbolTileData prepared,
+        TilePlacement placement,
+        MapPresentationOrigin origin = MapPresentationOrigin.Target)
     {
         Prepared = prepared ?? throw new ArgumentNullException(nameof(prepared));
         Placement = placement;
+        Origin = origin;
     }
 
     internal PreparedSymbolTileData Prepared { get; }
     internal TilePlacement Placement { get; }
+    internal MapPresentationOrigin Origin { get; }
 }
 
 /// <summary>Immutable result of one point-label frame preparation.</summary>
@@ -74,7 +79,10 @@ internal sealed class PointLabelFrameResult
 /// <summary>Text candidate and its immutable backend-neutral layout payload.</summary>
 internal sealed class PointTextCandidate
 {
-    internal PointTextCandidate(FrameLabelCandidate candidate, PointTextLayout layout)
+    internal PointTextCandidate(
+        FrameLabelCandidate candidate,
+        PointTextLayout layout,
+        MapPresentationOrigin origin = MapPresentationOrigin.Target)
     {
         if (!string.Equals(candidate.GroupId, layout?.GroupId, StringComparison.Ordinal))
         {
@@ -83,18 +91,21 @@ internal sealed class PointTextCandidate
 
         Candidate = candidate;
         Layout = layout ?? throw new ArgumentNullException(nameof(layout));
+        Origin = origin;
     }
 
     internal FrameLabelCandidate Candidate { get; }
     internal FrameLabelCandidate FrameCandidate => Candidate;
     internal PointTextLayout Layout { get; }
     internal PointIconLayout? IconLayout { get; }
+    internal MapPresentationOrigin Origin { get; }
 
     internal PointTextCandidate(
         FrameLabelCandidate candidate,
         PointTextLayout layout,
-        PointIconLayout? iconLayout)
-        : this(candidate, layout)
+        PointIconLayout? iconLayout,
+        MapPresentationOrigin origin = MapPresentationOrigin.Target)
+        : this(candidate, layout, origin)
     {
         IconLayout = iconLayout;
     }
@@ -103,7 +114,10 @@ internal sealed class PointTextCandidate
 /// <summary>Icon candidate paired with the same group transaction as text.</summary>
 internal sealed class PointIconCandidate
 {
-    internal PointIconCandidate(FrameLabelCandidate candidate, PointIconLayout layout)
+    internal PointIconCandidate(
+        FrameLabelCandidate candidate,
+        PointIconLayout layout,
+        MapPresentationOrigin origin = MapPresentationOrigin.Target)
     {
         if (!string.Equals(candidate.GroupId, layout?.GroupId, StringComparison.Ordinal))
         {
@@ -112,11 +126,13 @@ internal sealed class PointIconCandidate
 
         Candidate = candidate;
         Layout = layout ?? throw new ArgumentNullException(nameof(layout));
+        Origin = origin;
     }
 
     internal FrameLabelCandidate Candidate { get; }
     internal FrameLabelCandidate FrameCandidate => Candidate;
     internal PointIconLayout Layout { get; }
+    internal MapPresentationOrigin Origin { get; }
 }
 
 /// <summary>Immutable first-wave horizontal text layout for one point candidate.</summary>
@@ -299,7 +315,25 @@ internal sealed class PointLabelCandidatePlanner
         using (permit)
         using (_runtime.EnterFrameBuildPermit(permit))
         {
-            return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts);
+            return PrepareFrameCoreUnscoped(visible, viewport, permit, maxRetryAttempts, null);
+        }
+    }
+
+    internal PointLabelFrameResult PrepareFrame(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible,
+        ViewportSnapshot viewport,
+        HostingFrameId hostingFrame,
+        int maxRetryAttempts = 32)
+    {
+        if (!_runtime.TryAcquireFrameBuildPermit(out var permit) || permit is null)
+        {
+            throw new ObjectDisposedException(nameof(SymbolPreparationRuntime));
+        }
+
+        using (permit)
+        using (_runtime.EnterFrameBuildPermit(permit))
+        {
+            return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts, hostingFrame);
         }
     }
 
@@ -316,14 +350,46 @@ internal sealed class PointLabelCandidatePlanner
         }
 
         using var scope = _runtime.EnterFrameBuildPermit(permit);
-        return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts);
+        return PrepareFrameCoreUnscoped(visible, viewport, permit, maxRetryAttempts, null);
+    }
+
+    internal PointLabelFrameResult PrepareFrame(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible,
+        ViewportSnapshot viewport,
+        HostingFrameId hostingFrame,
+        FrameBuildPermit permit,
+        int maxRetryAttempts = 32)
+    {
+        ArgumentNullException.ThrowIfNull(permit);
+        if (!_runtime.ValidateFrameBuildPermit(permit))
+        {
+            throw new ObjectDisposedException(nameof(FrameBuildPermit));
+        }
+
+        using var scope = _runtime.EnterFrameBuildPermit(permit);
+        return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts, hostingFrame);
     }
 
     private PointLabelFrameResult PrepareFrameCore(
         IReadOnlyList<VisiblePreparedSymbolTile> visible,
         ViewportSnapshot viewport,
         FrameBuildPermit? permit,
-        int maxRetryAttempts)
+        int maxRetryAttempts,
+        HostingFrameId? hostingFrame)
+    {
+        // The presentation lifetime is admitted by MapSession and transferred
+        // to MapFrame.  The planner is record-only: it must never create or
+        // terminate a standalone scope because that would split D5b-D8 from
+        // the real frame and let cap/no-op frames escape their bound.
+        return PrepareFrameCoreUnscoped(visible, viewport, permit, maxRetryAttempts, hostingFrame);
+    }
+
+    private PointLabelFrameResult PrepareFrameCoreUnscoped(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible,
+        ViewportSnapshot viewport,
+        FrameBuildPermit? permit,
+        int maxRetryAttempts,
+        HostingFrameId? hostingFrame)
     {
         ArgumentNullException.ThrowIfNull(visible);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -378,11 +444,43 @@ internal sealed class PointLabelCandidatePlanner
             if (item.Prepared.IsDisposed) continue;
             foreach (var label in item.Prepared.Labels)
             {
-                if (!label.Layer.IsVisibleAt(viewport.Camera.Zoom)) continue;
+                if (!label.Layer.IsVisibleAt(viewport.Camera.Zoom))
+                {
+                    if (hostingFrame is { } excludedFrame)
+                    {
+                        _runtime.LabelPathCollector?.RecordFrame(
+                            excludedFrame,
+                            LabelDiagnosticOutcome.Terminal,
+                            LabelDiagnosticReason.ExpectedZoomExclusion,
+                            label: new LabelTraceId(
+                                label.Identity,
+                                item.Placement,
+                                item.Origin,
+                                LabelRole.Text),
+                            detail: $"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal}");
+                    }
+
+                    continue;
+                }
                 var intent = ResolveFrameIconIntent(label, viewport.Camera.Zoom);
                 if (intent is not null)
                 {
                     frameIconIntents.TryAdd(label, intent);
+                    if (hostingFrame is { } intentFrame)
+                    {
+                        _runtime.LabelPathCollector?.RecordFrame(
+                            intentFrame,
+                            LabelDiagnosticOutcome.Reached,
+                            label.Icon.IsDeferredCamera
+                                ? LabelDiagnosticReason.DeferredCameraIcon
+                                : LabelDiagnosticReason.None,
+                            label: new LabelTraceId(
+                                label.Identity,
+                                item.Placement,
+                                item.Origin,
+                                LabelRole.Icon),
+                            detail: $"icon={intent.Name}");
+                    }
                 }
             }
         }
@@ -439,7 +537,43 @@ internal sealed class PointLabelCandidatePlanner
                     viewport,
                     projector,
                     spriteRatio,
-                    frameIconIntents.TryGetValue(label, out var iconIntent) ? iconIntent : null);
+                    frameIconIntents.TryGetValue(label, out var iconIntent) ? iconIntent : null,
+                    item.Origin,
+                    hostingFrame);
+                if (candidate is not null && hostingFrame is { } candidateFrame)
+                {
+                    if (candidate.Text is not null)
+                    {
+                        _runtime.LabelPathCollector?.RecordFrame(
+                            candidateFrame,
+                            LabelDiagnosticOutcome.Reached,
+                            LabelDiagnosticReason.CandidateBuilt,
+                            count: 1,
+                            groupId: candidate.Text.Candidate.GroupId,
+                            label: new LabelTraceId(
+                                label.Identity,
+                                item.Placement,
+                                item.Origin,
+                                LabelRole.Text),
+                            detail: $"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal};role=text");
+                    }
+
+                    if (candidate.Icon is not null)
+                    {
+                        _runtime.LabelPathCollector?.RecordFrame(
+                            candidateFrame,
+                            LabelDiagnosticOutcome.Reached,
+                            LabelDiagnosticReason.CandidateBuilt,
+                            count: 1,
+                            groupId: candidate.Icon.Candidate.GroupId,
+                            label: new LabelTraceId(
+                                label.Identity,
+                                item.Placement,
+                                item.Origin,
+                                LabelRole.Icon),
+                            detail: $"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal};role=icon");
+                    }
+                }
                 if (candidate?.Text is not null)
                 {
                     candidates.Add(candidate.Text);
@@ -485,6 +619,16 @@ internal sealed class PointLabelCandidatePlanner
             .ThenBy(static candidate => candidate.Candidate.VariantId)
             .ThenBy(static candidate => candidate.Candidate.GroupId, StringComparer.Ordinal)
             .ToArray();
+        if (hostingFrame is { } completedFrame)
+        {
+            _runtime.LabelPathCollector?.RecordFrame(
+                completedFrame,
+                LabelDiagnosticOutcome.Completed,
+                LabelDiagnosticReason.CommandBuilt,
+                count: ordered.Length + orderedIcons.Length,
+                detail: "candidate frame complete");
+        }
+
         return new PointLabelFrameResult(ordered, retryAttempts, orderedIcons);
     }
 
@@ -537,14 +681,47 @@ internal sealed class PointLabelCandidatePlanner
         ViewportSnapshot viewport,
         ScreenProjector projector,
         SpritePixelRatio? spriteRatio,
-        FrameIconIntent? iconIntent)
+        FrameIconIntent? iconIntent,
+        MapPresentationOrigin origin,
+        HostingFrameId? hostingFrame)
     {
         var symbol = label.Layer.Symbol;
         if (symbol is null) return null;
-        if (!TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)) return null;
+        if (!TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style))
+        {
+            if (hostingFrame is { } styleFrame)
+            {
+                _runtime.LabelPathCollector?.RecordFrame(
+                    styleFrame,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.EvaluationFailure,
+                    label: new LabelTraceId(
+                        label.Identity,
+                        placement,
+                        origin,
+                        LabelRole.Text),
+                    detail: "frame style evaluation failed");
+            }
+
+            return null;
+        }
 
         if (style.Placement != SymbolPlacement.Point)
         {
+            if (hostingFrame is { } placementFrame)
+            {
+                _runtime.LabelPathCollector?.RecordFrame(
+                    placementFrame,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.DeferredPlacement,
+                    label: new LabelTraceId(
+                        label.Identity,
+                        placement,
+                        origin,
+                        LabelRole.Text),
+                    detail: style.Placement.ToString());
+            }
+
             _runtime.RecordFrameCapabilityOnce(prepared, label.Identity, FrameCapability.LinePlacementDeferredToS8);
             return null;
         }
@@ -562,6 +739,7 @@ internal sealed class PointLabelCandidatePlanner
         PointTextLayout? layout = null;
         PointTextLayout builtLayout = null!;
         CollisionBounds textBounds = default;
+        int? missingCodePoint = null;
         var textReady = label.Text is not null
             && label.Text.ResolvedText.Length > 0
             && TryBuildTextLayout(
@@ -573,7 +751,8 @@ internal sealed class PointLabelCandidatePlanner
                 viewport,
                 projector,
                 out builtLayout,
-                out textBounds);
+                out textBounds,
+                out missingCodePoint);
         if (textReady)
         {
             layout = builtLayout;
@@ -635,6 +814,42 @@ internal sealed class PointLabelCandidatePlanner
             return null;
         }
 
+        if (hostingFrame is { } layoutFrame)
+        {
+            if (textRequested && !textReady)
+            {
+                _runtime.LabelPathCollector?.RecordFrame(
+                    layoutFrame,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.MissingGlyph,
+                    label: new LabelTraceId(
+                        label.Identity,
+                        placement,
+                        origin,
+                        LabelRole.Text),
+                    detail: "text layout not ready",
+                    assetRequest: missingCodePoint is { } codePoint
+                        ? FormatGlyphRequest(label.Text!, codePoint)
+                        : null,
+                    missingCodePoint: missingCodePoint);
+            }
+
+            if (iconRequested && !iconReady)
+            {
+                _runtime.LabelPathCollector?.RecordFrame(
+                    layoutFrame,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.MissingIcon,
+                    label: new LabelTraceId(
+                        label.Identity,
+                        placement,
+                        origin,
+                        LabelRole.Icon),
+                    detail: "icon layout not ready",
+                    assetRequest: iconIntent?.Name);
+            }
+        }
+
         PointTextCandidate? textCandidate = null;
         if (textReady && layout is not null
             && (iconReady || !iconRequested || style.IconOptional))
@@ -652,7 +867,10 @@ internal sealed class PointLabelCandidatePlanner
                 style.TextOptional,
                 style.TextAllowOverlap,
                 style.TextIgnorePlacement);
-            textCandidate = new PointTextCandidate(candidate, layout.WithOrder(orderMode, drawOrder));
+            textCandidate = new PointTextCandidate(
+                candidate,
+                layout.WithOrder(orderMode, drawOrder),
+                origin);
         }
 
         PointIconCandidate? iconCandidate = null;
@@ -672,7 +890,7 @@ internal sealed class PointLabelCandidatePlanner
                 style.IconOptional,
                 style.IconAllowOverlap,
                 style.IconIgnorePlacement);
-            iconCandidate = new PointIconCandidate(iconCandidateValue, iconLayout);
+            iconCandidate = new PointIconCandidate(iconCandidateValue, iconLayout, origin);
         }
 
         return textCandidate is null && iconCandidate is null
@@ -818,10 +1036,12 @@ internal sealed class PointLabelCandidatePlanner
         ViewportSnapshot viewport,
         ScreenProjector projector,
         out PointTextLayout layout,
-        out CollisionBounds bounds)
+        out CollisionBounds bounds,
+        out int? missingCodePoint)
     {
         layout = null!;
         bounds = default;
+        missingCodePoint = null;
         var text = label.Text!;
         if (!double.IsFinite(style.TextSize) || style.TextSize <= 0.0
             || !double.IsFinite(style.TextLineHeight) || style.TextLineHeight <= 0.0
@@ -844,7 +1064,11 @@ internal sealed class PointLabelCandidatePlanner
                 continue;
             }
 
-            if (!_runtime.TryGetGlyph(prepared, text.FontStack, codePoint, out var glyph)) return false;
+            if (!_runtime.TryGetGlyph(prepared, text.FontStack, codePoint, out var glyph))
+            {
+                missingCodePoint = codePoint;
+                return false;
+            }
             drawable.Add(new GlyphItem(codePoint, glyph, codePoint == 0x0020));
         }
 
@@ -945,6 +1169,16 @@ internal sealed class PointLabelCandidatePlanner
             lineAdvance,
             new CollisionBounds(minX, minY, maxX, maxY));
         return true;
+    }
+
+    private static string? FormatGlyphRequest(PreparedTextData text, int codePoint)
+    {
+        var range = GlyphAssetManager.GenerateRange(codePoint);
+        var request = text.GlyphRequests.FirstOrDefault(candidate =>
+            string.Equals(candidate.Range, range, StringComparison.Ordinal));
+        return request is null
+            ? null
+            : string.Join(",", request.FontStack) + "/" + request.Range;
     }
 
     private static bool InsideTileEdges(

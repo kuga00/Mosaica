@@ -13,11 +13,13 @@ namespace Mosaica.Hosting.Skia;
 public sealed class MapFrame : IDisposable
 {
     internal static Action<string>? RenderStageObserverForTesting { get; set; }
+    internal static Action? ConstructorObserverForTesting { get; set; }
     private readonly object _gate = new();
     private readonly SkiaTileRenderer _renderer;
     private readonly FrameItem[] _items;
     private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
     private readonly ResolvedLabelFramePlan<SkiaPreparedTile>? _labelPlan;
+    private LabelPathPresentationScope? _presentationScope;
     private int _disposed;
     private int _disposeCount;
 
@@ -30,8 +32,12 @@ public sealed class MapFrame : IDisposable
         IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> leases,
         ResolvedLabelFramePlan<SkiaPreparedTile>? labelPlan,
         ViewportSnapshot? labelPlanViewport = null,
-        IReadOnlyList<MapPresentationOrigin>? labelOrigins = null)
+        IReadOnlyList<MapPresentationOrigin>? labelOrigins = null,
+        HostingFrameId? hostingFrame = null,
+        LabelPathDiagnosticCollector? diagnostics = null,
+        LabelPathPresentationScope? presentationScope = null)
     {
+        ConstructorObserverForTesting?.Invoke();
         Generation = generation;
         SubmissionRevision = submissionRevision;
         Viewport = viewport ?? throw new ArgumentNullException(nameof(viewport));
@@ -41,6 +47,9 @@ public sealed class MapFrame : IDisposable
         _labelPlan = labelPlan;
         LabelPlanViewportForTesting = labelPlanViewport;
         LabelOriginsForTesting = labelOrigins?.ToArray() ?? Array.Empty<MapPresentationOrigin>();
+        HostingFrame = hostingFrame;
+        LabelPathDiagnostics = diagnostics;
+        _presentationScope = presentationScope;
     }
 
     public long Generation { get; }
@@ -50,19 +59,49 @@ public sealed class MapFrame : IDisposable
     internal bool HasResolvedLabelPlanForTesting => _labelPlan is not null;
     internal ViewportSnapshot? LabelPlanViewportForTesting { get; }
     internal IReadOnlyList<MapPresentationOrigin> LabelOriginsForTesting { get; }
+    internal HostingFrameId? HostingFrame { get; }
+    internal LabelPathDiagnosticCollector? LabelPathDiagnostics { get; }
+    internal long PresentationRevisionForTesting => HostingFrame?.PresentationRevision ?? -1;
     internal IReadOnlyList<MapPresentationOrigin> OriginsForTesting =>
         _items.Select(static item => item.Origin).ToArray();
     internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
 
+    internal void AdoptPresentationLifetime(LabelPathPresentationTerminalCapability capability)
+    {
+        ArgumentNullException.ThrowIfNull(capability);
+        lock (_gate)
+        {
+            if (_presentationScope is not null)
+            {
+                throw new InvalidOperationException("Presentation lifetime was already adopted.");
+            }
+
+            var adopted = capability.AdoptPresentationLifetime();
+            if (adopted is null)
+            {
+                throw new InvalidOperationException("Presentation lifetime was already moved.");
+            }
+
+            _presentationScope = adopted;
+        }
+    }
+
     /// <summary>Renders the already-resolved snapshot on the caller's surface.</summary>
     public void Render(SkiaRenderSurface surface)
     {
-        ArgumentNullException.ThrowIfNull(surface);
+        if (surface is null)
+        {
+            _presentationScope?.AbortPresentation(
+                LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels);
+            throw new ArgumentNullException(nameof(surface));
+        }
         lock (_gate)
         {
             ThrowIfDisposed();
             SkiaRenderFrame? renderFrame = null;
             ExceptionDispatchInfo? primary = null;
+            var labelsStarted = false;
+            var terminal = LabelPresentationTerminalReason.None;
             try
             {
                 RenderStageObserverForTesting?.Invoke("BeginFrame");
@@ -77,14 +116,50 @@ public sealed class MapFrame : IDisposable
 
                     if (_labelPlan is not null)
                     {
+                        labelsStarted = true;
                         RenderStageObserverForTesting?.Invoke("DrawLabels");
-                        _renderer.DrawLabels(renderFrame, _labelPlan);
+                        if (HostingFrame is { } labelFrame)
+                        {
+                            LabelPathDiagnostics?.RecordFrame(
+                                labelFrame,
+                                LabelDiagnosticOutcome.Reached,
+                                LabelDiagnosticReason.CommandBuilt,
+                                count: _labelPlan.Placements.Count,
+                                detail: "label plan handed to Skia");
+                        }
+
+                        _renderer.DrawLabels(
+                            renderFrame,
+                            _labelPlan,
+                            LabelPathDiagnostics,
+                            HostingFrame);
                     }
+
+                    terminal = _labelPlan is null
+                        ? LabelPresentationTerminalReason.NoLabelPlan
+                        : _labelPlan.Placements.Count == 0
+                            ? LabelPresentationTerminalReason.NoLabelPlacements
+                            : LabelPresentationTerminalReason.RenderCompleted;
+
+                    // D9 is recorded inside SkiaTileRenderer.DrawLabels at
+                    // the actual clip/alpha/native draw sites.  MapFrame only
+                    // owns the D8 handoff and must not manufacture a
+                    // frame-wide D9 substitute.
+                }
+                else
+                {
+                    // A no-op surface has no native draw site.  Do not call
+                    // the label renderer (which would manufacture D9 empty
+                    // payload events); close the presentation as control-only.
+                    terminal = LabelPresentationTerminalReason.NoOpSurface;
                 }
             }
             catch (Exception exception)
             {
                 primary = ExceptionDispatchInfo.Capture(exception);
+                terminal = labelsStarted
+                    ? LabelPresentationTerminalReason.LabelDrawFailed
+                    : LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels;
             }
             finally
             {
@@ -97,6 +172,19 @@ public sealed class MapFrame : IDisposable
                     catch (Exception exception)
                     {
                         primary ??= ExceptionDispatchInfo.Capture(exception);
+                    }
+                }
+
+                if (terminal != LabelPresentationTerminalReason.None)
+                {
+                    if (terminal is LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels
+                        or LabelPresentationTerminalReason.LabelDrawFailed)
+                    {
+                        _presentationScope?.AbortPresentation(terminal);
+                    }
+                    else
+                    {
+                        _presentationScope?.CompletePresentation(terminal);
                     }
                 }
             }
@@ -131,6 +219,8 @@ public sealed class MapFrame : IDisposable
                 catch (Exception exception) { first ??= ExceptionDispatchInfo.Capture(exception); }
             }
 
+            _presentationScope?.CompletePresentation(
+                LabelPresentationTerminalReason.DisposedBeforeExecution);
             first?.Throw();
         }
     }

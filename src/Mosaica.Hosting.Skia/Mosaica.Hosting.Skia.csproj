@@ -10,5 +10,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Mosaica.Hosting.Skia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.UI.Avalonia" />
   </ItemGroup>
 </Project>

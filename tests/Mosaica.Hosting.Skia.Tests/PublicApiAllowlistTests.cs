@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using Mosaica.Hosting.Skia;
 
@@ -6,6 +7,20 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed class PublicApiAllowlistTests
 {
+    [Fact]
+    public void HostingFriendAssembliesIncludeOnlyTheApprovedInternalConsumers()
+    {
+        var friends = typeof(MapSession).Assembly
+            .GetCustomAttributes<InternalsVisibleToAttribute>()
+            .Select(attribute => attribute.AssemblyName)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(
+            new[] { "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia" },
+            friends);
+    }
+
     [Fact]
     public void HostingSurfaceIsLimitedToSessionFrameAndInvalidationPayload()
     {

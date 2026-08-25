@@ -60,6 +60,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private readonly StyleDocumentContext _context;
     private readonly IStyleAssetResolver _resolver;
     private readonly RuntimeDiagnosticCollector _collector;
+    private readonly LabelPathDiagnosticCollector? _labelPathCollector;
     private readonly GlyphAssetManager _glyphManager;
     private readonly SpriteAssetManager? _spriteManager;
     private readonly SymbolPreparationRuntimeTestHooks? _testHooks;
@@ -101,6 +102,9 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(invalidate);
         _collector = new RuntimeDiagnosticCollector(context.Style, sink);
+        _labelPathCollector = LabelPathDiagnosticRegistry.TryGet(sink, out var labelCollector)
+            ? labelCollector
+            : null;
         _glyphManager = new GlyphAssetManager(
             context,
             resolver,
@@ -138,6 +142,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal StyleDocumentContext Context => _context;
     internal CompiledStyle Style => _context.Style;
     internal RuntimeDiagnosticCollector Collector => _collector;
+    internal LabelPathDiagnosticCollector? LabelPathCollector => _labelPathCollector;
     internal SpriteAssetManager? SpriteManager => _spriteManager;
     internal Task DisposeCompletion => _disposeCompletion.Task;
     internal Task ExternalRetirementCompletion => _externalRetirementCompletion.Task;
@@ -282,9 +287,143 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
         ArgumentNullException.ThrowIfNull(decoded);
 
+        // Keep the diagnostics-off path byte-for-byte equivalent in behavior
+        // to the established preparation pipeline.  In particular, do not
+        // allocate path identities or add callback timing to the hot path.
+        if (_labelPathCollector is null)
+        {
+            return PrepareTileWithoutDiagnostics(sourceId, tile, decoded, contentRevision);
+        }
+
+        var preparationIdentity = new PreparationScopeId(
+            sourceId,
+            tile,
+            contentRevision,
+            _context.Style.Revision);
+        var pathScope = _labelPathCollector?.BeginPreparation(preparationIdentity);
+        try
+        {
+            // All input work is deliberately local. No collector, manager, or live
+            // registration is touched until the operation permit below succeeds.
+            var build = BuildPrepared(sourceId, tile, decoded, contentRevision, pathScope);
+            _testHooks?.BeforeCommitPermit?.Invoke();
+            if (!TryEnterPrepareOperation())
+            {
+                throw new ObjectDisposedException(nameof(SymbolPreparationRuntime));
+            }
+
+            var prepared = new PreparedSymbolTileData(
+                sourceId,
+                tile,
+                contentRevision,
+                _context.Style.Revision,
+                build.Labels,
+                build.Requests,
+                _ownerToken,
+                OnPreparedDisposed,
+                build.DeferredSymbols);
+            var registered = false;
+            try
+            {
+                // External callbacks (collector sinks, manager callbacks and
+                // invalidate) are all outside this runtime's gate.
+                foreach (var occurrence in build.SymbolOccurrences)
+                {
+                    _collector.RecordOccurrence(occurrence);
+                }
+
+                var retire = false;
+                for (var requestIndex = 0; requestIndex < build.Requests.Count; requestIndex++)
+                {
+                    _testHooks?.BeforeEnsureCommit?.Invoke(requestIndex);
+                    var request = build.Requests[requestIndex];
+                    var result = _ensureRangeRequested(
+                        request.FontStack,
+                        request.RepresentativeCodePoint);
+                    _labelPathCollector?.RecordAssetState(
+                        request.Identity,
+                        result switch
+                        {
+                            GlyphEnsureResult.SuppressedRetryRequired => LabelDiagnosticReason.Pending,
+                            GlyphEnsureResult.EpochExhausted => LabelDiagnosticReason.Failure,
+                            GlyphEnsureResult.Disposed => LabelDiagnosticReason.Failure,
+                            _ => LabelDiagnosticReason.Pending,
+                        },
+                        result switch
+                        {
+                            GlyphEnsureResult.Accepted
+                                or GlyphEnsureResult.AlreadyTracked
+                                or GlyphEnsureResult.SuppressedQueuedInternally
+                                => LabelDiagnosticOutcome.Accepted,
+                            _ => LabelDiagnosticOutcome.Reached,
+                        });
+                    switch (result)
+                    {
+                        case GlyphEnsureResult.SuppressedRetryRequired:
+                            prepared.TrySetRetryRequired(build.RequestIndex[request]);
+                            break;
+                        case GlyphEnsureResult.EpochExhausted:
+                        case GlyphEnsureResult.Disposed:
+                            retire = true;
+                            break;
+                        case GlyphEnsureResult.Accepted:
+                        case GlyphEnsureResult.AlreadyTracked:
+                        case GlyphEnsureResult.SuppressedQueuedInternally:
+                            break;
+                        default:
+                            throw new InvalidOperationException("Unknown glyph ensure result.");
+                    }
+                }
+
+                if (retire)
+                {
+                    prepared.RetireRetries();
+                }
+
+                _testHooks?.BeforeRegistration?.Invoke();
+                lock (_gate)
+                {
+                    // The permit linearizes before a concurrent RequestDispose;
+                    // therefore this registration is completed even when disposal
+                    // is now waiting for this operation to leave.
+                    _live.Add(prepared);
+                    registered = true;
+                }
+
+                _testHooks?.AfterRegistration?.Invoke(prepared);
+
+                return prepared;
+            }
+            finally
+            {
+                if (!registered)
+                {
+                    prepared.Dispose();
+                }
+
+                LeaveOperation();
+            }
+        }
+        catch
+        {
+            pathScope?.Abort();
+            throw;
+        }
+        finally
+        {
+            pathScope?.Complete();
+        }
+    }
+
+    private PreparedSymbolTileData PrepareTileWithoutDiagnostics(
+        string sourceId,
+        TileId tile,
+        DecodedVectorTile decoded,
+        TileContentRevision contentRevision)
+    {
         // All input work is deliberately local. No collector, manager, or live
         // registration is touched until the operation permit below succeeds.
-        var build = BuildPrepared(sourceId, tile, decoded, contentRevision);
+        var build = BuildPreparedWithoutDiagnostics(sourceId, tile, decoded, contentRevision);
         _testHooks?.BeforeCommitPermit?.Invoke();
         if (!TryEnterPrepareOperation())
         {
@@ -304,8 +443,6 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         var registered = false;
         try
         {
-            // External callbacks (collector sinks, manager callbacks and
-            // invalidate) are all outside this runtime's gate.
             foreach (var occurrence in build.SymbolOccurrences)
             {
                 _collector.RecordOccurrence(occurrence);
@@ -345,15 +482,11 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             _testHooks?.BeforeRegistration?.Invoke();
             lock (_gate)
             {
-                // The permit linearizes before a concurrent RequestDispose;
-                // therefore this registration is completed even when disposal
-                // is now waiting for this operation to leave.
                 _live.Add(prepared);
                 registered = true;
             }
 
             _testHooks?.AfterRegistration?.Invoke(prepared);
-
             return prepared;
         }
         finally
@@ -789,6 +922,192 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         string sourceId,
         TileId tile,
         DecodedVectorTile decoded,
+        TileContentRevision contentRevision,
+        LabelPathPreparationScope? pathScope)
+    {
+        if (pathScope is null)
+        {
+            return BuildPreparedWithoutDiagnostics(sourceId, tile, decoded, contentRevision);
+        }
+
+        var labels = new List<PreparedLabelData>();
+        var requests = new List<PreparedGlyphRequest>();
+        var deferredSymbols = new List<PreparedDeferredSymbolData>();
+        var requestMap = new Dictionary<PreparedGlyphRequest, PreparedGlyphRequest>();
+        var requestIndex = new Dictionary<PreparedGlyphRequest, int>();
+        var occurrences = new List<RuntimeDiagnosticOccurrence>();
+
+        foreach (var layer in _context.Style.Layers)
+        {
+            if (layer.Type != StyleLayerType.Symbol) continue;
+
+            var layerTrace = new LayerTraceId(
+                pathScope?.Identity ?? new PreparationScopeId(sourceId, tile, contentRevision, _context.Style.Revision),
+                layer.Id,
+                layer.DocumentLayerIndex,
+                layer.SourceLayer);
+            pathScope?.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D1Style,
+                LabelDiagnosticOutcome.Reached,
+                LabelDiagnosticReason.None,
+                preparation: layerTrace.Preparation,
+                layer: layerTrace,
+                detail: $"type={layer.Type};source={layer.SourceId};source-layer={layer.SourceLayer}"));
+
+            if (!string.Equals(layer.SourceId, sourceId, StringComparison.Ordinal))
+            {
+                pathScope?.Record(new LabelPathDiagnosticEvent(
+                    0,
+                    LabelDiagnosticStage.D2SourceFeature,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.SourceMismatch,
+                    preparation: layerTrace.Preparation,
+                    layer: layerTrace));
+                continue;
+            }
+
+            var matchedSourceLayer = false;
+            for (var decodedOrdinal = 0; decodedOrdinal < decoded.Layers.Count; decodedOrdinal++)
+            {
+                var decodedLayer = decoded.Layers[decodedOrdinal];
+                var decodedTrace = new DecodedLayerTraceId(
+                    layerTrace.Preparation,
+                    decodedOrdinal,
+                    decodedLayer.Name);
+                pathScope?.Record(new LabelPathDiagnosticEvent(
+                    0,
+                    LabelDiagnosticStage.D2SourceFeature,
+                    LabelDiagnosticOutcome.Reached,
+                    LabelDiagnosticReason.None,
+                    preparation: layerTrace.Preparation,
+                    layer: layerTrace,
+                    decodedLayer: decodedTrace));
+                if (!string.Equals(decodedLayer.Name, layer.SourceLayer, StringComparison.Ordinal)) continue;
+                matchedSourceLayer = true;
+                if (decodedLayer.Features.Count == 0)
+                {
+                    pathScope?.Record(new LabelPathDiagnosticEvent(
+                        0,
+                        LabelDiagnosticStage.D2SourceFeature,
+                        LabelDiagnosticOutcome.Terminal,
+                        LabelDiagnosticReason.SourceLayerMatchedFeatureCountZero,
+                        preparation: layerTrace.Preparation,
+                        layer: layerTrace,
+                        decodedLayer: decodedTrace));
+                }
+                for (var featureOrdinal = 0; featureOrdinal < decodedLayer.Features.Count; featureOrdinal++)
+                {
+                    var feature = decodedLayer.Features[featureOrdinal];
+                    var featureTrace = new FeatureTraceId(layerTrace, featureOrdinal);
+                    if (!layer.Matches(feature))
+                    {
+                        pathScope?.Record(new LabelPathDiagnosticEvent(
+                            0,
+                            LabelDiagnosticStage.D2SourceFeature,
+                            LabelDiagnosticOutcome.Terminal,
+                            LabelDiagnosticReason.FilterFalse,
+                            preparation: layerTrace.Preparation,
+                            layer: layerTrace,
+                            decodedLayer: decodedTrace,
+                            feature: featureTrace));
+                        continue;
+                    }
+
+                    if (feature.Geometry is MvtLineGeometry)
+                    {
+                        deferredSymbols.Add(new PreparedDeferredSymbolData(
+                            new PreparedLabelIdentity(
+                                sourceId,
+                                tile,
+                                contentRevision,
+                                _context.Style.Revision,
+                                layer.Id,
+                                layer.DocumentLayerIndex,
+                                layer.SourceLayer,
+                                featureOrdinal,
+                                0),
+                            layer,
+                            feature,
+                            DeferredGeometryKind.LineString));
+                        pathScope?.Record(new LabelPathDiagnosticEvent(
+                            0,
+                            LabelDiagnosticStage.D2SourceFeature,
+                            LabelDiagnosticOutcome.Terminal,
+                            LabelDiagnosticReason.DeferredLinePlacement,
+                            preparation: layerTrace.Preparation,
+                            layer: layerTrace,
+                            decodedLayer: decodedTrace,
+                            feature: featureTrace));
+                        continue;
+                    }
+
+                    if (feature.Geometry is not MvtPointGeometry points)
+                    {
+                        pathScope?.Record(new LabelPathDiagnosticEvent(
+                            0,
+                            LabelDiagnosticStage.D2SourceFeature,
+                            LabelDiagnosticOutcome.Terminal,
+                            LabelDiagnosticReason.UnsupportedGeometry,
+                            preparation: layerTrace.Preparation,
+                            layer: layerTrace,
+                            decodedLayer: decodedTrace,
+                            feature: featureTrace));
+                        continue;
+                    }
+
+                    for (var pointOrdinal = 0; pointOrdinal < points.Points.Count; pointOrdinal++)
+                    {
+                        var candidate = PreparePoint(
+                            layer,
+                            feature,
+                            points.Points[pointOrdinal],
+                            decodedLayer.Extent,
+                            featureOrdinal,
+                            pointOrdinal,
+                            sourceId,
+                            tile,
+                            contentRevision,
+                            requestMap,
+                            requestIndex,
+                            requests,
+                            pathScope,
+                            decodedTrace,
+                            featureTrace);
+                        if (candidate is null) continue;
+                        occurrences.AddRange(candidate.Occurrences);
+                        if (candidate.Label is not null)
+                        {
+                            labels.Add(candidate.Label);
+                        }
+                    }
+                }
+            }
+
+            if (!matchedSourceLayer)
+            {
+                pathScope?.Record(new LabelPathDiagnosticEvent(
+                    0,
+                    LabelDiagnosticStage.D2SourceFeature,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.SourceLayerAbsent,
+                    preparation: layerTrace.Preparation,
+                    layer: layerTrace));
+            }
+        }
+
+        if (requests.Count > 0 && _context.Style.Glyphs is null)
+        {
+            throw new InvalidOperationException("The style does not define a glyphs descriptor.");
+        }
+
+        return new PreparedBuild(labels, requests, requestIndex, occurrences, deferredSymbols);
+    }
+
+    private PreparedBuild BuildPreparedWithoutDiagnostics(
+        string sourceId,
+        TileId tile,
+        DecodedVectorTile decoded,
         TileContentRevision contentRevision)
     {
         var labels = new List<PreparedLabelData>();
@@ -834,7 +1153,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
                     for (var pointOrdinal = 0; pointOrdinal < points.Points.Count; pointOrdinal++)
                     {
-                        var candidate = PreparePoint(
+                        var candidate = PreparePointWithoutDiagnostics(
                             layer,
                             feature,
                             points.Points[pointOrdinal],
@@ -867,6 +1186,209 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     }
 
     private PointBuild? PreparePoint(
+        CompiledLayer layer,
+        DecodedFeature feature,
+        TileLocalPoint anchor,
+        uint extent,
+        int featureOrdinal,
+        int pointOrdinal,
+        string sourceId,
+        TileId tile,
+        TileContentRevision contentRevision,
+        Dictionary<PreparedGlyphRequest, PreparedGlyphRequest> requestMap,
+        Dictionary<PreparedGlyphRequest, int> requestIndex,
+        List<PreparedGlyphRequest> requests,
+        LabelPathPreparationScope? pathScope,
+        DecodedLayerTraceId decodedTrace,
+        FeatureTraceId featureTrace)
+    {
+        var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
+        var context = new StyleEvaluationContext(0, feature);
+        var failures = new List<RuntimeDiagnosticOccurrence>();
+        PreparedTextData? text = null;
+
+        var textField = EvaluateFeatureOnly(symbol.TextField, context);
+        pathScope?.Record(new LabelPathDiagnosticEvent(
+            0,
+            LabelDiagnosticStage.D3Evaluation,
+            textField.IsSuccess ? LabelDiagnosticOutcome.Reached : LabelDiagnosticOutcome.Terminal,
+            textField.IsSuccess ? LabelDiagnosticReason.None : LabelDiagnosticReason.EvaluationFailure,
+            preparation: featureTrace.Layer.Preparation,
+            layer: featureTrace.Layer,
+            decodedLayer: decodedTrace,
+            feature: featureTrace,
+            detail: $"role=text;failure={textField.Failure}"));
+        if (textField.IsSuccess)
+        {
+            var font = EvaluateFeatureOnly(symbol.TextFont, context);
+            var transform = EvaluateFeatureOnly(symbol.TextTransform, context);
+            pathScope?.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D3Evaluation,
+                font.IsSuccess && transform.IsSuccess
+                    ? LabelDiagnosticOutcome.Reached
+                    : LabelDiagnosticOutcome.Terminal,
+                font.IsSuccess && transform.IsSuccess
+                    ? LabelDiagnosticReason.None
+                    : LabelDiagnosticReason.EvaluationFailure,
+                preparation: featureTrace.Layer.Preparation,
+                layer: featureTrace.Layer,
+                decodedLayer: decodedTrace,
+                feature: featureTrace,
+                detail: "role=text-style"));
+            if (!font.IsSuccess)
+            {
+                failures.Add(SymbolRuntimeDiagnosticFactory.Create(
+                    layer.DocumentLayerIndex, SymbolDiagnosticRole.Text, font.Failure));
+            }
+            else if (!transform.IsSuccess)
+            {
+                failures.Add(SymbolRuntimeDiagnosticFactory.Create(
+                    layer.DocumentLayerIndex, SymbolDiagnosticRole.Text, transform.Failure));
+            }
+            else
+            {
+                var resolved = ApplyTransform(textField.Value, transform.Value);
+                pathScope?.Record(new LabelPathDiagnosticEvent(
+                    0,
+                    LabelDiagnosticStage.D3Evaluation,
+                    LabelDiagnosticOutcome.Reached,
+                    LabelDiagnosticReason.None,
+                    preparation: featureTrace.Layer.Preparation,
+                    layer: featureTrace.Layer,
+                    decodedLayer: decodedTrace,
+                    feature: featureTrace,
+                    resolvedText: resolved));
+                var codePoints = EnumerateScalars(resolved);
+                var labelRequests = new List<PreparedGlyphRequest>();
+                var seen = new HashSet<PreparedGlyphRequest>();
+                foreach (var codePoint in codePoints)
+                {
+                    if (codePoint == 0x000A) continue;
+                    var request = new PreparedGlyphRequest(
+                        font.Value,
+                        GlyphAssetManager.GenerateRange(codePoint),
+                        codePoint);
+                    if (!seen.Add(request)) continue;
+                    if (!requestMap.TryGetValue(request, out var canonical))
+                    {
+                        canonical = request;
+                        requestMap.Add(request, canonical);
+                        requestIndex.Add(canonical, requests.Count);
+                        requests.Add(canonical);
+                    }
+                    labelRequests.Add(canonical);
+                }
+
+                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests);
+            }
+        }
+        else
+        {
+            failures.Add(SymbolRuntimeDiagnosticFactory.Create(
+                layer.DocumentLayerIndex, SymbolDiagnosticRole.Text, textField.Failure));
+        }
+
+        PreparedIconValue icon;
+        var iconRequested = false;
+        if ((symbol.IconImage.Dependencies & StyleDependencies.Zoom) != 0)
+        {
+            icon = PreparedIconValue.DeferredCamera;
+            iconRequested = true;
+            pathScope?.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D3Evaluation,
+                LabelDiagnosticOutcome.Reached,
+                LabelDiagnosticReason.DeferredCameraIcon,
+                preparation: featureTrace.Layer.Preparation,
+                layer: featureTrace.Layer,
+                decodedLayer: decodedTrace,
+                feature: featureTrace,
+                detail: "role=icon;camera-deferred"));
+        }
+        else
+        {
+            var image = symbol.IconImage.Evaluate(context);
+            pathScope?.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D3Evaluation,
+                image.IsSuccess ? LabelDiagnosticOutcome.Reached : LabelDiagnosticOutcome.Terminal,
+                image.IsSuccess ? LabelDiagnosticReason.None : LabelDiagnosticReason.EvaluationFailure,
+                preparation: featureTrace.Layer.Preparation,
+                layer: featureTrace.Layer,
+                decodedLayer: decodedTrace,
+                feature: featureTrace,
+                detail: "role=icon"));
+            if (!image.IsSuccess)
+            {
+                failures.Add(SymbolRuntimeDiagnosticFactory.Create(
+                    layer.DocumentLayerIndex, SymbolDiagnosticRole.Icon, image.Failure));
+                icon = PreparedIconValue.None;
+                iconRequested = true;
+            }
+            else
+            {
+                icon = PreparedIconValue.Resolved(image.Value);
+                iconRequested = image.Value.Length > 0;
+            }
+        }
+
+        if (text is null && !iconRequested)
+        {
+            pathScope?.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D4Prepared,
+                LabelDiagnosticOutcome.Terminal,
+                LabelDiagnosticReason.PreparedTransactionFailure,
+                preparation: featureTrace.Layer.Preparation,
+                layer: featureTrace.Layer,
+                decodedLayer: decodedTrace,
+                feature: featureTrace,
+                detail: "text absent and icon not requested"));
+            return new PointBuild(null, failures);
+        }
+        if (text is null && icon.IsNone)
+        {
+            pathScope?.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D4Prepared,
+                LabelDiagnosticOutcome.Terminal,
+                LabelDiagnosticReason.PreparedTransactionFailure,
+                preparation: featureTrace.Layer.Preparation,
+                layer: featureTrace.Layer,
+                decodedLayer: decodedTrace,
+                feature: featureTrace,
+                detail: "text absent and icon is none"));
+            return new PointBuild(null, failures);
+        }
+        var identity = new PreparedLabelIdentity(
+            sourceId,
+            tile,
+            contentRevision,
+            _context.Style.Revision,
+            layer.Id,
+            layer.DocumentLayerIndex,
+            layer.SourceLayer,
+            featureOrdinal,
+            pointOrdinal);
+        var label = new PreparedLabelData(identity, layer, feature, anchor, extent, text, icon, iconRequested);
+        pathScope?.Record(new LabelPathDiagnosticEvent(
+            0,
+            LabelDiagnosticStage.D4Prepared,
+            LabelDiagnosticOutcome.Accepted,
+            LabelDiagnosticReason.Prepared,
+            preparation: featureTrace.Layer.Preparation,
+            layer: featureTrace.Layer,
+            decodedLayer: decodedTrace,
+            feature: featureTrace,
+            prepared: new PreparedLabelId(featureTrace, pointOrdinal),
+            resolvedText: text?.ResolvedText,
+            count: label.Text?.GlyphRequests.Count ?? 0,
+            detail: $"icon={icon.Kind};requests={label.Text?.GlyphRequests.Count ?? 0}"));
+        return new PointBuild(label, failures);
+    }
+
+    private PointBuild? PreparePointWithoutDiagnostics(
         CompiledLayer layer,
         DecodedFeature feature,
         TileLocalPoint anchor,
@@ -921,6 +1443,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                         requestIndex.Add(canonical, requests.Count);
                         requests.Add(canonical);
                     }
+
                     labelRequests.Add(canonical);
                 }
 
@@ -961,10 +1484,12 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         {
             return new PointBuild(null, failures);
         }
+
         if (text is null && icon.IsNone)
         {
             return new PointBuild(null, failures);
         }
+
         var identity = new PreparedLabelIdentity(
             sourceId,
             tile,
@@ -1264,6 +1789,10 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
     private void OnControlEvent(GlyphAssetManagerControlEventEnvelope envelope)
     {
+        _labelPathCollector?.RecordAssetControl(
+            envelope.Kind.ToString(),
+            envelope.Sequence,
+            envelope.Revision);
         if (envelope.Kind is GlyphAssetManagerControlEventKind.EpochExhausted
             or GlyphAssetManagerControlEventKind.Disposed)
         {
@@ -1273,6 +1802,10 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
     private void OnSpriteControlEvent(SpriteAssetManagerControlEventEnvelope envelope)
     {
+        _labelPathCollector?.RecordAssetControl(
+            envelope.Kind.ToString(),
+            envelope.Sequence,
+            envelope.Revision);
         if (envelope.Kind is SpriteAssetManagerControlEventKind.EpochExhausted
             or SpriteAssetManagerControlEventKind.Disposed)
         {

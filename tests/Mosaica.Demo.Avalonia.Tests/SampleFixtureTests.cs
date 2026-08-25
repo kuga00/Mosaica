@@ -21,18 +21,27 @@ public sealed class SampleFixtureTests
         var longitude = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_LONGITUDE");
         var latitude = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_LATITUDE");
         var zoom = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_ZOOM");
+        var traceDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "mosaica-label-fixture-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(traceDirectory);
+        var tracePath = Path.Combine(traceDirectory, "labels.jsonl");
 
         var args = new[]
         {
             "--style", style!, "--pmtiles", pmTiles!, "--source-id", source!,
             "--longitude", longitude!, "--latitude", latitude!, "--zoom", zoom!,
+            "--label-trace", tracePath,
         };
         Assert.True(SampleOptions.TryParse(args, out var options, out var error), error);
 
         var requests = new List<Uri>();
         var previousFactory = SampleMapResources.HttpClientFactoryForTesting;
+        var previousDisposeOrder = SampleMapResources.DisposeOrderObserverForTesting;
+        var disposeOrder = new List<string>();
         SampleMapResources.HttpClientFactoryForTesting = () =>
             new HttpClient(new RecordingHttpMessageHandler(requests), disposeHandler: true);
+        SampleMapResources.DisposeOrderObserverForTesting = disposeOrder.Add;
 
         SampleMapResources? resources = null;
         var beforeCleanup = SampleMapResources.CleanupCountsForTesting;
@@ -167,6 +176,8 @@ public sealed class SampleFixtureTests
                 await resources.DisposeAsync();
             }
 
+            SampleMapResources.DisposeOrderObserverForTesting = previousDisposeOrder;
+
             Assert.Equal(1, resources?.DisposeCountForTesting);
         }
 
@@ -175,6 +186,98 @@ public sealed class SampleFixtureTests
         Assert.Equal(beforeCleanup.Reader + 1, afterCleanup.Reader);
         Assert.Equal(beforeCleanup.Client + 1, afterCleanup.Client);
         Assert.Equal(0, SampleMapResources.ActiveOwnerCountForTesting);
+        Assert.True(File.Exists(tracePath));
+        Assert.True(
+            disposeOrder.IndexOf("collector-retire") >= 0
+            && disposeOrder.IndexOf("writer-dispose") > disposeOrder.IndexOf("collector-retire"),
+            string.Join(",", disposeOrder));
+        try { Directory.Delete(traceDirectory, recursive: true); }
+        catch { }
+    }
+
+    [FixtureFact]
+    public async Task ResourceDisposePublishesSharedCompletionBeforeCleanupRunner()
+    {
+        var style = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_STYLE");
+        var pmTiles = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_PMTILES");
+        var source = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_SOURCE_ID");
+        var longitude = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_LONGITUDE");
+        var latitude = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_LATITUDE");
+        var zoom = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_ZOOM");
+        var traceDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "mosaica-label-dispose-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(traceDirectory);
+        var tracePath = Path.Combine(traceDirectory, "labels.jsonl");
+        var args = new[]
+        {
+            "--style", style!, "--pmtiles", pmTiles!, "--source-id", source!,
+            "--longitude", longitude!, "--latitude", latitude!, "--zoom", zoom!,
+            "--label-trace", tracePath,
+        };
+        Assert.True(SampleOptions.TryParse(args, out var options, out var error), error);
+
+        var requests = new List<Uri>();
+        var previousFactory = SampleMapResources.HttpClientFactoryForTesting;
+        var previousRunner = SampleMapResources.DisposeRunnerObserverForTesting;
+        var previousOrder = SampleMapResources.DisposeOrderObserverForTesting;
+        var disposeOrder = new List<string>();
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var reentrantCompletions = new List<Task>();
+        var gateHeldByRunner = false;
+        SampleMapResources.HttpClientFactoryForTesting = () =>
+            new HttpClient(new RecordingHttpMessageHandler(requests), disposeHandler: true);
+        SampleMapResources.DisposeOrderObserverForTesting = disposeOrder.Add;
+        SampleMapResources? resources = null;
+        try
+        {
+            resources = await SampleMapResources.ComposeAsync(options!, CancellationToken.None);
+            SampleMapResources.DisposeRunnerObserverForTesting = () =>
+            {
+                gateHeldByRunner = resources!.IsDisposeGateHeldForTesting;
+                lock (reentrantCompletions)
+                {
+                    reentrantCompletions.Add(resources!.DisposeAsync().AsTask());
+                }
+
+                entered.Set();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(10)));
+            };
+
+            var first = resources.DisposeAsync().AsTask();
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            var second = resources.DisposeAsync().AsTask();
+            var concurrent = Task.Run(() => resources.DisposeAsync().AsTask());
+            Assert.Same(first, second);
+            release.Set();
+            await Task.WhenAll(first, second, concurrent);
+            Task[] reentrant;
+            lock (reentrantCompletions) reentrant = reentrantCompletions.ToArray();
+            Assert.True(reentrant.Length == 1);
+            Assert.Same(first, reentrant[0]);
+            Assert.False(gateHeldByRunner);
+            Assert.True(resources.IsDisposed);
+            Assert.Equal(1, resources.DisposeCountForTesting);
+            Assert.True(
+                disposeOrder.IndexOf("collector-retire") >= 0
+                && disposeOrder.IndexOf("writer-dispose") > disposeOrder.IndexOf("collector-retire"),
+                string.Join(",", disposeOrder));
+        }
+        finally
+        {
+            release.Set();
+            SampleMapResources.DisposeRunnerObserverForTesting = previousRunner;
+            SampleMapResources.DisposeOrderObserverForTesting = previousOrder;
+            SampleMapResources.HttpClientFactoryForTesting = previousFactory;
+            if (resources is not null && !resources.IsDisposed)
+            {
+                await resources.DisposeAsync();
+            }
+
+            try { Directory.Delete(traceDirectory, recursive: true); }
+            catch { }
+        }
     }
 
     private static SKBitmap Decode(Bitmap frame)

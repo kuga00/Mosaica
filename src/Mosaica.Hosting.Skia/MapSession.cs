@@ -491,9 +491,27 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 return null;
             }
 
+            var hostingFrame = _runtimeOwner?.Runtime.LabelPathCollector is not null
+                ? HostingFrameId.Create(
+                    _generation,
+                    _submissionRevision,
+                    _presentationRevision,
+                    _viewport)
+                : (HostingFrameId?)null;
+            var presentationScope = hostingFrame is { } admittedFrame
+                ? _runtimeOwner?.Runtime.LabelPathCollector?.BeginPresentation(admittedFrame)
+                : null;
+            var presentationCapability = presentationScope is not null
+                ? new LabelPathPresentationTerminalCapability(
+                    presentationScope,
+                    _runtimeOwner?.Runtime.LabelPathCollector)
+                : null;
+
             capture = new BuildCapture(
                 _generation,
                 _submissionRevision,
+                hostingFrame,
+                presentationCapability,
                 _viewport,
                 _targetPlacements.ToArray(),
                 _drawablePlacements.ToArray(),
@@ -538,6 +556,8 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             {
                 foreach (var lease in leases.Values.Reverse()) lease.Dispose();
                 leases.Clear();
+                capture.PresentationCapability?.Abort(
+                    LabelPresentationTerminalReason.FrameUnavailable);
                 NotifyFrameObserver(observations);
                 return null;
             }
@@ -546,30 +566,57 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             {
                 var labelItems = items
                     .OrderByDescending(static item => item.Origin)
-                    .Select(static item => new LabelFrameItem<SkiaPreparedTile>(item.Placement, item.Lease))
+                    .Select(static item => new LabelFrameItem<SkiaPreparedTile>(
+                        item.Placement,
+                        item.Lease,
+                        item.Origin))
                     .ToArray();
                 labelOrigins = items
                     .OrderByDescending(static item => item.Origin)
                     .Select(static item => item.Origin)
                     .ToArray();
-                labelPlan = capture.RuntimeOwner.Pass.Planner.PrepareFrame(
-                    labelItems,
-                    capture.Viewport,
-                    capture.Permit,
-                    CancellationToken.None);
+                labelPlan = capture.HostingFrame is { } hostingFrame
+                    ? capture.RuntimeOwner.Pass.Planner.PrepareFrame(
+                        labelItems,
+                        capture.Viewport,
+                        hostingFrame,
+                        capture.Permit,
+                        CancellationToken.None)
+                    : capture.RuntimeOwner.Pass.Planner.PrepareFrame(
+                        labelItems,
+                        capture.Viewport,
+                        capture.Permit,
+                        CancellationToken.None);
 
             }
 
-            var frame = new MapFrame(
-                capture.Generation,
-                capture.SubmissionRevision,
-                capture.Viewport,
-                _renderer,
-                items.OrderBy(static item => item.Origin).ToArray(),
-                leases.Values.ToArray(),
-                labelPlan,
-                labelPlan is null ? null : capture.Viewport,
-                labelOrigins);
+            MapFrame frame;
+            try
+            {
+                frame = new MapFrame(
+                    capture.Generation,
+                    capture.SubmissionRevision,
+                    capture.Viewport,
+                    _renderer,
+                    items.OrderBy(static item => item.Origin).ToArray(),
+                    leases.Values.ToArray(),
+                    labelPlan,
+                    labelPlan is null ? null : capture.Viewport,
+                    labelOrigins,
+                    capture.HostingFrame,
+                    capture.RuntimeOwner?.Runtime.LabelPathCollector,
+                    presentationScope: null);
+            }
+            catch
+            {
+                capture.PresentationCapability?.Abort(
+                    LabelPresentationTerminalReason.ConstructorFailure);
+                throw;
+            }
+            if (capture.PresentationCapability is not null)
+            {
+                frame.AdoptPresentationLifetime(capture.PresentationCapability);
+            }
             NotifyFrameObserver(observations);
             return frame;
         }
@@ -577,12 +624,16 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         {
             labelPlan?.Dispose();
             foreach (var lease in leases.Values.Reverse()) lease.Dispose();
+            capture.PresentationCapability?.Abort(
+                LabelPresentationTerminalReason.FrameBuildAborted);
             return null;
         }
         catch
         {
             labelPlan?.Dispose();
             foreach (var lease in leases.Values.Reverse()) lease.Dispose();
+            capture.PresentationCapability?.Abort(
+                LabelPresentationTerminalReason.FrameBuildAborted);
             throw;
         }
         finally
@@ -1157,6 +1208,8 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
     private sealed record BuildCapture(
         long Generation,
         long SubmissionRevision,
+        HostingFrameId? HostingFrame,
+        LabelPathPresentationTerminalCapability? PresentationCapability,
         ViewportSnapshot Viewport,
         IReadOnlyList<TilePlacement> TargetPlacements,
         IReadOnlyList<MapPresentationPlacement> DrawablePlacements,

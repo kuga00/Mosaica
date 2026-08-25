@@ -25,6 +25,8 @@ public sealed class MapControl : Control, IAsyncDisposable
     private static readonly AsyncLocal<Func<bool>?> StyleControllerDispatchObserver = new();
     private static readonly AsyncLocal<Func<Action, Action>?> RuntimeInvalidatePostWrapperObserver = new();
     private static readonly AsyncLocal<Func<Task>?> DisposeControllerObserver = new();
+    private static readonly AsyncLocal<Action?> InvalidateVisualObserver = new();
+    private static readonly AsyncLocal<Action?> ReadyAdmissionBeforeCommitObserver = new();
     private string? _sourceStyleDiagnostic;
     private TileVisibilitySnapshot? _tileVisibilitySnapshot;
     private long _appliedTileVisibilityRevision = -1;
@@ -116,6 +118,18 @@ public sealed class MapControl : Control, IAsyncDisposable
     {
         get => DisposeControllerObserver.Value;
         set => DisposeControllerObserver.Value = value;
+    }
+
+    internal static Action? InvalidateVisualObserverForTesting
+    {
+        get => InvalidateVisualObserver.Value;
+        set => InvalidateVisualObserver.Value = value;
+    }
+
+    internal static Action? ReadyAdmissionBeforeCommitObserverForTesting
+    {
+        get => ReadyAdmissionBeforeCommitObserver.Value;
+        set => ReadyAdmissionBeforeCommitObserver.Value = value;
     }
 
     public static readonly StyledProperty<IMvtTileSource?> SourceProperty =
@@ -265,6 +279,9 @@ public sealed class MapControl : Control, IAsyncDisposable
     internal long SubmitCount => _controller.SubmitCount;
     internal int InvalidateRequestCount => Volatile.Read(ref _invalidateRequestCount);
 
+    internal void ApplyReadyNotificationForTesting(MapController.ReadyNotification notification) =>
+        ApplyReadyNotification(notification);
+
     internal void RuntimeInvalidateForTesting(long generation) => OnRuntimeInvalidate(generation);
     internal int RenderPassCountForTesting => Volatile.Read(ref _renderPassCount);
     internal bool IsAnimationFramePendingForTesting => _interactiveRefresh.IsFramePending;
@@ -336,7 +353,8 @@ public sealed class MapControl : Control, IAsyncDisposable
         // and desktop composition paths.
         context.FillRectangle(Brushes.Transparent, new Rect(Bounds.Size));
 
-        var plan = _controller.TryCreateMapFramePlan();
+        var renderAttempt = _controller.BeginUiRenderAttempt();
+        var plan = _controller.TryCreateMapFramePlan(renderAttempt);
         if (plan is null)
         {
             return;
@@ -581,12 +599,36 @@ public sealed class MapControl : Control, IAsyncDisposable
 
     private void ApplyReadyNotification(MapController.ReadyNotification notification)
     {
-        if (_disposed || !_controller.IsCurrentReadyNotification(notification))
+        if (_disposed)
         {
             return;
         }
 
-        RequestInvalidate();
+        // Preserve the legacy no-diagnostics ready path exactly: it has no
+        // canonical admission token and should only perform the existing
+        // current-notification check plus one production invalidation.
+        if (_controller.LabelPathCollectorForTesting is null)
+        {
+            if (!_controller.IsCurrentReadyNotification(notification))
+            {
+                return;
+            }
+
+            RequestInvalidate();
+            return;
+        }
+
+        // Admission is the first production linearization point.  Only an
+        // accepted notification receives an invalidation sequence.  The
+        // interval before RequestInvalidate is intentional: retirement may
+        // win it and seal the uncommitted entry without a sequence.
+        if (!_controller.TryAcceptReadyNotification(notification, out var admission))
+        {
+            return;
+        }
+
+        ReadyAdmissionBeforeCommitObserverForTesting?.Invoke();
+        RequestInvalidate(admission?.Identity ?? notification.Invalidation, admission);
     }
 
     private void OnCenterChanged(AvaloniaPropertyChangedEventArgs args)
@@ -835,9 +877,19 @@ public sealed class MapControl : Control, IAsyncDisposable
     private static CameraState CreateCamera(LngLat center, double zoom) =>
         new(WebMercator.Project(center), zoom, 0, Insets.Zero);
 
-    private void RequestInvalidate()
+    private void RequestInvalidate(
+        UiInvalidationTraceId? acceptedInvalidation = null,
+        UiInvalidationAdmissionToken? admission = null,
+        long? requestSequence = null,
+        bool sequenceCommitted = false)
     {
-        Interlocked.Increment(ref _invalidateRequestCount);
+        var sequence = requestSequence ?? Interlocked.Increment(ref _invalidateRequestCount);
+        if (acceptedInvalidation is { } invalidation && !sequenceCommitted)
+        {
+            _controller.RecordUiInvalidationRequest(invalidation, sequence, admission);
+        }
+
+        InvalidateVisualObserverForTesting?.Invoke();
         InvalidateVisual();
     }
 

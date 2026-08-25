@@ -19,6 +19,8 @@ internal sealed class SampleMapResources : ISampleComposedResources
 {
     internal const int MaxStyleBytes = 16 * 1024 * 1024;
     private static readonly AsyncLocal<Func<HttpClient>?> HttpClientFactoryObserver = new();
+    private static readonly AsyncLocal<Action<string>?> DisposeOrderObserver = new();
+    private static readonly AsyncLocal<Action?> DisposeRunnerObserver = new();
     private static int _activeOwnerCount;
     private static int _sourceDisposeCount;
     private static int _readerDisposeCount;
@@ -29,9 +31,21 @@ internal sealed class SampleMapResources : ISampleComposedResources
     private readonly FileRandomAccessReader _reader;
     private readonly PmTilesTileSource _source;
     private readonly SampleDiagnosticSink _diagnosticSink;
+    private readonly LabelPathDiagnosticCollector? _labelTraceCollector;
+    private readonly LabelPathDiagnosticRegistrationToken? _labelTraceRegistration;
+    private readonly LabelTraceWriter? _labelTraceWriter;
     private Task? _disposeTask;
     private Exception? _cleanupFault;
     private int _disposeCount;
+
+    private sealed record DisposeCapture(
+        SampleDiagnosticSink DiagnosticSink,
+        LabelPathDiagnosticRegistrationToken? LabelTraceRegistration,
+        LabelPathDiagnosticCollector? LabelTraceCollector,
+        LabelTraceWriter? LabelTraceWriter,
+        PmTilesTileSource Source,
+        FileRandomAccessReader Reader,
+        HttpClient HttpClient);
 
     private SampleMapResources(
         StyleDocumentContext context,
@@ -39,7 +53,10 @@ internal sealed class SampleMapResources : ISampleComposedResources
         FileRandomAccessReader reader,
         PmTilesTileSource source,
         StyleRuntimeBinding binding,
-        SampleDiagnosticSink diagnosticSink)
+        SampleDiagnosticSink diagnosticSink,
+        LabelPathDiagnosticCollector? labelTraceCollector,
+        LabelPathDiagnosticRegistrationToken? labelTraceRegistration,
+        LabelTraceWriter? labelTraceWriter)
     {
         Context = context;
         Style = context.Style;
@@ -48,6 +65,9 @@ internal sealed class SampleMapResources : ISampleComposedResources
         _source = source;
         RuntimeBinding = binding;
         _diagnosticSink = diagnosticSink;
+        _labelTraceCollector = labelTraceCollector;
+        _labelTraceRegistration = labelTraceRegistration;
+        _labelTraceWriter = labelTraceWriter;
         Interlocked.Increment(ref _activeOwnerCount);
     }
 
@@ -66,6 +86,8 @@ internal sealed class SampleMapResources : ISampleComposedResources
         }
     }
 
+    internal bool IsDisposeGateHeldForTesting => Monitor.IsEntered(_gate);
+
     internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
     internal static int ActiveOwnerCountForTesting => Volatile.Read(ref _activeOwnerCount);
     internal static ResourceCleanupCounts CleanupCountsForTesting => new(
@@ -77,6 +99,18 @@ internal sealed class SampleMapResources : ISampleComposedResources
     {
         get => HttpClientFactoryObserver.Value;
         set => HttpClientFactoryObserver.Value = value;
+    }
+
+    internal static Action<string>? DisposeOrderObserverForTesting
+    {
+        get => DisposeOrderObserver.Value;
+        set => DisposeOrderObserver.Value = value;
+    }
+
+    internal static Action? DisposeRunnerObserverForTesting
+    {
+        get => DisposeRunnerObserver.Value;
+        set => DisposeRunnerObserver.Value = value;
     }
 
     internal Exception? CleanupFault
@@ -97,6 +131,10 @@ internal sealed class SampleMapResources : ISampleComposedResources
         HttpClient? client = null;
         FileRandomAccessReader? reader = null;
         PmTilesTileSource? source = null;
+        LabelPathDiagnosticCollector? labelTraceCollector = null;
+        LabelPathDiagnosticRegistrationToken? labelTraceRegistration = null;
+        LabelTraceWriter? labelTraceWriter = null;
+        SampleDiagnosticSink? diagnosticSink = null;
         try
         {
             var bytes = await ReadStyleAsync(options.StylePath, cancellationToken)
@@ -123,7 +161,20 @@ internal sealed class SampleMapResources : ISampleComposedResources
                     $"PMTiles descriptor id '{source.Descriptor.Id}' does not match source '{options.SourceId}'.");
             }
 
-            var diagnosticSink = new SampleDiagnosticSink();
+            diagnosticSink = new SampleDiagnosticSink();
+            if (options.LabelTracePath is { } tracePath)
+            {
+                labelTraceCollector = new LabelPathDiagnosticCollector();
+                if (!LabelPathDiagnosticRegistry.TryAttach(
+                        diagnosticSink,
+                        labelTraceCollector,
+                        out labelTraceRegistration))
+                {
+                    throw new InvalidOperationException("The label trace sink is already registered.");
+                }
+
+                labelTraceWriter = new LabelTraceWriter(labelTraceCollector, tracePath);
+            }
             var resolver = new HttpStyleAssetResolver(client);
             var binding = new StyleRuntimeBinding(
                 context,
@@ -137,10 +188,25 @@ internal sealed class SampleMapResources : ISampleComposedResources
                 reader,
                 source,
                 binding,
-                diagnosticSink);
+                diagnosticSink,
+                labelTraceCollector,
+                labelTraceRegistration,
+                labelTraceWriter);
         }
         catch
         {
+            // The sink is a composition-owned resource even when registration
+            // or writer startup fails halfway through. Retire it before
+            // detaching the collector so no late callback can observe a
+            // partially composed owner.
+            diagnosticSink?.Retire();
+            LabelPathDiagnosticRegistry.Detach(labelTraceRegistration);
+            labelTraceCollector?.Retire();
+            if (labelTraceWriter is not null)
+            {
+                await labelTraceWriter.DisposeAsync().ConfigureAwait(false);
+            }
+
             await DisposePartialAsync(source, reader, client).ConfigureAwait(false);
             throw;
         }
@@ -262,6 +328,9 @@ internal sealed class SampleMapResources : ISampleComposedResources
 
     public ValueTask DisposeAsync()
     {
+        Task completion;
+        DisposeCapture capture;
+        TaskCompletionSource completionSource;
         lock (_gate)
         {
             if (_disposeTask is { } existing)
@@ -269,28 +338,91 @@ internal sealed class SampleMapResources : ISampleComposedResources
                 return new ValueTask(existing);
             }
 
-            _diagnosticSink.Retire();
             Interlocked.Increment(ref _disposeCount);
-            _disposeTask = DisposeCoreAsync();
-            return new ValueTask(_disposeTask);
+            completionSource = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposeTask = completionSource.Task;
+            completion = completionSource.Task;
+            capture = new DisposeCapture(
+                _diagnosticSink,
+                _labelTraceRegistration,
+                _labelTraceCollector,
+                _labelTraceWriter,
+                _source,
+                _reader,
+                _httpClient);
+
         }
+
+        // Publish the shared completion before scheduling any cleanup.
+        // DisposeCoreAsync is queued after the gate is released, so its
+        // synchronous prefix cannot re-enter this gate or retire the
+        // collector while the task is still being published.
+        try
+        {
+            _ = Task.Run(() => DisposeCoreAsync(capture, completionSource));
+        }
+        catch (Exception exception)
+        {
+            lock (_gate) _cleanupFault ??= exception;
+            // The fallback starts outside the owner gate and still performs
+            // the same exactly-once cleanup and completion publication.
+            _ = DisposeCoreAsync(capture, completionSource);
+        }
+
+        return new ValueTask(completion);
     }
 
-    private async Task DisposeCoreAsync()
+    private async Task DisposeCoreAsync(
+        DisposeCapture capture,
+        TaskCompletionSource completion)
     {
         try
         {
-            Exception? primary = await DisposePartialAsync(_source, _reader, _httpClient)
+            try { DisposeRunnerObserver.Value?.Invoke(); }
+            catch { }
+
+            capture.DiagnosticSink.Retire();
+            LabelPathDiagnosticRegistry.Detach(capture.LabelTraceRegistration);
+            capture.LabelTraceCollector?.Retire();
+            ObserveDisposeOrder("collector-retire");
+            if (capture.LabelTraceWriter is not null)
+            {
+                await capture.LabelTraceWriter.DisposeAsync().ConfigureAwait(false);
+                ObserveDisposeOrder("writer-dispose");
+            }
+
+            Exception? primary = await DisposePartialAsync(
+                    capture.Source,
+                    capture.Reader,
+                    capture.HttpClient)
                 .ConfigureAwait(false);
             lock (_gate)
             {
                 _cleanupFault ??= primary;
             }
         }
+        catch (Exception exception)
+        {
+            // Cleanup is best-effort and the shared completion must still be
+            // observed by every caller. Preserve the first unexpected fault
+            // for diagnostics without letting one callback strand disposal.
+            lock (_gate)
+            {
+                _cleanupFault ??= exception;
+            }
+        }
         finally
         {
             Interlocked.Decrement(ref _activeOwnerCount);
+            completion.TrySetResult();
         }
+    }
+
+    private static void ObserveDisposeOrder(string step)
+    {
+        try { DisposeOrderObserver.Value?.Invoke(step); }
+        catch { }
     }
 
     private static void ValidateStyle(StyleDocumentContext context, string sourceId)

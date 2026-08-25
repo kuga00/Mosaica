@@ -34,6 +34,47 @@ public sealed class PointLabelCandidateTests
     }
 
     [Fact]
+    public async Task DiagnosticPresentationLabelsRetainEachWrapAndOrigin()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        try
+        {
+            await using var runtime = CreateRuntime("A", sink: sink);
+            using var prepared = Prepare(runtime, "A");
+            var frame = HostingFrameId.Create(1, 2, 3, Viewport(0, new WorldXY(0, 0)));
+            using var presentation = collector.BeginPresentation(frame);
+            var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [
+                    new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, -1), MapPresentationOrigin.StableFallback),
+                    new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0), MapPresentationOrigin.Target),
+                    new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 1), MapPresentationOrigin.Target),
+                ],
+                Viewport(0, new WorldXY(0, 0)),
+                frame);
+            presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+
+            var labels = collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .Where(static @event => @event.Stage == LabelDiagnosticStage.D6Candidate)
+                .Select(static @event => @event.Label)
+                .Where(static label => label is not null)
+                .Select(static label => label!.Value)
+                .ToArray();
+            Assert.Equal(3, labels.Select(static label => label.Placement.Wrap).Distinct().Count());
+            Assert.Contains(labels, static label => label.Placement.Wrap == -1
+                && label.PresentationOrigin == MapPresentationOrigin.StableFallback);
+            Assert.Equal(3, result.Candidates.Count);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
     public async Task PrepareFrame_UsesPreparedTextAndGlyphReferencesWithoutFeatureReevaluation()
     {
         var properties = new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("AB") };
@@ -1102,25 +1143,28 @@ public sealed class PointLabelCandidateTests
 
     private static SymbolPreparationRuntime CreateRuntime(
         string text,
-        Func<int, GlyphRecord?>? glyphFactory = null)
+        Func<int, GlyphRecord?>? glyphFactory = null,
+        IRuntimeDiagnosticSink? sink = null)
     {
         var style = StyleJson(text, "");
-        return CreateRuntimeFromStyle(style, glyphFactory);
+        return CreateRuntimeFromStyle(style, glyphFactory, sink: sink);
     }
 
     private static SymbolPreparationRuntime CreateRuntimeFromStyle(
         string styleJson,
         Func<int, GlyphRecord?>? glyphFactory = null,
-        Func<IReadOnlyList<string>, int, GlyphEnsureResult>? ensure = null)
+        Func<IReadOnlyList<string>, int, GlyphEnsureResult>? ensure = null,
+        IRuntimeDiagnosticSink? sink = null)
     {
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(styleJson), new StyleBaseLocation("base"));
-        return CreateRuntimeFromContext(context, glyphFactory, ensure);
+        return CreateRuntimeFromContext(context, glyphFactory, ensure, sink);
     }
 
     private static SymbolPreparationRuntime CreateRuntimeFromContext(
         StyleDocumentContext context,
         Func<int, GlyphRecord?>? glyphFactory = null,
-        Func<IReadOnlyList<string>, int, GlyphEnsureResult>? ensure = null)
+        Func<IReadOnlyList<string>, int, GlyphEnsureResult>? ensure = null,
+        IRuntimeDiagnosticSink? sink = null)
     {
         var hooks = new SymbolPreparationRuntimeTestHooks
         {
@@ -1143,6 +1187,7 @@ public sealed class PointLabelCandidateTests
             new NoopResolver(),
             GlyphBitmapLayout.Create(0, 0),
             static () => { },
+            sink: sink,
             testHooks: hooks);
         return runtime;
     }
@@ -1269,5 +1314,12 @@ public sealed class PointLabelCandidateTests
 
         public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) =>
             ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+    }
+
+    private sealed class Sink : IRuntimeDiagnosticSink
+    {
+        public void Report(RuntimeDiagnosticEvent @event)
+        {
+        }
     }
 }

@@ -121,6 +121,37 @@ public sealed class LabelCandidateResolverTests
     }
 
     [Fact]
+    public void A6_DiagnosticCollisionObservationNamesTheFirstBlockingWinner()
+    {
+        var observations = new List<LabelCollisionObservation>();
+        var first = Candidate("first", stable: 1);
+        var second = Candidate("second", stable: 2);
+
+        var result = LabelCandidateResolver.Resolve(
+            new[] { first, second },
+            new LabelCollisionIndex(trackOwners: true),
+            observations.Add);
+
+        Assert.Single(result);
+        var blocked = Assert.Single(observations, observation =>
+            observation.GroupId == "second" && !observation.Placeable);
+        Assert.NotNull(blocked.BlockingCandidate);
+        Assert.Equal("first", blocked.BlockingCandidate!.Value.GroupId);
+    }
+
+    [Fact]
+    public void A6_DiagnosticObserverCannotChangeCollisionDecisionWhenItThrows()
+    {
+        var result = LabelCandidateResolver.Resolve(
+            new[] { Candidate("first", stable: 1), Candidate("second", stable: 2) },
+            new LabelCollisionIndex(trackOwners: true),
+            static _ => throw new InvalidOperationException("observer fault"));
+
+        Assert.Single(result);
+        Assert.Equal("first", result[0].Candidate.GroupId);
+    }
+
+    [Fact]
     public void CollisionBounds_NormalizeCoordinatesAndRejectNonFiniteValues()
     {
         var bounds = new CollisionBounds(3, 4, 1, 2);

@@ -35,6 +35,11 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
     private bool _disposed;
+    private readonly LabelPathDiagnosticCollector? _labelPathDiagnostics = null;
+    private readonly HostingFrameId? _hostingFrame = null;
+    private readonly UiRenderAttemptId? _renderAttempt;
+    private readonly LabelPathUiScope? _uiScope;
+    private int _executionStarted;
 
     public FrameDrawOperation(
         ViewportSnapshot viewport,
@@ -99,7 +104,10 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     /// Hosting-backed adapter path.  The frame is already fully resolved;
     /// Avalonia only borrows its canvas and delegates rendering.
     /// </summary>
-    internal FrameDrawOperation(MapFrame frame)
+    internal FrameDrawOperation(
+        MapFrame frame,
+        UiRenderAttemptId? renderAttempt = null,
+        LabelPathUiScope? uiScope = null)
     {
         _mapFrame = frame ?? throw new ArgumentNullException(nameof(frame));
         _viewport = frame.Viewport;
@@ -112,6 +120,10 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Width),
             Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Height));
         _viewportOriginPhysical = new PhysicalPoint(0, 0);
+        _hostingFrame = frame.HostingFrame;
+        _labelPathDiagnostics = frame.LabelPathDiagnostics;
+        _renderAttempt = renderAttempt;
+        _uiScope = uiScope;
         Bounds = new Rect(
             0,
             0,
@@ -163,11 +175,56 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     {
         lock (_gate)
         {
-            RunRenderBodyLocked(() =>
+            Interlocked.Exchange(ref _executionStarted, 1);
+            if (_hostingFrame is { } startedFrame && _renderAttempt is { } startedAttempt)
             {
-                RenderOperationObserverForTesting?.Invoke(this);
-                RenderCore(context);
-            });
+                _labelPathDiagnostics?.RecordUiRender(
+                    startedAttempt,
+                    LabelDiagnosticOutcome.ExecutionStarted,
+                    LabelDiagnosticReason.Drawn,
+                    startedFrame,
+                    detail: "Avalonia custom operation started");
+            }
+
+            try
+            {
+                RunRenderBodyLocked(() =>
+                {
+                    RenderOperationObserverForTesting?.Invoke(this);
+                    RenderCore(context);
+                });
+                if (_hostingFrame is { } completedFrame && _renderAttempt is { } completedAttempt)
+                {
+                    _labelPathDiagnostics?.RecordUiRender(
+                        completedAttempt,
+                        LabelDiagnosticOutcome.ExecutionCompleted,
+                        LabelDiagnosticReason.Drawn,
+                        completedFrame,
+                        detail: "Avalonia custom operation completed");
+                }
+            }
+            catch
+            {
+                if (_hostingFrame is { } failedFrame && _renderAttempt is { } failedAttempt)
+                {
+                    _labelPathDiagnostics?.RecordUiRender(
+                        failedAttempt,
+                        LabelDiagnosticOutcome.ExecutionFailed,
+                        LabelDiagnosticReason.DrawException,
+                        failedFrame,
+                        detail: "Avalonia custom operation failed");
+                }
+
+                throw;
+            }
+            finally
+            {
+                // The UI scope is owned by this operation after frame
+                // submission.  Its token makes completion idempotent and
+                // guarantees active=0 on success, failure, or an early return
+                // from RenderCore (for example a missing Skia feature).
+                _uiScope?.Complete();
+            }
         }
     }
 
@@ -448,6 +505,21 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             }
 
             _disposed = true;
+            if (Volatile.Read(ref _executionStarted) == 0
+                && _hostingFrame is { } disposedFrame
+                && _renderAttempt is { } disposedAttempt)
+            {
+                _labelPathDiagnostics?.RecordUiRender(
+                    disposedAttempt,
+                    LabelDiagnosticOutcome.DisposedBeforeExecution,
+                    LabelDiagnosticReason.NoRenderBeforeRetire,
+                    disposedFrame,
+                    detail: "Avalonia custom operation disposed before execution");
+            }
+            if (Volatile.Read(ref _executionStarted) == 0)
+            {
+                _uiScope?.Abort();
+            }
             try
             {
                 _mapFrame?.Dispose();

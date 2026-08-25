@@ -22,6 +22,11 @@ public sealed class StyleRuntimeBinding
         GlyphPaddingX = glyphPaddingX;
         GlyphPaddingY = glyphPaddingY;
         DiagnosticSink = diagnosticSink;
+        LabelPathCollector = LabelPathDiagnosticRegistry.TryGet(
+            diagnosticSink,
+            out var collector)
+            ? collector
+            : null;
     }
 
     public StyleDocumentContext Context { get; }
@@ -29,6 +34,13 @@ public sealed class StyleRuntimeBinding
     public int GlyphPaddingX { get; }
     public int GlyphPaddingY { get; }
     public IRuntimeDiagnosticSink? DiagnosticSink { get; }
+
+    /// <summary>
+    /// Rendering-owned opt-in label-path collector.  This is intentionally
+    /// internal; a binding captures only a registration that already existed
+    /// at construction time and never acquires one later.
+    /// </summary>
+    internal LabelPathDiagnosticCollector? LabelPathCollector { get; }
 
     private static void ValidatePadding(int value, string parameterName)
     {

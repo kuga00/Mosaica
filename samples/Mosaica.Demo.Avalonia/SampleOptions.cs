@@ -10,7 +10,8 @@ internal sealed record SampleOptions(
     string SourceId,
     double Longitude,
     double Latitude,
-    double Zoom)
+    double Zoom,
+    string? LabelTracePath = null)
 {
     internal const string StyleOption = "--style";
     internal const string PmTilesOption = "--pmtiles";
@@ -18,6 +19,7 @@ internal sealed record SampleOptions(
     internal const string LongitudeOption = "--longitude";
     internal const string LatitudeOption = "--latitude";
     internal const string ZoomOption = "--zoom";
+    internal const string LabelTraceOption = "--label-trace";
 
     internal static bool TryParse(
         IReadOnlyList<string> args,
@@ -33,7 +35,7 @@ internal sealed record SampleOptions(
         {
             var name = args[index];
             if (name is not (StyleOption or PmTilesOption or SourceOption
-                or LongitudeOption or LatitudeOption or ZoomOption))
+                or LongitudeOption or LatitudeOption or ZoomOption or LabelTraceOption))
             {
                 error = $"Unknown or positional argument '{name}'.";
                 return false;
@@ -113,7 +115,33 @@ internal sealed record SampleOptions(
             return false;
         }
 
-        options = new SampleOptions(stylePath, pmTilesPath, sourceId, longitude, latitude, zoom);
+        string? labelTracePath = null;
+        if (values.TryGetValue(LabelTraceOption, out var requestedTracePath))
+        {
+            if (!Path.IsPathFullyQualified(requestedTracePath))
+            {
+                error = "--label-trace must be an absolute output path.";
+                return false;
+            }
+
+            try
+            {
+                labelTracePath = Path.GetFullPath(requestedTracePath);
+                var directory = Path.GetDirectoryName(labelTracePath);
+                if (string.IsNullOrWhiteSpace(directory))
+                {
+                    error = "--label-trace must resolve to a file path.";
+                    return false;
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                error = "Cannot inspect --label-trace output path.";
+                return false;
+            }
+        }
+
+        options = new SampleOptions(stylePath, pmTilesPath, sourceId, longitude, latitude, zoom, labelTracePath);
         return true;
     }
 

@@ -19,6 +19,24 @@ public sealed class SampleOptionsTests
         Assert.Equal(16, options.Zoom);
     }
 
+    [Fact]
+    public void LabelTracePathIsOptionalAndMustBeAbsoluteInExistingDirectory()
+    {
+        using var files = FixtureFiles.Create();
+        var tracePath = Path.Combine(files.DirectoryPath, "labels.jsonl");
+        var args = files.Args("source", "0", "0", "0")
+            .Concat(["--label-trace", tracePath])
+            .ToArray();
+
+        Assert.True(SampleOptions.TryParse(args, out var options, out var error), error);
+        Assert.Equal(Path.GetFullPath(tracePath), options!.LabelTracePath);
+        Assert.False(SampleOptions.TryParse(
+            files.Args("source", "0", "0", "0")
+                .Concat(["--label-trace", "relative.jsonl"])
+                .ToArray(),
+            out _, out _));
+    }
+
     [Theory]
     [InlineData("--STYLE")]
     [InlineData("--unknown")]
@@ -105,6 +123,7 @@ public sealed class SampleOptionsTests
 
         internal string StylePath { get; }
         internal string PmTilesPath { get; }
+        internal string DirectoryPath => _directory;
 
         internal static FixtureFiles Create()
         {

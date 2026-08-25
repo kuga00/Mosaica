@@ -20,6 +20,9 @@ namespace Mosaica.UI.Avalonia;
 /// </remarks>
 internal sealed class MapController : IAsyncDisposable
 {
+    private static long _nextDiagnosticControllerInstanceId;
+    private readonly long _diagnosticControllerInstanceId =
+        Interlocked.Increment(ref _nextDiagnosticControllerInstanceId);
     private readonly object _gate = new();
     private readonly MapSession _session;
     private readonly SkiaTileRenderer _renderer;
@@ -53,11 +56,19 @@ internal sealed class MapController : IAsyncDisposable
     private Task? _tileVisibilityPollTask;
     private readonly List<Task> _tileVisibilityPollTasks = new();
     private static readonly AsyncLocal<Func<StyleRuntimeBinding, Action, SymbolPreparationRuntime>?> RuntimeFactoryObserver = new();
+    private static readonly AsyncLocal<Action?> UiCommitBeforeCollectorObserver = new();
+
     private TileVisibilitySnapshot? _tileVisibilitySnapshot;
     private long _tileVisibilityRevision;
     private long _runtimeGeneration;
     private long _presentationRevision = -1;
     private bool _tileVisibilityDiagnosticsEnabled;
+    private LabelPathDiagnosticCollector? _labelPathCollector;
+    private long _readyNotificationSequence;
+    private long _renderSequence;
+    private readonly Queue<(UiInvalidationTraceId Identity, long Sequence, UiInvalidationAdmissionToken? Token)> _acceptedInvalidations = [];
+    private int _droppedPendingAcceptedSincePreviousRender;
+    private readonly Dictionary<long, LabelPathUiScope> _uiScopes = [];
 
     private enum TileVisibilityResetMode
     {
@@ -65,12 +76,32 @@ internal sealed class MapController : IAsyncDisposable
         ReconcileSameContext,
     }
 
+    private sealed record UiRetirementCapture(
+        LabelPathDiagnosticCollector? Collector,
+        IReadOnlyList<UiRetirementWork> Invalidations,
+        IReadOnlyList<LabelPathUiScope> Scopes,
+        LabelDiagnosticReason Reason,
+        long Epoch,
+        int DroppedPendingAccepted);
+
     internal static readonly TimeSpan TileVisibilityPollInterval = TimeSpan.FromSeconds(1);
 
     internal static Func<StyleRuntimeBinding, Action, SymbolPreparationRuntime>? RuntimeFactoryForTesting
     {
         get => RuntimeFactoryObserver.Value;
         set => RuntimeFactoryObserver.Value = value;
+    }
+
+    /// <summary>
+    /// Test-only seam at the production admission/sequence/commit boundary.
+    /// The callback is invoked after the canonical admission has been
+    /// captured and before the collector commit is attempted; it is never
+    /// invoked while either controller or collector gate is held.
+    /// </summary>
+    internal static Action? UiCommitBeforeCollectorObserverForTesting
+    {
+        get => UiCommitBeforeCollectorObserver.Value;
+        set => UiCommitBeforeCollectorObserver.Value = value;
     }
 
     private static readonly AsyncLocal<Func<SymbolPreparationRuntime, AvaloniaLabelFramePass>?>
@@ -86,7 +117,8 @@ internal sealed class MapController : IAsyncDisposable
         long Epoch,
         TileSnapshotHandle<SkiaPreparedTile> Handle,
         IMvtTileSource Source,
-        CompiledStyle Style);
+        CompiledStyle Style,
+        UiInvalidationTraceId? Invalidation = null);
 
     public MapController()
         : this(
@@ -268,6 +300,8 @@ internal sealed class MapController : IAsyncDisposable
     }
 
     internal long SessionGenerationForTesting => _sessionBridge!.Generation;
+    internal LabelPathDiagnosticCollector? LabelPathCollectorForTesting => _labelPathCollector;
+    internal int ActiveUiScopeCountForTesting => _labelPathCollector?.ActiveUiOperationCount ?? 0;
 
     internal void RaiseCurrentSessionFrameInvalidatedForTesting()
     {
@@ -392,6 +426,7 @@ internal sealed class MapController : IAsyncDisposable
     /// <summary>Detaches the controller and starts coordinator shutdown.</summary>
     public void Detach()
     {
+        UiRetirementCapture? retirement = null;
         lock (_gate)
         {
             if (_disposed || !_attached)
@@ -401,9 +436,12 @@ internal sealed class MapController : IAsyncDisposable
 
             _attached = false;
             checked { _epoch++; }
+            retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleEpoch);
             _session.Stop();
             SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
         }
+
+        ApplyUiRetirement(retirement);
     }
 
     /// <summary>Replaces the caller-owned source without disposing it.</summary>
@@ -417,6 +455,7 @@ internal sealed class MapController : IAsyncDisposable
     /// </summary>
     internal void SetSource(IMvtTileSource? source, bool refresh)
     {
+        UiRetirementCapture? retirement = null;
         lock (_gate)
         {
             ThrowIfDisposedLocked();
@@ -426,6 +465,7 @@ internal sealed class MapController : IAsyncDisposable
             }
 
             checked { _epoch++; }
+            retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleSource);
             _source = source;
             UpdateSourceStyleDiagnosticLocked();
             _sessionBridge!.SetSource(source, refresh);
@@ -441,11 +481,14 @@ internal sealed class MapController : IAsyncDisposable
                 ? TileVisibilityResetMode.FreshInitialize
                 : TileVisibilityResetMode.ReconcileSameContext);
         }
+
+        ApplyUiRetirement(retirement);
     }
 
     /// <summary>Replaces the caller-owned compiled style.</summary>
     public void SetStyle(CompiledStyle? style)
     {
+        UiRetirementCapture? retirement = null;
         lock (_gate)
         {
             ThrowIfDisposedLocked();
@@ -456,11 +499,13 @@ internal sealed class MapController : IAsyncDisposable
             }
 
             checked { _epoch++; }
+            retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleStyle);
             _style = style;
             if (_styleRuntimeBinding is not null
                 && !ReferenceEquals(_styleRuntimeBinding.Context.Style, style))
             {
                 _styleRuntimeBinding = null;
+                _labelPathCollector = null;
                 _frameAdapter.ClearRuntime();
             }
             UpdateSourceStyleDiagnosticLocked();
@@ -491,15 +536,19 @@ internal sealed class MapController : IAsyncDisposable
                 {
                     ClearTileVisibilityLocked();
                 }
-                return;
             }
-
-            SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
+            else
+            {
+                SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
+            }
         }
+
+        ApplyUiRetirement(retirement);
     }
 
     internal void SetStyleRuntimeBinding(StyleRuntimeBinding? binding)
     {
+        UiRetirementCapture? retirement = null;
         lock (_gate)
         {
             ThrowIfDisposedLocked();
@@ -508,7 +557,9 @@ internal sealed class MapController : IAsyncDisposable
                 return;
             }
 
+            retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleStyle);
             _styleRuntimeBinding = binding;
+            _labelPathCollector = binding?.LabelPathCollector;
             if (binding is not null)
             {
                 _style = binding.Context.Style;
@@ -526,6 +577,8 @@ internal sealed class MapController : IAsyncDisposable
             SyncRuntimeTestPassLocked();
             SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
         }
+
+        ApplyUiRetirement(retirement);
     }
 
     /// <summary>Commits a camera transaction and refreshes coverage once.</summary>
@@ -627,32 +680,366 @@ internal sealed class MapController : IAsyncDisposable
         }
     }
 
-    /// <summary>Creates the session-owned immutable frame for production UI rendering.</summary>
-    internal FrameDrawPlan? TryCreateMapFramePlan()
+    /// <summary>Captures the UI-thread render watermark only when tracing is enabled.</summary>
+    internal UiRenderAttemptId? BeginUiRenderAttempt()
     {
-        // Existing operation tests install deterministic observers/factories;
-        // keep their legacy stage contract isolated from the production path.
-        if (FrameDrawOperation.TestingHooksActive || LabelPassFactoryForTesting is not null)
-        {
-            return TryCreateFramePlan();
-        }
-
-        MapFrame? frame;
+        LabelPathDiagnosticCollector? collector;
+        LabelPathUiScope? scope;
+        (UiInvalidationTraceId Identity, long Sequence)[] accepted;
+        UiRenderAttemptId attempt;
+        IReadOnlyList<UiTransferWork> transferWork;
         lock (_gate)
         {
-            if (_disposed || !_attached || _source is null || _style is null)
+            collector = _labelPathCollector;
+            if (collector is null)
             {
                 return null;
             }
 
-            frame = _session.TryAcquireFrame();
-            if (frame is null)
+            // An admitted entry is not renderable until its request sequence
+            // has committed. Keep uncommitted entries in the canonical queue
+            // so retirement can seal them with a null sequence.
+            var committed = _acceptedInvalidations
+                .Where(static item => item.Token?.RequestSequence is not null)
+                .Select(static item => (
+                    item.Identity,
+                    Sequence: item.Token!.RequestSequence!.Value,
+                    item.Token))
+                .ToArray();
+            var uncommitted = _acceptedInvalidations
+                .Where(static item => item.Token?.RequestSequence is null)
+                .ToArray();
+
+            long? first = null;
+            long? last = null;
+            var count = 0;
+            foreach (var item in committed)
             {
-                return null;
+                first ??= item.Sequence;
+                last = item.Sequence;
+                count = checked(count + 1);
+            }
+
+            accepted = committed
+                .Select(static item => (item.Identity, item.Sequence))
+                .ToArray();
+            _acceptedInvalidations.Clear();
+            foreach (var item in uncommitted)
+            {
+                _acceptedInvalidations.Enqueue(item);
+            }
+            attempt = new UiRenderAttemptId(
+                _epoch,
+                checked(++_renderSequence),
+                first,
+                last,
+                count,
+                _droppedPendingAcceptedSincePreviousRender);
+            _droppedPendingAcceptedSincePreviousRender = 0;
+            scope = collector.BeginUi(attempt);
+            if (!scope.IsNoOp)
+            {
+                _uiScopes[attempt.RenderSequence] = scope;
+            }
+            transferWork = collector.CapturePendingUiToScope(scope, accepted);
+        }
+
+        // Admission and scope bookkeeping are captured under the controller
+        // gate, but event materialization/transfer runs after that gate has
+        // been released. This prevents the combined UI/collector gates from
+        // invoking the event factory or any downstream callback.
+        collector.CompletePendingUiToScope(scope, transferWork);
+        return attempt;
+    }
+
+    internal bool RecordUiInvalidationRequest(
+        UiInvalidationTraceId identity,
+        long requestSequence)
+        => RecordUiInvalidationRequest(identity, requestSequence, token: null);
+
+    internal bool RecordUiInvalidationRequest(
+        UiInvalidationTraceId identity,
+        long requestSequence,
+        UiInvalidationAdmissionToken? token)
+    {
+        LabelPathDiagnosticCollector? collector;
+        UiInvalidationAdmissionToken? effectiveToken = token;
+
+        // Phase 1: capture/admit the canonical entry.  This is deliberately
+        // separate from the sequence commit so retirement and Begin can win
+        // the accepted-but-uncommitted interval without ever observing a
+        // sequence of zero.
+        lock (_gate)
+        {
+            collector = _labelPathCollector;
+            if (collector is null
+                || _disposed
+                || (identity.ApplyEpoch != _epoch && token is not null))
+            {
+                if (effectiveToken is not null)
+                {
+                    RemoveAcceptedTokenLocked(effectiveToken);
+                }
+                return false;
+            }
+
+            if (effectiveToken is null)
+            {
+                effectiveToken = _acceptedInvalidations
+                    .FirstOrDefault(item => item.Identity == identity)
+                    .Token;
+            }
+
+            effectiveToken ??= collector.AdmitUiInvalidation(identity);
+            if (effectiveToken is null
+                || !ReferenceEquals(effectiveToken.Owner, collector)
+                || effectiveToken.Identity != identity
+                || effectiveToken.State != UiCanonicalEntryState.Accepted)
+            {
+                if (effectiveToken is not null)
+                {
+                    RemoveAcceptedTokenLocked(effectiveToken);
+                }
+                return false;
+            }
+
+            if (effectiveToken.RequestSequence is not null)
+            {
+                // A canonical request sequence is immutable. The caller will
+                // still invalidate its visual surface, but this duplicate
+                // request cannot rewrite the accepted entry.
+                return false;
+            }
+
+            if (!_acceptedInvalidations.Any(item => ReferenceEquals(item.Token, effectiveToken)))
+            {
+                DropOldestAcceptedLocked(collector);
+                _acceptedInvalidations.Enqueue((identity, 0, effectiveToken));
             }
         }
 
-        return new FrameDrawPlan(new FrameDrawOperation(frame), frame);
+        // This observer is intentionally outside both gates.  It models the
+        // real production boundary after admission/sequence allocation and
+        // before CommitInvalidateRequest, allowing deterministic commit-vs-
+        // retirement races without reentrant callbacks under a lock.
+        UiCommitBeforeCollectorObserverForTesting?.Invoke();
+
+        // Phase 2: commit the sequence at the same controller -> collector
+        // lock order used by Begin/retirement.  Losing the race removes the
+        // uncommitted queue entry and leaves the retirement event sequence
+        // nullable; no stale zero is ever transferred.
+        lock (_gate)
+        {
+            collector = _labelPathCollector;
+            if (collector is null
+                || _disposed
+                || (identity.ApplyEpoch != _epoch && token is not null)
+                || !ReferenceEquals(effectiveToken.Owner, collector)
+                || effectiveToken.State != UiCanonicalEntryState.Accepted)
+            {
+                RemoveAcceptedTokenLocked(effectiveToken);
+                return false;
+            }
+
+            if (effectiveToken.RequestSequence is not null)
+            {
+                // Another caller committed this canonical token while this
+                // caller was outside the gate.  This is a duplicate no-op:
+                // preserve the winner's queue entry and sequence.
+                return false;
+            }
+
+            if (!collector.CommitUiInvalidation(effectiveToken, requestSequence))
+            {
+                RemoveAcceptedTokenLocked(effectiveToken);
+                return false;
+            }
+
+            var snapshot = _acceptedInvalidations.ToArray();
+            var index = Array.FindIndex(
+                snapshot,
+                item => ReferenceEquals(item.Token, effectiveToken));
+            if (index >= 0 && effectiveToken.State == UiCanonicalEntryState.Accepted)
+            {
+                snapshot[index] = (snapshot[index].Identity, requestSequence, effectiveToken);
+                _acceptedInvalidations.Clear();
+                foreach (var item in snapshot)
+                {
+                    _acceptedInvalidations.Enqueue(item);
+                }
+            }
+
+            return true;
+        }
+    }
+
+    private void RemoveAcceptedTokenLocked(UiInvalidationAdmissionToken token)
+    {
+        if (_acceptedInvalidations.Count == 0)
+        {
+            return;
+        }
+
+        var retained = _acceptedInvalidations
+            .Where(item => !ReferenceEquals(item.Token, token))
+            .ToArray();
+        _acceptedInvalidations.Clear();
+        foreach (var item in retained)
+        {
+            _acceptedInvalidations.Enqueue(item);
+        }
+    }
+
+    private void DropOldestAcceptedLocked(LabelPathDiagnosticCollector collector)
+    {
+        if (_acceptedInvalidations.Count < LabelPathDiagnosticCollector.MaxRetainedUiInvalidations)
+        {
+            return;
+        }
+
+        var dropped = _acceptedInvalidations.Dequeue();
+        if (dropped.Token is { } droppedToken)
+        {
+            droppedToken.State = UiCanonicalEntryState.Dropped;
+        }
+
+        collector.DropPendingUiInvalidation(dropped.Identity);
+        _droppedPendingAcceptedSincePreviousRender =
+            Math.Min(int.MaxValue, _droppedPendingAcceptedSincePreviousRender + 1);
+    }
+
+    /// <summary>Creates the session-owned immutable frame for production UI rendering.</summary>
+    internal FrameDrawPlan? TryCreateMapFramePlan(UiRenderAttemptId? renderAttempt = null)
+    {
+        LabelPathUiScope? uiScope = null;
+        if (renderAttempt is { } capturedAttempt)
+        {
+            lock (_gate)
+            {
+                _uiScopes.Remove(capturedAttempt.RenderSequence, out uiScope);
+            }
+        }
+
+        MapFrame? frame = null;
+        var ownershipTransferred = false;
+        try
+        {
+            // Existing operation tests install deterministic observers/factories;
+            // keep their legacy stage contract isolated from the production path.
+            if (FrameDrawOperation.TestingHooksActive || LabelPassFactoryForTesting is not null)
+            {
+                var legacyPlan = TryCreateFramePlan();
+                if (renderAttempt is { } legacyAttempt)
+                {
+                    _labelPathCollector?.RecordUiRender(
+                        legacyAttempt,
+                        legacyPlan is null
+                            ? LabelDiagnosticOutcome.NoFrame
+                            : LabelDiagnosticOutcome.Accepted,
+                        legacyPlan is null
+                            ? LabelDiagnosticReason.FrameUnavailable
+                            : legacyAttempt.InvalidateCount > 0
+                                ? LabelDiagnosticReason.Coalesced
+                                : LabelDiagnosticReason.ExternalRender);
+                }
+
+                uiScope?.Complete();
+                uiScope = null;
+                return legacyPlan;
+            }
+
+            LabelPathDiagnosticCollector? collector;
+            long capturedEpoch;
+            IMvtTileSource? capturedSource;
+            CompiledStyle? capturedStyle;
+            lock (_gate)
+            {
+                collector = _labelPathCollector;
+                capturedEpoch = _epoch;
+                capturedSource = _source;
+                capturedStyle = _style;
+            }
+
+            // Session/frame construction can run planner, lease, and
+            // diagnostic code.  Do not invoke it while the controller gate is
+            // held: a diagnostic callback is allowed to re-enter controller
+            // APIs, and the controller gate is only for state capture.
+            var noFrame = capturedSource is null || capturedStyle is null;
+            if (!noFrame)
+            {
+                frame = _session.TryAcquireFrame();
+                noFrame = frame is null;
+            }
+
+            if (!noFrame && frame is not null)
+            {
+                var stale = false;
+                lock (_gate)
+                {
+                    stale = _disposed
+                        || !_attached
+                        || _epoch != capturedEpoch
+                        || !ReferenceEquals(_source, capturedSource)
+                        || !ReferenceEquals(_style, capturedStyle);
+                }
+
+                if (stale)
+                {
+                    frame.Dispose();
+                    frame = null;
+                    noFrame = true;
+                }
+            }
+
+            if (noFrame || frame is null)
+            {
+                if (renderAttempt is { } unavailableAttempt)
+                {
+                    collector?.RecordUiRender(
+                        unavailableAttempt,
+                        LabelDiagnosticOutcome.NoFrame,
+                        LabelDiagnosticReason.FrameUnavailable);
+                }
+
+                uiScope?.Complete();
+                uiScope = null;
+                return null;
+            }
+
+            if (renderAttempt is { } attempt)
+            {
+                if (frame.HostingFrame is { } hostingFrame)
+                {
+                    collector?.AttachUiFrameEnvelope(
+                        new UiFrameEnvelopeId(attempt, hostingFrame),
+                        attempt.DroppedPendingAcceptedSincePreviousRender);
+                }
+                collector?.RecordUiRender(
+                    attempt,
+                    LabelDiagnosticOutcome.Accepted,
+                    attempt.InvalidateCount > 0
+                        ? LabelDiagnosticReason.Coalesced
+                        : LabelDiagnosticReason.ExternalRender,
+                    frame.HostingFrame,
+                    detail: "map frame submitted");
+            }
+
+            var operation = new FrameDrawOperation(frame, renderAttempt, uiScope);
+            var result = new FrameDrawPlan(operation, frame);
+            ownershipTransferred = true;
+            uiScope = null;
+            frame = null;
+            return result;
+        }
+        catch
+        {
+            uiScope?.Abort();
+            if (!ownershipTransferred)
+            {
+                frame?.Dispose();
+            }
+            throw;
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -660,6 +1047,7 @@ internal sealed class MapController : IAsyncDisposable
         Task? readyMonitor;
         Task[] tileVisibilityPolls;
         Task sessionDispose;
+        UiRetirementCapture? retirement = null;
         lock (_gate)
         {
             if (!_disposed)
@@ -667,6 +1055,7 @@ internal sealed class MapController : IAsyncDisposable
                 _disposed = true;
                 _attached = false;
                 checked { _epoch++; }
+                retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleEpoch);
                 ClearTileVisibilityLocked();
                 _currentHandle = null;
                 _coordinator = null;
@@ -677,6 +1066,8 @@ internal sealed class MapController : IAsyncDisposable
             RemoveCompletedTileVisibilityPollsLocked();
             tileVisibilityPolls = _tileVisibilityPollTasks.ToArray();
         }
+
+        ApplyUiRetirement(retirement);
 
         // Cancel the session-owned ready monitor/coordinator before awaiting
         // the adapter's view of that monitor.  The session is the lifecycle
@@ -786,9 +1177,12 @@ internal sealed class MapController : IAsyncDisposable
         IMvtTileSource? source;
         CompiledStyle? style;
         long notificationEpoch;
+        UiInvalidationTraceId? invalidation = null;
+        UiInvalidationTraceId? rejected = null;
         lock (_gate)
         {
             var bridge = _sessionBridge!;
+            var diagnosticsEnabled = _labelPathCollector is not null;
             SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
             if (_disposed
                 || !_attached
@@ -796,14 +1190,52 @@ internal sealed class MapController : IAsyncDisposable
                 || args.Generation != bridge.Generation
                 || args.SubmissionRevision != bridge.SubmissionRevision)
             {
-                return;
+                if (diagnosticsEnabled)
+                {
+                    rejected = new UiInvalidationTraceId(
+                        _diagnosticControllerInstanceId,
+                        _epoch,
+                        checked(++_readyNotificationSequence),
+                        _epoch,
+                        _currentHandle?.Generation ?? 0,
+                        args.Generation,
+                        args.SubmissionRevision);
+                }
+                callback = null;
+                handle = null;
+                source = null;
+                style = null;
+                notificationEpoch = _epoch;
             }
+            else
+            {
+                callback = _readyNotification;
+                handle = current;
+                source = _source;
+                style = _style;
+                notificationEpoch = _epoch;
+                if (diagnosticsEnabled)
+                {
+                    invalidation = new UiInvalidationTraceId(
+                        _diagnosticControllerInstanceId,
+                        _epoch,
+                        checked(++_readyNotificationSequence),
+                        notificationEpoch,
+                        handle.Generation,
+                        args.Generation,
+                        args.SubmissionRevision);
+                }
+            }
+        }
 
-            callback = _readyNotification;
-            handle = current;
-            source = _source;
-            style = _style;
-            notificationEpoch = _epoch;
+        if (rejected is { } rejectedIdentity)
+        {
+            _labelPathCollector?.RecordUiInvalidation(
+                rejectedIdentity,
+                LabelDiagnosticOutcome.Rejected,
+                LabelDiagnosticReason.RejectedStaleRevision,
+                detail: "session frame invalidation stale");
+            return;
         }
 
         if (callback is null || handle is null || source is null || style is null)
@@ -813,7 +1245,7 @@ internal sealed class MapController : IAsyncDisposable
 
         try
         {
-            callback(new ReadyNotification(notificationEpoch, handle, source, style));
+            callback(new ReadyNotification(notificationEpoch, handle, source, style, invalidation));
         }
         catch (Exception exception) when (!IsProcessFatal(exception))
         {
@@ -869,6 +1301,71 @@ internal sealed class MapController : IAsyncDisposable
 
     private static string Quote(string id) =>
         "\"" + JavaScriptEncoder.UnsafeRelaxedJsonEscaping.Encode(id) + "\"";
+
+    /// <summary>Moves all accepted UI work out of the current epoch.</summary>
+    private UiRetirementCapture RetireUiStateLocked(LabelDiagnosticReason reason)
+    {
+        var capture = new UiRetirementCapture(
+            _labelPathCollector,
+            Array.Empty<UiRetirementWork>(),
+            _uiScopes.Values.ToArray(),
+            reason,
+            _epoch,
+            _droppedPendingAcceptedSincePreviousRender);
+
+        // Linearize each canonical pending entry with the controller
+        // transition before releasing the gate. The collector captures only
+        // state and a reserved terminal sequence here; event construction
+        // and completion are performed by ApplyUiRetirement after the gate.
+        if (capture.Collector is { } collector)
+        {
+            var works = new List<UiRetirementWork>(_acceptedInvalidations.Count);
+            foreach (var item in _acceptedInvalidations)
+            {
+                if (collector.CaptureUiInvalidationRetirement(
+                        item.Identity,
+                        item.Token?.RequestSequence,
+                        reason,
+                        out var work))
+                {
+                    works.Add(work);
+                }
+                else if (item.Token is not null)
+                {
+                    item.Token.State = UiCanonicalEntryState.Retired;
+                }
+            }
+
+            capture = capture with { Invalidations = works.ToArray() };
+        }
+
+        _acceptedInvalidations.Clear();
+        _uiScopes.Clear();
+        _droppedPendingAcceptedSincePreviousRender = 0;
+        return capture;
+    }
+
+    private static void ApplyUiRetirement(UiRetirementCapture? capture)
+    {
+        if (capture is null) return;
+        if (capture.Collector is { } collector)
+        {
+            foreach (var item in capture.Invalidations)
+            {
+                collector.CompleteUiInvalidationRetirement(item);
+            }
+
+            collector.RecordUiRetirement(
+                capture.Reason,
+                capture.Epoch,
+                capture.DroppedPendingAccepted);
+        }
+
+        foreach (var scope in capture.Scopes)
+        {
+            scope.Abort();
+        }
+    }
 
     private void FreshInitializeTileVisibilityLocked(
         TileSnapshotHandle<SkiaPreparedTile> handle,
@@ -1375,14 +1872,51 @@ internal sealed class MapController : IAsyncDisposable
     private void NotifyReady(ReadyMonitor monitor)
     {
         Action<ReadyNotification>? callback;
+        UiInvalidationTraceId? invalidation = null;
+        UiInvalidationTraceId? rejected = null;
         lock (_gate)
         {
+            var diagnosticsEnabled = _labelPathCollector is not null;
             if (!IsCurrentReadyNotificationLocked(monitor.Epoch, monitor.Handle, monitor.Source, monitor.Style))
             {
-                return;
+                if (diagnosticsEnabled)
+                {
+                    rejected = new UiInvalidationTraceId(
+                        _diagnosticControllerInstanceId,
+                        monitor.Epoch,
+                        checked(++_readyNotificationSequence),
+                        monitor.Epoch,
+                        monitor.Handle.Generation,
+                        _sessionBridge?.Generation ?? 0,
+                        _sessionBridge?.SubmissionRevision ?? 0);
+                }
+                callback = null;
             }
+            else
+            {
+                callback = _readyNotification;
+                if (diagnosticsEnabled)
+                {
+                    invalidation = new UiInvalidationTraceId(
+                    _diagnosticControllerInstanceId,
+                    monitor.Epoch,
+                    checked(++_readyNotificationSequence),
+                    monitor.Epoch,
+                    monitor.Handle.Generation,
+                    _sessionBridge?.Generation ?? 0,
+                    _sessionBridge?.SubmissionRevision ?? 0);
+                }
+            }
+        }
 
-            callback = _readyNotification;
+        if (rejected is { } rejectedIdentity)
+        {
+            _labelPathCollector?.RecordUiInvalidation(
+                rejectedIdentity,
+                LabelDiagnosticOutcome.Rejected,
+                LabelDiagnosticReason.RejectedStaleEpoch,
+                detail: "ready monitor stale");
+            return;
         }
 
         if (callback is null)
@@ -1396,7 +1930,8 @@ internal sealed class MapController : IAsyncDisposable
                 monitor.Epoch,
                 monitor.Handle,
                 monitor.Source,
-                monitor.Style));
+                monitor.Style,
+                invalidation));
         }
         catch (Exception exception) when (!IsProcessFatal(exception))
         {
@@ -1415,6 +1950,128 @@ internal sealed class MapController : IAsyncDisposable
                 notification.Style);
         }
     }
+
+    /// <summary>
+    /// Atomically validates a ready notification and admits its canonical UI
+    /// invalidation.  The returned token is consumed by request/commit; the
+    /// rejection path never enters the pending queue.
+    /// </summary>
+    internal bool TryAcceptReadyNotification(
+        ReadyNotification notification,
+        out UiInvalidationAdmissionToken? admission)
+    {
+        LabelPathDiagnosticCollector? collector;
+        UiInvalidationTraceId? rejected = null;
+        LabelDiagnosticReason rejectionReason = LabelDiagnosticReason.RejectedStaleRevision;
+        lock (_gate)
+        {
+            collector = _labelPathCollector;
+            if (!IsCurrentReadyNotificationLocked(
+                    notification.Epoch,
+                    notification.Handle,
+                    notification.Source,
+                    notification.Style))
+            {
+                if (notification.Invalidation is { } identity)
+                {
+                    rejected = identity with { ApplyEpoch = _epoch };
+                    rejectionReason = ResolveReadyRejectionReasonLocked(notification);
+                }
+
+                admission = null;
+            }
+            else if (notification.Invalidation is not { } acceptedIdentity
+                || collector is null)
+            {
+                admission = null;
+            }
+            else
+            {
+                var appliedIdentity = acceptedIdentity with { ApplyEpoch = _epoch };
+                if (_acceptedInvalidations.Any(item => item.Identity == appliedIdentity))
+                {
+                    admission = null;
+                    rejected = appliedIdentity;
+                    rejectionReason = LabelDiagnosticReason.RejectedStaleRevision;
+                }
+                else
+                {
+                    DropOldestAcceptedLocked(collector);
+                    admission = collector.AdmitUiInvalidation(appliedIdentity);
+                    if (admission is null)
+                    {
+                        rejected = appliedIdentity;
+                        rejectionReason = LabelDiagnosticReason.RejectedStaleRevision;
+                    }
+                    else
+                    {
+                        _acceptedInvalidations.Enqueue((
+                            appliedIdentity,
+                            0,
+                            admission));
+                    }
+                }
+            }
+        }
+
+        if (rejected is { } rejectedIdentity)
+        {
+            collector?.RecordUiInvalidation(
+                rejectedIdentity,
+                LabelDiagnosticOutcome.Rejected,
+                rejectionReason,
+                detail: "ready notification rejected at apply");
+            return false;
+        }
+
+        return true;
+    }
+
+    internal void RecordReadyNotificationResult(
+        ReadyNotification notification,
+        bool accepted)
+    {
+        if (notification.Invalidation is not { } identity)
+        {
+            return;
+        }
+
+        var reason = LabelDiagnosticReason.RejectedStaleRevision;
+        if (!accepted)
+        {
+            lock (_gate)
+            {
+                reason = notification.Epoch != _epoch
+                    ? LabelDiagnosticReason.RejectedStaleEpoch
+                    : !_attached || !ReferenceEquals(_currentHandle, notification.Handle)
+                        ? LabelDiagnosticReason.RejectedStaleHandle
+                        : !ReferenceEquals(_source, notification.Source)
+                            ? LabelDiagnosticReason.RejectedStaleSource
+                            : !ReferenceEquals(_style, notification.Style)
+                                ? LabelDiagnosticReason.RejectedStaleStyle
+                                : LabelDiagnosticReason.RejectedStaleRevision;
+            }
+        }
+
+        _labelPathCollector?.RecordUiInvalidation(
+            identity,
+            accepted ? LabelDiagnosticOutcome.Accepted : LabelDiagnosticOutcome.Rejected,
+            accepted ? LabelDiagnosticReason.AcceptedNotification : reason,
+            detail: accepted
+                ? "ready notification accepted"
+                : "ready notification rejected at apply");
+    }
+
+    private LabelDiagnosticReason ResolveReadyRejectionReasonLocked(ReadyNotification notification) =>
+        notification.Epoch != _epoch
+            ? LabelDiagnosticReason.RejectedStaleEpoch
+            : !_attached || !ReferenceEquals(_currentHandle, notification.Handle)
+                ? LabelDiagnosticReason.RejectedStaleHandle
+                : !ReferenceEquals(_source, notification.Source)
+                    ? LabelDiagnosticReason.RejectedStaleSource
+                    : !ReferenceEquals(_style, notification.Style)
+                        ? LabelDiagnosticReason.RejectedStaleStyle
+                        : LabelDiagnosticReason.RejectedStaleRevision;
 
     internal bool IsCurrentTileVisibilityNotification(TileVisibilityNotification notification)
     {

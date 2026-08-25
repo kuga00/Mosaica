@@ -88,10 +88,21 @@ public readonly record struct LabelFrameItem<TPrepared>
     {
         this.Placement = Placement;
         this.Lease = Lease;
+        Origin = MapPresentationOrigin.Target;
+    }
+
+    internal LabelFrameItem(
+        TilePlacement Placement,
+        PreparedTileLease<TPrepared> Lease,
+        MapPresentationOrigin origin)
+        : this(Placement, Lease)
+    {
+        Origin = origin;
     }
 
     public TilePlacement Placement { get; }
     public PreparedTileLease<TPrepared> Lease { get; }
+    internal MapPresentationOrigin Origin { get; }
 
     public void Deconstruct(
         out TilePlacement Placement,
@@ -134,7 +145,8 @@ public sealed class LabelPlacementResult
         double haloWidth,
         double haloBlur,
         IReadOnlyList<LabelGlyphDrawCommand> glyphs,
-        LabelIconDrawCommand? icon = null)
+        LabelIconDrawCommand? icon = null,
+        IReadOnlyList<LabelTraceId>? diagnosticLabels = null)
     {
         if (string.IsNullOrWhiteSpace(groupId))
         {
@@ -164,6 +176,9 @@ public sealed class LabelPlacementResult
         HaloBlur = haloBlur;
         Glyphs = Array.AsReadOnly(snapshot);
         Icon = icon;
+        DiagnosticLabels = diagnosticLabels is null
+            ? Array.Empty<LabelTraceId>()
+            : Array.AsReadOnly(diagnosticLabels.ToArray());
     }
 
     public string GroupId { get; }
@@ -179,6 +194,13 @@ public sealed class LabelPlacementResult
 
     /// <summary>Internal raster icon payload; null for glyph-only labels.</summary>
     internal LabelIconDrawCommand? Icon { get; }
+
+    /// <summary>
+    /// Rendering-owned identities for this joined placement.  This remains
+    /// internal so the public label payload is unchanged; Skia uses the role
+    /// value to attach D9 events to the exact text/icon trace that was drawn.
+    /// </summary>
+    internal IReadOnlyList<LabelTraceId> DiagnosticLabels { get; }
 
     private static void RequireFinite(double value, string name)
     {
@@ -382,7 +404,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         using (permit)
         using (_candidatePlanner.Runtime.EnterFrameBuildPermit(permit))
         {
-            return PrepareFrameCore(items, viewport, cancellationToken, permit);
+            return PrepareFrameCore(items, viewport, cancellationToken, permit, null);
         }
     }
 
@@ -399,14 +421,32 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         }
 
         using var scope = _candidatePlanner.Runtime.EnterFrameBuildPermit(permit);
-        return PrepareFrameCore(items, viewport, cancellationToken, permit);
+        return PrepareFrameCore(items, viewport, cancellationToken, permit, null);
+    }
+
+    internal ResolvedLabelFramePlan<TPrepared> PrepareFrame(
+        IReadOnlyList<LabelFrameItem<TPrepared>> items,
+        ViewportSnapshot viewport,
+        HostingFrameId hostingFrame,
+        FrameBuildPermit permit,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(permit);
+        if (!_candidatePlanner.Runtime.ValidateFrameBuildPermit(permit))
+        {
+            throw new ObjectDisposedException(nameof(FrameBuildPermit));
+        }
+
+        using var scope = _candidatePlanner.Runtime.EnterFrameBuildPermit(permit);
+        return PrepareFrameCore(items, viewport, cancellationToken, permit, hostingFrame);
     }
 
     private ResolvedLabelFramePlan<TPrepared> PrepareFrameCore(
         IReadOnlyList<LabelFrameItem<TPrepared>> items,
         ViewportSnapshot viewport,
         CancellationToken cancellationToken,
-        FrameBuildPermit? permit)
+        FrameBuildPermit? permit,
+        HostingFrameId? hostingFrame)
     {
         ArgumentNullException.ThrowIfNull(items);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -479,7 +519,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 cancellationToken.ThrowIfCancellationRequested();
                 if (preparedByLease[item.Lease] is { } prepared)
                 {
-                    visible.Add(new VisiblePreparedSymbolTile(prepared, item.Placement));
+                    visible.Add(new VisiblePreparedSymbolTile(prepared, item.Placement, item.Origin));
                 }
             }
 
@@ -497,8 +537,12 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             cancellationToken.ThrowIfCancellationRequested();
             var frame = _testHooks?.CandidateFrameFactory?.Invoke(visible, viewport)
                 ?? (permit is null
-                    ? _candidatePlanner.PrepareFrame(visible, viewport)
-                    : _candidatePlanner.PrepareFrame(visible, viewport, permit));
+                    ? hostingFrame is { } hosted
+                        ? _candidatePlanner.PrepareFrame(visible, viewport, hosted)
+                        : _candidatePlanner.PrepareFrame(visible, viewport)
+                    : hostingFrame is { } hostedWithPermit
+                        ? _candidatePlanner.PrepareFrame(visible, viewport, hostedWithPermit, permit)
+                        : _candidatePlanner.PrepareFrame(visible, viewport, permit));
 
             cancellationToken.ThrowIfCancellationRequested();
             _testHooks?.BeforeResolver?.Invoke();
@@ -509,19 +553,87 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 .Select(static candidate => candidate.FrameCandidate)
                 .Concat(iconCandidates.Select(static candidate => candidate.FrameCandidate))
                 .ToArray();
-            var collisionIndex = new LabelCollisionIndex();
+            var labelCollector = _candidatePlanner.Runtime.LabelPathCollector;
+            var diagnosticsEnabled = hostingFrame is not null && labelCollector is not null;
+            Dictionary<WinnerKey, LabelTraceId>? candidateTraces = diagnosticsEnabled
+                ? new Dictionary<WinnerKey, LabelTraceId>()
+                : null;
+            if (candidateTraces is not null)
+            {
+                foreach (var candidate in candidates)
+                {
+                    candidateTraces[WinnerKey.Create(candidate.FrameCandidate)] = new LabelTraceId(
+                        candidate.Layout.LabelIdentity,
+                        candidate.Layout.Placement,
+                        candidate.Origin,
+                        LabelRole.Text);
+                }
+
+                foreach (var candidate in iconCandidates)
+                {
+                    candidateTraces[WinnerKey.Create(candidate.FrameCandidate)] = new LabelTraceId(
+                        candidate.Layout.LabelIdentity,
+                        candidate.Layout.Placement,
+                        candidate.Origin,
+                        LabelRole.Icon);
+                }
+            }
+
+            var collisionIndex = new LabelCollisionIndex(trackOwners: hostingFrame is not null);
             var resolved = _testHooks?.Resolver?.Invoke(
                     allFrameCandidates,
                     collisionIndex)
                 ?? LabelCandidateResolver.Resolve(
                     allFrameCandidates,
-                    collisionIndex);
+                    collisionIndex,
+                    hostingFrame is { } observedFrame
+                        ? observation => _candidatePlanner.Runtime.LabelPathCollector?.RecordFrame(
+                            observedFrame,
+                            observation.Placeable
+                                ? LabelDiagnosticOutcome.Reached
+                                : LabelDiagnosticOutcome.Rejected,
+                            observation.Placeable
+                                ? LabelDiagnosticReason.None
+                                : LabelDiagnosticReason.CollisionBlocked,
+                            count: observation.OccupiedCount,
+                            groupId: observation.GroupId,
+                            label: candidateTraces is not null && candidateTraces.TryGetValue(
+                                new WinnerKey(observation.GroupId, observation.VariantId, observation.Role),
+                                out var candidateTrace)
+                                ? candidateTrace
+                                : null,
+                            blockingLabel: observation.BlockingCandidate is { } blocking
+                                && candidateTraces is not null
+                                && candidateTraces.TryGetValue(
+                                    new WinnerKey(blocking.GroupId, blocking.VariantId, blocking.Role),
+                                    out var blockingTrace)
+                                ? blockingTrace
+                                : null,
+                            detail: $"variant={observation.VariantId};role={observation.Role};optional={observation.Optional};allow={observation.AllowOverlap};ignore={observation.IgnorePlacement}")
+                        : null);
+
+            if (hostingFrame is { } collisionFrame)
+            {
+                _candidatePlanner.Runtime.LabelPathCollector?.RecordFrame(
+                    collisionFrame,
+                    LabelDiagnosticOutcome.Completed,
+                    LabelDiagnosticReason.CompleteVariant,
+                    count: resolved.Count,
+                    detail: "collision resolver completed");
+            }
 
             var byKey = new Dictionary<WinnerKey, CandidatePayload>();
             foreach (var candidate in candidates)
             {
                 var key = WinnerKey.Create(candidate.FrameCandidate);
-                if (!byKey.TryAdd(key, CandidatePayload.ForText(candidate)))
+                if (!byKey.TryAdd(
+                        key,
+                        CandidatePayload.ForText(
+                            candidate,
+                            candidateTraces is not null
+                                && candidateTraces.TryGetValue(key, out var textTrace)
+                                ? textTrace
+                                : null)))
                 {
                     throw new InvalidOperationException(
                         "Duplicate (GroupId, VariantId, Role) candidate cannot be joined.");
@@ -531,7 +643,14 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             foreach (var candidate in iconCandidates)
             {
                 var key = WinnerKey.Create(candidate.FrameCandidate);
-                if (!byKey.TryAdd(key, CandidatePayload.ForIcon(candidate)))
+                if (!byKey.TryAdd(
+                        key,
+                        CandidatePayload.ForIcon(
+                            candidate,
+                            candidateTraces is not null
+                                && candidateTraces.TryGetValue(key, out var iconTrace)
+                                ? iconTrace
+                                : null)))
                 {
                     throw new InvalidOperationException(
                         "Duplicate (GroupId, VariantId, Role) candidate cannot be joined.");
@@ -561,7 +680,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                     throw new InvalidOperationException("Resolver returned a duplicate winner.");
                 }
 
-                winnerPayloads.Add((winner, payload));
+                winnerPayloads.Add((Winner: winner, Payload: payload));
             }
 
             var joinedPayloads = new List<(ResolvedLabelPlacement Winner, CandidatePayload Payload)>();
@@ -610,6 +729,20 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 _testHooks?.BeforeCommand?.Invoke(placements.Count);
                 cancellationToken.ThrowIfCancellationRequested();
                 placements.Add(CreatePlacement(winnerPayload.Winner, winnerPayload.Payload));
+                if (hostingFrame is { } commandFrame)
+                {
+                    _candidatePlanner.Runtime.LabelPathCollector?.RecordFrame(
+                        commandFrame,
+                        LabelDiagnosticOutcome.Reached,
+                        LabelDiagnosticReason.CommandBuilt,
+                        count: 1,
+                        groupId: winnerPayload.Winner.Candidate.GroupId,
+                        label: candidateTraces is not null && candidateTraces.TryGetValue(
+                            WinnerKey.Create(winnerPayload.Winner.Candidate),
+                            out var commandTrace)
+                            ? commandTrace
+                            : null);
+                }
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -663,7 +796,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             haloWidth,
             haloBlur,
             glyphs,
-            icon);
+            icon,
+            payload.DiagnosticLabels);
     }
 
     private sealed class CandidatePayload
@@ -671,22 +805,39 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         private CandidatePayload(
             FrameLabelCandidate frameCandidate,
             PointTextLayout? textLayout,
-            PointIconLayout? iconLayout)
+            PointIconLayout? iconLayout,
+            IReadOnlyList<LabelTraceId>? diagnosticLabels)
         {
             FrameCandidate = frameCandidate;
             TextLayout = textLayout;
             IconLayout = iconLayout;
+            DiagnosticLabels = diagnosticLabels is null
+                ? Array.Empty<LabelTraceId>()
+                : Array.AsReadOnly(diagnosticLabels.ToArray());
         }
 
         internal FrameLabelCandidate FrameCandidate { get; }
         internal PointTextLayout? TextLayout { get; }
         internal PointIconLayout? IconLayout { get; }
+        internal IReadOnlyList<LabelTraceId> DiagnosticLabels { get; }
 
-        internal static CandidatePayload ForText(PointTextCandidate candidate) =>
-            new(candidate.FrameCandidate, candidate.Layout, null);
+        internal static CandidatePayload ForText(
+            PointTextCandidate candidate,
+            LabelTraceId? diagnosticLabel) =>
+            new(
+                candidate.FrameCandidate,
+                candidate.Layout,
+                null,
+                diagnosticLabel is { } trace ? [trace] : null);
 
-        internal static CandidatePayload ForIcon(PointIconCandidate candidate) =>
-            new(candidate.FrameCandidate, null, candidate.Layout);
+        internal static CandidatePayload ForIcon(
+            PointIconCandidate candidate,
+            LabelTraceId? diagnosticLabel) =>
+            new(
+                candidate.FrameCandidate,
+                null,
+                candidate.Layout,
+                diagnosticLabel is { } trace ? [trace] : null);
 
         internal static CandidatePayload Join(IReadOnlyList<CandidatePayload> payloads)
         {
@@ -713,7 +864,11 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             var representative = text is not null
                 ? payloads.First(payload => payload.FrameCandidate.Role == LabelRole.Text).FrameCandidate
                 : payloads.First(payload => payload.FrameCandidate.Role == LabelRole.Icon).FrameCandidate;
-            return new CandidatePayload(representative, text, icon);
+            return new CandidatePayload(
+                representative,
+                text,
+                icon,
+                payloads.SelectMany(static payload => payload.DiagnosticLabels).ToArray());
         }
 
         private static void EnsureCompatible(CandidatePayload first, CandidatePayload other)

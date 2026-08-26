@@ -181,6 +181,7 @@ internal sealed record LabelPathDiagnosticExport(
     IReadOnlyList<PresentationFrameBundle> PresentationFrameBundles,
     IReadOnlyList<LabelPathDiagnosticSnapshot> CompletedUiLifecycleRecords,
     IReadOnlyList<LabelPathDiagnosticSnapshot> RetiredUiLifecycleRecords,
+    IReadOnlyList<PresentationControlRecord> PresentationControls,
     UiControlStateSnapshot UiControlState,
     PresentationControlStateSnapshot PresentationControlState,
     bool InconclusiveTruncated);
@@ -524,11 +525,114 @@ internal sealed record LabelPathDivergenceReport(
     long BaselineDroppedIdentities,
     long ComparisonDroppedIdentities,
     long BaselineDroppedStringBytes,
-    long ComparisonDroppedStringBytes);
+    long ComparisonDroppedStringBytes,
+    LabelDiagnosticReason? BaselineReason = null,
+    LabelDiagnosticReason? ComparisonReason = null,
+    int BaselineUnmatchedCount = 0,
+    int ComparisonUnmatchedCount = 0,
+    string? SelectedLocus = null,
+    string? BaselineScopeIdentityKey = null,
+    string? ComparisonScopeIdentityKey = null,
+    string? BaselineLabelIdentityKey = null,
+    string? ComparisonLabelIdentityKey = null,
+    string? BaselineHostingFrameKey = null,
+    string? ComparisonHostingFrameKey = null,
+    string? ScopeIdentityKey = null,
+    string? LabelIdentityKey = null);
 
 /// <summary>Rendering-owned, deterministic first-divergence comparator.</summary>
 internal static class LabelPathDivergenceComparer
 {
+    internal static string CanonicalIdentity(object? value) =>
+        SemanticSignature.IdentityCanonical(value);
+
+    internal static string ComparisonIdentityKeyForTesting(object? value) =>
+        SemanticSignature.IdentityKey(value);
+
+    /// <summary>
+    /// Compares the two immutable presentation bundles.  The bundle frame is
+    /// authoritative; event-local frame values are deliberately not used to
+    /// manufacture a frame or to make revisions look like a camera change.
+    /// </summary>
+    internal static LabelPathDivergenceReport Compare(
+        PresentationFrameBundle baseline,
+        PresentationFrameBundle comparison)
+    {
+        ArgumentNullException.ThrowIfNull(baseline);
+        ArgumentNullException.ThrowIfNull(comparison);
+
+        var baselineSnapshot = baseline.PresentationSnapshot;
+        var comparisonSnapshot = comparison.PresentationSnapshot;
+        var baselineFrame = baseline.HostingFrame;
+        var comparisonFrame = comparison.HostingFrame;
+        var inconclusive = IsTruncated(baseline, baselineSnapshot)
+            || IsTruncated(comparison, comparisonSnapshot);
+
+        var leftByStage = BuildStageMap(baseline, baselineSnapshot);
+        var rightByStage = BuildStageMap(comparison, comparisonSnapshot);
+        var stages = leftByStage.Keys
+            .Concat(rightByStage.Keys)
+            .Distinct()
+            .OrderBy(static stage => stage)
+            .ToArray();
+
+        foreach (var stage in stages)
+        {
+            leftByStage.TryGetValue(stage, out var leftLoci);
+            rightByStage.TryGetValue(stage, out var rightLoci);
+            leftLoci ??= EmptyLocusMap;
+            rightLoci ??= EmptyLocusMap;
+            var loci = leftLoci.Keys
+                .Concat(rightLoci.Keys)
+                .Distinct()
+                .OrderBy(static locus => locus, EventLocusKeyComparer.Instance)
+                .ToArray();
+
+            foreach (var locus in loci)
+            {
+                leftLoci.TryGetValue(locus, out var leftEvents);
+                rightLoci.TryGetValue(locus, out var rightEvents);
+                leftEvents ??= EmptyEvents;
+                rightEvents ??= EmptyEvents;
+                var unmatched = Subtract(leftEvents, rightEvents);
+                var reverseUnmatched = Subtract(rightEvents, leftEvents);
+                if (unmatched.Count == 0 && reverseUnmatched.Count == 0)
+                {
+                    continue;
+                }
+
+                var leftSelection = unmatched.Count == 0 ? null : unmatched[0];
+                var rightSelection = reverseUnmatched.Count == 0 ? null : reverseUnmatched[0];
+                return CreateReport(
+                    baseline,
+                    comparison,
+                    stage,
+                    locus,
+                    leftSelection?.Event,
+                    rightSelection?.Event,
+                    unmatched.Count,
+                    reverseUnmatched.Count,
+                    inconclusive);
+            }
+        }
+
+        return CreateReport(
+            baseline,
+            comparison,
+            stage: null,
+            locus: null,
+            leftEvent: null,
+            rightEvent: null,
+            baselineUnmatched: 0,
+            comparisonUnmatched: 0,
+            inconclusive);
+    }
+
+    /// <summary>
+    /// Compatibility seam for the original snapshot-only tests.  Production
+    /// and the writer use the bundle overload above, but retaining this
+    /// overload keeps old internal callers source-compatible.
+    /// </summary>
     internal static LabelPathDivergenceReport Compare(
         LabelPathDiagnosticSnapshot baseline,
         LabelPathDiagnosticSnapshot comparison)
@@ -536,62 +640,44 @@ internal static class LabelPathDivergenceComparer
         ArgumentNullException.ThrowIfNull(baseline);
         ArgumentNullException.ThrowIfNull(comparison);
 
-        var baselineFrame = FirstHostingFrame(baseline);
-        var comparisonFrame = FirstHostingFrame(comparison);
-        var stages = baseline.Events
-            .Select(static item => item.Stage)
-            .Concat(comparison.Events.Select(static item => item.Stage))
-            .Distinct()
-            .OrderBy(static stage => stage)
-            .ToArray();
-
-        foreach (var stage in stages)
-        {
-            var left = baseline.EventsFor(stage)
-                .Select(Signature)
-                .OrderBy(static value => value, StringComparer.Ordinal)
-                .ToArray();
-            var right = comparison.EventsFor(stage)
-                .Select(Signature)
-                .OrderBy(static value => value, StringComparer.Ordinal)
-                .ToArray();
-            if (left.SequenceEqual(right, StringComparer.Ordinal))
-            {
-                continue;
-            }
-
-            var leftEvent = baseline.EventsFor(stage).FirstOrDefault();
-            var rightEvent = comparison.EventsFor(stage).FirstOrDefault();
-            var inconclusive = IsTruncated(baseline) || IsTruncated(comparison);
-            return CreateReport(
-                baseline,
-                comparison,
-                baselineFrame,
-                comparisonFrame,
-                stage,
-                leftEvent,
-                rightEvent,
-                upstreamStagesEqual: stages.TakeWhile(item => item != stage)
-                    .All(item => baseline.EventsFor(item).Select(Signature)
-                        .OrderBy(static value => value, StringComparer.Ordinal)
-                        .SequenceEqual(
-                            comparison.EventsFor(item).Select(Signature)
-                                .OrderBy(static value => value, StringComparer.Ordinal),
-                            StringComparer.Ordinal)),
-                inconclusive);
-        }
-
-        return CreateReport(
-            baseline,
-            comparison,
+        var baselineFrame = FirstHostingFrame(baseline)
+            ?? new HostingFrameId(0, 0, 0, string.Empty, string.Empty);
+        var comparisonFrame = FirstHostingFrame(comparison)
+            ?? new HostingFrameId(0, 0, 0, string.Empty, string.Empty);
+        var baselineBundle = new PresentationFrameBundle(
+            baseline.Sequence,
+            baseline.Sequence,
             baselineFrame,
+            baseline,
+            Array.Empty<LabelPathDiagnosticSnapshot>(),
+            Array.Empty<LabelPathDiagnosticSnapshot>(),
+            baseline.InconclusiveTruncated);
+        var comparisonBundle = new PresentationFrameBundle(
+            comparison.Sequence,
+            comparison.Sequence,
             comparisonFrame,
-            stage: null,
-            leftEvent: null,
-            rightEvent: null,
-            upstreamStagesEqual: true,
-            inconclusive: IsTruncated(baseline) || IsTruncated(comparison));
+            comparison,
+            Array.Empty<LabelPathDiagnosticSnapshot>(),
+            Array.Empty<LabelPathDiagnosticSnapshot>(),
+            comparison.InconclusiveTruncated);
+        return Compare(baselineBundle, comparisonBundle);
     }
+
+    private static readonly Dictionary<EventLocusKey, IReadOnlyList<ComparableEvent>> EmptyLocusMap =
+        new Dictionary<EventLocusKey, IReadOnlyList<ComparableEvent>>();
+
+    private static readonly IReadOnlyList<ComparableEvent> EmptyEvents =
+        Array.Empty<ComparableEvent>();
+
+    private static bool IsTruncated(
+        PresentationFrameBundle bundle,
+        LabelPathDiagnosticSnapshot snapshot) =>
+        bundle.InconclusiveTruncated
+        || bundle.DroppedPendingAccepted > 0
+        || snapshot.InconclusiveTruncated
+        || snapshot.DroppedIdentityCount > 0
+        || snapshot.DroppedStringBytes > 0
+        || snapshot.TruncatedEventCount.Values.Any(static count => count > 0);
 
     private static bool IsTruncated(LabelPathDiagnosticSnapshot snapshot) =>
         snapshot.InconclusiveTruncated
@@ -599,49 +685,472 @@ internal static class LabelPathDivergenceComparer
         || snapshot.DroppedStringBytes > 0
         || snapshot.TruncatedEventCount.Values.Any(static count => count > 0);
 
+    private static Dictionary<LabelDiagnosticStage, Dictionary<EventLocusKey, IReadOnlyList<ComparableEvent>>>
+        BuildStageMap(
+            PresentationFrameBundle bundle,
+            LabelPathDiagnosticSnapshot snapshot)
+    {
+        var result = new Dictionary<LabelDiagnosticStage, Dictionary<EventLocusKey, IReadOnlyList<ComparableEvent>>>();
+        foreach (var @event in snapshot.Events)
+        {
+            var comparable = new ComparableEvent(@event, SemanticSignature.From(@event));
+            Add(result, comparable.Locus, comparable);
+        }
+
+        // Frame context is an implicit D5b singleton. It is intentionally
+        // not appended to the snapshot, so the collector's immutable history
+        // remains untouched by comparison.
+        var frameLocus = EventLocusKey.FrameContext(
+            LabelDiagnosticStage.D5bFrameAsset);
+        Add(
+            result,
+            frameLocus,
+            new ComparableEvent(
+                null,
+                SemanticSignature.FrameContext(
+                    bundle.HostingFrame.CameraDigest,
+                    bundle.HostingFrame.ViewportDigest)));
+        return result;
+    }
+
+    private static void Add(
+        Dictionary<LabelDiagnosticStage, Dictionary<EventLocusKey, IReadOnlyList<ComparableEvent>>> result,
+        EventLocusKey locus,
+        ComparableEvent item)
+    {
+        if (!result.TryGetValue(locus.Stage, out var byLocus))
+        {
+            byLocus = new Dictionary<EventLocusKey, IReadOnlyList<ComparableEvent>>();
+            result.Add(locus.Stage, byLocus);
+        }
+
+        if (!byLocus.TryGetValue(locus, out var existing))
+        {
+            byLocus.Add(locus, new[] { item });
+            return;
+        }
+
+        byLocus[locus] = existing.Concat(new[] { item }).ToArray();
+    }
+
+    private static List<ComparableEvent> Subtract(
+        IReadOnlyList<ComparableEvent> baseline,
+        IReadOnlyList<ComparableEvent> comparison)
+    {
+        var remaining = comparison
+            .GroupBy(static item => item.Signature)
+            .ToDictionary(static group => group.Key, static group => group.Count());
+        var unmatched = new List<ComparableEvent>();
+        foreach (var item in baseline.OrderBy(static value => value.Signature, SemanticSignatureComparer.Instance))
+        {
+            if (remaining.TryGetValue(item.Signature, out var count) && count > 0)
+            {
+                remaining[item.Signature] = count - 1;
+            }
+            else
+            {
+                unmatched.Add(item);
+            }
+        }
+
+        unmatched.Sort(static (left, right) =>
+        {
+            var signature = SemanticSignatureComparer.Instance.Compare(left.Signature, right.Signature);
+            return signature != 0
+                ? signature
+                : left.Event?.Sequence.CompareTo(right.Event?.Sequence ?? 0) ?? -1;
+        });
+        return unmatched;
+    }
+
     private static LabelPathDivergenceReport CreateReport(
-        LabelPathDiagnosticSnapshot baseline,
-        LabelPathDiagnosticSnapshot comparison,
-        HostingFrameId? baselineFrame,
-        HostingFrameId? comparisonFrame,
+        PresentationFrameBundle baseline,
+        PresentationFrameBundle comparison,
         LabelDiagnosticStage? stage,
+        EventLocusKey? locus,
         LabelPathDiagnosticEvent? leftEvent,
         LabelPathDiagnosticEvent? rightEvent,
-        bool upstreamStagesEqual,
-        bool inconclusive) =>
+        int baselineUnmatched,
+        int comparisonUnmatched,
+        bool inconclusive,
+        bool _ = false) =>
         new(
-            baselineFrame,
-            comparisonFrame,
-            comparisonFrame?.CameraDigest,
+            baseline.HostingFrame,
+            comparison.HostingFrame,
+            comparison.HostingFrame.CameraDigest,
             stage,
-            ScopeIdentity(leftEvent ?? rightEvent),
-            rightEvent?.Label ?? leftEvent?.Label,
+            locus is { Kind: LocusKind.FrameContext }
+                ? "FrameContext"
+                : ScopeIdentity(leftEvent ?? rightEvent),
+            locus is { Kind: LocusKind.FrameContext }
+                ? null
+                : rightEvent?.Label ?? leftEvent?.Label,
             leftEvent?.Outcome,
             rightEvent?.Outcome,
             ExpectedTerminalReason(leftEvent, rightEvent),
-            upstreamStagesEqual,
+            true,
             inconclusive,
-            baseline.DroppedIdentityCount,
-            comparison.DroppedIdentityCount,
-            baseline.DroppedStringBytes,
-            comparison.DroppedStringBytes);
+            baseline.PresentationSnapshot.DroppedIdentityCount,
+            comparison.PresentationSnapshot.DroppedIdentityCount,
+            baseline.PresentationSnapshot.DroppedStringBytes,
+            comparison.PresentationSnapshot.DroppedStringBytes,
+            leftEvent?.Reason,
+            rightEvent?.Reason,
+            baselineUnmatched,
+            comparisonUnmatched,
+            locus is { Kind: LocusKind.FrameContext }
+                ? "FrameContext"
+                : ScopeIdentity(leftEvent ?? rightEvent),
+            locus is { Kind: LocusKind.FrameContext }
+                ? null
+                : IdentityKeyForScope(leftEvent),
+            locus is { Kind: LocusKind.FrameContext }
+                ? null
+                : IdentityKeyForScope(rightEvent),
+            IdentityKey(leftEvent?.Label),
+            IdentityKey(rightEvent?.Label),
+            SemanticSignature.IdentityKey(baseline.HostingFrame),
+            SemanticSignature.IdentityKey(comparison.HostingFrame),
+            locus is { Kind: LocusKind.FrameContext }
+                ? null
+                : IdentityKeyForScope(leftEvent ?? rightEvent),
+            IdentityKey(leftEvent?.Label ?? rightEvent?.Label));
+
+    private sealed class ComparableEvent(
+        LabelPathDiagnosticEvent? @event,
+        SemanticSignature signature)
+    {
+        internal LabelPathDiagnosticEvent? Event { get; } = @event;
+        internal SemanticSignature Signature { get; } = signature;
+        internal EventLocusKey Locus { get; } = EventLocusKey.For(@event, signature);
+    }
+
+    private enum LocusKind
+    {
+        Label = 0,
+        Prepared = 1,
+        Feature = 2,
+        Layer = 3,
+        DecodedLayer = 4,
+        Preparation = 5,
+        AssetRequest = 6,
+        FrameContext = 7,
+    }
+
+    private readonly record struct EventLocusKey(
+        LabelDiagnosticStage Stage,
+        LocusKind Kind,
+        PreparationScopeId? Preparation,
+        LayerTraceId? Layer,
+        DecodedLayerTraceId? DecodedLayer,
+        FeatureTraceId? Feature,
+        PreparedLabelId? Prepared,
+        LabelTraceId? Label,
+        string? AssetRequest)
+    {
+        internal static EventLocusKey For(
+            LabelPathDiagnosticEvent? @event,
+            SemanticSignature signature)
+        {
+            if (@event is null)
+            {
+                return FrameContext(
+                    LabelDiagnosticStage.D5bFrameAsset);
+            }
+
+            if (@event.Label is { } label)
+            {
+                return new(@event.Stage, LocusKind.Label, null, null, null, null, null, label, null);
+            }
+
+            if (@event.Prepared is { } prepared)
+            {
+                return new(@event.Stage, LocusKind.Prepared, null, null, null, null, prepared, null, null);
+            }
+
+            if (@event.Feature is { } feature)
+            {
+                return new(@event.Stage, LocusKind.Feature, null, null, null, feature, null, null, null);
+            }
+
+            if (@event.Layer is { } layer)
+            {
+                return new(@event.Stage, LocusKind.Layer, null, layer, null, null, null, null, null);
+            }
+
+            if (@event.DecodedLayer is { } decoded)
+            {
+                return new(@event.Stage, LocusKind.DecodedLayer, null, null, decoded, null, null, null, null);
+            }
+
+            if (@event.Preparation is { } preparation)
+            {
+                return new(@event.Stage, LocusKind.Preparation, preparation, null, null, null, null, null, null);
+            }
+
+            if (@event.AssetRequest is { } asset)
+            {
+                return new(@event.Stage, LocusKind.AssetRequest, null, null, null, null, null, null, asset);
+            }
+
+            return new(@event.Stage, LocusKind.FrameContext, null, null, null, null, null, null, null);
+        }
+
+        internal static EventLocusKey FrameContext(
+            LabelDiagnosticStage stage) =>
+            new(stage, LocusKind.FrameContext, null, null, null, null, null, null, null);
+
+        internal string SortKey =>
+            SemanticSignature.ComposeKey(
+                ((int)Stage).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ((int)Kind).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Canonical(Preparation),
+                Canonical(Layer),
+                Canonical(DecodedLayer),
+                Canonical(Feature),
+                Canonical(Prepared),
+                Canonical(Label),
+                AssetRequest);
+
+        private static string? Canonical<T>(T? value) where T : struct =>
+            value is null ? null : SemanticSignature.IdentityKey(value.Value);
+    }
+
+    private sealed record SemanticSignature(string Key)
+    {
+        internal static SemanticSignature From(LabelPathDiagnosticEvent @event) =>
+            new(BuildEventKey(@event));
+
+        internal static SemanticSignature FrameContext(string cameraDigest, string viewportDigest) =>
+            new(ComposeKey("FrameContext", cameraDigest, viewportDigest));
+
+        private static string BuildEventKey(LabelPathDiagnosticEvent @event)
+        {
+            var builder = new StringBuilder();
+            Add(builder, "stage", (int)@event.Stage);
+            Add(builder, "outcome", (int)@event.Outcome);
+            Add(builder, "reason", (int)@event.Reason);
+            Add(builder, "preparation", @event.Preparation);
+            Add(builder, "layer", @event.Layer);
+            Add(builder, "decoded", @event.DecodedLayer);
+            Add(builder, "feature", @event.Feature);
+            Add(builder, "prepared", @event.Prepared);
+            Add(builder, "label", @event.Label);
+            Add(builder, "blocking", @event.BlockingLabel);
+            // The bundle HostingFrame is the sole frame-context source. Do
+            // not include event-local generation/revision values here.
+            Add(builder, "assetRequest", @event.AssetRequest);
+            Add(builder, "resolvedText", @event.ResolvedText);
+            Add(builder, "groupId", @event.GroupId);
+            Add(builder, "missingCodePoint", @event.MissingCodePoint);
+            Add(builder, "drawMetrics", @event.DrawMetrics);
+            Add(builder, "count", @event.Count);
+            Add(builder, "detail", @event.Detail);
+            return builder.ToString();
+        }
+
+        private static void Add(StringBuilder builder, string name, object? value)
+        {
+            AppendPart(builder, name);
+            AppendPart(builder, IdentityKey(value));
+        }
+
+        internal static string ComposeKey(params string?[] parts)
+        {
+            var builder = new StringBuilder();
+            foreach (var part in parts)
+            {
+                AppendPart(builder, part);
+            }
+
+            return builder.ToString();
+        }
+
+        private static void AppendPart(StringBuilder builder, string? value)
+        {
+            if (value is null)
+            {
+                builder.Append("-1:");
+                return;
+            }
+
+            builder.Append(value.Length)
+                .Append(':')
+                .Append(value);
+        }
+
+        internal static string IdentityCanonical(object? value) => value switch
+        {
+            null => "<null>",
+            PreparationScopeId preparation =>
+                $"{Escape(preparation.SourceId)}/{preparation.CanonicalTile.Z}/{preparation.CanonicalTile.X}/{preparation.CanonicalTile.Y}/{preparation.ContentRevision.Value}/{preparation.StyleRevision}",
+            LayerTraceId layer =>
+                $"{Escape(IdentityCanonical(layer.Preparation))}/{Escape(layer.StyleLayerId)}/{layer.DocumentLayerIndex}/{Escape(layer.SourceLayer)}",
+            DecodedLayerTraceId decoded =>
+                $"{Escape(IdentityCanonical(decoded.Preparation))}/{decoded.DecodedLayerOrdinal}/{Escape(decoded.DecodedLayerName)}",
+            FeatureTraceId feature =>
+                $"{Escape(IdentityCanonical(feature.Layer))}/{feature.FeatureStableOrdinal}",
+            PreparedLabelId prepared =>
+                $"{Escape(IdentityCanonical(prepared.Feature))}/{prepared.LabelInstanceOrdinal}",
+            LabelTraceId label =>
+                $"{Escape(IdentityCanonical(label.Prepared))}/{label.Placement.Tile.Z}/{label.Placement.Tile.X}/{label.Placement.Tile.Y}/{label.Placement.Wrap}/{(int)label.PresentationOrigin}/{(int)label.Role}",
+            UiInvalidationTraceId invalidation =>
+                $"{invalidation.ControllerInstanceId}/{invalidation.ApplyEpoch}/{invalidation.ReadyNotificationSequence}/{invalidation.NotificationEpoch}/{invalidation.HandleGeneration}/{invalidation.SessionGeneration}/{invalidation.SubmissionRevision}",
+            UiRenderAttemptId attempt =>
+                $"{attempt.ControllerEpoch}/{attempt.RenderSequence}/{attempt.FirstInvalidateSequence?.ToString() ?? "<null>"}/{attempt.LastInvalidateSequence?.ToString() ?? "<null>"}/{attempt.InvalidateCount}/{attempt.DroppedPendingAcceptedSincePreviousRender}",
+            HostingFrameId frame =>
+                $"{frame.Generation}/{frame.SubmissionRevision}/{frame.PresentationRevision}/{Escape(frame.CameraDigest)}/{Escape(frame.ViewportDigest)}",
+            UiFrameEnvelopeId envelope =>
+                $"{IdentityCanonical(envelope.RenderAttempt)}/{IdentityCanonical(envelope.HostingFrame)}",
+            LabelDrawMetrics metrics =>
+                FormattableString.Invariant($"{metrics.Left:R}/{metrics.Top:R}/{metrics.Right:R}/{metrics.Bottom:R}/{metrics.AlphaWork:R}"),
+            _ => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
+        };
+
+        private static string Escape(string value) =>
+            value.Replace("\\", "\\\\", StringComparison.Ordinal)
+                .Replace(";", "\\;", StringComparison.Ordinal)
+                .Replace("=", "\\=", StringComparison.Ordinal);
+
+        internal static string IdentityKey(object? value) => value switch
+        {
+            null => "<null>",
+            PreparationScopeId preparation => ComposeKey(
+                nameof(PreparationScopeId),
+                preparation.SourceId,
+                preparation.CanonicalTile.Z.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                preparation.CanonicalTile.X.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                preparation.CanonicalTile.Y.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                preparation.ContentRevision.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                preparation.StyleRevision.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            LayerTraceId layer => ComposeKey(
+                nameof(LayerTraceId),
+                IdentityKey(layer.Preparation),
+                layer.StyleLayerId,
+                layer.DocumentLayerIndex.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                layer.SourceLayer),
+            DecodedLayerTraceId decoded => ComposeKey(
+                nameof(DecodedLayerTraceId),
+                IdentityKey(decoded.Preparation),
+                decoded.DecodedLayerOrdinal.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                decoded.DecodedLayerName),
+            FeatureTraceId feature => ComposeKey(
+                nameof(FeatureTraceId),
+                IdentityKey(feature.Layer),
+                feature.FeatureStableOrdinal.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            PreparedLabelId prepared => ComposeKey(
+                nameof(PreparedLabelId),
+                IdentityKey(prepared.Feature),
+                prepared.LabelInstanceOrdinal.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            LabelTraceId label => ComposeKey(
+                nameof(LabelTraceId),
+                IdentityKey(label.Prepared),
+                label.Placement.Tile.Z.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                label.Placement.Tile.X.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                label.Placement.Tile.Y.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                label.Placement.Wrap.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ((int)label.PresentationOrigin).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ((int)label.Role).ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            UiInvalidationTraceId invalidation => ComposeKey(
+                nameof(UiInvalidationTraceId),
+                invalidation.ControllerInstanceId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                invalidation.ApplyEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                invalidation.ReadyNotificationSequence.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                invalidation.NotificationEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                invalidation.HandleGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                invalidation.SessionGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                invalidation.SubmissionRevision.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            UiRenderAttemptId attempt => ComposeKey(
+                nameof(UiRenderAttemptId),
+                attempt.ControllerEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                attempt.RenderSequence.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                attempt.FirstInvalidateSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                attempt.LastInvalidateSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                attempt.InvalidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                attempt.DroppedPendingAcceptedSincePreviousRender.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            HostingFrameId frame => ComposeKey(
+                nameof(HostingFrameId),
+                frame.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                frame.SubmissionRevision.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                frame.PresentationRevision.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                frame.CameraDigest,
+                frame.ViewportDigest),
+            UiFrameEnvelopeId envelope => ComposeKey(
+                nameof(UiFrameEnvelopeId),
+                IdentityKey(envelope.RenderAttempt),
+                IdentityKey(envelope.HostingFrame)),
+            LabelDrawMetrics metrics => ComposeKey(
+                nameof(LabelDrawMetrics),
+                FormattableString.Invariant($"{metrics.Left:R}"),
+                FormattableString.Invariant($"{metrics.Top:R}"),
+                FormattableString.Invariant($"{metrics.Right:R}"),
+                FormattableString.Invariant($"{metrics.Bottom:R}"),
+                FormattableString.Invariant($"{metrics.AlphaWork:R}")),
+            _ => ComposeKey(
+                value.GetType().FullName,
+                Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)),
+        };
+    }
+
+    private sealed class SemanticSignatureComparer : IComparer<SemanticSignature>
+    {
+        internal static SemanticSignatureComparer Instance { get; } = new();
+        public int Compare(SemanticSignature? x, SemanticSignature? y) =>
+            StringComparer.Ordinal.Compare(x?.Key, y?.Key);
+    }
+
+    private sealed class EventLocusKeyComparer : IComparer<EventLocusKey>
+    {
+        internal static EventLocusKeyComparer Instance { get; } = new();
+        public int Compare(EventLocusKey x, EventLocusKey y) =>
+            StringComparer.Ordinal.Compare(x.SortKey, y.SortKey);
+    }
 
     private static HostingFrameId? FirstHostingFrame(LabelPathDiagnosticSnapshot snapshot) =>
         snapshot.Events
             .Select(static item => item.HostingFrame)
             .FirstOrDefault(static frame => frame is not null);
 
-    private static string? ScopeIdentity(LabelPathDiagnosticEvent? @event) =>
-        @event is null
-            ? null
-            : @event.Label?.ToString()
-                ?? @event.Prepared?.ToString()
-                ?? @event.Feature?.ToString()
-                ?? @event.Layer?.ToString()
-                ?? @event.Preparation?.ToString()
-                ?? @event.HostingFrame?.ToString()
-                ?? @event.Invalidation?.ToString()
-                ?? @event.RenderAttempt?.ToString();
+    private static string? ScopeIdentity(LabelPathDiagnosticEvent? @event)
+    {
+        if (@event is null) return null;
+        if (@event.HostingFrame is not null
+            && @event.Label is null
+            && @event.Prepared is null
+            && @event.Feature is null
+            && @event.Layer is null
+            && @event.DecodedLayer is null
+            && @event.Preparation is null
+            && @event.AssetRequest is null
+            && @event.Invalidation is null
+            && @event.RenderAttempt is null)
+        {
+            return "Frame";
+        }
+
+        return SemanticSignature.IdentityCanonical(ScopeIdentityValue(@event));
+    }
+
+    private static string? IdentityKeyForScope(LabelPathDiagnosticEvent? @event) =>
+        @event is null ? null : SemanticSignature.IdentityKey(ScopeIdentityValue(@event));
+
+    private static object? ScopeIdentityValue(LabelPathDiagnosticEvent @event)
+    {
+        if (@event.Label is { } label) return label;
+        if (@event.Prepared is { } prepared) return prepared;
+        if (@event.Feature is { } feature) return feature;
+        if (@event.Layer is { } layer) return layer;
+        if (@event.DecodedLayer is { } decoded) return decoded;
+        if (@event.Preparation is { } preparation) return preparation;
+        if (@event.AssetRequest is { } asset) return asset;
+        if (@event.HostingFrame is { } frame) return frame;
+        if (@event.Invalidation is { } invalidation) return invalidation;
+        if (@event.RenderAttempt is { } attempt) return attempt;
+        return null;
+    }
+
+    private static string? IdentityKey<T>(T? value) where T : struct =>
+        value is null ? null : SemanticSignature.IdentityKey(value.Value);
 
     private static LabelDiagnosticReason? ExpectedTerminalReason(
         LabelPathDiagnosticEvent? left,
@@ -933,6 +1442,7 @@ internal sealed class LabelPathDiagnosticCollector
             var bundles = _presentationBundles.ToArray();
             var ui = _completedUi.ToArray();
             var retiredUi = _completedRetiredUi.ToArray();
+            var presentationControls = _presentationControls.ToArray();
             var uiControl = new UiControlStateSnapshot(
                 _droppedPendingUiCount,
                 _droppedCompletedUiHistoryCount,
@@ -975,6 +1485,7 @@ internal sealed class LabelPathDiagnosticCollector
                 bundles,
                 ui,
                 retiredUi,
+                presentationControls,
                 uiControl,
                 presentationControl,
                 inconclusive);

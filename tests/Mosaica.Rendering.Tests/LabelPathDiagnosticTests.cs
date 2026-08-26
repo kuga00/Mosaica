@@ -2,6 +2,7 @@ using Mosaica.Core;
 using Mosaica.Core.Mvt;
 using Mosaica.Core.Sources;
 using Mosaica.Style;
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 
@@ -401,6 +402,381 @@ public sealed class LabelPathDiagnosticTests
 
         Assert.True(report.InconclusiveTruncated);
         Assert.Equal(4, report.BaselineDroppedStringBytes);
+    }
+
+    [Fact]
+    public void A1b_BundleComparatorSelectsChangedLocusAndPreservesSideReasons()
+    {
+        var viewport = Viewport(4, new WorldXY(0, 0));
+        var baselineFrame = HostingFrameId.Create(1, 10, 20, viewport);
+        var comparisonFrame = HostingFrameId.Create(2, 11, 21, viewport);
+        var baselineEvents = new[]
+        {
+            CandidateEvent(baselineFrame, 3, LabelDiagnosticOutcome.Accepted, LabelDiagnosticReason.CandidateBuilt, LabelDiagnosticStage.D7Collision),
+            CandidateEvent(baselineFrame, 2, LabelDiagnosticOutcome.Accepted, LabelDiagnosticReason.CandidateBuilt, LabelDiagnosticStage.D7Collision),
+            CandidateEvent(baselineFrame, 1, LabelDiagnosticOutcome.Accepted, LabelDiagnosticReason.CandidateBuilt, LabelDiagnosticStage.D7Collision),
+        };
+        var comparisonEvents = new[]
+        {
+            CandidateEvent(comparisonFrame, 1, LabelDiagnosticOutcome.Accepted, LabelDiagnosticReason.CandidateBuilt, LabelDiagnosticStage.D7Collision),
+            CandidateEvent(comparisonFrame, 3, LabelDiagnosticOutcome.Accepted, LabelDiagnosticReason.CandidateBuilt, LabelDiagnosticStage.D7Collision),
+            CandidateEvent(comparisonFrame, 2, LabelDiagnosticOutcome.Rejected, LabelDiagnosticReason.CollisionBlocked, LabelDiagnosticStage.D7Collision),
+        };
+
+        var report = LabelPathDivergenceComparer.Compare(
+            Bundle(baselineFrame, baselineEvents),
+            Bundle(comparisonFrame, comparisonEvents));
+
+        Assert.Equal(LabelDiagnosticStage.D7Collision, report.EarliestDivergentStage);
+        Assert.Equal(2, report.LabelIdentity?.Prepared.LabelInstanceOrdinal);
+        Assert.Equal(LabelDiagnosticOutcome.Accepted, report.BaselineOutcome);
+        Assert.Equal(LabelDiagnosticOutcome.Rejected, report.ComparisonOutcome);
+        Assert.Equal(LabelDiagnosticReason.CandidateBuilt, report.BaselineReason);
+        Assert.Equal(LabelDiagnosticReason.CollisionBlocked, report.ComparisonReason);
+        Assert.Equal(1, report.BaselineUnmatchedCount);
+        Assert.Equal(1, report.ComparisonUnmatchedCount);
+    }
+
+    [Fact]
+    public void A2b_BundleComparatorPreservesDuplicateMultiplicity()
+    {
+        var frame = HostingFrameId.Create(1, 1, 1, Viewport(2, new WorldXY(0, 0)));
+        var duplicate = CandidateEvent(frame, 1, LabelDiagnosticOutcome.Accepted, LabelDiagnosticReason.CandidateBuilt);
+        var baselineThreeComparisonTwo = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [duplicate, duplicate, duplicate]),
+            Bundle(frame with { SubmissionRevision = 2 }, [duplicate, duplicate]));
+
+        Assert.Equal(LabelDiagnosticStage.D6Candidate, baselineThreeComparisonTwo.EarliestDivergentStage);
+        Assert.Equal(1, baselineThreeComparisonTwo.BaselineUnmatchedCount);
+        Assert.Equal(0, baselineThreeComparisonTwo.ComparisonUnmatchedCount);
+
+        var comparisonThreeBaselineTwo = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [duplicate, duplicate]),
+            Bundle(frame with { SubmissionRevision = 2 }, [duplicate, duplicate, duplicate]));
+
+        Assert.Equal(0, comparisonThreeBaselineTwo.BaselineUnmatchedCount);
+        Assert.Equal(1, comparisonThreeBaselineTwo.ComparisonUnmatchedCount);
+
+        var accepted = LayerEvent(frame, "same", LabelDiagnosticOutcome.Accepted);
+        var rejected = LayerEvent(frame, "same", LabelDiagnosticOutcome.Rejected);
+        var mixed = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [accepted, accepted, accepted, rejected, rejected]),
+            Bundle(frame with { SubmissionRevision = 2 }, [accepted, accepted, rejected, rejected, rejected]));
+
+        Assert.Equal(LabelDiagnosticStage.D1Style, mixed.EarliestDivergentStage);
+        Assert.Equal(1, mixed.BaselineUnmatchedCount);
+        Assert.Equal(1, mixed.ComparisonUnmatchedCount);
+        Assert.Equal(LabelDiagnosticOutcome.Accepted, mixed.BaselineOutcome);
+        Assert.Equal(LabelDiagnosticOutcome.Rejected, mixed.ComparisonOutcome);
+    }
+
+    [Fact]
+    public void A2b_BundleComparatorUsesOrdinalLocusOrderingAcrossCulture()
+    {
+        var previous = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
+            var frame = HostingFrameId.Create(1, 1, 1, Viewport(2, new WorldXY(0, 0)));
+            var baseline = Bundle(frame, [
+                LayerEvent(frame, "z", LabelDiagnosticOutcome.Accepted),
+                LayerEvent(frame, "ä", LabelDiagnosticOutcome.Accepted),
+            ]);
+            var comparison = Bundle(frame with { PresentationRevision = 2 }, [
+                LayerEvent(frame, "z", LabelDiagnosticOutcome.Rejected),
+                LayerEvent(frame, "ä", LabelDiagnosticOutcome.Rejected),
+            ]);
+
+            var report = LabelPathDivergenceComparer.Compare(baseline, comparison);
+
+            Assert.Contains("/z/", report.ScopeIdentity, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previous;
+        }
+    }
+
+    [Fact]
+    public void A3b_BundleComparatorUsesImplicitFrameContextAndIgnoresRevisionOnlyChanges()
+    {
+        var first = HostingFrameId.Create(1, 1, 1, Viewport(3, new WorldXY(0, 0)));
+        var sameCamera = HostingFrameId.Create(2, 2, 2, Viewport(3, new WorldXY(0, 0)));
+        var changedCamera = HostingFrameId.Create(3, 3, 3, Viewport(4, new WorldXY(0, 0)));
+
+        var sameReport = LabelPathDivergenceComparer.Compare(
+            Bundle(first, Array.Empty<LabelPathDiagnosticEvent>()),
+            Bundle(sameCamera, Array.Empty<LabelPathDiagnosticEvent>()));
+        Assert.Null(sameReport.EarliestDivergentStage);
+
+        var sameSemanticEventReport = LabelPathDivergenceComparer.Compare(
+            Bundle(first, [CandidateEvent(first, 1, LabelDiagnosticOutcome.Accepted, LabelDiagnosticReason.CandidateBuilt)]),
+            Bundle(
+                first with { PresentationRevision = 99 },
+                [CandidateEvent(
+                    first with { PresentationRevision = 99 },
+                    1,
+                    LabelDiagnosticOutcome.Accepted,
+                    LabelDiagnosticReason.CandidateBuilt)]));
+        Assert.Null(sameSemanticEventReport.EarliestDivergentStage);
+
+        var changedReport = LabelPathDivergenceComparer.Compare(
+            Bundle(first, Array.Empty<LabelPathDiagnosticEvent>()),
+            Bundle(changedCamera, Array.Empty<LabelPathDiagnosticEvent>()));
+        Assert.Equal(LabelDiagnosticStage.D5bFrameAsset, changedReport.EarliestDivergentStage);
+        Assert.Equal("FrameContext", changedReport.ScopeIdentity);
+        Assert.Equal(first, changedReport.BaselineHostingFrame);
+        Assert.Equal(changedCamera, changedReport.ComparisonHostingFrame);
+        Assert.Null(changedReport.ComparisonOutcome);
+        Assert.Null(changedReport.ExpectedTerminalReason);
+    }
+
+    [Fact]
+    public void P1SemanticSignatureIgnoresUiIdentityAndSubmissionFields()
+    {
+        var frame = HostingFrameId.Create(10, 20, 30, Viewport(4, new WorldXY(0, 0)));
+        var firstInvalidation = new UiInvalidationTraceId(1, 2, 3, 4, 5, 6, 7);
+        var secondInvalidation = new UiInvalidationTraceId(8, 9, 10, 11, 12, 13, 14);
+        var firstAttempt = new UiRenderAttemptId(1, 2, 3, 4, 5, 6);
+        var secondAttempt = new UiRenderAttemptId(7, 8, 9, 10, 11, 12);
+        var first = new LabelPathDiagnosticEvent(
+            1,
+            LabelDiagnosticStage.D10Ui,
+            LabelDiagnosticOutcome.ExecutionCompleted,
+            LabelDiagnosticReason.Drawn,
+            hostingFrame: frame,
+            invalidation: firstInvalidation,
+            renderAttempt: firstAttempt,
+            frameEnvelope: new UiFrameEnvelopeId(firstAttempt, frame),
+            invalidateSequence: 101,
+            detail: "same semantic event");
+        var second = new LabelPathDiagnosticEvent(
+            1,
+            LabelDiagnosticStage.D10Ui,
+            LabelDiagnosticOutcome.ExecutionCompleted,
+            LabelDiagnosticReason.Drawn,
+            hostingFrame: frame,
+            invalidation: secondInvalidation,
+            renderAttempt: secondAttempt,
+            frameEnvelope: new UiFrameEnvelopeId(secondAttempt, frame),
+            invalidateSequence: 202,
+            detail: "same semantic event");
+
+        var report = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [first]),
+            Bundle(frame, [second]));
+
+        Assert.Null(report.EarliestDivergentStage);
+        Assert.Equal(0, report.BaselineUnmatchedCount);
+        Assert.Equal(0, report.ComparisonUnmatchedCount);
+    }
+
+    [Fact]
+    public void P1FrameContextUsesOneLocusAndReportsCameraOrViewportDigestOnly()
+    {
+        var baseFrame = HostingFrameId.Create(1, 1, 1, Viewport(4, new WorldXY(0, 0)));
+        var cameraFrame = HostingFrameId.Create(2, 2, 2, Viewport(5, new WorldXY(0, 0)));
+        var viewportFrame = HostingFrameId.Create(
+            3,
+            3,
+            3,
+            new ViewportSnapshot(
+                new CameraState(new WorldXY(0, 0), 4, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(128, 64), 1)));
+
+        var cameraReport = LabelPathDivergenceComparer.Compare(
+            Bundle(baseFrame, Array.Empty<LabelPathDiagnosticEvent>()),
+            Bundle(cameraFrame, Array.Empty<LabelPathDiagnosticEvent>()));
+        Assert.Equal(LabelDiagnosticStage.D5bFrameAsset, cameraReport.EarliestDivergentStage);
+        Assert.Equal("FrameContext", cameraReport.ScopeIdentity);
+        Assert.Equal(1, cameraReport.BaselineUnmatchedCount);
+        Assert.Equal(1, cameraReport.ComparisonUnmatchedCount);
+        Assert.Equal(baseFrame, cameraReport.BaselineHostingFrame);
+        Assert.Equal(cameraFrame, cameraReport.ComparisonHostingFrame);
+
+        var viewportReport = LabelPathDivergenceComparer.Compare(
+            Bundle(baseFrame, Array.Empty<LabelPathDiagnosticEvent>()),
+            Bundle(viewportFrame, Array.Empty<LabelPathDiagnosticEvent>()));
+        Assert.Equal(LabelDiagnosticStage.D5bFrameAsset, viewportReport.EarliestDivergentStage);
+        Assert.Equal("FrameContext", viewportReport.SelectedLocus);
+        Assert.Equal(viewportFrame.CameraDigest, viewportReport.ComparisonCameraDigest);
+        Assert.Equal(viewportFrame, viewportReport.ComparisonHostingFrame);
+    }
+
+    [Theory]
+    [InlineData("slash/pipe|backslash\\semicolon;equals=left", "slash|pipe/backslash\\semicolon;equals=left")]
+    [InlineData("a|b", "a\\b")]
+    [InlineData("a;b", "a=b")]
+    public void P1IdentityOrderingIsCollisionFreeForOpaqueDelimiters(
+        string firstLayer,
+        string secondLayer)
+    {
+        var frame = HostingFrameId.Create(1, 1, 1, Viewport(2, new WorldXY(0, 0)));
+        var baseline = Bundle(frame, [
+            LayerEvent(frame, firstLayer, LabelDiagnosticOutcome.Accepted),
+            LayerEvent(frame, secondLayer, LabelDiagnosticOutcome.Rejected),
+        ]);
+        var comparison = Bundle(frame with { PresentationRevision = 2 }, [
+            LayerEvent(frame, firstLayer, LabelDiagnosticOutcome.Rejected),
+            LayerEvent(frame, secondLayer, LabelDiagnosticOutcome.Accepted),
+        ]);
+
+        var report = LabelPathDivergenceComparer.Compare(baseline, comparison);
+
+        Assert.Equal(LabelDiagnosticStage.D1Style, report.EarliestDivergentStage);
+        Assert.Equal(1, report.BaselineUnmatchedCount);
+        Assert.Equal(1, report.ComparisonUnmatchedCount);
+        Assert.NotNull(report.ScopeIdentity);
+    }
+
+    [Fact]
+    public void P1TypedIdentityKeyDoesNotCollideWhenCameraAndViewportContainDelimiters()
+    {
+        var first = new HostingFrameId(1, 2, 3, "camera/pipe|left", "viewport;equals=right");
+        var second = new HostingFrameId(1, 2, 3, "camera", "pipe|left/viewport;equals=right");
+
+        Assert.NotEqual(
+            LabelPathDivergenceComparer.ComparisonIdentityKeyForTesting(first),
+            LabelPathDivergenceComparer.ComparisonIdentityKeyForTesting(second));
+    }
+
+    [Fact]
+    public void P1MachineReadableReportIdentityIsCollisionFreeForLayerFields()
+    {
+        var frame = HostingFrameId.Create(1, 1, 1, Viewport(2, new WorldXY(0, 0)));
+        var preparation = new PreparationScopeId(
+            "source",
+            new TileId(0, 0, 0),
+            new TileContentRevision(1),
+            1);
+        var left = LayerEvent(
+            frame,
+            new LayerTraceId(preparation, "a/2", 3, "c"),
+            LabelDiagnosticOutcome.Accepted);
+        var right = LayerEvent(
+            frame with { PresentationRevision = 2 },
+            new LayerTraceId(preparation, "a", 2, "3/c"),
+            LabelDiagnosticOutcome.Rejected);
+
+        var report = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [left]),
+            Bundle(frame with { PresentationRevision = 2 }, [right]));
+
+        Assert.NotEqual(report.BaselineScopeIdentityKey, report.ComparisonScopeIdentityKey);
+        Assert.Contains(
+            "LayerTraceId",
+            report.BaselineScopeIdentityKey ?? report.ComparisonScopeIdentityKey,
+            StringComparison.Ordinal);
+        var leftKey = LabelPathDivergenceComparer.ComparisonIdentityKeyForTesting(left.Layer);
+        var rightKey = LabelPathDivergenceComparer.ComparisonIdentityKeyForTesting(right.Layer);
+        var collidingCanonical = LabelPathDivergenceComparer.CanonicalIdentity(left.Layer);
+        Assert.Equal(collidingCanonical, LabelPathDivergenceComparer.CanonicalIdentity(right.Layer));
+        Assert.NotEqual(leftKey, rightKey);
+        Assert.NotEqual(collidingCanonical, report.BaselineScopeIdentityKey ?? report.ComparisonScopeIdentityKey);
+
+        var reverse = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [right]),
+            Bundle(frame with { PresentationRevision = 2 }, [left]));
+        Assert.Equal(report.ComparisonScopeIdentityKey, reverse.BaselineScopeIdentityKey);
+    }
+
+    [Fact]
+    public void A3b_BundleComparatorChoosesEarliestDivergentStage()
+    {
+        var baselineFrame = HostingFrameId.Create(1, 1, 1, Viewport(2, new WorldXY(0, 0)));
+        var comparisonFrame = baselineFrame with { PresentationRevision = 2 };
+        var labelEvent = CandidateEvent(
+            baselineFrame,
+            1,
+            LabelDiagnosticOutcome.Accepted,
+            LabelDiagnosticReason.CandidateBuilt);
+        var changedLabelEvent = CandidateEvent(
+            comparisonFrame,
+            1,
+            LabelDiagnosticOutcome.Rejected,
+            LabelDiagnosticReason.CollisionBlocked,
+            LabelDiagnosticStage.D6Candidate);
+        var baselineDraw = new LabelPathDiagnosticEvent(
+            10,
+            LabelDiagnosticStage.D9Skia,
+            LabelDiagnosticOutcome.Accepted,
+            LabelDiagnosticReason.Drawn,
+            hostingFrame: baselineFrame,
+            detail: "baseline");
+        var comparisonDraw = new LabelPathDiagnosticEvent(
+            10,
+            LabelDiagnosticStage.D9Skia,
+            LabelDiagnosticOutcome.Terminal,
+            LabelDiagnosticReason.DrawException,
+            hostingFrame: comparisonFrame,
+            detail: "comparison");
+
+        var report = LabelPathDivergenceComparer.Compare(
+            Bundle(baselineFrame, [labelEvent, baselineDraw]),
+            Bundle(comparisonFrame, [changedLabelEvent, comparisonDraw]));
+
+        Assert.Equal(LabelDiagnosticStage.D6Candidate, report.EarliestDivergentStage);
+        Assert.True(report.UpstreamStagesEqual);
+    }
+
+    [Fact]
+    public void A5b_BundleComparatorKeepsObservedNoDifferenceInconclusive()
+    {
+        var frame = HostingFrameId.Create(1, 1, 1, Viewport(2, new WorldXY(0, 0)));
+        var baseline = Bundle(frame, Array.Empty<LabelPathDiagnosticEvent>(), inconclusive: true);
+        var comparison = Bundle(frame with { SubmissionRevision = 2 }, Array.Empty<LabelPathDiagnosticEvent>());
+
+        var report = LabelPathDivergenceComparer.Compare(baseline, comparison);
+
+        Assert.Null(report.EarliestDivergentStage);
+        Assert.True(report.InconclusiveTruncated);
+    }
+
+    [Fact]
+    public void A4b_ComparatorCoversIdentityAdditionDeletionTerminalPriorityAndNoDifference()
+    {
+        var frame = HostingFrameId.Create(1, 1, 1, Viewport(2, new WorldXY(0, 0)));
+        var added = CandidateEvent(
+            frame,
+            1,
+            LabelDiagnosticOutcome.Accepted,
+            LabelDiagnosticReason.CandidateBuilt);
+        var deleted = CandidateEvent(
+            frame,
+            2,
+            LabelDiagnosticOutcome.Accepted,
+            LabelDiagnosticReason.CandidateBuilt);
+
+        var addition = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [deleted]),
+            Bundle(frame, [deleted, added]));
+        Assert.Equal(LabelDiagnosticStage.D6Candidate, addition.EarliestDivergentStage);
+        Assert.Equal(0, addition.BaselineUnmatchedCount);
+        Assert.Equal(1, addition.ComparisonUnmatchedCount);
+
+        var deletion = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [deleted, added]),
+            Bundle(frame, [deleted]));
+        Assert.Equal(1, deletion.BaselineUnmatchedCount);
+        Assert.Equal(0, deletion.ComparisonUnmatchedCount);
+
+        var terminal = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [added]),
+            Bundle(frame, [new LabelPathDiagnosticEvent(
+                1,
+                LabelDiagnosticStage.D6Candidate,
+                LabelDiagnosticOutcome.Terminal,
+                LabelDiagnosticReason.MissingGlyph,
+                label: added.Label,
+                hostingFrame: frame)]));
+        Assert.Equal(LabelDiagnosticReason.MissingGlyph, terminal.ExpectedTerminalReason);
+
+        var noDifference = LabelPathDivergenceComparer.Compare(
+            Bundle(frame, [added]),
+            Bundle(frame with { PresentationRevision = 2 }, [added]));
+        Assert.Null(noDifference.EarliestDivergentStage);
+        Assert.Equal(0, noDifference.BaselineUnmatchedCount);
+        Assert.Equal(0, noDifference.ComparisonUnmatchedCount);
     }
 
     [Fact]
@@ -1210,6 +1586,88 @@ public sealed class LabelPathDiagnosticTests
             0,
             aborted: false,
             inconclusive: false);
+    }
+
+    private static LabelPathDiagnosticEvent CandidateEvent(
+        HostingFrameId frame,
+        int labelOrdinal,
+        LabelDiagnosticOutcome outcome,
+        LabelDiagnosticReason reason,
+        LabelDiagnosticStage stage = LabelDiagnosticStage.D6Candidate)
+    {
+        var prepared = new PreparedLabelIdentity(
+            "source",
+            new TileId(0, 0, 0),
+            new TileContentRevision(1),
+            1,
+            "label",
+            0,
+            "roads",
+            0,
+            labelOrdinal);
+        return new LabelPathDiagnosticEvent(
+            labelOrdinal,
+            stage,
+            outcome,
+            reason,
+            label: new LabelTraceId(
+                prepared,
+                new TilePlacement(prepared.Tile, 0),
+                MapPresentationOrigin.Target,
+                LabelRole.Text),
+            hostingFrame: frame);
+    }
+
+    private static LabelPathDiagnosticEvent LayerEvent(
+        HostingFrameId frame,
+        string layerName,
+        LabelDiagnosticOutcome outcome) =>
+        LayerEvent(
+            frame,
+            new LayerTraceId(
+                new PreparationScopeId(
+                    "source",
+                    new TileId(0, 0, 0),
+                    new TileContentRevision(1),
+                    1),
+                layerName,
+                0,
+                "roads"),
+            outcome);
+
+    private static LabelPathDiagnosticEvent LayerEvent(
+        HostingFrameId frame,
+        LayerTraceId layer,
+        LabelDiagnosticOutcome outcome) =>
+        new(
+            1,
+            LabelDiagnosticStage.D1Style,
+            outcome,
+            LabelDiagnosticReason.Prepared,
+            layer: layer,
+            hostingFrame: frame);
+
+    private static PresentationFrameBundle Bundle(
+        HostingFrameId frame,
+        IReadOnlyList<LabelPathDiagnosticEvent> events,
+        bool inconclusive = false)
+    {
+        var snapshot = new LabelPathDiagnosticSnapshot(
+            frame.PresentationRevision,
+            events,
+            new Dictionary<LabelDiagnosticStage, long>(),
+            0,
+            0,
+            aborted: false,
+            inconclusive: inconclusive);
+        return new PresentationFrameBundle(
+            frame.PresentationRevision,
+            snapshot.Sequence,
+            frame,
+            snapshot,
+            Array.Empty<LabelPathDiagnosticSnapshot>(),
+            Array.Empty<LabelPathDiagnosticSnapshot>(),
+            inconclusive);
     }
 
     private static ViewportSnapshot Viewport(double zoom, WorldXY center) => new(

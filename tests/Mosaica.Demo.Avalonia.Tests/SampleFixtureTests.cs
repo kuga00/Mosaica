@@ -1,4 +1,7 @@
 using Avalonia;
+using System.Buffers;
+using System.Net;
+using System.Text;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Media.Imaging;
@@ -558,9 +561,99 @@ public sealed class SampleFixtureTests
                 _requests.Add(request.RequestUri!);
             }
 
+            var requestUri = request.RequestUri;
+            if (requestUri is not null
+                && requestUri.AbsolutePath.Contains("/fonts/", StringComparison.Ordinal)
+                && requestUri.AbsolutePath.EndsWith(".pbf", StringComparison.OrdinalIgnoreCase))
+            {
+                var encodedRange = requestUri.Segments[^1].TrimEnd('/');
+                var range = Uri.UnescapeDataString(
+                    encodedRange[..^".pbf".Length]);
+                if (TryParseRange(range, out var start, out var end))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(CreateGlyphPbf(range, start, end)),
+                        RequestMessage = request,
+                    };
+                }
+            }
+
             return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private static bool TryParseRange(string range, out uint start, out uint end)
+    {
+        start = 0;
+        end = 0;
+        var parts = range.Split('-', StringSplitOptions.None);
+        return parts.Length == 2
+            && uint.TryParse(parts[0], out start)
+            && uint.TryParse(parts[1], out end)
+            && end >= start
+            && end - start <= 255;
+    }
+
+    private static byte[] CreateGlyphPbf(string range, uint start, uint end)
+    {
+        var stack = new ArrayBufferWriter<byte>();
+        Field(stack, 1, Encoding.UTF8.GetBytes("deterministic-fixture"));
+        Field(stack, 2, Encoding.UTF8.GetBytes(range));
+        for (var id = start; id <= end; id++)
+        {
+            Field(stack, 3, Glyph(id));
+        }
+
+        return FieldBytes(1, stack.WrittenSpan.ToArray());
+    }
+
+    private static byte[] Glyph(uint id)
+    {
+        var glyph = new ArrayBufferWriter<byte>();
+        Varint(glyph, 8, id);
+        Field(glyph, 2, Enumerable.Repeat((byte)255, 49).ToArray());
+        Varint(glyph, 24, 1);
+        Varint(glyph, 32, 1);
+        Varint(glyph, 40, Zig(0));
+        Varint(glyph, 48, Zig(1));
+        Varint(glyph, 56, 16);
+        return glyph.WrittenSpan.ToArray();
+    }
+
+    private static byte[] FieldBytes(uint field, byte[] value)
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        Field(writer, field, value);
+        return writer.WrittenSpan.ToArray();
+    }
+
+    private static void Field(ArrayBufferWriter<byte> writer, uint field, byte[] value)
+    {
+        Varint(writer, field << 3 | 2, (uint)value.Length);
+        writer.Write(value);
+    }
+
+    private static void Varint(ArrayBufferWriter<byte> writer, uint tag, ulong value)
+    {
+        VarintCore(writer, tag);
+        VarintCore(writer, value);
+    }
+
+    private static void VarintCore(ArrayBufferWriter<byte> writer, ulong value)
+    {
+        while (value >= 0x80)
+        {
+            writer.GetSpan(1)[0] = (byte)(value | 0x80);
+            writer.Advance(1);
+            value >>= 7;
+        }
+
+        writer.GetSpan(1)[0] = (byte)value;
+        writer.Advance(1);
+    }
+
+    private static ulong Zig(int value) => (ulong)((value << 1) ^ (value >> 31));
 }
 
 [AttributeUsage(AttributeTargets.Method)]

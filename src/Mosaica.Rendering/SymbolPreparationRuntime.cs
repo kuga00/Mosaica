@@ -53,6 +53,16 @@ internal sealed class FrameBuildPermit : IDisposable
     }
 }
 
+/// <summary>
+/// One request reference captured from a label that passed the current frame's
+/// visibility test.  The request/index pair is only a frame-local snapshot;
+/// the runtime revalidates it against the prepared tile before ensuring.
+/// </summary>
+internal readonly record struct VisibleGlyphDemand(
+    PreparedSymbolTileData Prepared,
+    PreparedGlyphRequest Request,
+    int RequestIndex);
+
 /// <summary>Runtime owner for viewport-independent symbol preparation.</summary>
 internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 {
@@ -81,9 +91,12 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private bool _managerDisposeStarted;
     private bool _forceReleaseAfterExternal;
     private int _retryTileCursor;
+    private int _visibleRetryCursor;
     private long _nextFramePermitId;
     private readonly HashSet<long> _activeFramePermits = [];
     private readonly AsyncLocal<FrameBuildPermit?> _framePermitScope = new();
+    private readonly Dictionary<PreparedGlyphRequest, long> _activeIdentityClaims = [];
+    private long _nextIdentityClaimId;
     private long _framePermitGateAcquires;
     private long _framePermitGateReleases;
 
@@ -326,60 +339,13 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             try
             {
                 // External callbacks (collector sinks, manager callbacks and
-                // invalidate) are all outside this runtime's gate.
+                // invalidate) are all outside this runtime's gate.  Glyph
+                // demand is deliberately deferred to PrepareFrame, where the
+                // viewport can select only visible labels.
                 foreach (var occurrence in build.SymbolOccurrences)
                 {
                     _collector.RecordOccurrence(occurrence);
                 }
-
-                var retire = false;
-                for (var requestIndex = 0; requestIndex < build.Requests.Count; requestIndex++)
-                {
-                    _testHooks?.BeforeEnsureCommit?.Invoke(requestIndex);
-                    var request = build.Requests[requestIndex];
-                    var result = _ensureRangeRequested(
-                        request.FontStack,
-                        request.RepresentativeCodePoint);
-                    _labelPathCollector?.RecordAssetState(
-                        request.Identity,
-                        result switch
-                        {
-                            GlyphEnsureResult.SuppressedRetryRequired => LabelDiagnosticReason.Pending,
-                            GlyphEnsureResult.EpochExhausted => LabelDiagnosticReason.Failure,
-                            GlyphEnsureResult.Disposed => LabelDiagnosticReason.Failure,
-                            _ => LabelDiagnosticReason.Pending,
-                        },
-                        result switch
-                        {
-                            GlyphEnsureResult.Accepted
-                                or GlyphEnsureResult.AlreadyTracked
-                                or GlyphEnsureResult.SuppressedQueuedInternally
-                                => LabelDiagnosticOutcome.Accepted,
-                            _ => LabelDiagnosticOutcome.Reached,
-                        });
-                    switch (result)
-                    {
-                        case GlyphEnsureResult.SuppressedRetryRequired:
-                            prepared.TrySetRetryRequired(build.RequestIndex[request]);
-                            break;
-                        case GlyphEnsureResult.EpochExhausted:
-                        case GlyphEnsureResult.Disposed:
-                            retire = true;
-                            break;
-                        case GlyphEnsureResult.Accepted:
-                        case GlyphEnsureResult.AlreadyTracked:
-                        case GlyphEnsureResult.SuppressedQueuedInternally:
-                            break;
-                        default:
-                            throw new InvalidOperationException("Unknown glyph ensure result.");
-                    }
-                }
-
-                if (retire)
-                {
-                    prepared.RetireRetries();
-                }
-
                 _testHooks?.BeforeRegistration?.Invoke();
                 lock (_gate)
                 {
@@ -447,38 +413,6 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             {
                 _collector.RecordOccurrence(occurrence);
             }
-
-            var retire = false;
-            for (var requestIndex = 0; requestIndex < build.Requests.Count; requestIndex++)
-            {
-                _testHooks?.BeforeEnsureCommit?.Invoke(requestIndex);
-                var request = build.Requests[requestIndex];
-                var result = _ensureRangeRequested(
-                    request.FontStack,
-                    request.RepresentativeCodePoint);
-                switch (result)
-                {
-                    case GlyphEnsureResult.SuppressedRetryRequired:
-                        prepared.TrySetRetryRequired(build.RequestIndex[request]);
-                        break;
-                    case GlyphEnsureResult.EpochExhausted:
-                    case GlyphEnsureResult.Disposed:
-                        retire = true;
-                        break;
-                    case GlyphEnsureResult.Accepted:
-                    case GlyphEnsureResult.AlreadyTracked:
-                    case GlyphEnsureResult.SuppressedQueuedInternally:
-                        break;
-                    default:
-                        throw new InvalidOperationException("Unknown glyph ensure result.");
-                }
-            }
-
-            if (retire)
-            {
-                prepared.RetireRetries();
-            }
-
             _testHooks?.BeforeRegistration?.Invoke();
             lock (_gate)
             {
@@ -501,6 +435,11 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     }
 
     internal void ObserveGlyphFailures(PreparedSymbolTileData prepared)
+        => ObserveGlyphFailures(prepared, null);
+
+    internal void ObserveGlyphFailures(
+        PreparedSymbolTileData prepared,
+        IReadOnlySet<PreparedLabelIdentity>? visibleLabelIdentities)
     {
         ArgumentNullException.ThrowIfNull(prepared);
         ValidateOwnedPrepared(prepared);
@@ -512,6 +451,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             foreach (var label in prepared.Labels)
             {
                 if (prepared.IsDisposed) break;
+                if (visibleLabelIdentities is not null
+                    && !visibleLabelIdentities.Contains(label.Identity)) continue;
                 if (label.Text is null) continue;
                 foreach (var request in label.Text.GlyphRequests)
                 {
@@ -753,6 +694,308 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal bool IsOwnedPrepared(PreparedSymbolTileData prepared) =>
         prepared is not null && ReferenceEquals(prepared.OwnerToken, _ownerToken);
 
+    /// <summary>
+    /// Schedules the frame's visible glyph demand as one identity-wide pass.
+    /// Prepared tiles are only read/captured here; resolver work, callbacks and
+    /// manager invalidation all remain outside the runtime gate owned by S5.
+    /// </summary>
+    internal int EnsureVisibleGlyphDemands(
+        IReadOnlyList<VisibleGlyphDemand> demands,
+        int maxRetryAttempts = 32)
+    {
+        ArgumentNullException.ThrowIfNull(demands);
+        if (maxRetryAttempts is < 1 or > 32)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxRetryAttempts), maxRetryAttempts, "Attempts must be in [1, 32].");
+        }
+
+        if (demands.Count == 0 || !TryEnterOperation()) return 0;
+
+        try
+        {
+            var groups = new Dictionary<PreparedGlyphRequest, VisibleDemandGroup>();
+            foreach (var demand in demands)
+            {
+                ArgumentNullException.ThrowIfNull(demand.Prepared);
+                ArgumentNullException.ThrowIfNull(demand.Request);
+                if (!IsOwnedPrepared(demand.Prepared))
+                {
+                    throw new ArgumentException("Prepared data belongs to another runtime.", nameof(demands));
+                }
+
+                var capturedIndex = demand.RequestIndex;
+                if (!demand.Prepared.TryCaptureRequestStateAtIndex(
+                        demand.Request,
+                        capturedIndex,
+                        out var retryState))
+                {
+                    continue;
+                }
+
+                if (!groups.TryGetValue(demand.Request, out var group))
+                {
+                    group = new VisibleDemandGroup(demand.Request);
+                    groups.Add(demand.Request, group);
+                }
+
+                group.Add(demand.Prepared, capturedIndex, retryState);
+            }
+
+            if (groups.Count == 0) return 0;
+
+            var ordered = groups.Values
+                .OrderBy(static group => group.StableKey, StringComparer.Ordinal)
+                .ToArray();
+            var retryGroups = ordered
+                .Where(static group => group.HasRetryOwner)
+                .ToArray();
+            var selectedRetry = SelectVisibleRetryGroups(retryGroups, maxRetryAttempts);
+            var selected = new List<VisibleDemandGroup>(selectedRetry.Length + ordered.Length);
+            selected.AddRange(selectedRetry);
+            // A retry identity is exclusive to the retry pass.  New demand is
+            // appended in the same stable order and is therefore never able to
+            // bypass the frame-wide retry cap.
+            foreach (var group in ordered)
+            {
+                if (!group.HasRetryOwner) selected.Add(group);
+            }
+
+            var retryAttempts = 0;
+            foreach (var group in selected)
+            {
+                if (!TryAcquireIdentityClaim(group.Request, out var identityClaim)
+                    || identityClaim is null)
+                {
+                    // Another frame owns this identity's retry/new wave.  It
+                    // remains Retry (when applicable) and is never admitted
+                    // through the New pass by this frame.
+                    continue;
+                }
+
+                var permits = new List<PreparedSymbolTileData.RetryPermit>();
+                try
+                {
+                    try
+                    {
+                        // A request owned by another frame is still Retry,
+                        // never New.  Leave it for the owner holding the
+                        // in-flight permit and keep this frame non-duplicating.
+                        if (group.HasRetryInFlightOwner) continue;
+
+                        foreach (var owner in group.Owners)
+                        {
+                            if (owner.RetryState != PreparedRequestRetryState.RetryAvailable) continue;
+                            if (owner.Prepared.TryAcquireRetryPermit(owner.RequestIndex, out var permit)
+                                && permit is not null)
+                            {
+                                owner.Permit = permit;
+                                permits.Add(permit);
+                            }
+                        }
+
+                        // A retry identity with no live permit belongs to another
+                        // concurrent frame (or was disposed).  It must not be
+                        // silently reclassified as New.
+                        if (group.HasRetryOwner && permits.Count == 0) continue;
+
+                        var result = _ensureRangeRequested(
+                            group.Request.FontStack,
+                            group.Request.RepresentativeCodePoint);
+                        if (group.HasRetryOwner) retryAttempts++;
+                        RecordVisibleEnsureState(group.Request, result);
+
+                        foreach (var owner in group.Owners)
+                        {
+                            if (owner.Permit is not null)
+                            {
+                                owner.Permit.Complete(result);
+                            }
+                            else if (result == GlyphEnsureResult.SuppressedRetryRequired)
+                            {
+                                // Only visible owners captured in this frame may
+                                // receive a new external retry flag.
+                                owner.Prepared.TrySetRetryRequired(owner.RequestIndex);
+                            }
+                        }
+
+                        if (result is GlyphEnsureResult.EpochExhausted or GlyphEnsureResult.Disposed)
+                        {
+                            RetireAllRetries();
+                            break;
+                        }
+
+                        if (result is not GlyphEnsureResult.Accepted
+                            and not GlyphEnsureResult.AlreadyTracked
+                            and not GlyphEnsureResult.SuppressedQueuedInternally
+                            and not GlyphEnsureResult.SuppressedRetryRequired)
+                        {
+                            throw new InvalidOperationException("Unknown glyph ensure result.");
+                        }
+                    }
+                    finally
+                    {
+                        foreach (var permit in permits) permit.Release();
+                    }
+                }
+                finally
+                {
+                    identityClaim.Release();
+                }
+            }
+
+            return retryAttempts;
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+    }
+
+    private VisibleDemandGroup[] SelectVisibleRetryGroups(
+        VisibleDemandGroup[] retryGroups,
+        int maxRetryAttempts)
+    {
+        if (retryGroups.Length == 0) return Array.Empty<VisibleDemandGroup>();
+
+        var count = Math.Min(maxRetryAttempts, retryGroups.Length);
+        int start;
+        lock (_gate)
+        {
+            start = _visibleRetryCursor % retryGroups.Length;
+            _visibleRetryCursor = (start + count) % retryGroups.Length;
+        }
+
+        var selected = new VisibleDemandGroup[count];
+        for (var index = 0; index < count; index++)
+        {
+            selected[index] = retryGroups[(start + index) % retryGroups.Length];
+        }
+
+        return selected;
+    }
+
+    private void RecordVisibleEnsureState(
+        PreparedGlyphRequest request,
+        GlyphEnsureResult result)
+    {
+        _labelPathCollector?.RecordAssetState(
+            request.Identity,
+            result switch
+            {
+                GlyphEnsureResult.SuppressedRetryRequired => LabelDiagnosticReason.Pending,
+                GlyphEnsureResult.EpochExhausted or GlyphEnsureResult.Disposed => LabelDiagnosticReason.Failure,
+                _ => LabelDiagnosticReason.Pending,
+            },
+            result switch
+            {
+                GlyphEnsureResult.Accepted
+                    or GlyphEnsureResult.AlreadyTracked
+                    or GlyphEnsureResult.SuppressedQueuedInternally
+                    => LabelDiagnosticOutcome.Accepted,
+                _ => LabelDiagnosticOutcome.Reached,
+            });
+    }
+
+    private bool TryAcquireIdentityClaim(
+        PreparedGlyphRequest request,
+        out IdentityEnsureClaim? claim)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        lock (_gate)
+        {
+            claim = null;
+            if (_state == RuntimeState.Disposed
+                || _activeIdentityClaims.ContainsKey(request)) return false;
+
+            var claimId = checked(++_nextIdentityClaimId);
+            _activeIdentityClaims.Add(request, claimId);
+            claim = new IdentityEnsureClaim(this, request, claimId);
+            return true;
+        }
+    }
+
+    private void ReleaseIdentityClaim(
+        PreparedGlyphRequest request,
+        long claimId)
+    {
+        lock (_gate)
+        {
+            if (_activeIdentityClaims.TryGetValue(request, out var activeId)
+                && activeId == claimId)
+            {
+                _activeIdentityClaims.Remove(request);
+            }
+        }
+    }
+
+    private sealed class IdentityEnsureClaim(
+        SymbolPreparationRuntime owner,
+        PreparedGlyphRequest request,
+        long claimId) : IDisposable
+    {
+        private int _released;
+
+        internal void Release()
+        {
+            if (Interlocked.Exchange(ref _released, 1) != 0) return;
+            owner.ReleaseIdentityClaim(request, claimId);
+        }
+
+        public void Dispose() => Release();
+    }
+
+    private sealed class VisibleDemandGroup(PreparedGlyphRequest request)
+    {
+        private readonly List<VisibleDemandOwner> _owners = [];
+        private readonly HashSet<PreparedGlyphRequestOwnerKey> _ownerKeys = [];
+
+        internal PreparedGlyphRequest Request { get; } = request;
+        internal string StableKey
+        {
+            get
+            {
+                var builder = new System.Text.StringBuilder();
+                builder.Append(Request.FontStack.Count).Append(';');
+                foreach (var name in Request.FontStack)
+                {
+                    builder.Append(name.Length).Append(':').Append(name);
+                }
+
+                builder.Append(Request.Range.Length).Append(':').Append(Request.Range);
+                return builder.ToString();
+            }
+        }
+        internal IReadOnlyList<VisibleDemandOwner> Owners => _owners;
+        internal bool HasRetryOwner => _owners.Any(static owner => owner.RetryState != PreparedRequestRetryState.None);
+        internal bool HasRetryInFlightOwner => _owners.Any(static owner =>
+            owner.RetryState == PreparedRequestRetryState.RetryInFlight);
+
+        internal void Add(
+            PreparedSymbolTileData prepared,
+            int requestIndex,
+            PreparedRequestRetryState retryState)
+        {
+            var key = new PreparedGlyphRequestOwnerKey(prepared, requestIndex);
+            if (!_ownerKeys.Add(key)) return;
+            _owners.Add(new VisibleDemandOwner(prepared, requestIndex, retryState));
+        }
+    }
+
+    private sealed class VisibleDemandOwner(
+        PreparedSymbolTileData prepared,
+        int requestIndex,
+        PreparedRequestRetryState retryState)
+    {
+        internal PreparedSymbolTileData Prepared { get; } = prepared;
+        internal int RequestIndex { get; } = requestIndex;
+        internal PreparedRequestRetryState RetryState { get; } = retryState;
+        internal PreparedSymbolTileData.RetryPermit? Permit { get; set; }
+    }
+
+    private readonly record struct PreparedGlyphRequestOwnerKey(
+        PreparedSymbolTileData Prepared,
+        int RequestIndex);
+
     /// <summary>Retries at most 32 prepared, externally suppressed requests.</summary>
     internal int RetrySuppressedRanges(
         IReadOnlyList<PreparedSymbolTileData> visiblePreparedTiles,
@@ -803,11 +1046,18 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
                 if (!found) break;
                 var selected = candidate!.Value;
-                attempts++;
+                var request = selected.Tile.GetRequest(selected.Permit.Index);
+                if (!TryAcquireIdentityClaim(request, out var identityClaim)
+                    || identityClaim is null)
+                {
+                    selected.Permit.Release();
+                    continue;
+                }
+
                 try
                 {
+                    attempts++;
                     _testHooks?.AfterRetryPermitAcquired?.Invoke(selected.Permit);
-                    var request = selected.Tile.GetRequest(selected.Permit.Index);
                     var result = _ensureRangeRequested(
                         request.FontStack,
                         request.RepresentativeCodePoint);
@@ -828,6 +1078,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 }
                 finally
                 {
+                    identityClaim.Release();
                     selected.Permit.Release();
                 }
             }

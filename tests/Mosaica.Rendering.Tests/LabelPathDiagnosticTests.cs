@@ -1884,6 +1884,21 @@ public sealed class LabelPathDiagnosticTests
                 .SelectMany(static snapshot => snapshot.Events)
                 .Where(static @event => @event.Stage == LabelDiagnosticStage.D5aAssetState)
                 .ToArray();
+            // PrepareTile only builds immutable data.  D5a is emitted by the
+            // visible-frame admission path after a real Ensure call.
+            Assert.Empty(events);
+            Assert.DoesNotContain(events, static @event => @event.Reason == LabelDiagnosticReason.Failure);
+
+            _ = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                new ViewportSnapshot(
+                    new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+                    new ViewportMetrics(new SizeD(128, 128), 1)));
+
+            events = collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .Where(static @event => @event.Stage == LabelDiagnosticStage.D5aAssetState)
+                .ToArray();
             Assert.Contains(events, static @event => @event.Reason == LabelDiagnosticReason.Pending
                 && @event.Outcome == LabelDiagnosticOutcome.Reached);
             Assert.DoesNotContain(events, static @event => @event.Reason == LabelDiagnosticReason.Failure);

@@ -43,6 +43,53 @@ public sealed class PreparedLabelDataTests
     }
 
     [Fact]
+    public void PreparedTileData_RequestIdentityMapResolvesAliasesAndRejectsForeignOrStaleIndexes()
+    {
+        var canonical = new PreparedGlyphRequest(new[] { "A", "B" }, "0-255", 65);
+        var alias = new PreparedGlyphRequest(new[] { "A", "B" }, "0-255", 66);
+        var foreign = new PreparedGlyphRequest(new[] { "A", "B" }, "256-511", 256);
+        using var tile = new PreparedSymbolTileData(
+            "src", new TileId(0, 0, 0), new TileContentRevision(1), 1,
+            Array.Empty<PreparedLabelData>(), new[] { canonical });
+        var indexField = typeof(PreparedSymbolTileData).GetField(
+            "_requestIndices", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(indexField);
+        Assert.Equal(typeof(Dictionary<,>), indexField!.FieldType.GetGenericTypeDefinition());
+
+        Assert.True(tile.TryCaptureRequestState(alias, out var aliasIndex, out var state));
+        Assert.Equal(0, aliasIndex);
+        Assert.Equal(PreparedRequestRetryState.None, state);
+        Assert.True(tile.TryCaptureRequest(alias, out var boolIndex, out var retryRequired));
+        Assert.Equal(0, boolIndex);
+        Assert.False(retryRequired);
+        Assert.True(tile.TryCaptureRequestStateAtIndex(alias, 0, out state));
+        Assert.Equal(PreparedRequestRetryState.None, state);
+        Assert.False(tile.TryCaptureRequestStateAtIndex(foreign, 0, out state));
+        Assert.Equal(PreparedRequestRetryState.None, state);
+        Assert.False(tile.TryCaptureRequestStateAtIndex(alias, 1, out state));
+        Assert.Equal(PreparedRequestRetryState.None, state);
+
+        Assert.False(tile.TryCaptureRequestState(foreign, out var foreignIndex, out var foreignState));
+        Assert.Equal(-1, foreignIndex);
+        Assert.Equal(PreparedRequestRetryState.None, foreignState);
+        Assert.False(tile.TrySetRetryRequired(-1));
+        Assert.False(tile.TrySetRetryRequired(1));
+        Assert.False(tile.IsRetryRequired(-1));
+        Assert.False(tile.IsRetryRequired(1));
+
+        Assert.True(tile.TrySetRetryRequired(0));
+        Assert.True(tile.TryCaptureRequestState(alias, out _, out state));
+        Assert.Equal(PreparedRequestRetryState.RetryAvailable, state);
+        Assert.True(tile.TryAcquireRetryPermit(0, out var permit));
+        Assert.NotNull(permit);
+        Assert.True(tile.TryCaptureRequestState(alias, out _, out state));
+        Assert.Equal(PreparedRequestRetryState.RetryInFlight, state);
+        Assert.True(tile.TryCaptureRequest(alias, out _, out retryRequired));
+        Assert.True(retryRequired);
+        permit!.Release();
+    }
+
+    [Fact]
     public void PreparedIconValue_IsClosedAndKeepsCameraDeferred()
     {
         var none = PreparedIconValue.None;

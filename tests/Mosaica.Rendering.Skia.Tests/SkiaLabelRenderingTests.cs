@@ -1328,11 +1328,13 @@ public sealed class SkiaLabelRenderingTests
         const string resolvedText = "Fixture label";
         var fontStack = new[] { "Roboto Regular", "Noto Sans Regular" };
         var resolver = new FixtureGlyphResolver(CreateFixtureGlyphPbf());
+        using var flightBarrier = new ManualResetEventSlim(false);
         await using var runtime = new SymbolPreparationRuntime(
             context,
             resolver,
             GlyphBitmapLayout.Create(0, 0),
-            static () => { });
+            static () => { },
+            options: GlyphAssetManagerOptions.Create(beforeFlightStart: flightBarrier.Wait));
 
         var decoded = new DecodedVectorTile(
         [
@@ -1363,6 +1365,15 @@ public sealed class SkiaLabelRenderingTests
         Assert.NotNull(prepared.PreparedSymbols);
         var symbols = prepared.PreparedSymbols!;
 
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 10, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(128, 128), 1));
+        var firstFrame = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(symbols, new TilePlacement(prepared.Key.Tile, 0))],
+            viewport);
+        Assert.Empty(firstFrame.Candidates);
+        flightBarrier.Set();
+
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
         while (!runtime.TryGetGlyph(symbols, fontStack, resolvedText[0], out _))
         {
@@ -1388,9 +1399,6 @@ public sealed class SkiaLabelRenderingTests
             var planner = new PointTextLabelFramePlanner<SkiaPreparedTile>(
                 new PointLabelCandidatePlanner(runtime),
                 tile => tile.IsDisposed ? null : tile.PreparedSymbols);
-            var viewport = new ViewportSnapshot(
-                new CameraState(new WorldXY(0, 0), 10, 0, Insets.Zero),
-                new ViewportMetrics(new SizeD(128, 128), 1));
             using var plan = planner.PrepareFrame(
                 [new LabelFrameItem<SkiaPreparedTile>(
                     new TilePlacement(prepared.Key.Tile, 0),
@@ -1415,6 +1423,170 @@ public sealed class SkiaLabelRenderingTests
                 Enumerable.Range(0, decodedPng!.Width * decodedPng.Height),
                 index => decodedPng.GetPixel(index % decodedPng.Width, index / decodedPng.Width).Alpha > 0);
         }
+    }
+
+    [Fact]
+    public async Task P0cD2_RealManagerReadyPathKeepsVisibleOrderAndCommandIdentity()
+    {
+        static async Task<(string[] Demands, string CandidateIdentity, string CommandIdentity, string[] D5a, string[] D8)> RunAsync(
+            bool poiFirst)
+        {
+            var collector = new LabelPathDiagnosticCollector();
+            var sink = new LabelDiagnosticSink();
+            Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+            try
+            {
+                using var flightBarrier = new ManualResetEventSlim(false);
+                var resolver = new FixtureGlyphResolver(CreateFixtureGlyphPbf());
+                var context = StyleDocumentContext.Load(
+                    Encoding.UTF8.GetBytes(OrderProbeStyle(poiFirst)),
+                    new StyleBaseLocation("test"));
+                await using var runtime = new SymbolPreparationRuntime(
+                    context,
+                    resolver,
+                    GlyphBitmapLayout.Create(0, 0),
+                    static () => { },
+                    sink: sink,
+                    options: GlyphAssetManagerOptions.Create(
+                        maxPendingFlights: 1,
+                        maxReadyEntries: 1,
+                        maxFailureStates: 1,
+                        maxSuppressedKeys: 1,
+                        beforeFlightStart: flightBarrier.Wait));
+
+                var decoded = new DecodedVectorTile([
+                    new DecodedLayer(
+                        "roads",
+                        2,
+                        4096,
+                        [new DecodedFeature(
+                            null,
+                            new MvtPointGeometry([new TileLocalPoint(2048, 2048)]),
+                            new Dictionary<string, MvtValue>())]),
+                ]);
+                var renderer = new SkiaTileRenderer();
+                var preparer = new SkiaSymbolTilePreparer(renderer, runtime);
+                using var prepared = preparer.PrepareTile(
+                    "src",
+                    new TileId(0, 0, 0),
+                    decoded,
+                    context.Style,
+                    new TileContentRevision(1));
+                Assert.NotNull(prepared.PreparedSymbols);
+                var symbols = prepared.PreparedSymbols!;
+                var visible = new[]
+                {
+                    new VisiblePreparedSymbolTile(symbols, new TilePlacement(prepared.Key.Tile, 0)),
+                };
+                var viewport = new ViewportSnapshot(
+                    new CameraState(new WorldXY(0, 0), 14, 0, Insets.Zero),
+                    new ViewportMetrics(new SizeD(128, 128), 1));
+                var candidatePlanner = new PointLabelCandidatePlanner(runtime);
+
+                // The first frame must return while the real manager flight is
+                // still barred.  It may admit only the visible name range.
+                var first = candidatePlanner.PrepareFrame(visible, viewport);
+                Assert.Empty(first.Candidates);
+                Assert.DoesNotContain(resolver.GlyphRequests, static request => request.Range == "256-511");
+                flightBarrier.Set();
+                await WaitUntilAsync(() => runtime.TryGetGlyph(symbols, ["fixture-font"], 65, out _));
+
+                var frame = HostingFrameId.Create(1, 1, 1, viewport);
+                using var presentation = collector.BeginPresentation(frame);
+                var lease = new PreparedTileLease<SkiaPreparedTile>(
+                    prepared.Key,
+                    _ => new LeaseDrawPin<SkiaPreparedTile>(prepared, static () => { }),
+                    static _ => { });
+                using (lease)
+                {
+                    var planner = new PointTextLabelFramePlanner<SkiaPreparedTile>(
+                        candidatePlanner,
+                        tile => tile.PreparedSymbols);
+                    Assert.True(runtime.TryAcquireFrameBuildPermit(out var permit));
+                    using (permit)
+                    using (var plan = planner.PrepareFrame(
+                               [new LabelFrameItem<SkiaPreparedTile>(
+                                   new TilePlacement(prepared.Key.Tile, 0),
+                                   lease)],
+                               viewport,
+                               frame,
+                               permit!,
+                               CancellationToken.None))
+                    {
+                        var placement = Assert.Single(plan.Placements);
+                        Assert.Single(placement.Glyphs);
+                        Assert.Equal(65, placement.Glyphs[0].CodePoint);
+                        var trace = Assert.Single(placement.DiagnosticLabels);
+                        Assert.Equal("name", trace.Prepared.StyleLayerId);
+                        Assert.Equal(LabelRole.Text, trace.Role);
+                        var candidateIdentity = string.Join(
+                            ":",
+                            trace.Prepared.SourceId,
+                            trace.Prepared.Tile,
+                            trace.Prepared.ContentRevision,
+                            trace.Prepared.StyleLayerId,
+                            trace.Prepared.SourceLayer,
+                            trace.Prepared.FeatureStableOrdinal,
+                            trace.Prepared.LabelInstanceOrdinal,
+                            trace.Placement);
+                        var commandIdentity = string.Join(
+                            ":",
+                            trace.Prepared.StyleLayerId,
+                            placement.ScreenPosition,
+                            placement.TextSizeLogical,
+                            placement.RotationDegreesScreen,
+                            placement.Glyphs[0].CodePoint,
+                            placement.Glyphs[0].BitmapWidth,
+                            placement.Glyphs[0].BitmapHeight,
+                            placement.Glyphs[0].Advance);
+                        presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+                        var events = collector.GetSnapshot()
+                            .SelectMany(static snapshot => snapshot.Events)
+                            .ToArray();
+                        var d5a = events
+                            .Where(static @event => @event.Stage == LabelDiagnosticStage.D5aAssetState)
+                            .Select(static @event => string.Join(
+                                ":",
+                                @event.AssetRequest,
+                                @event.Outcome,
+                                @event.Reason))
+                            .OrderBy(static value => value, StringComparer.Ordinal)
+                            .ToArray();
+                        var d8 = events
+                            .Where(static @event => @event.Stage == LabelDiagnosticStage.D8Command)
+                            .Select(static @event => string.Join(
+                                ":",
+                                @event.Label?.Prepared.StyleLayerId,
+                                @event.Label?.Role,
+                                @event.Outcome,
+                                @event.Reason))
+                            .ToArray();
+                        Assert.DoesNotContain(d5a, static value => value.Contains("256-511", StringComparison.Ordinal));
+                        Assert.Single(d8, static value => value.StartsWith("name:Text", StringComparison.Ordinal));
+                        return (
+                            resolver.GlyphRequests.Select(static request => request.Range).ToArray(),
+                            candidateIdentity,
+                            commandIdentity,
+                            d5a,
+                            d8);
+                    }
+                }
+            }
+            finally
+            {
+                Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+                collector.Retire();
+            }
+        }
+
+        var poiFirst = await RunAsync(poiFirst: true);
+        var nameFirst = await RunAsync(poiFirst: false);
+        Assert.Equal(new[] { "0-255" }, poiFirst.Demands);
+        Assert.Equal(poiFirst.Demands, nameFirst.Demands);
+        Assert.Equal(poiFirst.CandidateIdentity, nameFirst.CandidateIdentity);
+        Assert.Equal(poiFirst.CommandIdentity, nameFirst.CommandIdentity);
+        Assert.Equal(poiFirst.D5a, nameFirst.D5a);
+        Assert.Equal(poiFirst.D8, nameFirst.D8);
     }
 
     private static ResolvedLabelFramePlan<SkiaPreparedTile> EmptyPlan() =>
@@ -1492,6 +1664,22 @@ public sealed class SkiaLabelRenderingTests
                 $"{{\"version\":8,\"sources\":{{\"s\":{{\"type\":\"vector\",\"tiles\":[\"x\"]}}}},\"layers\":[{{\"id\":\"line\",\"type\":\"line\",\"source\":\"s\",\"source-layer\":\"roads\",\"paint\":{{\"line-color\":\"{color}\"}}}}]}}"))
             .Layers[0].Line!.Color;
 
+    private static string OrderProbeStyle(bool poiFirst)
+    {
+        static string Layer(string id, string text, string minZoom) => string.Concat(
+            "{\"id\":\"", id, "\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            minZoom.Length == 0 ? string.Empty : "\"minzoom\":" + minZoom + ",",
+            "\"layout\":{\"text-field\":\"", text, "\",\"text-font\":[\"fixture-font\"],\"icon-image\":\"\"}}");
+
+        var poi = Layer("poi", "Ā", "14.2");
+        var name = Layer("name", "A", string.Empty);
+        var layers = poiFirst ? poi + "," + name : name + "," + poi;
+        return string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            layers,
+            "]}");
+    }
+
     private static byte[] CreateFixtureGlyphPbf()
     {
         var stack = new List<byte>();
@@ -1544,6 +1732,16 @@ public sealed class SkiaLabelRenderingTests
 
     private static ulong ZigZag(int value) => (ulong)((value << 1) ^ (value >> 31));
 
+    private static async Task WaitUntilAsync(Func<bool> predicate)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (!predicate())
+        {
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException("Condition was not reached.");
+            await Task.Delay(10);
+        }
+    }
+
     private sealed class FixtureGlyphResolver(byte[] payload) : IStyleAssetResolver
     {
         private readonly byte[] _payload = payload.ToArray();
@@ -1570,5 +1768,12 @@ public sealed class SkiaLabelRenderingTests
             SpriteAssetBindingRequest request,
             CancellationToken cancellationToken) =>
             ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+    }
+
+    private sealed class LabelDiagnosticSink : IRuntimeDiagnosticSink
+    {
+        public void Report(RuntimeDiagnosticEvent @event)
+        {
+        }
     }
 }

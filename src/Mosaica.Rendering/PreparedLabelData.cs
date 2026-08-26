@@ -75,6 +75,14 @@ internal sealed class PreparedGlyphRequest : IEquatable<PreparedGlyphRequest>
     }
 }
 
+/// <summary>Retry state captured for one prepared request without exposing mutable tile state.</summary>
+internal enum PreparedRequestRetryState
+{
+    None = 0,
+    RetryAvailable = 1,
+    RetryInFlight = 2,
+}
+
 /// <summary>Immutable text data prepared from one feature.</summary>
 internal sealed class PreparedTextData
 {
@@ -217,6 +225,7 @@ internal sealed class PreparedSymbolTileData : IDisposable
 {
     private readonly object _gate = new();
     private readonly PreparedGlyphRequest[] _requests;
+    private readonly Dictionary<PreparedGlyphRequest, int> _requestIndices;
     private readonly RequestState[] _requestStates;
     private readonly Action<PreparedSymbolTileData>? _onDispose;
     private readonly object? _ownerToken;
@@ -279,6 +288,13 @@ internal sealed class PreparedSymbolTileData : IDisposable
 
         _iconCapabilityLedgerLimit = (int)iconCapabilityLimit;
         _requests = requests.ToArray();
+        _requestIndices = new Dictionary<PreparedGlyphRequest, int>();
+        for (var index = 0; index < _requests.Length; index++)
+        {
+            // Keep the first ordinal for duplicate value-equivalent requests.
+            // All aliases resolve to the same canonical request index in O(1).
+            _requestIndices.TryAdd(_requests[index], index);
+        }
         _requestStates = _requests.Select(static request => new RequestState(request)).ToArray();
         _ownerToken = ownerToken;
         _onDispose = onDispose;
@@ -296,11 +312,98 @@ internal sealed class PreparedSymbolTileData : IDisposable
 
     internal PreparedGlyphRequest GetRequest(int index) => _requests[index];
 
+    /// <summary>
+    /// Captures a request reference and its retry bit while the prepared tile
+    /// is still live.  The caller performs the potentially re-entrant ensure
+    /// outside this tile gate; a later dispose may therefore invalidate the
+    /// capture, but can never make a pre-dispose capture observe a new retry
+    /// state.
+    /// </summary>
+    internal bool TryCaptureRequestState(
+        PreparedGlyphRequest request,
+        out int index,
+        out PreparedRequestRetryState retryState)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        lock (_gate)
+        {
+            index = -1;
+            retryState = PreparedRequestRetryState.None;
+            if (_disposed || !_requestIndices.TryGetValue(request, out var mappedIndex)) return false;
+            index = mappedIndex;
+
+            var state = _requestStates[index];
+            retryState = state.RetryInFlight
+                ? PreparedRequestRetryState.RetryInFlight
+                : state.RetryRequired
+                    ? PreparedRequestRetryState.RetryAvailable
+                    : PreparedRequestRetryState.None;
+            return true;
+        }
+    }
+
+    internal bool TryCaptureRequest(
+        PreparedGlyphRequest request,
+        out int index,
+        out bool retryRequired)
+    {
+        var found = TryCaptureRequestState(request, out index, out var state);
+        // An in-flight retry remains a retry identity; callers must not treat
+        // the false permit availability as permission to create New demand.
+        retryRequired = found && state != PreparedRequestRetryState.None;
+        return found;
+    }
+
+    /// <summary>
+    /// Revalidates the immutable request/index pair captured by a frame.  The
+    /// index is checked under the tile gate so disposal or a stale foreign
+    /// capture can never turn into an out-of-range access.
+    /// </summary>
+    internal bool TryCaptureRequestStateAtIndex(
+        PreparedGlyphRequest request,
+        int index,
+        out PreparedRequestRetryState retryState)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        lock (_gate)
+        {
+            retryState = PreparedRequestRetryState.None;
+            if (_disposed || index < 0 || index >= _requests.Length) return false;
+            var indexedRequest = _requests[index];
+            if (!ReferenceEquals(indexedRequest, request) && !indexedRequest.Equals(request)) return false;
+
+            var state = _requestStates[index];
+            retryState = state.RetryInFlight
+                ? PreparedRequestRetryState.RetryInFlight
+                : state.RetryRequired
+                    ? PreparedRequestRetryState.RetryAvailable
+                    : PreparedRequestRetryState.None;
+            return true;
+        }
+    }
+
+    internal bool TryAcquireRetryPermit(int index, out RetryPermit? permit)
+    {
+        lock (_gate)
+        {
+            permit = null;
+            if (_disposed || index < 0 || index >= _requests.Length) return false;
+            var state = _requestStates[index];
+            if (!state.RetryRequired || state.RetryInFlight) return false;
+            _retryCursor = (index + 1) % _requests.Length;
+            var generation = ++_retryGeneration;
+            state.RetryInFlight = true;
+            state.RetryGeneration = generation;
+            permit = new RetryPermit(this, index, generation, _retryRetirementGeneration);
+            return true;
+        }
+    }
+
     internal bool TrySetRetryRequired(int index)
     {
         lock (_gate)
         {
-            if (_disposed) return false;
+            if (_disposed || index < 0 || index >= _requests.Length) return false;
             _requestStates[index].RetryRequired = true;
             return true;
         }
@@ -331,7 +434,11 @@ internal sealed class PreparedSymbolTileData : IDisposable
 
     internal bool IsRetryRequired(int index)
     {
-        lock (_gate) return !_disposed && _requestStates[index].RetryRequired;
+        lock (_gate)
+        {
+            return !_disposed && index >= 0 && index < _requests.Length
+                && _requestStates[index].RetryRequired;
+        }
     }
 
     internal IReadOnlyList<int> SnapshotRetryIndices()

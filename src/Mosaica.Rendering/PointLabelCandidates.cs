@@ -426,17 +426,9 @@ internal sealed class PointLabelCandidatePlanner
         }
 
         _testHooks?.BeforeRetry?.Invoke();
-        var retryAttempts = _runtime.RetrySuppressedRanges(distinctLive, maxRetryAttempts);
-        foreach (var prepared in distinctLive)
-        {
-            _runtime.ObserveGlyphFailures(prepared);
-        }
-
-        var projector = new ScreenProjector(viewport);
-        var candidates = new List<PointTextCandidate>();
-        var iconCandidates = new List<PointIconCandidate>();
-        var candidateOwners = new List<PreparedSymbolTileData>();
-        var iconCandidateOwners = new List<PreparedSymbolTileData>();
+        var visibleDemands = new List<VisibleGlyphDemand>();
+        var visibleLabelIdentities = new Dictionary<PreparedSymbolTileData, HashSet<PreparedLabelIdentity>>(
+            ReferenceComparer<PreparedSymbolTileData>.Instance);
         var frameIconIntents = new Dictionary<PreparedLabelData, FrameIconIntent>(
             ReferenceComparer<PreparedLabelData>.Instance);
         foreach (var item in visible)
@@ -462,6 +454,25 @@ internal sealed class PointLabelCandidatePlanner
 
                     continue;
                 }
+
+                if (!visibleLabelIdentities.TryGetValue(item.Prepared, out var identities))
+                {
+                    identities = [];
+                    visibleLabelIdentities.Add(item.Prepared, identities);
+                }
+
+                identities.Add(label.Identity);
+                if (label.Text is not null)
+                {
+                    foreach (var request in label.Text.GlyphRequests)
+                    {
+                        if (item.Prepared.TryCaptureRequest(request, out var requestIndex, out _))
+                        {
+                            visibleDemands.Add(new VisibleGlyphDemand(item.Prepared, request, requestIndex));
+                        }
+                    }
+                }
+
                 var intent = ResolveFrameIconIntent(label, viewport.Camera.Zoom);
                 if (intent is not null)
                 {
@@ -484,6 +495,21 @@ internal sealed class PointLabelCandidatePlanner
                 }
             }
         }
+
+        var retryAttempts = _runtime.EnsureVisibleGlyphDemands(visibleDemands, maxRetryAttempts);
+        foreach (var prepared in distinctLive)
+        {
+            if (visibleLabelIdentities.TryGetValue(prepared, out var identities))
+            {
+                _runtime.ObserveGlyphFailures(prepared, identities);
+            }
+        }
+
+        var projector = new ScreenProjector(viewport);
+        var candidates = new List<PointTextCandidate>();
+        var iconCandidates = new List<PointIconCandidate>();
+        var candidateOwners = new List<PreparedSymbolTileData>();
+        var iconCandidateOwners = new List<PreparedSymbolTileData>();
 
         var frameIconIdentities = frameIconIntents.Values
             .Select(static intent => intent.Label.Identity)

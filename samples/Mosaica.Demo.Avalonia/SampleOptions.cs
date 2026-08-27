@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using Mosaica.Core;
 
 namespace Mosaica.Demo.Avalonia;
@@ -11,7 +12,8 @@ internal sealed record SampleOptions(
     double Longitude,
     double Latitude,
     double Zoom,
-    string? LabelTracePath = null)
+    string? LabelTracePath = null,
+    IReadOnlyList<string>? LabelTraceLayerIds = null)
 {
     internal const string StyleOption = "--style";
     internal const string PmTilesOption = "--pmtiles";
@@ -20,6 +22,7 @@ internal sealed record SampleOptions(
     internal const string LatitudeOption = "--latitude";
     internal const string ZoomOption = "--zoom";
     internal const string LabelTraceOption = "--label-trace";
+    internal const string LabelTraceLayerOption = "--label-trace-layer";
 
     internal static bool TryParse(
         IReadOnlyList<string> args,
@@ -31,14 +34,59 @@ internal sealed record SampleOptions(
         error = null;
 
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var labelTraceLayerIds = new List<string>();
         for (var index = 0; index < args.Count; index++)
         {
             var name = args[index];
             if (name is not (StyleOption or PmTilesOption or SourceOption
-                or LongitudeOption or LatitudeOption or ZoomOption or LabelTraceOption))
+                or LongitudeOption or LatitudeOption or ZoomOption or LabelTraceOption
+                or LabelTraceLayerOption))
             {
                 error = $"Unknown or positional argument '{name}'.";
                 return false;
+            }
+
+            if (name == LabelTraceLayerOption)
+            {
+                if (++index >= args.Count || string.IsNullOrWhiteSpace(args[index]))
+                {
+                    error = $"Option '{name}' requires one value.";
+                    return false;
+                }
+
+                var layerId = args[index];
+                if (layerId.StartsWith("--", StringComparison.Ordinal))
+                {
+                    error = $"Option '{name}' requires one value.";
+                    return false;
+                }
+
+                if (layerId != layerId.Trim())
+                {
+                    error = $"Option '{name}' must be an exact non-blank value without surrounding whitespace.";
+                    return false;
+                }
+
+                if (Encoding.UTF8.GetByteCount(layerId) > 256)
+                {
+                    error = $"Option '{name}' must be at most 256 UTF-8 bytes.";
+                    return false;
+                }
+
+                if (labelTraceLayerIds.Count >= 32)
+                {
+                    error = $"Option '{name}' may be specified at most 32 times.";
+                    return false;
+                }
+
+                if (labelTraceLayerIds.Contains(layerId, StringComparer.Ordinal))
+                {
+                    error = $"Duplicate option value '{layerId}'.";
+                    return false;
+                }
+
+                labelTraceLayerIds.Add(layerId);
+                continue;
             }
 
             if (values.ContainsKey(name))
@@ -141,7 +189,24 @@ internal sealed record SampleOptions(
             }
         }
 
-        options = new SampleOptions(stylePath, pmTilesPath, sourceId, longitude, latitude, zoom, labelTracePath);
+        if (labelTraceLayerIds.Count > 0 && labelTracePath is null)
+        {
+            error = "--label-trace-layer requires --label-trace.";
+            return false;
+        }
+
+        var layerSnapshot = labelTraceLayerIds.Count == 0
+            ? null
+            : Array.AsReadOnly(labelTraceLayerIds.ToArray());
+        options = new SampleOptions(
+            stylePath,
+            pmTilesPath,
+            sourceId,
+            longitude,
+            latitude,
+            zoom,
+            labelTracePath,
+            layerSnapshot);
         return true;
     }
 

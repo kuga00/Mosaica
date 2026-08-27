@@ -463,6 +463,109 @@ internal sealed class LabelPathDiagnosticEvent
     }
 }
 
+/// <summary>
+/// Immutable exact-match filter used only by the opt-in sample label trace.
+/// The filter deliberately has no relationship to rendering layer selection;
+/// it only decides which diagnostic events the bounded collector retains.
+/// </summary>
+internal sealed class LabelPathDiagnosticFilter
+{
+    private readonly HashSet<string> _members;
+    private readonly IReadOnlyList<string> _layerIds;
+
+    private LabelPathDiagnosticFilter(IReadOnlyList<string> layerIds)
+    {
+        ArgumentNullException.ThrowIfNull(layerIds);
+        if (layerIds.Count is < 1 or > 32)
+        {
+            throw new ArgumentOutOfRangeException(nameof(layerIds), "At most 32 layer ids are supported.");
+        }
+
+        var snapshot = layerIds.ToArray();
+        for (var index = 0; index < snapshot.Length; index++)
+        {
+            var value = snapshot[index];
+            if (string.IsNullOrWhiteSpace(value) || value != value.Trim())
+            {
+                throw new ArgumentException(
+                    "Layer ids must be non-blank values without surrounding whitespace.",
+                    nameof(layerIds));
+            }
+
+            if (Encoding.UTF8.GetByteCount(value) > 256)
+            {
+                throw new ArgumentException("Layer ids may be at most 256 UTF-8 bytes.", nameof(layerIds));
+            }
+        }
+
+        _members = new HashSet<string>(snapshot, StringComparer.Ordinal);
+        if (_members.Count != snapshot.Length)
+        {
+            throw new ArgumentException("Layer ids must not contain duplicates.", nameof(layerIds));
+        }
+
+        _layerIds = Array.AsReadOnly(snapshot);
+    }
+
+    internal static LabelPathDiagnosticFilter? Create(IReadOnlyList<string>? layerIds)
+    {
+        if (layerIds is null || layerIds.Count == 0)
+        {
+            return null;
+        }
+
+        return new LabelPathDiagnosticFilter(layerIds);
+    }
+
+    internal IReadOnlyList<string> LayerIds => _layerIds;
+
+    /// <summary>
+    /// Returns whether the event should be retained and reports whether the
+    /// event carried at least one style-layer identity.  An identity-less
+    /// event is intentionally retained to preserve frame/asset/UI linkage.
+    /// </summary>
+    internal bool Matches(
+        LabelPathDiagnosticEvent @event,
+        out bool hasStyleLayerIdentity)
+    {
+        ArgumentNullException.ThrowIfNull(@event);
+        hasStyleLayerIdentity = false;
+        var matched = false;
+
+        if (@event.Layer is { } layer)
+        {
+            hasStyleLayerIdentity = true;
+            matched |= _members.Contains(layer.StyleLayerId);
+        }
+
+        if (@event.Feature is { } feature)
+        {
+            hasStyleLayerIdentity = true;
+            matched |= _members.Contains(feature.Layer.StyleLayerId);
+        }
+
+        if (@event.Prepared is { } prepared)
+        {
+            hasStyleLayerIdentity = true;
+            matched |= _members.Contains(prepared.Feature.Layer.StyleLayerId);
+        }
+
+        if (@event.Label is { } label)
+        {
+            hasStyleLayerIdentity = true;
+            matched |= _members.Contains(label.Prepared.StyleLayerId);
+        }
+
+        if (@event.BlockingLabel is { } blockingLabel)
+        {
+            hasStyleLayerIdentity = true;
+            matched |= _members.Contains(blockingLabel.Prepared.StyleLayerId);
+        }
+
+        return !hasStyleLayerIdentity || matched;
+    }
+}
+
 internal sealed class LabelPathDiagnosticSnapshot
 {
     internal LabelPathDiagnosticSnapshot(
@@ -1349,6 +1452,7 @@ internal sealed class LabelPathDiagnosticCollector
     private const int MaxPresentationControls = 256;
     internal const int MaxActiveUiOperations = 8;
 
+    private readonly LabelPathDiagnosticFilter? _layerFilter;
     private readonly object _gate = new();
     private readonly Dictionary<long, MutableScope> _active = [];
     private readonly LinkedList<LabelPathDiagnosticSnapshot> _completed = [];
@@ -1359,6 +1463,7 @@ internal sealed class LabelPathDiagnosticCollector
     private readonly LinkedList<LabelPathDiagnosticSnapshot> _completedAsset = [];
     private readonly Queue<LabelPathDiagnosticSnapshot> _writerQueue = [];
     private readonly Dictionary<LabelDiagnosticStage, long> _globalTruncated = [];
+    private readonly Dictionary<LabelDiagnosticStage, long> _filteredEvents = [];
     private TaskCompletionSource _completedSignal =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _exportWakePending;
@@ -1381,6 +1486,7 @@ internal sealed class LabelPathDiagnosticCollector
     private long _droppedPreparationScopeCount;
     private long _droppedPresentationScopeCount;
     private long _droppedUiOperationCount;
+    private long _filteredPreparationScopeCount;
     private long _collectorRetiredPresentationCount;
     private readonly List<PresentationControlRecord> _presentationControls = [];
     private readonly Queue<UiRenderAttemptId> _noOpUiAttempts = [];
@@ -1404,6 +1510,9 @@ internal sealed class LabelPathDiagnosticCollector
     private LabelPresentationTerminalReason _lastPresentationControlReason;
     private long _exportRevision;
 
+    internal LabelPathDiagnosticCollector(LabelPathDiagnosticFilter? layerFilter = null) =>
+        _layerFilter = layerFilter;
+
     internal bool IsRetired { get { lock (_gate) return _retired; } }
     internal int ActiveScopeCount { get { lock (_gate) return _active.Count; } }
     internal int ActiveUiOperationCount
@@ -1424,6 +1533,10 @@ internal sealed class LabelPathDiagnosticCollector
     internal long DroppedPreparationScopeCount => Interlocked.Read(ref _droppedPreparationScopeCount);
     internal long DroppedPresentationScopeCount => Interlocked.Read(ref _droppedPresentationScopeCount);
     internal long DroppedUiOperationCount => Interlocked.Read(ref _droppedUiOperationCount);
+    internal long FilteredPreparationScopeCount => Interlocked.Read(ref _filteredPreparationScopeCount);
+    internal bool HasLayerFilter => _layerFilter is not null;
+    internal IReadOnlyList<string> LayerFilterIds =>
+        _layerFilter?.LayerIds ?? Array.Empty<string>();
     internal long CollectorRetiredPresentationCount => Interlocked.Read(ref _collectorRetiredPresentationCount);
     internal long DroppedPendingUiCount => Interlocked.Read(ref _droppedPendingUiCount);
     internal long DroppedCompletedUiHistoryCount => Interlocked.Read(ref _droppedCompletedUiHistoryCount);
@@ -1434,6 +1547,10 @@ internal sealed class LabelPathDiagnosticCollector
     internal IReadOnlyList<PresentationControlRecord> PresentationControls
     {
         get { lock (_gate) return _presentationControls.ToArray(); }
+    }
+    internal IReadOnlyDictionary<LabelDiagnosticStage, long> FilteredEventCounts
+    {
+        get { lock (_gate) return new Dictionary<LabelDiagnosticStage, long>(_filteredEvents); }
     }
 
     internal LabelPathDiagnosticExport GetExport()
@@ -2264,6 +2381,25 @@ internal sealed class LabelPathDiagnosticCollector
 
     private void TryRecordMutableLocked(MutableScope scope, LabelPathDiagnosticEvent @event)
     {
+        if (_layerFilter is { } layerFilter)
+        {
+            var retain = layerFilter.Matches(@event, out var hasStyleLayerIdentity);
+            if (!retain)
+            {
+                IncrementFilteredEventLocked(@event.Stage);
+                return;
+            }
+
+            // TargetBearing is captured before any bounded admission check. A
+            // target event which itself is rejected by an existing capacity
+            // still keeps its preparation scope in the retained set as an
+            // explicitly inconclusive target trace.
+            if (hasStyleLayerIdentity)
+            {
+                scope.TargetBearing = true;
+            }
+        }
+
         if (@event.Sequence == 0)
         {
             @event = @event.WithSequence(checked(++_nextEventSequence));
@@ -2316,6 +2452,18 @@ internal sealed class LabelPathDiagnosticCollector
                     : UiCanonicalEntryState.Sealed;
             }
         }
+
+        if (_layerFilter is not null
+            && scope.Kind == ScopeKind.Preparation
+            && !scope.TargetBearing)
+        {
+            // Intentional filter exclusion is not a bounded-capacity drop:
+            // do not publish a snapshot, consume a retention slot, enqueue a
+            // writer wake, or mark the trace inconclusive.
+            SaturatingIncrement(ref _filteredPreparationScopeCount);
+            return;
+        }
+
         var snapshot = new LabelPathDiagnosticSnapshot(
             checked(++_nextSnapshotSequence),
             scope.Events,
@@ -2350,6 +2498,13 @@ internal sealed class LabelPathDiagnosticCollector
         }
 
         _writerQueue.Enqueue(snapshot);
+    }
+
+    private void IncrementFilteredEventLocked(LabelDiagnosticStage stage)
+    {
+        _filteredEvents[stage] = _filteredEvents.TryGetValue(stage, out var current)
+            ? current == long.MaxValue ? long.MaxValue : current + 1
+            : 1;
     }
 
     private PresentationFrameBundle BuildPresentationBundleLocked(
@@ -2662,6 +2817,7 @@ internal sealed class LabelPathDiagnosticCollector
         internal int StringBytes { get; set; }
         internal bool Aborted { get; set; }
         internal bool InconclusiveTruncated { get; set; }
+        internal bool TargetBearing { get; set; }
         internal LabelPresentationTerminalReason TerminalReason { get; set; }
         internal UiFrameEnvelopeId? AttachedUiFrameEnvelope { get; set; }
         internal int AttachedDropCount { get; set; }

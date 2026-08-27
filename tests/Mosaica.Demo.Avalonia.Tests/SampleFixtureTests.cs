@@ -35,6 +35,8 @@ public sealed class SampleFixtureTests
             "--style", style!, "--pmtiles", pmTiles!, "--source-id", source!,
             "--longitude", longitude!, "--latitude", latitude!, "--zoom", zoom!,
             "--label-trace", tracePath,
+            "--label-trace-layer", "poi_transit",
+            "--label-trace-layer", "poi_transit-ja",
         };
         Assert.True(SampleOptions.TryParse(args, out var options, out var error), error);
 
@@ -51,6 +53,11 @@ public sealed class SampleFixtureTests
         try
         {
             resources = await SampleMapResources.ComposeAsync(options!, CancellationToken.None);
+            Assert.NotNull(resources.LabelTraceCollectorForTesting);
+            Assert.True(resources.LabelTraceFilterActiveForTesting);
+            Assert.Equal(
+                new[] { "poi_transit", "poi_transit-ja" },
+                resources.LabelTraceLayerIdsForTesting);
             Assert.Equal(source, resources.Source.Descriptor.Id);
             Assert.Equal(source, resources.Context.CreateBindingRequest(source!).SourceId);
             Assert.NotEmpty(resources.Style.Layers);
@@ -219,6 +226,7 @@ public sealed class SampleFixtureTests
             "--label-trace", tracePath,
         };
         Assert.True(SampleOptions.TryParse(args, out var options, out var error), error);
+        Assert.Null(options!.LabelTraceLayerIds);
 
         var requests = new List<Uri>();
         var previousFactory = SampleMapResources.HttpClientFactoryForTesting;
@@ -236,6 +244,11 @@ public sealed class SampleFixtureTests
         try
         {
             resources = await SampleMapResources.ComposeAsync(options!, CancellationToken.None);
+            // --label-trace without any --label-trace-layer options preserves
+            // the legacy unfiltered collector at the real composition seam.
+            Assert.NotNull(resources.LabelTraceCollectorForTesting);
+            Assert.False(resources.LabelTraceFilterActiveForTesting);
+            Assert.Empty(resources.LabelTraceLayerIdsForTesting);
             SampleMapResources.DisposeRunnerObserverForTesting = () =>
             {
                 gateHeldByRunner = resources!.IsDisposeGateHeldForTesting;

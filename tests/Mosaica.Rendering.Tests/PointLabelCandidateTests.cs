@@ -2892,6 +2892,340 @@ public sealed class PointLabelCandidateTests
     }
 
     [Fact]
+    public async Task D5_A1_SingleLineCollisionHeightUsesLogicalLineAdvanceOnly()
+    {
+        var style = StyleJson("A", "", textSizeJson: "16", extraLayout: "\"text-padding\":2")
+            .Replace("\"text-line-height\":1", "\"text-line-height\":2", StringComparison.Ordinal);
+
+        await using var ordinaryRuntime = CreateRuntimeFromStyle(style, _ => new GlyphRecord(
+            65,
+            ReadOnlyMemory<byte>.Empty,
+            12,
+            12,
+            12,
+            12,
+            0,
+            10,
+            12));
+        using var ordinaryPrepared = Prepare(ordinaryRuntime, "A");
+        var ordinary = Assert.Single(new PointLabelCandidatePlanner(ordinaryRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(ordinaryPrepared, new TilePlacement(ordinaryPrepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+
+        await using var extremeRuntime = CreateRuntimeFromStyle(style, _ => new GlyphRecord(
+            65,
+            ReadOnlyMemory<byte>.Empty,
+            200,
+            180,
+            200,
+            180,
+            -80,
+            140,
+            12));
+        using var extremePrepared = Prepare(extremeRuntime, "A");
+        var extreme = Assert.Single(new PointLabelCandidatePlanner(extremeRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(extremePrepared, new TilePlacement(extremePrepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+
+        Assert.Equal(36, ordinary.Candidate.CollisionBounds.Bottom - ordinary.Candidate.CollisionBounds.Top, 10);
+        Assert.Equal(ordinary.Candidate.CollisionBounds, extreme.Candidate.CollisionBounds);
+        Assert.Equal(ordinary.Layout.Glyphs.Count, extreme.Layout.Glyphs.Count);
+        Assert.Equal(ordinary.Layout.Glyphs[0].CodePoint, extreme.Layout.Glyphs[0].CodePoint);
+        Assert.True(double.IsFinite(ordinary.Layout.Glyphs[0].BaselineX));
+        Assert.True(double.IsFinite(ordinary.Layout.Glyphs[0].BaselineY));
+    }
+
+    [Fact]
+    public async Task D5_A2_LogicalWidthUsesAdvanceAndLetterSpacingNotBitmapInk()
+    {
+        var style = StyleJson(
+            "AB",
+            "",
+            textSizeJson: "24",
+            extraLayout: "\"text-letter-spacing\":0.25,\"text-padding\":0");
+
+        await using var ordinaryRuntime = CreateRuntimeFromStyle(style, codePoint => new GlyphRecord(
+            (uint)codePoint,
+            ReadOnlyMemory<byte>.Empty,
+            160,
+            120,
+            160,
+            120,
+            -80,
+            90,
+            codePoint == 'A' ? 10u : 20u));
+        using var ordinaryPrepared = Prepare(ordinaryRuntime, "AB");
+        var ordinary = Assert.Single(new PointLabelCandidatePlanner(ordinaryRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(ordinaryPrepared, new TilePlacement(ordinaryPrepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+
+        await using var changedAdvanceRuntime = CreateRuntimeFromStyle(style, codePoint => new GlyphRecord(
+            (uint)codePoint,
+            ReadOnlyMemory<byte>.Empty,
+            160,
+            120,
+            160,
+            120,
+            -80,
+            90,
+            codePoint == 'A' ? 30u : 20u));
+        using var changedAdvancePrepared = Prepare(changedAdvanceRuntime, "AB");
+        var changedAdvance = Assert.Single(new PointLabelCandidatePlanner(changedAdvanceRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(changedAdvancePrepared, new TilePlacement(changedAdvancePrepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+
+        Assert.Equal(36, ordinary.Candidate.CollisionBounds.Right - ordinary.Candidate.CollisionBounds.Left, 10);
+        Assert.Equal(56, changedAdvance.Candidate.CollisionBounds.Right - changedAdvance.Candidate.CollisionBounds.Left, 10);
+        Assert.Equal(36, ordinary.Layout.LineWidths[0], 10);
+        Assert.Equal(56, changedAdvance.Layout.LineWidths[0], 10);
+    }
+
+    [Theory]
+    [InlineData("center")]
+    [InlineData("top")]
+    [InlineData("bottom")]
+    [InlineData("left")]
+    [InlineData("right")]
+    [InlineData("top-left")]
+    [InlineData("top-right")]
+    [InlineData("bottom-left")]
+    [InlineData("bottom-right")]
+    public async Task D5_A3_LogicalBoundsMatchAnchorOffsetRotationAndPaddingAabb(string anchor)
+    {
+        foreach (var (rotation, padding) in new[] { (90.0, 0.0), (37.0, 3.0) })
+        {
+            var style = StyleJson(
+                    "A",
+                    "",
+                    textSizeJson: "24",
+                    extraLayout: $"\"text-anchor\":\"{anchor}\",\"text-justify\":\"center\",\"text-offset\":[1,2],\"text-rotate\":{rotation.ToString(CultureInfo.InvariantCulture)},\"text-padding\":{padding.ToString(CultureInfo.InvariantCulture)},\"text-rotation-alignment\":\"viewport\"")
+                .Replace("\"text-line-height\":1", "\"text-line-height\":1.5", StringComparison.Ordinal);
+            await using var runtime = CreateRuntimeFromStyle(style, _ => new GlyphRecord(
+                65,
+                ReadOnlyMemory<byte>.Empty,
+                220,
+                180,
+                220,
+                180,
+                -100,
+                140,
+                10));
+            using var prepared = Prepare(runtime, "A");
+            var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(0, new WorldXY(0, 0))).Candidates);
+
+            var expected = ExpectedLogicalBounds(
+                anchor,
+                width: 10,
+                height: 36,
+                textSize: 24,
+                offsetXEm: 1,
+                offsetYEm: 2,
+                rotation,
+                padding,
+                candidate.Candidate.ScreenAnchor);
+            AssertBoundsEqual(expected, candidate.Candidate.CollisionBounds);
+        }
+    }
+
+    [Fact]
+    public async Task D5_A4_MultilineWrapAndEmptyLinesUseLogicalLineCountAndMaxWidth()
+    {
+        var style = StyleJson(
+            "AA A\n \nA",
+            "",
+            textMaxWidthJson: "0.9",
+            extraLayout: "\"text-padding\":0");
+        await using var runtime = CreateRuntimeFromStyle(style, _ => new GlyphRecord(
+            65,
+            ReadOnlyMemory<byte>.Empty,
+            180,
+            160,
+            180,
+            160,
+            -70,
+            120,
+            8));
+        using var prepared = Prepare(runtime, "AA A\n \nA");
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+
+        Assert.Equal(new[] { 16.0, 8.0, 0.0, 8.0 }, candidate.Layout.LineWidths);
+        Assert.Equal(24, candidate.Layout.LineAdvance, 10);
+        Assert.Equal(16, candidate.Candidate.CollisionBounds.Right - candidate.Candidate.CollisionBounds.Left, 10);
+        Assert.Equal(96, candidate.Candidate.CollisionBounds.Bottom - candidate.Candidate.CollisionBounds.Top, 10);
+
+        await runtime.DisposeAsync();
+        await using var emptyRuntime = CreateRuntimeFromStyle(
+            StyleJson("\n", "", extraLayout: "\"text-padding\":0"),
+            _ => new GlyphRecord(65, ReadOnlyMemory<byte>.Empty, 180, 160, 180, 160, -70, 120, 8));
+        using var emptyPrepared = Prepare(emptyRuntime, "\n");
+        var empty = Assert.Single(new PointLabelCandidatePlanner(emptyRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(emptyPrepared, new TilePlacement(emptyPrepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Empty(empty.Layout.Glyphs);
+        Assert.Equal(2, empty.Layout.LineWidths.Count);
+        Assert.Equal(48, empty.Candidate.CollisionBounds.Bottom - empty.Candidate.CollisionBounds.Top, 10);
+    }
+
+    [Theory]
+    [InlineData("left", 0.0)]
+    [InlineData("center", 4.0)]
+    [InlineData("right", 8.0)]
+    public async Task D5_A4_ExplicitJustifyMovesShortLineBaselineAndKeepsEnvelope(
+        string justify,
+        double expectedShortLineBaselineX)
+    {
+        var style = StyleJson(
+            "AB\nA",
+            "",
+            textMaxWidthJson: "0",
+            extraLayout: $"\"text-anchor\":\"left\",\"text-justify\":\"{justify}\",\"text-padding\":0");
+        await using var runtime = CreateRuntimeFromStyle(style, codePoint => new GlyphRecord(
+            (uint)codePoint,
+            ReadOnlyMemory<byte>.Empty,
+            8,
+            12,
+            8,
+            12,
+            0,
+            10,
+            8));
+        using var prepared = Prepare(runtime, "AB\nA");
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+
+        Assert.Equal(new[] { 16.0, 8.0 }, candidate.Layout.LineWidths);
+        Assert.Equal(24, candidate.Layout.LineAdvance, 10);
+        Assert.Equal(16, candidate.Candidate.CollisionBounds.Right - candidate.Candidate.CollisionBounds.Left, 10);
+        Assert.Equal(48, candidate.Candidate.CollisionBounds.Bottom - candidate.Candidate.CollisionBounds.Top, 10);
+        var shortLineGlyph = Assert.Single(candidate.Layout.Glyphs, glyph => glyph.LineIndex == 1);
+        Assert.Equal(expectedShortLineBaselineX, shortLineGlyph.BaselineX, 10);
+    }
+
+    [Fact]
+    public async Task D5_A5_StationAnchorGapKeepsLogicalLabelsAndRejectsBitmapOverhang()
+    {
+        await using var runtime = CreateRuntimeFromStyle(D5StationStyle(), _ => new GlyphRecord(
+            0,
+            ReadOnlyMemory<byte>.Empty,
+            200,
+            180,
+            200,
+            180,
+            -80,
+            140,
+            16));
+        var firstAnchor = new TileLocalPoint(2048, 2048);
+        var secondAnchor = new TileLocalPoint(2884, 1826);
+        var prepared = runtime.PrepareTile(
+            "src",
+            new TileId(14, 8192, 8192),
+            new DecodedVectorTile(new[]
+            {
+                new DecodedLayer("place_other", 2, 4096, new[]
+                {
+                    new DecodedFeature(null, new MvtPointGeometry(new[] { secondAnchor }), new Dictionary<string, MvtValue>()),
+                }),
+                new DecodedLayer("poi_transit", 2, 4096, new[]
+                {
+                    new DecodedFeature(null, new MvtPointGeometry(new[] { firstAnchor }), new Dictionary<string, MvtValue>()),
+                }),
+            }),
+            new TileContentRevision(1));
+        using (prepared)
+        {
+            var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(14, new WorldXY(0, 0))).Candidates;
+            Assert.Equal(2, result.Count);
+            var transit = Assert.Single(result, candidate => candidate.Layout.Text == "摂津富田");
+            var place = Assert.Single(result, candidate => candidate.Layout.Text == "桜ケ丘北町");
+            Assert.Equal(104.5, place.Candidate.ScreenAnchor.X - transit.Candidate.ScreenAnchor.X, 10);
+            Assert.Equal(-27.75, place.Candidate.ScreenAnchor.Y - transit.Candidate.ScreenAnchor.Y, 10);
+
+            var oldTransit = ExpectedOldBitmapBounds(
+                transit,
+                "left",
+                textSize: 16,
+                offsetXEm: 1,
+                offsetYEm: 0,
+                rotation: 0,
+                padding: 2);
+            var oldPlace = ExpectedOldBitmapBounds(
+                place,
+                "center",
+                textSize: 16,
+                offsetXEm: 0,
+                offsetYEm: 0,
+                rotation: 0,
+                padding: 2);
+            Assert.True(oldTransit.Intersects(oldPlace));
+            Assert.False(transit.Candidate.CollisionBounds.Intersects(place.Candidate.CollisionBounds));
+            Assert.True(place.Candidate.CollisionBounds.Left > transit.Candidate.CollisionBounds.Right);
+            Assert.Equal(11.9666666666667, place.Candidate.CollisionBounds.Left - transit.Candidate.CollisionBounds.Right, 10);
+
+            var resolved = LabelCandidateResolver.Resolve(
+                new[] { place.Candidate, transit.Candidate },
+                new LabelCollisionIndex());
+            Assert.Equal(2, resolved.Count);
+            Assert.Contains(resolved, placement =>
+                placement.Candidate.GroupId == place.Candidate.GroupId
+                && placement.Candidate.Role == LabelRole.Text);
+            Assert.Contains(resolved, placement =>
+                placement.Candidate.GroupId == transit.Candidate.GroupId
+                && placement.Candidate.Role == LabelRole.Text);
+
+            var oldResolved = LabelCandidateResolver.Resolve(
+                new[]
+                {
+                    place.Candidate with { CollisionBounds = oldPlace },
+                    transit.Candidate with { CollisionBounds = oldTransit },
+                },
+                new LabelCollisionIndex());
+            Assert.Single(oldResolved);
+        }
+    }
+
+    [Fact]
+    public void D5_A6_TrueOverlapRejectsAndExactEdgeTouchRemainsPlaceable()
+    {
+        var index = new LabelCollisionIndex();
+        var occupied = new CollisionBounds(0, 0, 10, 10);
+        index.Insert(occupied);
+        Assert.False(index.IsPlaceable(new CollisionBounds(9, 1, 11, 9)));
+        Assert.True(index.IsPlaceable(new CollisionBounds(10, 0, 20, 10)));
+    }
+
+    [Fact]
+    public async Task D5_A7_DrawBaselineAndInkBoundsRemainIndependentFromCollisionBounds()
+    {
+        await using var runtime = CreateRuntime("A", _ => new GlyphRecord(
+            65,
+            ReadOnlyMemory<byte>.Empty,
+            10,
+            12,
+            10,
+            12,
+            -2,
+            9,
+            14));
+        using var prepared = Prepare(runtime, "A");
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        var glyph = Assert.Single(candidate.Layout.Glyphs);
+        Assert.Equal(-6, glyph.BaselineX, 10);
+        Assert.Equal(10.5, glyph.BaselineY, 10);
+        Assert.Equal(new CollisionBounds(-9, 0, 7, 27), candidate.Layout.UnrotatedBounds);
+        Assert.Equal(18, candidate.Candidate.CollisionBounds.Right - candidate.Candidate.CollisionBounds.Left, 10);
+        Assert.Equal(28, candidate.Candidate.CollisionBounds.Bottom - candidate.Candidate.CollisionBounds.Top, 10);
+    }
+
+    [Fact]
     public async Task PrepareFrame_UsesHardLfAndTreatsCrAsDrawable()
     {
         var lookedUp = new List<int>();
@@ -4112,6 +4446,131 @@ public sealed class PointLabelCandidateTests
             if (DateTime.UtcNow >= deadline) throw new TimeoutException("Condition was not reached.");
             await Task.Delay(10);
         }
+    }
+
+    private static CollisionBounds ExpectedLogicalBounds(
+        string anchor,
+        double width,
+        double height,
+        double textSize,
+        double offsetXEm,
+        double offsetYEm,
+        double rotation,
+        double padding,
+        ScreenPoint screenAnchor)
+    {
+        var (anchorX, anchorY) = AnchorOffsetFor(anchor, width, height);
+        var offsetX = offsetXEm * textSize;
+        var offsetY = offsetYEm * textSize;
+        var radians = rotation * Math.PI / 180.0;
+        var cos = Math.Cos(radians);
+        var sin = Math.Sin(radians);
+        var minX = double.PositiveInfinity;
+        var minY = double.PositiveInfinity;
+        var maxX = double.NegativeInfinity;
+        var maxY = double.NegativeInfinity;
+        foreach (var (x, y) in new[] { (0.0, 0.0), (width, 0.0), (width, height), (0.0, height) })
+        {
+            var localX = x + anchorX + offsetX;
+            var localY = y + anchorY + offsetY;
+            var rotatedX = cos * localX - sin * localY;
+            var rotatedY = sin * localX + cos * localY;
+            minX = Math.Min(minX, rotatedX);
+            minY = Math.Min(minY, rotatedY);
+            maxX = Math.Max(maxX, rotatedX);
+            maxY = Math.Max(maxY, rotatedY);
+        }
+
+        return new CollisionBounds(
+            screenAnchor.X + minX - padding,
+            screenAnchor.Y + minY - padding,
+            screenAnchor.X + maxX + padding,
+            screenAnchor.Y + maxY + padding);
+    }
+
+    private static CollisionBounds ExpectedOldBitmapBounds(
+        PointTextCandidate candidate,
+        string anchor,
+        double textSize,
+        double offsetXEm,
+        double offsetYEm,
+        double rotation,
+        double padding)
+    {
+        var raw = candidate.Layout.UnrotatedBounds
+            ?? throw new InvalidOperationException("Draw bounds were not recorded.");
+        var width = raw.Right - raw.Left;
+        var height = raw.Bottom - raw.Top;
+        var (anchorX, anchorY) = AnchorOffsetFor(anchor, width, height);
+        var offsetX = offsetXEm * textSize;
+        var offsetY = offsetYEm * textSize;
+        var radians = rotation * Math.PI / 180.0;
+        var cos = Math.Cos(radians);
+        var sin = Math.Sin(radians);
+        var minX = double.PositiveInfinity;
+        var minY = double.PositiveInfinity;
+        var maxX = double.NegativeInfinity;
+        var maxY = double.NegativeInfinity;
+        foreach (var (x, y) in new[] { (0.0, 0.0), (width, 0.0), (width, height), (0.0, height) })
+        {
+            var localX = x + anchorX + offsetX;
+            var localY = y + anchorY + offsetY;
+            var rotatedX = cos * localX - sin * localY;
+            var rotatedY = sin * localX + cos * localY;
+            minX = Math.Min(minX, rotatedX);
+            minY = Math.Min(minY, rotatedY);
+            maxX = Math.Max(maxX, rotatedX);
+            maxY = Math.Max(maxY, rotatedY);
+        }
+
+        return new CollisionBounds(
+            candidate.Candidate.ScreenAnchor.X + minX - padding,
+            candidate.Candidate.ScreenAnchor.Y + minY - padding,
+            candidate.Candidate.ScreenAnchor.X + maxX + padding,
+            candidate.Candidate.ScreenAnchor.Y + maxY + padding);
+    }
+
+    private static (double X, double Y) AnchorOffsetFor(string anchor, double width, double height) =>
+        anchor switch
+        {
+            "center" => (-width / 2.0, -height / 2.0),
+            "top" => (-width / 2.0, 0.0),
+            "bottom" => (-width / 2.0, -height),
+            "left" => (0.0, -height / 2.0),
+            "right" => (-width, -height / 2.0),
+            "top-left" => (0.0, 0.0),
+            "top-right" => (-width, 0.0),
+            "bottom-left" => (0.0, -height),
+            "bottom-right" => (-width, -height),
+            _ => throw new ArgumentOutOfRangeException(nameof(anchor), anchor, "Unknown anchor."),
+        };
+
+    private static void AssertBoundsEqual(CollisionBounds expected, CollisionBounds actual)
+    {
+        Assert.Equal(expected.Left, actual.Left, 10);
+        Assert.Equal(expected.Top, actual.Top, 10);
+        Assert.Equal(expected.Right, actual.Right, 10);
+        Assert.Equal(expected.Bottom, actual.Bottom, 10);
+    }
+
+    private static string D5StationStyle()
+    {
+        static string Layer(
+            string id,
+            string sourceLayer,
+            string text,
+            string properties) => string.Concat(
+            "{\"id\":", JsonSerializer.Serialize(id),
+            ",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":", JsonSerializer.Serialize(sourceLayer),
+            ",\"layout\":{\"text-field\":", JsonSerializer.Serialize(text),
+            ",\"text-font\":[\"A\"],\"text-size\":16,\"icon-image\":\"\",", properties, "}}");
+
+        return string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            Layer("poi_transit", "poi_transit", "摂津富田", "\"text-line-height\":2,\"text-anchor\":\"left\",\"text-offset\":[1,0],\"text-padding\":2"),
+            ",",
+            Layer("place_other", "place_other", "桜ケ丘北町", "\"text-letter-spacing\":0.1"),
+            "]}");
     }
 
     private static string StyleJson(

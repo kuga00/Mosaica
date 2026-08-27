@@ -77,6 +77,10 @@ internal sealed class SampleMapResources : ISampleComposedResources
     internal StyleRuntimeBinding RuntimeBinding { get; }
     internal SampleDiagnosticSink DiagnosticSink => _diagnosticSink;
     SampleDiagnosticSink ISampleComposedResources.DiagnosticSink => _diagnosticSink;
+    internal LabelPathDiagnosticCollector? LabelTraceCollectorForTesting => _labelTraceCollector;
+    internal bool LabelTraceFilterActiveForTesting => _labelTraceCollector?.HasLayerFilter == true;
+    internal IReadOnlyList<string> LabelTraceLayerIdsForTesting =>
+        _labelTraceCollector?.LayerFilterIds ?? Array.Empty<string>();
 
     internal bool IsDisposed
     {
@@ -164,7 +168,8 @@ internal sealed class SampleMapResources : ISampleComposedResources
             diagnosticSink = new SampleDiagnosticSink();
             if (options.LabelTracePath is { } tracePath)
             {
-                labelTraceCollector = new LabelPathDiagnosticCollector();
+                labelTraceCollector = new LabelPathDiagnosticCollector(
+                    LabelPathDiagnosticFilter.Create(options.LabelTraceLayerIds));
                 if (!LabelPathDiagnosticRegistry.TryAttach(
                         diagnosticSink,
                         labelTraceCollector,

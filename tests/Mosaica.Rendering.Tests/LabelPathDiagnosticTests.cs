@@ -85,6 +85,209 @@ public sealed class LabelPathDiagnosticTests
         Assert.Single(collector.GetSnapshot().Single().Events);
     }
 
+    [Theory]
+    [InlineData("layer")]
+    [InlineData("feature")]
+    [InlineData("prepared")]
+    [InlineData("label")]
+    [InlineData("blocking")]
+    public void FocusedFilterMatchesEveryStyleLayerIdentitySlotAndKeepsIdentitylessEvents(
+        string slot)
+    {
+        var filter = LabelPathDiagnosticFilter.Create(["target"]);
+        var collector = new LabelPathDiagnosticCollector(filter);
+        var frame = HostingFrameId.Create(1, 2, 3, Viewport(0, new WorldXY(0, 0)));
+        var target = DiagnosticEventForSlot(slot, "target", frame);
+        var outside = DiagnosticEventForSlot(slot, "outside", frame);
+        var identityless = new LabelPathDiagnosticEvent(
+            0,
+            LabelDiagnosticStage.D5aAssetState,
+            LabelDiagnosticOutcome.Accepted,
+            LabelDiagnosticReason.Ready,
+            hostingFrame: frame);
+
+        using (var scope = collector.BeginPresentation(frame))
+        {
+            scope.Record(target);
+            scope.Record(outside);
+            scope.Record(identityless);
+        }
+
+        var events = Assert.Single(collector.GetSnapshot()).Events;
+        Assert.Contains(events, @event => @event.Detail == $"{slot}:target");
+        Assert.DoesNotContain(events, @event => @event.Detail == $"{slot}:outside");
+        Assert.Contains(events, @event => @event.Reason == LabelDiagnosticReason.Ready);
+        Assert.Equal(1, collector.FilteredEventCounts.Values.Sum());
+        Assert.False(collector.GetSnapshot().Single().InconclusiveTruncated);
+    }
+
+    [Fact]
+    public void FocusedFilterKeepsEitherMatchingLabelOrBlockerAndDropsOutsidePair()
+    {
+        var collector = new LabelPathDiagnosticCollector(
+            LabelPathDiagnosticFilter.Create(["target"]));
+        var frame = HostingFrameId.Create(1, 2, 3, Viewport(0, new WorldXY(0, 0)));
+        var targetLabel = TraceLabel("target", 0);
+        var outsideLabel = TraceLabel("outside", 1);
+        var targetBlocker = TraceLabel("target", 2);
+        var outsideBlocker = TraceLabel("outside", 3);
+
+        using (var scope = collector.BeginPresentation(frame))
+        {
+            scope.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D7Collision,
+                LabelDiagnosticOutcome.Rejected,
+                LabelDiagnosticReason.CollisionBlocked,
+                label: targetLabel,
+                blockingLabel: outsideBlocker,
+                hostingFrame: frame,
+                detail: "target-label"));
+            scope.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D7Collision,
+                LabelDiagnosticOutcome.Rejected,
+                LabelDiagnosticReason.CollisionBlocked,
+                label: outsideLabel,
+                blockingLabel: targetBlocker,
+                hostingFrame: frame,
+                detail: "target-blocker"));
+            scope.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D7Collision,
+                LabelDiagnosticOutcome.Rejected,
+                LabelDiagnosticReason.CollisionBlocked,
+                label: outsideLabel,
+                blockingLabel: outsideBlocker,
+                hostingFrame: frame,
+                detail: "outside-pair"));
+        }
+
+        var events = Assert.Single(collector.GetSnapshot()).Events;
+        Assert.Contains(events, @event => @event.Detail == "target-label");
+        Assert.Contains(events, @event => @event.Detail == "target-blocker");
+        Assert.DoesNotContain(events, @event => @event.Detail == "outside-pair");
+    }
+
+    [Fact]
+    public void FocusedFilterDoesNotLetNonTargetPreparationScopesConsumeRetentionOrWriterSlots()
+    {
+        var collector = new LabelPathDiagnosticCollector(
+            LabelPathDiagnosticFilter.Create(["target"]));
+        var basePreparation = Preparation("source", 1);
+        using (var scope = collector.BeginPreparation(basePreparation))
+        {
+            scope.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D1Style,
+                LabelDiagnosticOutcome.Reached,
+                LabelDiagnosticReason.Prepared,
+                preparation: basePreparation,
+                layer: new LayerTraceId(basePreparation, "target", 0, "roads")));
+        }
+
+        var retainedBefore = collector.RetainedPreparationScopeCount;
+        var completedBefore = collector.CompletedSnapshotCount;
+        var writerBefore = collector.PendingWriterSnapshotCount;
+        for (var index = 0; index < LabelPathDiagnosticCollector.MaxRetainedPreparationScopes + 4; index++)
+        {
+            using var scope = collector.BeginPreparation(
+                basePreparation with { StyleRevision = index + 2L });
+            scope.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D1Style,
+                LabelDiagnosticOutcome.Reached,
+                LabelDiagnosticReason.Prepared,
+                layer: new LayerTraceId(
+                    basePreparation with { StyleRevision = index + 2L },
+                    "outside",
+                    0,
+                    "roads")));
+        }
+
+        Assert.Equal(retainedBefore, collector.RetainedPreparationScopeCount);
+        Assert.Equal(completedBefore, collector.CompletedSnapshotCount);
+        Assert.Equal(writerBefore, collector.PendingWriterSnapshotCount);
+        Assert.Equal(
+            LabelPathDiagnosticCollector.MaxRetainedPreparationScopes + 4,
+            collector.FilteredPreparationScopeCount);
+        Assert.DoesNotContain(
+            collector.GetSnapshot(),
+            snapshot => snapshot.Events.Any(@event => @event.Layer?.StyleLayerId == "outside"));
+    }
+
+    [Fact]
+    public void FocusedFilterAppliesBeforeCapacityAndKeepsTargetPreparationPrefix()
+    {
+        var collector = new LabelPathDiagnosticCollector(
+            LabelPathDiagnosticFilter.Create(["target"]));
+        var preparation = Preparation("source", 1);
+        using (var scope = collector.BeginPreparation(preparation))
+        {
+            // Identity-free events are retained by an active layer filter and
+            // therefore genuinely consume the bounded event budget. The
+            // matching target event is submitted only after that budget is
+            // full, so TargetBearing must be captured before rejection.
+            for (var index = 0; index < LabelPathDiagnosticCollector.MaxEventsPerScope; index++)
+            {
+                scope.Record(new LabelPathDiagnosticEvent(
+                    0,
+                    LabelDiagnosticStage.D1Style,
+                    LabelDiagnosticOutcome.Reached,
+                    LabelDiagnosticReason.Prepared,
+                    detail: $"identityless-{index}"));
+            }
+
+            scope.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D1Style,
+                LabelDiagnosticOutcome.Reached,
+                LabelDiagnosticReason.Prepared,
+                layer: new LayerTraceId(preparation, "target", 9999, "roads"),
+                detail: "target-after-outside"));
+        }
+
+        var snapshot = Assert.Single(collector.GetSnapshot());
+        Assert.Equal(LabelPathDiagnosticCollector.MaxEventsPerScope, snapshot.Events.Count);
+        Assert.DoesNotContain(snapshot.Events, @event => @event.Detail == "target-after-outside");
+        Assert.Contains(snapshot.Events, @event => @event.Detail == "identityless-0");
+        Assert.True(snapshot.InconclusiveTruncated);
+        Assert.Equal(0, snapshot.DroppedIdentityCount);
+        Assert.Equal(0, snapshot.DroppedStringBytes);
+        Assert.Equal(0, collector.FilteredPreparationScopeCount);
+        Assert.Equal(0, collector.FilteredEventCounts.GetValueOrDefault(LabelDiagnosticStage.D1Style));
+        Assert.True(snapshot.TruncatedEventCount.GetValueOrDefault(LabelDiagnosticStage.D1Style) > 0);
+    }
+
+    [Fact]
+    public void CollectorWithoutFilterRetainsOutsideIdentityForCompatibility()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var preparation = Preparation("source", 11);
+        using (var scope = collector.BeginPreparation(preparation))
+        {
+            scope.Record(new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D1Style,
+                LabelDiagnosticOutcome.Reached,
+                LabelDiagnosticReason.Prepared,
+                layer: new LayerTraceId(preparation, "outside", 0, "roads")));
+        }
+
+        var snapshot = Assert.Single(collector.GetSnapshot());
+        var @event = Assert.Single(snapshot.Events);
+        Assert.Equal("outside", @event.Layer?.StyleLayerId);
+        Assert.Equal(0, collector.FilteredPreparationScopeCount);
+        Assert.Empty(collector.FilteredEventCounts);
+    }
+
+    [Fact]
+    public void EmptyLayerFilterSelectionCreatesNoFilter()
+    {
+        Assert.Null(LabelPathDiagnosticFilter.Create(Array.Empty<string>()));
+        Assert.Null(LabelPathDiagnosticFilter.Create(null));
+    }
+
     [Fact]
     public void UiRenderEventKeepsAttemptAndFrameEnvelopeSeparate()
     {
@@ -1668,6 +1871,89 @@ public sealed class LabelPathDiagnosticTests
             Array.Empty<LabelPathDiagnosticSnapshot>(),
             Array.Empty<LabelPathDiagnosticSnapshot>(),
             inconclusive);
+    }
+
+    private static PreparationScopeId Preparation(string sourceId, long styleRevision) =>
+        new(
+            sourceId,
+            new TileId(0, 0, 0),
+            new TileContentRevision(1),
+            styleRevision);
+
+    private static LabelPathDiagnosticEvent DiagnosticEventForSlot(
+        string slot,
+        string styleLayerId,
+        HostingFrameId frame)
+    {
+        var preparation = Preparation("source", 1);
+        var layer = new LayerTraceId(preparation, styleLayerId, 0, "roads");
+        var feature = new FeatureTraceId(layer, 0);
+        var prepared = new PreparedLabelId(feature, 0);
+        var label = TraceLabel(styleLayerId, 0);
+        return slot switch
+        {
+            "layer" => new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D1Style,
+                LabelDiagnosticOutcome.Reached,
+                LabelDiagnosticReason.Prepared,
+                layer: layer,
+                hostingFrame: frame,
+                detail: $"{slot}:{styleLayerId}"),
+            "feature" => new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D2SourceFeature,
+                LabelDiagnosticOutcome.Reached,
+                LabelDiagnosticReason.Prepared,
+                feature: feature,
+                hostingFrame: frame,
+                detail: $"{slot}:{styleLayerId}"),
+            "prepared" => new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D4Prepared,
+                LabelDiagnosticOutcome.Reached,
+                LabelDiagnosticReason.Prepared,
+                prepared: prepared,
+                hostingFrame: frame,
+                detail: $"{slot}:{styleLayerId}"),
+            "label" => new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D6Candidate,
+                LabelDiagnosticOutcome.Accepted,
+                LabelDiagnosticReason.CandidateBuilt,
+                label: label,
+                hostingFrame: frame,
+                detail: $"{slot}:{styleLayerId}"),
+            "blocking" => new LabelPathDiagnosticEvent(
+                0,
+                LabelDiagnosticStage.D7Collision,
+                LabelDiagnosticOutcome.Rejected,
+                LabelDiagnosticReason.CollisionBlocked,
+                blockingLabel: label,
+                hostingFrame: frame,
+                detail: $"{slot}:{styleLayerId}"),
+            _ => throw new ArgumentOutOfRangeException(nameof(slot), slot, null),
+        };
+    }
+
+    private static LabelTraceId TraceLabel(string styleLayerId, int labelOrdinal)
+    {
+        var preparation = Preparation("source", 1);
+        var identity = new PreparedLabelIdentity(
+            preparation.SourceId,
+            preparation.CanonicalTile,
+            preparation.ContentRevision,
+            preparation.StyleRevision,
+            styleLayerId,
+            0,
+            "roads",
+            0,
+            labelOrdinal);
+        return new LabelTraceId(
+            identity,
+            new TilePlacement(preparation.CanonicalTile, 0),
+            MapPresentationOrigin.Target,
+            LabelRole.Text);
     }
 
     private static ViewportSnapshot Viewport(double zoom, WorldXY center) => new(

@@ -1385,11 +1385,19 @@ internal sealed class PointLabelCandidatePlanner
         if (lines.Count == 0) return false;
         var glyphs = new List<PositionedGlyph>();
         var lineWidths = new double[lines.Count];
-        var minX = double.PositiveInfinity;
-        var minY = double.PositiveInfinity;
-        var maxX = double.NegativeInfinity;
-        var maxY = double.NegativeInfinity;
-        var lineCells = new List<RectD>();
+        // Draw geometry intentionally keeps the historical bitmap/ink union
+        // so glyph baselines and backend quads remain byte-for-byte stable.
+        var drawMinX = double.PositiveInfinity;
+        var drawMinY = double.PositiveInfinity;
+        var drawMaxX = double.NegativeInfinity;
+        var drawMaxY = double.NegativeInfinity;
+        // Collision geometry is a separate logical shaping envelope. It is
+        // made only from line cells (advance/spacing/line advance), never
+        // from bitmap ink or SDF metrics.
+        var logicalMinX = double.PositiveInfinity;
+        var logicalMinY = double.PositiveInfinity;
+        var logicalMaxX = double.NegativeInfinity;
+        var logicalMaxY = double.NegativeInfinity;
         var baselineRecords = new List<BaselineRecord>();
 
         for (var lineIndex = 0; lineIndex < lines.Count; lineIndex++)
@@ -1400,8 +1408,9 @@ internal sealed class PointLabelCandidatePlanner
             var startX = JustifyStart(style.TextJustify, style.TextAnchor, width);
             var top = lineIndex * lineAdvance;
             var baseline = top + style.TextSize;
-            AddRect(new RectD(startX, top, startX + width, top + lineAdvance), ref minX, ref minY, ref maxX, ref maxY);
-            lineCells.Add(new RectD(startX, top, startX + width, top + lineAdvance));
+            var logicalCell = new RectD(startX, top, startX + width, top + lineAdvance);
+            AddRect(logicalCell, ref drawMinX, ref drawMinY, ref drawMaxX, ref drawMaxY);
+            AddRect(logicalCell, ref logicalMinX, ref logicalMinY, ref logicalMaxX, ref logicalMaxY);
 
             var penX = startX;
             for (var glyphIndex = 0; glyphIndex < line.Count; glyphIndex++)
@@ -1412,16 +1421,17 @@ internal sealed class PointLabelCandidatePlanner
                 var x1 = x0 + item.Glyph.Width * scale;
                 var y0 = baseline - item.Glyph.Top * scale;
                 var y1 = y0 + item.Glyph.Height * scale;
-                AddRect(new RectD(x0, y0, x1, y1), ref minX, ref minY, ref maxX, ref maxY);
+                AddRect(new RectD(x0, y0, x1, y1), ref drawMinX, ref drawMinY, ref drawMaxX, ref drawMaxY);
                 baselineRecords.Add(new BaselineRecord(item.CodePoint, item.Glyph, penX, baseline, lineIndex));
                 penX += item.Glyph.Advance * scale;
             }
         }
 
-        if (!double.IsFinite(minX) || !double.IsFinite(minY)) return false;
-        var widthTotal = maxX - minX;
-        var heightTotal = maxY - minY;
-        var (anchorX, anchorY) = AnchorOffset(style.TextAnchor, widthTotal, heightTotal);
+        if (!double.IsFinite(drawMinX) || !double.IsFinite(drawMinY)
+            || !double.IsFinite(logicalMinX) || !double.IsFinite(logicalMinY)) return false;
+        var drawWidthTotal = drawMaxX - drawMinX;
+        var drawHeightTotal = drawMaxY - drawMinY;
+        var (drawAnchorX, drawAnchorY) = AnchorOffset(style.TextAnchor, drawWidthTotal, drawHeightTotal);
         var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] * style.TextSize : 0.0;
         var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] * style.TextSize : 0.0;
         var angle = style.TextRotationAlignment == SymbolRotationAlignment.Map
@@ -1430,32 +1440,38 @@ internal sealed class PointLabelCandidatePlanner
         var radians = angle * Math.PI / 180.0;
         var cos = Math.Cos(radians);
         var sin = Math.Sin(radians);
-        var localMinX = double.PositiveInfinity;
-        var localMinY = double.PositiveInfinity;
-        var localMaxX = double.NegativeInfinity;
-        var localMaxY = double.NegativeInfinity;
-        foreach (var corner in BoxCorners(minX, minY, maxX, maxY))
+        var logicalWidthTotal = logicalMaxX - logicalMinX;
+        var logicalHeightTotal = logicalMaxY - logicalMinY;
+        var (logicalAnchorX, logicalAnchorY) = AnchorOffset(
+            style.TextAnchor,
+            logicalWidthTotal,
+            logicalHeightTotal);
+        var collisionMinX = double.PositiveInfinity;
+        var collisionMinY = double.PositiveInfinity;
+        var collisionMaxX = double.NegativeInfinity;
+        var collisionMaxY = double.NegativeInfinity;
+        foreach (var corner in BoxCorners(logicalMinX, logicalMinY, logicalMaxX, logicalMaxY))
         {
-            var x = corner.X - minX + anchorX + offsetX;
-            var y = corner.Y - minY + anchorY + offsetY;
+            var x = corner.X - logicalMinX + logicalAnchorX + offsetX;
+            var y = corner.Y - logicalMinY + logicalAnchorY + offsetY;
             var rotated = Rotate(x, y, cos, sin);
-            AddPoint(rotated, ref localMinX, ref localMinY, ref localMaxX, ref localMaxY);
+            AddPoint(rotated, ref collisionMinX, ref collisionMinY, ref collisionMaxX, ref collisionMaxY);
         }
 
         foreach (var record in baselineRecords)
         {
-            var x = record.X - minX + anchorX + offsetX;
-            var y = record.Y - minY + anchorY + offsetY;
+            var x = record.X - drawMinX + drawAnchorX + offsetX;
+            var y = record.Y - drawMinY + drawAnchorY + offsetY;
             glyphs.Add(new PositionedGlyph(record.CodePoint, record.Glyph, x, y, record.LineIndex));
         }
 
         var geometry = new TileGeometryContext(placement, label.Extent);
         var screenAnchor = projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
         bounds = new CollisionBounds(
-            screenAnchor.X + localMinX - style.TextPadding,
-            screenAnchor.Y + localMinY - style.TextPadding,
-            screenAnchor.X + localMaxX + style.TextPadding,
-            screenAnchor.Y + localMaxY + style.TextPadding);
+            screenAnchor.X + collisionMinX - style.TextPadding,
+            screenAnchor.Y + collisionMinY - style.TextPadding,
+            screenAnchor.X + collisionMaxX + style.TextPadding,
+            screenAnchor.Y + collisionMaxY + style.TextPadding);
         if (style.AvoidEdges && !InsideTileEdges(bounds, viewport, geometry, projector)) return false;
 
         layout = new PointTextLayout(
@@ -1476,7 +1492,7 @@ internal sealed class PointLabelCandidatePlanner
             null,
             lineWidths,
             lineAdvance,
-            new CollisionBounds(minX, minY, maxX, maxY));
+            new CollisionBounds(drawMinX, drawMinY, drawMaxX, drawMaxY));
         return true;
     }
 

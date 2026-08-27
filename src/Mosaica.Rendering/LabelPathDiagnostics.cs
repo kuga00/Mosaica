@@ -66,6 +66,7 @@ internal enum LabelDiagnosticReason
     DeferredCameraIcon,
     DeferredPlacement,
     MissingGlyph,
+    TextWorkingSetCapacityExcluded,
     MissingIcon,
     CandidateBuilt,
     CollisionBlocked,

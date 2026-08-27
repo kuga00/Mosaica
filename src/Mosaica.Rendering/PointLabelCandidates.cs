@@ -291,6 +291,16 @@ internal sealed class PointLabelCandidatePlanner
 {
     private readonly SymbolPreparationRuntime _runtime;
     private readonly PointLabelCandidatePlannerTestHooks? _testHooks;
+    private readonly object _capacityDiagnosticGate = new();
+    // A capacity exclusion belongs to the prepared label lifecycle, not to a
+    // planner-global FIFO.  A global bounded FIFO can evict an old label after
+    // 256 other labels and then re-add it on the next frame, producing an
+    // unbounded stream of duplicate diagnostics.  ConditionalWeakTable keeps
+    // one marker per live label without retaining disposed/replaced prepared
+    // snapshots; the marker disappears with the label (and is explicitly
+    // removed when a prepared owner is observed disposed).
+    private readonly ConditionalWeakTable<PreparedLabelData, CapacityDiagnosticMarker>
+        _capacityDiagnosticMarkers = new();
 
     internal PointLabelCandidatePlanner(
         SymbolPreparationRuntime runtime,
@@ -301,6 +311,93 @@ internal sealed class PointLabelCandidatePlanner
     }
 
     internal SymbolPreparationRuntime Runtime => _runtime;
+
+    private enum TextWorkingSetAdmission
+    {
+        NotApplicable = 0,
+        Selected = 1,
+        KnownFailure = 2,
+        CapacityExcluded = 3,
+    }
+
+    private readonly record struct TextBundleKey(
+        PreparedSymbolTileData Prepared,
+        PreparedLabelData Label,
+        TilePlacement Placement);
+
+    private sealed class CapacityDiagnosticMarker
+    {
+    }
+
+    private sealed class TextGlyphBundle
+    {
+        private readonly HashSet<PreparedGlyphRequest> _requestSet = [];
+        private readonly List<VisibleGlyphDemand> _demands = [];
+        private readonly List<PreparedGlyphRequest> _requests = [];
+
+        internal TextGlyphBundle(
+            TextBundleKey key,
+            StableGroupOrderKey stableGroupOrderKey,
+            string groupId,
+            double? sortKey)
+        {
+            Key = key;
+            StableGroupOrderKey = stableGroupOrderKey;
+            GroupId = groupId;
+            SortKey = sortKey;
+        }
+
+        internal TextBundleKey Key { get; }
+        internal StableGroupOrderKey StableGroupOrderKey { get; }
+        internal string GroupId { get; }
+        internal double? SortKey { get; }
+        internal IReadOnlyList<PreparedGlyphRequest> Requests => _requests;
+        internal IReadOnlyList<VisibleGlyphDemand> Demands => _demands;
+
+        internal void Add(PreparedGlyphRequest request, int requestIndex)
+        {
+            if (!_requestSet.Add(request)) return;
+            _requests.Add(request);
+            _demands.Add(new VisibleGlyphDemand(Key.Prepared, request, requestIndex));
+        }
+    }
+
+    private sealed class TextWorkingSetSelection
+    {
+        internal HashSet<TextBundleKey> Selected { get; } = [];
+        internal Dictionary<TextBundleKey, TextWorkingSetAdmission> Admissions { get; } = [];
+        internal List<VisibleGlyphDemand> Demands { get; } = [];
+    }
+
+    private sealed class TextGlyphBundleComparer : IComparer<TextGlyphBundle>
+    {
+        internal static TextGlyphBundleComparer Instance { get; } = new();
+
+        public int Compare(TextGlyphBundle? x, TextGlyphBundle? y)
+        {
+            if (ReferenceEquals(x, y)) return 0;
+            if (x is null) return -1;
+            if (y is null) return 1;
+
+            var result = y.Key.Label.Identity.DocumentLayerIndex.CompareTo(
+                x.Key.Label.Identity.DocumentLayerIndex);
+            if (result != 0) return result;
+
+            result = CompareSortKey(x.SortKey, y.SortKey);
+            if (result != 0) return result;
+
+            result = x.StableGroupOrderKey.CompareTo(y.StableGroupOrderKey);
+            return result != 0
+                ? result
+                : StringComparer.Ordinal.Compare(x.GroupId, y.GroupId);
+        }
+
+        private static int CompareSortKey(double? x, double? y)
+        {
+            if (x.HasValue != y.HasValue) return x.HasValue ? -1 : 1;
+            return x.HasValue ? x.Value.CompareTo(y!.Value) : 0;
+        }
+    }
 
     internal PointLabelFrameResult PrepareFrame(
         IReadOnlyList<VisiblePreparedSymbolTile> visible,
@@ -423,17 +520,26 @@ internal sealed class PointLabelCandidatePlanner
             {
                 distinctLive.Add(item.Prepared);
             }
+            else if (item.Prepared.IsDisposed)
+            {
+                ForgetCapacityDiagnostics(item.Prepared);
+            }
         }
 
         _testHooks?.BeforeRetry?.Invoke();
-        var visibleDemands = new List<VisibleGlyphDemand>();
+        var projector = new ScreenProjector(viewport);
+        var textBundles = new List<TextGlyphBundle>();
         var visibleLabelIdentities = new Dictionary<PreparedSymbolTileData, HashSet<PreparedLabelIdentity>>(
             ReferenceComparer<PreparedSymbolTileData>.Instance);
         var frameIconIntents = new Dictionary<PreparedLabelData, FrameIconIntent>(
             ReferenceComparer<PreparedLabelData>.Instance);
         foreach (var item in visible)
         {
-            if (item.Prepared.IsDisposed) continue;
+            if (item.Prepared.IsDisposed)
+            {
+                ForgetCapacityDiagnostics(item.Prepared);
+                continue;
+            }
             foreach (var label in item.Prepared.Labels)
             {
                 if (!label.Layer.IsVisibleAt(viewport.Camera.Zoom))
@@ -464,12 +570,15 @@ internal sealed class PointLabelCandidatePlanner
                 identities.Add(label.Identity);
                 if (label.Text is not null)
                 {
-                    foreach (var request in label.Text.GlyphRequests)
+                    if (TryCreateTextGlyphBundle(
+                            item.Prepared,
+                            label,
+                            item.Placement,
+                            viewport,
+                            projector,
+                            out var bundle))
                     {
-                        if (item.Prepared.TryCaptureRequest(request, out var requestIndex, out _))
-                        {
-                            visibleDemands.Add(new VisibleGlyphDemand(item.Prepared, request, requestIndex));
-                        }
+                        textBundles.Add(bundle);
                     }
                 }
 
@@ -496,7 +605,8 @@ internal sealed class PointLabelCandidatePlanner
             }
         }
 
-        var retryAttempts = _runtime.EnsureVisibleGlyphDemands(visibleDemands, maxRetryAttempts);
+        var textWorkingSet = SelectTextWorkingSet(textBundles);
+        var retryAttempts = _runtime.EnsureVisibleGlyphDemands(textWorkingSet.Demands, maxRetryAttempts);
         foreach (var prepared in distinctLive)
         {
             if (visibleLabelIdentities.TryGetValue(prepared, out var identities))
@@ -505,7 +615,6 @@ internal sealed class PointLabelCandidatePlanner
             }
         }
 
-        var projector = new ScreenProjector(viewport);
         var candidates = new List<PointTextCandidate>();
         var iconCandidates = new List<PointIconCandidate>();
         var candidateOwners = new List<PreparedSymbolTileData>();
@@ -530,10 +639,18 @@ internal sealed class PointLabelCandidatePlanner
 
         foreach (var item in visible)
         {
-            if (item.Prepared.IsDisposed) continue;
+            if (item.Prepared.IsDisposed)
+            {
+                ForgetCapacityDiagnostics(item.Prepared);
+                continue;
+            }
 
             _testHooks?.BeforePreparedCandidateCommit?.Invoke(item.Prepared);
-            if (item.Prepared.IsDisposed) continue;
+            if (item.Prepared.IsDisposed)
+            {
+                ForgetCapacityDiagnostics(item.Prepared);
+                continue;
+            }
 
             foreach (var deferred in item.Prepared.DeferredSymbols)
             {
@@ -551,11 +668,19 @@ internal sealed class PointLabelCandidatePlanner
 
             foreach (var label in item.Prepared.Labels)
             {
-                if (item.Prepared.IsDisposed) break;
+                if (item.Prepared.IsDisposed)
+                {
+                    ForgetCapacityDiagnostics(item.Prepared);
+                    break;
+                }
                 if (!label.Layer.IsVisibleAt(viewport.Camera.Zoom)) continue;
 
                 _testHooks?.BeforeCandidateCommit?.Invoke(label);
-                if (item.Prepared.IsDisposed) break;
+                if (item.Prepared.IsDisposed)
+                {
+                    ForgetCapacityDiagnostics(item.Prepared);
+                    break;
+                }
                 var candidate = BuildCandidate(
                     item.Prepared,
                     label,
@@ -564,6 +689,11 @@ internal sealed class PointLabelCandidatePlanner
                     projector,
                     spriteRatio,
                     frameIconIntents.TryGetValue(label, out var iconIntent) ? iconIntent : null,
+                    textWorkingSet.Admissions.TryGetValue(
+                        new TextBundleKey(item.Prepared, label, item.Placement),
+                        out var textAdmission)
+                        ? textAdmission
+                        : TextWorkingSetAdmission.NotApplicable,
                     item.Origin,
                     hostingFrame);
                 if (candidate is not null && hostingFrame is { } candidateFrame)
@@ -615,6 +745,7 @@ internal sealed class PointLabelCandidatePlanner
 
             if (item.Prepared.IsDisposed)
             {
+                ForgetCapacityDiagnostics(item.Prepared);
                 for (var candidateIndex = candidates.Count - 1; candidateIndex >= 0; candidateIndex--)
                 {
                     if (!ReferenceEquals(candidateOwners[candidateIndex], item.Prepared)) continue;
@@ -700,6 +831,147 @@ internal sealed class PointLabelCandidatePlanner
         return string.IsNullOrEmpty(name) ? null : new FrameIconIntent(label, name);
     }
 
+    private bool TryCreateTextGlyphBundle(
+        PreparedSymbolTileData prepared,
+        PreparedLabelData label,
+        TilePlacement placement,
+        ViewportSnapshot viewport,
+        ScreenProjector projector,
+        out TextGlyphBundle bundle)
+    {
+        bundle = null!;
+        var text = label.Text;
+        if (text is null || text.ResolvedText.Length == 0) return false;
+
+        var symbol = label.Layer.Symbol;
+        if (symbol is null
+            || !TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)
+            || style.Placement != SymbolPlacement.Point)
+        {
+            return false;
+        }
+
+        var geometry = new TileGeometryContext(placement, label.Extent);
+        var screenAnchor = projector.Project(
+            new RenderInputPoint.TileLocal(label.Anchor, geometry));
+        var (sortKey, _, _) = ResolveOrder(style, screenAnchor.Y);
+        var key = new TextBundleKey(prepared, label, placement);
+        var stableGroupOrderKey = new StableGroupOrderKey(
+            label.Identity.SourceId,
+            label.Identity.StyleLayerId,
+            placement,
+            label.Identity.FeatureStableOrdinal,
+            label.Identity.LabelInstanceOrdinal);
+        bundle = new TextGlyphBundle(
+            key,
+            stableGroupOrderKey,
+            GroupIdEncoder.Encode(label.Identity, placement),
+            sortKey);
+
+        foreach (var request in text.GlyphRequests)
+        {
+            if (prepared.TryCaptureRequest(request, out var requestIndex, out _))
+            {
+                bundle.Add(request, requestIndex);
+            }
+        }
+
+        return true;
+    }
+
+    private TextWorkingSetSelection SelectTextWorkingSet(
+        IReadOnlyList<TextGlyphBundle> bundles)
+    {
+        ArgumentNullException.ThrowIfNull(bundles);
+        var selection = new TextWorkingSetSelection();
+        if (bundles.Count == 0) return selection;
+
+        var ordered = bundles
+            .OrderBy(static bundle => bundle, TextGlyphBundleComparer.Instance)
+            .ToArray();
+        var failed = new Dictionary<PreparedGlyphRequest, GlyphFailureSnapshot>();
+        foreach (var bundle in ordered)
+        {
+            foreach (var request in bundle.Requests)
+            {
+                if (_runtime.TryGetGlyphFailure(request, out var failure))
+                {
+                    failed[request] = failure;
+                }
+            }
+        }
+
+        var selectedIdentities = new HashSet<PreparedGlyphRequest>();
+        var capacity = _runtime.GlyphReadyCapacity;
+        foreach (var bundle in ordered)
+        {
+            if (bundle.Requests.Any(failed.ContainsKey))
+            {
+                selection.Admissions[bundle.Key] = TextWorkingSetAdmission.KnownFailure;
+                continue;
+            }
+
+            var additional = 0;
+            foreach (var request in bundle.Requests)
+            {
+                if (!selectedIdentities.Contains(request)) additional++;
+            }
+
+            if (selectedIdentities.Count + additional > capacity)
+            {
+                selection.Admissions[bundle.Key] = TextWorkingSetAdmission.CapacityExcluded;
+                continue;
+            }
+
+            selection.Admissions[bundle.Key] = TextWorkingSetAdmission.Selected;
+            selection.Selected.Add(bundle.Key);
+            foreach (var request in bundle.Requests)
+            {
+                selectedIdentities.Add(request);
+            }
+
+            selection.Demands.AddRange(bundle.Demands);
+        }
+
+        return selection;
+    }
+
+    private void RecordTextCapacityExclusion(
+        PreparedLabelData label,
+        TilePlacement placement,
+        MapPresentationOrigin origin,
+        HostingFrameId hostingFrame)
+    {
+        lock (_capacityDiagnosticGate)
+        {
+            if (_capacityDiagnosticMarkers.TryGetValue(label, out _)) return;
+            _capacityDiagnosticMarkers.Add(label, new CapacityDiagnosticMarker());
+        }
+
+        _runtime.LabelPathCollector?.RecordFrame(
+            hostingFrame,
+            LabelDiagnosticOutcome.Terminal,
+            LabelDiagnosticReason.TextWorkingSetCapacityExcluded,
+            count: label.Text?.GlyphRequests.Count ?? 0,
+            label: new LabelTraceId(
+                label.Identity,
+                placement,
+                origin,
+                LabelRole.Text),
+            detail: $"ready-capacity={_runtime.GlyphReadyCapacity};ranges={label.Text?.GlyphRequests.Count ?? 0}");
+    }
+
+    private void ForgetCapacityDiagnostics(PreparedSymbolTileData prepared)
+    {
+        lock (_capacityDiagnosticGate)
+        {
+            foreach (var label in prepared.Labels)
+            {
+                _capacityDiagnosticMarkers.Remove(label);
+            }
+        }
+    }
+
     private CandidatePair? BuildCandidate(
         PreparedSymbolTileData prepared,
         PreparedLabelData label,
@@ -708,6 +980,7 @@ internal sealed class PointLabelCandidatePlanner
         ScreenProjector projector,
         SpritePixelRatio? spriteRatio,
         FrameIconIntent? iconIntent,
+        TextWorkingSetAdmission textAdmission,
         MapPresentationOrigin origin,
         HostingFrameId? hostingFrame)
     {
@@ -762,12 +1035,23 @@ internal sealed class PointLabelCandidatePlanner
             label.Identity.FeatureStableOrdinal,
             label.Identity.LabelInstanceOrdinal);
 
+        var textRequested = label.Text is not null && label.Text.ResolvedText.Length > 0;
+        var textCapacityExcluded = textRequested
+            && textAdmission == TextWorkingSetAdmission.CapacityExcluded;
+        var textKnownFailure = textRequested
+            && textAdmission == TextWorkingSetAdmission.KnownFailure;
+        if (textCapacityExcluded && hostingFrame is { } capacityFrame)
+        {
+            RecordTextCapacityExclusion(label, placement, origin, capacityFrame);
+        }
+
         PointTextLayout? layout = null;
         PointTextLayout builtLayout = null!;
         CollisionBounds textBounds = default;
         int? missingCodePoint = null;
-        var textReady = label.Text is not null
-            && label.Text.ResolvedText.Length > 0
+        var textReady = textRequested
+            && !textCapacityExcluded
+            && !textKnownFailure
             && TryBuildTextLayout(
                 prepared,
                 label,
@@ -816,7 +1100,6 @@ internal sealed class PointLabelCandidatePlanner
             }
         }
 
-        var textRequested = label.Text is not null && label.Text.ResolvedText.Length > 0;
         var iconRequested = iconIntent is not null;
         if (!textRequested && !iconRequested) return null;
         if (!textReady && (!iconReady || !style.TextOptional))
@@ -842,7 +1125,7 @@ internal sealed class PointLabelCandidatePlanner
 
         if (hostingFrame is { } layoutFrame)
         {
-            if (textRequested && !textReady)
+            if (textRequested && !textReady && !textCapacityExcluded && !textKnownFailure)
             {
                 _runtime.LabelPathCollector?.RecordFrame(
                     layoutFrame,

@@ -55,6 +55,20 @@ internal sealed class GlyphAssetManagerOptions
     }
 }
 
+/// <summary>
+/// Optional runtime adapter for failure-transition diagnostics.  The manager
+/// invokes this only from the gate-external callback action captured at the
+/// failure state transition, so identity/epoch de-duplication remains owned
+/// by the manager state machine rather than by frame observation.
+/// </summary>
+internal interface IGlyphAssetFailureDiagnosticSink : IGlyphAssetDiagnosticSink
+{
+    void RecordState(
+        GlyphAssetDiagnostic diagnostic,
+        ulong failureEpoch,
+        bool isNotFound);
+}
+
 internal sealed class GlyphAssetManager : IAsyncDisposable
 {
     private static readonly AsyncLocal<GlyphAssetManager?> DispatcherContext = new();
@@ -124,6 +138,13 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         StartDispatcher(startDispatcher);
         return state;
     }
+
+    /// <summary>
+    /// Returns the configured number of Ready identities.  The value is an
+    /// internal read-only seam so frame-level admission can use the manager's
+    /// actual bound without copying the default (64) into another component.
+    /// </summary>
+    internal int ReadyCapacity => _options.MaxReadyEntries;
 
     internal bool TryGetFailure(IReadOnlyList<string> fontStack, int codePoint, out GlyphFailureSnapshot failure)
     {
@@ -543,7 +564,12 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
             entry.Flight = null;
             entry.ReadyReservation = false;
             entry.FailureReservation = false;
-            if (diagnostic is not null) actions.Add(() => _diagnosticSink.RecordState(diagnostic));
+            if (diagnostic is not null)
+            {
+                var failureEpoch = result.FailureEpoch;
+                var isNotFound = result.Kind == GlyphLoadResultKind.NotFound;
+                actions.Add(() => RecordFailureDiagnostic(diagnostic, failureEpoch, isNotFound));
+            }
             actions.Add(_invalidate);
         }
         else
@@ -554,6 +580,21 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         entry.FlightTcs = null;
         if (tcs is not null) actions.Add(() => tcs.TrySetResult(result));
         return actions;
+    }
+
+    private void RecordFailureDiagnostic(
+        GlyphAssetDiagnostic diagnostic,
+        ulong? failureEpoch,
+        bool isNotFound)
+    {
+        if (failureEpoch is { } epoch
+            && _diagnosticSink is IGlyphAssetFailureDiagnosticSink failureSink)
+        {
+            failureSink.RecordState(diagnostic, epoch, isNotFound);
+            return;
+        }
+
+        _diagnosticSink.RecordState(diagnostic);
     }
 
     private List<FlightCompletion> EndFlightLocked(GlyphKey key, Entry entry, GlyphLoadResult result, bool remove)

@@ -17,6 +17,8 @@ internal sealed class SymbolPreparationRuntimeTestHooks
     internal Action<PreparedSymbolTileData.RetryPermit>? AfterRetryPermitAcquired { get; init; }
     internal Func<IReadOnlyList<string>, int, GlyphEnsureResult>? EnsureRangeRequested { get; init; }
     internal Func<IReadOnlyList<string>, int, GlyphRecord?>? TryGetGlyph { get; init; }
+    internal Func<IReadOnlyList<string>, int, GlyphFailureSnapshot?>? TryGetGlyphFailure { get; init; }
+    internal int? GlyphReadyCapacity { get; init; }
     internal Func<SpritePixelRatio, SpriteEnsureResult>? EnsureAtlasRequested { get; init; }
     internal Func<SpritePixelRatio, string, SpriteImageSlice?>? TryGetSprite { get; init; }
     internal Func<SpritePixelRatio, SpriteFailureSnapshot?>? TryGetSpriteFailure { get; init; }
@@ -76,6 +78,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private readonly SymbolPreparationRuntimeTestHooks? _testHooks;
     private readonly Func<IReadOnlyList<string>, int, GlyphEnsureResult> _ensureRangeRequested;
     private readonly Func<IReadOnlyList<string>, int, GlyphRecord?> _tryGetGlyph;
+    private readonly Func<IReadOnlyList<string>, int, GlyphFailureSnapshot?> _tryGetGlyphFailure;
+    private readonly int _glyphReadyCapacity;
     private readonly Func<SpritePixelRatio, SpriteEnsureResult>? _ensureAtlasRequested;
     private readonly Func<SpritePixelRatio, string, SpriteImageSlice?>? _tryGetSprite;
     private readonly Func<SpritePixelRatio, SpriteFailureSnapshot?>? _tryGetSpriteFailure;
@@ -123,7 +127,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             resolver,
             layout,
             invalidate,
-            NullGlyphAssetDiagnosticSink.Instance,
+            new RuntimeGlyphAssetDiagnosticSink(_labelPathCollector),
             OnControlEvent,
             options);
         if (context.Style.Sprite is not null)
@@ -141,6 +145,9 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             ?? ((fontStack, codePoint) => _glyphManager.EnsureRangeRequested(fontStack, codePoint));
         _tryGetGlyph = testHooks?.TryGetGlyph
             ?? ((fontStack, codePoint) => _glyphManager.TryGetGlyph(fontStack, codePoint, out var glyph) ? glyph : null);
+        _tryGetGlyphFailure = testHooks?.TryGetGlyphFailure
+            ?? ((fontStack, codePoint) => _glyphManager.TryGetFailure(fontStack, codePoint, out var failure) ? failure : null);
+        _glyphReadyCapacity = testHooks?.GlyphReadyCapacity ?? _glyphManager.ReadyCapacity;
         _ensureAtlasRequested = _spriteManager is null
             ? null
             : testHooks?.EnsureAtlasRequested ?? (ratio => _spriteManager.EnsureAtlasRequested(ratio));
@@ -157,6 +164,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal RuntimeDiagnosticCollector Collector => _collector;
     internal LabelPathDiagnosticCollector? LabelPathCollector => _labelPathCollector;
     internal SpriteAssetManager? SpriteManager => _spriteManager;
+    internal int GlyphReadyCapacity => _glyphReadyCapacity;
     internal Task DisposeCompletion => _disposeCompletion.Task;
     internal Task ExternalRetirementCompletion => _externalRetirementCompletion.Task;
     internal bool IsExternalRetiring
@@ -459,7 +467,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     foreach (var codePoint in label.Text.CodePoints)
                     {
                         if (!IsInRange(codePoint, request.Range)) continue;
-                        if (!_glyphManager.TryGetFailure(request.FontStack, codePoint, out var failure))
+                        var failure = _tryGetGlyphFailure(request.FontStack, codePoint);
+                        if (failure is null)
                         {
                             break;
                         }
@@ -509,6 +518,27 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         {
             LeaveOperation();
         }
+    }
+
+    /// <summary>
+    /// Reads the manager's current terminal/transient failure snapshot for a
+    /// canonical prepared request without awaiting or mutating manager state.
+    /// This is used by frame-local working-set admission before any Ensure
+    /// call is issued.
+    /// </summary>
+    internal bool TryGetGlyphFailure(
+        PreparedGlyphRequest request,
+        out GlyphFailureSnapshot failure)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        failure = null!;
+        if (!IsOperational()) return false;
+        var snapshot = _tryGetGlyphFailure(
+            request.FontStack,
+            request.RepresentativeCodePoint);
+        if (snapshot is null) return false;
+        failure = snapshot;
+        return true;
     }
 
     internal SpriteEnsureResult? EnsureSpriteAtlasRequested(SpritePixelRatio ratio)
@@ -2048,6 +2078,37 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             or GlyphAssetManagerControlEventKind.Disposed)
         {
             RetireAllRetries();
+        }
+    }
+
+    /// <summary>
+    /// Bridges manager-owned failure transitions into the frame-independent
+    /// label-path D5a stream.  The manager invokes this adapter once for each
+    /// failure state transition, carrying the canonical identity and epoch;
+    /// frame observation remains responsible only for per-label occurrences.
+    /// </summary>
+    private sealed class RuntimeGlyphAssetDiagnosticSink(
+        LabelPathDiagnosticCollector? collector) : IGlyphAssetFailureDiagnosticSink
+    {
+        public void RecordState(GlyphAssetDiagnostic diagnostic)
+        {
+            // Runtime consumes the structured failure through the epoch-aware
+            // callback below.  The base sink method is retained for the
+            // manager's diagnostic-sink contract and intentionally emits no
+            // duplicate state event.
+        }
+
+        public void RecordState(
+            GlyphAssetDiagnostic diagnostic,
+            ulong failureEpoch,
+            bool isNotFound)
+        {
+            if (collector is null || diagnostic.Identity is null) return;
+            collector.RecordAssetState(
+                diagnostic.Identity,
+                isNotFound ? LabelDiagnosticReason.NotFound : LabelDiagnosticReason.Failure,
+                LabelDiagnosticOutcome.Terminal,
+                failureEpoch);
         }
     }
 

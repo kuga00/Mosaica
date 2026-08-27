@@ -1,12 +1,16 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Reflection;
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
 using Mosaica.Rendering;
 using Mosaica.Style;
 
 namespace Mosaica.Rendering.Tests;
 
+[Collection("P0cD3Serial")]
 public sealed class PointLabelCandidateTests
 {
     [Fact]
@@ -26,10 +30,21 @@ public sealed class PointLabelCandidateTests
                     ? GlyphEnsureResult.Accepted
                     : GlyphEnsureResult.AlreadyTracked;
             },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
         };
-        await using var runtime = CreateRuntimeFromStyle(
+        await using var runtime = CreateRuntimeWithHooks(
             MultiLayerStyle(hiddenText, "A", hiddenFirst: true),
-            ensure: hooks.EnsureRangeRequested);
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 128));
         using var prepared = Prepare(runtime, "ignored");
 
         Assert.Empty(calls);
@@ -58,6 +73,1938 @@ public sealed class PointLabelCandidateTests
             Viewport(14, new WorldXY(0, 0)));
         Assert.Single(backTo14.Candidates);
         Assert.DoesNotContain(calls, range => range != "0-255");
+    }
+
+    [Fact]
+    public async Task A1_TextWorkingSetAdmitsOnlyWholeBundlesAndChargesSharedRangesOnce()
+    {
+        var threeRanges = string.Concat(
+            char.ConvertFromUtf32(65),
+            char.ConvertFromUtf32(256),
+            char.ConvertFromUtf32(512));
+
+        static GlyphRecord Glyph(int codePoint) => new(
+            (uint)codePoint,
+            ReadOnlyMemory<byte>.Empty,
+            8,
+            12,
+            8,
+            12,
+            0,
+            10,
+            8);
+
+        static async Task<(string[] Ensures, int Candidates)> RunAsync(
+            string text,
+            int capacity)
+        {
+            var ensures = new List<string>();
+            var hooks = new SymbolPreparationRuntimeTestHooks
+            {
+                EnsureRangeRequested = (_, codePoint) =>
+                {
+                    ensures.Add(GlyphAssetManager.GenerateRange(codePoint));
+                    return GlyphEnsureResult.Accepted;
+                },
+                TryGetGlyph = (_, codePoint) => Glyph(codePoint),
+            };
+            await using var runtime = CreateRuntimeWithHooks(
+                StyleJson(text, ""),
+                hooks,
+                GlyphAssetManagerOptions.Create(maxReadyEntries: capacity));
+            using var prepared = Prepare(runtime, text);
+            var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(0, new WorldXY(0, 0)));
+            return (ensures.ToArray(), result.Candidates.Count);
+        }
+
+        var excluded = await RunAsync(threeRanges, capacity: 2);
+        Assert.Empty(excluded.Ensures);
+        Assert.Equal(0, excluded.Candidates);
+
+        var admitted = await RunAsync(threeRanges, capacity: 3);
+        Assert.Equal(3, admitted.Ensures.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(3, admitted.Ensures.Length);
+        Assert.Equal(1, admitted.Candidates);
+
+        var duplicate = await RunAsync("AA", capacity: 1);
+        Assert.Equal(new[] { "0-255" }, duplicate.Ensures.Distinct(StringComparer.Ordinal));
+        Assert.Equal(1, duplicate.Candidates);
+    }
+
+    [Fact]
+    public async Task A2_OversizeBundleIsExcludedWithoutEnsureAndDiagnosticIsBounded()
+    {
+        var text = string.Concat(Enumerable.Range(0, 65)
+            .Select(index => char.ConvertFromUtf32(65 + (index * 256))));
+        var ensures = new List<string>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                lock (ensures) ensures.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        try
+        {
+            await using var runtime = CreateRuntimeWithHooks(
+                StyleJson(text, ""),
+                hooks,
+                GlyphAssetManagerOptions.Create(maxReadyEntries: 64),
+                sink);
+            using var prepared = Prepare(runtime, text);
+            var viewport = Viewport(14, new WorldXY(0, 0));
+            var frame = HostingFrameId.Create(2, 1, 1, viewport);
+            using var presentation = collector.BeginPresentation(frame);
+            var planner = new PointLabelCandidatePlanner(runtime);
+            var item = new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0));
+
+            var first = planner.PrepareFrame([item], viewport, frame);
+            var second = planner.PrepareFrame([item], viewport, frame);
+
+            Assert.Empty(first.Candidates);
+            Assert.Empty(second.Candidates);
+            Assert.Empty(ensures);
+            presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+            var capacityEvents = collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .Where(static @event =>
+                    @event.Reason == LabelDiagnosticReason.TextWorkingSetCapacityExcluded)
+                .ToArray();
+            Assert.Single(capacityEvents);
+            Assert.Equal(LabelDiagnosticStage.D5bFrameAsset, capacityEvents[0].Stage);
+            Assert.Equal(LabelRole.Text, capacityEvents[0].Label?.Role);
+            Assert.DoesNotContain(
+                collector.GetSnapshot().SelectMany(static snapshot => snapshot.Events),
+                static @event => @event.Reason == LabelDiagnosticReason.MissingGlyph);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task A7_CapacityExclusionFollowsPreparedLabelLifecycleWithoutFifoReadd()
+    {
+        var ensures = 0;
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) =>
+            {
+                Interlocked.Increment(ref ensures);
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        try
+        {
+            await using var runtime = CreateRuntimeWithHooks(
+                StyleJson("{name}", ""),
+                hooks,
+                GlyphAssetManagerOptions.Create(maxReadyEntries: 1),
+                sink);
+            using var prepared = PrepareMany(runtime, 258, new TileContentRevision(1));
+            var planner = new PointLabelCandidatePlanner(runtime);
+            var viewport = Viewport(0, new WorldXY(0, 0));
+
+            RunHostedFrame(planner, prepared, collector, viewport, 20);
+            var first = CapacityEvents(collector);
+            Assert.Equal(257, first.Length);
+            Assert.Equal(257, first.Select(static @event => @event.Label?.Prepared).Distinct().Count());
+            Assert.Equal(1, ensures);
+
+            RunHostedFrame(planner, prepared, collector, viewport, 21);
+            var second = CapacityEvents(collector);
+            Assert.Equal(first.Length, second.Length);
+            Assert.All(second.GroupBy(static @event => @event.Label?.Prepared), group => Assert.Single(group));
+
+            prepared.Dispose();
+            using var replacement = PrepareMany(runtime, 258, new TileContentRevision(2));
+            RunHostedFrame(planner, replacement, collector, viewport, 22);
+            var third = CapacityEvents(collector);
+            Assert.Equal(514, third.Length);
+            Assert.Equal(2, third
+                .Select(static @event => @event.Label!.Value.Prepared.ContentRevision)
+                .Distinct()
+                .Count());
+            Assert.All(third.GroupBy(static @event => @event.Label!.Value.Prepared), group => Assert.Single(group));
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+
+        static LabelPathDiagnosticEvent[] CapacityEvents(LabelPathDiagnosticCollector collector) =>
+            collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .Where(static @event => @event.Reason == LabelDiagnosticReason.TextWorkingSetCapacityExcluded)
+                .ToArray();
+    }
+
+    [Fact]
+    public async Task A2_ConfiguredCapacityAndCollisionPriorityAreStableAcrossInputOrder()
+    {
+        var ensures = new List<string>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                lock (ensures) ensures.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            StyleJson("{name}", "", extraLayout: "\"symbol-z-order\":\"source\""),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var first = Prepare(
+            runtime,
+            "{name}",
+            new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("A") },
+            tile: new TileId(1, 0, 0));
+        using var second = Prepare(
+            runtime,
+            "{name}",
+            new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("Ā") },
+            tile: new TileId(1, 1, 0));
+        Assert.True(second.TrySetRetryRequired(0));
+        var firstItem = new VisiblePreparedSymbolTile(first, new TilePlacement(first.Tile, 0));
+        var secondItem = new VisiblePreparedSymbolTile(second, new TilePlacement(second.Tile, 0));
+        var planner = new PointLabelCandidatePlanner(runtime);
+
+        var reverse = planner.PrepareFrame(
+            [secondItem, firstItem],
+            Viewport(0, new WorldXY(0, 0)));
+        var forward = planner.PrepareFrame(
+            [firstItem, secondItem],
+            Viewport(0, new WorldXY(0, 0)));
+
+        Assert.Equal(new[] { "0-255" }, ensures.Distinct(StringComparer.Ordinal));
+        Assert.Single(reverse.Candidates);
+        Assert.Single(forward.Candidates);
+        Assert.Equal("A", reverse.Candidates[0].Layout.Text);
+        Assert.Equal("A", forward.Candidates[0].Layout.Text);
+        Assert.True(second.IsRetryRequired(0));
+    }
+
+    [Fact]
+    public async Task A2_MultiBundleSelectionConvergesWithoutRefetchingTheExcludedBundle()
+    {
+        var calls = new List<string>();
+        var tracked = new HashSet<string>(StringComparer.Ordinal);
+        var ensureInvocations = 0;
+        static GlyphRecord Glyph(int codePoint) => new(
+            (uint)codePoint,
+            ReadOnlyMemory<byte>.Empty,
+            8,
+            12,
+            8,
+            12,
+            0,
+            10,
+            8);
+
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                ensureInvocations++;
+                var range = GlyphAssetManager.GenerateRange(codePoint);
+                if (!tracked.Add(range)) return GlyphEnsureResult.AlreadyTracked;
+                calls.Add(range);
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => tracked.Contains(GlyphAssetManager.GenerateRange(codePoint))
+                ? Glyph(codePoint)
+                : null,
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            LayeredStyle(("lower", "A"), ("higher", "Ā")),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var prepared = Prepare(runtime, "ignored");
+        var item = new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0));
+        var planner = new PointLabelCandidatePlanner(runtime);
+
+        var first = planner.PrepareFrame([item], Viewport(0, new WorldXY(0, 0)));
+        var firstCalls = calls.ToArray();
+        var firstInvocations = ensureInvocations;
+        var second = planner.PrepareFrame([item], Viewport(0, new WorldXY(0, 0)));
+
+        Assert.Equal(new[] { "256-511" }, firstCalls);
+        Assert.Equal(firstCalls, calls);
+        Assert.Equal(1, firstInvocations);
+        Assert.Equal(2, ensureInvocations);
+        Assert.Equal(new[] { "higher:Ā" }, first.Candidates.Select(candidate =>
+            candidate.Layout.LabelIdentity.StyleLayerId + ":" + candidate.Layout.Text));
+        Assert.Equal(
+            first.Candidates.Select(candidate => candidate.Candidate.GroupId),
+            second.Candidates.Select(candidate => candidate.Candidate.GroupId));
+    }
+
+    [Theory]
+    [InlineData(false, false, true, true, "Source")]
+    [InlineData(true, false, true, true, "ViewportY")]
+    [InlineData(false, true, true, true, "ViewportY")]
+    [InlineData(false, false, false, true, "ViewportY")]
+    public async Task A4_AutoFlagsSwitchWorkingSetInTheSameDirectionAsCollisionOrder(
+        bool textAllowOverlap,
+        bool iconAllowOverlap,
+        bool textIgnorePlacement,
+        bool iconIgnorePlacement,
+        string expectedOrderMode)
+    {
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        var style = StyleJson(
+            "{name}",
+            "",
+            extraLayout: string.Join(',',
+                $"\"symbol-z-order\":\"auto\"",
+                $"\"text-allow-overlap\":{textAllowOverlap.ToString().ToLowerInvariant()}",
+                $"\"icon-allow-overlap\":{iconAllowOverlap.ToString().ToLowerInvariant()}",
+                $"\"text-ignore-placement\":{textIgnorePlacement.ToString().ToLowerInvariant()}",
+                $"\"icon-ignore-placement\":{iconIgnorePlacement.ToString().ToLowerInvariant()}"));
+        await using var runtime = CreateRuntimeWithHooks(
+            style,
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var source = Prepare(
+            runtime,
+            "ignored",
+            properties: new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("A") },
+            tile: new TileId(1, 0, 0),
+            anchor: new TileLocalPoint(2048, 2048));
+        using var viewport = Prepare(
+            runtime,
+            "ignored",
+            properties: new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("Ā") },
+            tile: new TileId(1, 1, 0),
+            anchor: new TileLocalPoint(2048, 3072));
+
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [
+                new VisiblePreparedSymbolTile(source, new TilePlacement(source.Tile, 0)),
+                new VisiblePreparedSymbolTile(viewport, new TilePlacement(viewport.Tile, 0)),
+            ],
+            Viewport(0, new WorldXY(0, 0)));
+        var winner = Assert.Single(result.Candidates);
+        Assert.Equal(Enum.Parse<PointLabelOrderMode>(expectedOrderMode), winner.Layout.OrderMode);
+        if (expectedOrderMode == nameof(PointLabelOrderMode.Source))
+        {
+            Assert.Equal("A", winner.Layout.Text);
+        }
+        else
+        {
+            Assert.Equal("Ā", winner.Layout.Text);
+        }
+    }
+
+    [Fact]
+    public async Task A4_StablePriorityCapturesAllCanonicalIdentityTieFields()
+    {
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            StyleJson("A", "", extraLayout: "\"symbol-z-order\":\"source\"").Replace(
+                "\"src\"",
+                "\"source-ordinal\"",
+                StringComparison.Ordinal),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var prepared = Prepare(
+            runtime,
+            "A",
+            tile: new TileId(2, 1, 2),
+            anchor: new TileLocalPoint(2048, 2048),
+            sourceId: "source-ordinal");
+        var placement = new TilePlacement(prepared.Tile, -1);
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, placement)],
+            Viewport(0, new WorldXY(0, 0))).Candidates);
+        var stable = candidate.Candidate.StableGroupOrderKey;
+        Assert.Equal(new StableSourceLayerIdentity("source-ordinal", "label"), stable.SourceLayerIdentity);
+        Assert.Equal(new TileId(2, 1, 2), stable.TilePlacement.Tile);
+        Assert.Equal(-1, stable.TilePlacement.Wrap);
+        Assert.Equal(0, stable.FeatureStableOrdinal);
+        Assert.Equal(0, stable.LabelInstanceOrdinal);
+        Assert.Equal(prepared.Tile, candidate.Layout.LabelIdentity.Tile);
+        Assert.Equal("label", candidate.Layout.LabelIdentity.StyleLayerId);
+        Assert.Equal(0, candidate.Layout.LabelIdentity.DocumentLayerIndex);
+        Assert.Equal(PointLabelOrderMode.Source, candidate.Layout.OrderMode);
+        Assert.Null(candidate.Candidate.SortKey);
+    }
+
+    [Fact]
+    public void A4_CandidatePriorityUsesLayerThenFiniteSortAndNumericAscendingOrder()
+    {
+        static FrameLabelCandidate Candidate(
+            string groupId,
+            int layer,
+            double? sortKey,
+            string styleLayerId,
+            long featureOrdinal)
+        {
+            var stable = new StableGroupOrderKey(
+                "source",
+                styleLayerId,
+                new TilePlacement(new TileId(3, 2, 3), 0),
+                featureOrdinal,
+                0);
+            return new FrameLabelCandidate(
+                groupId,
+                0,
+                LabelRole.Text,
+                new WorldXY(featureOrdinal, 0),
+                new ScreenPoint(featureOrdinal, 0),
+                new CollisionBounds(featureOrdinal, 0, featureOrdinal + 1, 1),
+                sortKey,
+                layer,
+                stable,
+                Optional: false,
+                AllowOverlap: true,
+                IgnorePlacement: true);
+        }
+
+        var candidates = new[]
+        {
+            Candidate("null-sort", layer: 0, sortKey: null, styleLayerId: "null", featureOrdinal: 3),
+            Candidate("numeric-high", layer: 0, sortKey: 2, styleLayerId: "numeric-high", featureOrdinal: 2),
+            Candidate("numeric-low", layer: 0, sortKey: 1, styleLayerId: "numeric-low", featureOrdinal: 1),
+            Candidate("higher-layer", layer: 1, sortKey: 99, styleLayerId: "higher", featureOrdinal: 0),
+        };
+
+        var resolved = LabelCandidateResolver.Resolve(candidates, new LabelCollisionIndex());
+        Assert.Equal(
+            new[] { "higher-layer", "numeric-low", "numeric-high", "null-sort" },
+            resolved.Select(static placement => placement.Candidate.GroupId));
+        Assert.Equal(
+            new double?[] { 99, 1, 2, null },
+            resolved.Select(static placement => placement.Candidate.SortKey));
+    }
+
+    [Fact]
+    public async Task A4_WorkingSetUsesFiniteSortKeyBeforeNullWithinOneLayerAndIgnoresInputPermutation()
+    {
+        var ensured = new List<string>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                ensured.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            WorkingSetComparatorStyle(),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var seed = Prepare(runtime, "A");
+        var layers = runtime.Style.Layers
+            .Where(static layer => layer.Type == StyleLayerType.Symbol)
+            .ToArray();
+        Assert.Equal(3, layers.Length);
+
+        using var low = ManualWorkingSetTile(
+            seed.OwnerToken!,
+            layers[0],
+            new TileId(2, 0, 0),
+            "A",
+            65,
+            "same");
+        using var high = ManualWorkingSetTile(
+            seed.OwnerToken!,
+            layers[1],
+            new TileId(2, 1, 0),
+            "Ā",
+            0x100,
+            "same");
+        using var nullSort = ManualWorkingSetTile(
+            seed.OwnerToken!,
+            layers[2],
+            new TileId(2, 2, 0),
+            "א",
+            0x5D0,
+            "same");
+        var lowItem = new VisiblePreparedSymbolTile(low, new TilePlacement(low.Tile, 0));
+        var highItem = new VisiblePreparedSymbolTile(high, new TilePlacement(high.Tile, 0));
+        var nullItem = new VisiblePreparedSymbolTile(nullSort, new TilePlacement(nullSort.Tile, 0));
+        var planner = new PointLabelCandidatePlanner(runtime);
+
+        var first = planner.PrepareFrame(
+            [nullItem, highItem, lowItem],
+            Viewport(0, new WorldXY(0, 0)));
+        var firstSelected = first.Candidates
+            .Select(static candidate => candidate.Layout.Text)
+            .ToArray();
+        var firstEnsured = ensured.ToArray();
+
+        ensured.Clear();
+        var second = planner.PrepareFrame(
+            [highItem, lowItem, nullItem],
+            Viewport(0, new WorldXY(0, 0)));
+        var secondSelected = second.Candidates
+            .Select(static candidate => candidate.Layout.Text)
+            .ToArray();
+
+        Assert.Equal(new[] { "A" }, firstSelected);
+        Assert.Equal(firstSelected, secondSelected);
+        Assert.Equal(new[] { "0-255" }, firstEnsured);
+        Assert.Equal(firstEnsured, ensured);
+        Assert.Equal("same", Assert.Single(first.Candidates).Layout.LabelIdentity.StyleLayerId);
+        Assert.Equal(0, Assert.Single(first.Candidates).Layout.LabelIdentity.DocumentLayerIndex);
+    }
+
+    [Theory]
+    [InlineData("SourceId")]
+    [InlineData("StyleLayerId")]
+    [InlineData("FeatureStableOrdinal")]
+    [InlineData("LabelInstanceOrdinal")]
+    [InlineData("GroupId")]
+    public async Task A4_WorkingSetSelectionUsesEveryStableTieBreakField(
+        string tieBreakField)
+    {
+        var ensured = new List<string>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                lock (ensured) ensured.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            StyleJson("A", ""),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var seed = Prepare(runtime, "A");
+        var layer = Assert.Single(runtime.Style.Layers, static candidate => candidate.Type == StyleLayerType.Symbol);
+        var (low, high) = tieBreakField switch
+        {
+            "SourceId" =>
+                (ManualWorkingSetTile(seed.OwnerToken!, layer, new TileId(3, 2, 1), "A", 65, "same", sourceId: "a"),
+                 ManualWorkingSetTile(seed.OwnerToken!, layer, new TileId(3, 2, 1), "Ā", 0x100, "same", sourceId: "b")),
+            "StyleLayerId" =>
+                (ManualWorkingSetTile(seed.OwnerToken!, layer, new TileId(3, 2, 1), "A", 65, "a"),
+                 ManualWorkingSetTile(seed.OwnerToken!, layer, new TileId(3, 2, 1), "Ā", 0x100, "b")),
+            "FeatureStableOrdinal" =>
+                (ManualWorkingSetTile(seed.OwnerToken!, layer, new TileId(3, 2, 1), "A", 65, "same", featureStableOrdinal: 0),
+                 ManualWorkingSetTile(seed.OwnerToken!, layer, new TileId(3, 2, 1), "Ā", 0x100, "same", featureStableOrdinal: 1)),
+            "LabelInstanceOrdinal" =>
+                (ManualWorkingSetTile(seed.OwnerToken!, layer, new TileId(3, 2, 1), "A", 65, "same", labelInstanceOrdinal: 0),
+                 ManualWorkingSetTile(seed.OwnerToken!, layer, new TileId(3, 2, 1), "Ā", 0x100, "same", labelInstanceOrdinal: 1)),
+            "GroupId" =>
+                (ManualWorkingSetTile(
+                    seed.OwnerToken!, layer, new TileId(3, 2, 1), "A", 65, "same",
+                    sourceLayer: "a", styleRevision: 1, contentRevision: new TileContentRevision(1)),
+                 ManualWorkingSetTile(
+                    seed.OwnerToken!, layer, new TileId(3, 2, 1), "Ā", 0x100, "same",
+                    sourceLayer: "b", styleRevision: 2, contentRevision: new TileContentRevision(2))),
+            _ => throw new ArgumentOutOfRangeException(nameof(tieBreakField), tieBreakField, "Unknown tie-break field."),
+        };
+        using (low)
+        using (high)
+        {
+            var lowItem = new VisiblePreparedSymbolTile(low, new TilePlacement(low.Tile, 0));
+            var highItem = new VisiblePreparedSymbolTile(high, new TilePlacement(high.Tile, 0));
+            var planner = new PointLabelCandidatePlanner(runtime);
+            var first = planner.PrepareFrame(
+                [highItem, lowItem],
+                Viewport(0, new WorldXY(0, 0)));
+            Assert.Equal("A", Assert.Single(first.Candidates).Layout.Text);
+            Assert.Equal(new[] { "0-255" }, ensured.Distinct(StringComparer.Ordinal));
+
+            ensured.Clear();
+            var second = planner.PrepareFrame(
+                [lowItem, highItem],
+                Viewport(0, new WorldXY(0, 0)));
+            Assert.Equal("A", Assert.Single(second.Candidates).Layout.Text);
+            Assert.Equal(new[] { "0-255" }, ensured.Distinct(StringComparer.Ordinal));
+        }
+    }
+
+    [Theory]
+    [InlineData("z")]
+    [InlineData("x")]
+    [InlineData("y")]
+    public async Task A4_StablePriorityUsesCanonicalTileCoordinatesBeforeInputOrder(string coordinate)
+    {
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            StyleJson("{name}", "", extraLayout: "\"symbol-z-order\":\"source\""),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        var firstTile = coordinate switch
+        {
+            "z" => new TileId(1, 0, 0),
+            "x" => new TileId(2, 0, 0),
+            _ => new TileId(2, 1, 0),
+        };
+        var secondTile = coordinate switch
+        {
+            "z" => new TileId(2, 0, 0),
+            "x" => new TileId(2, 1, 0),
+            _ => new TileId(2, 1, 1),
+        };
+        using var first = Prepare(
+            runtime,
+            "ignored",
+            properties: new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("A") },
+            tile: firstTile);
+        using var second = Prepare(
+            runtime,
+            "ignored",
+            properties: new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("Ā") },
+            tile: secondTile);
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [
+                new VisiblePreparedSymbolTile(second, new TilePlacement(second.Tile, 0)),
+                new VisiblePreparedSymbolTile(first, new TilePlacement(first.Tile, 0)),
+            ],
+            Viewport(0, new WorldXY(0, 0)));
+        Assert.Equal("A", Assert.Single(result.Candidates).Layout.Text);
+    }
+
+    [Fact]
+    public async Task A4_StablePriorityUsesWrapAndExposesFeatureAndLabelOrdinals()
+    {
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            StyleJson("{name}", ""),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var wrappedFirst = Prepare(
+            runtime,
+            "ignored",
+            properties: new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("A") },
+            tile: new TileId(1, 0, 0),
+            contentRevision: new TileContentRevision(1));
+        using var wrappedSecond = Prepare(
+            runtime,
+            "ignored",
+            properties: new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("Ā") },
+            tile: new TileId(1, 0, 0),
+            contentRevision: new TileContentRevision(2));
+        var wrapped = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [
+                new VisiblePreparedSymbolTile(wrappedSecond, new TilePlacement(wrappedSecond.Tile, 0)),
+                new VisiblePreparedSymbolTile(wrappedFirst, new TilePlacement(wrappedFirst.Tile, -1)),
+            ],
+            Viewport(0, new WorldXY(0, 0)));
+        Assert.Equal("A", Assert.Single(wrapped.Candidates).Layout.Text);
+        Assert.Equal(-1, wrapped.Candidates[0].Candidate.StableGroupOrderKey.TilePlacement.Wrap);
+
+        await runtime.DisposeAsync();
+        await using var ordinalRuntime = CreateRuntime("A");
+        using var ordinalPrepared = PreparePoints(
+            ordinalRuntime,
+            new TileLocalPoint(1024, 1024),
+            new TileLocalPoint(2048, 2048));
+        var ordinalCandidates = new PointLabelCandidatePlanner(ordinalRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(ordinalPrepared, new TilePlacement(ordinalPrepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0))).Candidates;
+        Assert.Equal(new long[] { 0, 1 }, ordinalCandidates
+            .Select(static candidate => candidate.Candidate.StableGroupOrderKey.FeatureStableOrdinal)
+            .ToArray());
+        Assert.Equal(new[] { 0, 0 }, ordinalCandidates
+            .Select(static candidate => candidate.Candidate.StableGroupOrderKey.LabelInstanceOrdinal)
+            .ToArray());
+        Assert.All(ordinalCandidates, candidate =>
+            Assert.Equal(candidate.Candidate.GroupId, candidate.Layout.GroupId));
+    }
+
+    [Fact]
+    public async Task A3_PointTransitVerticalSliceKeepsSourceFlagsAndRecoversForFilterOrSharedGlyphs()
+    {
+        static SymbolPreparationRuntimeTestHooks Hooks(List<string> ensured) => new()
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                ensured.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+
+        var ensured = new List<string>();
+        var overCapacityStyle = LayeredStyle(("base", "A"), ("transit", "Ā"))
+            .Replace(
+                "\"icon-image\":\"\"",
+                "\"icon-image\":\"\",\"symbol-z-order\":\"source\",\"text-allow-overlap\":true",
+                StringComparison.Ordinal);
+        await using var overCapacityRuntime = CreateRuntimeWithHooks(
+            overCapacityStyle,
+            Hooks(ensured),
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var overCapacityPrepared = Prepare(overCapacityRuntime, "ignored");
+        var overCapacity = new PointLabelCandidatePlanner(overCapacityRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(overCapacityPrepared, new TilePlacement(overCapacityPrepared.Tile, 0))],
+            Viewport(14, new WorldXY(0, 0)));
+        var transit = Assert.Single(overCapacity.Candidates);
+        Assert.Equal("transit", transit.Layout.LabelIdentity.StyleLayerId);
+        Assert.Equal("src", transit.Layout.LabelIdentity.SourceId);
+        Assert.Equal(PointLabelOrderMode.Source, transit.Layout.OrderMode);
+        Assert.Equal(new[] { "256-511" }, ensured.Distinct(StringComparer.Ordinal));
+
+        ensured.Clear();
+        var filterStyle = overCapacityStyle.Replace(
+            "\"id\":\"transit\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"id\":\"transit\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",\"filter\":[\"==\",\"kind\",\"not-transit\"],",
+            StringComparison.Ordinal);
+        await using var filterRuntime = CreateRuntimeWithHooks(
+            filterStyle,
+            Hooks(ensured),
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var filterPrepared = Prepare(filterRuntime, "ignored");
+        var filtered = new PointLabelCandidatePlanner(filterRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(filterPrepared, new TilePlacement(filterPrepared.Tile, 0))],
+            Viewport(14, new WorldXY(0, 0)));
+        var baseCandidate = Assert.Single(filtered.Candidates);
+        Assert.Equal("base", baseCandidate.Layout.LabelIdentity.StyleLayerId);
+        Assert.Equal("A", baseCandidate.Layout.Text);
+        Assert.Equal(new[] { "0-255" }, ensured.Distinct(StringComparer.Ordinal));
+
+        var reducedEnsures = new List<string>();
+        await using var reducedRuntime = CreateRuntimeWithHooks(
+            LayeredStyle(("base", "A"), ("transit", "A")).Replace(
+                "\"icon-image\":\"\"",
+                "\"icon-image\":\"\",\"symbol-z-order\":\"source\",\"text-allow-overlap\":true",
+                StringComparison.Ordinal),
+            Hooks(reducedEnsures),
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var reducedPrepared = Prepare(reducedRuntime, "ignored");
+        var reduced = new PointLabelCandidatePlanner(reducedRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(reducedPrepared, new TilePlacement(reducedPrepared.Tile, 0))],
+            Viewport(14, new WorldXY(0, 0)));
+        Assert.Equal(2, reduced.Candidates.Count);
+        Assert.Equal(new[] { "0-255" }, reducedEnsures.Distinct(StringComparer.Ordinal));
+        Assert.All(reduced.Candidates, candidate =>
+        {
+            Assert.Equal("src", candidate.Layout.LabelIdentity.SourceId);
+            Assert.Equal(PointLabelOrderMode.Source, candidate.Layout.OrderMode);
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionManagerPlannerRetainsCompletedPresentationAndConvergesAcrossViews()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        var resolver = new GatedGlyphResolver();
+        try
+        {
+            var context = StyleDocumentContext.Load(
+                Encoding.UTF8.GetBytes(TransitionStyle()),
+                new StyleBaseLocation("base"));
+            await using var runtime = new SymbolPreparationRuntime(
+                context,
+                resolver,
+                GlyphBitmapLayout.Create(0, 0),
+                static () => { },
+                sink: sink,
+                options: GlyphAssetManagerOptions.Create(
+                     maxPendingFlights: 2,
+                     maxReadyEntries: 6,
+                     maxFailureStates: 4,
+                    maxSuppressedKeys: 8));
+            using var prepared = PrepareTransitionTile(runtime);
+            var planner = new PointLabelCandidatePlanner(runtime);
+            var lowView = Viewport(0, new WorldXY(0, 0));
+            var highView = Viewport(10, new WorldXY(0, 0));
+
+            var initial = planner.PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                lowView);
+            Assert.Empty(initial.Candidates);
+            await WaitUntilAsync(() => resolver.RequestedRanges.Count == 2);
+            Assert.Equal(
+                new[] { "0-255", "256-511" },
+                resolver.RequestedRanges.Take(2)
+                    .OrderBy(static range => range, StringComparer.Ordinal)
+                    .ToArray());
+
+            resolver.Complete("256-511");
+            await WaitUntilAsync(() => runtime.TryGetGlyph(prepared, ["A"], 0x100, out _));
+            var frameA = RunHostedFrame(planner, prepared, collector, lowView, 1);
+            var baselineGroups = frameA.Candidates
+                .Select(static candidate => candidate.Candidate.GroupId)
+                .ToArray();
+            Assert.Equal(new[] { 1 }, new[] { baselineGroups.Length });
+            Assert.Contains("Ā", frameA.Candidates.Select(static candidate => candidate.Layout.Text));
+            var baselineBundle = Assert.Single(collector.GetExport().PresentationFrameBundles);
+            Assert.Contains(
+                baselineBundle.PresentationSnapshot.Events,
+                @event => @event.Reason == LabelDiagnosticReason.CandidateBuilt
+                    && @event.Label is { Role: LabelRole.Text });
+
+            // The view changes while the remaining old flight and its queued
+            // demand are still unresolved.  The new layer has no ready glyph,
+            // but the collector must retain the completed view-A presentation.
+            var transition = RunHostedFrame(planner, prepared, collector, highView, 2);
+            Assert.Empty(transition.Candidates);
+            var transitionExport = collector.GetExport();
+            Assert.Contains(
+                transitionExport.PresentationFrameBundles,
+                bundle => bundle.HostingFrame.Generation == 1
+                    && bundle.PresentationSnapshot.Events.Any(
+                        @event => @event.Reason == LabelDiagnosticReason.CandidateBuilt));
+
+            resolver.Complete("0-255");
+            await WaitUntilAsync(() => resolver.RequestedRanges.Contains("768-1023", StringComparer.Ordinal));
+            resolver.Complete("512-767");
+            await WaitUntilAsync(() => resolver.RequestedRanges.Contains("1024-1279", StringComparer.Ordinal));
+            resolver.Complete("1024-1279");
+            await WaitUntilAsync(() => resolver.RequestedRanges.Contains("1280-1535", StringComparer.Ordinal));
+            resolver.Complete("768-1023");
+            resolver.Complete("1280-1535");
+            await WaitUntilAsync(() =>
+                runtime.TryGetGlyph(prepared, ["A"], 0x300, out _)
+                && runtime.TryGetGlyph(prepared, ["A"], 0x400, out _)
+                && runtime.TryGetGlyph(prepared, ["A"], 0x500, out _));
+
+            var lowSettled = planner.PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                lowView);
+            var lowStableGroups = lowSettled.Candidates
+                .Select(static candidate => candidate.Candidate.GroupId)
+                .OrderBy(static value => value, StringComparer.Ordinal)
+                .ToArray();
+            Assert.Equal(3, lowStableGroups.Length);
+
+            var final = RunHostedFrame(planner, prepared, collector, highView, 3);
+            var finalGroups = final.Candidates
+                .Select(static candidate => candidate.Candidate.GroupId)
+                .OrderBy(static value => value, StringComparer.Ordinal)
+                .ToArray();
+            Assert.Equal(
+                new[]
+                {
+                    char.ConvertFromUtf32(0x300),
+                    char.ConvertFromUtf32(0x400),
+                    char.ConvertFromUtf32(0x500),
+                },
+                final.Candidates.Select(static candidate => candidate.Layout.Text)
+                    .OrderBy(static value => value, StringComparer.Ordinal));
+            Assert.Equal(6, resolver.RequestedRanges.Count);
+
+            var settled = planner.PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                highView);
+            Assert.Equal(finalGroups, settled.Candidates
+                .Select(static candidate => candidate.Candidate.GroupId)
+                .OrderBy(static value => value, StringComparer.Ordinal));
+            Assert.Equal(6, resolver.RequestedRanges.Count);
+
+            // A small drag changes screen coordinates but not the stable
+            // identity set, and therefore must not refetch or replace labels.
+            var dragged = planner.PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(10, new WorldXY(0.25, 0.25)));
+            Assert.Equal(finalGroups, dragged.Candidates
+                .Select(static candidate => candidate.Candidate.GroupId)
+                .OrderBy(static value => value, StringComparer.Ordinal));
+            Assert.Equal(6, resolver.RequestedRanges.Count);
+
+            // Switching the visible layer and returning to the original zoom
+            // reproduces the original stable group set.
+            var returned = planner.PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                lowView);
+            Assert.Equal(
+                lowStableGroups,
+                returned.Candidates
+                    .Select(static candidate => candidate.Candidate.GroupId)
+                    .OrderBy(static value => value, StringComparer.Ordinal));
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task A6_ProductionManagerPlannerConvergesWithTwoReadyAndPendingSlots()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        var resolver = new GatedGlyphResolver();
+        try
+        {
+            var context = StyleDocumentContext.Load(
+                Encoding.UTF8.GetBytes(CapacityTwoStyle()),
+                new StyleBaseLocation("base"));
+            await using var runtime = new SymbolPreparationRuntime(
+                context,
+                resolver,
+                GlyphBitmapLayout.Create(0, 0),
+                static () => { },
+                sink: sink,
+                options: GlyphAssetManagerOptions.Create(
+                    maxPendingFlights: 2,
+                    maxReadyEntries: 2,
+                    maxFailureStates: 4,
+                    maxSuppressedKeys: 4));
+            using var prepared = Prepare(runtime, "ignored", tile: new TileId(4, 0, 0));
+            var item = new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0));
+            var planner = new PointLabelCandidatePlanner(runtime);
+            var seedView = Viewport(0, new WorldXY(0, 0));
+            var viewA = Viewport(1, new WorldXY(0, 0));
+            var viewB = Viewport(2, new WorldXY(0, 0));
+            var viewC = Viewport(3, new WorldXY(0, 0));
+
+            // Warm a completed presentation with one seed range.  The seed is
+            // deliberately different from A/B/C so A can occupy both Pending
+            // slots while the last completed presentation remains available.
+            var seed = RunHostedFrame(planner, prepared, collector, seedView, 1);
+            Assert.Empty(seed.Candidates);
+            await WaitUntilAsync(() => resolver.RequestedRanges.Contains("512-767", StringComparer.Ordinal));
+            resolver.Complete("512-767");
+            await WaitUntilAsync(() => runtime.TryGetGlyph(prepared, ["A"], 0x200, out _));
+            var completedSeed = RunHostedFrame(planner, prepared, collector, seedView, 2);
+            Assert.Single(completedSeed.Candidates);
+            var seedGroup = Assert.Single(completedSeed.Candidates).Candidate.GroupId;
+
+            // View A starts two flights (0-255 and 256-511).  Neither is
+            // completed before B/C are requested, so both Pending slots stay
+            // occupied and B then C enter the manager FIFO suppression queue.
+            var aPending = RunHostedFrame(planner, prepared, collector, viewA, 3);
+            Assert.Empty(aPending.Candidates);
+            await WaitUntilAsync(() => resolver.RequestedRanges.Contains("0-255", StringComparer.Ordinal)
+                && resolver.RequestedRanges.Contains("256-511", StringComparer.Ordinal));
+
+            var bSuppressed = RunHostedFrame(planner, prepared, collector, viewB, 4);
+            var cSuppressed = RunHostedFrame(planner, prepared, collector, viewC, 5);
+            Assert.Empty(bSuppressed.Candidates);
+            Assert.Empty(cSuppressed.Candidates);
+            var pendingEvents = collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .Where(static @event => @event.Stage == LabelDiagnosticStage.D5aAssetState
+                    && @event.Reason == LabelDiagnosticReason.Pending)
+                .ToArray();
+            Assert.Contains(pendingEvents, @event => @event.AssetRequest?.EndsWith("/768-1023", StringComparison.Ordinal) == true);
+            Assert.Contains(pendingEvents, @event => @event.AssetRequest?.EndsWith("/1024-1279", StringComparison.Ordinal) == true);
+            Assert.Contains(pendingEvents, @event => @event.AssetRequest?.EndsWith("/1280-1535", StringComparison.Ordinal) == true);
+            Assert.Contains(pendingEvents, @event => @event.AssetRequest?.EndsWith("/1536-1791", StringComparison.Ordinal) == true);
+            Assert.DoesNotContain(resolver.RequestedRanges, range =>
+                range is "768-1023" or "1024-1279" or "1280-1535" or "1536-1791");
+
+            // Release A in reverse order.  Each completion drains one stale
+            // FIFO entry, evicting older Ready identities as required by the
+            // two-entry bound.  B is released in reverse order as well, then
+            // C is released in reverse order after it reaches the queue.
+            resolver.Complete("256-511");
+            resolver.Complete("0-255");
+            await WaitUntilAsync(() => resolver.RequestedRanges.Contains("768-1023", StringComparer.Ordinal));
+            await WaitUntilAsync(() => resolver.RequestedRanges.Contains("1024-1279", StringComparer.Ordinal));
+            resolver.Complete("1024-1279");
+            resolver.Complete("768-1023");
+            await WaitUntilAsync(() => resolver.RequestedRanges.Contains("1280-1535", StringComparer.Ordinal));
+            await WaitUntilAsync(() => resolver.RequestedRanges.Contains("1536-1791", StringComparer.Ordinal));
+            resolver.Complete("1536-1791");
+            resolver.Complete("1280-1535");
+            await WaitUntilAsync(() => runtime.TryGetGlyph(prepared, ["A"], 0x500, out _)
+                && runtime.TryGetGlyph(prepared, ["A"], 0x600, out _));
+
+            var final = RunHostedFrame(planner, prepared, collector, viewC, 6);
+            var finalGroups = final.Candidates
+                .Select(static candidate => candidate.Candidate.GroupId)
+                .ToArray();
+            Assert.Single(finalGroups);
+            Assert.Equal(
+                string.Concat(char.ConvertFromUtf32(0x500), char.ConvertFromUtf32(0x600)),
+                Assert.Single(final.Candidates).Layout.Text);
+            Assert.Equal(2, Assert.Single(final.Candidates).Layout.Glyphs.Count);
+            Assert.False(runtime.TryGetGlyph(prepared, ["A"], 65, out _));
+            Assert.False(runtime.TryGetGlyph(prepared, ["A"], 0x100, out _));
+            Assert.DoesNotContain(finalGroups, group => group == seedGroup);
+
+            var callsAfterConvergence = resolver.RequestedRanges.Count;
+            var repeated = RunHostedFrame(planner, prepared, collector, viewC, 7);
+            Assert.Equal(finalGroups, repeated.Candidates
+                .Select(static candidate => candidate.Candidate.GroupId)
+                .ToArray());
+            Assert.Equal(callsAfterConvergence, resolver.RequestedRanges.Count);
+            Assert.Contains(
+                collector.GetExport().PresentationFrameBundles,
+                bundle => bundle.HostingFrame.Generation == 2
+                    && bundle.PresentationSnapshot.Events.Any(
+                        @event => @event.Reason == LabelDiagnosticReason.CandidateBuilt
+                            && @event.Label?.Role == LabelRole.Text));
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task A1_SharedIdentityAcrossBundlesIsChargedOnce()
+    {
+        var ensures = new List<string>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                ensures.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            LayeredStyle(("lower", "A"), ("higher", "A")),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var prepared = Prepare(runtime, "ignored");
+
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0)));
+
+        Assert.Equal(new[] { "0-255" }, ensures);
+        Assert.Equal(2, result.Candidates.Count);
+    }
+
+    [Fact]
+    public async Task A5_KnownFailureBundleConsumesNoCapacityAndBackfillsLowerPriorityText()
+    {
+        var ensures = new List<string>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                lock (ensures) ensures.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyphFailure = (_, codePoint) => codePoint < 256
+                ? new GlyphFailureSnapshot(
+                    AssetRequestIdentity.Create(["A"], "0-255"),
+                    new FailureInfo("known terminal failure"),
+                    StyleAssetRetryDisposition.Terminal,
+                    1,
+                    true)
+                : null,
+            TryGetGlyph = (_, codePoint) => codePoint < 256
+                ? null
+                : new GlyphRecord(
+                    (uint)codePoint,
+                    ReadOnlyMemory<byte>.Empty,
+                    8,
+                    12,
+                    8,
+                    12,
+                    0,
+                    10,
+                    8),
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            LayeredStyle(("healthy", "Ā"), ("failed", "A")),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var prepared = Prepare(runtime, "ignored");
+
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0)));
+
+        Assert.Equal(new[] { "256-511" }, ensures.Distinct(StringComparer.Ordinal));
+        var candidate = Assert.Single(result.Candidates);
+        Assert.Equal("Ā", candidate.Layout.Text);
+    }
+
+    [Theory]
+    [InlineData("Terminal", false)]
+    [InlineData("Transient", false)]
+    [InlineData("NotFound", true)]
+    public async Task A5_KnownFailureKindsSkipTextProbeAndKeepOptionalIcon(
+        string failureKind,
+        bool isNotFound)
+    {
+        var styleJson = StyleJson(
+                "{name}",
+                "marker",
+                extraLayout: "\"text-optional\":true")
+            .Replace(
+                "{\"version\":8,",
+                "{\"version\":8,\"sprite\":\"opaque-sprite\",",
+                StringComparison.Ordinal);
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(styleJson),
+            new StyleBaseLocation("base"));
+        SpriteAtlasIdentity? atlasIdentity = null;
+        var slice = new SpriteImageSlice(
+            "marker",
+            SpritePixelRatio.OneX,
+            1,
+            1,
+            1,
+            new byte[] { 255, 255, 255, 255 },
+            isSdf: false);
+        var ensured = new List<string>();
+        var glyphLookups = new List<int>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                lock (ensured) ensured.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyphFailure = (_, codePoint) => codePoint == 65
+                ? new GlyphFailureSnapshot(
+                    AssetRequestIdentity.Create(["A"], "0-255"),
+                    new FailureInfo($"known {failureKind.ToLowerInvariant()}"),
+                    failureKind == "Transient"
+                        ? StyleAssetRetryDisposition.Transient
+                        : StyleAssetRetryDisposition.Terminal,
+                    7,
+                    isNotFound)
+                : null,
+            TryGetGlyph = (_, codePoint) =>
+            {
+                lock (glyphLookups) glyphLookups.Add(codePoint);
+                return new GlyphRecord(
+                    (uint)codePoint,
+                    ReadOnlyMemory<byte>.Empty,
+                    8,
+                    12,
+                    8,
+                    12,
+                    0,
+                    10,
+                    8);
+            },
+            EnsureAtlasRequested = _ => SpriteEnsureResult.Accepted(atlasIdentity!),
+            TryGetSprite = (_, name) => name == "marker" ? slice : null,
+        };
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        try
+        {
+            await using var runtime = new SymbolPreparationRuntime(
+                context,
+                new NoopResolver(),
+                GlyphBitmapLayout.Create(0, 0),
+                static () => { },
+                sink: sink,
+                options: GlyphAssetManagerOptions.Create(maxReadyEntries: 2),
+                testHooks: hooks);
+            atlasIdentity = new SpriteAtlasIdentity(
+                new object(),
+                context.Base,
+                context.Style.Sprite!,
+                SpritePixelRatio.OneX);
+            using var failed = Prepare(
+                runtime,
+                "ignored",
+                properties: new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("AĀ") },
+                tile: new TileId(1, 0, 0));
+            using var healthy = Prepare(
+                runtime,
+                "ignored",
+                properties: new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("ā") },
+                tile: new TileId(1, 1, 0));
+            var viewport = Viewport(0, new WorldXY(0, 0));
+            var frame = HostingFrameId.Create(30, 1, 1, viewport);
+            using var presentation = collector.BeginPresentation(frame);
+            var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [
+                    new VisiblePreparedSymbolTile(failed, new TilePlacement(failed.Tile, 0)),
+                    new VisiblePreparedSymbolTile(healthy, new TilePlacement(healthy.Tile, 0)),
+                ],
+                viewport,
+                frame);
+            presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+
+            Assert.Equal(new[] { "256-511" }, ensured.Distinct(StringComparer.Ordinal));
+            Assert.DoesNotContain(65, glyphLookups);
+            Assert.Contains(result.Candidates, candidate => candidate.Layout.Text == "ā");
+            Assert.Contains(result.IconCandidates, candidate => candidate.Layout.LabelIdentity.Tile == failed.Tile);
+            Assert.True(runtime.TryGetGlyphFailure(failed.GetRequest(0), out var failure));
+            Assert.Equal(7UL, failure.FailureEpoch);
+            Assert.Equal(isNotFound, failure.IsNotFound);
+            Assert.Equal(
+                isNotFound ? StyleAssetRetryDisposition.Terminal : failureKind == "Transient"
+                    ? StyleAssetRetryDisposition.Transient
+                    : StyleAssetRetryDisposition.Terminal,
+                failure.RetryDisposition);
+            Assert.Equal($"known {failureKind.ToLowerInvariant()}", failure.Failure.Message);
+            var events = collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .ToArray();
+            // TryGetGlyphFailure is an observation-only test seam and does
+            // not represent a manager failure transition.  D5a transition
+            // ownership is covered by the production-manager tests below.
+            Assert.Contains(events, static @event =>
+                @event.Stage == LabelDiagnosticStage.D6Candidate
+                && @event.Reason == LabelDiagnosticReason.CandidateBuilt
+                && @event.Label?.Role == LabelRole.Icon);
+            Assert.DoesNotContain(events, static @event =>
+                @event.Reason is LabelDiagnosticReason.TextWorkingSetCapacityExcluded or LabelDiagnosticReason.MissingGlyph);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task A5_ProductionManagerFailureOccurrenceRetainsPayloadAndAdvancesAfterInvalidate()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        using var resolver = new ProductionFailureResolver();
+        try
+        {
+            var context = StyleDocumentContext.Load(
+                Encoding.UTF8.GetBytes(ProductionFailureStyle()),
+                new StyleBaseLocation("base"));
+            await using var runtime = new SymbolPreparationRuntime(
+                context,
+                resolver,
+                GlyphBitmapLayout.Create(0, 0),
+                static () => { },
+                sink: sink,
+                options: GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+            using var prepared = Prepare(runtime, "ignored");
+            var item = new VisiblePreparedSymbolTile(
+                prepared,
+                new TilePlacement(prepared.Tile, 0));
+            var planner = new PointLabelCandidatePlanner(runtime);
+            var zoom0 = Viewport(0, new WorldXY(0, 0));
+
+            // At zoom 0 only the failed layer is visible.  The real manager
+            // flight is held in the resolver so the first frame cannot observe
+            // a completion synchronously.
+            var initial = planner.PrepareFrame([item], zoom0);
+            Assert.Empty(initial.Candidates);
+            await resolver.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Empty(runtime.Collector.GetOccurrenceSnapshot());
+            resolver.FirstFailureGate.Set();
+            await WaitUntilAsync(() => runtime.TryGetGlyphFailure(
+                prepared.GetRequest(0),
+                out var failure)
+                && failure.FailureEpoch == 1UL);
+
+            // Selection sees the known failure and excludes it from the
+            // working-set budget; ObserveGlyphFailures owns the epoch ledger,
+            // full occurrence payload, and D5a state.
+            var observed = planner.PrepareFrame([item], zoom0);
+            Assert.Empty(observed.Candidates);
+            var firstOccurrences = GlyphOccurrences(runtime);
+            var firstOccurrence = Assert.Single(firstOccurrences);
+            Assert.Equal(2, firstOccurrence.OccurrenceCount);
+            Assert.Equal("production failure 1", firstOccurrence.Failure!.Message);
+            Assert.Equal(StyleAssetRetryDisposition.Terminal, firstOccurrence.RetryDisposition);
+            Assert.Equal(1UL, firstOccurrence.FailureEpoch);
+            Assert.False(firstOccurrence.IsNotFound);
+            Assert.Single(FailureStates(collector));
+
+            // Repeated frames do not consume the same epoch twice.
+            _ = planner.PrepareFrame([item], zoom0);
+            Assert.Single(GlyphOccurrences(runtime));
+            Assert.Equal(2, GlyphOccurrences(runtime)[0].OccurrenceCount);
+            Assert.Single(FailureStates(collector));
+
+            // A healthy layer is admitted at a larger zoom even though the
+            // manager has only one Ready slot: the sticky failure does not
+            // consume Ready capacity, and the result is not misclassified as
+            // capacity exclusion or MissingGlyph.
+            var zoom10 = Viewport(10, new WorldXY(0, 0));
+            _ = planner.PrepareFrame([item], zoom10);
+            await resolver.HealthyEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await WaitUntilAsync(() => runtime.TryGetGlyph(prepared, ["A"], 256, out _));
+            var healthy = planner.PrepareFrame([item], zoom10);
+            Assert.Contains(healthy.Candidates, candidate => candidate.Layout.Text == "Ā");
+            Assert.DoesNotContain(
+                collector.GetSnapshot().SelectMany(static snapshot => snapshot.Events),
+                static @event => @event.Reason is LabelDiagnosticReason.TextWorkingSetCapacityExcluded
+                    or LabelDiagnosticReason.MissingGlyph);
+
+            // Invalidate removes the old per-key failure.  The next explicit
+            // demand gets a new epoch and a second occurrence, while the
+            // repeated post-completion frame remains deduplicated.
+            InvalidateGlyph(runtime, ["A"], 65);
+            var retryStart = planner.PrepareFrame([item], zoom0);
+            Assert.Empty(retryStart.Candidates);
+            await resolver.SecondEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Single(GlyphOccurrences(runtime));
+            resolver.SecondFailureGate.Set();
+            await WaitUntilAsync(() => runtime.TryGetGlyphFailure(
+                prepared.GetRequest(0),
+                out var failure)
+                && failure.FailureEpoch == 2UL);
+            _ = planner.PrepareFrame([item], zoom0);
+
+            var occurrences = GlyphOccurrences(runtime)
+                .OrderBy(static occurrence => occurrence.FailureEpoch)
+                .ToArray();
+            var occurrence = Assert.Single(occurrences);
+            Assert.Equal(4, occurrence.OccurrenceCount);
+            Assert.Equal(1UL, occurrence.FailureEpoch);
+            Assert.Equal("production failure 1", occurrence.Failure!.Message);
+            Assert.Equal(StyleAssetRetryDisposition.Terminal, occurrence.RetryDisposition);
+            Assert.False(occurrence.IsNotFound);
+            Assert.True(runtime.TryGetGlyphFailure(prepared.GetRequest(0), out var secondFailure));
+            Assert.Equal(2UL, secondFailure.FailureEpoch);
+            Assert.Equal("production failure 2", secondFailure.Failure.Message);
+            Assert.Equal(StyleAssetRetryDisposition.Terminal, secondFailure.RetryDisposition);
+            var states = FailureStates(collector)
+                .OrderBy(static @event => @event.Detail, StringComparer.Ordinal)
+                .ToArray();
+            Assert.Equal(2, states.Length);
+            Assert.Equal(new[] { "1", "2" }, states.Select(static @event => @event.Detail));
+            Assert.DoesNotContain(
+                collector.GetSnapshot().SelectMany(static snapshot => snapshot.Events),
+                static @event => @event.Reason is LabelDiagnosticReason.TextWorkingSetCapacityExcluded
+                    or LabelDiagnosticReason.MissingGlyph);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+
+        static RuntimeDiagnosticOccurrenceSnapshot[] GlyphOccurrences(SymbolPreparationRuntime runtime) =>
+            runtime.Collector.GetOccurrenceSnapshot()
+                .Where(static occurrence => occurrence.AssetKey is RuntimeDiagnosticAssetKey.GlyphKey)
+                .ToArray();
+
+        static LabelPathDiagnosticEvent[] FailureStates(LabelPathDiagnosticCollector collector) =>
+            collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .Where(static @event => @event.Stage == LabelDiagnosticStage.D5aAssetState
+                    && @event.Reason == LabelDiagnosticReason.Failure
+                    && @event.AssetRequest?.EndsWith("/0-255", StringComparison.Ordinal) == true)
+                .ToArray();
+    }
+
+    [Fact]
+    public async Task A5_ProductionManagerFailureStateDedupesAcrossIdentityEpochUpdates()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        using var resolver = new SharedIdentityFailureResolver();
+        try
+        {
+            var context = StyleDocumentContext.Load(
+                Encoding.UTF8.GetBytes(SharedIdentityFailureStyle()),
+                new StyleBaseLocation("base"));
+            await using var runtime = new SymbolPreparationRuntime(
+                context,
+                resolver,
+                GlyphBitmapLayout.Create(0, 0),
+                static () => { },
+                sink: sink,
+                options: GlyphAssetManagerOptions.Create(
+                    maxPendingFlights: 2,
+                    maxReadyEntries: 2,
+                    maxFailureStates: 2,
+                    maxSuppressedKeys: 4));
+            using var prepared = Prepare(runtime, "ignored");
+            var item = new VisiblePreparedSymbolTile(
+                prepared,
+                new TilePlacement(prepared.Tile, 0));
+            var planner = new PointLabelCandidatePlanner(runtime);
+            var viewport = Viewport(0, new WorldXY(0, 0));
+
+            // Two labels share A/0-255 while a third label requests B/256-511.
+            // The manager owns two sticky failures, while frame observation
+            // reports two A occurrences and one B occurrence.
+            Assert.Empty(planner.PrepareFrame([item], viewport).Candidates);
+            await WaitUntilAsync(() => resolver.CallCount("0-255") == 1
+                && resolver.CallCount("256-511") == 1);
+            await WaitUntilAsync(() => runtime.TryGetGlyphFailure(
+                prepared.GetRequest(0),
+                out _)
+                && runtime.TryGetGlyphFailure(prepared.GetRequest(1), out _));
+            Assert.True(runtime.TryGetGlyphFailure(prepared.GetRequest(0), out var firstA));
+            Assert.True(runtime.TryGetGlyphFailure(prepared.GetRequest(1), out var firstB));
+            Assert.Equal(
+                new[] { 1UL, 2UL },
+                new[] { firstA.FailureEpoch, firstB.FailureEpoch }.OrderBy(static epoch => epoch));
+
+            _ = planner.PrepareFrame([item], viewport);
+            var initialStates = FailureStates(collector);
+            Assert.Equal(2, initialStates.Length);
+            Assert.Contains(initialStates, @event =>
+                @event.AssetRequest?.EndsWith("/0-255", StringComparison.Ordinal) == true
+                && @event.Detail == firstA.FailureEpoch.ToString(CultureInfo.InvariantCulture));
+            Assert.Contains(initialStates, @event =>
+                @event.AssetRequest?.EndsWith("/256-511", StringComparison.Ordinal) == true
+                && @event.Detail == firstB.FailureEpoch.ToString(CultureInfo.InvariantCulture));
+
+            var initialOccurrences = GlyphOccurrences(runtime);
+            Assert.Equal(2, initialOccurrences.Length);
+            Assert.Equal(2, Assert.Single(initialOccurrences, occurrence =>
+                occurrence.AssetKey is RuntimeDiagnosticAssetKey.GlyphKey key
+                && key.Identity.Range == "0-255").OccurrenceCount);
+            Assert.Equal(1, Assert.Single(initialOccurrences, occurrence =>
+                occurrence.AssetKey is RuntimeDiagnosticAssetKey.GlyphKey key
+                && key.Identity.Range == "256-511").OccurrenceCount);
+
+            // Repeated observation cannot recreate A1, even though both A
+            // labels remain visible on every frame.
+            for (var index = 0; index < 3; index++) _ = planner.PrepareFrame([item], viewport);
+            Assert.Equal(2, FailureStates(collector).Length);
+            Assert.Equal(2, Assert.Single(GlyphOccurrences(runtime), occurrence =>
+                occurrence.AssetKey is RuntimeDiagnosticAssetKey.GlyphKey key
+                && key.Identity.Range == "0-255").OccurrenceCount);
+
+            // Retire only B, then create B2.  The manager transition callback
+            // appends one new B epoch without evicting live A1.
+            InvalidateGlyph(runtime, ["A"], 0x100);
+            _ = planner.PrepareFrame([item], viewport);
+            await WaitUntilAsync(() => resolver.CallCount("256-511") == 2);
+            await WaitUntilAsync(() => runtime.TryGetGlyphFailure(
+                prepared.GetRequest(1),
+                out var secondB)
+                && secondB.FailureEpoch == 3UL);
+            Assert.True(runtime.TryGetGlyphFailure(prepared.GetRequest(1), out var finalB));
+            Assert.Equal(3UL, finalB.FailureEpoch);
+            for (var index = 0; index < 3; index++) _ = planner.PrepareFrame([item], viewport);
+
+            var finalStates = FailureStates(collector);
+            Assert.Equal(3, finalStates.Length);
+            Assert.Equal(
+                1,
+                finalStates.Count(@event =>
+                    @event.AssetRequest?.EndsWith("/0-255", StringComparison.Ordinal) == true
+                    && @event.Detail == firstA.FailureEpoch.ToString(CultureInfo.InvariantCulture)));
+            Assert.Equal(
+                1,
+                finalStates.Count(@event =>
+                    @event.AssetRequest?.EndsWith("/256-511", StringComparison.Ordinal) == true
+                    && @event.Detail == firstB.FailureEpoch.ToString(CultureInfo.InvariantCulture)));
+            Assert.Equal(
+                1,
+                finalStates.Count(@event =>
+                    @event.AssetRequest?.EndsWith("/256-511", StringComparison.Ordinal) == true
+                    && @event.Detail == "3"));
+
+            var finalOccurrences = GlyphOccurrences(runtime);
+            Assert.Equal(2, finalOccurrences.Length);
+            Assert.Equal(2, Assert.Single(finalOccurrences, occurrence =>
+                occurrence.AssetKey is RuntimeDiagnosticAssetKey.GlyphKey key
+                && key.Identity.Range == "0-255").OccurrenceCount);
+            Assert.Equal(2, Assert.Single(finalOccurrences, occurrence =>
+                occurrence.AssetKey is RuntimeDiagnosticAssetKey.GlyphKey key
+                && key.Identity.Range == "256-511").OccurrenceCount);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+
+        static RuntimeDiagnosticOccurrenceSnapshot[] GlyphOccurrences(SymbolPreparationRuntime runtime) =>
+            runtime.Collector.GetOccurrenceSnapshot()
+                .Where(static occurrence => occurrence.AssetKey is RuntimeDiagnosticAssetKey.GlyphKey)
+                .ToArray();
+
+        static LabelPathDiagnosticEvent[] FailureStates(LabelPathDiagnosticCollector collector) =>
+            collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .Where(static @event => @event.Stage == LabelDiagnosticStage.D5aAssetState
+                    && @event.Reason is LabelDiagnosticReason.Failure or LabelDiagnosticReason.NotFound
+                    && @event.AssetRequest is not null
+                    && (@event.AssetRequest.EndsWith("/0-255", StringComparison.Ordinal)
+                        || @event.AssetRequest.EndsWith("/256-511", StringComparison.Ordinal)))
+                .ToArray();
+    }
+
+    [Fact]
+    public async Task A5_KnownFailureSharedIdentitySkipsAllOwnersAndBackfillsHealthyBundle()
+    {
+        var ensures = new List<string>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                ensures.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyphFailure = (_, codePoint) => codePoint == 65
+                ? new GlyphFailureSnapshot(
+                    AssetRequestIdentity.Create(["A"], "0-255"),
+                    new FailureInfo("shared failed identity"),
+                    StyleAssetRetryDisposition.Terminal,
+                    3,
+                    false)
+                : null,
+            TryGetGlyph = (_, codePoint) => codePoint == 65
+                ? null
+                : new GlyphRecord(
+                    (uint)codePoint,
+                    ReadOnlyMemory<byte>.Empty,
+                    8,
+                    12,
+                    8,
+                    12,
+                    0,
+                    10,
+                    8),
+        };
+        await using var runtime = CreateRuntimeWithHooks(
+            LayeredStyle(("first", "A"), ("second", "A"), ("healthy", "Ā")),
+            hooks,
+            GlyphAssetManagerOptions.Create(maxReadyEntries: 1));
+        using var prepared = Prepare(runtime, "ignored");
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0)));
+
+        Assert.Equal(new[] { "256-511" }, ensures.Distinct(StringComparer.Ordinal));
+        Assert.Equal(new[] { "healthy" }, result.Candidates.Select(candidate => candidate.Layout.LabelIdentity.StyleLayerId));
+    }
+
+    [Fact]
+    public async Task A5_KnownFailureNonOptionalTextAndIconFailsComponentCompleteness()
+    {
+        var styleJson = StyleJson("{name}", "marker")
+            .Replace(
+                "{\"version\":8,",
+                "{\"version\":8,\"sprite\":\"opaque-sprite\",",
+                StringComparison.Ordinal);
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(styleJson), new StyleBaseLocation("base"));
+        SpriteAtlasIdentity? atlasIdentity = null;
+        var slice = new SpriteImageSlice(
+            "marker", SpritePixelRatio.OneX, 1, 1, 1, new byte[] { 255, 255, 255, 255 }, isSdf: false);
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyphFailure = (_, codePoint) => codePoint == 65
+                ? new GlyphFailureSnapshot(
+                    AssetRequestIdentity.Create(["A"], "0-255"),
+                    new FailureInfo("required text failed"),
+                    StyleAssetRetryDisposition.Terminal,
+                    1,
+                    false)
+                : null,
+            TryGetGlyph = (_, _) => new GlyphRecord(65, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, 8),
+            EnsureAtlasRequested = _ => SpriteEnsureResult.Accepted(atlasIdentity!),
+            TryGetSprite = (_, name) => name == "marker" ? slice : null,
+        };
+        await using var runtime = new SymbolPreparationRuntime(
+            context, new NoopResolver(), GlyphBitmapLayout.Create(0, 0), static () => { }, testHooks: hooks);
+        atlasIdentity = new SpriteAtlasIdentity(new object(), context.Base, context.Style.Sprite!, SpritePixelRatio.OneX);
+        using var prepared = Prepare(
+            runtime,
+            "ignored",
+            properties: new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("A") });
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0)));
+        Assert.Empty(result.Candidates);
+        Assert.Empty(result.IconCandidates);
+    }
+
+    [Fact]
+    public async Task A1_CapacityExcludedOptionalTextKeepsReadyIconAndIconOnlyConsumesNoGlyphBudget()
+    {
+        var text = string.Concat(
+            char.ConvertFromUtf32(65),
+            char.ConvertFromUtf32(256),
+            char.ConvertFromUtf32(512));
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(
+                StyleJson(text, "marker", extraLayout: "\"text-optional\":true")
+                    .Replace("{\"version\":8,", "{\"version\":8,\"sprite\":\"opaque-sprite\",", StringComparison.Ordinal)),
+            new StyleBaseLocation("base"));
+        var slice = new SpriteImageSlice(
+            "marker",
+            SpritePixelRatio.OneX,
+            1,
+            1,
+            1,
+            new byte[] { 255, 255, 255, 255 },
+            isSdf: false);
+        var atlasIdentity = new SpriteAtlasIdentity(
+            new object(),
+            context.Base,
+            context.Style.Sprite!,
+            SpritePixelRatio.OneX);
+        var ensures = new List<string>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                ensures.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+            EnsureAtlasRequested = _ => SpriteEnsureResult.Accepted(atlasIdentity),
+            TryGetSprite = (_, name) => name == "marker" ? slice : null,
+        };
+        await using var runtime = new SymbolPreparationRuntime(
+            context,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            options: GlyphAssetManagerOptions.Create(maxReadyEntries: 2),
+            testHooks: hooks);
+        using var prepared = Prepare(runtime, text);
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0)));
+
+        Assert.Empty(ensures);
+        Assert.Empty(result.Candidates);
+        Assert.Single(result.IconCandidates);
+
+        var iconOnlyContext = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(
+                StyleJson("", "marker")
+                    .Replace("{\"version\":8,", "{\"version\":8,\"sprite\":\"opaque-sprite\",", StringComparison.Ordinal)),
+            new StyleBaseLocation("base"));
+        var iconOnlyIdentity = new SpriteAtlasIdentity(
+            new object(),
+            iconOnlyContext.Base,
+            iconOnlyContext.Style.Sprite!,
+            SpritePixelRatio.OneX);
+        var iconOnlyHooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => throw new InvalidOperationException("icon-only text must not ensure glyphs"),
+            EnsureAtlasRequested = _ => SpriteEnsureResult.Accepted(iconOnlyIdentity),
+            TryGetSprite = (_, name) => name == "marker" ? slice : null,
+        };
+        await using var iconOnlyRuntime = new SymbolPreparationRuntime(
+            iconOnlyContext,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            options: GlyphAssetManagerOptions.Create(maxReadyEntries: 1),
+            testHooks: iconOnlyHooks);
+        using var iconOnlyPrepared = Prepare(iconOnlyRuntime, "");
+        var iconOnly = new PointLabelCandidatePlanner(iconOnlyRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(iconOnlyPrepared, new TilePlacement(iconOnlyPrepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0)));
+        Assert.Empty(iconOnly.Candidates);
+        Assert.Single(iconOnly.IconCandidates);
+    }
+
+    [Fact]
+    public async Task A1_CapacityExcludedRequiredTextDropsReadyIconWithTheWholeGroup()
+    {
+        var text = string.Concat(
+            char.ConvertFromUtf32(65),
+            char.ConvertFromUtf32(256),
+            char.ConvertFromUtf32(512));
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(
+                StyleJson(text, "marker")
+                    .Replace("{\"version\":8,", "{\"version\":8,\"sprite\":\"opaque-sprite\",", StringComparison.Ordinal)),
+            new StyleBaseLocation("base"));
+        var slice = new SpriteImageSlice(
+            "marker",
+            SpritePixelRatio.OneX,
+            1,
+            1,
+            1,
+            new byte[] { 255, 255, 255, 255 },
+            isSdf: false);
+        var atlasIdentity = new SpriteAtlasIdentity(
+            new object(),
+            context.Base,
+            context.Style.Sprite!,
+            SpritePixelRatio.OneX);
+        var ensured = new List<string>();
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, codePoint) =>
+            {
+                ensured.Add(GlyphAssetManager.GenerateRange(codePoint));
+                return GlyphEnsureResult.Accepted;
+            },
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                ReadOnlyMemory<byte>.Empty,
+                8,
+                12,
+                8,
+                12,
+                0,
+                10,
+                8),
+            EnsureAtlasRequested = _ => SpriteEnsureResult.Accepted(atlasIdentity),
+            TryGetSprite = (_, name) => name == "marker" ? slice : null,
+        };
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        try
+        {
+            await using var runtime = new SymbolPreparationRuntime(
+                context,
+                new NoopResolver(),
+                GlyphBitmapLayout.Create(0, 0),
+                static () => { },
+                sink: sink,
+                options: GlyphAssetManagerOptions.Create(maxReadyEntries: 2),
+                testHooks: hooks);
+            using var prepared = Prepare(runtime, text);
+            var frame = HostingFrameId.Create(31, 1, 1, Viewport(0, new WorldXY(0, 0)));
+            using var presentation = collector.BeginPresentation(frame);
+            var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(0, new WorldXY(0, 0)),
+                frame);
+            presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+
+            Assert.Empty(ensured);
+            Assert.Empty(result.Candidates);
+            Assert.Empty(result.IconCandidates);
+            var events = collector.GetSnapshot().SelectMany(static snapshot => snapshot.Events).ToArray();
+            Assert.Contains(events, static @event =>
+                @event.Stage == LabelDiagnosticStage.D5bFrameAsset
+                && @event.Reason == LabelDiagnosticReason.TextWorkingSetCapacityExcluded
+                && @event.Label?.Role == LabelRole.Text);
+            Assert.DoesNotContain(events, static @event =>
+                @event.Stage == LabelDiagnosticStage.D6Candidate
+                && @event.Label?.Role == LabelRole.Icon);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task A7_ManagerSuppressionIsNotWorkingSetCapacityExclusion()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        try
+        {
+            var hooks = new SymbolPreparationRuntimeTestHooks
+            {
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.SuppressedRetryRequired,
+                TryGetGlyph = (_, _) => null,
+            };
+            await using var runtime = CreateRuntimeWithHooks(StyleJson("A", ""), hooks, sink: sink);
+            using var prepared = Prepare(runtime, "A");
+            var viewport = Viewport(0, new WorldXY(0, 0));
+            var frame = HostingFrameId.Create(7, 1, 1, viewport);
+            using var presentation = collector.BeginPresentation(frame);
+            _ = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                viewport,
+                frame);
+            presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+
+            var events = collector.GetSnapshot().SelectMany(static snapshot => snapshot.Events).ToArray();
+            Assert.Contains(events, static @event =>
+                @event.Stage == LabelDiagnosticStage.D5aAssetState
+                && @event.Reason == LabelDiagnosticReason.Pending);
+            Assert.DoesNotContain(events, static @event =>
+                @event.Reason == LabelDiagnosticReason.TextWorkingSetCapacityExcluded);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task A5_ProductionPendingSuppressionIsD5aAndNotWorkingSetExclusion()
+    {
+        using var flightBarrier = new ManualResetEventSlim(false);
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        try
+        {
+            var context = StyleDocumentContext.Load(
+                Encoding.UTF8.GetBytes(StyleJson("AĀ", "")),
+                new StyleBaseLocation("base"));
+            var resolver = new RecordingResolver();
+            await using var runtime = new SymbolPreparationRuntime(
+                context,
+                resolver,
+                GlyphBitmapLayout.Create(0, 0),
+                static () => { },
+                sink: sink,
+                options: GlyphAssetManagerOptions.Create(
+                    maxPendingFlights: 1,
+                    maxReadyEntries: 2,
+                    maxFailureStates: 2,
+                    maxSuppressedKeys: 2,
+                    beforeFlightStart: () => flightBarrier.Wait(TimeSpan.FromSeconds(5))));
+            using var prepared = Prepare(runtime, "AĀ");
+            var viewport = Viewport(0, new WorldXY(0, 0));
+            var frame = HostingFrameId.Create(32, 1, 1, viewport);
+            using var presentation = collector.BeginPresentation(frame);
+            var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                viewport,
+                frame);
+            presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+
+            Assert.Empty(result.Candidates);
+            var pending = collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .Where(static @event => @event.Stage == LabelDiagnosticStage.D5aAssetState
+                    && @event.Reason == LabelDiagnosticReason.Pending)
+                .ToArray();
+            Assert.Contains(pending, @event => @event.AssetRequest?.EndsWith("/256-511", StringComparison.Ordinal) == true);
+            Assert.DoesNotContain(
+                collector.GetSnapshot().SelectMany(static snapshot => snapshot.Events),
+                static @event => @event.Reason == LabelDiagnosticReason.TextWorkingSetCapacityExcluded);
+
+            flightBarrier.Set();
+            await WaitUntilAsync(() => runtime.TryGetGlyph(prepared, ["A"], 65, out _));
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
     }
 
     [Fact]
@@ -728,6 +2675,9 @@ public sealed class PointLabelCandidateTests
                     .ToArray();
                 Assert.Contains(during, @event => @event.AssetRequest?.EndsWith("/0-255", StringComparison.Ordinal) == true);
                 Assert.DoesNotContain(during, @event => @event.AssetRequest?.EndsWith("/256-511", StringComparison.Ordinal) == true);
+                Assert.DoesNotContain(
+                    during,
+                    static @event => @event.Reason == LabelDiagnosticReason.TextWorkingSetCapacityExcluded);
 
                 flightBarrier.Set();
                 await WaitUntilAsync(() => resolver.GlyphRanges.Count > 0);
@@ -1920,6 +3870,26 @@ public sealed class PointLabelCandidateTests
         return CreateRuntimeFromContext(context, glyphFactory, ensure, sink);
     }
 
+    private static SymbolPreparationRuntime CreateRuntimeWithHooks(
+        string styleJson,
+        SymbolPreparationRuntimeTestHooks hooks,
+        GlyphAssetManagerOptions? options = null,
+        IRuntimeDiagnosticSink? sink = null)
+    {
+        ArgumentNullException.ThrowIfNull(hooks);
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(styleJson),
+            new StyleBaseLocation("base"));
+        return new SymbolPreparationRuntime(
+            context,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            sink: sink,
+            options: options,
+            testHooks: hooks);
+    }
+
     private static SymbolPreparationRuntime CreateRuntimeFromContext(
         StyleDocumentContext context,
         Func<int, GlyphRecord?>? glyphFactory = null,
@@ -1980,17 +3950,154 @@ public sealed class PointLabelCandidateTests
         TileLocalPoint? anchor = null,
         TileId? tile = null,
         TileContentRevision? contentRevision = null,
-        uint extent = 4096)
+        uint extent = 4096,
+        string sourceId = "src")
     {
         var feature = new DecodedFeature(
             null,
             geometry ?? new MvtPointGeometry(new[] { anchor ?? new TileLocalPoint(2048, 2048) }),
             properties ?? new Dictionary<string, MvtValue>());
         return runtime.PrepareTile(
-            "src",
+            sourceId,
             tile ?? new TileId(0, 0, 0),
             new DecodedVectorTile(new[] { new DecodedLayer("roads", 2, extent, new[] { feature }) }),
             contentRevision ?? new TileContentRevision(1));
+    }
+
+    private static PreparedSymbolTileData ManualWorkingSetTile(
+        object ownerToken,
+        CompiledLayer layer,
+        TileId tile,
+        string text,
+        int codePoint,
+        string styleLayerId,
+        string sourceId = "src",
+        string sourceLayer = "roads",
+        int featureStableOrdinal = 0,
+        int labelInstanceOrdinal = 0,
+        long styleRevision = 1,
+        TileContentRevision? contentRevision = null)
+    {
+        ArgumentNullException.ThrowIfNull(ownerToken);
+        ArgumentNullException.ThrowIfNull(layer);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceLayer);
+        var effectiveContentRevision = contentRevision ?? new TileContentRevision(1);
+        var request = new PreparedGlyphRequest(
+            ["A"],
+            GlyphAssetManager.GenerateRange(codePoint),
+            codePoint);
+        var feature = new DecodedFeature(
+            null,
+            new MvtPointGeometry(new[] { new TileLocalPoint(2048, 2048) }),
+            new Dictionary<string, MvtValue>());
+        var identity = new PreparedLabelIdentity(
+            sourceId,
+            tile,
+            effectiveContentRevision,
+            styleRevision,
+            styleLayerId,
+            0,
+            sourceLayer,
+            featureStableOrdinal,
+            labelInstanceOrdinal);
+        var label = new PreparedLabelData(
+            identity,
+            layer,
+            feature,
+            new TileLocalPoint(2048, 2048),
+            4096,
+            new PreparedTextData(
+                text,
+                new[] { codePoint },
+                ["A"],
+                [request]),
+            PreparedIconValue.None);
+        return new PreparedSymbolTileData(
+            sourceId,
+            tile,
+            effectiveContentRevision,
+            styleRevision,
+            [label],
+            [request],
+            ownerToken: ownerToken);
+    }
+
+    private static PreparedSymbolTileData PrepareTransitionTile(SymbolPreparationRuntime runtime)
+    {
+        var specs = new[]
+        {
+            ("A", 0x41, "low", new TileLocalPoint(512, 512)),
+            ("Ā", 0x100, "low", new TileLocalPoint(1024, 1024)),
+            ("Ȁ", 0x200, "low", new TileLocalPoint(1536, 1536)),
+            (char.ConvertFromUtf32(0x300), 0x300, "high", new TileLocalPoint(512, 512)),
+            (char.ConvertFromUtf32(0x400), 0x400, "high", new TileLocalPoint(1024, 1024)),
+            (char.ConvertFromUtf32(0x500), 0x500, "high", new TileLocalPoint(1536, 1536)),
+        };
+        var features = specs
+            .Select(spec => new DecodedFeature(
+                null,
+                new MvtPointGeometry(new[] { spec.Item4 }),
+                new Dictionary<string, MvtValue>
+                {
+                    ["kind"] = MvtValue.FromString(spec.Item3),
+                    ["name"] = MvtValue.FromString(spec.Item1),
+                }))
+            .ToArray();
+        return runtime.PrepareTile(
+            "src",
+            new TileId(1, 0, 0),
+            new DecodedVectorTile(new[]
+            {
+                new DecodedLayer("roads", 2, 4096, features),
+            }),
+            new TileContentRevision(1));
+    }
+
+    private static PreparedSymbolTileData PrepareMany(
+        SymbolPreparationRuntime runtime,
+        int count,
+        TileContentRevision contentRevision)
+    {
+        var features = Enumerable.Range(0, count)
+            .Select(index =>
+            {
+                var codePoint = 65 + (index * 256);
+                if (codePoint is >= 0xD800 and <= 0xDFFF) codePoint += 0x800;
+                return new DecodedFeature(
+                    null,
+                    new MvtPointGeometry(new[] { new TileLocalPoint(2048 + (index % 16), 2048 + (index / 16)) }),
+                    new Dictionary<string, MvtValue>
+                    {
+                        ["name"] = MvtValue.FromString(char.ConvertFromUtf32(codePoint)),
+                    });
+            })
+            .ToArray();
+        return runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            new DecodedVectorTile(new[]
+            {
+                new DecodedLayer("roads", 2, 4096, features),
+            }),
+            contentRevision);
+    }
+
+    private static PointLabelFrameResult RunHostedFrame(
+        PointLabelCandidatePlanner planner,
+        PreparedSymbolTileData prepared,
+        LabelPathDiagnosticCollector collector,
+        ViewportSnapshot viewport,
+        long generation)
+    {
+        var frame = HostingFrameId.Create(generation, 1, 1, viewport);
+        using var presentation = collector.BeginPresentation(frame);
+        var result = planner.PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            viewport,
+            frame);
+        presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+        return result;
     }
 
     private static ViewportSnapshot Viewport(double zoom, WorldXY center, double bearing = 0) => new(
@@ -2028,6 +4135,124 @@ public sealed class PointLabelCandidateTests
             iconJson,
             string.IsNullOrEmpty(extraLayout) ? "" : "," + extraLayout,
             "}", paint, "}]}" );
+    }
+
+    private static string WorkingSetComparatorStyle()
+    {
+        static string Layer(string id, string? sortKey) => string.Concat(
+            "{\"id\":", JsonSerializer.Serialize(id),
+            ",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"layout\":{\"text-field\":\"A\",\"text-font\":[\"A\"],\"text-size\":16,",
+            "\"text-line-height\":1,\"text-max-width\":0,\"icon-image\":\"\",",
+            "\"text-allow-overlap\":true,\"text-ignore-placement\":true,",
+            "\"symbol-z-order\":\"source\"",
+            sortKey is null ? string.Empty : ",\"symbol-sort-key\":" + sortKey,
+            "}}");
+
+        return string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            Layer("same-low", "1"), ",",
+            Layer("same-high", "2"), ",",
+            Layer("same-null", null), "]}");
+    }
+
+    private static string TransitionStyle()
+    {
+        static string Layer(string id, int minZoom, int maxZoom, string kind) => string.Concat(
+            "{\"id\":", JsonSerializer.Serialize(id),
+            ",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"minzoom\":", minZoom,
+            ",\"maxzoom\":", maxZoom,
+            ",\"filter\":[\"==\",\"kind\",", JsonSerializer.Serialize(kind), "],",
+            "\"layout\":{\"text-field\":\"{name}\",\"text-font\":[\"A\"],",
+            "\"text-size\":16,\"text-line-height\":1,\"text-max-width\":0,",
+            "\"icon-image\":\"\",\"text-allow-overlap\":true,",
+            "\"text-ignore-placement\":true,\"symbol-z-order\":\"source\"}}");
+
+        return string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            Layer("low", 0, 5, "low"), ",",
+            Layer("high", 5, 20, "high"), "]}");
+    }
+
+    private static string ProductionFailureStyle()
+    {
+        static string Layer(string id, string text, int? minZoom = null) => string.Concat(
+            "{\"id\":", JsonSerializer.Serialize(id),
+            ",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            minZoom is null ? string.Empty : "\"minzoom\":" + minZoom.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",",
+            "\"layout\":{\"text-field\":", JsonSerializer.Serialize(text),
+            ",\"text-font\":[\"A\"],\"text-size\":16,\"text-line-height\":1,\"text-max-width\":0,",
+            "\"icon-image\":\"\",\"text-allow-overlap\":true,\"text-ignore-placement\":true}}");
+
+        return string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            Layer("failed", "A"), ",",
+            Layer("failed-copy", "A"), ",",
+            Layer("healthy", "Ā", minZoom: 5), "]}");
+    }
+
+    private static string SharedIdentityFailureStyle()
+    {
+        static string Layer(string id, string text) => string.Concat(
+            "{\"id\":", JsonSerializer.Serialize(id),
+            ",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"layout\":{\"text-field\":", JsonSerializer.Serialize(text),
+            ",\"text-font\":[\"A\"],\"text-size\":16,\"text-line-height\":1,\"text-max-width\":0,",
+            "\"icon-image\":\"\",\"text-allow-overlap\":true,\"text-ignore-placement\":true}}");
+
+        return string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            Layer("failed-a", "A"), ",",
+            Layer("failed-a-copy", "A"), ",",
+            Layer("failed-b", "Ā"), "]}");
+    }
+
+    private static string CapacityTwoStyle()
+    {
+        static string Layer(string id, int minZoom, int maxZoom, string text) => string.Concat(
+            "{\"id\":", JsonSerializer.Serialize(id),
+            ",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"minzoom\":", minZoom.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ",\"maxzoom\":", maxZoom.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ",\"layout\":{\"text-field\":", JsonSerializer.Serialize(text),
+            ",\"text-font\":[\"A\"],\"text-size\":16,\"text-line-height\":1,\"text-max-width\":0,",
+            "\"icon-image\":\"\",\"text-allow-overlap\":true,\"text-ignore-placement\":true}}");
+
+        return string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            Layer("seed", 0, 1, char.ConvertFromUtf32(0x200)), ",",
+            Layer("view-a", 1, 2, "AĀ"), ",",
+            Layer("view-b", 2, 3, string.Concat(char.ConvertFromUtf32(0x300), char.ConvertFromUtf32(0x400))), ",",
+            Layer("view-c", 3, 4, string.Concat(char.ConvertFromUtf32(0x500), char.ConvertFromUtf32(0x600))), "]}");
+    }
+
+    private static void InvalidateGlyph(
+        SymbolPreparationRuntime runtime,
+        IReadOnlyList<string> fontStack,
+        int codePoint)
+    {
+        var manager = typeof(SymbolPreparationRuntime)
+            .GetField("_glyphManager", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(runtime)!;
+        manager.GetType()
+            .GetMethod("Invalidate", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(manager, new object[] { fontStack, codePoint });
+    }
+
+    private static string LayeredStyle(params (string Id, string Text)[] layers)
+    {
+        var layerJson = layers.Select(layer => string.Concat(
+            "{\"id\":",
+            JsonSerializer.Serialize(layer.Id),
+            ",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"layout\":{\"text-field\":",
+            JsonSerializer.Serialize(layer.Text),
+            ",\"text-font\":[\"A\"],\"icon-image\":\"\"}}"));
+        return string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            string.Join(',', layerJson),
+            "]}");
     }
 
     private static string MultiLayerStyle(
@@ -2135,6 +4360,167 @@ public sealed class PointLabelCandidateTests
             ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
     }
 
+    private sealed class GatedGlyphResolver : IStyleAssetResolver
+    {
+        private readonly object _gate = new();
+        private readonly List<string> _requestedRanges = [];
+        private readonly Dictionary<string, Queue<TaskCompletionSource<StyleAssetResult>>> _pending = [];
+
+        internal IReadOnlyList<string> RequestedRanges
+        {
+            get
+            {
+                lock (_gate) return _requestedRanges.ToArray();
+            }
+        }
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            GlyphAssetBindingRequest request,
+            CancellationToken cancellationToken)
+        {
+            var completion = new TaskCompletionSource<StyleAssetResult>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_gate)
+            {
+                _requestedRanges.Add(request.Range);
+                if (!_pending.TryGetValue(request.Range, out var queue))
+                {
+                    queue = new Queue<TaskCompletionSource<StyleAssetResult>>();
+                    _pending.Add(request.Range, queue);
+                }
+
+                queue.Enqueue(completion);
+            }
+
+            return new ValueTask<StyleAssetResult>(completion.Task);
+        }
+
+        internal void Complete(string range)
+        {
+            TaskCompletionSource<StyleAssetResult> completion;
+            lock (_gate)
+            {
+                if (!_pending.TryGetValue(range, out var queue) || queue.Count == 0)
+                {
+                    throw new InvalidOperationException($"No pending resolver flight for {range}.");
+                }
+
+                completion = queue.Dequeue();
+                if (queue.Count == 0) _pending.Remove(range);
+            }
+
+            var separator = range.IndexOf('-', StringComparison.Ordinal);
+            var start = uint.Parse(
+                range[..separator],
+                System.Globalization.CultureInfo.InvariantCulture);
+            var representative = start == 0 ? 65u : start;
+            completion.TrySetResult(StyleAssetResult.FromFound(
+                Pbf("A", representative, [1, 2, 3, 4])));
+        }
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            SpriteAssetBindingRequest request,
+            CancellationToken cancellationToken) =>
+            ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+    }
+
+    private sealed class ProductionFailureResolver : IStyleAssetResolver, IDisposable
+    {
+        private int _failureCalls;
+
+        internal ManualResetEventSlim FirstFailureGate { get; } = new(false);
+        internal ManualResetEventSlim SecondFailureGate { get; } = new(false);
+        internal TaskCompletionSource FirstEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource SecondEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource HealthyEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            GlyphAssetBindingRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (request.Range == "0-255")
+            {
+                var call = Interlocked.Increment(ref _failureCalls);
+                if (call == 1)
+                {
+                    FirstEntered.TrySetResult();
+                    if (!FirstFailureGate.Wait(TimeSpan.FromSeconds(5)))
+                        throw new TimeoutException("First failure gate was not released.");
+                }
+                else if (call == 2)
+                {
+                    SecondEntered.TrySetResult();
+                    if (!SecondFailureGate.Wait(TimeSpan.FromSeconds(5)))
+                        throw new TimeoutException("Second failure gate was not released.");
+                }
+
+                return ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromFailure(
+                    new FailureInfo($"production failure {call}"),
+                    StyleAssetRetryDisposition.Terminal));
+            }
+
+            HealthyEntered.TrySetResult();
+            var separator = request.Range.IndexOf('-', StringComparison.Ordinal);
+            var start = uint.Parse(
+                request.Range[..separator],
+                System.Globalization.CultureInfo.InvariantCulture);
+            return ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromFound(
+                Pbf("A", start, [1, 2, 3, 4])));
+        }
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            SpriteAssetBindingRequest request,
+            CancellationToken cancellationToken) =>
+            ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+
+        public void Dispose()
+        {
+            FirstFailureGate.Dispose();
+            SecondFailureGate.Dispose();
+        }
+    }
+
+    private sealed class SharedIdentityFailureResolver : IStyleAssetResolver, IDisposable
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<string, int> _calls = new(StringComparer.Ordinal);
+
+        internal int CallCount(string range)
+        {
+            lock (_gate) return _calls.TryGetValue(range, out var count) ? count : 0;
+        }
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            GlyphAssetBindingRequest request,
+            CancellationToken cancellationToken)
+        {
+            int call;
+            lock (_gate)
+            {
+                _calls.TryGetValue(request.Range, out call);
+                _calls[request.Range] = ++call;
+            }
+
+            if (request.Range is "0-255" or "256-511")
+            {
+                return ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromFailure(
+                    new FailureInfo($"shared failure {request.Range} call {call}"),
+                    StyleAssetRetryDisposition.Terminal));
+            }
+
+            return ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+        }
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            SpriteAssetBindingRequest request,
+            CancellationToken cancellationToken) =>
+            ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+
+        public void Dispose()
+        {
+        }
+    }
+
     private static byte[] Pbf(string fontstack, uint id, byte[] bitmap)
     {
         static byte[] Var(ulong value)
@@ -2181,4 +4567,9 @@ public sealed class PointLabelCandidateTests
         {
         }
     }
+}
+
+[CollectionDefinition("P0cD3Serial", DisableParallelization = true)]
+public sealed class P0cD3SerialCollectionDefinition
+{
 }

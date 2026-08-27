@@ -260,6 +260,54 @@ public sealed class GlyphAssetManagerTests
     }
 
     [Fact]
+    public async Task A5_InvalidateRestoresFailureAdmissionAndAdvancesFailureEpoch()
+    {
+        var callsForRange = 0;
+        var resolver = new DelegateResolver((request, _) =>
+        {
+            if (request.Range != "0-255")
+            {
+                return new(StyleAssetResult.FromNotFound());
+            }
+
+            return Interlocked.Increment(ref callsForRange) switch
+            {
+                1 => new(StyleAssetResult.FromFailure(
+                    new FailureInfo("temporary failure"),
+                    StyleAssetRetryDisposition.Transient)),
+                2 => new(StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4]))),
+                _ => new(StyleAssetResult.FromFailure(
+                    new FailureInfo("terminal failure"),
+                    StyleAssetRetryDisposition.Terminal)),
+            };
+        });
+        await using var manager = Create(resolver, new DiagnosticSink());
+
+        var first = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.Failure, first.Kind);
+        Assert.Equal(StyleAssetRetryDisposition.Transient, first.RetryDisposition);
+        Assert.NotNull(first.FailureEpoch);
+        Assert.True(manager.TryGetFailure(["Noto Sans"], 65, out var firstFailure));
+        Assert.Equal(first.FailureEpoch, firstFailure.FailureEpoch);
+
+        manager.Invalidate(["Noto Sans"], 65);
+        Assert.False(manager.TryGetFailure(["Noto Sans"], 65, out _));
+
+        var ready = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.Ready, ready.Kind);
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+
+        manager.Invalidate(["Noto Sans"], 65);
+        var second = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.Failure, second.Kind);
+        Assert.Equal(StyleAssetRetryDisposition.Terminal, second.RetryDisposition);
+        Assert.True(second.FailureEpoch > first.FailureEpoch);
+        Assert.True(manager.TryGetFailure(["Noto Sans"], 65, out var secondFailure));
+        Assert.Equal(second.FailureEpoch, secondFailure.FailureEpoch);
+        Assert.Equal("terminal failure", secondFailure.Failure.Message);
+    }
+
+    [Fact]
     public async Task A11_M12_PendingInvalidateAlwaysCoalesces()
     {
         var completion = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -460,6 +508,42 @@ public sealed class GlyphAssetManagerTests
     }
 
     [Fact]
+    public async Task A2_ProductionManager65DistinctReadyRangesEvictsAndRotatesMissingIdentity()
+    {
+        var resolver = new DelegateResolver((request, _) =>
+        {
+            var separator = request.Range.IndexOf('-', StringComparison.Ordinal);
+            var start = uint.Parse(
+                request.Range.AsSpan(0, separator),
+                System.Globalization.CultureInfo.InvariantCulture);
+            return ValueTask.FromResult<StyleAssetResult>(
+                StyleAssetResult.FromFound(Pbf("Noto Sans", start, [1, 2, 3, 4])));
+        });
+        await using var manager = Create(
+            resolver,
+            new DiagnosticSink(),
+            options: GlyphAssetManagerOptions.Create(maxReadyEntries: 64));
+
+        var stack = new[] { "Noto Sans" };
+        for (var index = 0; index < 65; index++)
+        {
+            var codePoint = CodePoint(index);
+            var result = await manager.LoadRangeAsync(stack, codePoint, CancellationToken.None);
+            Assert.Equal(GlyphLoadResultKind.Ready, result.Kind);
+        }
+
+        Assert.False(manager.TryGetGlyph(stack, CodePoint(0), out _));
+        Assert.True(manager.TryGetGlyph(stack, CodePoint(64), out _));
+
+        Assert.Equal(
+            GlyphLoadResultKind.Ready,
+            (await manager.LoadRangeAsync(stack, CodePoint(0), CancellationToken.None)).Kind);
+        Assert.True(manager.TryGetGlyph(stack, CodePoint(0), out _));
+        Assert.False(manager.TryGetGlyph(stack, CodePoint(1), out _));
+        Assert.Equal(66, resolver.Calls);
+    }
+
+    [Fact]
     public async Task A12_CanReserveDoesNotEvictReadyWhenPendingOrFailureCapacityIsFull()
     {
         var pending = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -504,6 +588,94 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(GlyphLoadResultKind.Ready, (await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None)).Kind);
         Assert.False(manager.TryGetGlyph(["Noto Sans"], 65, out _));
         Assert.True(manager.TryGetGlyph(["Noto Sans"], 300, out _));
+    }
+
+    [Fact]
+    public async Task A5_ProductionManagerPendingAndFailureCapsStaySuppressedUntilInvalidate()
+    {
+        var firstGate = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new DelegateResolver((request, _) => request.Range switch
+        {
+            "0-255" => new(firstGate.Task),
+            _ => new(StyleAssetResult.FromNotFound()),
+        });
+        var options = GlyphAssetManagerOptions.Create(
+            maxPendingFlights: 1,
+            maxReadyEntries: 2,
+            maxFailureStates: 2,
+            maxSuppressedKeys: 4);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+
+        var first = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        await WaitUntilAsync(() => resolver.Calls == 1);
+        Assert.Equal(
+            GlyphEnsureResult.SuppressedQueuedInternally,
+            manager.EnsureRangeRequested(["Noto Sans"], 300));
+        Assert.Equal(
+            GlyphEnsureResult.SuppressedQueuedInternally,
+            manager.EnsureRangeRequested(["Noto Sans"], 600));
+
+        firstGate.SetResult(StyleAssetResult.FromNotFound());
+        Assert.Equal(GlyphLoadResultKind.NotFound, (await first).Kind);
+        await WaitUntilAsync(() => resolver.Calls == 2);
+        await WaitUntilAsync(() => manager.TryGetFailure(["Noto Sans"], 300, out _));
+
+        // The second sticky failure fills the Failure cap.  The remaining
+        // suppressed key must not auto-retry while that cap is full.
+        await Task.Delay(50);
+        Assert.Equal(2, resolver.Calls);
+        Assert.Equal(
+            GlyphEnsureResult.SuppressedQueuedInternally,
+            manager.EnsureRangeRequested(["Noto Sans"], 900));
+        await Task.Delay(50);
+        Assert.Equal(2, resolver.Calls);
+
+        manager.Invalidate(["Noto Sans"], 65);
+        await WaitUntilAsync(() => resolver.Calls == 3);
+        await WaitUntilAsync(() => manager.TryGetFailure(["Noto Sans"], 600, out _));
+        Assert.Equal(3, resolver.Calls);
+    }
+
+    [Fact]
+    public async Task A6_ProductionManagerViewSwitchDrainsSuppressedFifoAndConvergesToFinalView()
+    {
+        var resolver = new PerRangeGateResolver();
+        var options = GlyphAssetManagerOptions.Create(
+            maxPendingFlights: 2,
+            maxReadyEntries: 2,
+            maxFailureStates: 4,
+            maxSuppressedKeys: 4);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+        var viewA0 = manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None).AsTask();
+        var viewA1 = manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None).AsTask();
+        await WaitUntilAsync(() => resolver.Calls == 2);
+
+        Assert.Equal(
+            GlyphEnsureResult.SuppressedQueuedInternally,
+            manager.EnsureRangeRequested(["Noto Sans"], 600));
+        Assert.Equal(
+            GlyphEnsureResult.SuppressedQueuedInternally,
+            manager.EnsureRangeRequested(["Noto Sans"], 900));
+
+        // Complete the two old-view flights in the opposite order.  FIFO
+        // admission still drains view-B before the final view-C request.
+        resolver.Complete("256-511", StyleAssetResult.FromFound(Pbf("Noto Sans", 300, [1, 2, 3, 4])));
+        Assert.Equal(GlyphLoadResultKind.Ready, (await viewA1).Kind);
+        await WaitUntilAsync(() => resolver.Calls == 3);
+        Assert.Contains("512-767", resolver.RequestedRanges);
+
+        resolver.Complete("0-255", StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4])));
+        Assert.Equal(GlyphLoadResultKind.Ready, (await viewA0).Kind);
+        resolver.Complete("512-767", StyleAssetResult.FromFound(Pbf("Noto Sans", 600, [1, 2, 3, 4])));
+        await WaitUntilAsync(() => resolver.Calls == 4);
+        Assert.Contains("768-1023", resolver.RequestedRanges);
+        resolver.Complete("768-1023", StyleAssetResult.FromFound(Pbf("Noto Sans", 900, [1, 2, 3, 4])));
+
+        await WaitUntilAsync(() => manager.TryGetGlyph(["Noto Sans"], 900, out _));
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 600, out _));
+        Assert.Equal(GlyphEnsureResult.AlreadyTracked, manager.EnsureRangeRequested(["Noto Sans"], 600));
+        Assert.Equal(GlyphEnsureResult.AlreadyTracked, manager.EnsureRangeRequested(["Noto Sans"], 900));
+        Assert.Equal(4, resolver.Calls);
     }
 
     [Fact]
@@ -854,6 +1026,56 @@ public sealed class GlyphAssetManagerTests
             return await completion.Task.ConfigureAwait(false);
         }
         public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class PerRangeGateResolver : IStyleAssetResolver
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<string, TaskCompletionSource<StyleAssetResult>> _gates = new(StringComparer.Ordinal);
+        private readonly List<string> _requestedRanges = [];
+
+        internal int Calls
+        {
+            get { lock (_gate) return _requestedRanges.Count; }
+        }
+
+        internal IReadOnlyList<string> RequestedRanges
+        {
+            get { lock (_gate) return _requestedRanges.ToArray(); }
+        }
+
+        public async ValueTask<StyleAssetResult> ResolveAsync(
+            GlyphAssetBindingRequest request,
+            CancellationToken cancellationToken)
+        {
+            Task<StyleAssetResult> task;
+            lock (_gate)
+            {
+                _requestedRanges.Add(request.Range);
+                if (!_gates.TryGetValue(request.Range, out var gate))
+                {
+                    gate = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _gates.Add(request.Range, gate);
+                }
+
+                task = gate.Task;
+            }
+
+            return await task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        internal void Complete(string range, StyleAssetResult result)
+        {
+            lock (_gate)
+            {
+                if (!_gates.TryGetValue(range, out var gate))
+                    throw new InvalidOperationException($"Range '{range}' has not started.");
+                gate.TrySetResult(result);
+            }
+        }
+
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
     }
 
     private sealed class ProbeMessageException(string? message, bool throws = false) : Exception

@@ -16,6 +16,7 @@ public enum StyleLayerType
     Fill = 0,
     Line = 1,
     Symbol = 2,
+    FillExtrusion = 3,
 }
 
 // These are deliberately internal: the public style surface keeps the
@@ -170,6 +171,7 @@ public sealed class CompiledLayer
     private readonly StyleValue<LineJoin>? _lineJoin;
     private readonly StyleValue<IReadOnlyList<double>>? _lineDashArray;
     private readonly CompiledSymbolStyle? _symbol;
+    private readonly CompiledFillExtrusionStyle? _fillExtrusion;
 
     private CompiledLayer(
         string id,
@@ -192,7 +194,8 @@ public sealed class CompiledLayer
         StyleValue<LineJoin>? lineJoin,
         StyleValue<IReadOnlyList<double>>? lineDashArray,
         CompiledSymbolStyle? symbol = null,
-        int documentLayerIndex = -1)
+        int documentLayerIndex = -1,
+        CompiledFillExtrusionStyle? fillExtrusion = null)
     {
         Id = id;
         Type = type;
@@ -212,6 +215,7 @@ public sealed class CompiledLayer
         _lineJoin = lineJoin;
         _lineDashArray = lineDashArray;
         _symbol = symbol;
+        _fillExtrusion = fillExtrusion;
         DocumentLayerIndex = documentLayerIndex;
         var paintDependencies = StyleDependencies.None;
         paintDependencies |= fillColor?.Dependencies ?? StyleDependencies.None;
@@ -223,6 +227,10 @@ public sealed class CompiledLayer
         paintDependencies |= _lineCap?.Dependencies ?? StyleDependencies.None;
         paintDependencies |= _lineJoin?.Dependencies ?? StyleDependencies.None;
         paintDependencies |= _lineDashArray?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= fillExtrusion?.Color.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= fillExtrusion?.Opacity.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= fillExtrusion?.Base.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= fillExtrusion?.Height.Dependencies ?? StyleDependencies.None;
         PaintDependencies = paintDependencies;
         PaintClass = DependencyClassifier.Classify(PaintDependencies);
         Fill = fill;
@@ -417,6 +425,40 @@ public sealed class CompiledLayer
             symbol,
             documentLayerIndex);
 
+    internal static CompiledLayer CreateFillExtrusion(
+        string id,
+        string sourceId,
+        string sourceLayer,
+        double minZoom,
+        double maxZoom,
+        bool visible,
+        CompiledFilter filter,
+        CompiledFillExtrusionStyle extrusion,
+        int documentLayerIndex = -1) =>
+        new(
+            id,
+            StyleLayerType.FillExtrusion,
+            sourceId,
+            sourceLayer,
+            minZoom,
+            maxZoom,
+            visible,
+            filter,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            fillExtrusion: extrusion,
+            documentLayerIndex: documentLayerIndex);
+
     public string Id { get; }
     public StyleLayerType Type { get; }
     public string SourceId { get; }
@@ -432,6 +474,8 @@ public sealed class CompiledLayer
     public LinePaint? Line { get; }
 
     internal CompiledSymbolStyle? Symbol => _symbol;
+
+    internal CompiledFillExtrusionStyle? FillExtrusion => _fillExtrusion;
 
     internal StyleDependencies SymbolDependencies => _symbol?.Dependencies ?? StyleDependencies.None;
 
@@ -526,6 +570,28 @@ public sealed class CompiledLayer
         return _symbol.Evaluate(context);
     }
 
+    internal EvaluationResult<FillExtrusionPaint> EvaluateFillExtrusion(StyleEvaluationContext context)
+    {
+        if (Type != StyleLayerType.FillExtrusion || _fillExtrusion is null)
+        {
+            throw new InvalidOperationException("EvaluateFillExtrusion can only be called for fill-extrusion layers.");
+        }
+
+        var color = _fillExtrusion.Color.Evaluate(context);
+        if (!color.IsSuccess)
+        {
+            return EvaluationResult<FillExtrusionPaint>.Failed(color.Failure);
+        }
+
+        var opacity = _fillExtrusion.Opacity.Evaluate(context);
+        if (!opacity.IsSuccess)
+        {
+            return EvaluationResult<FillExtrusionPaint>.Failed(opacity.Failure);
+        }
+
+        return EvaluationResult<FillExtrusionPaint>.Success(new FillExtrusionPaint(color.Value, opacity.Value));
+    }
+
     internal bool TryGetConstantFillColor(out StyleColor value) => TryGetConstant(_fillColor, out value);
 
     internal bool TryGetConstantFillOpacity(out double value) => TryGetConstant(_fillOpacity, out value);
@@ -546,7 +612,13 @@ public sealed class CompiledLayer
     internal bool TryGetConstantLineDashArray(out IReadOnlyList<double> value) =>
         TryGetConstant(_lineDashArray, out value);
 
-    /// <summary>Matches geometry plus filter for fill/line layers, and filter only for symbol layers.</summary>
+    internal bool TryGetConstantFillExtrusionColor(out StyleColor value) =>
+        TryGetConstant(_fillExtrusion?.Color, out value);
+
+    internal bool TryGetConstantFillExtrusionOpacity(out double value) =>
+        TryGetConstant(_fillExtrusion?.Opacity, out value);
+
+    /// <summary>Matches geometry plus filter for fill/line/fill-extrusion layers, and filter only for symbol layers.</summary>
     public bool Matches(DecodedFeature feature)
     {
         ArgumentNullException.ThrowIfNull(feature);
@@ -556,6 +628,7 @@ public sealed class CompiledLayer
             StyleLayerType.Fill => feature.Kind == MvtGeometryKind.Polygon,
             StyleLayerType.Line => feature.Kind == MvtGeometryKind.LineString,
             StyleLayerType.Symbol => true,
+            StyleLayerType.FillExtrusion => feature.Kind == MvtGeometryKind.Polygon,
             _ => false,
         };
 

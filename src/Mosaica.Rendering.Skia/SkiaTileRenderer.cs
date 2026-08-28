@@ -479,6 +479,14 @@ public sealed partial class SkiaTileRenderer :
             return new SkiaPaintDescriptor(result.Value.Color, result.Value.Opacity);
         }
 
+        if (layer.Type == StyleLayerType.FillExtrusion)
+        {
+            var result = layer.EvaluateFillExtrusion(context);
+            return result.IsSuccess
+                ? new SkiaPaintDescriptor(result.Value.Color, result.Value.Opacity)
+                : null;
+        }
+
         var line = layer.EvaluateLine(context);
         return line.IsSuccess
             ? new SkiaPaintDescriptor(

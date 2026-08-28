@@ -489,7 +489,6 @@ public class StyleCompilerTests
     [Theory]
     [InlineData("circle")]
     [InlineData("background")]
-    [InlineData("fill-extrusion")]
     public void UnsupportedLayerType_IsRejected(string type)
     {
         var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields("", type));

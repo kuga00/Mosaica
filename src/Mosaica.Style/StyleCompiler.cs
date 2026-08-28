@@ -358,6 +358,7 @@ public static class StyleCompiler
             "fill" => StyleLayerType.Fill,
             "line" => StyleLayerType.Line,
             "symbol" => StyleLayerType.Symbol,
+            "fill-extrusion" => StyleLayerType.FillExtrusion,
             _ => (StyleLayerType?)null,
         };
         if (type is null)
@@ -466,6 +467,7 @@ public static class StyleCompiler
         var filter = CompiledFilter.AlwaysTrue;
         ParsedFillPaint? fillPaint = null;
         ParsedLinePaint? linePaint = null;
+        ParsedFillExtrusionPaint? fillExtrusionPaint = null;
         var lineLayout = ParsedLineLayout.Default;
         var symbolLayout = type == StyleLayerType.Symbol ? ParsedSymbolLayout.CreateDefault() : null;
         var symbolPaint = type == StyleLayerType.Symbol ? ParsedSymbolPaint.CreateDefault() : null;
@@ -495,6 +497,10 @@ public static class StyleCompiler
                     ParseSymbolLayout(property.Value, $"{path}.layout", symbolLayout!, diagnostics, ref skipLayer);
                     visible = symbolLayout!.Visible;
                 }
+                else if (type == StyleLayerType.FillExtrusion)
+                {
+                    ParseFillExtrusionLayout(property.Value, $"{path}.layout", diagnostics, ref skipLayer, ref visible);
+                }
                 else
                 {
                     lineLayout = ParseLayout(
@@ -515,6 +521,10 @@ public static class StyleCompiler
                 else if (type == StyleLayerType.Line)
                 {
                     linePaint = ParseLinePaint(property.Value, $"{path}.paint", diagnostics, ref skipLayer);
+                }
+                else if (type == StyleLayerType.FillExtrusion)
+                {
+                    fillExtrusionPaint = ParseFillExtrusionPaint(property.Value, $"{path}.paint", diagnostics, ref skipLayer);
                 }
                 else
                 {
@@ -556,6 +566,21 @@ public static class StyleCompiler
                 visible,
                 filter,
                 symbolLayout!.Create(symbolPaint!),
+                documentLayerIndex);
+        }
+
+        if (type == StyleLayerType.FillExtrusion)
+        {
+            var parsed = fillExtrusionPaint ?? ParsedFillExtrusionPaint.Default;
+            return CompiledLayer.CreateFillExtrusion(
+                id,
+                sourceId,
+                sourceLayer,
+                minZoom,
+                maxZoom,
+                visible,
+                filter,
+                parsed.ToCompiled(),
                 documentLayerIndex);
         }
 
@@ -646,6 +671,218 @@ public static class StyleCompiler
         }
 
         return new ParsedLineLayout(visible, cap, join);
+    }
+
+    private static void ParseFillExtrusionLayout(
+        JsonElement layout,
+        string path,
+        List<StyleDiagnostic> diagnostics,
+        ref bool skipLayer,
+        ref bool visible)
+    {
+        try
+        {
+            RequireKind(layout, JsonValueKind.Object, path);
+            _ = ReadObject(layout, path);
+        }
+        catch (StyleCompileException exception)
+        {
+            AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+            skipLayer = true;
+            return;
+        }
+
+        foreach (var property in layout.EnumerateObject())
+        {
+            var propertyPath = $"{path}.{property.Name}";
+            try
+            {
+                if (property.Name == "visibility")
+                {
+                    visible = ReadVisibility(property.Value, propertyPath);
+                    continue;
+                }
+
+                throw Error(
+                    StyleErrorCode.Unsupported,
+                    propertyPath,
+                    $"Layout property '{property.Name}' is unsupported; the layer was skipped.");
+            }
+            catch (StyleCompileException exception)
+            {
+                AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+                skipLayer = true;
+            }
+        }
+    }
+
+    private static ParsedFillExtrusionPaint ParseFillExtrusionPaint(
+        JsonElement paint,
+        string path,
+        List<StyleDiagnostic> diagnostics,
+        ref bool skipLayer)
+    {
+        var values = ParsedFillExtrusionPaint.Default;
+        try
+        {
+            RequireKind(paint, JsonValueKind.Object, path);
+            _ = ReadObject(paint, path);
+        }
+        catch (StyleCompileException exception)
+        {
+            AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+            skipLayer = true;
+            return values;
+        }
+
+        var orderedDiagnostics = new List<(int Ordinal, StyleDiagnostic Diagnostic)>();
+        var propertyIndex = 0;
+        foreach (var property in paint.EnumerateObject())
+        {
+            var propertyPath = $"{path}.{property.Name}";
+            try
+            {
+                switch (property.Name)
+                {
+                    case "fill-extrusion-color":
+                        values.Color = NormalizeExtrusionColor(ParseConstantColor(property.Value, propertyPath));
+                        break;
+                    case "fill-extrusion-opacity":
+                        values.Opacity = ParseConstantNumeric(property.Value, propertyPath, 0.0, 1.0);
+                        break;
+                    case "fill-extrusion-base":
+                        values.SawBase = true;
+                        values.BasePropertyOrdinal = propertyIndex;
+                        values.Base = ParseFillExtrusionNumeric(property.Value, propertyPath);
+                        values.HasBase = true;
+                        break;
+                    case "fill-extrusion-height":
+                        values.SawHeight = true;
+                        values.Height = ParseFillExtrusionNumeric(property.Value, propertyPath);
+                        values.HasHeight = true;
+                        break;
+                    default:
+                        throw Error(
+                            StyleErrorCode.Unsupported,
+                            propertyPath,
+                            $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
+                }
+            }
+            catch (StyleCompileException exception)
+            {
+                orderedDiagnostics.Add((
+                    propertyIndex,
+                    new StyleDiagnostic(
+                        exception.Code,
+                        exception.JsonPath,
+                        exception.Message,
+                        RecoveryScope.Layer,
+                        DiagnosticDisposition.SkipLayer)));
+                skipLayer = true;
+            }
+
+            propertyIndex++;
+        }
+
+        if (values.SawBase && !values.SawHeight && values.HasBase)
+        {
+            orderedDiagnostics.Add((
+                values.BasePropertyOrdinal,
+                new StyleDiagnostic(
+                    StyleErrorCode.InvalidValue,
+                    $"{path}.fill-extrusion-base",
+                    "'fill-extrusion-height' must be explicitly present when 'fill-extrusion-base' is present; the layer was skipped.",
+                    RecoveryScope.Layer,
+                    DiagnosticDisposition.SkipLayer)));
+            skipLayer = true;
+        }
+
+        if (values.HasBase && values.HasHeight
+            && values.Base.TryGetConstant(out var baseValue)
+            && values.Height.TryGetConstant(out var heightValue)
+            && baseValue > heightValue)
+        {
+            orderedDiagnostics.Add((
+                values.BasePropertyOrdinal,
+                new StyleDiagnostic(
+                    StyleErrorCode.InvalidValue,
+                    $"{path}.fill-extrusion-base",
+                    "'fill-extrusion-base' must not exceed 'fill-extrusion-height'; the layer was skipped.",
+                    RecoveryScope.Layer,
+                    DiagnosticDisposition.SkipLayer)));
+            skipLayer = true;
+        }
+
+        foreach (var (_, diagnostic) in orderedDiagnostics.OrderBy(static entry => entry.Ordinal))
+        {
+            diagnostics.Add(diagnostic);
+        }
+
+        return values;
+    }
+
+    private static StyleValue<StyleColor> NormalizeExtrusionColor(StyleValue<StyleColor> color)
+    {
+        if (!color.TryGetConstant(out var value))
+        {
+            return color;
+        }
+
+        return StyleValue<StyleColor>.Constant(new StyleColor(value.R, value.G, value.B, byte.MaxValue));
+    }
+
+    private static FillExtrusionNumericDescriptor ParseFillExtrusionNumeric(JsonElement element, string path)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var properties = ReadObject(element, path);
+            if (!properties.TryGetValue("type", out var typeElement))
+            {
+                throw Error(StyleErrorCode.MissingRequiredProperty, $"{path}.type", "Identity descriptor type is required.");
+            }
+
+            if (typeElement.ValueKind != JsonValueKind.String
+                || !string.Equals(typeElement.GetString(), "identity", StringComparison.Ordinal))
+            {
+                throw Error(StyleErrorCode.Unsupported, $"{path}.type", "Only the 'identity' descriptor type is supported.");
+            }
+
+            if (!properties.TryGetValue("property", out var propertyElement))
+            {
+                throw Error(StyleErrorCode.MissingRequiredProperty, $"{path}.property", "Identity descriptor property is required.");
+            }
+
+            if (propertyElement.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(propertyElement.GetString()))
+            {
+                throw Error(StyleErrorCode.InvalidValue, $"{path}.property", "Identity descriptor property must be a non-blank string.");
+            }
+
+            foreach (var property in properties.Keys)
+            {
+                if (property is "type" or "property")
+                {
+                    continue;
+                }
+
+                throw Error(StyleErrorCode.Unsupported, $"{path}.{property}", "Identity descriptor contains an unsupported property.");
+            }
+
+            return FillExtrusionNumericDescriptor.FromIdentity(propertyElement.GetString()!);
+        }
+
+        if (element.ValueKind is JsonValueKind.Array)
+        {
+            ThrowUnsupportedExpression(element, path);
+        }
+
+        var value = ReadFiniteDouble(element, path);
+        if (value < 0.0)
+        {
+            throw Error(StyleErrorCode.InvalidValue, path, "Fill-extrusion base and height must be non-negative.");
+        }
+
+        return FillExtrusionNumericDescriptor.FromConstant(value);
     }
 
     private static void ParseSymbolLayout(
@@ -2633,6 +2870,24 @@ public static class StyleCompiler
         LineJoin Join)
     {
         internal static ParsedLineLayout Default => new(true, LineCap.Butt, LineJoin.Miter);
+    }
+
+    private sealed class ParsedFillExtrusionPaint
+    {
+        internal StyleValue<StyleColor> Color { get; set; } = StyleValue<StyleColor>.Constant(Black);
+        internal StyleValue<double> Opacity { get; set; } = StyleValue<double>.Constant(1.0);
+        internal FillExtrusionNumericDescriptor Base { get; set; } = FillExtrusionNumericDescriptor.FromConstant(0.0);
+        internal FillExtrusionNumericDescriptor Height { get; set; } = FillExtrusionNumericDescriptor.FromConstant(0.0);
+        internal bool HasBase { get; set; }
+        internal bool HasHeight { get; set; }
+        internal bool SawBase { get; set; }
+        internal bool SawHeight { get; set; }
+        internal int BasePropertyOrdinal { get; set; } = int.MaxValue;
+
+        internal static ParsedFillExtrusionPaint Default => new();
+
+        internal CompiledFillExtrusionStyle ToCompiled() =>
+            new(Color, Opacity, Base, Height);
     }
 
     private static StyleCompileException Error(

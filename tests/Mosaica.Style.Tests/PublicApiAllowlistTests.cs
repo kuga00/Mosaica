@@ -215,7 +215,7 @@ public sealed class PublicApiAllowlistTests
                 "C:.ctor(System.Double," + typeof(DecodedFeature).FullName + ")",
                 "P:Feature", "P:Zoom",
             ],
-            [typeof(StyleLayerType)] = ["F:Fill", "F:Line", "F:Symbol", "F:value__"],
+            [typeof(StyleLayerType)] = ["F:Fill", "F:Line", "F:Symbol", "F:FillExtrusion", "F:value__"],
             [typeof(SourceBindingRequest)] =
             ["P:Base", "P:Reference", "P:SourceId"],
             [typeof(SourceReferenceDescriptor)] =

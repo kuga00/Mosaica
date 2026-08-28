@@ -35,6 +35,8 @@ Mosaica/
 
 `src/` 配下は **いかなる MVVM ライブラリにも依存しない**（Epoxy / CommunityToolkit.Mvvm / ReactiveUI / Prism 等）。バインディングに必要な `INotifyPropertyChanged` / `INotifyCollectionChanged` はいずれも BCL のインターフェースであり、外部ライブラリを要さない。利用者に特定の MVVM フレームワークを強いることは、ライブラリが決めてよい範囲を超える。
 
+`fill-extrusion` は Skia backend では検証済みの 2D footprint fallback として描画する。3D mesh、pitch/perspective、root `light` による陰影は対応しない。
+
 `samples/` はこの制約の対象外とする。サンプルは利用者コードの実例であって配布物ではない。
 
 ### 正式 Avalonia サンプル

@@ -224,41 +224,55 @@ internal static class SkiaPathBuilder
 
     internal static SkiaPreparedFeature CreateFeature(DecodedFeature feature, CompiledLayer layer)
     {
-        if (feature.Geometry is MvtPolygonGeometry polygon && layer.Type == StyleLayerType.Fill)
+        if (feature.Geometry is MvtPolygonGeometry polygon
+            && layer.Type is StyleLayerType.Fill or StyleLayerType.FillExtrusion)
+        {
+            var paths = new List<SKPath>(polygon.Polygons.Count);
+            try
             {
-                var paths = new List<SKPath>(polygon.Polygons.Count);
-                try
+                foreach (var item in polygon.Polygons)
                 {
-                    foreach (var item in polygon.Polygons)
-                    {
-                        paths.Add(CreatePolygonPath(item));
-                    }
+                    paths.Add(CreatePolygonPath(item));
+                }
 
-                    var paint = layer.TryGetConstantFillColor(out var fillColor)
+                SkiaPaintDescriptor? paint;
+                SkiaPaintDescriptor? outline;
+                if (layer.Type == StyleLayerType.Fill)
+                {
+                    paint = layer.TryGetConstantFillColor(out var fillColor)
                         && layer.TryGetConstantFillOpacity(out var fillOpacity)
                         ? new SkiaPaintDescriptor(fillColor, fillOpacity)
                         : (SkiaPaintDescriptor?)null;
-                    var outline = layer.TryGetConstantFillOutlineColor(out var outlineColor)
+                    outline = layer.TryGetConstantFillOutlineColor(out var outlineColor)
                         && layer.TryGetConstantFillOpacity(out var outlineOpacity)
                         ? new SkiaPaintDescriptor(outlineColor, outlineOpacity, 1.0)
                         : (SkiaPaintDescriptor?)null;
-
-                    return new SkiaPreparedFeature(
-                        MvtGeometryKind.Polygon,
-                        paths.AsReadOnly(),
-                        paint,
-                        outline);
                 }
-                catch
+                else
                 {
-                    foreach (var path in paths)
-                    {
-                        path.Dispose();
-                    }
-
-                    throw;
+                    paint = layer.TryGetConstantFillExtrusionColor(out var extrusionColor)
+                        && layer.TryGetConstantFillExtrusionOpacity(out var extrusionOpacity)
+                        ? new SkiaPaintDescriptor(extrusionColor, extrusionOpacity)
+                        : (SkiaPaintDescriptor?)null;
+                    outline = null;
                 }
+
+                return new SkiaPreparedFeature(
+                    MvtGeometryKind.Polygon,
+                    paths.AsReadOnly(),
+                    paint,
+                    outline);
             }
+            catch
+            {
+                foreach (var path in paths)
+                {
+                    path.Dispose();
+                }
+
+                throw;
+            }
+        }
 
         if (feature.Geometry is MvtLineGeometry line && layer.Type == StyleLayerType.Line)
         {

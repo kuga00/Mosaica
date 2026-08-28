@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using Mosaica.Core;
+using Mosaica.Core.Sources;
 using Mosaica.PmTiles;
 using Mosaica.PmTiles.Io;
 using Mosaica.Rendering;
@@ -305,11 +306,32 @@ internal sealed class SampleMapResources : ISampleComposedResources
 
     internal void Commit(
         ISampleMapCommitTarget target,
-        SampleOptions options)
+        SampleOptions options) =>
+        CommitCore(target, options, _source, RuntimeBinding);
+
+    /// <summary>
+    /// Applies composed camera and resource state in the one production order
+    /// used by both the real owner and hermetic composition tests.
+    /// </summary>
+    internal static void CommitCore(
+        ISampleMapCommitTarget target,
+        SampleOptions options,
+        IMvtTileSource? source,
+        StyleRuntimeBinding? runtimeBinding)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(options);
+        ValidateCommitOptions(options);
 
+        target.SetCenter(new LngLat(options.Longitude, options.Latitude));
+        target.SetZoom(options.Zoom);
+        target.SetSource(source);
+        target.SetRuntimeBinding(runtimeBinding);
+        target.SetTileVisibilityDiagnosticsEnabled(true);
+    }
+
+    private static void ValidateCommitOptions(SampleOptions options)
+    {
         if (!double.IsFinite(options.Longitude)
             || !double.IsFinite(options.Latitude)
             || !double.IsFinite(options.Zoom)
@@ -319,12 +341,6 @@ internal sealed class SampleMapResources : ISampleComposedResources
         {
             throw new ArgumentException("The composed camera options are outside the supported range.", nameof(options));
         }
-
-        target.SetCenter(new LngLat(options.Longitude, options.Latitude));
-        target.SetZoom(options.Zoom);
-        target.SetSource(_source);
-        target.SetRuntimeBinding(RuntimeBinding);
-        target.SetTileVisibilityDiagnosticsEnabled(true);
     }
 
     void ISampleComposedResources.Commit(

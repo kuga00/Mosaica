@@ -223,6 +223,146 @@ public sealed class FillExtrusionFallbackTests
         }
     }
 
+    [Fact]
+    public void A8_OverzoomKeepsZ14TileAndScalesTheSameBuildingByCameraZoom()
+    {
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"openmaptiles":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"building-3d","type":"fill-extrusion","source":"openmaptiles","source-layer":"building","filter":["!has","hide_3d"],"paint":{"fill-extrusion-color":"#00ff00","fill-extrusion-opacity":1}}
+            ]}
+            """);
+        var bytes = MvtTileWithHide();
+        var tile = new TileId(14, 0, 0);
+        var placement = new TilePlacement(tile, 0);
+        var decoded = MvtDecoder.Decode(bytes);
+        var geometry = Assert.IsType<MvtPolygonGeometry>(decoded.Layers[0].Features[0].Geometry);
+        Assert.Equal(4, geometry.Polygons.Single().Exterior.Count);
+
+        // Keep the camera over the first building so both the native and
+        // overzoomed views inspect the exact same z14 tile and geometry.
+        var center = TileGrid.TileLocalToWorld(
+            new TileLocalPoint(1024, 1024),
+            new TileGeometryContext(placement, decoded.Layers[0].Extent));
+        var lowViewport = new ViewportSnapshot(
+            new CameraState(center, 14, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(1024, 1024), 1));
+        var highViewport = new ViewportSnapshot(
+            new CameraState(center, 16, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(1024, 1024), 1));
+
+        // A 1024px raster keeps the 4x overzoomed square away from every clip
+        // edge. This makes the raster measurement about the same geometry,
+        // rather than about viewport clipping; 5x/6x mutations remain visible.
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(1024, 1024), 1);
+        var renderer = new SkiaTileRenderer();
+        using var prepared = renderer.PrepareTile("openmaptiles", tile, decoded, style, default);
+        Assert.Equal(tile, prepared.Key.Tile);
+        Assert.Single(Assert.Single(prepared.TypedDrawables).Batches.Single().Features);
+
+        surface.Canvas.Clear(SKColors.Transparent);
+        using (var frame = renderer.BeginFrame(surface, lowViewport))
+        {
+            renderer.DrawTile(frame, prepared, placement);
+        }
+
+        RasterMetrics lowMetrics;
+        SKColor lowCenterColor;
+        using (var image = surface.OwnedSurface!.Snapshot())
+        {
+            lowMetrics = MeasureNonTransparentPixels(image);
+            lowCenterColor = ReadPixel(image, 512, 512);
+        }
+
+        surface.Canvas.Clear(SKColors.Transparent);
+        using (var frame = renderer.BeginFrame(surface, highViewport))
+        {
+            renderer.DrawTile(frame, prepared, placement);
+        }
+
+        RasterMetrics highMetrics;
+        SKColor highCenterColor;
+        using (var image = surface.OwnedSurface!.Snapshot())
+        {
+            highMetrics = MeasureNonTransparentPixels(image);
+            highCenterColor = ReadPixel(image, 512, 512);
+        }
+
+        Assert.InRange(lowCenterColor.Alpha, 254, 255);
+        Assert.Equal((byte)0, lowCenterColor.Red);
+        Assert.Equal((byte)255, lowCenterColor.Green);
+        Assert.Equal((byte)0, lowCenterColor.Blue);
+        Assert.InRange(highCenterColor.Alpha, 254, 255);
+        Assert.Equal((byte)0, highCenterColor.Red);
+        Assert.Equal((byte)255, highCenterColor.Green);
+        Assert.Equal((byte)0, highCenterColor.Blue);
+        Assert.InRange(lowMetrics.CenterX, 511.0, 513.0);
+        Assert.InRange(lowMetrics.CenterY, 511.0, 513.0);
+        Assert.InRange(highMetrics.CenterX, 511.0, 513.0);
+        Assert.InRange(highMetrics.CenterY, 511.0, 513.0);
+        Assert.True(highMetrics.MinX > 0 && highMetrics.MinY > 0
+                    && highMetrics.MaxX < 1023 && highMetrics.MaxY < 1023,
+            $"4x footprint must retain an all-around margin: "
+            + $"[{highMetrics.MinX},{highMetrics.MinY}]..[{highMetrics.MaxX},{highMetrics.MaxY}]");
+        Assert.InRange(Math.Abs(highMetrics.CenterX - lowMetrics.CenterX), 0.0, 1.0);
+        Assert.InRange(Math.Abs(highMetrics.CenterY - lowMetrics.CenterY), 0.0, 1.0);
+        Assert.InRange((double)highMetrics.Width / lowMetrics.Width, 3.8, 4.2);
+        Assert.InRange((double)highMetrics.Height / lowMetrics.Height, 3.8, 4.2);
+        Assert.InRange((double)highMetrics.Count / lowMetrics.Count, 14.0, 18.0);
+        Assert.True(lowMetrics.Count > 0);
+        Assert.True(highMetrics.Count > lowMetrics.Count);
+        Assert.Equal(bytes, MvtTileWithHide());
+    }
+
+    private readonly record struct RasterMetrics(
+        int MinX,
+        int MinY,
+        int MaxX,
+        int MaxY,
+        int Count)
+    {
+        internal int Width => MaxX - MinX + 1;
+        internal int Height => MaxY - MinY + 1;
+        internal double CenterX => (MinX + MaxX) / 2.0;
+        internal double CenterY => (MinY + MaxY) / 2.0;
+    }
+
+    private static RasterMetrics MeasureNonTransparentPixels(SKImage image)
+    {
+        using var pixels = image.PeekPixels();
+        Assert.NotNull(pixels);
+        var minX = image.Width;
+        var minY = image.Height;
+        var maxX = -1;
+        var maxY = -1;
+        var count = 0;
+        for (var y = 0; y < image.Height; y++)
+        {
+            for (var x = 0; x < image.Width; x++)
+            {
+                if (pixels!.GetPixelColor(x, y).Alpha == 0)
+                {
+                    continue;
+                }
+
+                minX = Math.Min(minX, x);
+                minY = Math.Min(minY, y);
+                maxX = Math.Max(maxX, x);
+                maxY = Math.Max(maxY, y);
+                count++;
+            }
+        }
+
+        Assert.True(count > 0, "the extrusion must paint at least one non-transparent pixel");
+        return new RasterMetrics(minX, minY, maxX, maxY, count);
+    }
+
+    private static SKColor ReadPixel(SKImage image, int x, int y)
+    {
+        using var pixels = image.PeekPixels();
+        Assert.NotNull(pixels);
+        return pixels!.GetPixelColor(x, y);
+    }
+
     private static string Style(string layer) => $"{{\"version\":8,\"sources\":{{\"s\":{{\"type\":\"vector\",\"url\":\"x\"}}}},\"layers\":[{{{layer}}}]}}";
 
     private static ViewportSnapshot ViewportAtTileCenter(SizeD size, TileId tile, double zoom)

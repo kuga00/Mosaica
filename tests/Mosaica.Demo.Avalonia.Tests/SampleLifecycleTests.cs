@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Media.Imaging;
 using Mosaica.Core;
+using Mosaica.Core.Sources;
 using Mosaica.Demo.Avalonia;
 using Mosaica.Style;
 using Mosaica.Rendering;
@@ -34,6 +35,55 @@ public sealed class SampleLifecycleTests
         {
             window.Close();
             await map.DisposeAsync();
+        }
+    });
+
+    [Fact]
+    public Task OverzoomCommitUsesCameraZoomAndNativeTileRange() => RunOnUiThread(async () =>
+    {
+        var source = new RecordingMvtTileSource(maxZoom: 14);
+        var context = StyleDocumentContext.Load(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"https://example.test/{z}/{x}/{y}.pbf\"]}},\"layers\":[{\"id\":\"water\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"water\"}]}"u8,
+            new StyleBaseLocation("file:///sample.json"));
+        var binding = new StyleRuntimeBinding(context, new RecordingAssetResolver());
+        var resources = new RecordingComposedResources(source, binding);
+        var backend = new RecordingCompositionBackend(resources: resources);
+        var pendingPosts = new List<Action>();
+        var window = new MainWindow(
+            new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, 16),
+            usageError: null,
+            compositionBackend: backend,
+            dispatcherPost: pendingPosts.Add);
+
+        try
+        {
+            window.Show();
+            Layout(window, 256, 192);
+            var startup = window.StartupTaskForTesting;
+            Assert.NotNull(startup);
+            await startup!.WaitAsync(TimeSpan.FromSeconds(2));
+
+            Assert.Equal(16, window.MapForTesting.Zoom);
+            Assert.Equal(16, ReadViewportZoom(window.MapForTesting));
+            Assert.Equal(16, resources.LastCommittedZoomForTesting);
+
+            for (var attempt = 0; attempt < 100 && source.FetchCountForTesting == 0; attempt++)
+            {
+                await Task.Delay(20);
+            }
+
+            Assert.True(source.FetchCountForTesting > 0, "the recording source must receive coverage fetches");
+            Assert.All(source.FetchesForTesting, tile => Assert.Equal(14, tile.Z));
+            Assert.DoesNotContain(source.FetchesForTesting, static tile => tile.Z > 14);
+            Assert.Equal(16, window.MapForTesting.Zoom);
+            Assert.Equal(16, ReadViewportZoom(window.MapForTesting));
+
+            DrainPendingPosts(pendingPosts);
+            Assert.Contains("z=16.00", window.StatusTextForTesting, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await CloseSampleWindow(window);
         }
     });
 
@@ -799,6 +849,16 @@ public sealed class SampleLifecycleTests
         return (int)property.GetValue(map)!;
     }
 
+    private static double ReadViewportZoom(Mosaica.UI.Avalonia.MapControl map)
+    {
+        var property = typeof(Mosaica.UI.Avalonia.MapControl).GetProperty(
+            "Viewport",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            ?? throw new MissingMemberException("MapControl.Viewport");
+        var viewport = (ViewportSnapshot)property.GetValue(map)!;
+        return viewport.Camera.Zoom;
+    }
+
     private static void RecordOccurrenceForTesting(
         RuntimeDiagnosticCollector collector,
         StyleDiagnostic diagnostic)
@@ -822,11 +882,12 @@ public sealed class SampleLifecycleTests
 
         internal RecordingCompositionBackend(
             bool blockCompose = false,
-            string? failingStage = null)
+            string? failingStage = null,
+            RecordingComposedResources? resources = null)
         {
             _blockCompose = blockCompose;
             _failingStage = failingStage;
-            Resources = new RecordingComposedResources();
+            Resources = resources ?? new RecordingComposedResources();
         }
 
         internal TaskCompletionSource<object?> ComposeStarted { get; } = new(
@@ -876,14 +937,25 @@ public sealed class SampleLifecycleTests
 
     private sealed class RecordingComposedResources : ISampleComposedResources
     {
-        internal RecordingComposedResources()
+        internal RecordingComposedResources(
+            IMvtTileSource? source = null,
+            StyleRuntimeBinding? runtimeBinding = null)
         {
             Style = StyleDocumentContext.Load(
                 "{\"version\":8,\"sources\":{},\"layers\":[]}"u8,
                 new StyleBaseLocation("file:///sample.json")).Style;
+            Source = source;
+            RuntimeBinding = runtimeBinding;
+            if (runtimeBinding is not null)
+            {
+                Style = runtimeBinding.Context.Style;
+            }
         }
 
         internal CompiledStyle Style { get; }
+        internal IMvtTileSource? Source { get; }
+        internal StyleRuntimeBinding? RuntimeBinding { get; }
+        internal double LastCommittedZoomForTesting { get; private set; }
         internal int CommitCount { get; private set; }
         internal int DisposeCount { get; private set; }
         internal Action? OnDispose { get; set; }
@@ -894,11 +966,8 @@ public sealed class SampleLifecycleTests
         public void Commit(ISampleMapCommitTarget target, SampleOptions options)
         {
             CommitCount++;
-            target.SetCenter(new LngLat(options.Longitude, options.Latitude));
-            target.SetZoom(options.Zoom);
-            target.SetSource(null);
-            target.SetRuntimeBinding(null);
-            target.SetTileVisibilityDiagnosticsEnabled(true);
+            LastCommittedZoomForTesting = options.Zoom;
+            SampleMapResources.CommitCore(target, options, Source, RuntimeBinding);
         }
 
         public ValueTask DisposeAsync()
@@ -913,6 +982,62 @@ public sealed class SampleLifecycleTests
 
             return ValueTask.CompletedTask;
         }
+    }
+
+    private sealed class RecordingMvtTileSource : IMvtTileSource
+    {
+        private readonly object _gate = new();
+        private readonly List<TileId> _fetches = new();
+
+        internal RecordingMvtTileSource(int maxZoom)
+        {
+            Descriptor = new MvtTileSourceDescriptor(
+                "source",
+                new TilePyramidSpec(0, maxZoom, wrapX: false));
+        }
+
+        internal MvtTileSourceDescriptor Descriptor { get; }
+
+        MvtTileSourceDescriptor IMvtTileSource.Descriptor => Descriptor;
+
+        internal int FetchCountForTesting
+        {
+            get
+            {
+                lock (_gate) return _fetches.Count;
+            }
+        }
+
+        internal IReadOnlyList<TileId> FetchesForTesting
+        {
+            get
+            {
+                lock (_gate) return _fetches.ToArray();
+            }
+        }
+
+        public ValueTask<MvtFetchResult> FetchAsync(
+            TileId tile,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_gate) _fetches.Add(tile);
+            return new ValueTask<MvtFetchResult>(
+                MvtFetchResult.FromNoData(tile, NoDataReason.Empty));
+        }
+    }
+
+    private sealed class RecordingAssetResolver : IStyleAssetResolver
+    {
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            GlyphAssetBindingRequest request,
+            CancellationToken cancellationToken) =>
+            new(StyleAssetResult.FromNotFound());
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            SpriteAssetBindingRequest request,
+            CancellationToken cancellationToken) =>
+            new(StyleAssetResult.FromNotFound());
     }
 
     // RuntimeDiagnosticEvent has an internal constructor by design; this

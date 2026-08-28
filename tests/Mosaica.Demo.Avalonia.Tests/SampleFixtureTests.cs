@@ -89,11 +89,9 @@ public sealed class SampleFixtureTests
                     Assert.True(map.Bounds.Height > 0);
                     Assert.Equal(options!.Longitude, map.Center.Longitude, precision: 12);
                     Assert.Equal(options.Latitude, map.Center.Latitude, precision: 12);
-                    var expectedZoom = Math.Clamp(
-                        options.Zoom,
-                        resources!.Source.Descriptor.Pyramid.MinZoom,
-                        resources.Source.Descriptor.Pyramid.MaxZoom);
-                    Assert.Equal(expectedZoom, map.Zoom, precision: 12);
+                    // Camera zoom is owned by MapControl.  The PMTiles native
+                    // range only constrains the TileId selected for coverage.
+                    Assert.Equal(options.Zoom, map.Zoom, precision: 12);
 
                     TileVisibilitySnapshot? snapshot = null;
                     for (var attempt = 0; attempt < 240; attempt++)
@@ -113,6 +111,12 @@ public sealed class SampleFixtureTests
 
                     Assert.NotNull(snapshot);
                     Assert.NotEmpty(snapshot!.Entries);
+                    Assert.All(
+                        snapshot.Entries,
+                        entry => Assert.InRange(
+                            entry.Placement.Tile.Z,
+                            resources!.Source.Descriptor.Pyramid.MinZoom,
+                            resources.Source.Descriptor.Pyramid.MaxZoom));
                     Assert.Contains(snapshot.Entries, static entry =>
                         entry.State is TileVisibilityState.IncludedInDrawPlan
                             or TileVisibilityState.ReadyAwaitingDrawPlan

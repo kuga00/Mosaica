@@ -43,6 +43,10 @@ public sealed class MapControl : Control, IAsyncDisposable
         AffectsRender<MapControl>(CenterProperty, ZoomProperty, StyleProperty, SourceProperty);
         CenterProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnCenterChanged(args));
         ZoomProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnZoomChanged(args));
+        MinimumZoomProperty.Changed.AddClassHandler<MapControl>(
+            static (control, args) => control.OnMinimumZoomChanged(args));
+        MaximumZoomProperty.Changed.AddClassHandler<MapControl>(
+            static (control, args) => control.OnMaximumZoomChanged(args));
         StyleProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnStyleChanged(args));
         StyleRuntimeBindingProperty.Changed.AddClassHandler<MapControl>(
             static (control, args) => control.OnStyleRuntimeBindingChanged(args));
@@ -91,6 +95,20 @@ public sealed class MapControl : Control, IAsyncDisposable
     public static readonly StyledProperty<LngLat> CenterProperty =
         AvaloniaProperty.Register<MapControl, LngLat>(
             nameof(Center), coerce: static (control, value) => ((MapControl)control).CoerceCenter(value));
+
+    /// <summary>Gets or sets the minimum camera zoom accepted by this control.</summary>
+    public static readonly StyledProperty<double> MinimumZoomProperty =
+        AvaloniaProperty.Register<MapControl, double>(
+            nameof(MinimumZoom),
+            defaultValue: 0,
+            coerce: static (control, value) => ((MapControl)control).CoerceMinimumZoom(value));
+
+    /// <summary>Gets or sets the maximum camera zoom accepted by this control.</summary>
+    public static readonly StyledProperty<double> MaximumZoomProperty =
+        AvaloniaProperty.Register<MapControl, double>(
+            nameof(MaximumZoom),
+            defaultValue: TileId.MaxZoomLevel,
+            coerce: static (control, value) => ((MapControl)control).CoerceMaximumZoom(value));
 
     public static readonly StyledProperty<double> ZoomProperty =
         AvaloniaProperty.Register<MapControl, double>(
@@ -179,6 +197,36 @@ public sealed class MapControl : Control, IAsyncDisposable
             }
 
             SetValue(ZoomProperty, value);
+        }
+    }
+
+    public double MinimumZoom
+    {
+        get => GetValue(MinimumZoomProperty);
+        set
+        {
+            EnsureUiThread();
+            if (_disposed)
+            {
+                return;
+            }
+
+            SetValue(MinimumZoomProperty, value);
+        }
+    }
+
+    public double MaximumZoom
+    {
+        get => GetValue(MaximumZoomProperty);
+        set
+        {
+            EnsureUiThread();
+            if (_disposed)
+            {
+                return;
+            }
+
+            SetValue(MaximumZoomProperty, value);
         }
     }
 
@@ -653,6 +701,47 @@ public sealed class MapControl : Control, IAsyncDisposable
         CommitCamera();
     }
 
+    private void OnMinimumZoomChanged(AvaloniaPropertyChangedEventArgs args)
+    {
+        EnsureUiThread();
+        if (_disposed)
+        {
+            return;
+        }
+
+        var minimum = args.GetNewValue<double>();
+        var effectiveZoom = Math.Clamp(Zoom, minimum, MaximumZoom);
+        if (effectiveZoom == Zoom)
+        {
+            return;
+        }
+
+        // A range transaction supersedes an interactive callback before the
+        // camera state is changed.  The coalescer may retain the physical
+        // callback, but its generation is stale and it cannot submit it.
+        _interactiveRefresh.CancelWithoutRefresh();
+        ApplyCamera(Center, effectiveZoom);
+    }
+
+    private void OnMaximumZoomChanged(AvaloniaPropertyChangedEventArgs args)
+    {
+        EnsureUiThread();
+        if (_disposed)
+        {
+            return;
+        }
+
+        var maximum = args.GetNewValue<double>();
+        var effectiveZoom = Math.Clamp(Zoom, MinimumZoom, maximum);
+        if (effectiveZoom == Zoom)
+        {
+            return;
+        }
+
+        _interactiveRefresh.CancelWithoutRefresh();
+        ApplyCamera(Center, effectiveZoom);
+    }
+
     private void OnStyleChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
@@ -725,24 +814,9 @@ public sealed class MapControl : Control, IAsyncDisposable
         _interactiveRefresh.CancelWithoutRefresh();
         var source = args.GetNewValue<IMvtTileSource?>();
 
-        // Re-coerce an existing zoom when a source introduces a tighter native
-        // range. This is deliberately a camera transaction so observers see one
-        // committed state rather than a transient invalid zoom.
-        var zoomChanged = false;
-        if (source is not null)
-        {
-            var clampedZoom = Math.Clamp(
-                Zoom,
-                source.Descriptor.Pyramid.MinZoom,
-                source.Descriptor.Pyramid.MaxZoom);
-            zoomChanged = clampedZoom != Zoom;
-            _controller.SetSource(source, refresh: !zoomChanged);
-            if (zoomChanged) ApplyCamera(Center, clampedZoom);
-        }
-        else
-        {
-            _controller.SetSource(null);
-        }
+        // A source controls data-zoom selection only.  It must never change
+        // the continuous camera zoom, which is owned by this control's range.
+        _controller.SetSource(source);
 
         UpdateSourceStyleDiagnostic();
         RequestInvalidate();
@@ -866,9 +940,36 @@ public sealed class MapControl : Control, IAsyncDisposable
             throw new ArgumentException($"Zoom must be finite, but was {value}.", nameof(value));
         }
 
-        if (Source is { } source)
+        return Math.Clamp(value, MinimumZoom, MaximumZoom);
+    }
+
+    private double CoerceMinimumZoom(double value)
+    {
+        if (!double.IsFinite(value)
+            || value < 0
+            || value > TileId.MaxZoomLevel
+            || value > MaximumZoom)
         {
-            return Math.Clamp(value, source.Descriptor.Pyramid.MinZoom, source.Descriptor.Pyramid.MaxZoom);
+            throw new ArgumentOutOfRangeException(
+                nameof(MinimumZoom),
+                value,
+                $"MinimumZoom must be finite and in [0, MaximumZoom] (MaximumZoom={MaximumZoom}).");
+        }
+
+        return value;
+    }
+
+    private double CoerceMaximumZoom(double value)
+    {
+        if (!double.IsFinite(value)
+            || value < 0
+            || value > TileId.MaxZoomLevel
+            || value < MinimumZoom)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaximumZoom),
+                value,
+                $"MaximumZoom must be finite and in [MinimumZoom, {TileId.MaxZoomLevel}] (MinimumZoom={MinimumZoom}).");
         }
 
         return value;

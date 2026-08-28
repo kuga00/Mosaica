@@ -109,13 +109,15 @@ public sealed class Stage2InputTests
                 control.DisposeAsync().AsTask().GetAwaiter().GetResult();
             }
 
-            // The requested value (1.9 + 0.25) exceeds the source maximum. The
+            // The requested value (1.9 + 0.25) exceeds the control maximum. The
             // anchor must be solved at the clamped effective zoom (2), not at
-            // the out-of-range provisional value (2.15).
+            // the out-of-range provisional value (2.15).  The source's native
+            // range is deliberately wider than the camera range here.
             var clampedAnchorScheduler = new ManualAnimationFrameScheduler();
             var clampedAnchor = CreateControl(
                 clampedAnchorScheduler,
                 new TilePyramidSpec(0, 2, wrapX: true));
+            clampedAnchor.MaximumZoom = 2;
             clampedAnchor.Zoom = 1.9;
             var clampedAnchorWindow = new Window
             {
@@ -150,6 +152,8 @@ public sealed class Stage2InputTests
 
             var clampedScheduler = new ManualAnimationFrameScheduler();
             var clamped = CreateControl(clampedScheduler, new TilePyramidSpec(1, 2, wrapX: true));
+            clamped.MinimumZoom = 1;
+            clamped.MaximumZoom = 2;
             clamped.Zoom = 2;
             var clampedWindow = new Window { Width = 100, Height = 100, Content = clamped };
             try
@@ -189,6 +193,486 @@ public sealed class Stage2InputTests
             {
                 clampedWindow.Close();
                 clamped.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    [Fact]
+    public void CameraRangeIsFiniteTransactionalAndSourceIndependent()
+    {
+        Stage1AcceptanceTests.RunOnHeadlessUi(() =>
+        {
+            var scheduler = new ManualAnimationFrameScheduler();
+            var source14 = new FakeSource(new TilePyramidSpec(0, 14, wrapX: false), "native14");
+            var source10 = new FakeSource(new TilePyramidSpec(0, 10, wrapX: false), "native10");
+            var control = new MapControl(scheduler)
+            {
+                Style = CreateStyle(),
+            };
+            var window = new Window { Width = 128, Height = 96, Content = control };
+            try
+            {
+                control.Zoom = 16;
+                control.Source = source14;
+                window.Show();
+                Layout(window, 128, 96);
+
+                Assert.Equal(0, control.MinimumZoom);
+                Assert.Equal(TileId.MaxZoomLevel, control.MaximumZoom);
+                Assert.Equal(16, control.Zoom);
+                Assert.Equal(16, control.Viewport.Camera.Zoom);
+                Assert.All(control.Placements, placement => Assert.InRange(placement.Tile.Z, 0, 14));
+
+                var events = 0;
+                control.CameraChanged += (_, _) => events++;
+                var beforeSubmit = control.SubmitCount;
+                var beforeInvalidation = control.InvalidateRequestCount;
+
+                control.MaximumZoom = 15;
+                Assert.Equal(15, control.Zoom);
+                Assert.Equal(15, control.Viewport.Camera.Zoom);
+                Assert.Equal(1, events);
+                Assert.Equal(beforeSubmit + 1, control.SubmitCount);
+                Assert.Equal(beforeInvalidation + 1, control.InvalidateRequestCount);
+
+                // An in-range range change does not mutate the camera.
+                var beforeNoOpEvents = events;
+                var beforeNoOpSubmit = control.SubmitCount;
+                var beforeNoOpInvalidation = control.InvalidateRequestCount;
+                control.MaximumZoom = 20;
+                Assert.Equal(15, control.Zoom);
+                Assert.Equal(beforeNoOpEvents, events);
+                Assert.Equal(beforeNoOpSubmit, control.SubmitCount);
+                Assert.Equal(beforeNoOpInvalidation, control.InvalidateRequestCount);
+                control.MaximumZoom = 20; // equivalent assignment is also a no-op.
+                Assert.Equal(beforeNoOpEvents, events);
+                Assert.Equal(beforeNoOpSubmit, control.SubmitCount);
+                Assert.Equal(beforeNoOpInvalidation, control.InvalidateRequestCount);
+
+                var beforeInvalidRange = (
+                    MinimumZoom: control.MinimumZoom,
+                    MaximumZoom: control.MaximumZoom,
+                    Zoom: control.Zoom,
+                    SubmitCount: control.SubmitCount,
+                    InvalidateRequestCount: control.InvalidateRequestCount,
+                    Events: events);
+                Assert.Throws<ArgumentOutOfRangeException>(() => control.MinimumZoom = double.NaN);
+                Assert.Throws<ArgumentOutOfRangeException>(() => control.MinimumZoom = double.PositiveInfinity);
+                Assert.Throws<ArgumentOutOfRangeException>(() => control.MinimumZoom = -1);
+                Assert.Throws<ArgumentOutOfRangeException>(() => control.MaximumZoom = double.NaN);
+                Assert.Throws<ArgumentOutOfRangeException>(() => control.MaximumZoom = double.NegativeInfinity);
+                Assert.Throws<ArgumentOutOfRangeException>(() => control.MaximumZoom = TileId.MaxZoomLevel + 1d);
+                Assert.Throws<ArgumentOutOfRangeException>(() => control.MinimumZoom = 21);
+                Assert.Equal(beforeInvalidRange.MinimumZoom, control.MinimumZoom);
+                Assert.Equal(beforeInvalidRange.MaximumZoom, control.MaximumZoom);
+                Assert.Equal(beforeInvalidRange.Zoom, control.Zoom);
+                Assert.Equal(beforeInvalidRange.SubmitCount, control.SubmitCount);
+                Assert.Equal(beforeInvalidRange.InvalidateRequestCount, control.InvalidateRequestCount);
+                Assert.Equal(beforeInvalidRange.Events, events);
+
+                control.Zoom = 4;
+                var beforeMinimum = events;
+                control.MinimumZoom = 5;
+                Assert.Equal(5, control.Zoom);
+                Assert.Equal(5, control.Viewport.Camera.Zoom);
+                Assert.Equal(beforeMinimum + 1, events);
+
+                control.Source = source10;
+                Assert.Equal(5, control.Zoom);
+                Assert.Equal(5, control.Viewport.Camera.Zoom);
+                Assert.All(control.Placements, placement => Assert.InRange(placement.Tile.Z, 0, 10));
+                control.Source = null;
+                Assert.Equal(5, control.Zoom);
+            }
+            finally
+            {
+                window.Close();
+                control.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    [Fact]
+    public void InvalidMaximumBelowMinimumIsTransactional()
+    {
+        Stage1AcceptanceTests.RunOnHeadlessUi(() =>
+        {
+            var scheduler = new ManualAnimationFrameScheduler();
+            var control = CreateControl(scheduler, new TilePyramidSpec(0, 14, wrapX: false));
+            var window = new Window { Width = 128, Height = 96, Content = control };
+            try
+            {
+                window.Show();
+                Layout(window, 128, 96);
+                control.MinimumZoom = 5;
+                control.Zoom = 8;
+
+                var before = (
+                    MinimumZoom: control.MinimumZoom,
+                    MaximumZoom: control.MaximumZoom,
+                    Zoom: control.Zoom,
+                    Center: control.Center,
+                    Viewport: control.Viewport,
+                    Events: 0,
+                    Submits: control.SubmitCount,
+                    Invalidates: control.InvalidateRequestCount);
+                var events = 0;
+                control.CameraChanged += (_, _) => events++;
+
+                Assert.Throws<ArgumentOutOfRangeException>(() => control.MaximumZoom = 4);
+
+                Assert.Equal(before.MinimumZoom, control.MinimumZoom);
+                Assert.Equal(before.MaximumZoom, control.MaximumZoom);
+                Assert.Equal(before.Zoom, control.Zoom);
+                Assert.Equal(before.Center, control.Center);
+                Assert.Same(before.Viewport, control.Viewport);
+                Assert.Equal(0, events);
+                Assert.Equal(before.Submits, control.SubmitCount);
+                Assert.Equal(before.Invalidates, control.InvalidateRequestCount);
+            }
+            finally
+            {
+                window.Close();
+                control.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    [Fact]
+    public void NativeMaxDoesNotBlockFractionalWheelButMaximumZoomDoes()
+    {
+        Stage1AcceptanceTests.RunOnHeadlessUi(() =>
+        {
+            var scheduler = new ManualAnimationFrameScheduler();
+            var source = new FakeSource(new TilePyramidSpec(0, 14, wrapX: true), "native14");
+            var control = new MapControl(scheduler)
+            {
+                Source = source,
+                Style = CreateStyle(),
+                Zoom = 14,
+            };
+            var window = new Window { Width = 100, Height = 100, Content = control };
+            try
+            {
+                window.Show();
+                Layout(window, 100, 100);
+                var pointer = new Point(76, 23);
+                var beforeWorld = new ScreenProjector(control.Viewport)
+                    .Unproject(new ScreenPoint(pointer.X, pointer.Y));
+                var beforeEvents = 0;
+                control.CameraChanged += (_, _) => beforeEvents++;
+
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+                Assert.Equal(14.25, control.Zoom, precision: 12);
+                Assert.Equal(14.25, control.Viewport.Camera.Zoom, precision: 12);
+                Assert.Equal(1, beforeEvents);
+                Assert.All(control.Placements, placement => Assert.InRange(placement.Tile.Z, 0, 14));
+                var afterWorld = new ScreenProjector(control.Viewport)
+                    .Unproject(new ScreenPoint(pointer.X, pointer.Y));
+                Assert.Equal(beforeWorld.X, afterWorld.X, precision: 6);
+                Assert.Equal(beforeWorld.Y, afterWorld.Y, precision: 6);
+
+                control.MaximumZoom = 14.25;
+                var submits = control.SubmitCount;
+                var events = beforeEvents;
+                Assert.False(control.ApplyWheelForTesting(1, pointer));
+                Assert.Equal(14.25, control.Zoom, precision: 12);
+                Assert.Equal(submits, control.SubmitCount);
+                Assert.Equal(events, beforeEvents);
+            }
+            finally
+            {
+                window.Close();
+                control.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    [Fact]
+    public Task NativeSourceSwapPreservesCameraZoomAndUsesEachNativeMaximum() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var scheduler = new ManualAnimationFrameScheduler();
+            var options = new TileLoadCoordinatorOptions(
+                maxConcurrentFetches: 1,
+                maxConcurrentDecodePrepares: 1,
+                workerCount: 1)
+            {
+                Decoder = static _ => new DecodedVectorTile([]),
+            };
+            var source14 = new FakeSource(
+                new TilePyramidSpec(0, 14, wrapX: false),
+                "native14-swap",
+                returnData: true);
+            var source10 = new FakeSource(
+                new TilePyramidSpec(0, 10, wrapX: false),
+                "native10-swap",
+                returnData: true);
+            var control = new MapControl(scheduler, options)
+            {
+                Style = CreateStyle(),
+                Zoom = 16,
+            };
+            var window = new Window { Width = 128, Height = 96, Content = control };
+            var events = 0;
+
+            try
+            {
+                window.Show();
+                Layout(window, 128, 96);
+                control.CameraChanged += (_, _) => events++;
+
+                control.Source = source14;
+                var source14Coverage = await WaitForCurrentCoverageAsync(control);
+                Assert.NotEmpty(source14Coverage);
+                Assert.Equal(16, control.Zoom);
+                Assert.Equal(16, control.Viewport.Camera.Zoom);
+                Assert.All(source14Coverage, static tile => Assert.Equal(14, tile.Z));
+                Assert.All(control.Placements, static placement => Assert.Equal(14, placement.Tile.Z));
+                Assert.All(SnapshotFetches(source14), static tile => Assert.Equal(14, tile.Z));
+                Assert.NotEmpty(SnapshotFetches(source14));
+
+                control.Source = source10;
+                var source10Coverage = await WaitForCurrentCoverageAsync(control);
+                Assert.NotEmpty(source10Coverage);
+                Assert.Equal(16, control.Zoom);
+                Assert.Equal(16, control.Viewport.Camera.Zoom);
+                Assert.All(source10Coverage, static tile => Assert.Equal(10, tile.Z));
+                Assert.All(control.Placements, static placement => Assert.Equal(10, placement.Tile.Z));
+                Assert.All(SnapshotFetches(source10), static tile => Assert.Equal(10, tile.Z));
+                Assert.NotEmpty(SnapshotFetches(source10));
+                Assert.All(SnapshotFetches(source14), static tile => Assert.Equal(14, tile.Z));
+
+                control.Source = null;
+                Assert.Equal(16, control.Zoom);
+                Assert.Equal(16, control.Viewport.Camera.Zoom);
+                Assert.Empty(control.Placements);
+                Assert.Null(control.Controller.CurrentHandle);
+                Assert.Equal(0, events);
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+
+    [Fact]
+    public Task ProgrammaticOverzoomSequenceUsesNativeFloorWithoutCameraClamp() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var scheduler = new ManualAnimationFrameScheduler();
+            var options = new TileLoadCoordinatorOptions(
+                maxConcurrentFetches: 1,
+                maxConcurrentDecodePrepares: 1,
+                workerCount: 1)
+            {
+                Decoder = static _ => new DecodedVectorTile([]),
+            };
+            var source = new FakeSource(
+                new TilePyramidSpec(0, 14, wrapX: false),
+                "native14-sequence",
+                returnData: true);
+            var control = new MapControl(scheduler, options)
+            {
+                Style = CreateStyle(),
+                Zoom = 14,
+            };
+            var window = new Window { Width = 128, Height = 96, Content = control };
+            var events = 0;
+
+            try
+            {
+                window.Show();
+                Layout(window, 128, 96);
+                control.CameraChanged += (_, _) => events++;
+                control.Source = source;
+                await WaitForCurrentCoverageAsync(control);
+
+                var initialSubmits = control.SubmitCount;
+                var initialEvents = events;
+                control.Zoom = 14;
+                Assert.Equal(14, control.Zoom);
+                Assert.Equal(14, control.Viewport.Camera.Zoom);
+                Assert.Equal(initialSubmits, control.SubmitCount);
+                Assert.Equal(initialEvents, events);
+
+                foreach (var expectedZoom in new[] { 14.25, 16.0, 18.0 })
+                {
+                    var beforeSubmits = control.SubmitCount;
+                    var beforeEvents = events;
+                    control.Zoom = expectedZoom;
+
+                    Assert.Equal(expectedZoom, control.Zoom, precision: 12);
+                    Assert.Equal(expectedZoom, control.Viewport.Camera.Zoom, precision: 12);
+                    Assert.Equal(beforeSubmits + 1, control.SubmitCount);
+                    Assert.Equal(beforeEvents + 1, events);
+                    await WaitForCurrentCoverageAsync(control);
+                    Assert.All(control.Placements, static placement => Assert.Equal(14, placement.Tile.Z));
+                    Assert.All(SnapshotFetches(source), static tile => Assert.Equal(14, tile.Z));
+                }
+
+                var sameSubmits = control.SubmitCount;
+                var sameEvents = events;
+                control.Zoom = 18;
+                Assert.Equal(18, control.Zoom);
+                Assert.Equal(18, control.Viewport.Camera.Zoom);
+                Assert.Equal(sameSubmits, control.SubmitCount);
+                Assert.Equal(sameEvents, events);
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+
+    [Fact]
+    public void WheelClampAtControlMaximumPreservesPointerAnchor()
+    {
+        Stage1AcceptanceTests.RunOnHeadlessUi(() =>
+        {
+            var scheduler = new ManualAnimationFrameScheduler();
+            var source = new FakeSource(new TilePyramidSpec(0, 14, wrapX: true), "native14");
+            var control = new MapControl(scheduler)
+            {
+                Source = source,
+                Style = CreateStyle(),
+                Zoom = 14,
+                MaximumZoom = 14.1,
+            };
+            var window = new Window { Width = 100, Height = 100, Content = control };
+            try
+            {
+                window.Show();
+                Layout(window, 100, 100);
+                var pointer = new Point(76, 23);
+                var beforeWorld = new ScreenProjector(control.Viewport)
+                    .Unproject(new ScreenPoint(pointer.X, pointer.Y));
+
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+                Assert.Equal(14.1, control.Zoom, precision: 12);
+                Assert.Equal(14.1, control.Viewport.Camera.Zoom, precision: 12);
+                Assert.All(control.Placements, placement => Assert.InRange(placement.Tile.Z, 0, 14));
+
+                var afterWorld = new ScreenProjector(control.Viewport)
+                    .Unproject(new ScreenPoint(pointer.X, pointer.Y));
+                Assert.Equal(beforeWorld.X, afterWorld.X, precision: 6);
+                Assert.Equal(beforeWorld.Y, afterWorld.Y, precision: 6);
+            }
+            finally
+            {
+                window.Close();
+                control.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    [Fact]
+    public Task CameraZoomDoesNotSplitNativeTileCache() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var scheduler = new ManualAnimationFrameScheduler();
+            var options = new TileLoadCoordinatorOptions(
+                maxConcurrentFetches: 1,
+                maxConcurrentDecodePrepares: 1,
+                workerCount: 1)
+            {
+                Decoder = static _ => new DecodedVectorTile([]),
+            };
+            var source = new FakeSource(
+                new TilePyramidSpec(0, 14, wrapX: false),
+                "cache-native14",
+                returnData: true);
+            var control = new MapControl(scheduler, options)
+            {
+                Source = source,
+                Style = CreateStyle(),
+                Zoom = 14,
+            };
+            var window = new Window { Width = 32, Height = 32, Content = control };
+            try
+            {
+                window.Show();
+                Layout(window, 32, 32);
+                for (var attempt = 0; attempt < 100; attempt++)
+                {
+                    lock (source.Fetches)
+                    {
+                        if (source.Fetches.Count > 0) break;
+                    }
+
+                    await Task.Delay(10);
+                }
+
+                // Let the first submitted coverage settle before capturing the
+                // baseline; the coordinator may complete its native tiles in
+                // separate worker turns.
+                await Task.Delay(200);
+
+                int initialFetches;
+                lock (source.Fetches) initialFetches = source.Fetches.Count;
+                Assert.True(initialFetches > 0, "the native source must receive an initial fetch");
+                Assert.All(source.Fetches, tile => Assert.Equal(14, tile.Z));
+
+                control.Zoom = 16;
+                await Task.Delay(100);
+
+                int finalFetches;
+                lock (source.Fetches) finalFetches = source.Fetches.Count;
+                Assert.Equal(initialFetches, finalFetches);
+                Assert.Equal(16, control.Viewport.Camera.Zoom);
+                Assert.All(source.Fetches, tile => Assert.Equal(14, tile.Z));
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+
+    [Fact]
+    public void RangeChangeSupersedesPendingInteractiveRefreshExactlyOnce()
+    {
+        Stage1AcceptanceTests.RunOnHeadlessUi(() =>
+        {
+            var scheduler = new ManualAnimationFrameScheduler();
+            var control = CreateControl(scheduler, new TilePyramidSpec(0, 14, wrapX: true));
+            var window = new Window { Width = 100, Height = 100, Content = control };
+            try
+            {
+                window.Show();
+                Layout(window, 100, 100);
+                control.Zoom = 14;
+                var events = 0;
+                control.CameraChanged += (_, _) => events++;
+                var submits = control.SubmitCount;
+                var invalidates = control.InvalidateRequestCount;
+
+                Assert.True(control.ApplyWheelForTesting(1, new Point(50, 50)));
+                Assert.Equal(14.25, control.Zoom, precision: 12);
+                Assert.True(control.IsAnimationFramePendingForTesting);
+                Assert.Equal(submits, control.SubmitCount);
+
+                control.MaximumZoom = 14;
+                Assert.Equal(14, control.Zoom);
+                Assert.Equal(14, control.Viewport.Camera.Zoom);
+                Assert.Equal(2, events);
+                Assert.Equal(submits + 1, control.SubmitCount);
+                // The wheel commit has already requested one visual frame;
+                // the superseding range transaction contributes exactly one
+                // additional request.
+                Assert.Equal(invalidates + 2, control.InvalidateRequestCount);
+
+                scheduler.AdvanceFrame();
+                Assert.Equal(2, events);
+                Assert.Equal(submits + 1, control.SubmitCount);
+                Assert.Equal(invalidates + 2, control.InvalidateRequestCount);
+            }
+            finally
+            {
+                window.Close();
+                control.DisposeAsync().AsTask().GetAwaiter().GetResult();
             }
         });
     }
@@ -486,6 +970,31 @@ public sealed class Stage2InputTests
         Style = CreateStyle(),
     };
 
+    private static async Task<TileId[]> WaitForCurrentCoverageAsync(MapControl control)
+    {
+        var handle = control.Controller.CurrentHandle;
+        Assert.NotNull(handle);
+        var tiles = control.Placements
+            .Select(static placement => placement.Tile)
+            .Distinct()
+            .ToArray();
+        Assert.NotEmpty(tiles);
+
+        await Task.WhenAll(tiles.Select(async tile =>
+            await handle!.WaitForOutcomeAsync(tile)
+                .AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(2))));
+        return tiles;
+    }
+
+    private static TileId[] SnapshotFetches(FakeSource source)
+    {
+        lock (source.Fetches)
+        {
+            return source.Fetches.ToArray();
+        }
+    }
+
     private static CameraState Camera(double longitude, double latitude) =>
         new(WebMercator.Project(new LngLat(longitude, latitude)), 1, 0, Insets.Zero);
 
@@ -548,19 +1057,34 @@ public sealed class Stage2InputTests
 
     private sealed class FakeSource : IMvtTileSource
     {
-        public FakeSource(TilePyramidSpec pyramid)
+        private readonly bool _returnData;
+
+        public FakeSource(TilePyramidSpec pyramid, string id = "source", bool returnData = false)
         {
             Descriptor = new MvtTileSourceDescriptor(
-                "source",
+                id,
                 pyramid);
+            _returnData = returnData;
         }
 
         public MvtTileSourceDescriptor Descriptor { get; }
 
+        public List<TileId> Fetches { get; } = new();
+
         public ValueTask<MvtFetchResult> FetchAsync(
             TileId tile,
-            CancellationToken cancellationToken) =>
-            new(MvtFetchResult.FromNoData(tile, NoDataReason.Empty));
+            CancellationToken cancellationToken)
+        {
+            lock (Fetches)
+            {
+                Fetches.Add(tile);
+            }
+
+            MvtFetchResult result = _returnData
+                ? MvtFetchResult.FromData(tile, new byte[] { 1 })
+                : MvtFetchResult.FromNoData(tile, NoDataReason.Empty);
+            return new ValueTask<MvtFetchResult>(result);
+        }
     }
 
     private sealed class BlockingDataSource : IMvtTileSource

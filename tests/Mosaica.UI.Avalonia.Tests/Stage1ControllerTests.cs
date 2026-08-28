@@ -94,7 +94,7 @@ public sealed class Stage1ControllerTests
     });
 
     [Fact]
-    public void MapControlCoercesMercatorLatitudeAndSourceZoom() =>
+    public void MapControlCoercesMercatorLatitudeAndUsesIndependentCameraRange() =>
         Stage1AcceptanceTests.RunOnHeadlessUi(() =>
     {
         EnsureAvaloniaHeadless();
@@ -106,8 +106,10 @@ public sealed class Stage1ControllerTests
             Assert.Equal(WebMercator.MaxLatitudeDegrees, control.Center.Latitude, precision: 12);
 
             control.Source = new FakeSource(new TilePyramidSpec(2, 4, wrapX: true));
+            control.Zoom = 16;
+            Assert.Equal(16, control.Zoom);
             control.Zoom = 99;
-            Assert.Equal(4, control.Zoom);
+            Assert.Equal(TileId.MaxZoomLevel, control.Zoom);
         }
         finally
         {

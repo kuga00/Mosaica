@@ -1232,62 +1232,135 @@ public sealed class LabelFramePassTests
         {
             var oldPlanner = new RecordingPlanner(acquirePins: true);
             var newPlanner = new RecordingPlanner(acquirePins: true);
-            var oldPass = new AvaloniaLabelFramePass(oldPlanner, new RecordingRenderer());
-            var newPass = new AvaloniaLabelFramePass(newPlanner, new RecordingRenderer());
+            var oldRenderer = new RecordingRenderer();
+            var newRenderer = new RecordingRenderer();
+            var oldPass = new AvaloniaLabelFramePass(oldPlanner, oldRenderer);
+            var newPass = new AvaloniaLabelFramePass(newPlanner, newRenderer);
             var previousPassFactory = MapController.LabelPassFactoryForTesting;
             var previousOperationObserver = FrameDrawOperation.RenderOperationObserverForTesting;
             var previousStages = FrameDrawOperation.RenderStageObserverForTesting;
-            var factoryCount = 0;
-            var bindingSwapped = false;
+            var useNewGeneration = 0;
+            Func<SymbolPreparationRuntime, AvaloniaLabelFramePass>? passFactory = null;
             SymbolPreparationRuntime? oldRuntime = null;
+            SymbolPreparationRuntime? newRuntime = null;
             FrameDrawOperation? oldOperation = null;
+            FrameDrawOperation? newOperation = null;
             MapController? controller = null;
-            FrameDrawOperation.RenderOperationObserverForTesting = operation =>
-            {
-                if (!bindingSwapped)
-                {
-                    bindingSwapped = true;
-                    oldOperation = operation;
-                    controller!.SetStyleRuntimeBinding(new StyleRuntimeBinding(Context(), new NoopResolver()));
-                }
-            };
-            var oldPinObserved = false;
-            FrameDrawOperation.RenderStageObserverForTesting = stage =>
-            {
-                if (stage != "DrawLabels" || oldPinObserved)
-                {
-                    return;
-                }
-
-                oldPinObserved = true;
-                Assert.NotNull(oldRuntime);
-                Assert.True(oldRuntime!.IsExternalRetiring);
-                Assert.NotNull(oldPlanner.Items);
-                using var pin = oldPlanner.Items![0].Lease.AcquireDrawPin();
-                var payload = controller!.GetPreparedSymbolsForTesting(pin.Raw);
-                Assert.NotNull(payload);
-                Assert.True(oldRuntime.IsOwnedPrepared(payload!));
-                Assert.False(oldRuntime.ExternalRetirementCompletion.IsCompleted);
-            };
-            MapController.LabelPassFactoryForTesting = _ =>
-                Interlocked.Increment(ref factoryCount) == 1 ? oldPass : newPass;
-            var options = new TileLoadCoordinatorOptions(
-                maxConcurrentFetches: 1,
-                maxConcurrentDecodePrepares: 1,
-                workerCount: 1)
-            {
-                Decoder = static _ => new DecodedVectorTile([]),
-            };
-            var control = new MapControl(null, options)
-            {
-                StyleRuntimeBinding = new StyleRuntimeBinding(Context(), new NoopResolver()),
-                Source = new Source(),
-            };
-            var activeController = control.Controller;
-            controller = activeController;
-            var window = new Window { Width = 32, Height = 32, Content = control };
+            MapControl? control = null;
+            Window? window = null;
+            var capturedOperations = new List<FrameDrawOperation>();
+            var oldDrawObserved = false;
+            var newDrawObserved = false;
+            PreparedTileLease<SkiaPreparedTile>? newLease = null;
+            var drawLabelsCount = 0;
             try
             {
+                passFactory = _ =>
+                    Volatile.Read(ref useNewGeneration) == 0 ? oldPass : newPass;
+                MapController.LabelPassFactoryForTesting = passFactory;
+
+                FrameDrawOperation.RenderOperationObserverForTesting = operation =>
+                {
+                    if (capturedOperations.Any(captured => ReferenceEquals(captured, operation)))
+                    {
+                        return;
+                    }
+
+                    capturedOperations.Add(operation);
+                    var pass = operation.LabelPassForTesting;
+                    Assert.NotNull(pass);
+                    if (ReferenceEquals(pass, oldPass) && oldOperation is null)
+                    {
+                        oldOperation = operation;
+                        // The production binding swap is intentionally made
+                        // from the operation observer, before the old pass
+                        // enters DrawLabels.  The operation still owns its
+                        // old-generation leases while the new runtime is
+                        // installed, which is the lifetime boundary under test.
+                        Volatile.Write(ref useNewGeneration, 1);
+                        // The render callback may run under an execution
+                        // context that did not inherit the test AsyncLocal.
+                        // Reinstall the same factory instance (never a new
+                        // lambda) before the production binding swap so
+                        // asynchronous session callbacks capture it too.
+                        MapController.LabelPassFactoryForTesting = passFactory;
+                        controller!.SetStyleRuntimeBinding(
+                            new StyleRuntimeBinding(Context(), new NoopResolver()));
+                        newRuntime = controller!.SymbolRuntime;
+                    }
+                    else if (ReferenceEquals(pass, newPass))
+                    {
+                        newOperation ??= operation;
+                    }
+                };
+
+                FrameDrawOperation.RenderStageObserverForTesting = stage =>
+                {
+                    if (stage != "DrawLabels")
+                    {
+                        return;
+                    }
+
+                    Interlocked.Increment(ref drawLabelsCount);
+                };
+
+                oldRenderer.DrawObserver = _ =>
+                {
+                    if (oldDrawObserved)
+                    {
+                        return;
+                    }
+
+                    oldDrawObserved = true;
+                    Assert.NotNull(oldRuntime);
+                    Assert.True(oldRuntime!.IsExternalRetiring);
+                    Assert.False(oldRuntime.ExternalRetirementCompletion.IsCompleted);
+                    Assert.NotNull(oldOperation);
+                    Assert.NotEmpty(oldOperation!.LeasesForTesting);
+                    Assert.All(oldOperation.LeasesForTesting, static lease => Assert.False(lease.IsDisposed));
+                    Assert.NotNull(oldPlanner.Items);
+                    Assert.NotEmpty(oldPlanner.Items!);
+                    using var pin = oldPlanner.Items![0].Lease.AcquireDrawPin();
+                    var payload = controller!.GetPreparedSymbolsForTesting(pin.Raw);
+                    Assert.NotNull(payload);
+                    Assert.True(oldRuntime.IsOwnedPrepared(payload!));
+                };
+
+                newRenderer.DrawObserver = _ =>
+                {
+                    if (newDrawObserved)
+                    {
+                        return;
+                    }
+
+                    newDrawObserved = true;
+                    Assert.NotNull(newRuntime);
+                    Assert.NotNull(newOperation);
+                    Assert.NotNull(newPlanner.Items);
+                    Assert.NotEmpty(newPlanner.Items!);
+                    newLease = newPlanner.Items![0].Lease;
+                    using var pin = newLease.AcquireDrawPin();
+                    var payload = controller!.GetPreparedSymbolsForTesting(pin.Raw);
+                    Assert.NotNull(payload);
+                    Assert.True(newRuntime!.IsOwnedPrepared(payload!));
+                    Assert.False(oldRuntime!.IsOwnedPrepared(payload!));
+                };
+
+                var options = new TileLoadCoordinatorOptions(
+                    maxConcurrentFetches: 1,
+                    maxConcurrentDecodePrepares: 1,
+                    workerCount: 1)
+                {
+                    Decoder = static _ => new DecodedVectorTile([]),
+                };
+                control = new MapControl(null, options)
+                {
+                    StyleRuntimeBinding = new StyleRuntimeBinding(Context(), new NoopResolver()),
+                    Source = new Source(),
+                };
+                var activeController = control.Controller;
+                controller = activeController;
+                window = new Window { Width = 32, Height = 32, Content = control };
                 window.Show();
                 window.Measure(new Size(32, 32));
                 window.Arrange(new Rect(0, 0, 32, 32));
@@ -1300,11 +1373,12 @@ public sealed class LabelFramePassTests
                     Assert.NotNull(frame);
                 }
 
-                Assert.True(oldPinObserved);
-                oldOperation?.Dispose();
-
+                Assert.True(oldDrawObserved);
+                Assert.NotNull(oldOperation);
+                oldOperation!.Dispose();
+                Assert.All(oldOperation.LeasesForTesting, static lease => Assert.True(lease.IsDisposed));
                 await oldRuntime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(2));
-                var newRuntime = activeController.SymbolRuntime;
+                Assert.True(oldRuntime.ExternalRetirementCompletion.IsCompleted);
                 Assert.NotNull(newRuntime);
                 Assert.NotSame(oldRuntime, newRuntime);
                 await WaitForReadyAsync(control);
@@ -1313,21 +1387,43 @@ public sealed class LabelFramePassTests
                     Assert.NotNull(frame);
                 }
 
-                Assert.NotNull(newPlanner.Items);
-                using var newPin = newPlanner.Items![0].Lease.AcquireDrawPin();
-                var newPayload = activeController.GetPreparedSymbolsForTesting(newPin.Raw);
-                Assert.NotNull(newPayload);
-                Assert.True(newRuntime!.IsOwnedPrepared(newPayload!));
-                Assert.False(oldRuntime.IsOwnedPrepared(newPayload!));
+                Assert.True(newDrawObserved);
+                Assert.NotNull(newOperation);
+                Assert.True(drawLabelsCount >= 2);
+                Assert.NotSame(oldOperation, newOperation);
+                Assert.True(capturedOperations.Count >= 2);
+                Assert.Same(oldPass, oldOperation!.LabelPassForTesting);
+                Assert.Same(newPass, newOperation!.LabelPassForTesting);
+                Assert.NotNull(newLease);
+                newOperation!.Dispose();
+                newOperation.Dispose();
+                Assert.All(newOperation.LeasesForTesting, static lease => Assert.True(lease.IsDisposed));
+                Assert.True(newLease!.IsDisposed);
+                Assert.Throws<ObjectDisposedException>(() => newLease.AcquireDrawPin());
             }
             finally
             {
-                window.Close();
-                await control.DisposeAsync();
+                // Restore all static hooks before any resource cleanup so a
+                // throwing window/control cleanup cannot leak test state.
                 FrameDrawOperation.RenderStageObserverForTesting = previousStages;
                 FrameDrawOperation.RenderOperationObserverForTesting = previousOperationObserver;
                 MapController.LabelPassFactoryForTesting = previousPassFactory;
+                try
+                {
+                    window?.Close();
+                }
+                finally
+                {
+                    if (control is not null)
+                    {
+                        await control.DisposeAsync();
+                    }
+                }
             }
+
+            Assert.Same(previousStages, FrameDrawOperation.RenderStageObserverForTesting);
+            Assert.Same(previousOperationObserver, FrameDrawOperation.RenderOperationObserverForTesting);
+            Assert.Same(previousPassFactory, MapController.LabelPassFactoryForTesting);
         });
     }
 
@@ -1585,6 +1681,7 @@ public sealed class LabelFramePassTests
         private readonly bool _throwOnDraw = throwOnDraw;
         internal SkiaRenderFrame? Frame { get; private set; }
         internal ResolvedLabelFramePlan<SkiaPreparedTile>? Plan { get; private set; }
+        internal Action<ResolvedLabelFramePlan<SkiaPreparedTile>>? DrawObserver { get; set; }
 
         internal void Reset()
         {
@@ -1601,6 +1698,7 @@ public sealed class LabelFramePassTests
 
             Frame = frame;
             Plan = plan;
+            DrawObserver?.Invoke(plan);
         }
     }
 

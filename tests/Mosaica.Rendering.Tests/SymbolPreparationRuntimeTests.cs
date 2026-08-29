@@ -24,7 +24,7 @@ public sealed class SymbolPreparationRuntimeTests
                 new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("line") }));
 
         using var prepared = runtime.PrepareTile("src", new TileId(2, 1, 2), decoded, new TileContentRevision(5));
-        Assert.Equal(3, prepared.Labels.Count);
+        Assert.Equal(4, prepared.Labels.Count);
         Assert.All(prepared.Labels, label => Assert.Equal(1, label.Identity.DocumentLayerIndex));
         Assert.All(prepared.Labels, label =>
         {
@@ -35,11 +35,12 @@ public sealed class SymbolPreparationRuntimeTests
             Assert.Equal("label", label.Identity.StyleLayerId);
             Assert.Equal("roads", label.Identity.SourceLayer);
         });
-        Assert.Equal(new[] { 0, 1, 0 }, prepared.Labels.Select(label => label.Identity.LabelInstanceOrdinal));
-        Assert.Equal(new[] { 0, 0, 1 }, prepared.Labels.Select(label => label.Identity.FeatureStableOrdinal));
+        Assert.Equal(new[] { 0, 1, 0, 0 }, prepared.Labels.Select(label => label.Identity.LabelInstanceOrdinal));
+        Assert.Equal(new[] { 0, 0, 1, 2 }, prepared.Labels.Select(label => label.Identity.FeatureStableOrdinal));
         Assert.Equal(new TileLocalPoint(1, 2), prepared.Labels[0].Anchor);
         Assert.Equal(4096u, prepared.Labels[0].Extent);
         Assert.Single(prepared.Labels[0].Text!.GlyphRequests);
+        Assert.True(prepared.Labels[3].Geometry.IsLine);
     }
 
     [Fact]
@@ -599,8 +600,9 @@ public sealed class SymbolPreparationRuntimeTests
                 new Dictionary<string, MvtValue> { ["ok"] = MvtValue.FromString("yes"), ["name"] = MvtValue.FromString("line") }));
 
         using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0), decoded, new TileContentRevision(1));
-        Assert.Empty(prepared.Labels);
-        Assert.Empty(prepared.RequestsForTest());
+        Assert.Single(prepared.Labels);
+        Assert.Single(prepared.RequestsForTest());
+        Assert.True(prepared.Labels[0].Geometry.IsLine);
         Assert.Empty(runtime.Collector.GetSnapshot());
     }
 

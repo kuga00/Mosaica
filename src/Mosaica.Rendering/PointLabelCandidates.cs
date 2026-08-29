@@ -13,6 +13,11 @@ internal enum FrameCapability
 {
     LinePlacementDeferredToS8 = 0,
     IconDeferredToS7 = 1,
+    StraightOnePerFeatureSubset = 2,
+    /// <summary>A line icon group is intentionally owned by the later icon stage.</summary>
+    LineIconGroupDeferred = 3,
+    /// <summary>A line geometry was evaluated with a non-line frame placement.</summary>
+    LinePlacementMismatch = 4,
 }
 
 internal enum PointLabelOrderMode
@@ -529,6 +534,10 @@ internal sealed class PointLabelCandidatePlanner
         _testHooks?.BeforeRetry?.Invoke();
         var projector = new ScreenProjector(viewport);
         var textBundles = new List<TextGlyphBundle>();
+        // A line path is frame-local.  Build and sample it exactly once for
+        // each visible line label/placement, then reuse the immutable result
+        // for both glyph working-set admission and candidate construction.
+        var lineSelections = new Dictionary<TextBundleKey, LineFrameSelection?>();
         var visibleLabelIdentities = new Dictionary<PreparedSymbolTileData, HashSet<PreparedLabelIdentity>>(
             ReferenceComparer<PreparedSymbolTileData>.Instance);
         var frameIconIntents = new Dictionary<PreparedLabelData, FrameIconIntent>(
@@ -570,12 +579,68 @@ internal sealed class PointLabelCandidatePlanner
                 identities.Add(label.Identity);
                 if (label.Text is not null)
                 {
+                    var textKey = new TextBundleKey(item.Prepared, label, item.Placement);
+                    LineFrameSelection? lineSelection = null;
+                    if (label.Geometry.IsLine)
+                    {
+                        FrameSymbolStyle? frameStyle = null;
+                        if (label.Layer.Symbol is { } lineSymbol
+                            && TryEvaluateFrameStyle(lineSymbol, viewport.Camera.Zoom, out var evaluatedStyle))
+                        {
+                            frameStyle = evaluatedStyle;
+                        }
+
+                        var linePlacementEligible = frameStyle?.Placement == SymbolPlacement.Line;
+                        if (linePlacementEligible)
+                        {
+                            lineSelection = BuildLineSelection(
+                                label,
+                                item.Placement,
+                                projector,
+                                hostingFrame,
+                                item.Origin);
+                            if (lineSelection is not null
+                                && label.Text.CodePoints.Contains(0x000A))
+                            {
+                                RecordLineFrameDiagnostic(
+                                    hostingFrame,
+                                    LabelDiagnosticReason.MultilineLineText,
+                                    label,
+                                    item.Placement,
+                                    item.Origin,
+                                    "multiline line text is outside the straight subset");
+                                lineSelection = null;
+                            }
+                        }
+                        else if (frameStyle is { Placement: not SymbolPlacement.Line })
+                        {
+                            _runtime.RecordFrameCapabilityOnce(
+                                item.Prepared,
+                                label.Identity,
+                                FrameCapability.LinePlacementMismatch);
+
+                            if (hostingFrame is { } mismatchFrame)
+                            {
+                                RecordLineFrameDiagnostic(
+                                    mismatchFrame,
+                                    LabelDiagnosticReason.LinePlacementMismatch,
+                                    label,
+                                    item.Placement,
+                                    item.Origin,
+                                    "LineString requires symbol-placement=line");
+                            }
+                        }
+
+                        lineSelections[textKey] = lineSelection;
+                    }
+
                     if (TryCreateTextGlyphBundle(
                             item.Prepared,
                             label,
                             item.Placement,
                             viewport,
                             projector,
+                            lineSelection,
                             out var bundle))
                     {
                         textBundles.Add(bundle);
@@ -659,10 +724,21 @@ internal sealed class PointLabelCandidatePlanner
                     var placement = EvaluatePlacement(deferred.Layer, viewport.Camera.Zoom);
                     _testHooks?.DeferredPlacementEvaluated?.Invoke(deferred);
                     _testHooks?.DeferredBranchEvaluated?.Invoke(deferred, placement == SymbolPlacement.Point);
+                    // S8b consumes the straight text-only line subset.  A
+                    // deferred line icon group has its own bounded capability
+                    // and is only observable when the frame placement remains
+                    // line.  A point (or failed/default) placement is a
+                    // placement mismatch and must not masquerade as an icon
+                    // deferral.  Both records go through the runtime collector
+                    // even when no hosting D5 frame is supplied.
+                    var capability = deferred.Reason == DeferredSymbolReason.LineIconGroup
+                        && placement == SymbolPlacement.Line
+                        ? FrameCapability.LineIconGroupDeferred
+                        : FrameCapability.LinePlacementMismatch;
                     _runtime.RecordFrameCapabilityOnce(
                         item.Prepared,
                         deferred.Identity,
-                        FrameCapability.LinePlacementDeferredToS8);
+                        capability);
                 }
             }
 
@@ -687,6 +763,11 @@ internal sealed class PointLabelCandidatePlanner
                     item.Placement,
                     viewport,
                     projector,
+                    lineSelections.TryGetValue(
+                        new TextBundleKey(item.Prepared, label, item.Placement),
+                        out var candidateLineSelection)
+                        ? candidateLineSelection
+                        : null,
                     spriteRatio,
                     frameIconIntents.TryGetValue(label, out var iconIntent) ? iconIntent : null,
                     textWorkingSet.Admissions.TryGetValue(
@@ -831,29 +912,114 @@ internal sealed class PointLabelCandidatePlanner
         return string.IsNullOrEmpty(name) ? null : new FrameIconIntent(label, name);
     }
 
+    private LineFrameSelection? BuildLineSelection(
+        PreparedLabelData label,
+        TilePlacement placement,
+        ScreenProjector projector,
+        HostingFrameId? hostingFrame,
+        MapPresentationOrigin origin)
+    {
+        if (!label.Geometry.IsLine) return null;
+
+        try
+        {
+            var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
+            var path = LineLabelPathBuilder.Build(label.Geometry.LineGeometry, geometry, projector);
+            if (path.Parts.Count == 0)
+            {
+                RecordLineFrameDiagnostic(
+                    hostingFrame,
+                    LabelDiagnosticReason.DegenerateLinePath,
+                    label,
+                    placement,
+                    origin,
+                    "line path has no non-degenerate part");
+                return null;
+            }
+
+            var selected = path.Parts
+                .OrderByDescending(static part => part.TotalLengthLogical)
+                .ThenBy(static part => part.SourcePartOrdinal)
+                .First();
+            if (!double.IsFinite(selected.TotalLengthLogical) || selected.TotalLengthLogical <= 0.0)
+            {
+                RecordLineFrameDiagnostic(
+                    hostingFrame,
+                    LabelDiagnosticReason.DegenerateLinePath,
+                    label,
+                    placement,
+                    origin,
+                    "line path length is not positive");
+                return null;
+            }
+
+            var sample = selected.Sample(selected.TotalLengthLogical / 2.0);
+            return new LineFrameSelection(
+                sample.Position,
+                sample.TangentDegreesScreen,
+                selected.TotalLengthLogical,
+                selected.SourcePartOrdinal);
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or OverflowException)
+        {
+            RecordLineFrameDiagnostic(
+                hostingFrame,
+                LabelDiagnosticReason.DegenerateLinePath,
+                label,
+                placement,
+                origin,
+                "line path projection failed");
+            return null;
+        }
+    }
+
+    private void RecordLineFrameDiagnostic(
+        HostingFrameId? hostingFrame,
+        LabelDiagnosticReason reason,
+        PreparedLabelData label,
+        TilePlacement placement,
+        MapPresentationOrigin origin,
+        string detail)
+    {
+        if (hostingFrame is not { } frame) return;
+        _runtime.LabelPathCollector?.RecordFrame(
+            frame,
+            LabelDiagnosticOutcome.Terminal,
+            reason,
+            label: new LabelTraceId(label.Identity, placement, origin, LabelRole.Text),
+            detail: detail);
+    }
+
     private bool TryCreateTextGlyphBundle(
         PreparedSymbolTileData prepared,
         PreparedLabelData label,
         TilePlacement placement,
         ViewportSnapshot viewport,
         ScreenProjector projector,
+        LineFrameSelection? lineSelection,
         out TextGlyphBundle bundle)
     {
         bundle = null!;
         var text = label.Text;
         if (text is null || text.ResolvedText.Length == 0) return false;
+        // Multiline line text belongs to the later curved/multiline stage.  Do
+        // not let it enter the straight-line glyph working set only to be
+        // rejected after shaping.
+        if (label.Geometry.IsLine && text.CodePoints.Contains(0x000A)) return false;
 
         var symbol = label.Layer.Symbol;
         if (symbol is null
             || !TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)
-            || style.Placement != SymbolPlacement.Point)
+            || (label.Geometry.IsPoint && style.Placement != SymbolPlacement.Point)
+            || (label.Geometry.IsLine && (style.Placement != SymbolPlacement.Line || lineSelection is null)))
         {
             return false;
         }
 
-        var geometry = new TileGeometryContext(placement, label.Extent);
-        var screenAnchor = projector.Project(
-            new RenderInputPoint.TileLocal(label.Anchor, geometry));
+        var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
+        var screenAnchor = label.Geometry.IsLine
+            ? lineSelection!.Value.ScreenAnchor
+            : projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
         var (sortKey, _, _) = ResolveOrder(style, screenAnchor.Y);
         var key = new TextBundleKey(prepared, label, placement);
         var stableGroupOrderKey = new StableGroupOrderKey(
@@ -978,6 +1144,7 @@ internal sealed class PointLabelCandidatePlanner
         TilePlacement placement,
         ViewportSnapshot viewport,
         ScreenProjector projector,
+        LineFrameSelection? lineSelection,
         SpritePixelRatio? spriteRatio,
         FrameIconIntent? iconIntent,
         TextWorkingSetAdmission textAdmission,
@@ -1005,14 +1172,17 @@ internal sealed class PointLabelCandidatePlanner
             return null;
         }
 
-        if (style.Placement != SymbolPlacement.Point)
+        if ((label.Geometry.IsPoint && style.Placement != SymbolPlacement.Point)
+            || (label.Geometry.IsLine && style.Placement != SymbolPlacement.Line))
         {
             if (hostingFrame is { } placementFrame)
             {
                 _runtime.LabelPathCollector?.RecordFrame(
                     placementFrame,
                     LabelDiagnosticOutcome.Terminal,
-                    LabelDiagnosticReason.DeferredPlacement,
+                    label.Geometry.IsLine
+                        ? LabelDiagnosticReason.LinePlacementMismatch
+                        : LabelDiagnosticReason.DeferredPlacement,
                     label: new LabelTraceId(
                         label.Identity,
                         placement,
@@ -1021,12 +1191,28 @@ internal sealed class PointLabelCandidatePlanner
                     detail: style.Placement.ToString());
             }
 
-            _runtime.RecordFrameCapabilityOnce(prepared, label.Identity, FrameCapability.LinePlacementDeferredToS8);
+            if (label.Geometry.IsPoint)
+            {
+                _runtime.RecordFrameCapabilityOnce(prepared, label.Identity, FrameCapability.LinePlacementDeferredToS8);
+            }
+            else
+            {
+                _runtime.RecordFrameCapabilityOnce(prepared, label.Identity, FrameCapability.LinePlacementMismatch);
+            }
             return null;
         }
-        var geometry = new TileGeometryContext(placement, label.Extent);
-        var anchorWorld = TileGrid.TileLocalToWorld(label.Anchor, geometry);
-        var screenAnchor = projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
+
+        if (label.Geometry.IsLine && lineSelection is null)
+        {
+            return null;
+        }
+        var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
+        var screenAnchor = label.Geometry.IsLine
+            ? lineSelection!.Value.ScreenAnchor
+            : projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
+        var anchorWorld = label.Geometry.IsLine
+            ? projector.Unproject(screenAnchor)
+            : TileGrid.TileLocalToWorld(label.Anchor, geometry);
         var groupId = GroupIdEncoder.Encode(label.Identity, placement);
         var stable = new StableGroupOrderKey(
             label.Identity.SourceId,
@@ -1049,6 +1235,7 @@ internal sealed class PointLabelCandidatePlanner
         PointTextLayout builtLayout = null!;
         CollisionBounds textBounds = default;
         int? missingCodePoint = null;
+        LabelDiagnosticReason? lineLayoutFailure = null;
         var textReady = textRequested
             && !textCapacityExcluded
             && !textKnownFailure
@@ -1060,12 +1247,31 @@ internal sealed class PointLabelCandidatePlanner
                 placement,
                 viewport,
                 projector,
+                lineSelection,
                 out builtLayout,
                 out textBounds,
-                out missingCodePoint);
+                out missingCodePoint,
+                out lineLayoutFailure);
         if (textReady)
         {
             layout = builtLayout;
+        }
+        else if (lineLayoutFailure is { } failureReason)
+        {
+            RecordLineFrameDiagnostic(
+                hostingFrame,
+                failureReason,
+                label,
+                placement,
+                origin,
+                failureReason == LabelDiagnosticReason.MultilineLineText
+                    ? "multiline line text is outside the straight subset"
+                    : "line text envelope does not fit the selected path");
+        }
+
+        if (label.Geometry.IsLine && textReady && hostingFrame is { } straightFrame)
+        {
+            _runtime.RecordStraightLineSubsetOnce(prepared, label.Identity, placement, origin, straightFrame);
         }
 
         var (sortKey, orderMode, drawOrder) = ResolveOrder(style, screenAnchor.Y);
@@ -1344,19 +1550,23 @@ internal sealed class PointLabelCandidatePlanner
         TilePlacement placement,
         ViewportSnapshot viewport,
         ScreenProjector projector,
+        LineFrameSelection? lineSelection,
         out PointTextLayout layout,
         out CollisionBounds bounds,
-        out int? missingCodePoint)
+        out int? missingCodePoint,
+        out LabelDiagnosticReason? lineFailureReason)
     {
         layout = null!;
         bounds = default;
         missingCodePoint = null;
+        lineFailureReason = null;
         var text = label.Text!;
         if (!double.IsFinite(style.TextSize) || style.TextSize <= 0.0
             || !double.IsFinite(style.TextLineHeight) || style.TextLineHeight <= 0.0
             || !double.IsFinite(style.TextLetterSpacing)
             || !double.IsFinite(style.TextMaxWidth) || style.TextMaxWidth < 0.0
-            || !double.IsFinite(style.TextPadding) || style.TextPadding < 0.0)
+            || !double.IsFinite(style.TextPadding) || style.TextPadding < 0.0
+            || !double.IsFinite(style.TextRotate))
         {
             return false;
         }
@@ -1383,6 +1593,11 @@ internal sealed class PointLabelCandidatePlanner
 
         var lines = WrapLines(drawable, style.TextMaxWidth * style.TextSize, scale, letterGap);
         if (lines.Count == 0) return false;
+        if (lineSelection is not null && lines.Count != 1)
+        {
+            lineFailureReason = LabelDiagnosticReason.MultilineLineText;
+            return false;
+        }
         var glyphs = new List<PositionedGlyph>();
         var lineWidths = new double[lines.Count];
         // Draw geometry intentionally keeps the historical bitmap/ink union
@@ -1434,9 +1649,12 @@ internal sealed class PointLabelCandidatePlanner
         var (drawAnchorX, drawAnchorY) = AnchorOffset(style.TextAnchor, drawWidthTotal, drawHeightTotal);
         var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] * style.TextSize : 0.0;
         var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] * style.TextSize : 0.0;
-        var angle = style.TextRotationAlignment == SymbolRotationAlignment.Map
-            ? style.TextRotate - viewport.Camera.BearingDegrees
-            : style.TextRotate;
+        var angle = lineSelection is { } selectedLine
+            ? ComputeLineRotation(style.TextRotationAlignment, selectedLine.TangentDegreesScreen, style.TextRotate)
+            : style.TextRotationAlignment == SymbolRotationAlignment.Map
+                ? style.TextRotate - viewport.Camera.BearingDegrees
+                : style.TextRotate;
+        if (!double.IsFinite(angle)) return false;
         var radians = angle * Math.PI / 180.0;
         var cos = Math.Cos(radians);
         var sin = Math.Sin(radians);
@@ -1458,6 +1676,38 @@ internal sealed class PointLabelCandidatePlanner
             AddPoint(rotated, ref collisionMinX, ref collisionMinY, ref collisionMaxX, ref collisionMaxY);
         }
 
+        if (lineSelection is { } lineFit)
+        {
+            var tangentRadians = lineFit.TangentDegreesScreen * Math.PI / 180.0;
+            var tangentX = Math.Cos(tangentRadians);
+            var tangentY = Math.Sin(tangentRadians);
+            var fitMin = double.PositiveInfinity;
+            var fitMax = double.NegativeInfinity;
+            foreach (var corner in BoxCorners(
+                         logicalMinX - style.TextPadding,
+                         logicalMinY - style.TextPadding,
+                         logicalMaxX + style.TextPadding,
+                         logicalMaxY + style.TextPadding))
+            {
+                var x = corner.X - logicalMinX + logicalAnchorX + offsetX;
+                var y = corner.Y - logicalMinY + logicalAnchorY + offsetY;
+                var rotated = Rotate(x, y, cos, sin);
+                var projection = rotated.X * tangentX + rotated.Y * tangentY;
+                if (!double.IsFinite(projection)) return false;
+                fitMin = Math.Min(fitMin, projection);
+                fitMax = Math.Max(fitMax, projection);
+            }
+
+            var halfPathLength = lineFit.TotalLengthLogical / 2.0;
+            if (!double.IsFinite(halfPathLength)
+                || fitMin < -halfPathLength
+                || fitMax > halfPathLength)
+            {
+                lineFailureReason = LabelDiagnosticReason.LinePathTooShort;
+                return false;
+            }
+        }
+
         foreach (var record in baselineRecords)
         {
             var x = record.X - drawMinX + drawAnchorX + offsetX;
@@ -1465,8 +1715,10 @@ internal sealed class PointLabelCandidatePlanner
             glyphs.Add(new PositionedGlyph(record.CodePoint, record.Glyph, x, y, record.LineIndex));
         }
 
-        var geometry = new TileGeometryContext(placement, label.Extent);
-        var screenAnchor = projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
+        var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
+        var screenAnchor = lineSelection is { } lineForAnchor
+            ? lineForAnchor.ScreenAnchor
+            : projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
         bounds = new CollisionBounds(
             screenAnchor.X + collisionMinX - style.TextPadding,
             screenAnchor.Y + collisionMinY - style.TextPadding,
@@ -1494,6 +1746,24 @@ internal sealed class PointLabelCandidatePlanner
             lineAdvance,
             new CollisionBounds(drawMinX, drawMinY, drawMaxX, drawMaxY));
         return true;
+    }
+
+    private static double ComputeLineRotation(
+        SymbolRotationAlignment alignment,
+        double tangentDegreesScreen,
+        double textRotate)
+    {
+        if (alignment == SymbolRotationAlignment.Viewport)
+        {
+            return textRotate;
+        }
+
+        var angle = tangentDegreesScreen + textRotate;
+        if (!double.IsFinite(angle)) return double.NaN;
+        angle %= 180.0;
+        if (angle >= 90.0) angle -= 180.0;
+        if (angle < -90.0) angle += 180.0;
+        return angle;
     }
 
     private static string? FormatGlyphRequest(PreparedTextData text, int codePoint)
@@ -1870,6 +2140,11 @@ internal sealed class PointLabelCandidatePlanner
     private readonly record struct RectD(double Left, double Top, double Right, double Bottom);
     private readonly record struct PointD(double X, double Y);
     private readonly record struct PreparedPlacementKey(PreparedSymbolTileData Prepared, TilePlacement Placement);
+    private readonly record struct LineFrameSelection(
+        ScreenPoint ScreenAnchor,
+        double TangentDegreesScreen,
+        double TotalLengthLogical,
+        int SourcePartOrdinal);
 
     private sealed record CandidatePair(PointTextCandidate? Text, PointIconCandidate? Icon);
 

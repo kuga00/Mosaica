@@ -262,6 +262,19 @@ internal sealed class LineLabelScreenPath
 /// <summary>Builds an immutable screen path from MVT line geometry.</summary>
 internal static class LineLabelPathBuilder
 {
+    private static readonly AsyncLocal<Action?> BuildObserverScope = new();
+
+    /// <summary>
+    /// Test-only call-count seam.  The S8b frame gate uses it to prove that a
+    /// line path is built once per visible label/placement and not rebuilt for
+    /// working-set admission or candidate construction.
+    /// </summary>
+    internal static Action? BuildObserverForTesting
+    {
+        get => BuildObserverScope.Value;
+        set => BuildObserverScope.Value = value;
+    }
+
     internal static LineLabelScreenPath Build(
         MvtLineGeometry geometry,
         TileGeometryContext tileContext,
@@ -271,6 +284,7 @@ internal static class LineLabelPathBuilder
         ArgumentNullException.ThrowIfNull(tileContext);
         ArgumentNullException.ThrowIfNull(projector);
         ArgumentNullException.ThrowIfNull(geometry.Lines);
+        BuildObserverForTesting?.Invoke();
 
         var parts = new List<LineLabelScreenPart>(geometry.Lines.Count);
         for (var sourcePartOrdinal = 0; sourcePartOrdinal < geometry.Lines.Count; sourcePartOrdinal++)

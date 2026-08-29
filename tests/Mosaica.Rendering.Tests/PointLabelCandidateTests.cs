@@ -3409,19 +3409,20 @@ public sealed class PointLabelCandidateTests
         Assert.Empty(first.Candidates);
         Assert.Empty(second.Candidates);
         Assert.Equal(2, lineObserved);
-        var diagnostics = runtime.Collector.GetSnapshot();
-        var line = Assert.Single(diagnostics, entry => entry.Diagnostic.JsonPath.EndsWith("symbol-placement", StringComparison.Ordinal));
-        Assert.Equal(1, line.OccurrenceCount);
-        Assert.Equal(StyleErrorCode.Unsupported, line.Diagnostic.Code);
-        Assert.Equal(DiagnosticDisposition.SkipLabel, line.Diagnostic.Disposition);
+        // S8b owns the straight-text line subset.  The icon-bearing line is
+        // deferred without emitting the former S8 placement Unsupported
+        // diagnostic; the later icon stage consumes it.
+        Assert.DoesNotContain(
+            runtime.Collector.GetSnapshot(),
+            entry => entry.Diagnostic.Message == "LineString symbol placement is deferred to S8");
     }
 
     [Fact]
     public async Task PrepareFrame_VisitsBothDeferredLinePlacementBranchesWithStableDiagnostics()
     {
         const string style = "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":["
-            + "{\"id\":\"line\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"A\"],\"symbol-placement\":\"line\"}},"
-            + "{\"id\":\"point\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"A\"],\"symbol-placement\":\"point\"}}]}";
+            + "{\"id\":\"line\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"A\"],\"icon-image\":\"line-icon\",\"symbol-placement\":\"line\"}},"
+            + "{\"id\":\"point\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"A\"],\"icon-image\":\"point-icon\",\"symbol-placement\":\"point\"}}]}";
         await using var runtime = CreateRuntimeFromStyle(style);
         using var prepared = Prepare(runtime, "A", geometry: new MvtLineGeometry(new[]
         {
@@ -3435,17 +3436,24 @@ public sealed class PointLabelCandidateTests
         var visible = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
         Assert.Empty(planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0))).Candidates);
         Assert.Equal(new[] { false, true }, branches);
-        var entries = runtime.Collector.GetSnapshot()
-            .Where(entry => entry.Diagnostic.Message == "LineString symbol placement is deferred to S8")
-            .ToArray();
-        Assert.Equal(2, entries.Length);
-        Assert.All(entries, entry =>
-        {
-            Assert.Equal(StyleErrorCode.Unsupported, entry.Diagnostic.Code);
-            Assert.Equal(RecoveryScope.Feature, entry.Diagnostic.Scope);
-            Assert.Equal(DiagnosticDisposition.SkipLabel, entry.Diagnostic.Disposition);
-            Assert.Equal(1, entry.OccurrenceCount);
-        });
+        var entries = runtime.Collector.GetSnapshot();
+        Assert.Equal(2, entries.Count);
+        var iconEntry = Assert.Single(
+            entries,
+            entry => entry.Diagnostic.JsonPath == "layers[0].layout.icon-image");
+        Assert.Equal(StyleErrorCode.Unsupported, iconEntry.Diagnostic.Code);
+        Assert.Equal(RecoveryScope.Feature, iconEntry.Diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLabel, iconEntry.Diagnostic.Disposition);
+        Assert.Contains("line icon", iconEntry.Diagnostic.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, iconEntry.OccurrenceCount);
+        var mismatchEntry = Assert.Single(
+            entries,
+            entry => entry.Diagnostic.JsonPath == "layers[1].layout.symbol-placement");
+        Assert.Equal(StyleErrorCode.Unsupported, mismatchEntry.Diagnostic.Code);
+        Assert.Equal(RecoveryScope.Feature, mismatchEntry.Diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLabel, mismatchEntry.Diagnostic.Disposition);
+        Assert.Contains("requires symbol-placement=line", mismatchEntry.Diagnostic.Message, StringComparison.Ordinal);
+        Assert.Equal(1, mismatchEntry.OccurrenceCount);
     }
 
     [Fact]
@@ -3923,7 +3931,7 @@ public sealed class PointLabelCandidateTests
     [Fact]
     public async Task PrepareFrame_CapabilityLedgerIsBoundedAndClearedOnDispose()
     {
-        var style = StyleJson("A", "", extraLayout: "\"symbol-placement\":\"line\"");
+        var style = StyleJson("A", "marker", extraLayout: "\"symbol-placement\":\"line\"");
         await using var runtime = CreateRuntimeFromStyle(style);
         var line = new MvtLineGeometry(new[]
         {
@@ -3949,8 +3957,7 @@ public sealed class PointLabelCandidateTests
         var planner = new PointLabelCandidatePlanner(runtime);
         planner.PrepareFrame(new[] { new VisiblePreparedSymbolTile(prepared, placement) }, Viewport(0, new WorldXY(0, 0)));
         Assert.Equal(2, prepared.CapabilityLedgerCount);
-        var diagnostic = Assert.Single(runtime.Collector.GetSnapshot());
-        Assert.Equal(2, diagnostic.OccurrenceCount);
+        Assert.Equal(2, runtime.Collector.GetSnapshot().Count);
         Assert.True(prepared.CapabilityLedgerCount <= (prepared.Labels.Count + prepared.DeferredSymbols.Count) * 2);
         prepared.Dispose();
         Assert.Equal(0, prepared.CapabilityLedgerCount);
@@ -4088,7 +4095,11 @@ public sealed class PointLabelCandidateTests
                 new DecodedLayer("transportation_name", 2, 4096, lineFeatures),
             }),
             new TileContentRevision(1));
-        Assert.True(linePrepared.DeferredSymbols.Count >= 2);
+        // The synthetic feature intentionally does not satisfy any of the
+        // fixture's line-layer filters.  S8b must therefore keep it out of
+        // both the straight-text labels and the deferred icon groups.
+        Assert.Empty(linePrepared.Labels);
+        Assert.Empty(linePrepared.DeferredSymbols);
         var linePlacement = new TilePlacement(linePrepared.Tile, 0);
         var first = planner.PrepareFrame(
             new[] { new VisiblePreparedSymbolTile(linePrepared, linePlacement) },
@@ -4105,19 +4116,9 @@ public sealed class PointLabelCandidateTests
 
         Assert.Empty(first.Candidates);
         Assert.Empty(second.Candidates);
-        Assert.NotEmpty(before);
-        Assert.Equal(before.Sum(entry => entry.OccurrenceCount), after.Sum(entry => entry.OccurrenceCount));
-        Assert.Equal(linePrepared.CapabilityLedgerCount, after.Sum(entry => entry.OccurrenceCount));
-        Assert.True(linePrepared.CapabilityLedgerCount <=
-            (linePrepared.Labels.Count + linePrepared.DeferredSymbols.Count) * 2);
-        Assert.All(after, entry =>
-        {
-            Assert.Equal(StyleErrorCode.Unsupported, entry.Diagnostic.Code);
-            Assert.Equal(RecoveryScope.Feature, entry.Diagnostic.Scope);
-            Assert.Equal(DiagnosticDisposition.SkipLabel, entry.Diagnostic.Disposition);
-            Assert.Null(entry.AssetRequest);
-            Assert.Contains(".layout.symbol-placement", entry.Diagnostic.JsonPath, StringComparison.Ordinal);
-        });
+        Assert.Empty(before);
+        Assert.Empty(after);
+        Assert.Equal(0, linePrepared.CapabilityLedgerCount);
     }
 
     [Fact]

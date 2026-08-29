@@ -148,9 +148,82 @@ internal abstract class PreparedIconValue
     private sealed class DeferredCameraValue() : PreparedIconValue(ValueKind.DeferredCamera, null);
 }
 
-/// <summary>Immutable one-point label data retained until frame preparation.</summary>
+/// <summary>
+/// Closed geometry union for prepared labels.  A line never carries a point
+/// anchor; callers must select the line branch explicitly at frame time.
+/// </summary>
+internal abstract class PreparedLabelGeometry
+{
+    internal enum GeometryKind
+    {
+        Point = 0,
+        Line,
+    }
+
+    private PreparedLabelGeometry(GeometryKind kind, uint extent)
+    {
+        if (extent == 0) throw new ArgumentOutOfRangeException(nameof(extent));
+        Kind = kind;
+        Extent = extent;
+    }
+
+    internal GeometryKind Kind { get; }
+    internal uint Extent { get; }
+    internal bool IsPoint => Kind == GeometryKind.Point;
+    internal bool IsLine => Kind == GeometryKind.Line;
+
+    internal virtual TileLocalPoint PointAnchor =>
+        throw new InvalidOperationException("A line geometry has no point anchor.");
+
+    internal virtual MvtLineGeometry LineGeometry =>
+        throw new InvalidOperationException("A point geometry has no line geometry.");
+
+    internal static PreparedLabelGeometry Point(TileLocalPoint anchor, uint extent) =>
+        new PointValue(anchor, extent);
+
+    internal static PreparedLabelGeometry Line(MvtLineGeometry geometry, uint extent)
+    {
+        ArgumentNullException.ThrowIfNull(geometry);
+        return new LineValue(geometry, extent);
+    }
+
+    private sealed class PointValue(TileLocalPoint anchor, uint extent)
+        : PreparedLabelGeometry(GeometryKind.Point, extent)
+    {
+        internal override TileLocalPoint PointAnchor => anchor;
+    }
+
+    private sealed class LineValue(MvtLineGeometry geometry, uint extent)
+        : PreparedLabelGeometry(GeometryKind.Line, extent)
+    {
+        internal override MvtLineGeometry LineGeometry => geometry;
+    }
+}
+
+/// <summary>Immutable one-point or one-line label data retained until frame preparation.</summary>
 internal sealed class PreparedLabelData
 {
+    internal PreparedLabelData(
+        PreparedLabelIdentity identity,
+        CompiledLayer layer,
+        DecodedFeature feature,
+        PreparedLabelGeometry geometry,
+        PreparedTextData? text,
+        PreparedIconValue icon,
+        bool iconRequested = false)
+    {
+        Identity = identity;
+        Layer = layer ?? throw new ArgumentNullException(nameof(layer));
+        Feature = feature ?? throw new ArgumentNullException(nameof(feature));
+        Geometry = geometry ?? throw new ArgumentNullException(nameof(geometry));
+        Text = text;
+        Icon = icon ?? throw new ArgumentNullException(nameof(icon));
+        IconRequested = iconRequested
+            || (icon.IsResolved && !string.IsNullOrEmpty(icon.Image))
+            || icon.IsDeferredCamera;
+        IconRequiresAtlas = IconRequested && (icon.IsResolved || icon.IsDeferredCamera);
+    }
+
     internal PreparedLabelData(
         PreparedLabelIdentity identity,
         CompiledLayer layer,
@@ -160,26 +233,23 @@ internal sealed class PreparedLabelData
         PreparedTextData? text,
         PreparedIconValue icon,
         bool iconRequested = false)
+        : this(
+            identity,
+            layer,
+            feature,
+            PreparedLabelGeometry.Point(anchor, extent),
+            text,
+            icon,
+            iconRequested)
     {
-        Identity = identity;
-        Layer = layer ?? throw new ArgumentNullException(nameof(layer));
-        Feature = feature ?? throw new ArgumentNullException(nameof(feature));
-        if (extent == 0) throw new ArgumentOutOfRangeException(nameof(extent));
-        Anchor = anchor;
-        Extent = extent;
-        Text = text;
-        Icon = icon ?? throw new ArgumentNullException(nameof(icon));
-        IconRequested = iconRequested
-            || (icon.IsResolved && !string.IsNullOrEmpty(icon.Image))
-            || icon.IsDeferredCamera;
-        IconRequiresAtlas = IconRequested && (icon.IsResolved || icon.IsDeferredCamera);
     }
 
     internal PreparedLabelIdentity Identity { get; }
     internal CompiledLayer Layer { get; }
     internal DecodedFeature Feature { get; }
-    internal TileLocalPoint Anchor { get; }
-    internal uint Extent { get; }
+    internal PreparedLabelGeometry Geometry { get; }
+    internal TileLocalPoint Anchor => Geometry.PointAnchor;
+    internal uint Extent => Geometry.Extent;
     internal PreparedTextData? Text { get; }
     internal PreparedIconValue Icon { get; }
     internal bool IconRequested { get; }
@@ -192,6 +262,13 @@ internal enum DeferredGeometryKind
     LineString = 0,
 }
 
+/// <summary>Why a symbol group remains outside the straight-text first wave.</summary>
+internal enum DeferredSymbolReason
+{
+    LineIconGroup = 0,
+    PlacementMismatch,
+}
+
 /// <summary>Immutable symbol geometry retained for a later placement stage.</summary>
 internal sealed class PreparedDeferredSymbolData
 {
@@ -199,7 +276,8 @@ internal sealed class PreparedDeferredSymbolData
         PreparedLabelIdentity identity,
         CompiledLayer layer,
         DecodedFeature feature,
-        DeferredGeometryKind geometryKind)
+        DeferredGeometryKind geometryKind,
+        DeferredSymbolReason reason = DeferredSymbolReason.LineIconGroup)
     {
         Identity = identity;
         Layer = layer ?? throw new ArgumentNullException(nameof(layer));
@@ -210,12 +288,20 @@ internal sealed class PreparedDeferredSymbolData
         }
 
         GeometryKind = geometryKind;
+        if (!Enum.IsDefined(reason))
+        {
+            throw new ArgumentOutOfRangeException(nameof(reason), reason, "Unknown deferred symbol reason.");
+        }
+
+        Reason = reason;
     }
 
     internal PreparedLabelIdentity Identity { get; }
     internal CompiledLayer Layer { get; }
     internal DecodedFeature Feature { get; }
     internal DeferredGeometryKind GeometryKind { get; }
+    internal DeferredSymbolReason Reason { get; }
+    internal DeferredSymbolReason DeferredReason => Reason;
     internal DeferredGeometryKind DeferredGeometryKind => GeometryKind;
     internal DeferredGeometryKind DeferredGeometry => GeometryKind;
 }

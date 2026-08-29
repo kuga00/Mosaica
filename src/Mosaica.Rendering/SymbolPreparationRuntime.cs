@@ -721,6 +721,42 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         return true;
     }
 
+    /// <summary>
+    /// Records the non-fatal S8b one-per-feature subset marker in the
+    /// frame-local D5 trace.  Unlike a capability deferral this deliberately
+    /// does not create an Unsupported/SkipLabel collector occurrence.
+    /// </summary>
+    internal bool RecordStraightLineSubsetOnce(
+        PreparedSymbolTileData prepared,
+        PreparedLabelIdentity labelIdentity,
+        TilePlacement placement,
+        MapPresentationOrigin origin,
+        HostingFrameId hostingFrame)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        if (!IsOwnedPrepared(prepared) || prepared.IsDisposed || !TryEnterOperation()) return false;
+
+        bool recorded;
+        try
+        {
+            recorded = !prepared.IsDisposed
+                && prepared.TryRecordCapabilityOnce(labelIdentity, FrameCapability.StraightOnePerFeatureSubset);
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+
+        if (!recorded || prepared.IsDisposed) return false;
+        LabelPathCollector?.RecordFrame(
+            hostingFrame,
+            LabelDiagnosticOutcome.Reached,
+            LabelDiagnosticReason.StraightOnePerFeatureSubset,
+            label: new LabelTraceId(labelIdentity, placement, origin, LabelRole.Text),
+            detail: "one straight text label per feature; spacing/curved/line-center deferred");
+        return true;
+    }
+
     internal bool IsOwnedPrepared(PreparedSymbolTileData prepared) =>
         prepared is not null && ReferenceEquals(prepared.OwnerToken, _ownerToken);
 
@@ -1295,31 +1331,27 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                         continue;
                     }
 
-                    if (feature.Geometry is MvtLineGeometry)
+                    if (feature.Geometry is MvtLineGeometry lineGeometry)
                     {
-                        deferredSymbols.Add(new PreparedDeferredSymbolData(
-                            new PreparedLabelIdentity(
-                                sourceId,
-                                tile,
-                                contentRevision,
-                                _context.Style.Revision,
-                                layer.Id,
-                                layer.DocumentLayerIndex,
-                                layer.SourceLayer,
-                                featureOrdinal,
-                                0),
+                        var line = PrepareLine(
                             layer,
                             feature,
-                            DeferredGeometryKind.LineString));
-                        pathScope?.Record(new LabelPathDiagnosticEvent(
-                            0,
-                            LabelDiagnosticStage.D2SourceFeature,
-                            LabelDiagnosticOutcome.Terminal,
-                            LabelDiagnosticReason.DeferredLinePlacement,
-                            preparation: layerTrace.Preparation,
-                            layer: layerTrace,
-                            decodedLayer: decodedTrace,
-                            feature: featureTrace));
+                            lineGeometry,
+                            decodedLayer.Extent,
+                            featureOrdinal,
+                            sourceId,
+                            tile,
+                            contentRevision,
+                            requestMap,
+                            requestIndex,
+                            requests,
+                            pathScope,
+                            layerTrace,
+                            decodedTrace,
+                            featureTrace);
+                        occurrences.AddRange(line.Occurrences);
+                        if (line.Label is not null) labels.Add(line.Label);
+                        if (line.Deferred is not null) deferredSymbols.Add(line.Deferred);
                         continue;
                     }
 
@@ -1411,22 +1443,27 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     var feature = decodedLayer.Features[featureOrdinal];
                     if (!layer.Matches(feature)) continue;
 
-                    if (feature.Geometry is MvtLineGeometry)
+                    if (feature.Geometry is MvtLineGeometry lineGeometry)
                     {
-                        deferredSymbols.Add(new PreparedDeferredSymbolData(
-                            new PreparedLabelIdentity(
-                                sourceId,
-                                tile,
-                                contentRevision,
-                                _context.Style.Revision,
-                                layer.Id,
-                                layer.DocumentLayerIndex,
-                                layer.SourceLayer,
-                                featureOrdinal,
-                                0),
+                        var line = PrepareLine(
                             layer,
                             feature,
-                            DeferredGeometryKind.LineString));
+                            lineGeometry,
+                            decodedLayer.Extent,
+                            featureOrdinal,
+                            sourceId,
+                            tile,
+                            contentRevision,
+                            requestMap,
+                            requestIndex,
+                            requests,
+                            pathScope: null,
+                            layerTrace: null,
+                            decodedTrace: null,
+                            featureTrace: null);
+                        occurrences.AddRange(line.Occurrences);
+                        if (line.Label is not null) labels.Add(line.Label);
+                        if (line.Deferred is not null) deferredSymbols.Add(line.Deferred);
                         continue;
                     }
 
@@ -1667,6 +1704,283 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             count: label.Text?.GlyphRequests.Count ?? 0,
             detail: $"icon={icon.Kind};requests={label.Text?.GlyphRequests.Count ?? 0}"));
         return new PointBuild(label, failures);
+    }
+
+    private LineBuild PrepareLine(
+        CompiledLayer layer,
+        DecodedFeature feature,
+        MvtLineGeometry lineGeometry,
+        uint extent,
+        int featureOrdinal,
+        string sourceId,
+        TileId tile,
+        TileContentRevision contentRevision,
+        Dictionary<PreparedGlyphRequest, PreparedGlyphRequest> requestMap,
+        Dictionary<PreparedGlyphRequest, int> requestIndex,
+        List<PreparedGlyphRequest> requests,
+        LabelPathPreparationScope? pathScope,
+        LayerTraceId? layerTrace,
+        DecodedLayerTraceId? decodedTrace,
+        FeatureTraceId? featureTrace)
+    {
+        var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
+        var context = new StyleEvaluationContext(0, feature);
+        var failures = new List<RuntimeDiagnosticOccurrence>();
+
+        // Line labels deliberately evaluate each feature-dependent text slot
+        // independently.  This preserves the document/property order of
+        // failures instead of allowing a missing text-field to hide a bad
+        // font or transform value.
+        var textField = EvaluateFeatureOnly(symbol.TextField, context);
+        var textFont = EvaluateFeatureOnly(symbol.TextFont, context);
+        var textTransform = EvaluateFeatureOnly(symbol.TextTransform, context);
+        RecordLineEvaluation(pathScope, layerTrace, decodedTrace, featureTrace,
+            "text-field", textField);
+        RecordLineEvaluation(pathScope, layerTrace, decodedTrace, featureTrace,
+            "text-font", textFont);
+        RecordLineEvaluation(pathScope, layerTrace, decodedTrace, featureTrace,
+            "text-transform", textTransform);
+
+        if (!textField.IsSuccess)
+        {
+            failures.Add(CreateLineFailure(
+                layer.DocumentLayerIndex, "text-field", textField.Failure));
+        }
+
+        if (!textFont.IsSuccess)
+        {
+            failures.Add(CreateLineFailure(
+                layer.DocumentLayerIndex, "text-font", textFont.Failure));
+        }
+
+        if (!textTransform.IsSuccess)
+        {
+            failures.Add(CreateLineFailure(
+                layer.DocumentLayerIndex, "text-transform", textTransform.Failure));
+        }
+
+        string? resolvedText = null;
+        IReadOnlyList<int>? codePoints = null;
+        IReadOnlyList<string>? fontStack = null;
+        if (textField.IsSuccess && textFont.IsSuccess && textTransform.IsSuccess)
+        {
+            resolvedText = ApplyTransform(textField.Value, textTransform.Value);
+            codePoints = EnumerateScalars(resolvedText);
+            fontStack = textFont.Value;
+            RecordLineResolvedText(pathScope, layerTrace, decodedTrace, featureTrace, resolvedText);
+        }
+
+        PreparedIconValue icon;
+        var iconRequested = false;
+        if ((symbol.IconImage.Dependencies & StyleDependencies.Zoom) != 0)
+        {
+            icon = PreparedIconValue.DeferredCamera;
+            iconRequested = true;
+            RecordLineEvaluation(pathScope, layerTrace, decodedTrace, featureTrace,
+                "icon-image", EvaluationResult<string>.Success(string.Empty), "camera-deferred",
+                LabelDiagnosticReason.DeferredCameraIcon);
+        }
+        else
+        {
+            var image = symbol.IconImage.Evaluate(context);
+            RecordLineEvaluation(pathScope, layerTrace, decodedTrace, featureTrace,
+                "icon-image", image);
+            if (!image.IsSuccess)
+            {
+                failures.Add(CreateLineFailure(
+                    layer.DocumentLayerIndex, "icon-image", image.Failure));
+                icon = PreparedIconValue.None;
+                iconRequested = true;
+            }
+            else
+            {
+                icon = PreparedIconValue.Resolved(image.Value);
+                iconRequested = image.Value.Length > 0;
+            }
+        }
+
+        // A failure in any independently evaluated slot suppresses the whole
+        // line transaction.  In particular, no glyph request is canonicalized
+        // before this point.
+        if (failures.Count > 0)
+        {
+            return new LineBuild(null, null, failures);
+        }
+
+        var identity = new PreparedLabelIdentity(
+            sourceId,
+            tile,
+            contentRevision,
+            _context.Style.Revision,
+            layer.Id,
+            layer.DocumentLayerIndex,
+            layer.SourceLayer,
+            featureOrdinal,
+            0);
+
+        // Straight text is the only line subset handled by this stage.  Any
+        // icon (including camera-dependent icon-image) remains an explicit
+        // deferred line group for the later icon/path stage.
+        if (iconRequested)
+        {
+            return new LineBuild(
+                null,
+                new PreparedDeferredSymbolData(
+                    identity,
+                    layer,
+                    feature,
+                    DeferredGeometryKind.LineString,
+                    DeferredSymbolReason.LineIconGroup),
+                failures);
+        }
+
+        if (string.IsNullOrEmpty(resolvedText) || codePoints is null || fontStack is null)
+        {
+            return new LineBuild(null, null, failures);
+        }
+
+        var labelRequests = new List<PreparedGlyphRequest>();
+        var seen = new HashSet<PreparedGlyphRequest>();
+        foreach (var codePoint in codePoints)
+        {
+            if (codePoint == 0x000A) continue;
+            var request = new PreparedGlyphRequest(
+                fontStack,
+                GlyphAssetManager.GenerateRange(codePoint),
+                codePoint);
+            if (!seen.Add(request)) continue;
+            if (!requestMap.TryGetValue(request, out var canonical))
+            {
+                canonical = request;
+                requestMap.Add(request, canonical);
+                requestIndex.Add(canonical, requests.Count);
+                requests.Add(canonical);
+            }
+
+            labelRequests.Add(canonical);
+        }
+
+        var text = new PreparedTextData(resolvedText, codePoints, fontStack, labelRequests);
+        var label = new PreparedLabelData(
+            identity,
+            layer,
+            feature,
+            PreparedLabelGeometry.Line(lineGeometry, extent),
+            text,
+            PreparedIconValue.None,
+            iconRequested: false);
+        RecordLinePrepared(pathScope, layerTrace, decodedTrace, featureTrace, label, text);
+        return new LineBuild(label, null, failures);
+    }
+
+    private static RuntimeDiagnosticOccurrence CreateLineFailure(
+        int layerIndex,
+        string property,
+        FailureKind failureKind)
+    {
+        if (layerIndex < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(layerIndex), layerIndex, "Layer index must be non-negative.");
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(property);
+        if (!Enum.IsDefined(failureKind))
+        {
+            throw new ArgumentOutOfRangeException(nameof(failureKind), failureKind, "Unknown feature failure kind.");
+        }
+
+        return RuntimeDiagnosticOccurrence.Symbol(
+            new StyleDiagnostic(
+                StyleErrorCode.InvalidValue,
+                $"layers[{layerIndex}].layout.{property}",
+                $"{property} evaluation failed: {failureKind}",
+                RecoveryScope.Feature,
+                DiagnosticDisposition.SkipLabel),
+            failureKind);
+    }
+
+    private static void RecordLineEvaluation<T>(
+        LabelPathPreparationScope? pathScope,
+        LayerTraceId? layerTrace,
+        DecodedLayerTraceId? decodedTrace,
+        FeatureTraceId? featureTrace,
+        string property,
+        EvaluationResult<T> result,
+        string? detail = null,
+        LabelDiagnosticReason? successReason = null)
+    {
+        if (pathScope is null || layerTrace is not { } layer || decodedTrace is not { } decoded
+            || featureTrace is not { } feature)
+        {
+            return;
+        }
+
+        pathScope.Record(new LabelPathDiagnosticEvent(
+            0,
+            LabelDiagnosticStage.D3Evaluation,
+            result.IsSuccess ? LabelDiagnosticOutcome.Reached : LabelDiagnosticOutcome.Terminal,
+            result.IsSuccess ? successReason ?? LabelDiagnosticReason.None : LabelDiagnosticReason.EvaluationFailure,
+            preparation: layer.Preparation,
+            layer: layer,
+            decodedLayer: decoded,
+            feature: feature,
+            detail: detail is null ? $"property={property};failure={result.Failure}" :
+                $"property={property};{detail};failure={result.Failure}"));
+    }
+
+    private static void RecordLineResolvedText(
+        LabelPathPreparationScope? pathScope,
+        LayerTraceId? layerTrace,
+        DecodedLayerTraceId? decodedTrace,
+        FeatureTraceId? featureTrace,
+        string resolvedText)
+    {
+        if (pathScope is null || layerTrace is not { } layer || decodedTrace is not { } decoded
+            || featureTrace is not { } feature)
+        {
+            return;
+        }
+
+        pathScope.Record(new LabelPathDiagnosticEvent(
+            0,
+            LabelDiagnosticStage.D3Evaluation,
+            LabelDiagnosticOutcome.Reached,
+            LabelDiagnosticReason.None,
+            preparation: layer.Preparation,
+            layer: layer,
+            decodedLayer: decoded,
+            feature: feature,
+            resolvedText: resolvedText,
+            detail: "property=text-field;resolved"));
+    }
+
+    private static void RecordLinePrepared(
+        LabelPathPreparationScope? pathScope,
+        LayerTraceId? layerTrace,
+        DecodedLayerTraceId? decodedTrace,
+        FeatureTraceId? featureTrace,
+        PreparedLabelData label,
+        PreparedTextData text)
+    {
+        if (pathScope is null || layerTrace is not { } layer || decodedTrace is not { } decoded
+            || featureTrace is not { } feature)
+        {
+            return;
+        }
+
+        pathScope.Record(new LabelPathDiagnosticEvent(
+            0,
+            LabelDiagnosticStage.D4Prepared,
+            LabelDiagnosticOutcome.Accepted,
+            LabelDiagnosticReason.Prepared,
+            preparation: layer.Preparation,
+            layer: layer,
+            decodedLayer: decoded,
+            feature: feature,
+            prepared: new PreparedLabelId(feature, 0),
+            resolvedText: text.ResolvedText,
+            count: label.Text?.GlyphRequests.Count ?? 0,
+            detail: "geometry=line;icon=None"));
     }
 
     private PointBuild? PreparePointWithoutDiagnostics(
@@ -2142,14 +2456,22 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             FrameCapability.IconDeferredToS7 =>
                 ($"layers[{identity.DocumentLayerIndex}].layout.icon-image",
                     "Icon placement is deferred to S7"),
+            FrameCapability.LineIconGroupDeferred =>
+                ($"layers[{identity.DocumentLayerIndex}].layout.icon-image",
+                    "Line icon group is deferred to the later line-icon stage"),
+            FrameCapability.LinePlacementMismatch =>
+                ($"layers[{identity.DocumentLayerIndex}].layout.symbol-placement",
+                    "LineString geometry requires symbol-placement=line"),
             _ => throw new ArgumentOutOfRangeException(nameof(capability), capability, "Unknown frame capability."),
         };
-        return RuntimeDiagnosticOccurrence.Create(new StyleDiagnostic(
-            StyleErrorCode.Unsupported,
-            path,
-            message,
-            RecoveryScope.Feature,
-            DiagnosticDisposition.SkipLabel));
+        return RuntimeDiagnosticOccurrence.Feature(
+            new StyleDiagnostic(
+                StyleErrorCode.Unsupported,
+                path,
+                message,
+                RecoveryScope.Feature,
+                DiagnosticDisposition.SkipLabel),
+            identity);
     }
 
     private void RetireAllRetries()
@@ -2194,6 +2516,11 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
     private sealed record PointBuild(
         PreparedLabelData? Label,
+        IReadOnlyList<RuntimeDiagnosticOccurrence> Occurrences);
+
+    private sealed record LineBuild(
+        PreparedLabelData? Label,
+        PreparedDeferredSymbolData? Deferred,
         IReadOnlyList<RuntimeDiagnosticOccurrence> Occurrences);
 
     private sealed class ReferenceComparer<T> : IEqualityComparer<T> where T : class

@@ -173,7 +173,8 @@ internal sealed class PointTextLayout
         double lineAdvance = 0.0,
         CollisionBounds? unrotatedBounds = null,
         int repeatOrdinal = 0,
-        object? sharedShapeTemplate = null)
+        object? sharedShapeTemplate = null,
+        IReadOnlyList<CurvedGlyphLayout>? curvedGlyphs = null)
     {
         LabelIdentity = labelIdentity;
         Placement = placement;
@@ -216,6 +217,7 @@ internal sealed class PointTextLayout
         LineWidths = Snapshot(lineWidths ?? Array.Empty<double>());
         LineAdvance = lineAdvance;
         UnrotatedBounds = unrotatedBounds;
+        CurvedGlyphs = curvedGlyphs is null ? null : Snapshot(curvedGlyphs);
     }
 
     internal PreparedLabelIdentity LabelIdentity { get; }
@@ -240,6 +242,7 @@ internal sealed class PointTextLayout
     internal int RepeatOrdinal { get; }
     /// <summary>Shared immutable line shaping template for repeated instances.</summary>
     internal object? SharedShapeTemplate { get; }
+    internal IReadOnlyList<CurvedGlyphLayout>? CurvedGlyphs { get; }
 
     internal PointTextLayout WithOrder(PointLabelOrderMode orderMode, double? viewportYDrawOrder) => new(
         LabelIdentity,
@@ -261,7 +264,8 @@ internal sealed class PointTextLayout
         LineAdvance,
         UnrotatedBounds,
         RepeatOrdinal,
-        SharedShapeTemplate);
+        SharedShapeTemplate,
+        CurvedGlyphs);
 
     internal PointTextLayout WithGroupId(string groupId) => new(
         LabelIdentity,
@@ -283,7 +287,8 @@ internal sealed class PointTextLayout
         LineAdvance,
         UnrotatedBounds,
         RepeatOrdinal,
-        SharedShapeTemplate);
+        SharedShapeTemplate,
+        CurvedGlyphs);
 
     private static IReadOnlyList<T> Snapshot<T>(IReadOnlyList<T> values)
     {
@@ -298,9 +303,39 @@ internal sealed class PointTextLayout
 }
 
 /// <summary>One positioned glyph; the Glyph reference is the S5 ready-cache entry.</summary>
+internal readonly record struct GlyphLogicalCell(double Left, double Top, double Right, double Bottom)
+{
+    internal void Validate()
+    {
+        if (!double.IsFinite(Left) || !double.IsFinite(Top)
+            || !double.IsFinite(Right) || !double.IsFinite(Bottom)
+            || Right < Left || Bottom < Top)
+        {
+            throw new ArgumentOutOfRangeException(nameof(GlyphLogicalCell));
+        }
+    }
+}
+
 internal sealed class PositionedGlyph
 {
     internal PositionedGlyph(int codePoint, GlyphRecord glyph, double baselineX, double baselineY, int lineIndex)
+        : this(
+            codePoint,
+            glyph,
+            baselineX,
+            baselineY,
+            lineIndex,
+            DefaultLogicalCell(glyph))
+    {
+    }
+
+    internal PositionedGlyph(
+        int codePoint,
+        GlyphRecord glyph,
+        double baselineX,
+        double baselineY,
+        int lineIndex,
+        GlyphLogicalCell logicalCell)
     {
         if (codePoint < 0 || codePoint > 0x10FFFF
             || codePoint is >= 0xD800 and <= 0xDFFF)
@@ -315,10 +350,12 @@ internal sealed class PositionedGlyph
         }
 
         if (lineIndex < 0) throw new ArgumentOutOfRangeException(nameof(lineIndex));
+        logicalCell.Validate();
         CodePoint = codePoint;
         BaselineX = baselineX;
         BaselineY = baselineY;
         LineIndex = lineIndex;
+        LogicalCell = logicalCell;
     }
 
     internal int CodePoint { get; }
@@ -326,6 +363,17 @@ internal sealed class PositionedGlyph
     internal double BaselineX { get; }
     internal double BaselineY { get; }
     internal int LineIndex { get; }
+    internal GlyphLogicalCell LogicalCell { get; }
+
+    private static GlyphLogicalCell DefaultLogicalCell(GlyphRecord glyph)
+    {
+        ArgumentNullException.ThrowIfNull(glyph);
+        return new GlyphLogicalCell(
+            glyph.Left,
+            -glyph.Top,
+            glyph.Left + glyph.Width,
+            -glyph.Top + glyph.Height);
+    }
 }
 
 /// <summary>Optional deterministic seams used by the acceptance tests.</summary>
@@ -728,13 +776,16 @@ internal sealed class PointLabelCandidatePlanner
                         frameStyle = evaluatedStyle;
                     }
 
-                    var linePlacementEligible = frameStyle?.Placement == SymbolPlacement.Line;
+                    var linePlacementEligible = label.Geometry.IsPolygon
+                        ? frameStyle?.Placement == SymbolPlacement.LineCenter
+                        : frameStyle?.Placement is SymbolPlacement.Line or SymbolPlacement.LineCenter;
                     if (linePlacementEligible)
                     {
                         lineSelection = BuildLineSelection(
                             label,
                             item.Placement,
                             projector,
+                            frameStyle!.Placement,
                             _testHooks?.LineRepeatSpacingOverride ?? frameStyle!.Spacing,
                             hostingFrame,
                             presentationLease,
@@ -746,7 +797,9 @@ internal sealed class PointLabelCandidatePlanner
                             RecordLineFrameDiagnostic(
                                 hostingFrame,
                                 presentationLease,
-                                LabelDiagnosticReason.MultilineLineText,
+                                frameStyle!.TextRotationAlignment == SymbolRotationAlignment.Viewport
+                                    ? LabelDiagnosticReason.MultilineLineText
+                                    : LabelDiagnosticReason.CurvedTextMultipleLinesUnsupported,
                                 label,
                                 item.Placement,
                                 item.Origin,
@@ -754,7 +807,7 @@ internal sealed class PointLabelCandidatePlanner
                             lineSelection = null;
                         }
                     }
-                    else if (frameStyle is { Placement: not SymbolPlacement.Line })
+                    else if (frameStyle is { Placement: SymbolPlacement.Point })
                     {
                         _runtime.RecordFrameCapabilityOnce(
                             item.Prepared,
@@ -770,7 +823,7 @@ internal sealed class PointLabelCandidatePlanner
                                 label,
                                 item.Placement,
                                 item.Origin,
-                                "LineString requires symbol-placement=line");
+                                "LineString requires symbol-placement=line or line-center");
                         }
                     }
 
@@ -880,7 +933,7 @@ internal sealed class PointLabelCandidatePlanner
                     // deferral.  Both records go through the runtime collector
                     // even when no hosting D5 frame is supplied.
                     var capability = deferred.Reason == DeferredSymbolReason.LineIconGroup
-                        && placement == SymbolPlacement.Line
+                        && placement is SymbolPlacement.Line or SymbolPlacement.LineCenter
                         ? FrameCapability.LineIconGroupDeferred
                         : FrameCapability.LinePlacementMismatch;
                     _runtime.RecordFrameCapabilityOnce(
@@ -1100,10 +1153,12 @@ internal sealed class PointLabelCandidatePlanner
             if (symbol is null) return null;
             var context = new StyleEvaluationContext(zoom, label.Feature);
             var placement = symbol.Placement.Evaluate(context);
-            var expectedPlacement = label.Geometry.IsLine
-                ? SymbolPlacement.Line
-                : SymbolPlacement.Point;
-            if (!placement.IsSuccess || placement.Value != expectedPlacement)
+            if (!placement.IsSuccess
+                || (label.Geometry.IsPolygon
+                    ? placement.Value != SymbolPlacement.LineCenter
+                    : label.Geometry.IsLine
+                    ? placement.Value is not (SymbolPlacement.Line or SymbolPlacement.LineCenter)
+                    : placement.Value != SymbolPlacement.Point))
             {
                 return null;
             }
@@ -1119,10 +1174,13 @@ internal sealed class PointLabelCandidatePlanner
 
         var resolvedPlacement = label.Layer.Symbol?.Placement.Evaluate(
             new StyleEvaluationContext(zoom, label.Feature));
-        var expected = label.Geometry.IsLine ? SymbolPlacement.Line : SymbolPlacement.Point;
         if (resolvedPlacement is not { } placementResult
             || !placementResult.IsSuccess
-            || placementResult.Value != expected)
+            || (label.Geometry.IsPolygon
+                ? placementResult.Value != SymbolPlacement.LineCenter
+                : label.Geometry.IsLine
+                ? placementResult.Value is not (SymbolPlacement.Line or SymbolPlacement.LineCenter)
+                : placementResult.Value != SymbolPlacement.Point))
         {
             return null;
         }
@@ -1134,24 +1192,28 @@ internal sealed class PointLabelCandidatePlanner
         PreparedLabelData label,
         TilePlacement placement,
         ScreenProjector projector,
+        SymbolPlacement placementMode,
         double spacing,
         HostingFrameId? hostingFrame,
         LabelPathPresentationLease? presentationLease,
         MapPresentationOrigin origin,
         LineRepeatPlannerOptions repeatOptions)
     {
-        if (!label.Geometry.IsLine) return null;
+        if (!label.Geometry.IsLine
+            || (label.Geometry.IsPolygon && placementMode != SymbolPlacement.LineCenter)) return null;
 
         try
         {
             var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
-            var path = LineLabelPathBuilder.Build(label.Geometry.LineGeometry, geometry, projector);
+            var path = LineLabelPathBuilder.Build(label.Geometry.LineParts, geometry, projector);
             if (path.Parts.Count == 0)
             {
                 RecordLineFrameDiagnostic(
                     hostingFrame,
                     presentationLease,
-                    LabelDiagnosticReason.DegenerateLinePath,
+                    placementMode == SymbolPlacement.LineCenter
+                        ? LabelDiagnosticReason.LineCenterNoUsablePart
+                        : LabelDiagnosticReason.DegenerateLinePath,
                     label,
                     placement,
                     origin,
@@ -1159,7 +1221,9 @@ internal sealed class PointLabelCandidatePlanner
                 return null;
             }
 
-            var repeatPlan = LineRepeatPlanner.Build(path, spacing, repeatOptions);
+            var repeatPlan = placementMode == SymbolPlacement.LineCenter
+                ? BuildLineCenterPlan(path)
+                : LineRepeatPlanner.Build(path, spacing, repeatOptions);
             if (repeatPlan.InvalidSpacing)
             {
                 RecordLineFrameDiagnostic(
@@ -1192,7 +1256,10 @@ internal sealed class PointLabelCandidatePlanner
                 primary.TangentDegreesScreen,
                 repeatPlan.Parts.First(part => part.SourcePartOrdinal == primary.SourcePartOrdinal).TotalLengthLogical,
                 primary.SourcePartOrdinal,
-                repeatPlan);
+                repeatPlan,
+                path,
+                placementMode,
+                primary.DistanceLogical);
         }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or OverflowException)
         {
@@ -1206,6 +1273,33 @@ internal sealed class PointLabelCandidatePlanner
                 "line path projection failed");
             return null;
         }
+    }
+
+    private static LineRepeatFramePlan BuildLineCenterPlan(LineLabelScreenPath path)
+    {
+        var instances = path.Parts
+            .OrderBy(static part => part.SourcePartOrdinal)
+            .Select(part =>
+            {
+                var distance = part.TotalLengthLogical / 2.0;
+                var sample = part.Sample(distance);
+                return new LineRepeatInstance(
+                    part.SourcePartOrdinal,
+                    part.SourcePartOrdinal,
+                    0,
+                    distance,
+                    sample.Position,
+                    sample.TangentDegreesScreen);
+            })
+            .ToArray();
+        var parts = path.Parts
+            .OrderBy(static part => part.SourcePartOrdinal)
+            .Select(part => new LineRepeatPartPlan(
+                part.SourcePartOrdinal,
+                part.TotalLengthLogical,
+                instances.Where(instance => instance.SourcePartOrdinal == part.SourcePartOrdinal).ToArray()))
+            .ToArray();
+        return new LineRepeatFramePlan(parts, instances, hasRemainingRawInstances: false);
     }
 
     private LineRepeatCandidateBatch? BuildLineRepeatCandidateBatch(
@@ -1249,7 +1343,7 @@ internal sealed class PointLabelCandidatePlanner
         var symbol = label.Layer.Symbol;
         if (symbol is null
             || !TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)
-            || style.Placement != SymbolPlacement.Line)
+            || style.Placement is not (SymbolPlacement.Line or SymbolPlacement.LineCenter))
         {
             return null;
         }
@@ -1361,6 +1455,8 @@ internal sealed class PointLabelCandidatePlanner
         var partLengths = lineSelection.RepeatPlan.Parts.ToDictionary(
             static part => part.SourcePartOrdinal,
             static part => part.TotalLengthLogical);
+        var screenParts = lineSelection.Path.Parts.ToDictionary(
+            static part => part.SourcePartOrdinal);
         var batch = new LineRepeatCandidateBatch(
             prepared,
             label,
@@ -1382,8 +1478,9 @@ internal sealed class PointLabelCandidatePlanner
             if (scanned >= maxScan) break;
             scanned++;
             if (!partLengths.TryGetValue(instance.SourcePartOrdinal, out var partLength)) continue;
+            if (!screenParts.TryGetValue(instance.SourcePartOrdinal, out var screenPart)) continue;
 
-            if (!TryMaterializeLineRepeatCandidate(
+            var materialized = TryMaterializeLineRepeatCandidate(
                     prepared,
                     label,
                     placement,
@@ -1393,9 +1490,26 @@ internal sealed class PointLabelCandidatePlanner
                     shape,
                     iconShape,
                     instance,
+                    screenPart,
                     partLength,
                     origin,
-                    out var pair))
+                    out var pair,
+                    out var curveFailureReason);
+            if (curveFailureReason is { } curvedReason)
+            {
+                RecordLineFrameDiagnostic(
+                    hostingFrame,
+                    presentationLease,
+                    curvedReason,
+                    label,
+                    placement,
+                    origin,
+                    curvedReason == LabelDiagnosticReason.CurvedTextMaxAngleExceeded
+                        ? "adjacent curved glyph tangents exceed text-max-angle"
+                        : "curved text does not fit the selected path");
+            }
+
+            if (!materialized)
             {
                 continue;
             }
@@ -1466,7 +1580,7 @@ internal sealed class PointLabelCandidatePlanner
             return null;
         }
 
-        if (hostingFrame is { } repeatedFrame)
+        if (style.Placement == SymbolPlacement.Line && hostingFrame is { } repeatedFrame)
         {
             if (presentationLease is not null)
             {
@@ -1515,6 +1629,7 @@ internal sealed class PointLabelCandidatePlanner
             seed.Label,
             seed.Placement,
             projector,
+            style.Placement,
             _testHooks?.LineRepeatSpacingOverride ?? style.Spacing,
             hostingFrame,
             presentationLease,
@@ -1803,6 +1918,7 @@ internal sealed class PointLabelCandidatePlanner
         var deltaX = resolved.ScreenAnchor.X - original.ScreenAnchor.X;
         var deltaY = resolved.ScreenAnchor.Y - original.ScreenAnchor.Y;
         var bounds = original.CollisionBounds;
+        var footprint = TranslateResolvedFootprint(original, deltaX, deltaY);
         return original with
         {
             GroupId = groupId,
@@ -1813,9 +1929,15 @@ internal sealed class PointLabelCandidatePlanner
                 bounds.Top + deltaY,
                 bounds.Right + deltaX,
                 bounds.Bottom + deltaY),
+            CollisionFootprint = footprint,
             LineRepeatDisplayIdentity = resolved.DisplayIdentity,
         };
     }
+
+    internal static CollisionFootprint? TranslateResolvedFootprint(
+        FrameLabelCandidate candidate,
+        double deltaX,
+        double deltaY) => candidate.CollisionFootprint?.Translate(deltaX, deltaY);
 
     private LineRepeatAttemptSnapshot? CreateLineRepeatAttemptSnapshot(
         IReadOnlyList<LineRepeatCandidateBatch> batches,
@@ -2142,7 +2264,16 @@ internal sealed class PointLabelCandidatePlanner
                 var y0 = baseline - item.Glyph.Top * scale;
                 var y1 = y0 + item.Glyph.Height * scale;
                 AddRect(new RectD(x0, y0, x1, y1), ref drawMinX, ref drawMinY, ref drawMaxX, ref drawMaxY);
-                baselineRecords.Add(new BaselineRecord(item.CodePoint, item.Glyph, penX, baseline, lineIndex));
+                var logicalLeft = glyphIndex == 0 ? 0.0 : -letterGap / 2.0;
+                var logicalRight = item.Glyph.Advance * scale
+                    + (glyphIndex == line.Count - 1 ? 0.0 : letterGap / 2.0);
+                baselineRecords.Add(new BaselineRecord(
+                    item.CodePoint,
+                    item.Glyph,
+                    penX,
+                    baseline,
+                    lineIndex,
+                    new GlyphLogicalCell(logicalLeft, -style.TextSize, logicalRight, lineAdvance - style.TextSize)));
                 penX += item.Glyph.Advance * scale;
             }
         }
@@ -2170,7 +2301,8 @@ internal sealed class PointLabelCandidatePlanner
         {
             var x = record.X - drawMinX + drawAnchorX + offsetX;
             var y = record.Y - drawMinY + drawAnchorY + offsetY;
-            glyphs.Add(new PositionedGlyph(record.CodePoint, record.Glyph, x, y, record.LineIndex));
+            glyphs.Add(new PositionedGlyph(
+                record.CodePoint, record.Glyph, x, y, record.LineIndex, record.LogicalCell));
         }
 
         template = new LineTextShapeTemplate(
@@ -2271,11 +2403,14 @@ internal sealed class PointLabelCandidatePlanner
         LineTextShapeTemplate? shape,
         LineIconShapeTemplate? iconShape,
         LineRepeatInstance instance,
+        LineLabelScreenPart screenPart,
         double partLength,
         MapPresentationOrigin origin,
-        out CandidatePair pair)
+        out CandidatePair pair,
+        out LabelDiagnosticReason? curveFailureReason)
     {
         pair = null!;
+        curveFailureReason = null;
         var tangentRadians = instance.TangentDegreesScreen * Math.PI / 180.0;
         var tangentX = Math.Cos(tangentRadians);
         var tangentY = Math.Sin(tangentRadians);
@@ -2283,6 +2418,10 @@ internal sealed class PointLabelCandidatePlanner
         var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
         var (sortKey, orderMode, drawOrder) = ResolveOrder(style, screenAnchor.Y);
         var groupId = GroupIdEncoder.Encode(label.Identity, placement, instance.RepeatOrdinal);
+        if (style.Placement == SymbolPlacement.LineCenter)
+        {
+            groupId += $":lc:{instance.SourcePartOrdinal.ToString(CultureInfo.InvariantCulture)}";
+        }
         var stable = new StableGroupOrderKey(
             label.Identity.SourceId,
             label.Identity.StyleLayerId,
@@ -2294,26 +2433,49 @@ internal sealed class PointLabelCandidatePlanner
         PointTextCandidate? textCandidate = null;
         if (shape is not null)
         {
+            var curved = style.TextRotationAlignment != SymbolRotationAlignment.Viewport;
+            IReadOnlyList<CurvedGlyphLayout>? curvedGlyphs = null;
+            CollisionFootprint? textFootprint = null;
+            var rigidTextBounds = default(CollisionBounds);
             var angle = ComputeLineRotation(
                 style.TextRotationAlignment,
                 instance.TangentDegreesScreen,
                 style.TextRotate);
-            if (!TryComputeLineComponentBounds(
-                    shape.LogicalMinX - style.TextPadding,
-                    shape.LogicalMinY - style.TextPadding,
-                    shape.LogicalMaxX + style.TextPadding,
-                    shape.LogicalMaxY + style.TextPadding,
-                    shape.LogicalMinX,
-                    shape.LogicalMinY,
-                    shape.LogicalAnchorX + shape.OffsetX,
-                    shape.LogicalAnchorY + shape.OffsetY,
-                    angle,
-                    tangentX,
-                    tangentY,
+            var rigidFits = TryComputeLineComponentBounds(
+                shape.LogicalMinX - style.TextPadding,
+                shape.LogicalMinY - style.TextPadding,
+                shape.LogicalMaxX + style.TextPadding,
+                shape.LogicalMaxY + style.TextPadding,
+                shape.LogicalMinX,
+                shape.LogicalMinY,
+                shape.LogicalAnchorX + shape.OffsetX,
+                shape.LogicalAnchorY + shape.OffsetY,
+                angle,
+                tangentX,
+                tangentY,
+                instance.DistanceLogical,
+                partLength,
+                screenAnchor,
+                out rigidTextBounds);
+            var hasBounds = !curved
+                ? rigidFits
+                : rigidFits && TryBuildCurvedGlyphs(
+                    shape.Glyphs,
+                    screenPart,
                     instance.DistanceLogical,
-                    partLength,
                     screenAnchor,
-                    out var textBounds)
+                    style.TextSize,
+                    style.TextRotate,
+                    style.TextMaxAngle,
+                    style.TextKeepUpright,
+                    style.TextPadding,
+                    out curvedGlyphs,
+                    out textFootprint,
+                    out curveFailureReason);
+            var textBounds = curved
+                ? textFootprint?.UnionBounds ?? default
+                : rigidTextBounds;
+            if (!hasBounds
                 || (style.AvoidEdges && !InsideTileEdges(textBounds, viewport, geometry, projector)))
             {
                 if (!style.TextOptional) return false;
@@ -2325,11 +2487,12 @@ internal sealed class PointLabelCandidatePlanner
                     style.TextSize, angle, style.TextColor, style.TextHaloColor, style.TextOpacity,
                     style.TextHaloWidth, style.TextHaloBlur, orderMode, drawOrder,
                     shape.LineWidths, shape.LineAdvance, shape.UnrotatedBounds,
-                    instance.RepeatOrdinal, shape);
+                    instance.RepeatOrdinal, shape, curvedGlyphs);
                 var candidate = new FrameLabelCandidate(
                     groupId, 0, LabelRole.Text, anchorWorld, screenAnchor, textBounds, sortKey,
                     label.Identity.DocumentLayerIndex, stable, style.TextOptional,
-                    style.TextAllowOverlap, style.TextIgnorePlacement);
+                    style.TextAllowOverlap, style.TextIgnorePlacement,
+                    CollisionFootprint: textFootprint);
                 textCandidate = new PointTextCandidate(candidate, layout, origin);
             }
         }
@@ -2340,11 +2503,17 @@ internal sealed class PointLabelCandidatePlanner
             var iconAngle = style.IconRotationAlignment == SymbolRotationAlignment.Viewport
                 ? style.IconRotate
                 : instance.TangentDegreesScreen + style.IconRotate;
+            iconAngle = ApplyKeepUpright(iconAngle, style.IconKeepUpright, style.IconRotationAlignment);
+            var iconBox = ComputeIconLocalBox(
+                style.IconAnchor, style.IconOffset, style.IconSize,
+                iconShape.WidthLogical, iconShape.HeightLogical);
+            var iconLeft = iconBox.Left;
+            var iconTop = iconBox.Top;
             if (!TryComputeLineComponentBounds(
-                    -iconShape.WidthLogical / 2.0 - style.IconPadding,
-                    -iconShape.HeightLogical / 2.0 - style.IconPadding,
-                    iconShape.WidthLogical / 2.0 + style.IconPadding,
-                    iconShape.HeightLogical / 2.0 + style.IconPadding,
+                    iconLeft - style.IconPadding,
+                    iconTop - style.IconPadding,
+                    iconLeft + iconShape.WidthLogical + style.IconPadding,
+                    iconTop + iconShape.HeightLogical + style.IconPadding,
                     0.0,
                     0.0,
                     0.0,
@@ -2365,7 +2534,7 @@ internal sealed class PointLabelCandidatePlanner
                 var layout = new PointIconLayout(
                     label.Identity, placement, groupId, iconShape.Name, iconShape.PixelRatio,
                     iconShape.Slice, iconShape.WidthLogical, iconShape.HeightLogical, iconAngle,
-                    style.IconOpacity, orderMode, drawOrder);
+                    style.IconOpacity, orderMode, drawOrder, iconLeft, iconTop);
                 var candidate = new FrameLabelCandidate(
                     groupId, 0, LabelRole.Icon, anchorWorld, screenAnchor, iconBounds, sortKey,
                     label.Identity.DocumentLayerIndex, stable, style.IconOptional,
@@ -2442,6 +2611,143 @@ internal sealed class PointLabelCandidatePlanner
         return true;
     }
 
+    internal static bool TryBuildCurvedGlyphs(
+        IReadOnlyList<PositionedGlyph> glyphs,
+        LineLabelScreenPart path,
+        double anchorDistance,
+        ScreenPoint screenAnchor,
+        double textSize,
+        double textRotate,
+        double maxAngle,
+        bool keepUpright,
+        double padding,
+        out IReadOnlyList<CurvedGlyphLayout>? layouts,
+        out CollisionFootprint? footprint)
+        => TryBuildCurvedGlyphs(
+            glyphs,
+            path,
+            anchorDistance,
+            screenAnchor,
+            textSize,
+            textRotate,
+            maxAngle,
+            keepUpright,
+            padding,
+            out layouts,
+            out footprint,
+            out _);
+
+    private static bool TryBuildCurvedGlyphs(
+        IReadOnlyList<PositionedGlyph> glyphs,
+        LineLabelScreenPart path,
+        double anchorDistance,
+        ScreenPoint screenAnchor,
+        double textSize,
+        double textRotate,
+        double maxAngle,
+        bool keepUpright,
+        double padding,
+        out IReadOnlyList<CurvedGlyphLayout>? layouts,
+        out CollisionFootprint? footprint,
+        out LabelDiagnosticReason? failureReason)
+    {
+        layouts = null;
+        footprint = null;
+        failureReason = null;
+        if (!double.IsFinite(anchorDistance)
+            || !double.IsFinite(textSize) || textSize <= 0.0
+            || !double.IsFinite(textRotate)
+            || !double.IsFinite(maxAngle)
+            || !double.IsFinite(padding) || padding < 0.0)
+        {
+            return false;
+        }
+
+        if (glyphs.Count == 0)
+        {
+            failureReason = LabelDiagnosticReason.CurvedTextPathTooShort;
+            return false;
+        }
+
+        var anchorSample = path.Sample(anchorDistance);
+        var flip = keepUpright
+            && NormalizeAngle(anchorSample.TangentDegreesScreen) is >= 90.0 or < -90.0;
+        var direction = flip ? -1.0 : 1.0;
+        var rotateRadians = textRotate * Math.PI / 180.0;
+        var rotateCos = Math.Cos(rotateRadians);
+        var rotateSin = Math.Sin(rotateRadians);
+        var result = new List<CurvedGlyphLayout>(glyphs.Count);
+        var components = new List<CollisionBounds>(glyphs.Count);
+        double? previousTangent = null;
+
+        for (var glyphIndex = 0; glyphIndex < glyphs.Count; glyphIndex++)
+        {
+            var glyph = glyphs[glyphIndex];
+            var rotatedAlong = glyph.BaselineX * rotateCos - glyph.BaselineY * rotateSin;
+            var rotatedNormal = glyph.BaselineX * rotateSin + glyph.BaselineY * rotateCos;
+            var distance = anchorDistance + direction * rotatedAlong;
+            if (!double.IsFinite(distance) || distance < 0.0 || distance > path.TotalLengthLogical)
+            {
+                failureReason = LabelDiagnosticReason.CurvedTextPathTooShort;
+                return false;
+            }
+
+            var sample = path.Sample(distance);
+            if (previousTangent is { } previous
+                && Math.Abs(NormalizeAngle(sample.TangentDegreesScreen - previous)) > maxAngle)
+            {
+                failureReason = LabelDiagnosticReason.CurvedTextMaxAngleExceeded;
+                return false;
+            }
+            previousTangent = sample.TangentDegreesScreen;
+
+            var tangentAngle = sample.TangentDegreesScreen + (flip ? 180.0 : 0.0);
+            var tangentRadians = tangentAngle * Math.PI / 180.0;
+            var tangentX = Math.Cos(tangentRadians);
+            var tangentY = Math.Sin(tangentRadians);
+            var normalX = -tangentY;
+            var normalY = tangentX;
+            var baselineX = sample.Position.X - screenAnchor.X + normalX * rotatedNormal;
+            var baselineY = sample.Position.Y - screenAnchor.Y + normalY * rotatedNormal;
+            var glyphAngle = tangentAngle + textRotate;
+            if (!double.IsFinite(baselineX) || !double.IsFinite(baselineY) || !double.IsFinite(glyphAngle))
+            {
+                return false;
+            }
+
+            result.Add(new CurvedGlyphLayout(glyph, baselineX, baselineY, glyphAngle));
+
+            var left = glyph.LogicalCell.Left
+                - (glyphIndex == 0 ? padding : 0.0);
+            var top = glyph.LogicalCell.Top - padding;
+            var right = glyph.LogicalCell.Right
+                + (glyphIndex == glyphs.Count - 1 ? padding : 0.0);
+            var bottom = glyph.LogicalCell.Bottom + padding;
+            var cos = Math.Cos(glyphAngle * Math.PI / 180.0);
+            var sin = Math.Sin(glyphAngle * Math.PI / 180.0);
+            var minX = double.PositiveInfinity;
+            var minY = double.PositiveInfinity;
+            var maxX = double.NegativeInfinity;
+            var maxY = double.NegativeInfinity;
+            foreach (var corner in BoxCorners(left, top, right, bottom))
+            {
+                var rotated = Rotate(corner.X, corner.Y, cos, sin);
+                var x = screenAnchor.X + baselineX + rotated.X;
+                var y = screenAnchor.Y + baselineY + rotated.Y;
+                minX = Math.Min(minX, x);
+                minY = Math.Min(minY, y);
+                maxX = Math.Max(maxX, x);
+                maxY = Math.Max(maxY, y);
+            }
+
+            components.Add(new CollisionBounds(minX, minY, maxX, maxY));
+        }
+
+        layouts = Array.AsReadOnly(result.ToArray());
+        footprint = new CollisionFootprint(components);
+        return true;
+    }
+
     private static LineRepeatPhaseDescriptor CreateLineRepeatPhaseDescriptor(
         PreparedSymbolTileData prepared,
         PreparedLabelData label,
@@ -2475,7 +2781,9 @@ internal sealed class PointLabelCandidatePlanner
             textRequested ? text!.ResolvedText : string.Empty,
             textRequested ? text!.FontStack : Array.Empty<string>(),
             iconRequested ? iconName : string.Empty,
-            discriminator);
+            discriminator,
+            style.Placement,
+            style.Placement == SymbolPlacement.LineCenter ? instance.SourcePartOrdinal : null);
         var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] : 0.0;
         var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] : 0.0;
         var presentation = new LineRepeatPresentationKey(
@@ -2497,7 +2805,14 @@ internal sealed class PointLabelCandidatePlanner
             style.IconIgnorePlacement,
             style.IconOptional,
             style.SortKey,
-            style.Spacing);
+            style.Spacing,
+            style.TextMaxAngle,
+            style.TextKeepUpright,
+            style.IconKeepUpright,
+            (int)style.IconAnchor,
+            style.IconOffset[0],
+            style.IconOffset[1],
+            style.TextRotationAlignment == SymbolRotationAlignment.Viewport ? 0 : 1);
         var anchorScreen = instance.ScreenAnchor;
         var supportRadius = Math.Min(style.Spacing / 2.0, 128.0);
         var tangentRadians = instance.TangentDegreesScreen * Math.PI / 180.0;
@@ -2638,7 +2953,11 @@ internal sealed class PointLabelCandidatePlanner
         if (symbol is null
             || !TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)
             || (label.Geometry.IsPoint && style.Placement != SymbolPlacement.Point)
-            || (label.Geometry.IsLine && (style.Placement != SymbolPlacement.Line || lineSelection is null)))
+            || (label.Geometry.IsLine
+                && ((label.Geometry.IsPolygon
+                        ? style.Placement != SymbolPlacement.LineCenter
+                        : style.Placement is not (SymbolPlacement.Line or SymbolPlacement.LineCenter))
+                    || lineSelection is null)))
         {
             return false;
         }
@@ -2813,7 +3132,9 @@ internal sealed class PointLabelCandidatePlanner
         }
 
         if ((label.Geometry.IsPoint && style.Placement != SymbolPlacement.Point)
-            || (label.Geometry.IsLine && style.Placement != SymbolPlacement.Line))
+            || (label.Geometry.IsPolygon && style.Placement != SymbolPlacement.LineCenter)
+            || (label.Geometry.IsLine && !label.Geometry.IsPolygon
+                && style.Placement is not (SymbolPlacement.Line or SymbolPlacement.LineCenter)))
         {
             if (hostingFrame is { } placementFrame)
             {
@@ -3098,6 +3419,8 @@ internal sealed class PointLabelCandidatePlanner
         bounds = default;
         if (!double.IsFinite(style.IconSize) || style.IconSize <= 0.0
             || !double.IsFinite(style.IconRotate)
+            || style.IconOffset.Count != 2
+            || style.IconOffset.Any(static value => !double.IsFinite(value))
             || !double.IsFinite(style.IconPadding) || style.IconPadding < 0.0
             || !double.IsFinite(style.IconOpacity) || style.IconOpacity is < 0.0 or > 1.0)
         {
@@ -3172,7 +3495,11 @@ internal sealed class PointLabelCandidatePlanner
         var minY = double.PositiveInfinity;
         var maxX = double.NegativeInfinity;
         var maxY = double.NegativeInfinity;
-        foreach (var corner in BoxCorners(-width / 2.0, -height / 2.0, width / 2.0, height / 2.0))
+        var iconBox = ComputeIconLocalBox(
+            style.IconAnchor, style.IconOffset, style.IconSize, width, height);
+        var iconLeft = iconBox.Left;
+        var iconTop = iconBox.Top;
+        foreach (var corner in BoxCorners(iconLeft, iconTop, iconLeft + width, iconTop + height))
         {
             AddPoint(Rotate(corner.X, corner.Y, cos, sin), ref minX, ref minY, ref maxX, ref maxY);
         }
@@ -3204,7 +3531,9 @@ internal sealed class PointLabelCandidatePlanner
             angle,
             style.IconOpacity,
             orderMode,
-            viewportYDrawOrder);
+            viewportYDrawOrder,
+            iconLeft,
+            iconTop);
         return true;
     }
 
@@ -3303,7 +3632,16 @@ internal sealed class PointLabelCandidatePlanner
                 var y0 = baseline - item.Glyph.Top * scale;
                 var y1 = y0 + item.Glyph.Height * scale;
                 AddRect(new RectD(x0, y0, x1, y1), ref drawMinX, ref drawMinY, ref drawMaxX, ref drawMaxY);
-                baselineRecords.Add(new BaselineRecord(item.CodePoint, item.Glyph, penX, baseline, lineIndex));
+                var logicalLeft = glyphIndex == 0 ? 0.0 : -letterGap / 2.0;
+                var logicalRight = item.Glyph.Advance * scale
+                    + (glyphIndex == line.Count - 1 ? 0.0 : letterGap / 2.0);
+                baselineRecords.Add(new BaselineRecord(
+                    item.CodePoint,
+                    item.Glyph,
+                    penX,
+                    baseline,
+                    lineIndex,
+                    new GlyphLogicalCell(logicalLeft, -style.TextSize, logicalRight, lineAdvance - style.TextSize)));
                 penX += item.Glyph.Advance * scale;
             }
         }
@@ -3378,7 +3716,8 @@ internal sealed class PointLabelCandidatePlanner
         {
             var x = record.X - drawMinX + drawAnchorX + offsetX;
             var y = record.Y - drawMinY + drawAnchorY + offsetY;
-            glyphs.Add(new PositionedGlyph(record.CodePoint, record.Glyph, x, y, record.LineIndex));
+            glyphs.Add(new PositionedGlyph(
+                record.CodePoint, record.Glyph, x, y, record.LineIndex, record.LogicalCell));
         }
 
         var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
@@ -3430,6 +3769,24 @@ internal sealed class PointLabelCandidatePlanner
         if (angle >= 90.0) angle -= 180.0;
         if (angle < -90.0) angle += 180.0;
         return angle;
+    }
+
+    private static double ApplyKeepUpright(
+        double angle,
+        bool keepUpright,
+        SymbolRotationAlignment alignment)
+    {
+        if (!keepUpright || alignment == SymbolRotationAlignment.Viewport) return angle;
+        var normalized = NormalizeAngle(angle);
+        return normalized is >= 90.0 or < -90.0 ? angle + 180.0 : angle;
+    }
+
+    private static double NormalizeAngle(double angle)
+    {
+        var normalized = angle % 360.0;
+        if (normalized < -180.0) normalized += 360.0;
+        if (normalized >= 180.0) normalized -= 360.0;
+        return normalized;
     }
 
     private static string? FormatGlyphRequest(PreparedTextData text, int codePoint)
@@ -3518,6 +3875,8 @@ internal sealed class PointLabelCandidatePlanner
             || !Try(symbol.TextAnchor, context, out var textAnchor)
             || !Try(symbol.TextOffset, context, out var textOffset)
             || !Try(symbol.TextRotate, context, out var textRotate)
+            || !Try(symbol.TextMaxAngle, context, out var textMaxAngle)
+            || !Try(symbol.TextKeepUpright, context, out var textKeepUpright)
             || !Try(symbol.TextPadding, context, out var textPadding)
             || !Try(symbol.TextRotationAlignment, context, out var textRotationAlignment)
             || !Try(symbol.TextAllowOverlap, context, out var textAllowOverlap)
@@ -3525,6 +3884,9 @@ internal sealed class PointLabelCandidatePlanner
             || !Try(symbol.TextOptional, context, out var textOptional)
             || !Try(symbol.IconSize, context, out var iconSize)
             || !Try(symbol.IconRotate, context, out var iconRotate)
+            || !Try(symbol.IconKeepUpright, context, out var iconKeepUpright)
+            || !Try(symbol.IconAnchor, context, out var iconAnchor)
+            || !Try(symbol.IconOffset, context, out var iconOffset)
             || !Try(symbol.IconPadding, context, out var iconPadding)
             || !Try(symbol.IconRotationAlignment, context, out var iconRotationAlignment)
             || !Try(symbol.IconAllowOverlap, context, out var iconAllowOverlap)
@@ -3544,9 +3906,9 @@ internal sealed class PointLabelCandidatePlanner
         style = new FrameSymbolStyle(
             placement, spacing, avoidEdges, sortKey, zOrder,
             textSize, textMaxWidth, textLineHeight, textLetterSpacing,
-            textJustify, textAnchor, textOffset, textRotate, textPadding,
+            textJustify, textAnchor, textOffset, textRotate, textMaxAngle, textKeepUpright, textPadding,
             textRotationAlignment, textAllowOverlap, textIgnorePlacement, textOptional,
-            iconSize, iconRotate, iconPadding, iconRotationAlignment,
+            iconSize, iconRotate, iconKeepUpright, iconAnchor, iconOffset, iconPadding, iconRotationAlignment,
             iconAllowOverlap, iconIgnorePlacement, iconOptional,
             textColor, textOpacity, textHaloColor, textHaloWidth, textHaloBlur, iconOpacity);
         return true;
@@ -3703,6 +4065,37 @@ internal sealed class PointLabelCandidatePlanner
         SymbolAnchor.BottomRight => (-width, -height),
         _ => (-width / 2.0, -height / 2.0),
     };
+
+    internal static IconLocalBox ComputeIconLocalBox(
+        SymbolAnchor anchor,
+        IReadOnlyList<double> offset,
+        double iconSize,
+        double width,
+        double height)
+    {
+        ArgumentNullException.ThrowIfNull(offset);
+        if (offset.Count != 2
+            || offset.Any(static value => !double.IsFinite(value))
+            || !double.IsFinite(iconSize)
+            || !double.IsFinite(width)
+            || !double.IsFinite(height))
+        {
+            throw new ArgumentOutOfRangeException(nameof(offset));
+        }
+
+        var (left, top) = AnchorOffset(anchor, width, height);
+        left += offset[0] * iconSize;
+        top += offset[1] * iconSize;
+        return new IconLocalBox(left, top, left + width, top + height);
+    }
+
+    internal static IconLocalBox ComputeIconLocalBox(
+        int anchor,
+        IReadOnlyList<double> offset,
+        double iconSize,
+        double width,
+        double height) =>
+        ComputeIconLocalBox((SymbolAnchor)anchor, offset, iconSize, width, height);
 
     private static IEnumerable<PointD> BoxCorners(double left, double top, double right, double bottom)
     {
@@ -3910,6 +4303,8 @@ internal sealed class PointLabelCandidatePlanner
         SymbolAnchor TextAnchor,
         IReadOnlyList<double> TextOffset,
         double TextRotate,
+        double TextMaxAngle,
+        bool TextKeepUpright,
         double TextPadding,
         SymbolRotationAlignment TextRotationAlignment,
         bool TextAllowOverlap,
@@ -3917,6 +4312,9 @@ internal sealed class PointLabelCandidatePlanner
         bool TextOptional,
         double IconSize,
         double IconRotate,
+        bool IconKeepUpright,
+        SymbolAnchor IconAnchor,
+        IReadOnlyList<double> IconOffset,
         double IconPadding,
         SymbolRotationAlignment IconRotationAlignment,
         bool IconAllowOverlap,
@@ -3956,7 +4354,8 @@ internal sealed class PointLabelCandidatePlanner
         GlyphRecord Glyph,
         double X,
         double Y,
-        int LineIndex);
+        int LineIndex,
+        GlyphLogicalCell LogicalCell);
 
     private readonly record struct RectD(double Left, double Top, double Right, double Bottom);
     private readonly record struct PointD(double X, double Y);
@@ -3966,7 +4365,10 @@ internal sealed class PointLabelCandidatePlanner
         double TangentDegreesScreen,
         double TotalLengthLogical,
         int SourcePartOrdinal,
-        LineRepeatFramePlan RepeatPlan);
+        LineRepeatFramePlan RepeatPlan,
+        LineLabelScreenPath Path,
+        SymbolPlacement Placement,
+        double DistanceLogical);
 
     private sealed record CandidatePair(PointTextCandidate? Text, PointIconCandidate? Icon);
 

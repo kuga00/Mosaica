@@ -6,6 +6,7 @@ internal enum SymbolPlacement
 {
     Point = 0,
     Line,
+    LineCenter,
 }
 
 internal enum SymbolRotationAlignment
@@ -69,6 +70,8 @@ internal sealed class CompiledSymbolStyle
         StyleValue<SymbolAnchor> textAnchor,
         StyleValue<IReadOnlyList<double>> textOffset,
         StyleValue<double> textRotate,
+        StyleValue<double> textMaxAngle,
+        StyleValue<bool> textKeepUpright,
         StyleValue<double> textPadding,
         StyleValue<SymbolRotationAlignment> textRotationAlignment,
         StyleValue<SymbolTransform> textTransform,
@@ -78,6 +81,9 @@ internal sealed class CompiledSymbolStyle
         StyleValue<string> iconImage,
         StyleValue<double> iconSize,
         StyleValue<double> iconRotate,
+        StyleValue<bool> iconKeepUpright,
+        StyleValue<SymbolAnchor> iconAnchor,
+        StyleValue<IReadOnlyList<double>> iconOffset,
         StyleValue<double> iconPadding,
         StyleValue<SymbolRotationAlignment> iconRotationAlignment,
         StyleValue<bool> iconAllowOverlap,
@@ -105,6 +111,8 @@ internal sealed class CompiledSymbolStyle
         TextAnchor = textAnchor;
         TextOffset = SnapshotStyleValue(textOffset);
         TextRotate = textRotate;
+        TextMaxAngle = textMaxAngle;
+        TextKeepUpright = textKeepUpright;
         TextPadding = textPadding;
         TextRotationAlignment = textRotationAlignment;
         TextTransform = textTransform;
@@ -114,6 +122,9 @@ internal sealed class CompiledSymbolStyle
         IconImage = iconImage;
         IconSize = iconSize;
         IconRotate = iconRotate;
+        IconKeepUpright = iconKeepUpright;
+        IconAnchor = iconAnchor;
+        IconOffset = SnapshotStyleValue(iconOffset);
         IconPadding = iconPadding;
         IconRotationAlignment = iconRotationAlignment;
         IconAllowOverlap = iconAllowOverlap;
@@ -142,6 +153,8 @@ internal sealed class CompiledSymbolStyle
         dependencies |= textAnchor.Dependencies;
         dependencies |= textOffset.Dependencies;
         dependencies |= textRotate.Dependencies;
+        dependencies |= textMaxAngle.Dependencies;
+        dependencies |= textKeepUpright.Dependencies;
         dependencies |= textPadding.Dependencies;
         dependencies |= textRotationAlignment.Dependencies;
         dependencies |= textTransform.Dependencies;
@@ -151,6 +164,9 @@ internal sealed class CompiledSymbolStyle
         dependencies |= iconImage.Dependencies;
         dependencies |= iconSize.Dependencies;
         dependencies |= iconRotate.Dependencies;
+        dependencies |= iconKeepUpright.Dependencies;
+        dependencies |= iconAnchor.Dependencies;
+        dependencies |= iconOffset.Dependencies;
         dependencies |= iconPadding.Dependencies;
         dependencies |= iconRotationAlignment.Dependencies;
         dependencies |= iconAllowOverlap.Dependencies;
@@ -175,6 +191,8 @@ internal sealed class CompiledSymbolStyle
     internal StyleValue<SymbolAnchor> TextAnchor { get; }
     internal StyleValue<IReadOnlyList<double>> TextOffset { get; }
     internal StyleValue<double> TextRotate { get; }
+    internal StyleValue<double> TextMaxAngle { get; }
+    internal StyleValue<bool> TextKeepUpright { get; }
     internal StyleValue<double> TextPadding { get; }
     internal StyleValue<SymbolRotationAlignment> TextRotationAlignment { get; }
     internal StyleValue<SymbolTransform> TextTransform { get; }
@@ -184,6 +202,9 @@ internal sealed class CompiledSymbolStyle
     internal StyleValue<string> IconImage { get; }
     internal StyleValue<double> IconSize { get; }
     internal StyleValue<double> IconRotate { get; }
+    internal StyleValue<bool> IconKeepUpright { get; }
+    internal StyleValue<SymbolAnchor> IconAnchor { get; }
+    internal StyleValue<IReadOnlyList<double>> IconOffset { get; }
     internal StyleValue<double> IconPadding { get; }
     internal StyleValue<SymbolRotationAlignment> IconRotationAlignment { get; }
     internal StyleValue<bool> IconAllowOverlap { get; }
@@ -217,6 +238,8 @@ internal sealed class CompiledSymbolStyle
             TextAnchor.Evaluate(context).Value,
             Snapshot(TextOffset.Evaluate(context).Value),
             TextRotate.Evaluate(context).Value,
+            TextMaxAngle.Evaluate(context).Value,
+            TextKeepUpright.Evaluate(context).Value,
             TextPadding.Evaluate(context).Value,
             TextRotationAlignment.Evaluate(context).Value,
             TextTransform.Evaluate(context).Value,
@@ -226,6 +249,9 @@ internal sealed class CompiledSymbolStyle
             IconImage.Evaluate(context),
             IconSize.Evaluate(context).Value,
             IconRotate.Evaluate(context).Value,
+            IconKeepUpright.Evaluate(context).Value,
+            IconAnchor.Evaluate(context).Value,
+            Snapshot(IconOffset.Evaluate(context).Value),
             IconPadding.Evaluate(context).Value,
             IconRotationAlignment.Evaluate(context).Value,
             IconAllowOverlap.Evaluate(context).Value,
@@ -268,6 +294,8 @@ internal sealed class EvaluatedSymbolStyle
         SymbolAnchor textAnchor,
         IReadOnlyList<double> textOffset,
         double textRotate,
+        double textMaxAngle,
+        bool textKeepUpright,
         double textPadding,
         SymbolRotationAlignment textRotationAlignment,
         SymbolTransform textTransform,
@@ -277,6 +305,9 @@ internal sealed class EvaluatedSymbolStyle
         EvaluationResult<string> iconImage,
         double iconSize,
         double iconRotate,
+        bool iconKeepUpright,
+        SymbolAnchor iconAnchor,
+        IReadOnlyList<double> iconOffset,
         double iconPadding,
         SymbolRotationAlignment iconRotationAlignment,
         bool iconAllowOverlap,
@@ -304,6 +335,8 @@ internal sealed class EvaluatedSymbolStyle
         TextAnchor = textAnchor;
         TextOffset = Snapshot(textOffset);
         TextRotate = textRotate;
+        TextMaxAngle = textMaxAngle;
+        TextKeepUpright = textKeepUpright;
         TextPadding = textPadding;
         TextRotationAlignment = textRotationAlignment;
         TextTransform = textTransform;
@@ -313,6 +346,9 @@ internal sealed class EvaluatedSymbolStyle
         IconImage = iconImage;
         IconSize = iconSize;
         IconRotate = iconRotate;
+        IconKeepUpright = iconKeepUpright;
+        IconAnchor = iconAnchor;
+        IconOffset = Snapshot(iconOffset);
         IconPadding = iconPadding;
         IconRotationAlignment = iconRotationAlignment;
         IconAllowOverlap = iconAllowOverlap;
@@ -336,6 +372,8 @@ internal sealed class EvaluatedSymbolStyle
             textAnchor,
             textOffset,
             textRotate,
+            textMaxAngle,
+            textKeepUpright,
             textPadding,
             textRotationAlignment,
             textTransform,
@@ -346,6 +384,9 @@ internal sealed class EvaluatedSymbolStyle
             iconImage,
             iconSize,
             iconRotate,
+            iconKeepUpright,
+            iconAnchor,
+            iconOffset,
             iconPadding,
             iconRotationAlignment,
             iconAllowOverlap,
@@ -368,6 +409,8 @@ internal sealed class EvaluatedSymbolStyle
     internal SymbolAnchor TextAnchor { get; }
     internal IReadOnlyList<double> TextOffset { get; }
     internal double TextRotate { get; }
+    internal double TextMaxAngle { get; }
+    internal bool TextKeepUpright { get; }
     internal double TextPadding { get; }
     internal SymbolRotationAlignment TextRotationAlignment { get; }
     internal SymbolTransform TextTransform { get; }
@@ -377,6 +420,9 @@ internal sealed class EvaluatedSymbolStyle
     internal EvaluationResult<string> IconImage { get; }
     internal double IconSize { get; }
     internal double IconRotate { get; }
+    internal bool IconKeepUpright { get; }
+    internal SymbolAnchor IconAnchor { get; }
+    internal IReadOnlyList<double> IconOffset { get; }
     internal double IconPadding { get; }
     internal SymbolRotationAlignment IconRotationAlignment { get; }
     internal bool IconAllowOverlap { get; }
@@ -408,6 +454,8 @@ internal sealed class EvaluatedSymbolText
         SymbolAnchor anchor,
         IReadOnlyList<double> offset,
         double rotate,
+        double maxAngle,
+        bool keepUpright,
         double padding,
         SymbolRotationAlignment rotationAlignment,
         SymbolTransform transform,
@@ -425,6 +473,8 @@ internal sealed class EvaluatedSymbolText
         Anchor = anchor;
         Offset = Array.AsReadOnly(offset.ToArray());
         Rotate = rotate;
+        MaxAngle = maxAngle;
+        KeepUpright = keepUpright;
         Padding = padding;
         RotationAlignment = rotationAlignment;
         Transform = transform;
@@ -443,6 +493,8 @@ internal sealed class EvaluatedSymbolText
     internal SymbolAnchor Anchor { get; }
     internal IReadOnlyList<double> Offset { get; }
     internal double Rotate { get; }
+    internal double MaxAngle { get; }
+    internal bool KeepUpright { get; }
     internal double Padding { get; }
     internal SymbolRotationAlignment RotationAlignment { get; }
     internal SymbolTransform Transform { get; }
@@ -457,6 +509,9 @@ internal sealed class EvaluatedSymbolIcon
         EvaluationResult<string> image,
         double size,
         double rotate,
+        bool keepUpright,
+        SymbolAnchor anchor,
+        IReadOnlyList<double> offset,
         double padding,
         SymbolRotationAlignment rotationAlignment,
         bool allowOverlap,
@@ -466,6 +521,9 @@ internal sealed class EvaluatedSymbolIcon
         Image = image;
         Size = size;
         Rotate = rotate;
+        KeepUpright = keepUpright;
+        Anchor = anchor;
+        Offset = Array.AsReadOnly(offset.ToArray());
         Padding = padding;
         RotationAlignment = rotationAlignment;
         AllowOverlap = allowOverlap;
@@ -476,6 +534,9 @@ internal sealed class EvaluatedSymbolIcon
     internal EvaluationResult<string> Image { get; }
     internal double Size { get; }
     internal double Rotate { get; }
+    internal bool KeepUpright { get; }
+    internal SymbolAnchor Anchor { get; }
+    internal IReadOnlyList<double> Offset { get; }
     internal double Padding { get; }
     internal SymbolRotationAlignment RotationAlignment { get; }
     internal bool AllowOverlap { get; }

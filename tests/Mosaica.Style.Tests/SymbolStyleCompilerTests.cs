@@ -574,8 +574,10 @@ public sealed class SymbolStyleCompilerTests
             value.TextField, StyleValue<IReadOnlyList<string>>.Constant(font), value.TextSize,
             value.TextMaxWidth, value.TextLineHeight, value.TextLetterSpacing, value.TextJustify,
             value.TextAnchor, StyleValue<IReadOnlyList<double>>.Constant(offset), value.TextRotate,
+            value.TextMaxAngle, value.TextKeepUpright,
             value.TextPadding, value.TextRotationAlignment, value.TextTransform, value.TextAllowOverlap,
             value.TextIgnorePlacement, value.TextOptional, value.IconImage, value.IconSize, value.IconRotate,
+            value.IconKeepUpright, value.IconAnchor, value.IconOffset,
             value.IconPadding, value.IconRotationAlignment, value.IconAllowOverlap, value.IconIgnorePlacement,
             value.IconOptional, value.TextColor, value.TextOpacity, value.TextHaloColor, value.TextHaloWidth,
             value.TextHaloBlur, value.IconOpacity);

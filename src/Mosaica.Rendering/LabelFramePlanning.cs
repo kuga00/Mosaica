@@ -147,7 +147,8 @@ public sealed class LabelPlacementResult
         IReadOnlyList<LabelGlyphDrawCommand> glyphs,
         LabelIconDrawCommand? icon = null,
         IReadOnlyList<LabelTraceId>? diagnosticLabels = null,
-        LineRepeatDisplayIdentity? lineRepeatDisplayIdentity = null)
+        LineRepeatDisplayIdentity? lineRepeatDisplayIdentity = null,
+        IReadOnlyList<double>? glyphRotations = null)
     {
         if (string.IsNullOrWhiteSpace(groupId))
         {
@@ -181,6 +182,14 @@ public sealed class LabelPlacementResult
             ? Array.Empty<LabelTraceId>()
             : Array.AsReadOnly(diagnosticLabels.ToArray());
         LineRepeatDisplayIdentity = lineRepeatDisplayIdentity;
+        GlyphRotations = glyphRotations is null
+            ? Array.Empty<double>()
+            : Array.AsReadOnly(glyphRotations.ToArray());
+        if (GlyphRotations.Count != 0 && GlyphRotations.Count != Glyphs.Count)
+        {
+            throw new ArgumentException("Glyph rotations must align with glyph commands.", nameof(glyphRotations));
+        }
+        IsCurved = GlyphRotations.Count != 0;
     }
 
     public string GroupId { get; }
@@ -209,6 +218,8 @@ public sealed class LabelPlacementResult
     /// selected for this placement. Null for labels outside the line-repeat path.
     /// </summary>
     internal LineRepeatDisplayIdentity? LineRepeatDisplayIdentity { get; }
+    internal IReadOnlyList<double> GlyphRotations { get; }
+    internal bool IsCurved { get; }
 
     private static void RequireFinite(double value, string name)
     {
@@ -866,8 +877,10 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         CandidatePayload payload)
     {
         var layout = payload.TextLayout;
-        var glyphs = layout?.Glyphs
-            .Select(glyph => new LabelGlyphDrawCommand(
+        var sourceGlyphs = layout?.CurvedGlyphs?.Select(static value => value.Glyph).ToArray()
+            ?? layout?.Glyphs.ToArray();
+        var glyphs = sourceGlyphs?
+            .Select((glyph, index) => new LabelGlyphDrawCommand(
                 glyph.CodePoint,
                 glyph.Glyph.Bitmap,
                 glyph.Glyph.BitmapWidth,
@@ -877,14 +890,16 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 glyph.Glyph.Left,
                 glyph.Glyph.Top,
                 glyph.Glyph.Advance,
-                glyph.BaselineX,
-                glyph.BaselineY,
+                layout?.CurvedGlyphs is { } curved ? curved[index].BaselineX : glyph.BaselineX,
+                layout?.CurvedGlyphs is { } curvedY ? curvedY[index].BaselineY : glyph.BaselineY,
                 glyph.LineIndex))
             .ToArray()
             ?? Array.Empty<LabelGlyphDrawCommand>();
         var icon = payload.IconLayout is null ? null : new LabelIconDrawCommand(payload.IconLayout);
         var textSize = layout?.TextSizeLogical ?? 1.0;
-        var textRotation = layout?.RotationDegreesScreen ?? payload.IconLayout?.RotationDegreesScreen ?? 0.0;
+        var textRotation = layout?.RotationDegreesScreen
+            ?? payload.IconLayout?.RotationDegreesScreen
+            ?? 0.0;
         var color = layout?.Color ?? default;
         var haloColor = layout?.HaloColor ?? default;
         var opacity = layout?.Opacity ?? payload.IconLayout?.Opacity ?? 1.0;
@@ -903,7 +918,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             glyphs,
             icon,
             payload.DiagnosticLabels,
-            winner.Candidate.LineRepeatDisplayIdentity);
+            winner.Candidate.LineRepeatDisplayIdentity,
+            layout?.CurvedGlyphs?.Select(static value => value.RotationDegreesScreen).ToArray());
     }
 
     private sealed class CandidatePayload

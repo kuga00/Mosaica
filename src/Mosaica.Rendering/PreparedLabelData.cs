@@ -158,6 +158,7 @@ internal abstract class PreparedLabelGeometry
     {
         Point = 0,
         Line,
+        Polygon,
     }
 
     private PreparedLabelGeometry(GeometryKind kind, uint extent)
@@ -170,13 +171,16 @@ internal abstract class PreparedLabelGeometry
     internal GeometryKind Kind { get; }
     internal uint Extent { get; }
     internal bool IsPoint => Kind == GeometryKind.Point;
-    internal bool IsLine => Kind == GeometryKind.Line;
+    internal bool IsLine => Kind is GeometryKind.Line or GeometryKind.Polygon;
+    internal bool IsPolygon => Kind == GeometryKind.Polygon;
 
     internal virtual TileLocalPoint PointAnchor =>
         throw new InvalidOperationException("A line geometry has no point anchor.");
 
     internal virtual MvtLineGeometry LineGeometry =>
         throw new InvalidOperationException("A point geometry has no line geometry.");
+
+    internal virtual IReadOnlyList<IReadOnlyList<TileLocalPoint>> LineParts => LineGeometry.Lines;
 
     internal static PreparedLabelGeometry Point(TileLocalPoint anchor, uint extent) =>
         new PointValue(anchor, extent);
@@ -185,6 +189,14 @@ internal abstract class PreparedLabelGeometry
     {
         ArgumentNullException.ThrowIfNull(geometry);
         return new LineValue(geometry, extent);
+    }
+
+    internal static PreparedLabelGeometry Polygon(
+        IReadOnlyList<IReadOnlyList<TileLocalPoint>> rings,
+        uint extent)
+    {
+        ArgumentNullException.ThrowIfNull(rings);
+        return new PolygonValue(rings, extent);
     }
 
     private sealed class PointValue(TileLocalPoint anchor, uint extent)
@@ -197,6 +209,16 @@ internal abstract class PreparedLabelGeometry
         : PreparedLabelGeometry(GeometryKind.Line, extent)
     {
         internal override MvtLineGeometry LineGeometry => geometry;
+    }
+
+    private sealed class PolygonValue(IReadOnlyList<IReadOnlyList<TileLocalPoint>> rings, uint extent)
+        : PreparedLabelGeometry(GeometryKind.Polygon, extent)
+    {
+        private readonly IReadOnlyList<IReadOnlyList<TileLocalPoint>> _rings =
+            Array.AsReadOnly(rings.Select(static ring =>
+                (IReadOnlyList<TileLocalPoint>)Array.AsReadOnly(ring.ToArray())).ToArray());
+
+        internal override IReadOnlyList<IReadOnlyList<TileLocalPoint>> LineParts => _rings;
     }
 }
 

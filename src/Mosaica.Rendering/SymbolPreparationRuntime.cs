@@ -1534,12 +1534,13 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                         continue;
                     }
 
-                    if (feature.Geometry is MvtLineGeometry lineGeometry)
+                    if (TryGetLineGeometry(feature.Geometry, out var lineGeometry, out var polygonRings))
                     {
                         var line = PrepareLine(
                             layer,
                             feature,
                             lineGeometry,
+                            polygonRings,
                             decodedLayer.Extent,
                             featureOrdinal,
                             sourceId,
@@ -1646,12 +1647,13 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     var feature = decodedLayer.Features[featureOrdinal];
                     if (!layer.Matches(feature)) continue;
 
-                    if (feature.Geometry is MvtLineGeometry lineGeometry)
+                    if (TryGetLineGeometry(feature.Geometry, out var lineGeometry, out var polygonRings))
                     {
                         var line = PrepareLine(
                             layer,
                             feature,
                             lineGeometry,
+                            polygonRings,
                             decodedLayer.Extent,
                             featureOrdinal,
                             sourceId,
@@ -1704,6 +1706,45 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
 
         return new PreparedBuild(labels, requests, requestIndex, occurrences, deferredSymbols);
+    }
+
+    private static bool TryGetLineGeometry(
+        MvtGeometry geometry,
+        out IReadOnlyList<IReadOnlyList<TileLocalPoint>> lineGeometry,
+        out bool polygonRings)
+    {
+        if (geometry is MvtLineGeometry line)
+        {
+            lineGeometry = line.Lines;
+            polygonRings = false;
+            return true;
+        }
+
+        if (geometry is MvtPolygonGeometry polygon)
+        {
+            var rings = new List<IReadOnlyList<TileLocalPoint>>();
+            foreach (var item in polygon.Polygons)
+            {
+                rings.Add(CloseRing(item.Exterior));
+                foreach (var hole in item.Holes) rings.Add(CloseRing(hole));
+            }
+
+            lineGeometry = rings.AsReadOnly();
+            polygonRings = true;
+            return true;
+        }
+
+        lineGeometry = null!;
+        polygonRings = false;
+        return false;
+
+        static IReadOnlyList<TileLocalPoint> CloseRing(IReadOnlyList<TileLocalPoint> ring)
+        {
+            var closed = new TileLocalPoint[ring.Count + 1];
+            for (var index = 0; index < ring.Count; index++) closed[index] = ring[index];
+            closed[^1] = ring[0];
+            return Array.AsReadOnly(closed);
+        }
     }
 
     private PointBuild? PreparePoint(
@@ -1912,7 +1953,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private LineBuild PrepareLine(
         CompiledLayer layer,
         DecodedFeature feature,
-        MvtLineGeometry lineGeometry,
+        IReadOnlyList<IReadOnlyList<TileLocalPoint>> lineGeometry,
+        bool polygonRings,
         uint extent,
         int featureOrdinal,
         string sourceId,
@@ -2057,7 +2099,12 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             identity,
             layer,
             feature,
-            PreparedLabelGeometry.Line(lineGeometry, extent),
+            polygonRings
+                ? PreparedLabelGeometry.Polygon(lineGeometry, extent)
+                : PreparedLabelGeometry.Line(
+                    feature.Geometry as MvtLineGeometry
+                    ?? throw new InvalidOperationException("Line geometry is unavailable."),
+                    extent),
             text,
             icon,
             iconRequested);

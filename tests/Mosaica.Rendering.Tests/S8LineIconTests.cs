@@ -61,6 +61,43 @@ public sealed class S8LineIconTests
     }
 
     [Fact]
+    public async Task A2_A6_CurvedFootprintUsesShapedLogicalCellsIncludingWhitespaceAndSpacing()
+    {
+        await using var runtime = Runtime(
+            text: "A B",
+            icon: "",
+            extraLayout: "\"text-letter-spacing\":0.25,\"text-padding\":2",
+            glyphLookup: codePoint => codePoint switch
+            {
+                65 => new GlyphRecord(65, new byte[20 * 8], 20, 8, 20, 8, -4, 7, 8),
+                32 => new GlyphRecord(32, ReadOnlyMemory<byte>.Empty, 0, 0, 0, 0, 0, 0, 6),
+                66 => new GlyphRecord(66, new byte[4 * 8], 4, 8, 4, 8, 0, 7, 10),
+                _ => null,
+            });
+        using var prepared = Prepare(runtime, Horizontal());
+        var frame = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, 1));
+
+        var candidate = frame.Candidates.First();
+        Assert.Equal(new[] { 65, 32, 66 }, candidate.Layout.Glyphs.Select(glyph => glyph.CodePoint));
+        Assert.Equal(0u, candidate.Layout.Glyphs[1].Glyph.Width);
+        Assert.Equal(6u, candidate.Layout.Glyphs[1].Glyph.Advance);
+        var components = candidate.Candidate.CollisionFootprint!.Components;
+        Assert.Equal(3, components.Count);
+        Assert.Equal(13, components[0].Right - components[0].Left, 8);
+        Assert.Equal(12, components[1].Right - components[1].Left, 8);
+        Assert.Equal(15, components[2].Right - components[2].Left, 8);
+        Assert.Equal(components[0].Right, components[1].Left, 8);
+        Assert.Equal(components[1].Right, components[2].Left, 8);
+        Assert.Equal(28, components[0].Bottom - components[0].Top, 8);
+        Assert.Equal(28, components[1].Bottom - components[1].Top, 8);
+        Assert.Equal(28, components[2].Bottom - components[2].Top, 8);
+        Assert.True(candidate.Layout.Glyphs[0].Glyph.Width > candidate.Layout.Glyphs[0].Glyph.Advance);
+        Assert.True(components[0].Right - components[0].Left < candidate.Layout.Glyphs[0].Glyph.Width + 4);
+    }
+
+    [Fact]
     public async Task A7_AdjacentSeamDedupesTheWholeTextIconGroup()
     {
         await using var runtime = Runtime("A", "shield");
@@ -166,17 +203,23 @@ public sealed class S8LineIconTests
         static LineRepeatPresentationKey Key(
             double size = 1, double rotate = 2, double padding = 3,
             string alignment = "Map",
-            bool allowOverlap = false, bool ignorePlacement = false, bool optional = false) =>
-            (LineRepeatPresentationKey)typeof(LineRepeatPresentationKey).GetConstructors(
+            bool allowOverlap = false, bool ignorePlacement = false, bool optional = false,
+            double textMaxAngle = 45, bool textKeepUpright = true,
+            bool iconKeepUpright = false, int iconAnchor = 0,
+            double iconOffsetX = 0, double iconOffsetY = 0, int curveStrategy = 0)
+        {
+            var constructor = typeof(LineRepeatPresentationKey).GetConstructors(
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-                .Single(constructor => constructor.GetParameters().Length == 19)
-                .Invoke(new object?[] { 10d, 0d, 0d, 0d, 0, 0d, 0d, false, false, false,
-                    size, rotate, padding,
-                    Enum.Parse(typeof(LineRepeatPresentationKey).GetConstructors(
-                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-                        .Single(constructor => constructor.GetParameters().Length == 19)
-                        .GetParameters()[13].ParameterType, alignment),
-                    allowOverlap, ignorePlacement, optional, null, 100d });
+                .Single(candidate => candidate.GetParameters().Length == 26);
+            return (LineRepeatPresentationKey)constructor.Invoke(new object?[]
+            {
+                10d, 0d, 0d, 0d, 0, 0d, 0d, false, false, false,
+                size, rotate, padding, Enum.Parse(constructor.GetParameters()[13].ParameterType, alignment),
+                allowOverlap, ignorePlacement, optional, null, 100d,
+                textMaxAngle, textKeepUpright, iconKeepUpright, iconAnchor,
+                iconOffsetX, iconOffsetY, curveStrategy
+            });
+        }
 
         var baseline = Key();
         Assert.NotEqual(baseline, Key(size: 4));
@@ -186,6 +229,13 @@ public sealed class S8LineIconTests
         Assert.NotEqual(baseline, Key(allowOverlap: true));
         Assert.NotEqual(baseline, Key(ignorePlacement: true));
         Assert.NotEqual(baseline, Key(optional: true));
+        Assert.NotEqual(baseline, Key(textMaxAngle: 44));
+        Assert.NotEqual(baseline, Key(textKeepUpright: false));
+        Assert.NotEqual(baseline, Key(iconKeepUpright: true));
+        Assert.NotEqual(baseline, Key(iconAnchor: 8));
+        Assert.NotEqual(baseline, Key(iconOffsetX: 2));
+        Assert.NotEqual(baseline, Key(iconOffsetY: -3));
+        Assert.NotEqual(baseline, Key(curveStrategy: 1));
     }
 
     [Fact]
@@ -514,6 +564,23 @@ public sealed class S8LineIconTests
         Assert.Equal(anchor.X + halfWidth, bounds.Right, 10);
         Assert.Equal(anchor.Y - halfHeight, bounds.Top, 10);
         Assert.Equal(anchor.Y + halfHeight, bounds.Bottom, 10);
+    }
+
+    [Fact]
+    public async Task A8_IconOffsetUsesIconLocalAxisBeforeRotation()
+    {
+        await using var runtime = Runtime(
+            "", "shield", iconRotate: 90, alignment: "viewport",
+            extraLayout: "\"icon-offset\":[3,0],\"icon-padding\":0");
+        using var prepared = Prepare(runtime, Horizontal());
+        var icon = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, 1)).IconCandidates.First();
+        var bounds = icon.Candidate.CollisionBounds;
+        var centerX = (bounds.Left + bounds.Right) / 2.0;
+        var centerY = (bounds.Top + bounds.Bottom) / 2.0;
+        Assert.Equal(icon.Candidate.ScreenAnchor.X, centerX, 8);
+        Assert.Equal(icon.Candidate.ScreenAnchor.Y + 3, centerY, 8);
     }
 
     [Fact]

@@ -281,15 +281,23 @@ internal static class LineLabelPathBuilder
         IScreenProjector projector)
     {
         ArgumentNullException.ThrowIfNull(geometry);
+        return Build(geometry.Lines, tileContext, projector);
+    }
+
+    internal static LineLabelScreenPath Build(
+        IReadOnlyList<IReadOnlyList<TileLocalPoint>> lines,
+        TileGeometryContext tileContext,
+        IScreenProjector projector)
+    {
+        ArgumentNullException.ThrowIfNull(lines);
         ArgumentNullException.ThrowIfNull(tileContext);
         ArgumentNullException.ThrowIfNull(projector);
-        ArgumentNullException.ThrowIfNull(geometry.Lines);
         BuildObserverForTesting?.Invoke();
 
-        var parts = new List<LineLabelScreenPart>(geometry.Lines.Count);
-        for (var sourcePartOrdinal = 0; sourcePartOrdinal < geometry.Lines.Count; sourcePartOrdinal++)
+        var parts = new List<LineLabelScreenPart>(lines.Count);
+        for (var sourcePartOrdinal = 0; sourcePartOrdinal < lines.Count; sourcePartOrdinal++)
         {
-            var sourcePoints = geometry.Lines[sourcePartOrdinal];
+            var sourcePoints = lines[sourcePartOrdinal];
             if (sourcePoints is null || sourcePoints.Count < 2)
             {
                 continue;

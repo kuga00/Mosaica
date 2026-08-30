@@ -28,7 +28,9 @@ internal sealed class PointIconLayout
         double rotationDegreesScreen,
         double opacity,
         PointLabelOrderMode orderMode,
-        double? viewportYDrawOrder)
+        double? viewportYDrawOrder,
+        double drawLeft = double.NaN,
+        double drawTop = double.NaN)
     {
         LabelIdentity = labelIdentity;
         Placement = placement;
@@ -58,6 +60,10 @@ internal sealed class PointIconLayout
 
         WidthLogical = widthLogical;
         HeightLogical = heightLogical;
+        DrawLeft = double.IsNaN(drawLeft) ? -widthLogical / 2.0 : drawLeft;
+        DrawTop = double.IsNaN(drawTop) ? -heightLogical / 2.0 : drawTop;
+        RequireFinite(DrawLeft, nameof(drawLeft));
+        RequireFinite(DrawTop, nameof(drawTop));
         RotationDegreesScreen = rotationDegreesScreen;
         Opacity = opacity;
         OrderMode = orderMode;
@@ -72,6 +78,8 @@ internal sealed class PointIconLayout
     internal SpriteImageSlice Slice { get; }
     internal double WidthLogical { get; }
     internal double HeightLogical { get; }
+    internal double DrawLeft { get; }
+    internal double DrawTop { get; }
     internal double RotationDegreesScreen { get; }
     internal double Opacity { get; }
     internal PointLabelOrderMode OrderMode { get; }
@@ -89,7 +97,9 @@ internal sealed class PointIconLayout
         RotationDegreesScreen,
         Opacity,
         OrderMode,
-        ViewportYDrawOrder);
+        ViewportYDrawOrder,
+        DrawLeft,
+        DrawTop);
 
     private static void RequirePositiveFinite(double value, string name)
     {
@@ -122,6 +132,8 @@ internal sealed class LabelIconDrawCommand
     internal SpriteImageSlice Slice => Layout.Slice;
     internal double WidthLogical => Layout.WidthLogical;
     internal double HeightLogical => Layout.HeightLogical;
+    internal double DrawLeft => Layout.DrawLeft;
+    internal double DrawTop => Layout.DrawTop;
     internal double RotationDegreesScreen => Layout.RotationDegreesScreen;
     internal double Opacity => Layout.Opacity;
 }

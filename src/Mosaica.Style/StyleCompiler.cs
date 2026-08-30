@@ -714,6 +714,7 @@ public static class StyleCompiler
                 skipLayer = true;
             }
         }
+
     }
 
     private static ParsedFillExtrusionPaint ParseFillExtrusionPaint(
@@ -970,6 +971,12 @@ public static class StyleCompiler
                     case "text-rotate":
                         values.TextRotate = ParseConstantNumeric(property.Value, propertyPath, double.MinValue, double.MaxValue);
                         break;
+                    case "text-max-angle":
+                        values.TextMaxAngle = ParseRequiredNumeric(property.Value, propertyPath, double.MinValue, double.MaxValue);
+                        break;
+                    case "text-keep-upright":
+                        values.TextKeepUpright = ParseConstantBoolean(property.Value, propertyPath);
+                        break;
                     case "text-padding":
                         values.TextPadding = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
                         break;
@@ -1003,6 +1010,24 @@ public static class StyleCompiler
                     case "icon-rotate":
                         values.IconRotate = ParseConstantNumeric(property.Value, propertyPath, double.MinValue, double.MaxValue);
                         break;
+                    case "icon-keep-upright":
+                        values.IconKeepUpright = ParseConstantBoolean(property.Value, propertyPath);
+                        break;
+                    case "icon-anchor":
+                        if (property.Value.ValueKind != JsonValueKind.String)
+                        {
+                            ThrowUnsupportedExpression(property.Value, propertyPath);
+                        }
+                        values.IconAnchor = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolAnchor>(StringComparer.Ordinal)
+                        {
+                            ["center"] = SymbolAnchor.Center, ["top"] = SymbolAnchor.Top, ["bottom"] = SymbolAnchor.Bottom,
+                            ["left"] = SymbolAnchor.Left, ["right"] = SymbolAnchor.Right, ["top-left"] = SymbolAnchor.TopLeft,
+                            ["top-right"] = SymbolAnchor.TopRight, ["bottom-left"] = SymbolAnchor.BottomLeft, ["bottom-right"] = SymbolAnchor.BottomRight,
+                        });
+                        break;
+                    case "icon-offset":
+                        values.IconOffset = ParseOffset(property.Value, propertyPath, "icon-offset");
+                        break;
                     case "icon-padding":
                         values.IconPadding = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
                         break;
@@ -1031,6 +1056,7 @@ public static class StyleCompiler
                 skipLayer = true;
             }
         }
+
     }
 
     private static void ParseSymbolPaint(
@@ -1209,7 +1235,7 @@ public static class StyleCompiler
         return StyleValue<IReadOnlyList<string>>.Constant(Array.AsReadOnly(values.ToArray()));
     }
 
-    private static StyleValue<IReadOnlyList<double>> ParseOffset(JsonElement element, string path)
+    private static StyleValue<IReadOnlyList<double>> ParseOffset(JsonElement element, string path, string propertyName = "text-offset")
     {
         if (element.ValueKind != JsonValueKind.Array)
         {
@@ -1217,9 +1243,13 @@ public static class StyleCompiler
         }
 
         var items = element.EnumerateArray().ToArray();
+        if (items.Length > 0 && items[0].ValueKind == JsonValueKind.String)
+        {
+            ThrowUnsupportedExpression(element, path);
+        }
         if (items.Length != 2)
         {
-            throw Error(StyleErrorCode.InvalidValue, path, "text-offset must contain exactly two finite numbers.");
+            throw Error(StyleErrorCode.InvalidValue, path, $"{propertyName} must contain exactly two finite numbers.");
         }
 
         var result = new double[2];
@@ -1237,7 +1267,7 @@ public static class StyleCompiler
         {
             return ParseEnum(element, path, new Dictionary<string, SymbolPlacement>(StringComparer.Ordinal)
             {
-                ["point"] = SymbolPlacement.Point, ["line"] = SymbolPlacement.Line,
+                ["point"] = SymbolPlacement.Point, ["line"] = SymbolPlacement.Line, ["line-center"] = SymbolPlacement.LineCenter,
             });
         }
 
@@ -1263,16 +1293,31 @@ public static class StyleCompiler
             }
 
             var value = RequiredStringValue(tuple[1], $"{stopPath}[1]");
-            if (value is not ("point" or "line"))
+            if (value is not ("point" or "line" or "line-center"))
             {
-                throw Error(StyleErrorCode.InvalidValue, $"{stopPath}[1]", "symbol-placement stop values must be 'point' or 'line'.");
+                throw Error(StyleErrorCode.InvalidValue, $"{stopPath}[1]", "symbol-placement stop values must be 'point', 'line', or 'line-center'.");
             }
 
-            stops.Add(new CameraStop<SymbolPlacement>(zoom, value == "point" ? SymbolPlacement.Point : SymbolPlacement.Line));
+            stops.Add(new CameraStop<SymbolPlacement>(zoom, value switch
+            {
+                "point" => SymbolPlacement.Point,
+                "line" => SymbolPlacement.Line,
+                _ => SymbolPlacement.LineCenter,
+            }));
             previous = zoom;
         }
 
         return StyleValue<SymbolPlacement>.DiscreteStops(stops.AsReadOnly());
+    }
+
+    private static StyleValue<bool> ParseConstantBoolean(JsonElement element, string path)
+    {
+        if (element.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+        {
+            ThrowUnsupportedExpression(element, path);
+        }
+
+        return StyleValue<bool>.Constant(ReadBoolean(element, path));
     }
 
     private static StyleValue<string> ParseIconImage(JsonElement element, string path)
@@ -2801,6 +2846,8 @@ public static class StyleCompiler
         internal StyleValue<SymbolAnchor> TextAnchor { get; set; } = StyleValue<SymbolAnchor>.Constant(SymbolAnchor.Center);
         internal StyleValue<IReadOnlyList<double>> TextOffset { get; set; } = StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(new[] { 0.0, 0.0 }));
         internal StyleValue<double> TextRotate { get; set; } = StyleValue<double>.Constant(0.0);
+        internal StyleValue<double> TextMaxAngle { get; set; } = StyleValue<double>.Constant(45.0);
+        internal StyleValue<bool> TextKeepUpright { get; set; } = StyleValue<bool>.Constant(true);
         internal StyleValue<double> TextPadding { get; set; } = StyleValue<double>.Constant(2.0);
         internal StyleValue<SymbolRotationAlignment> TextRotationAlignment { get; set; } = StyleValue<SymbolRotationAlignment>.Constant(SymbolRotationAlignment.Auto);
         internal StyleValue<SymbolTransform> TextTransform { get; set; } = StyleValue<SymbolTransform>.Constant(SymbolTransform.None);
@@ -2810,6 +2857,9 @@ public static class StyleCompiler
         internal StyleValue<string> IconImage { get; set; } = StyleValue<string>.Constant(string.Empty);
         internal StyleValue<double> IconSize { get; set; } = StyleValue<double>.Constant(1.0);
         internal StyleValue<double> IconRotate { get; set; } = StyleValue<double>.Constant(0.0);
+        internal StyleValue<bool> IconKeepUpright { get; set; } = StyleValue<bool>.Constant(false);
+        internal StyleValue<SymbolAnchor> IconAnchor { get; set; } = StyleValue<SymbolAnchor>.Constant(SymbolAnchor.Center);
+        internal StyleValue<IReadOnlyList<double>> IconOffset { get; set; } = StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(new[] { 0.0, 0.0 }));
         internal StyleValue<double> IconPadding { get; set; } = StyleValue<double>.Constant(2.0);
         internal StyleValue<SymbolRotationAlignment> IconRotationAlignment { get; set; } = StyleValue<SymbolRotationAlignment>.Constant(SymbolRotationAlignment.Auto);
         internal StyleValue<bool> IconAllowOverlap { get; set; } = StyleValue<bool>.Constant(false);
@@ -2821,9 +2871,9 @@ public static class StyleCompiler
         internal CompiledSymbolStyle Create(ParsedSymbolPaint paint) => new(
             Placement, Spacing, AvoidEdges, SortKey, ZOrder,
             TextField, TextFont, TextSize, TextMaxWidth, TextLineHeight, TextLetterSpacing,
-            TextJustify, TextAnchor, TextOffset, TextRotate, TextPadding, TextRotationAlignment,
+            TextJustify, TextAnchor, TextOffset, TextRotate, TextMaxAngle, TextKeepUpright, TextPadding, TextRotationAlignment,
             TextTransform, TextAllowOverlap, TextIgnorePlacement, TextOptional,
-            IconImage, IconSize, IconRotate, IconPadding, IconRotationAlignment,
+            IconImage, IconSize, IconRotate, IconKeepUpright, IconAnchor, IconOffset, IconPadding, IconRotationAlignment,
             IconAllowOverlap, IconIgnorePlacement, IconOptional,
             paint.TextColor, paint.TextOpacity, paint.TextHaloColor, paint.TextHaloWidth, paint.TextHaloBlur, paint.IconOpacity);
     }

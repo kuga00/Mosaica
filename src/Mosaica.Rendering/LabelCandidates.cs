@@ -141,7 +141,8 @@ internal readonly record struct FrameLabelCandidate(
     bool Optional = false,
     bool AllowOverlap = false,
     bool IgnorePlacement = false,
-    LineRepeatDisplayIdentity? LineRepeatDisplayIdentity = null);
+    LineRepeatDisplayIdentity? LineRepeatDisplayIdentity = null,
+    CollisionFootprint? CollisionFootprint = null);
 
 internal readonly record struct ResolvedLabelPlacement(
     FrameLabelCandidate Candidate,
@@ -162,6 +163,7 @@ internal readonly record struct LabelCollisionObservation(
 internal sealed class LabelCollisionIndex
 {
     private readonly List<CollisionBounds> _occupied = [];
+    private readonly List<CollisionFootprint> _footprints = [];
     private readonly List<FrameLabelCandidate?>? _owners;
 
     internal LabelCollisionIndex(
@@ -174,6 +176,7 @@ internal sealed class LabelCollisionIndex
             foreach (var bounds in initial)
             {
                 _occupied.Add(bounds);
+                _footprints.Add(CollisionFootprint.Rigid(bounds));
                 _owners?.Add(null);
             }
         }
@@ -184,10 +187,13 @@ internal sealed class LabelCollisionIndex
     internal IReadOnlyList<CollisionBounds> Occupied => _occupied.AsReadOnly();
 
     internal bool IsPlaceable(CollisionBounds bounds)
+        => IsPlaceable(CollisionFootprint.Rigid(bounds));
+
+    internal bool IsPlaceable(CollisionFootprint footprint)
     {
-        foreach (var occupied in _occupied)
+        foreach (var occupied in _footprints)
         {
-            if (occupied.Intersects(bounds))
+            if (occupied.Intersects(footprint))
             {
                 return false;
             }
@@ -199,11 +205,16 @@ internal sealed class LabelCollisionIndex
     internal bool TryGetFirstBlocking(
         CollisionBounds bounds,
         out FrameLabelCandidate? blockingCandidate)
+        => TryGetFirstBlocking(CollisionFootprint.Rigid(bounds), out blockingCandidate);
+
+    internal bool TryGetFirstBlocking(
+        CollisionFootprint footprint,
+        out FrameLabelCandidate? blockingCandidate)
     {
         blockingCandidate = null;
         for (var index = 0; index < _occupied.Count; index++)
         {
-            if (!_occupied[index].Intersects(bounds)) continue;
+            if (!_footprints[index].Intersects(footprint)) continue;
             blockingCandidate = _owners is null || index >= _owners.Count
                 ? null
                 : _owners[index];
@@ -216,12 +227,17 @@ internal sealed class LabelCollisionIndex
     internal void Insert(CollisionBounds bounds)
     {
         _occupied.Add(bounds);
+        _footprints.Add(CollisionFootprint.Rigid(bounds));
         _owners?.Add(null);
     }
 
     internal void Insert(FrameLabelCandidate candidate)
     {
         _occupied.Add(candidate.CollisionBounds);
+        _footprints.Add(candidate.CollisionFootprint is { } curved
+            && curved.UnionBounds == candidate.CollisionBounds
+                ? curved
+                : CollisionFootprint.Rigid(candidate.CollisionBounds));
         _owners?.Add(candidate);
     }
 }
@@ -421,12 +437,16 @@ internal static class LabelCandidateResolver
         var requiredFailure = false;
         foreach (var candidate in variant.Candidates)
         {
+            var footprint = candidate.CollisionFootprint is { } curved
+                && curved.UnionBounds == candidate.CollisionBounds
+                    ? curved
+                    : CollisionFootprint.Rigid(candidate.CollisionBounds);
             var placeable = candidate.AllowOverlap
-                || collisionIndex.IsPlaceable(candidate.CollisionBounds);
+                || collisionIndex.IsPlaceable(footprint);
             FrameLabelCandidate? blockingCandidate = null;
             if (!placeable)
             {
-                collisionIndex.TryGetFirstBlocking(candidate.CollisionBounds, out blockingCandidate);
+                collisionIndex.TryGetFirstBlocking(footprint, out blockingCandidate);
             }
             Notify(observer, new LabelCollisionObservation(
                 candidate.GroupId,

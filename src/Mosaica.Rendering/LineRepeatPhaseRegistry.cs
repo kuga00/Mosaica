@@ -236,7 +236,9 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         string resolvedText,
         IReadOnlyList<string> fontStack,
         string resolvedIconName,
-        LineRepeatFeatureDiscriminator feature)
+        LineRepeatFeatureDiscriminator feature,
+        SymbolPlacement placement = SymbolPlacement.Line,
+        int? sourcePartOrdinal = null)
     {
         ArgumentNullException.ThrowIfNull(sourceId);
         ArgumentNullException.ThrowIfNull(sourceLayer);
@@ -269,6 +271,11 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         {
             throw new ArgumentException("Icon payload requires the icon role.", nameof(resolvedIconName));
         }
+        if (sourcePartOrdinal is < 0
+            || (placement == SymbolPlacement.LineCenter) != sourcePartOrdinal.HasValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sourcePartOrdinal));
+        }
 
         SourceId = sourceId;
         SourceLayer = sourceLayer;
@@ -280,6 +287,8 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         _fontStack = fontStack.ToArray();
         FontStack = Array.AsReadOnly(_fontStack);
         Feature = feature;
+        Placement = placement;
+        SourcePartOrdinal = sourcePartOrdinal;
     }
 
     internal string SourceId { get; }
@@ -291,11 +300,15 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
     internal string ResolvedIconName { get; }
     internal IReadOnlyList<string> FontStack { get; }
     internal LineRepeatFeatureDiscriminator Feature { get; }
+    internal SymbolPlacement Placement { get; }
+    internal int? SourcePartOrdinal { get; }
 
     public bool Equals(LineRepeatStableContentKey? other)
     {
         if (other is null
             || DocumentLayerIndex != other.DocumentLayerIndex
+            || Placement != other.Placement
+            || SourcePartOrdinal != other.SourcePartOrdinal
             || Feature != other.Feature
             || RequestedRoles != other.RequestedRoles
             || !string.Equals(SourceId, other.SourceId, StringComparison.Ordinal)
@@ -330,6 +343,8 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         hash.Add(ResolvedIconName, StringComparer.Ordinal);
         foreach (var font in _fontStack) hash.Add(font, StringComparer.Ordinal);
         hash.Add(Feature);
+        hash.Add(Placement);
+        hash.Add(SourcePartOrdinal);
         return hash.ToHashCode();
     }
 
@@ -358,6 +373,10 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
             if (result != 0) return result;
         }
 
+        result = Placement.CompareTo(other.Placement);
+        if (result != 0) return result;
+        result = Nullable.Compare(SourcePartOrdinal, other.SourcePartOrdinal);
+        if (result != 0) return result;
         result = Feature.Kind.CompareTo(other.Feature.Kind);
         if (result != 0) return result;
         result = Feature.FeatureId.CompareTo(other.Feature.FeatureId);
@@ -425,7 +444,14 @@ internal readonly record struct LineRepeatPresentationKey
         bool iconIgnorePlacement,
         bool iconOptional,
         double? sortKey,
-        double spacing)
+        double spacing,
+        double textMaxAngle = 45.0,
+        bool textKeepUpright = true,
+        bool iconKeepUpright = false,
+        int iconAnchor = 0,
+        double iconOffsetX = 0.0,
+        double iconOffsetY = 0.0,
+        int curveStrategy = 0)
     {
         TextSizeBits = Bits(textSize, nameof(textSize));
         LetterSpacingBits = Bits(letterSpacing, nameof(letterSpacing));
@@ -447,6 +473,13 @@ internal readonly record struct LineRepeatPresentationKey
         HasSortKey = sortKey.HasValue;
         SortKeyBits = sortKey.HasValue ? Bits(sortKey.Value, nameof(sortKey)) : 0;
         SpacingBits = Bits(spacing, nameof(spacing));
+        TextMaxAngleBits = Bits(textMaxAngle, nameof(textMaxAngle));
+        TextKeepUpright = textKeepUpright;
+        IconKeepUpright = iconKeepUpright;
+        IconAnchor = iconAnchor;
+        IconOffsetXBits = Bits(iconOffsetX, nameof(iconOffsetX));
+        IconOffsetYBits = Bits(iconOffsetY, nameof(iconOffsetY));
+        CurveStrategy = curveStrategy;
     }
 
     internal long TextSizeBits { get; }
@@ -469,6 +502,13 @@ internal readonly record struct LineRepeatPresentationKey
     internal bool HasSortKey { get; }
     internal long SortKeyBits { get; }
     internal long SpacingBits { get; }
+    internal long TextMaxAngleBits { get; }
+    internal bool TextKeepUpright { get; }
+    internal bool IconKeepUpright { get; }
+    internal int IconAnchor { get; }
+    internal long IconOffsetXBits { get; }
+    internal long IconOffsetYBits { get; }
+    internal int CurveStrategy { get; }
     internal double Spacing => BitConverter.Int64BitsToDouble(SpacingBits);
 
     private static long Bits(double value, string parameter)
@@ -1199,6 +1239,11 @@ internal sealed class LineRepeatPhaseRegistry : IDisposable
             var prior = FindUniquePriorLocked(descriptor);
             var identity = prior?.Identity ?? LineRepeatDisplayIdentity.FrameLocal(frameKey, index);
             if (prior is not null
+                && descriptor.StableContentKey.Placement == SymbolPlacement.LineCenter)
+            {
+                result[index] = Resolved(descriptor, identity, descriptor.Support.AnchorWorld);
+            }
+            else if (prior is not null
                 && TryReusePriorAnchor(prior.Support.AnchorWorld, descriptor, out var world, out var screen))
             {
                 result[index] = Resolved(descriptor, identity, world, screen);
@@ -1252,7 +1297,12 @@ internal sealed class LineRepeatPhaseRegistry : IDisposable
             if (prior is not null)
             {
                 prior.LastSeenEpoch = _commitEpoch;
-                if (TryReusePriorAnchor(prior.Support.AnchorWorld, descriptor, out var world, out var screen))
+                if (descriptor.StableContentKey.Placement == SymbolPlacement.LineCenter)
+                {
+                    prior.Support = descriptor.Support;
+                    result[index] = Resolved(descriptor, prior.Identity, descriptor.Support.AnchorWorld);
+                }
+                else if (TryReusePriorAnchor(prior.Support.AnchorWorld, descriptor, out var world, out var screen))
                 {
                     prior.Support = descriptor.Support with { AnchorWorld = world, AnchorScreen = screen };
                     result[index] = Resolved(descriptor, prior.Identity, world, screen);

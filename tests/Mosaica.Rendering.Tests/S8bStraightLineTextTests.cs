@@ -381,6 +381,7 @@ public sealed class S8bStraightLineTextTests
                 [new VisiblePreparedSymbolTile(mapPrepared, new TilePlacement(mapPrepared.Tile, 0))], mapViewport).Candidates,
             static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(-20, mapCandidate.Layout.RotationDegreesScreen, 8);
+        Assert.NotNull(mapCandidate.Layout.CurvedGlyphs);
 
         await using var viewportRuntime = CreateRuntime(line, "", "\"text-rotate\":10,\"text-rotation-alignment\":\"viewport\"");
         using var viewportPrepared = Prepare(viewportRuntime, geometry);
@@ -389,6 +390,8 @@ public sealed class S8bStraightLineTextTests
                 [new VisiblePreparedSymbolTile(viewportPrepared, new TilePlacement(viewportPrepared.Tile, 0))], mapViewport).Candidates,
             static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(10, viewportCandidate.Layout.RotationDegreesScreen, 8);
+        Assert.Null(viewportCandidate.Layout.CurvedGlyphs);
+        Assert.Null(viewportCandidate.Candidate.CollisionFootprint);
 
         await using var autoRuntime = CreateRuntime(line, "", "\"text-rotate\":10,\"text-rotation-alignment\":\"auto\"");
         using var autoPrepared = Prepare(autoRuntime, geometry);
@@ -397,6 +400,7 @@ public sealed class S8bStraightLineTextTests
                 [new VisiblePreparedSymbolTile(autoPrepared, new TilePlacement(autoPrepared.Tile, 0))], mapViewport).Candidates,
             static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(-20, autoCandidate.Layout.RotationDegreesScreen, 8);
+        Assert.NotNull(autoCandidate.Layout.CurvedGlyphs);
 
         await using var reversedRuntime = CreateRuntime(
             line,
@@ -416,6 +420,57 @@ public sealed class S8bStraightLineTextTests
                 Viewport(0, new WorldXY(0, 0))).Candidates,
             static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(0, reversedCandidate.Layout.RotationDegreesScreen, 8);
+    }
+
+    [Theory]
+    [InlineData("center")]
+    [InlineData("left")]
+    [InlineData("right")]
+    [InlineData("top")]
+    [InlineData("bottom")]
+    [InlineData("top-left")]
+    [InlineData("top-right")]
+    [InlineData("bottom-left")]
+    [InlineData("bottom-right")]
+    public async Task A2_A10_AllTextAnchorsKeepEquivalentFinalBaselinesForRigidAndCurve(string anchor)
+    {
+        var geometry = new MvtLineGeometry(new[]
+        {
+            (IReadOnlyList<TileLocalPoint>)new[]
+            {
+                new TileLocalPoint(0, 2048),
+                new TileLocalPoint(4096, 2048),
+            },
+        });
+        var shared = $"\"text-anchor\":\"{anchor}\",\"text-offset\":[0.25,-0.5],\"text-rotate\":30";
+        await using var curvedRuntime = CreateRuntime(
+            "AB", "", shared + ",\"text-rotation-alignment\":\"map\"", symbolPlacement: "line-center");
+        await using var rigidRuntime = CreateRuntime(
+            "AB", "", shared + ",\"text-rotation-alignment\":\"viewport\"", symbolPlacement: "line-center");
+        using var curvedPrepared = Prepare(curvedRuntime, geometry);
+        using var rigidPrepared = Prepare(rigidRuntime, geometry);
+        var viewport = Viewport(0, new WorldXY(0, 0));
+        var curved = Assert.Single(new PointLabelCandidatePlanner(curvedRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(curvedPrepared, new TilePlacement(curvedPrepared.Tile, 0))],
+            viewport).Candidates);
+        var rigid = Assert.Single(new PointLabelCandidatePlanner(rigidRuntime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(rigidPrepared, new TilePlacement(rigidPrepared.Tile, 0))],
+            viewport).Candidates);
+        var curvedGlyphs = Assert.IsAssignableFrom<IReadOnlyList<CurvedGlyphLayout>>(curved.Layout.CurvedGlyphs);
+        Assert.Equal(2, curvedGlyphs.Count);
+        Assert.Equal(2, rigid.Layout.Glyphs.Count);
+        Assert.Contains(rigid.Layout.Glyphs, static glyph => glyph.BaselineX != 0.0 && glyph.BaselineY != 0.0);
+
+        const double radians = 30.0 * Math.PI / 180.0;
+        var cos = Math.Cos(radians);
+        var sin = Math.Sin(radians);
+        for (var index = 0; index < rigid.Layout.Glyphs.Count; index++)
+        {
+            var source = rigid.Layout.Glyphs[index];
+            Assert.Equal(source.BaselineX * cos - source.BaselineY * sin, curvedGlyphs[index].BaselineX, 8);
+            Assert.Equal(source.BaselineX * sin + source.BaselineY * cos, curvedGlyphs[index].BaselineY, 8);
+            Assert.Equal(30.0, curvedGlyphs[index].RotationDegreesScreen, 8);
+        }
     }
 
     [Theory]
@@ -1180,7 +1235,7 @@ public sealed class S8bStraightLineTextTests
                 .ToArray();
             Assert.Contains(LabelDiagnosticReason.LinePathTooShort, reasons);
             Assert.Contains(LabelDiagnosticReason.DegenerateLinePath, reasons);
-            Assert.Contains(LabelDiagnosticReason.MultilineLineText, reasons);
+        Assert.Contains(LabelDiagnosticReason.CurvedTextMultipleLinesUnsupported, reasons);
         }
         finally
         {

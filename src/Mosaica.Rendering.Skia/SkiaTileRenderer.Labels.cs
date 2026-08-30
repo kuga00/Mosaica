@@ -541,16 +541,22 @@ internal sealed class SkiaBitmapIdentity : IEquatable<SkiaBitmapIdentity>
 
 internal sealed class SkiaLabelGlyphWork
 {
-    internal SkiaLabelGlyphWork(LabelGlyphDrawCommand command, SkiaBitmapIdentity identity, SKRect destination)
+    internal SkiaLabelGlyphWork(
+        LabelGlyphDrawCommand command,
+        SkiaBitmapIdentity identity,
+        SKRect destination,
+        double rotationDegreesScreen = 0.0)
     {
         Command = command;
         Identity = identity;
         Destination = destination;
+        RotationDegreesScreen = rotationDegreesScreen;
     }
 
     internal LabelGlyphDrawCommand Command { get; }
     internal SkiaBitmapIdentity Identity { get; set; }
     internal SKRect Destination { get; }
+    internal double RotationDegreesScreen { get; }
 }
 
 internal sealed class SkiaValidatedPlacement
@@ -1049,8 +1055,9 @@ public sealed partial class SkiaTileRenderer
                 placement.HaloBlur,
                 profile);
             var glyphs = new List<SkiaLabelGlyphWork>(placement.Glyphs.Count);
-            foreach (var glyph in placement.Glyphs)
+            for (var glyphIndex = 0; glyphIndex < placement.Glyphs.Count; glyphIndex++)
             {
+                var glyph = placement.Glyphs[glyphIndex];
                 ArgumentNullException.ThrowIfNull(glyph);
                 if (glyph.Bitmap.Length == 0)
                 {
@@ -1093,7 +1100,11 @@ public sealed partial class SkiaTileRenderer
                 var paddingY = paddingHeight / 2;
                 var identity = new SkiaBitmapIdentity(glyph.BitmapWidth, glyph.BitmapHeight, glyph.Bitmap);
                 var destination = ComputeGlyphDestination(glyph, lookup.FontScale, paddingX, paddingY);
-                glyphs.Add(new SkiaLabelGlyphWork(glyph, identity, destination));
+                var glyphRotation = placement.GlyphRotations.Count == 0
+                    ? 0.0
+                    : placement.GlyphRotations[glyphIndex];
+                RequireFinite(glyphRotation, nameof(placement.GlyphRotations));
+                glyphs.Add(new SkiaLabelGlyphWork(glyph, identity, destination, glyphRotation));
             }
 
             var icons = new List<SkiaLabelIconWork>();
@@ -1103,10 +1114,10 @@ public sealed partial class SkiaTileRenderer
                 RequirePositiveFinite(icon.HeightLogical, nameof(icon.HeightLogical));
                 RequireUnit(icon.Opacity, nameof(icon.Opacity));
                 RequireFinite(icon.RotationDegreesScreen, nameof(icon.RotationDegreesScreen));
-                var left = ToFiniteFloat(-icon.WidthLogical / 2.0, nameof(icon.WidthLogical));
-                var top = ToFiniteFloat(-icon.HeightLogical / 2.0, nameof(icon.HeightLogical));
-                var right = ToFiniteFloat(icon.WidthLogical / 2.0, nameof(icon.WidthLogical));
-                var bottom = ToFiniteFloat(icon.HeightLogical / 2.0, nameof(icon.HeightLogical));
+                var left = ToFiniteFloat(icon.DrawLeft, nameof(icon.DrawLeft));
+                var top = ToFiniteFloat(icon.DrawTop, nameof(icon.DrawTop));
+                var right = ToFiniteFloat(icon.DrawLeft + icon.WidthLogical, nameof(icon.WidthLogical));
+                var bottom = ToFiniteFloat(icon.DrawTop + icon.HeightLogical, nameof(icon.HeightLogical));
                 icons.Add(new SkiaLabelIconWork(icon, new SKRect(left, top, right, bottom)));
             }
 
@@ -1140,8 +1151,11 @@ public sealed partial class SkiaTileRenderer
                 ToFiniteFloat(placement.Placement.ScreenPosition.X, nameof(placement.Placement.ScreenPosition)),
                 ToFiniteFloat(placement.Placement.ScreenPosition.Y, nameof(placement.Placement.ScreenPosition)));
             DrawIconPass(frame, placement, spriteLease, diagnostics, presentationLease);
-            canvas.RotateDegrees(
-                ToFiniteFloat(placement.Placement.RotationDegreesScreen, nameof(placement.Placement.RotationDegreesScreen)));
+            if (!placement.Placement.IsCurved)
+            {
+                canvas.RotateDegrees(
+                    ToFiniteFloat(placement.Placement.RotationDegreesScreen, nameof(placement.Placement.RotationDegreesScreen)));
+            }
             DrawGlyphPass(frame, placement, atlas, halo: true, diagnostics, presentationLease);
             DrawGlyphPass(frame, placement, atlas, halo: false, diagnostics, presentationLease);
         }
@@ -1248,12 +1262,56 @@ public sealed partial class SkiaTileRenderer
                     Color = new SKColor(color.R, color.G, color.B, 255),
                     ColorFilter = filter.Filter,
                 }, filter);
-                frame.Surface.Adapter.DrawImage(
-                    atlas.GetImage(entry.PageIndex),
-                    entry.Source,
-                    glyph.Destination,
-                    new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
-                    paint.Paint);
+                var canvas = frame.Surface.Adapter;
+                if (glyph.RotationDegreesScreen == 0.0)
+                {
+                    canvas.DrawImage(
+                        atlas.GetImage(entry.PageIndex),
+                        entry.Source,
+                        glyph.Destination,
+                        new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
+                        paint.Paint);
+                }
+                else
+                {
+                    var glyphCheckpoint = canvas.Save();
+                    ExceptionDispatchInfo? glyphDrawFailure = null;
+                    ExceptionDispatchInfo? glyphRestoreFailure = null;
+                    try
+                    {
+                        canvas.Translate(
+                            ToFiniteFloat(glyph.Command.BaselineX, nameof(glyph.Command.BaselineX)),
+                            ToFiniteFloat(glyph.Command.BaselineY, nameof(glyph.Command.BaselineY)));
+                        canvas.RotateDegrees(ToFiniteFloat(
+                            glyph.RotationDegreesScreen,
+                            nameof(glyph.RotationDegreesScreen)));
+                        canvas.Translate(
+                            ToFiniteFloat(-glyph.Command.BaselineX, nameof(glyph.Command.BaselineX)),
+                            ToFiniteFloat(-glyph.Command.BaselineY, nameof(glyph.Command.BaselineY)));
+                        canvas.DrawImage(
+                            atlas.GetImage(entry.PageIndex),
+                            entry.Source,
+                            glyph.Destination,
+                            new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
+                            paint.Paint);
+                    }
+                    catch (Exception exception)
+                    {
+                        glyphDrawFailure = ExceptionDispatchInfo.Capture(exception);
+                    }
+
+                    try
+                    {
+                        canvas.RestoreToCount(glyphCheckpoint);
+                    }
+                    catch (Exception exception)
+                    {
+                        glyphRestoreFailure = ExceptionDispatchInfo.Capture(exception);
+                    }
+
+                    glyphDrawFailure?.Throw();
+                    glyphRestoreFailure?.Throw();
+                }
                 RecordSkiaForLabels(
                     diagnostics,
                     presentationLease,

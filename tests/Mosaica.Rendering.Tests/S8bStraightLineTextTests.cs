@@ -477,7 +477,7 @@ public sealed class S8bStraightLineTextTests
     }
 
     [Fact]
-    public async Task A4_LineIconGroupsDeferWithoutGlyphRequestsAndAnyFailureSuppressesTheTransaction()
+    public async Task A4_LineIconGroupsPrepareTypedLabelsAndAnyFailureSuppressesTheTransaction()
     {
         var geometry = new MvtLineGeometry(new[]
         {
@@ -490,10 +490,12 @@ public sealed class S8bStraightLineTextTests
 
         await using var iconRuntime = CreateRuntime("A", "marker");
         using var iconPrepared = Prepare(iconRuntime, geometry);
-        Assert.Empty(iconPrepared.Labels);
-        var deferred = Assert.Single(iconPrepared.DeferredSymbols);
-        Assert.Equal(DeferredSymbolReason.LineIconGroup, deferred.Reason);
-        Assert.Equal(0, iconPrepared.RequestCount);
+        var lineGroup = Assert.Single(iconPrepared.Labels);
+        Assert.True(lineGroup.Geometry.IsLine);
+        Assert.NotNull(lineGroup.Text);
+        Assert.Equal("marker", lineGroup.Icon.Image);
+        Assert.Empty(iconPrepared.DeferredSymbols);
+        Assert.Equal(1, iconPrepared.RequestCount);
 
         await using var failedRuntime = CreateRuntime("{missing}", "marker");
         using var failedPrepared = Prepare(
@@ -544,11 +546,9 @@ public sealed class S8bStraightLineTextTests
             viewport);
 
         var first = Assert.Single(runtime.Collector.GetSnapshot());
-        Assert.Equal(StyleErrorCode.Unsupported, first.Diagnostic.Code);
-        Assert.Equal("layers[0].layout.icon-image", first.Diagnostic.JsonPath);
-        Assert.Equal(RecoveryScope.Feature, first.Diagnostic.Scope);
+        Assert.Equal(StyleErrorCode.InvalidValue, first.Diagnostic.Code);
         Assert.Equal(DiagnosticDisposition.SkipLabel, first.Diagnostic.Disposition);
-        Assert.Contains("line icon", first.Diagnostic.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("line icon", first.Diagnostic.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(1, first.OccurrenceCount);
         Assert.Equal(1, prepared.CapabilityLedgerCount);
         Assert.DoesNotContain(
@@ -585,8 +585,7 @@ public sealed class S8bStraightLineTextTests
             [new VisiblePreparedSymbolTile(cameraPrepared, new TilePlacement(cameraPrepared.Tile, 0))],
             viewport);
         var camera = Assert.Single(cameraRuntime.Collector.GetSnapshot());
-        Assert.Equal("layers[0].layout.icon-image", camera.Diagnostic.JsonPath);
-        Assert.Contains("line icon", camera.Diagnostic.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("line icon", camera.Diagnostic.Message, StringComparison.OrdinalIgnoreCase);
 
         // A line geometry evaluated as point placement is a mismatch, not an
         // icon defer; no path build or glyph demand is needed for this branch.
@@ -965,7 +964,7 @@ public sealed class S8bStraightLineTextTests
             entry => entry.Diagnostic.Disposition == DiagnosticDisposition.SkipLabel);
 
         // Exercise the actual fixture line-icon groups.  road_oneway is
-        // hidden in the checked-in style but still produces a deferred
+        // hidden in the checked-in style but still produces a typed line-icon
         // preparation record.  highway-shield matches the feature filter but
         // its numeric ref_length cannot satisfy the strict string-only
         // FeatureToken contract, so it remains a structured component failure
@@ -996,7 +995,11 @@ public sealed class S8bStraightLineTextTests
                 }),
             }),
             new TileContentRevision(1));
-        Assert.Contains(iconPrepared.DeferredSymbols, deferred => deferred.Layer.Id == "road_oneway");
+        var hiddenOneway = Assert.Single(iconPrepared.Labels,
+            label => label.Layer.Id == "road_oneway");
+        Assert.True(hiddenOneway.IconRequested);
+        Assert.Equal(LineSymbolRoleSet.Icon, hiddenOneway.RequestedRoleSet);
+        Assert.Empty(iconPrepared.DeferredSymbols);
         var iconCandidates = new PointLabelCandidatePlanner(runtime).PrepareFrame(
             [new VisiblePreparedSymbolTile(iconPrepared, new TilePlacement(iconPrepared.Tile, 0))],
             Viewport(11, new WorldXY(0, 0))).Candidates;
@@ -1014,7 +1017,7 @@ public sealed class S8bStraightLineTextTests
         Assert.Contains("PropertyTypeMismatch", highwayIcon.Diagnostic.Message, StringComparison.Ordinal);
 
         // The in-memory visibility-adjusted copy lets the static road_oneway
-        // icon reach frame time and proves the exact line-icon capability.
+        // icon reach frame time and proves the typed line-icon classification.
         await using var visibleIconRuntime = CreateRuntimeFromContext(visibleContext, sink: sink);
         using var visibleIconPrepared = visibleIconRuntime.PrepareTile(
             "openmaptiles",
@@ -1031,19 +1034,18 @@ public sealed class S8bStraightLineTextTests
                 }),
             }),
             new TileContentRevision(1));
-        Assert.Contains(visibleIconPrepared.DeferredSymbols, deferred => deferred.Layer.Id == "road_oneway");
+        var visibleOneway = Assert.Single(visibleIconPrepared.Labels,
+            label => label.Layer.Id == "road_oneway");
+        Assert.True(visibleOneway.IconRequested);
+        Assert.Equal(LineSymbolRoleSet.Icon, visibleOneway.RequestedRoleSet);
+        Assert.Empty(visibleIconPrepared.DeferredSymbols);
         var visibleIconCandidates = new PointLabelCandidatePlanner(visibleIconRuntime).PrepareFrame(
             [new VisiblePreparedSymbolTile(visibleIconPrepared, new TilePlacement(visibleIconPrepared.Tile, 0))],
             Viewport(16, new WorldXY(0, 0))).Candidates;
         Assert.Empty(visibleIconCandidates);
-        var roadOnewayIndex = visibleIconPrepared.DeferredSymbols
-            .Single(deferred => deferred.Layer.Id == "road_oneway")
-            .Identity.DocumentLayerIndex;
-        var roadOnewayIcon = Assert.Single(
+        Assert.DoesNotContain(
             visibleIconRuntime.Collector.GetSnapshot(),
-            entry => entry.Diagnostic.JsonPath == $"layers[{roadOnewayIndex}].layout.icon-image");
-        Assert.Equal(StyleErrorCode.Unsupported, roadOnewayIcon.Diagnostic.Code);
-        Assert.Contains("line icon", roadOnewayIcon.Diagnostic.Message, StringComparison.OrdinalIgnoreCase);
+            entry => entry.Diagnostic.Message.Contains("line icon", StringComparison.OrdinalIgnoreCase));
         }
         finally
         {

@@ -1,4 +1,5 @@
 using Mosaica.Core;
+using Mosaica.Style;
 
 namespace Mosaica.Rendering;
 
@@ -191,7 +192,16 @@ internal readonly record struct LineRepeatFeatureDiscriminator(
     }
 }
 
-/// <summary>Cross-frame content identity with an ordered defensive font snapshot.</summary>
+/// <summary>Semantic roles requested by one line symbol group.</summary>
+[Flags]
+internal enum LineSymbolRoleSet
+{
+    None = 0,
+    Text = 1,
+    Icon = 2,
+}
+
+/// <summary>Cross-frame line-group content identity with defensive snapshots.</summary>
 internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableContentKey>, IComparable<LineRepeatStableContentKey>
 {
     private readonly string[] _fontStack;
@@ -204,15 +214,60 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         string resolvedText,
         IReadOnlyList<string> fontStack,
         LineRepeatFeatureDiscriminator feature)
+        : this(
+            sourceId,
+            sourceLayer,
+            styleLayerId,
+            documentLayerIndex,
+            LineSymbolRoleSet.Text,
+            resolvedText,
+            fontStack,
+            string.Empty,
+            feature)
+    {
+    }
+
+    internal LineRepeatStableContentKey(
+        string sourceId,
+        string sourceLayer,
+        string styleLayerId,
+        int documentLayerIndex,
+        LineSymbolRoleSet requestedRoles,
+        string resolvedText,
+        IReadOnlyList<string> fontStack,
+        string resolvedIconName,
+        LineRepeatFeatureDiscriminator feature)
     {
         ArgumentNullException.ThrowIfNull(sourceId);
         ArgumentNullException.ThrowIfNull(sourceLayer);
         ArgumentNullException.ThrowIfNull(styleLayerId);
         ArgumentNullException.ThrowIfNull(resolvedText);
         ArgumentNullException.ThrowIfNull(fontStack);
-        if (fontStack.Count == 0 || fontStack.Any(static name => string.IsNullOrWhiteSpace(name)))
+        ArgumentNullException.ThrowIfNull(resolvedIconName);
+        if (requestedRoles == LineSymbolRoleSet.None
+            || (requestedRoles & ~(LineSymbolRoleSet.Text | LineSymbolRoleSet.Icon)) != 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(requestedRoles));
+        }
+        if ((requestedRoles & LineSymbolRoleSet.Text) != 0
+            && (resolvedText.Length == 0
+                || fontStack.Count == 0
+                || fontStack.Any(static name => string.IsNullOrWhiteSpace(name))))
         {
             throw new ArgumentException("Font stack must contain non-blank names.", nameof(fontStack));
+        }
+        if ((requestedRoles & LineSymbolRoleSet.Text) == 0
+            && (resolvedText.Length != 0 || fontStack.Count != 0))
+        {
+            throw new ArgumentException("Text payload requires the text role.", nameof(resolvedText));
+        }
+        if ((requestedRoles & LineSymbolRoleSet.Icon) != 0 && resolvedIconName.Length == 0)
+        {
+            throw new ArgumentException("Icon role requires a non-empty resolved name.", nameof(resolvedIconName));
+        }
+        if ((requestedRoles & LineSymbolRoleSet.Icon) == 0 && resolvedIconName.Length != 0)
+        {
+            throw new ArgumentException("Icon payload requires the icon role.", nameof(resolvedIconName));
         }
 
         SourceId = sourceId;
@@ -220,6 +275,8 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         StyleLayerId = styleLayerId;
         DocumentLayerIndex = documentLayerIndex;
         ResolvedText = resolvedText;
+        RequestedRoles = requestedRoles;
+        ResolvedIconName = resolvedIconName;
         _fontStack = fontStack.ToArray();
         FontStack = Array.AsReadOnly(_fontStack);
         Feature = feature;
@@ -230,6 +287,8 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
     internal string StyleLayerId { get; }
     internal int DocumentLayerIndex { get; }
     internal string ResolvedText { get; }
+    internal LineSymbolRoleSet RequestedRoles { get; }
+    internal string ResolvedIconName { get; }
     internal IReadOnlyList<string> FontStack { get; }
     internal LineRepeatFeatureDiscriminator Feature { get; }
 
@@ -238,10 +297,12 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         if (other is null
             || DocumentLayerIndex != other.DocumentLayerIndex
             || Feature != other.Feature
+            || RequestedRoles != other.RequestedRoles
             || !string.Equals(SourceId, other.SourceId, StringComparison.Ordinal)
             || !string.Equals(SourceLayer, other.SourceLayer, StringComparison.Ordinal)
             || !string.Equals(StyleLayerId, other.StyleLayerId, StringComparison.Ordinal)
             || !string.Equals(ResolvedText, other.ResolvedText, StringComparison.Ordinal)
+            || !string.Equals(ResolvedIconName, other.ResolvedIconName, StringComparison.Ordinal)
             || _fontStack.Length != other._fontStack.Length)
         {
             return false;
@@ -265,6 +326,8 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         hash.Add(StyleLayerId, StringComparer.Ordinal);
         hash.Add(DocumentLayerIndex);
         hash.Add(ResolvedText, StringComparer.Ordinal);
+        hash.Add(RequestedRoles);
+        hash.Add(ResolvedIconName, StringComparer.Ordinal);
         foreach (var font in _fontStack) hash.Add(font, StringComparer.Ordinal);
         hash.Add(Feature);
         return hash.ToHashCode();
@@ -282,6 +345,10 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         result = DocumentLayerIndex.CompareTo(other.DocumentLayerIndex);
         if (result != 0) return result;
         result = StringComparer.Ordinal.Compare(ResolvedText, other.ResolvedText);
+        if (result != 0) return result;
+        result = RequestedRoles.CompareTo(other.RequestedRoles);
+        if (result != 0) return result;
+        result = StringComparer.Ordinal.Compare(ResolvedIconName, other.ResolvedIconName);
         if (result != 0) return result;
         result = _fontStack.Length.CompareTo(other._fontStack.Length);
         if (result != 0) return result;
@@ -316,6 +383,49 @@ internal readonly record struct LineRepeatPresentationKey
         bool optional,
         double? sortKey,
         double spacing)
+        : this(
+            textSize,
+            letterSpacing,
+            offsetX,
+            offsetY,
+            anchor,
+            rotate,
+            padding,
+            allowOverlap,
+            ignorePlacement,
+            optional,
+            0.0,
+            0.0,
+            0.0,
+            SymbolRotationAlignment.Viewport,
+            false,
+            false,
+            false,
+            sortKey,
+            spacing)
+    {
+    }
+
+    internal LineRepeatPresentationKey(
+        double textSize,
+        double letterSpacing,
+        double offsetX,
+        double offsetY,
+        int anchor,
+        double rotate,
+        double padding,
+        bool allowOverlap,
+        bool ignorePlacement,
+        bool optional,
+        double iconSize,
+        double iconRotate,
+        double iconPadding,
+        SymbolRotationAlignment iconRotationAlignment,
+        bool iconAllowOverlap,
+        bool iconIgnorePlacement,
+        bool iconOptional,
+        double? sortKey,
+        double spacing)
     {
         TextSizeBits = Bits(textSize, nameof(textSize));
         LetterSpacingBits = Bits(letterSpacing, nameof(letterSpacing));
@@ -327,6 +437,13 @@ internal readonly record struct LineRepeatPresentationKey
         AllowOverlap = allowOverlap;
         IgnorePlacement = ignorePlacement;
         Optional = optional;
+        IconSizeBits = Bits(iconSize, nameof(iconSize));
+        IconRotateBits = Bits(iconRotate, nameof(iconRotate));
+        IconPaddingBits = Bits(iconPadding, nameof(iconPadding));
+        IconRotationAlignment = iconRotationAlignment;
+        IconAllowOverlap = iconAllowOverlap;
+        IconIgnorePlacement = iconIgnorePlacement;
+        IconOptional = iconOptional;
         HasSortKey = sortKey.HasValue;
         SortKeyBits = sortKey.HasValue ? Bits(sortKey.Value, nameof(sortKey)) : 0;
         SpacingBits = Bits(spacing, nameof(spacing));
@@ -342,6 +459,13 @@ internal readonly record struct LineRepeatPresentationKey
     internal bool AllowOverlap { get; }
     internal bool IgnorePlacement { get; }
     internal bool Optional { get; }
+    internal long IconSizeBits { get; }
+    internal long IconRotateBits { get; }
+    internal long IconPaddingBits { get; }
+    internal SymbolRotationAlignment IconRotationAlignment { get; }
+    internal bool IconAllowOverlap { get; }
+    internal bool IconIgnorePlacement { get; }
+    internal bool IconOptional { get; }
     internal bool HasSortKey { get; }
     internal long SortKeyBits { get; }
     internal long SpacingBits { get; }

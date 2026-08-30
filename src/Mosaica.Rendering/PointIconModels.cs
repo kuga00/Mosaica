@@ -77,6 +77,20 @@ internal sealed class PointIconLayout
     internal PointLabelOrderMode OrderMode { get; }
     internal double? ViewportYDrawOrder { get; }
 
+    internal PointIconLayout WithGroupId(string groupId) => new(
+        LabelIdentity,
+        Placement,
+        groupId,
+        Name,
+        PixelRatio,
+        Slice,
+        WidthLogical,
+        HeightLogical,
+        RotationDegreesScreen,
+        Opacity,
+        OrderMode,
+        ViewportYDrawOrder);
+
     private static void RequirePositiveFinite(double value, string name)
     {
         if (!double.IsFinite(value) || value <= 0.0)

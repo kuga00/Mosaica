@@ -3408,7 +3408,7 @@ public sealed class PointLabelCandidateTests
 
         Assert.Empty(first.Candidates);
         Assert.Empty(second.Candidates);
-        Assert.Equal(2, lineObserved);
+        Assert.Equal(0, lineObserved);
         // S8b owns the straight-text line subset.  The icon-bearing line is
         // deferred without emitting the former S8 placement Unsupported
         // diagnostic; the later icon stage consumes it.
@@ -3435,16 +3435,15 @@ public sealed class PointLabelCandidateTests
         });
         var visible = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
         Assert.Empty(planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0))).Candidates);
-        Assert.Equal(new[] { false, true }, branches);
+        Assert.Empty(branches);
         var entries = runtime.Collector.GetSnapshot();
         Assert.Equal(2, entries.Count);
         var iconEntry = Assert.Single(
             entries,
             entry => entry.Diagnostic.JsonPath == "layers[0].layout.icon-image");
-        Assert.Equal(StyleErrorCode.Unsupported, iconEntry.Diagnostic.Code);
-        Assert.Equal(RecoveryScope.Feature, iconEntry.Diagnostic.Scope);
+        Assert.Equal(StyleErrorCode.InvalidValue, iconEntry.Diagnostic.Code);
         Assert.Equal(DiagnosticDisposition.SkipLabel, iconEntry.Diagnostic.Disposition);
-        Assert.Contains("line icon", iconEntry.Diagnostic.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("line icon", iconEntry.Diagnostic.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(1, iconEntry.OccurrenceCount);
         var mismatchEntry = Assert.Single(
             entries,

@@ -222,6 +222,8 @@ internal sealed class PreparedLabelData
             || (icon.IsResolved && !string.IsNullOrEmpty(icon.Image))
             || icon.IsDeferredCamera;
         IconRequiresAtlas = IconRequested && (icon.IsResolved || icon.IsDeferredCamera);
+        RequestedRoleSet = (text is null ? LineSymbolRoleSet.None : LineSymbolRoleSet.Text)
+            | (IconRequested ? LineSymbolRoleSet.Icon : LineSymbolRoleSet.None);
     }
 
     internal PreparedLabelData(
@@ -254,6 +256,7 @@ internal sealed class PreparedLabelData
     internal PreparedIconValue Icon { get; }
     internal bool IconRequested { get; }
     internal bool IconRequiresAtlas { get; }
+    internal LineSymbolRoleSet RequestedRoleSet { get; }
 }
 
 /// <summary>Geometry kinds which can be deferred past the first point-label wave.</summary>

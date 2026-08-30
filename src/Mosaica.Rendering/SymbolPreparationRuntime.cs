@@ -157,7 +157,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             _spriteManager = new SpriteAssetManager(
                 context,
                 resolver,
-                invalidate,
+                InvalidateLineLabelPrerequisites,
                 NullSpriteAssetDiagnosticSink.Instance,
                 OnSpriteControlEvent,
                 spriteOptions);
@@ -2021,34 +2021,21 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             featureOrdinal,
             0);
 
-        // Straight text is the only line subset handled by this stage.  Any
-        // icon (including camera-dependent icon-image) remains an explicit
-        // deferred line group for the later icon/path stage.
-        if (iconRequested)
-        {
-            return new LineBuild(
-                null,
-                new PreparedDeferredSymbolData(
-                    identity,
-                    layer,
-                    feature,
-                    DeferredGeometryKind.LineString,
-                    DeferredSymbolReason.LineIconGroup),
-                failures);
-        }
-
-        if (string.IsNullOrEmpty(resolvedText) || codePoints is null || fontStack is null)
+        var hasText = !string.IsNullOrEmpty(resolvedText)
+            && codePoints is not null
+            && fontStack is not null;
+        if (!hasText && !iconRequested)
         {
             return new LineBuild(null, null, failures);
         }
 
         var labelRequests = new List<PreparedGlyphRequest>();
         var seen = new HashSet<PreparedGlyphRequest>();
-        foreach (var codePoint in codePoints)
+        foreach (var codePoint in codePoints ?? Array.Empty<int>())
         {
             if (codePoint == 0x000A) continue;
             var request = new PreparedGlyphRequest(
-                fontStack,
+                fontStack!,
                 GlyphAssetManager.GenerateRange(codePoint),
                 codePoint);
             if (!seen.Add(request)) continue;
@@ -2063,15 +2050,17 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             labelRequests.Add(canonical);
         }
 
-        var text = new PreparedTextData(resolvedText, codePoints, fontStack, labelRequests);
+        var text = hasText
+            ? new PreparedTextData(resolvedText!, codePoints!, fontStack!, labelRequests)
+            : null;
         var label = new PreparedLabelData(
             identity,
             layer,
             feature,
             PreparedLabelGeometry.Line(lineGeometry, extent),
             text,
-            PreparedIconValue.None,
-            iconRequested: false);
+            icon,
+            iconRequested);
         RecordLinePrepared(pathScope, layerTrace, decodedTrace, featureTrace, label, text);
         return new LineBuild(label, null, failures);
     }
@@ -2163,7 +2152,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         DecodedLayerTraceId? decodedTrace,
         FeatureTraceId? featureTrace,
         PreparedLabelData label,
-        PreparedTextData text)
+        PreparedTextData? text)
     {
         if (pathScope is null || layerTrace is not { } layer || decodedTrace is not { } decoded
             || featureTrace is not { } feature)
@@ -2181,9 +2170,9 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             decodedLayer: decoded,
             feature: feature,
             prepared: new PreparedLabelId(feature, 0),
-            resolvedText: text.ResolvedText,
+            resolvedText: text?.ResolvedText,
             count: label.Text?.GlyphRequests.Count ?? 0,
-            detail: "geometry=line;icon=None"));
+            detail: $"geometry=line;icon={label.Icon.Kind}"));
     }
 
     private PointBuild? PreparePointWithoutDiagnostics(

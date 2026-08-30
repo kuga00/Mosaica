@@ -314,6 +314,165 @@ public sealed class HeadlessRenderTests
     }
 
     [Fact]
+    public async Task A13_SameHostingFrameAcquisitionsKeepIndependentExactPresentationLeases()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        var context = StyleDocumentContext.Load(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}"u8,
+            new StyleBaseLocation("same-frame-leases"));
+        await using var session = new MapSession(Viewport());
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver(), diagnosticSink: sink));
+        session.SetSource(new DataSource());
+        session.Start();
+        try
+        {
+            var handle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+            foreach (var placement in session.PlacementsForTesting.DistinctBy(static item => item.Tile))
+            {
+                await handle.WaitForOutcomeAsync(placement.Tile).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            MapFrame? acquiredA = null;
+            MapFrame? acquiredB = null;
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                var candidateA = session.TryAcquireFrame();
+                var candidateB = session.TryAcquireFrame();
+                if (candidateA is not null
+                    && candidateB is not null
+                    && candidateA.HostingFrame == candidateB.HostingFrame)
+                {
+                    acquiredA = candidateA;
+                    acquiredB = candidateB;
+                    break;
+                }
+
+                candidateA?.Dispose();
+                candidateB?.Dispose();
+                await Task.Delay(10);
+            }
+
+            using var frameA = Assert.IsType<MapFrame>(acquiredA);
+            using var frameB = Assert.IsType<MapFrame>(acquiredB);
+            Assert.Equal(frameA.HostingFrame, frameB.HostingFrame);
+            var leaseA = Assert.IsType<LabelPathPresentationLease>(frameA.PresentationLeaseForTesting);
+            var leaseB = Assert.IsType<LabelPathPresentationLease>(frameB.PresentationLeaseForTesting);
+            Assert.NotSame(leaseA, leaseB);
+            Assert.True(leaseA.IsActive);
+            Assert.True(leaseB.IsActive);
+
+            using var surface = SkiaRenderSurface.CreateOwned(session.Viewport.Metrics);
+            frameA.Render(surface);
+            Assert.False(leaseA.IsActive);
+            Assert.True(leaseB.IsActive);
+            Assert.Equal(1, collector.ActiveScopeCount);
+
+            frameB.Render(surface);
+            Assert.False(leaseB.IsActive);
+            Assert.Equal(0, collector.ActiveScopeCount);
+
+            using var frameC = Assert.IsType<MapFrame>(session.TryAcquireFrame());
+            var leaseC = Assert.IsType<LabelPathPresentationLease>(frameC.PresentationLeaseForTesting);
+            Assert.Equal(frameA.HostingFrame, frameC.HostingFrame);
+            Assert.NotSame(leaseA, leaseC);
+            Assert.NotSame(leaseB, leaseC);
+            frameC.Dispose();
+            Assert.Equal(0, collector.ActiveScopeCount);
+
+            var bundles = collector.GetExport().PresentationFrameBundles
+                .Where(bundle => bundle.HostingFrame == frameA.HostingFrame)
+                .ToArray();
+            Assert.Equal(3, bundles.Length);
+            Assert.Equal(
+                2,
+                bundles.Count(bundle =>
+                    bundle.PresentationSnapshot.TerminalReason == LabelPresentationTerminalReason.NoLabelPlacements));
+            Assert.Single(
+                bundles,
+                bundle => bundle.PresentationSnapshot.TerminalReason
+                    == LabelPresentationTerminalReason.DisposedBeforeExecution);
+            Assert.All(
+                bundles.Where(bundle =>
+                    bundle.PresentationSnapshot.TerminalReason == LabelPresentationTerminalReason.NoLabelPlacements),
+                bundle => Assert.Contains(
+                    bundle.PresentationSnapshot.Events,
+                    @event => @event.Stage is LabelDiagnosticStage.D8Command or LabelDiagnosticStage.D9Skia));
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task A13_PresentationCapacityReturnsRenderableFrameWithNullLeaseAndNoFallbackDiagnostics()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        var context = StyleDocumentContext.Load(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}"u8,
+            new StyleBaseLocation("no-op-presentation"));
+        await using var session = new MapSession(Viewport());
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver(), diagnosticSink: sink));
+        session.SetSource(new DataSource());
+        session.Start();
+        var frames = new List<MapFrame>();
+        try
+        {
+            var handle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+            foreach (var placement in session.PlacementsForTesting.DistinctBy(static item => item.Tile))
+            {
+                await handle.WaitForOutcomeAsync(placement.Tile).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            for (var index = 0; index < LabelPathDiagnosticCollector.MaxActivePresentationScopes; index++)
+            {
+                frames.Add(Assert.IsType<MapFrame>(session.TryAcquireFrame()));
+            }
+
+            var hostingFrame = Assert.IsType<HostingFrameId>(frames[0].HostingFrame);
+            var hostingEventCountBeforeNoOp = collector.GetSnapshot()
+                .SelectMany(static snapshot => snapshot.Events)
+                .Count(@event => @event.HostingFrame == hostingFrame);
+            frames.Add(Assert.IsType<MapFrame>(session.TryAcquireFrame()));
+
+            Assert.All(
+                frames.Take(LabelPathDiagnosticCollector.MaxActivePresentationScopes),
+                static frame => Assert.NotNull(frame.PresentationLeaseForTesting));
+            var noOpFrame = frames[^1];
+            Assert.Null(noOpFrame.PresentationLeaseForTesting);
+            Assert.Equal(LabelPathDiagnosticCollector.MaxActivePresentationScopes, collector.ActiveScopeCount);
+            Assert.Equal(1, collector.DroppedPresentationScopeCount);
+
+            using var surface = SkiaRenderSurface.CreateOwned(session.Viewport.Metrics);
+            noOpFrame.Render(surface);
+            Assert.False(surface.IsFaulted);
+            Assert.Equal(LabelPathDiagnosticCollector.MaxActivePresentationScopes, collector.ActiveScopeCount);
+            Assert.Equal(
+                hostingEventCountBeforeNoOp,
+                collector.GetSnapshot()
+                    .SelectMany(static snapshot => snapshot.Events)
+                    .Count(@event => @event.HostingFrame == hostingFrame));
+            Assert.Empty(collector.GetExport().PresentationFrameBundles);
+        }
+        finally
+        {
+            foreach (var frame in frames)
+            {
+                frame.Dispose();
+            }
+
+            Assert.Equal(0, collector.ActiveScopeCount);
+            Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
     public void MapFrameDisposeReleasesEveryCapturedLeaseExactlyOnce()
     {
         var releases = 0;
@@ -446,6 +605,350 @@ public sealed class HeadlessRenderTests
     private sealed class Sink : IRuntimeDiagnosticSink
     {
         public void Report(RuntimeDiagnosticEvent @event) { }
+    }
+
+    [Fact]
+    public async Task S8c2_A9_PromotionOwnsOneSharedTokenAcrossConcurrentFrameAcquisition()
+    {
+        await using var fixture = await PermitGateFixture.CreateAsync(featureCount: 2);
+        fixture.Session.PromoteLinePhaseTokenForTesting(1);
+        using var first = await fixture.AcquireFrameAsync();
+        Assert.NotNull(first.HostingFrame);
+        var token = Assert.IsType<LinePhasePresentationToken>(
+            fixture.Session.CurrentLinePhaseTokenForTesting);
+        using var second = await fixture.AcquireFrameAsync();
+
+        Assert.Same(token, fixture.Session.CurrentLinePhaseTokenForTesting);
+        Assert.Equal(0, token.BuildPermitCount);
+        Assert.Equal(0, token.CommitClaimCount);
+    }
+
+    [Fact]
+    public async Task S8c2_A9_FailedBuildAttemptDoesNotAcquirePreparedLease()
+    {
+        await using var fixture = await PermitGateFixture.CreateAsync(featureCount: 1);
+        using var ready = await fixture.AcquireFrameAsync();
+        fixture.Session.PromoteLinePhaseTokenForTesting(2);
+        var token = Assert.IsType<LinePhasePresentationToken>(
+            fixture.Session.CurrentLinePhaseTokenForTesting);
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        while (token.TryAcquireBuildAttempt(out var owner, out _))
+        {
+            owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+        }
+
+        var before = fixture.Session.PreparedAcquireCountForTesting;
+        Assert.Null(fixture.Session.TryAcquireFrame());
+        Assert.Equal(before, fixture.Session.PreparedAcquireCountForTesting);
+
+        foreach (var owner in owners) owner.Dispose();
+    }
+
+    [Fact]
+    public async Task S8c2_A9_SixteenRetiringTokensSuppressSeventeenthAndDrainReadmitsExactlyOnce()
+    {
+        await using var fixture = await PermitGateFixture.CreateAsync(featureCount: 1);
+        using var ready = await fixture.AcquireFrameAsync();
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        Action? queued = null;
+        fixture.Session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            Assert.Null(queued);
+            queued = action;
+            return true;
+        };
+        var invalidated = 0;
+        fixture.Session.FrameInvalidated += (_, _) => Interlocked.Increment(ref invalidated);
+
+        for (var revision = 100L; revision < 116L; revision++)
+        {
+            fixture.Session.PromoteLinePhaseTokenForTesting(revision);
+            var token = Assert.IsType<LinePhasePresentationToken>(
+                fixture.Session.CurrentLinePhaseTokenForTesting);
+            Assert.True(token.TryAcquireBuildAttempt(out var owner, out _));
+            owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+        }
+
+        fixture.Session.PromoteLinePhaseTokenForTesting(116);
+        Assert.Null(fixture.Session.CurrentLinePhaseTokenForTesting);
+        Assert.Equal(16, fixture.Session.RetainedLinePhaseTokenCountForTesting);
+        Assert.Equal(116, fixture.Session.SuppressedLinePhasePromotionRevisionForTesting);
+
+        owners[0].Dispose();
+        await WaitUntilAsync(() => queued is not null);
+        Assert.True(fixture.Session.LinePhaseReadmissionScheduledForTesting);
+        queued!();
+        await WaitUntilAsync(() => fixture.Session.CurrentLinePhaseTokenForTesting is not null);
+        Assert.Equal(0, fixture.Session.SuppressedLinePhasePromotionRevisionForTesting);
+        Assert.Equal(1, Volatile.Read(ref invalidated));
+        Assert.Equal(0UL, fixture.Session.ActiveLinePhaseReadmissionTicketForTesting);
+        Assert.False(fixture.Session.LinePhaseReadmissionScheduledForTesting);
+
+        foreach (var owner in owners.Skip(1)) owner.Dispose();
+    }
+
+    [Fact]
+    public async Task S8c2_A9_ReadmissionQueueRejectionCleansTicketAndAdmitsSynchronously()
+    {
+        await using var fixture = await PermitGateFixture.CreateAsync(featureCount: 1);
+        using var ready = await fixture.AcquireFrameAsync();
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        fixture.Session.LinePhaseReadmissionQueueForTesting = _ => false;
+        for (var revision = 200L; revision < 216L; revision++)
+        {
+            fixture.Session.PromoteLinePhaseTokenForTesting(revision);
+            var token = Assert.IsType<LinePhasePresentationToken>(fixture.Session.CurrentLinePhaseTokenForTesting);
+            Assert.True(token.TryAcquireBuildAttempt(out var owner, out _));
+            owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+        }
+
+        fixture.Session.PromoteLinePhaseTokenForTesting(216);
+        owners[0].Dispose();
+        await WaitUntilAsync(() => fixture.Session.CurrentLinePhaseTokenForTesting is not null);
+        Assert.False(fixture.Session.LinePhaseReadmissionScheduledForTesting);
+        Assert.Equal(0UL, fixture.Session.ActiveLinePhaseReadmissionTicketForTesting);
+        foreach (var owner in owners.Skip(1)) owner.Dispose();
+    }
+
+    [Fact]
+    public async Task S8c2_A9_ReadmissionQueueThrowAfterRetainCleansTicketAndOldActionIsNoOp()
+    {
+        await using var fixture = await PermitGateFixture.CreateAsync(featureCount: 1);
+        using var ready = await fixture.AcquireFrameAsync();
+        Action? oldAction = null;
+        fixture.Session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            oldAction = action;
+            throw new InvalidOperationException("queue failed after retaining action");
+        };
+        var notifications = 0;
+        fixture.Session.FrameInvalidated += (_, _) => throw new InvalidOperationException("handler");
+        fixture.Session.FrameInvalidated += (_, _) => throw new OperationCanceledException("handler");
+        fixture.Session.FrameInvalidated += (_, _) => Interlocked.Increment(ref notifications);
+        var owners = FillRetainedLinePhaseCapacity(fixture, 220);
+
+        owners[0].Dispose();
+        await WaitUntilAsync(() => fixture.Session.CurrentLinePhaseTokenForTesting is not null);
+        Assert.NotNull(oldAction);
+        Assert.Equal(1, Volatile.Read(ref notifications));
+        Assert.False(fixture.Session.LinePhaseReadmissionScheduledForTesting);
+        Assert.Equal(0UL, fixture.Session.ActiveLinePhaseReadmissionTicketForTesting);
+
+        oldAction!();
+        Assert.Equal(1, Volatile.Read(ref notifications));
+        Assert.NotNull(fixture.Session.CurrentLinePhaseTokenForTesting);
+        foreach (var owner in owners.Skip(1)) owner.Dispose();
+    }
+
+    [Fact]
+    public async Task S8c2_A9_NewReadmissionTicketWinsWhenRetainedOldAndNewActionsRunInReverse()
+    {
+        await using var fixture = await PermitGateFixture.CreateAsync(featureCount: 1);
+        using var ready = await fixture.AcquireFrameAsync();
+        Action? oldAction = null;
+        Action? newAction = null;
+        var queueCalls = 0;
+        fixture.Session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            if (Interlocked.Increment(ref queueCalls) == 1)
+            {
+                oldAction = action;
+                throw new InvalidOperationException("retained old action");
+            }
+
+            newAction = action;
+            return true;
+        };
+        var notifications = 0;
+        fixture.Session.FrameInvalidated += (_, _) => Interlocked.Increment(ref notifications);
+        var owners = FillRetainedLinePhaseCapacity(fixture, 240);
+
+        owners[0].Dispose();
+        await WaitUntilAsync(() => fixture.Session.CurrentLinePhaseTokenForTesting is not null);
+        var admitted = Assert.IsType<LinePhasePresentationToken>(
+            fixture.Session.CurrentLinePhaseTokenForTesting);
+        Assert.True(admitted.TryAcquireBuildAttempt(out var admittedOwner, out _));
+        fixture.Session.PromoteLinePhaseTokenForTesting(257);
+        Assert.Null(fixture.Session.CurrentLinePhaseTokenForTesting);
+
+        owners[1].Dispose();
+        await WaitUntilAsync(() => newAction is not null);
+        newAction!();
+        oldAction!();
+        await WaitUntilAsync(() => fixture.Session.CurrentLinePhaseTokenForTesting is not null);
+        Assert.Equal(2, Volatile.Read(ref notifications));
+        Assert.False(fixture.Session.LinePhaseReadmissionScheduledForTesting);
+        Assert.Equal(0UL, fixture.Session.ActiveLinePhaseReadmissionTicketForTesting);
+
+        admittedOwner!.Dispose();
+        foreach (var owner in owners.Skip(2)) owner.Dispose();
+    }
+
+    [Fact]
+    public async Task S8c2_A9_DisposeBeforeQueuedReadmissionMakesWorkerNoOp()
+    {
+        var fixture = await PermitGateFixture.CreateAsync(featureCount: 1);
+        using var ready = await fixture.AcquireFrameAsync();
+        Action? queued = null;
+        fixture.Session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            queued = action;
+            return true;
+        };
+        var notifications = 0;
+        fixture.Session.FrameInvalidated += (_, _) => Interlocked.Increment(ref notifications);
+        var owners = FillRetainedLinePhaseCapacity(fixture, 270);
+        owners[0].Dispose();
+        await WaitUntilAsync(() => queued is not null);
+
+        var disposeTask = fixture.DisposeAsync().AsTask();
+        queued!();
+        Assert.Equal(0, Volatile.Read(ref notifications));
+        Assert.False(fixture.Session.LinePhaseReadmissionScheduledForTesting);
+        Assert.Equal(0UL, fixture.Session.ActiveLinePhaseReadmissionTicketForTesting);
+        foreach (var owner in owners.Skip(1)) owner.Dispose();
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task S8c2_A9_MaxReadmissionTicketDoesNotWrapAndExhaustedDrainAdmitsOnce()
+    {
+        await using var fixture = await PermitGateFixture.CreateAsync(featureCount: 1);
+        using var ready = await fixture.AcquireFrameAsync();
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        Action? queued = null;
+        fixture.Session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            Assert.Null(queued);
+            queued = action;
+            return true;
+        };
+        var invalidated = 0;
+        fixture.Session.FrameInvalidated += (_, _) => Interlocked.Increment(ref invalidated);
+        fixture.Session.FrameInvalidated += (_, _) =>
+        {
+            _ = fixture.Session.CurrentLinePhaseTokenForTesting;
+            throw new OperationCanceledException("callback fault must be contained");
+        };
+
+        for (var revision = 300L; revision < 316L; revision++)
+        {
+            fixture.Session.PromoteLinePhaseTokenForTesting(revision);
+            var token = Assert.IsType<LinePhasePresentationToken>(fixture.Session.CurrentLinePhaseTokenForTesting);
+            Assert.True(token.TryAcquireBuildAttempt(out var owner, out _));
+            owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+        }
+
+        fixture.Session.PromoteLinePhaseTokenForTesting(316);
+        fixture.Session.SetLinePhaseReadmissionTicketCounterForTesting(ulong.MaxValue - 1);
+        owners[0].Dispose();
+        await WaitUntilAsync(() => queued is not null);
+        Assert.Equal(ulong.MaxValue, fixture.Session.LinePhaseReadmissionTicketCounterForTesting);
+        Assert.Equal(ulong.MaxValue, fixture.Session.ActiveLinePhaseReadmissionTicketForTesting);
+        queued!();
+        await WaitUntilAsync(() => fixture.Session.CurrentLinePhaseTokenForTesting is not null);
+        Assert.Equal(1, Volatile.Read(ref invalidated));
+        Assert.Equal(ulong.MaxValue, fixture.Session.LinePhaseReadmissionTicketCounterForTesting);
+        Assert.Equal(0UL, fixture.Session.ActiveLinePhaseReadmissionTicketForTesting);
+
+        var admitted = Assert.IsType<LinePhasePresentationToken>(fixture.Session.CurrentLinePhaseTokenForTesting);
+        Assert.True(admitted.TryAcquireBuildAttempt(out var currentOwner, out _));
+        fixture.Session.PromoteLinePhaseTokenForTesting(317);
+        Assert.Null(fixture.Session.CurrentLinePhaseTokenForTesting);
+        using var readmissionEntered = new ManualResetEventSlim();
+        using var releaseReadmission = new ManualResetEventSlim();
+        fixture.Session.BeforeLinePhaseReadmissionForTesting = () =>
+        {
+            readmissionEntered.Set();
+            releaseReadmission.Wait(TimeSpan.FromSeconds(5));
+        };
+        owners[1].Dispose();
+        Assert.True(readmissionEntered.Wait(TimeSpan.FromSeconds(5)));
+        using var tryAcquireWinner = fixture.Session.TryAcquireFrame();
+        Assert.NotNull(tryAcquireWinner);
+        Assert.Equal(1, Volatile.Read(ref invalidated));
+        releaseReadmission.Set();
+        await WaitUntilAsync(() => fixture.Session.CurrentLinePhaseTokenForTesting is not null);
+        await Task.Delay(25);
+        Assert.Equal(1, Volatile.Read(ref invalidated));
+        fixture.Session.BeforeLinePhaseReadmissionForTesting = null;
+        Assert.Equal(ulong.MaxValue, fixture.Session.LinePhaseReadmissionTicketCounterForTesting);
+        Assert.False(fixture.Session.LinePhaseReadmissionScheduledForTesting);
+        Assert.Equal(0UL, fixture.Session.ActiveLinePhaseReadmissionTicketForTesting);
+
+        currentOwner!.Dispose();
+        foreach (var owner in owners.Skip(2)) owner.Dispose();
+    }
+
+    [Fact]
+    public async Task S8c2_A6_AllNoDataPromotionCommitsEmptyPhaseWithoutFrameOrPermitLeak()
+    {
+        const string json =
+            "{\"version\":8,\"glyphs\":\"glyph-root\",\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"labels\",\"type\":\"symbol\",\"source\":\"source\",\"source-layer\":\"labels\",\"layout\":{\"symbol-placement\":\"line\",\"symbol-spacing\":250,\"text-field\":\"A\",\"text-font\":[\"A\"],\"text-size\":12}}]}";
+        var context = StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("no-data-phase"));
+        await using var session = new MapSession(Viewport());
+        var bridge = (IMapSessionDiagnosticsBridge)session;
+        bridge.SetRuntimeFactory((runtimeBinding, invalidate) =>
+            new SymbolPreparationRuntime(
+                runtimeBinding.Context,
+                runtimeBinding.AssetResolver,
+                GlyphBitmapLayout.Create(0, 0),
+                invalidate));
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));
+        session.SetSource(new NoDataSource());
+        session.Start();
+        var runtime = Assert.IsType<SymbolPreparationRuntime>(bridge.RuntimeObject);
+
+        await WaitUntilAsync(() =>
+            bridge.PresentationSnapshot.TargetPlacements.Count > 0
+            && bridge.PresentationSnapshot.DrawablePlacements.Count == 0);
+        await WaitUntilAsync(() =>
+            session.CurrentLinePhaseTokenForTesting is not null
+            || session.RetainedLinePhaseTokenCountForTesting > 0);
+        Assert.Equal(0, session.RetainedLinePhaseTokenCountForTesting);
+        Assert.NotNull(session.CurrentLinePhaseTokenForTesting);
+        await WaitUntilAsync(() =>
+            Assert.IsType<SymbolPreparationRuntime>(bridge.RuntimeObject)
+                .LineRepeatPhaseRegistry.CommitEpoch == 1);
+        runtime = Assert.IsType<SymbolPreparationRuntime>(bridge.RuntimeObject);
+
+        Assert.Null(session.TryAcquireFrame());
+        await WaitUntilAsync(() => runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount == 0);
+        Assert.Equal(0, runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount);
+        Assert.Equal(1, runtime.LineRepeatPhaseRegistry.InactiveReplayCount);
+        Assert.NotNull(session.CurrentLinePhaseTokenForTesting);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        for (var attempt = 0; attempt < 500; attempt++)
+        {
+            if (condition()) return;
+            await Task.Delay(10);
+        }
+
+        throw new TimeoutException("The expected line-phase state was not reached.");
+    }
+
+    private static List<LinePhaseBuildPermitOwner> FillRetainedLinePhaseCapacity(
+        PermitGateFixture fixture,
+        long firstRevision)
+    {
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        for (var offset = 0; offset < 16; offset++)
+        {
+            fixture.Session.PromoteLinePhaseTokenForTesting(firstRevision + offset);
+            var token = Assert.IsType<LinePhasePresentationToken>(
+                fixture.Session.CurrentLinePhaseTokenForTesting);
+            Assert.True(token.TryAcquireBuildAttempt(out var owner, out _));
+            owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+        }
+
+        fixture.Session.PromoteLinePhaseTokenForTesting(firstRevision + 16);
+        Assert.Null(fixture.Session.CurrentLinePhaseTokenForTesting);
+        return owners;
     }
 
     private sealed class PermitGateFixture : IAsyncDisposable
@@ -675,6 +1178,15 @@ public sealed class HeadlessRenderTests
 
             output.Add((byte)value);
         }
+    }
+
+    private sealed class NoDataSource : IMvtTileSource
+    {
+        public MvtTileSourceDescriptor Descriptor { get; } =
+            new("source", new TilePyramidSpec(0, 4, wrapX: true));
+
+        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) =>
+            new(MvtFetchResult.FromNoData(tile, NoDataReason.Empty));
     }
 
     private sealed class GateCounters

@@ -18,6 +18,8 @@ internal enum FrameCapability
     LineIconGroupDeferred = 3,
     /// <summary>A line geometry was evaluated with a non-line frame placement.</summary>
     LinePlacementMismatch = 4,
+    /// <summary>A line label uses the S8c frame-local repeated subset.</summary>
+    RepeatedPerPartSubset = 5,
 }
 
 internal enum PointLabelOrderMode
@@ -48,10 +50,13 @@ internal sealed class VisiblePreparedSymbolTile
 /// <summary>Immutable result of one point-label frame preparation.</summary>
 internal sealed class PointLabelFrameResult
 {
+    private LineRepeatPhaseFramePermit? _lineRepeatPhasePermit;
+
     internal PointLabelFrameResult(
         IReadOnlyList<PointTextCandidate> candidates,
         int retryAttempts,
-        IReadOnlyList<PointIconCandidate>? iconCandidates = null)
+        IReadOnlyList<PointIconCandidate>? iconCandidates = null,
+        LineRepeatPhaseFramePermit? lineRepeatPhasePermit = null)
     {
         ArgumentNullException.ThrowIfNull(candidates);
         if (retryAttempts < 0) throw new ArgumentOutOfRangeException(nameof(retryAttempts));
@@ -70,6 +75,7 @@ internal sealed class PointLabelFrameResult
 
         IconCandidates = Array.AsReadOnly(iconSnapshot);
         RetryAttempts = retryAttempts;
+        _lineRepeatPhasePermit = lineRepeatPhasePermit;
     }
 
     internal IReadOnlyList<PointTextCandidate> Candidates { get; }
@@ -79,6 +85,10 @@ internal sealed class PointLabelFrameResult
             .Concat(IconCandidates.Select(static candidate => candidate.FrameCandidate))
             .ToArray();
     internal int RetryAttempts { get; }
+    internal LineRepeatPhaseFramePermit? DetachLineRepeatPhasePermit() =>
+        Interlocked.Exchange(ref _lineRepeatPhasePermit, null);
+    internal void ReleaseLineRepeatPhasePermit() =>
+        Interlocked.Exchange(ref _lineRepeatPhasePermit, null)?.Dispose();
 }
 
 /// <summary>Text candidate and its immutable backend-neutral layout payload.</summary>
@@ -161,10 +171,19 @@ internal sealed class PointTextLayout
         double? viewportYDrawOrder,
         IReadOnlyList<double>? lineWidths = null,
         double lineAdvance = 0.0,
-        CollisionBounds? unrotatedBounds = null)
+        CollisionBounds? unrotatedBounds = null,
+        int repeatOrdinal = 0,
+        object? sharedShapeTemplate = null)
     {
         LabelIdentity = labelIdentity;
         Placement = placement;
+        if (repeatOrdinal < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(repeatOrdinal));
+        }
+
+        RepeatOrdinal = repeatOrdinal;
+        SharedShapeTemplate = sharedShapeTemplate;
         GroupId = string.IsNullOrWhiteSpace(groupId)
             ? throw new ArgumentException("GroupId must not be empty.", nameof(groupId))
             : groupId;
@@ -217,6 +236,10 @@ internal sealed class PointTextLayout
     internal IReadOnlyList<double> LineWidths { get; }
     internal double LineAdvance { get; }
     internal CollisionBounds? UnrotatedBounds { get; }
+    /// <summary>Frame-local repeated-line ordinal; zero is the S8b center.</summary>
+    internal int RepeatOrdinal { get; }
+    /// <summary>Shared immutable line shaping template for repeated instances.</summary>
+    internal object? SharedShapeTemplate { get; }
 
     internal PointTextLayout WithOrder(PointLabelOrderMode orderMode, double? viewportYDrawOrder) => new(
         LabelIdentity,
@@ -236,7 +259,31 @@ internal sealed class PointTextLayout
         viewportYDrawOrder,
         LineWidths,
         LineAdvance,
-        UnrotatedBounds);
+        UnrotatedBounds,
+        RepeatOrdinal,
+        SharedShapeTemplate);
+
+    internal PointTextLayout WithGroupId(string groupId) => new(
+        LabelIdentity,
+        Placement,
+        groupId,
+        Text,
+        FontStack,
+        Glyphs,
+        TextSizeLogical,
+        RotationDegreesScreen,
+        Color,
+        HaloColor,
+        Opacity,
+        HaloWidth,
+        HaloBlur,
+        OrderMode,
+        ViewportYDrawOrder,
+        LineWidths,
+        LineAdvance,
+        UnrotatedBounds,
+        RepeatOrdinal,
+        SharedShapeTemplate);
 
     private static IReadOnlyList<T> Snapshot<T>(IReadOnlyList<T> values)
     {
@@ -287,8 +334,18 @@ internal sealed class PointLabelCandidatePlannerTestHooks
     internal Action? BeforeRetry { get; init; }
     internal Action<PreparedSymbolTileData>? BeforePreparedCandidateCommit { get; init; }
     internal Action<PreparedLabelData>? BeforeCandidateCommit { get; init; }
+    internal Action? BeforeLineRepeatShapeTemplate { get; init; }
+    internal Action? BeforeLineRepeatCandidateCommit { get; init; }
+    internal Action? BeforeLineRepeatCapacityDiagnostic { get; init; }
+    internal Action? BeforeLineRepeatFailureDiagnostic { get; init; }
     internal Action<PreparedDeferredSymbolData>? DeferredPlacementEvaluated { get; init; }
     internal Action<PreparedDeferredSymbolData, bool>? DeferredBranchEvaluated { get; init; }
+    internal Action? BeforeLineRepeatCommit { get; init; }
+    internal Action<int>? BeforeLineRepeatResolveAttempt { get; init; }
+    internal Action<int, IReadOnlyList<LineRepeatPhaseDescriptor>, ulong>? LineRepeatAttemptSnapshotBuilt { get; init; }
+    internal Action<int>? BeforeLineRepeatAttemptSnapshot { get; init; }
+    internal LineRepeatPlannerOptions? LineRepeatOptions { get; init; }
+    internal double? LineRepeatSpacingOverride { get; init; }
 }
 
 /// <summary>Builds backend-neutral point text candidates from ready glyphs.</summary>
@@ -297,15 +354,19 @@ internal sealed class PointLabelCandidatePlanner
     private readonly SymbolPreparationRuntime _runtime;
     private readonly PointLabelCandidatePlannerTestHooks? _testHooks;
     private readonly object _capacityDiagnosticGate = new();
-    // A capacity exclusion belongs to the prepared label lifecycle, not to a
-    // planner-global FIFO.  A global bounded FIFO can evict an old label after
-    // 256 other labels and then re-add it on the next frame, producing an
-    // unbounded stream of duplicate diagnostics.  ConditionalWeakTable keeps
-    // one marker per live label without retaining disposed/replaced prepared
-    // snapshots; the marker disappears with the label (and is explicitly
-    // removed when a prepared owner is observed disposed).
+    // Capacity/failure exclusions belong to the prepared label and active
+    // presentation lifecycles, never to a planner-global FIFO.  A weak frame
+    // lease is supplied by LabelPathDiagnosticCollector.BeginPresentation and
+    // is retired by Complete/Dispose; ConditionalWeakTable therefore retains
+    // only live label/lease pairs and permits a later presentation to reuse the
+    // same HostingFrameId without inheriting stale state.
     private readonly ConditionalWeakTable<PreparedLabelData, CapacityDiagnosticMarker>
         _capacityDiagnosticMarkers = new();
+    private readonly LineRepeatPlannerOptions _lineRepeatOptions;
+    private readonly ConditionalWeakTable<PreparedLabelData, LineRepeatCapacityMarker>
+        _lineRepeatCapacityMarkers = new();
+    private readonly ConditionalWeakTable<PreparedLabelData, LineRepeatFailureMarker>
+        _lineRepeatFailureMarkers = new();
 
     internal PointLabelCandidatePlanner(
         SymbolPreparationRuntime runtime,
@@ -313,6 +374,7 @@ internal sealed class PointLabelCandidatePlanner
     {
         _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
         _testHooks = testHooks;
+        _lineRepeatOptions = testHooks?.LineRepeatOptions ?? LineRepeatPlannerOptions.Default;
     }
 
     internal SymbolPreparationRuntime Runtime => _runtime;
@@ -331,6 +393,28 @@ internal sealed class PointLabelCandidatePlanner
         TilePlacement Placement);
 
     private sealed class CapacityDiagnosticMarker
+    {
+    }
+
+    private sealed class LineRepeatCapacityMarker
+    {
+        private readonly ConditionalWeakTable<LabelPathPresentationLease, FrameMarker> _frames = new();
+
+        internal bool TryMark(LabelPathPresentationLease lease)
+        {
+            if (_frames.TryGetValue(lease, out _)) return false;
+            _frames.Add(lease, new FrameMarker());
+            return true;
+        }
+    }
+
+    private sealed class LineRepeatFailureMarker
+    {
+        internal ConditionalWeakTable<LabelPathPresentationLease, FrameMarker> EvaluationFailureFrames { get; } = new();
+        internal ConditionalWeakTable<LabelPathPresentationLease, FrameMarker> LinePathTooShortFrames { get; } = new();
+    }
+
+    private sealed class FrameMarker
     {
     }
 
@@ -417,7 +501,7 @@ internal sealed class PointLabelCandidatePlanner
         using (permit)
         using (_runtime.EnterFrameBuildPermit(permit))
         {
-            return PrepareFrameCoreUnscoped(visible, viewport, permit, maxRetryAttempts, null);
+            return PrepareFrameCoreUnscoped(visible, viewport, permit, maxRetryAttempts, null, null);
         }
     }
 
@@ -435,7 +519,31 @@ internal sealed class PointLabelCandidatePlanner
         using (permit)
         using (_runtime.EnterFrameBuildPermit(permit))
         {
-            return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts, hostingFrame);
+            return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts, hostingFrame, null);
+        }
+    }
+
+    internal PointLabelFrameResult PrepareFrame(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible,
+        ViewportSnapshot viewport,
+        LabelPathPresentationLease? presentationLease,
+        int maxRetryAttempts = 32)
+    {
+        if (!_runtime.TryAcquireFrameBuildPermit(out var permit) || permit is null)
+        {
+            throw new ObjectDisposedException(nameof(SymbolPreparationRuntime));
+        }
+
+        using (permit)
+        using (_runtime.EnterFrameBuildPermit(permit))
+        {
+            return PrepareFrameCore(
+                visible,
+                viewport,
+                permit,
+                maxRetryAttempts,
+                presentationLease?.Identity,
+                presentationLease);
         }
     }
 
@@ -452,7 +560,7 @@ internal sealed class PointLabelCandidatePlanner
         }
 
         using var scope = _runtime.EnterFrameBuildPermit(permit);
-        return PrepareFrameCoreUnscoped(visible, viewport, permit, maxRetryAttempts, null);
+        return PrepareFrameCoreUnscoped(visible, viewport, permit, maxRetryAttempts, null, null);
     }
 
     internal PointLabelFrameResult PrepareFrame(
@@ -469,7 +577,30 @@ internal sealed class PointLabelCandidatePlanner
         }
 
         using var scope = _runtime.EnterFrameBuildPermit(permit);
-        return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts, hostingFrame);
+        return PrepareFrameCore(visible, viewport, permit, maxRetryAttempts, hostingFrame, null);
+    }
+
+    internal PointLabelFrameResult PrepareFrame(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible,
+        ViewportSnapshot viewport,
+        LabelPathPresentationLease? presentationLease,
+        FrameBuildPermit permit,
+        int maxRetryAttempts = 32)
+    {
+        ArgumentNullException.ThrowIfNull(permit);
+        if (!_runtime.ValidateFrameBuildPermit(permit))
+        {
+            throw new ObjectDisposedException(nameof(FrameBuildPermit));
+        }
+
+        using var scope = _runtime.EnterFrameBuildPermit(permit);
+        return PrepareFrameCore(
+            visible,
+            viewport,
+            permit,
+            maxRetryAttempts,
+            presentationLease?.Identity,
+            presentationLease);
     }
 
     private PointLabelFrameResult PrepareFrameCore(
@@ -477,13 +608,20 @@ internal sealed class PointLabelCandidatePlanner
         ViewportSnapshot viewport,
         FrameBuildPermit? permit,
         int maxRetryAttempts,
-        HostingFrameId? hostingFrame)
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease)
     {
         // The presentation lifetime is admitted by MapSession and transferred
         // to MapFrame.  The planner is record-only: it must never create or
         // terminate a standalone scope because that would split D5b-D8 from
         // the real frame and let cap/no-op frames escape their bound.
-        return PrepareFrameCoreUnscoped(visible, viewport, permit, maxRetryAttempts, hostingFrame);
+        return PrepareFrameCoreUnscoped(
+            visible,
+            viewport,
+            permit,
+            maxRetryAttempts,
+            hostingFrame,
+            presentationLease);
     }
 
     private PointLabelFrameResult PrepareFrameCoreUnscoped(
@@ -491,7 +629,8 @@ internal sealed class PointLabelCandidatePlanner
         ViewportSnapshot viewport,
         FrameBuildPermit? permit,
         int maxRetryAttempts,
-        HostingFrameId? hostingFrame)
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease)
     {
         ArgumentNullException.ThrowIfNull(visible);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -555,7 +694,8 @@ internal sealed class PointLabelCandidatePlanner
                 {
                     if (hostingFrame is { } excludedFrame)
                     {
-                        _runtime.LabelPathCollector?.RecordFrame(
+                        RecordFrame(
+                            presentationLease,
                             excludedFrame,
                             LabelDiagnosticOutcome.Terminal,
                             LabelDiagnosticReason.ExpectedZoomExclusion,
@@ -597,13 +737,17 @@ internal sealed class PointLabelCandidatePlanner
                                 label,
                                 item.Placement,
                                 projector,
+                                _testHooks?.LineRepeatSpacingOverride ?? frameStyle!.Spacing,
                                 hostingFrame,
-                                item.Origin);
+                                presentationLease,
+                                item.Origin,
+                                _lineRepeatOptions);
                             if (lineSelection is not null
                                 && label.Text.CodePoints.Contains(0x000A))
                             {
                                 RecordLineFrameDiagnostic(
                                     hostingFrame,
+                                    presentationLease,
                                     LabelDiagnosticReason.MultilineLineText,
                                     label,
                                     item.Placement,
@@ -623,6 +767,7 @@ internal sealed class PointLabelCandidatePlanner
                             {
                                 RecordLineFrameDiagnostic(
                                     mismatchFrame,
+                                    presentationLease,
                                     LabelDiagnosticReason.LinePlacementMismatch,
                                     label,
                                     item.Placement,
@@ -653,7 +798,8 @@ internal sealed class PointLabelCandidatePlanner
                     frameIconIntents.TryAdd(label, intent);
                     if (hostingFrame is { } intentFrame)
                     {
-                        _runtime.LabelPathCollector?.RecordFrame(
+                        RecordFrame(
+                            presentationLease,
                             intentFrame,
                             LabelDiagnosticOutcome.Reached,
                             label.Icon.IsDeferredCamera
@@ -684,6 +830,8 @@ internal sealed class PointLabelCandidatePlanner
         var iconCandidates = new List<PointIconCandidate>();
         var candidateOwners = new List<PreparedSymbolTileData>();
         var iconCandidateOwners = new List<PreparedSymbolTileData>();
+        var lineBatches = new List<LineRepeatCandidateBatch>();
+        var linePhaseInputSettled = true;
 
         var frameIconIdentities = frameIconIntents.Values
             .Select(static intent => intent.Label.Identity)
@@ -757,31 +905,75 @@ internal sealed class PointLabelCandidatePlanner
                     ForgetCapacityDiagnostics(item.Prepared);
                     break;
                 }
+                var candidateLineSelection = lineSelections.TryGetValue(
+                        new TextBundleKey(item.Prepared, label, item.Placement),
+                        out var selectedLineSelection)
+                    ? selectedLineSelection
+                    : null;
+                var textAdmission = textWorkingSet.Admissions.TryGetValue(
+                        new TextBundleKey(item.Prepared, label, item.Placement),
+                        out var selectedTextAdmission)
+                    ? selectedTextAdmission
+                    : TextWorkingSetAdmission.NotApplicable;
+
+                // Eligible line labels use one shared shape template and a
+                // frame-capped set of repeat seeds.  The batches are merged
+                // after all labels are visited so frame admission can use the
+                // required label-level round-robin order.
+                if (label.Geometry.IsLine && candidateLineSelection is { } repeatSelection)
+                {
+                    var repeatBatch = BuildLineRepeatCandidateBatch(
+                        item.Prepared,
+                        label,
+                        item.Placement,
+                        viewport,
+                        projector,
+                        repeatSelection,
+                        textAdmission,
+                        item.Origin,
+                        hostingFrame,
+                        presentationLease,
+                        out var labelPrerequisitesSettled);
+                    linePhaseInputSettled &= labelPrerequisitesSettled;
+                    if (repeatBatch is not null)
+                    {
+                        repeatBatch.Rebuild = () =>
+                        {
+                            var rebuilt = RebuildLineRepeatCandidateBatch(
+                                repeatBatch,
+                                viewport,
+                                projector,
+                                textAdmission,
+                                hostingFrame,
+                                presentationLease,
+                                out var rebuiltSettled);
+                            return new LineRepeatCandidateBuildResult(rebuilt, rebuiltSettled);
+                        };
+                        lineBatches.Add(repeatBatch);
+                    }
+
+                    continue;
+                }
+
                 var candidate = BuildCandidate(
                     item.Prepared,
                     label,
                     item.Placement,
                     viewport,
                     projector,
-                    lineSelections.TryGetValue(
-                        new TextBundleKey(item.Prepared, label, item.Placement),
-                        out var candidateLineSelection)
-                        ? candidateLineSelection
-                        : null,
+                    candidateLineSelection,
                     spriteRatio,
                     frameIconIntents.TryGetValue(label, out var iconIntent) ? iconIntent : null,
-                    textWorkingSet.Admissions.TryGetValue(
-                        new TextBundleKey(item.Prepared, label, item.Placement),
-                        out var textAdmission)
-                        ? textAdmission
-                        : TextWorkingSetAdmission.NotApplicable,
+                    textAdmission,
                     item.Origin,
-                    hostingFrame);
+                    hostingFrame,
+                    presentationLease);
                 if (candidate is not null && hostingFrame is { } candidateFrame)
                 {
                     if (candidate.Text is not null)
                     {
-                        _runtime.LabelPathCollector?.RecordFrame(
+                        RecordFrame(
+                            presentationLease,
                             candidateFrame,
                             LabelDiagnosticOutcome.Reached,
                             LabelDiagnosticReason.CandidateBuilt,
@@ -797,7 +989,8 @@ internal sealed class PointLabelCandidatePlanner
 
                     if (candidate.Icon is not null)
                     {
-                        _runtime.LabelPathCollector?.RecordFrame(
+                        RecordFrame(
+                            presentationLease,
                             candidateFrame,
                             LabelDiagnosticOutcome.Reached,
                             LabelDiagnosticReason.CandidateBuilt,
@@ -843,6 +1036,15 @@ internal sealed class PointLabelCandidatePlanner
             }
         }
 
+        _testHooks?.BeforeLineRepeatCommit?.Invoke();
+        var lineRepeatPhasePermit = CommitLineRepeatBatches(
+            lineBatches,
+            candidates,
+            candidateOwners,
+            hostingFrame,
+            presentationLease,
+            linePhaseInputSettled);
+
         var ordered = candidates
             .Where((candidate, index) => !candidateOwners[index].IsDisposed)
             .OrderBy(static candidate => candidate.Candidate.StableGroupOrderKey)
@@ -859,7 +1061,8 @@ internal sealed class PointLabelCandidatePlanner
             .ToArray();
         if (hostingFrame is { } completedFrame)
         {
-            _runtime.LabelPathCollector?.RecordFrame(
+            RecordFrame(
+                presentationLease,
                 completedFrame,
                 LabelDiagnosticOutcome.Completed,
                 LabelDiagnosticReason.CommandBuilt,
@@ -867,7 +1070,11 @@ internal sealed class PointLabelCandidatePlanner
                 detail: "candidate frame complete");
         }
 
-        return new PointLabelFrameResult(ordered, retryAttempts, orderedIcons);
+        return new PointLabelFrameResult(
+            ordered,
+            retryAttempts,
+            orderedIcons,
+            lineRepeatPhasePermit);
     }
 
     private FrameIconIntent? ResolveFrameIconIntent(
@@ -916,8 +1123,11 @@ internal sealed class PointLabelCandidatePlanner
         PreparedLabelData label,
         TilePlacement placement,
         ScreenProjector projector,
+        double spacing,
         HostingFrameId? hostingFrame,
-        MapPresentationOrigin origin)
+        LabelPathPresentationLease? presentationLease,
+        MapPresentationOrigin origin,
+        LineRepeatPlannerOptions repeatOptions)
     {
         if (!label.Geometry.IsLine) return null;
 
@@ -929,6 +1139,7 @@ internal sealed class PointLabelCandidatePlanner
             {
                 RecordLineFrameDiagnostic(
                     hostingFrame,
+                    presentationLease,
                     LabelDiagnosticReason.DegenerateLinePath,
                     label,
                     placement,
@@ -937,33 +1148,46 @@ internal sealed class PointLabelCandidatePlanner
                 return null;
             }
 
-            var selected = path.Parts
-                .OrderByDescending(static part => part.TotalLengthLogical)
-                .ThenBy(static part => part.SourcePartOrdinal)
-                .First();
-            if (!double.IsFinite(selected.TotalLengthLogical) || selected.TotalLengthLogical <= 0.0)
+            var repeatPlan = LineRepeatPlanner.Build(path, spacing, repeatOptions);
+            if (repeatPlan.InvalidSpacing)
             {
                 RecordLineFrameDiagnostic(
                     hostingFrame,
+                    presentationLease,
+                    LabelDiagnosticReason.EvaluationFailure,
+                    label,
+                    placement,
+                    origin,
+                    "symbol-spacing must be finite and at least 1 logical pixel");
+                return null;
+            }
+
+            if (repeatPlan.Instances.Count == 0)
+            {
+                RecordLineFrameDiagnostic(
+                    hostingFrame,
+                    presentationLease,
                     LabelDiagnosticReason.DegenerateLinePath,
                     label,
                     placement,
                     origin,
-                    "line path length is not positive");
+                    "line repeat lattice has no valid instances");
                 return null;
             }
 
-            var sample = selected.Sample(selected.TotalLengthLogical / 2.0);
+            var primary = repeatPlan.Instances[0];
             return new LineFrameSelection(
-                sample.Position,
-                sample.TangentDegreesScreen,
-                selected.TotalLengthLogical,
-                selected.SourcePartOrdinal);
+                primary.ScreenAnchor,
+                primary.TangentDegreesScreen,
+                repeatPlan.Parts.First(part => part.SourcePartOrdinal == primary.SourcePartOrdinal).TotalLengthLogical,
+                primary.SourcePartOrdinal,
+                repeatPlan);
         }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or OverflowException)
         {
             RecordLineFrameDiagnostic(
                 hostingFrame,
+                presentationLease,
                 LabelDiagnosticReason.DegenerateLinePath,
                 label,
                 placement,
@@ -973,21 +1197,1177 @@ internal sealed class PointLabelCandidatePlanner
         }
     }
 
+    private LineRepeatCandidateBatch? BuildLineRepeatCandidateBatch(
+        PreparedSymbolTileData prepared,
+        PreparedLabelData label,
+        TilePlacement placement,
+        ViewportSnapshot viewport,
+        ScreenProjector projector,
+        LineFrameSelection lineSelection,
+        TextWorkingSetAdmission textAdmission,
+        MapPresentationOrigin origin,
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease,
+        out bool prerequisitesSettled)
+    {
+        prerequisitesSettled = true;
+        var text = label.Text;
+        if (text is null || text.ResolvedText.Length == 0)
+        {
+            return null;
+        }
+
+        if (textAdmission == TextWorkingSetAdmission.CapacityExcluded)
+        {
+            if (hostingFrame is { } capacityFrame)
+            {
+                RecordTextCapacityExclusion(
+                    label,
+                    placement,
+                    origin,
+                    capacityFrame,
+                    presentationLease);
+            }
+
+            return null;
+        }
+
+        if (textAdmission != TextWorkingSetAdmission.Selected)
+        {
+            return null;
+        }
+
+        var symbol = label.Layer.Symbol;
+        if (symbol is null
+            || !TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)
+            || style.Placement != SymbolPlacement.Line)
+        {
+            return null;
+        }
+
+        InvokeRepeatTestHook(_testHooks?.BeforeLineRepeatShapeTemplate);
+        if (prepared.IsDisposed)
+        {
+            ForgetCapacityDiagnostics(prepared);
+            return null;
+        }
+
+        if (!TryBuildLineTextShapeTemplate(
+                prepared,
+                label,
+                style,
+                out var shape,
+                out var prerequisiteSnapshotDigest,
+                out var missingCodePoint,
+                out var lineFailureReason))
+        {
+            if (missingCodePoint is { } unresolvedCodePoint && lineFailureReason is null)
+            {
+                var range = GlyphAssetManager.GenerateRange(unresolvedCodePoint);
+                var request = text.GlyphRequests.FirstOrDefault(candidate =>
+                    string.Equals(candidate.Range, range, StringComparison.Ordinal));
+                prerequisitesSettled = request is not null
+                    && _runtime.TryGetGlyphFailure(request, out _);
+            }
+
+            if (lineFailureReason is { } failureReason)
+            {
+                RecordLineFrameDiagnostic(
+                    hostingFrame,
+                    presentationLease,
+                    failureReason,
+                    label,
+                    placement,
+                    origin,
+                    failureReason == LabelDiagnosticReason.MultilineLineText
+                        ? "multiline line text is outside the straight subset"
+                        : "line text shaping failed");
+            }
+            else if (hostingFrame is { } missingFrame && missingCodePoint is { } codePoint)
+            {
+                RecordFrame(
+                    presentationLease,
+                    missingFrame,
+                    LabelDiagnosticOutcome.Terminal,
+                    LabelDiagnosticReason.MissingGlyph,
+                    label: new LabelTraceId(label.Identity, placement, origin, LabelRole.Text),
+                    detail: "line repeat text glyph is not ready",
+                    assetRequest: FormatGlyphRequest(text, codePoint),
+                    missingCodePoint: codePoint);
+            }
+
+            return null;
+        }
+
+        var (primarySortKey, _, _) = ResolveOrder(style, lineSelection.ScreenAnchor.Y);
+        var partLengths = lineSelection.RepeatPlan.Parts.ToDictionary(
+            static part => part.SourcePartOrdinal,
+            static part => part.TotalLengthLogical);
+        var batch = new LineRepeatCandidateBatch(
+            prepared,
+            label,
+            placement,
+            origin,
+            new StableGroupOrderKey(
+                label.Identity.SourceId,
+                label.Identity.StyleLayerId,
+                placement,
+                label.Identity.FeatureStableOrdinal,
+                label.Identity.LabelInstanceOrdinal),
+            primarySortKey);
+
+        var scanned = 0;
+        var fitSuccesses = 0;
+        var maxScan = _lineRepeatOptions.MaxLineRepeatLatticeScansPerLabel;
+        foreach (var instance in lineSelection.RepeatPlan.Instances)
+        {
+            if (scanned >= maxScan) break;
+            scanned++;
+            if (!partLengths.TryGetValue(instance.SourcePartOrdinal, out var partLength)) continue;
+
+            if (!TryMaterializeLineRepeatCandidate(
+                    prepared,
+                    label,
+                    placement,
+                    viewport,
+                    projector,
+                    style,
+                    shape,
+                    instance,
+                    partLength,
+                    origin,
+                    out var pair))
+            {
+                continue;
+            }
+
+            if (fitSuccesses < _lineRepeatOptions.MaxLineRepeatInstancesPerLabel)
+            {
+                InvokeRepeatTestHook(_testHooks?.BeforeLineRepeatCandidateCommit);
+                if (prepared.IsDisposed)
+                {
+                    ForgetCapacityDiagnostics(prepared);
+                    return null;
+                }
+
+                batch.Add(new LineRepeatCandidateEntry(
+                    pair,
+                    CreateLineRepeatPhaseDescriptor(
+                        prepared,
+                        label,
+                        placement,
+                        origin,
+                        style,
+                        projector,
+                        instance,
+                        prerequisiteSnapshotDigest)));
+                fitSuccesses++;
+                continue;
+            }
+
+            batch.LabelOverflow = true;
+            break;
+        }
+
+        batch.ScannedCount = scanned;
+        batch.ScanOverflow = !batch.LabelOverflow
+            && scanned >= maxScan
+            && lineSelection.RepeatPlan.HasRemainingRawInstances;
+
+        if (batch.Pairs.Count == 0)
+        {
+            if (lineSelection.RepeatPlan.HasRemainingRawInstances)
+            {
+                // A scan cap is itself an excluded raw lattice suffix even
+                // when every retained instance failed the logical fit.  Keep
+                // the event bounded to the label/frame and do not invent a
+                // LinePathTooShort terminal while unscanned raw instances
+                // remain.
+                batch.ScanOverflow = true;
+                if (hostingFrame is { } scanFrame)
+                {
+                    RecordLineRepeatCapacityDiagnostic(batch, presentationLease);
+                }
+            }
+            else
+            {
+                RecordLineFrameDiagnostic(
+                    hostingFrame,
+                    presentationLease,
+                    LabelDiagnosticReason.LinePathTooShort,
+                    label,
+                    placement,
+                    origin,
+                    "no repeated line anchor fits the shaped text envelope");
+            }
+
+            return null;
+        }
+
+        if (hostingFrame is { } repeatedFrame)
+        {
+            if (presentationLease is not null)
+            {
+                _runtime.RecordRepeatedLineSubsetOnce(
+                    prepared,
+                    label.Identity,
+                    placement,
+                    origin,
+                    presentationLease);
+            }
+            else
+            {
+                _runtime.RecordRepeatedLineSubsetOnce(
+                    prepared,
+                    label.Identity,
+                    placement,
+                    origin,
+                    repeatedFrame);
+            }
+        }
+
+        return batch;
+    }
+
+    private LineRepeatCandidateBatch? RebuildLineRepeatCandidateBatch(
+        LineRepeatCandidateBatch seed,
+        ViewportSnapshot viewport,
+        ScreenProjector projector,
+        TextWorkingSetAdmission textAdmission,
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease,
+        out bool prerequisitesSettled)
+    {
+        prerequisitesSettled = true;
+        if (seed.Prepared.IsDisposed
+            || seed.Label.Layer.Symbol is not { } symbol
+            || !TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)
+            || style.Placement != SymbolPlacement.Line)
+        {
+            return null;
+        }
+
+        var selection = BuildLineSelection(
+            seed.Label,
+            seed.Placement,
+            projector,
+            _testHooks?.LineRepeatSpacingOverride ?? style.Spacing,
+            hostingFrame,
+            presentationLease,
+            seed.Origin,
+            _lineRepeatOptions);
+        if (selection is null) return null;
+
+        var rebuilt = BuildLineRepeatCandidateBatch(
+            seed.Prepared,
+            seed.Label,
+            seed.Placement,
+            viewport,
+            projector,
+            selection.Value,
+            textAdmission,
+            seed.Origin,
+            hostingFrame,
+            presentationLease,
+            out prerequisitesSettled);
+        if (rebuilt is not null) rebuilt.Rebuild = seed.Rebuild;
+        return rebuilt;
+    }
+
+    private LineRepeatPhaseFramePermit? CommitLineRepeatBatches(
+        IReadOnlyList<LineRepeatCandidateBatch> batches,
+        List<PointTextCandidate> candidates,
+        List<PreparedSymbolTileData> candidateOwners,
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease,
+        bool linePhaseInputSettled)
+    {
+        if (batches.Count == 0) return null;
+        var attemptBatches = batches.ToArray();
+        var attemptSnapshot = CreateLineRepeatAttemptSnapshot(
+            attemptBatches,
+            linePhaseInputSettled);
+        if (attemptSnapshot is null) return null;
+        var buildContext = _runtime.CurrentLineRepeatPhaseBuildContext;
+        LineRepeatPhaseResolveResult? phase = null;
+        if (buildContext is null)
+        {
+            var frameKey = CreateLineRepeatPhaseFrameKey(
+                hostingFrame,
+                attemptSnapshot.InputDigest,
+                LineRepeatPhaseInputState.Provisional);
+            phase = _runtime.LineRepeatPhaseRegistry.Resolve(frameKey, attemptSnapshot.Descriptors);
+        }
+        else
+        {
+            var buildOwner = buildContext.TakeBuildOwner();
+            var buildAttemptSequence = buildContext.BuildAttemptSequence;
+            var capturedPrerequisiteGeneration = buildContext.CapturedPrerequisiteGeneration;
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                if (buildOwner is null) return null;
+                var retry = false;
+                try
+                {
+                    if (attempt > 0)
+                    {
+                        LineRepeatCandidateBuildResult[] rebuilt;
+                        try
+                        {
+                            rebuilt = attemptBatches
+                                .Select(static batch => batch.Rebuild?.Invoke())
+                                .Where(static result => result is not null)
+                                .Select(static result => result!)
+                                .ToArray();
+                        }
+                        catch (Exception exception) when (!IsProcessFatal(exception))
+                        {
+                            return null;
+                        }
+
+                        if (rebuilt.Length == 0 || rebuilt.Any(static result => result.Batch is null))
+                        {
+                            return null;
+                        }
+
+                        attemptBatches = rebuilt.Select(static result => result.Batch!).ToArray();
+                        _testHooks?.BeforeLineRepeatAttemptSnapshot?.Invoke(attempt + 1);
+                        attemptSnapshot = CreateLineRepeatAttemptSnapshot(
+                            attemptBatches,
+                            rebuilt.All(static result => result.PrerequisitesSettled));
+                        if (attemptSnapshot is null) return null;
+                    }
+
+                    _testHooks?.LineRepeatAttemptSnapshotBuilt?.Invoke(
+                        attempt + 1,
+                        attemptSnapshot.Descriptors,
+                        attemptSnapshot.InputDigest);
+
+                    _testHooks?.BeforeLineRepeatResolveAttempt?.Invoke(attempt + 1);
+
+                    if (capturedPrerequisiteGeneration != _runtime.LineLabelPrerequisiteRevision)
+                    {
+                        retry = true;
+                    }
+                    else if (attemptSnapshot.PrerequisitesSettled)
+                    {
+                        if (!buildOwner.TryAcquireCommitClaim(out var claim) || claim is null)
+                        {
+                            return null;
+                        }
+
+                        using (claim)
+                        {
+                            if (capturedPrerequisiteGeneration != _runtime.LineLabelPrerequisiteRevision)
+                            {
+                                retry = true;
+                            }
+                            else
+                            {
+                                var inputDigest = HashUInt64(
+                                    buildContext.Token.PromotionInputDigest,
+                                    attemptSnapshot.InputDigest);
+                                inputDigest = HashUInt64(capturedPrerequisiteGeneration, inputDigest);
+                                var frameKey = CreateLineRepeatPhaseFrameKey(
+                                    hostingFrame,
+                                    inputDigest,
+                                    LineRepeatPhaseInputState.Committed);
+                                phase = _runtime.LineRepeatPhaseRegistry.Resolve(frameKey, attemptSnapshot.Descriptors);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var inputDigest = HashUInt64(
+                            buildContext.Token.PromotionInputDigest,
+                            attemptSnapshot.InputDigest);
+                        inputDigest = HashUInt64(capturedPrerequisiteGeneration, inputDigest);
+                        var frameKey = CreateLineRepeatPhaseFrameKey(
+                            hostingFrame,
+                            inputDigest,
+                            LineRepeatPhaseInputState.Provisional);
+                        phase = _runtime.LineRepeatPhaseRegistry.Resolve(frameKey, attemptSnapshot.Descriptors);
+                    }
+
+                    if (!retry || phase is not null) break;
+                    if (attempt == 1)
+                    {
+                        phase = _runtime.LineRepeatPhaseRegistry.ResolveProvisionalStale(
+                            attemptSnapshot.Descriptors,
+                            buildContext.Token.Identity,
+                            buildAttemptSequence,
+                            capturedPrerequisiteGeneration);
+                        break;
+                    }
+                }
+                finally
+                {
+                    buildOwner.Dispose();
+                    buildOwner = null;
+                }
+
+                if (!buildContext.Token.TryAcquireBuildAttempt(
+                        out buildOwner,
+                        out buildAttemptSequence))
+                {
+                    return null;
+                }
+                capturedPrerequisiteGeneration = _runtime.LineLabelPrerequisiteRevision;
+            }
+        }
+
+        if (phase is null) return null;
+
+        var ordered = attemptSnapshot.Ordered;
+        var indexed = attemptSnapshot.Indexed;
+
+        using (phase)
+        {
+        var indexedByOrdinal = indexed.ToDictionary(static item => item.Descriptor.InputOrdinal);
+        var resolvedByBatch = Enumerable.Range(0, ordered.Length)
+            .Select(static _ => new List<(PointTextCandidate Candidate, LineRepeatPhaseResolvedDescriptor Resolved)>())
+            .ToArray();
+        foreach (var resolved in phase.Descriptors)
+        {
+            if (!indexedByOrdinal.TryGetValue(resolved.Descriptor.InputOrdinal, out var source)
+                || source.Entry.Pair.Text is not { } original)
+            {
+                continue;
+            }
+
+            var groupId = resolved.DisplayIdentity.ToGroupId();
+            var deltaX = resolved.ScreenAnchor.X - original.Candidate.ScreenAnchor.X;
+            var deltaY = resolved.ScreenAnchor.Y - original.Candidate.ScreenAnchor.Y;
+            var originalBounds = original.Candidate.CollisionBounds;
+            var frameCandidate = original.Candidate with
+            {
+                GroupId = groupId,
+                AnchorWorld = resolved.CanonicalWorldAnchor,
+                ScreenAnchor = resolved.ScreenAnchor,
+                CollisionBounds = new CollisionBounds(
+                    originalBounds.Left + deltaX,
+                    originalBounds.Top + deltaY,
+                    originalBounds.Right + deltaX,
+                    originalBounds.Bottom + deltaY),
+                LineRepeatDisplayIdentity = resolved.DisplayIdentity,
+            };
+            var layout = original.Layout.WithGroupId(groupId);
+            resolvedByBatch[source.BatchIndex].Add((
+                new PointTextCandidate(frameCandidate, layout, original.Origin),
+                resolved));
+        }
+
+        var selected = 0;
+        var index = 0;
+        var selectedPerBatch = new int[ordered.Length];
+        var frameCap = _lineRepeatOptions.MaxLineRepeatInstancesPerFrame;
+        while (selected < frameCap)
+        {
+            var addedAtRound = false;
+            for (var batchIndex = 0; batchIndex < ordered.Length; batchIndex++)
+            {
+                var batch = ordered[batchIndex];
+                if (index >= resolvedByBatch[batchIndex].Count || batch.Prepared.IsDisposed) continue;
+                var selectedPair = resolvedByBatch[batchIndex][index];
+                var textCandidate = selectedPair.Candidate;
+                if (textCandidate is not null)
+                {
+                    candidates.Add(textCandidate);
+                    candidateOwners.Add(batch.Prepared);
+                    selectedPerBatch[batchIndex]++;
+                    RecordCandidateBuilt(
+                        hostingFrame,
+                        presentationLease,
+                        textCandidate.Candidate,
+                        batch.Label,
+                        batch.Placement,
+                        batch.Origin);
+                    selected++;
+                    addedAtRound = true;
+                }
+
+                if (selected >= frameCap) break;
+            }
+
+            if (!addedAtRound) break;
+            index++;
+        }
+
+        for (var batchIndex = 0; batchIndex < ordered.Length; batchIndex++)
+        {
+            var batch = ordered[batchIndex];
+            // Disposal races are handled by the owner cleanup path.  They are
+            // not a capacity exclusion: only an unselected fit-success pair
+            // in a live batch proves that the frame cap was reached.
+            batch.FrameOverflow = !batch.Prepared.IsDisposed
+                && selectedPerBatch[batchIndex] < resolvedByBatch[batchIndex].Count;
+            if (hostingFrame is { } capacityFrame
+                && (batch.LabelOverflow || batch.ScanOverflow || batch.FrameOverflow))
+            {
+                RecordLineRepeatCapacityDiagnostic(batch, presentationLease);
+            }
+        }
+
+        return phase.DetachPermit();
+        }
+    }
+
+    private LineRepeatAttemptSnapshot? CreateLineRepeatAttemptSnapshot(
+        IReadOnlyList<LineRepeatCandidateBatch> batches,
+        bool prerequisitesSettled)
+    {
+        var ordered = batches
+            .Where(static batch => !batch.Prepared.IsDisposed && batch.Pairs.Count > 0)
+            .OrderBy(static batch => batch.StableGroupOrderKey)
+            .ThenBy(static batch => batch.Label.Identity.DocumentLayerIndex)
+            .ThenBy(static batch => batch.Label.Identity.LabelInstanceOrdinal)
+            .ToArray();
+        if (ordered.Length == 0) return null;
+
+        var admitted = new List<(int BatchIndex, LineRepeatCandidateEntry Entry)>();
+        var scanRound = 0;
+        var descriptorCap = _runtime.LineRepeatPhaseRegistry.MaxDescriptorsPerFrame;
+        while (admitted.Count < descriptorCap)
+        {
+            var added = false;
+            for (var batchIndex = 0; batchIndex < ordered.Length; batchIndex++)
+            {
+                var batch = ordered[batchIndex];
+                if (scanRound >= batch.Pairs.Count || batch.Prepared.IsDisposed) continue;
+                admitted.Add((batchIndex, batch.Pairs[scanRound]));
+                added = true;
+                if (admitted.Count >= descriptorCap) break;
+            }
+
+            if (!added) break;
+            scanRound++;
+        }
+
+        var indexed = admitted
+            .Select((item, index) => new IndexedLineRepeatEntry(
+                item.BatchIndex,
+                item.Entry,
+                item.Entry.Descriptor with { InputOrdinal = index }))
+            .ToArray();
+        var descriptors = indexed.Select(static item => item.Descriptor).ToArray();
+        return new LineRepeatAttemptSnapshot(
+            ordered,
+            indexed,
+            descriptors,
+            ComputeLineRepeatInputDigest(descriptors),
+            prerequisitesSettled);
+    }
+
+
+    private void RecordCandidateBuilt(
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease,
+        FrameLabelCandidate candidate,
+        PreparedLabelData label,
+        TilePlacement placement,
+        MapPresentationOrigin origin)
+    {
+        if (hostingFrame is not { } frame) return;
+        RecordFrame(
+            presentationLease,
+            frame,
+            LabelDiagnosticOutcome.Reached,
+            LabelDiagnosticReason.CandidateBuilt,
+            count: 1,
+            groupId: candidate.GroupId,
+            label: new LabelTraceId(label.Identity, placement, origin, candidate.Role),
+            detail: $"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal};role=text;repeat={candidate.StableGroupOrderKey.LabelInstanceOrdinal}");
+    }
+
+    private static void InvokeRepeatTestHook(Action? callback)
+    {
+        if (callback is null) return;
+        try
+        {
+            callback();
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            // Test callbacks model host/collector re-entry faults.  They must
+            // not turn a bounded repeat diagnostic into a leaked owner or
+            // partially committed candidate set.
+        }
+    }
+
+    private void RecordFrame(
+        LabelPathPresentationLease? presentationLease,
+        HostingFrameId? hostingFrame,
+        LabelDiagnosticOutcome outcome,
+        LabelDiagnosticReason reason,
+        int count = 0,
+        string? groupId = null,
+        LabelTraceId? label = null,
+        LabelTraceId? blockingLabel = null,
+        string? detail = null,
+        string? assetRequest = null,
+        int? missingCodePoint = null,
+        LabelDrawMetrics? drawMetrics = null)
+    {
+        var collector = _runtime.LabelPathCollector;
+        if (collector is null)
+        {
+            return;
+        }
+
+        if (presentationLease is not null)
+        {
+            collector.RecordFrame(
+                presentationLease,
+                outcome,
+                reason,
+                count,
+                groupId,
+                label,
+                blockingLabel,
+                detail,
+                assetRequest,
+                missingCodePoint,
+                drawMetrics);
+        }
+        else if (hostingFrame is { } frame)
+        {
+            collector.RecordFrame(
+                frame,
+                outcome,
+                reason,
+                count,
+                groupId,
+                label,
+                blockingLabel,
+                detail,
+                assetRequest,
+                missingCodePoint,
+                drawMetrics);
+        }
+    }
+
+    private void RecordLineRepeatCapacityDiagnostic(
+        LineRepeatCandidateBatch batch,
+        LabelPathPresentationLease? presentationLease)
+    {
+        var collector = _runtime.LabelPathCollector;
+        if (collector is null || presentationLease is null)
+        {
+            return;
+        }
+
+        var marker = _lineRepeatCapacityMarkers.GetValue(
+            batch.Label,
+            static _ => new LineRepeatCapacityMarker());
+        lock (_capacityDiagnosticGate)
+        {
+            if (!marker.TryMark(presentationLease)) return;
+        }
+        InvokeRepeatTestHook(_testHooks?.BeforeLineRepeatCapacityDiagnostic);
+        if (batch.Prepared.IsDisposed)
+        {
+            ForgetCapacityDiagnostics(batch.Prepared);
+            return;
+        }
+
+        var priority = batch.LabelOverflow
+            ? "label"
+            : batch.ScanOverflow
+                ? "scan"
+                : "frame";
+        var detail = string.Create(
+            CultureInfo.InvariantCulture,
+            $"label={(batch.LabelOverflow ? "overflow" : "ok")};scan={(batch.ScanOverflow ? "overflow" : "ok")};frame={(batch.FrameOverflow ? "overflow" : "ok")};priority={priority};scanned={batch.ScannedCount}");
+        collector.RecordFrame(
+            presentationLease,
+            LabelDiagnosticOutcome.Reached,
+            LabelDiagnosticReason.LineRepeatCapacityExcluded,
+            label: new LabelTraceId(batch.Label.Identity, batch.Placement, batch.Origin, LabelRole.Text),
+            detail: detail);
+    }
+
     private void RecordLineFrameDiagnostic(
         HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease,
         LabelDiagnosticReason reason,
         PreparedLabelData label,
         TilePlacement placement,
         MapPresentationOrigin origin,
         string detail)
     {
-        if (hostingFrame is not { } frame) return;
-        _runtime.LabelPathCollector?.RecordFrame(
-            frame,
+        if (hostingFrame is not { } frame && presentationLease is null) return;
+        var collector = _runtime.LabelPathCollector;
+        if (presentationLease is not null
+            && reason is LabelDiagnosticReason.EvaluationFailure or LabelDiagnosticReason.LinePathTooShort)
+        {
+            if (collector is null)
+            {
+                return;
+            }
+
+            var marker = _lineRepeatFailureMarkers.GetValue(
+                label,
+                static _ => new LineRepeatFailureMarker());
+            lock (_capacityDiagnosticGate)
+            {
+                if (reason == LabelDiagnosticReason.EvaluationFailure)
+                {
+                    if (marker.EvaluationFailureFrames.TryGetValue(presentationLease, out _)) return;
+                    marker.EvaluationFailureFrames.Add(presentationLease, new FrameMarker());
+                }
+                else
+                {
+                    if (marker.LinePathTooShortFrames.TryGetValue(presentationLease, out _)) return;
+                    marker.LinePathTooShortFrames.Add(presentationLease, new FrameMarker());
+                }
+            }
+
+            InvokeRepeatTestHook(_testHooks?.BeforeLineRepeatFailureDiagnostic);
+        }
+
+        RecordFrame(
+            presentationLease,
+            hostingFrame,
             LabelDiagnosticOutcome.Terminal,
             reason,
             label: new LabelTraceId(label.Identity, placement, origin, LabelRole.Text),
             detail: detail);
+    }
+
+    private bool TryBuildLineTextShapeTemplate(
+        PreparedSymbolTileData prepared,
+        PreparedLabelData label,
+        FrameSymbolStyle style,
+        out LineTextShapeTemplate template,
+        out ulong prerequisiteSnapshotDigest,
+        out int? missingCodePoint,
+        out LabelDiagnosticReason? lineFailureReason)
+    {
+        template = null!;
+        prerequisiteSnapshotDigest = 14695981039346656037UL;
+        missingCodePoint = null;
+        lineFailureReason = null;
+        var text = label.Text!;
+        if (!double.IsFinite(style.TextSize) || style.TextSize <= 0.0
+            || !double.IsFinite(style.TextLineHeight) || style.TextLineHeight <= 0.0
+            || !double.IsFinite(style.TextLetterSpacing)
+            || !double.IsFinite(style.TextMaxWidth) || style.TextMaxWidth < 0.0
+            || !double.IsFinite(style.TextPadding) || style.TextPadding < 0.0
+            || !double.IsFinite(style.TextRotate))
+        {
+            lineFailureReason = LabelDiagnosticReason.EvaluationFailure;
+            return false;
+        }
+
+        if (text.CodePoints.Contains(0x000A))
+        {
+            lineFailureReason = LabelDiagnosticReason.MultilineLineText;
+            return false;
+        }
+
+        var scale = style.TextSize / 24.0;
+        var lineAdvance = style.TextLineHeight * style.TextSize;
+        var letterGap = style.TextLetterSpacing * style.TextSize;
+        var drawable = new List<GlyphItem>();
+        foreach (var codePoint in text.CodePoints)
+        {
+            if (!_runtime.TryGetGlyph(prepared, text.FontStack, codePoint, out var glyph))
+            {
+                missingCodePoint = codePoint;
+                return false;
+            }
+
+            prerequisiteSnapshotDigest = HashUInt64(glyph.Id, prerequisiteSnapshotDigest);
+            prerequisiteSnapshotDigest = HashUInt64(unchecked((ulong)glyph.BitmapWidth), prerequisiteSnapshotDigest);
+            prerequisiteSnapshotDigest = HashUInt64(unchecked((ulong)glyph.BitmapHeight), prerequisiteSnapshotDigest);
+            prerequisiteSnapshotDigest = HashUInt64(glyph.Width, prerequisiteSnapshotDigest);
+            prerequisiteSnapshotDigest = HashUInt64(glyph.Height, prerequisiteSnapshotDigest);
+            prerequisiteSnapshotDigest = HashUInt64(unchecked((ulong)glyph.Left), prerequisiteSnapshotDigest);
+            prerequisiteSnapshotDigest = HashUInt64(unchecked((ulong)glyph.Top), prerequisiteSnapshotDigest);
+            prerequisiteSnapshotDigest = HashUInt64(glyph.Advance, prerequisiteSnapshotDigest);
+            foreach (var value in glyph.Bitmap.Span)
+            {
+                prerequisiteSnapshotDigest ^= value;
+                prerequisiteSnapshotDigest *= 1099511628211UL;
+            }
+
+            drawable.Add(new GlyphItem(codePoint, glyph, codePoint == 0x0020));
+        }
+
+        var lines = WrapLines(drawable, style.TextMaxWidth * style.TextSize, scale, letterGap);
+        if (lines.Count != 1 || lines[0].Count == 0)
+        {
+            lineFailureReason = lines.Count != 1
+                ? LabelDiagnosticReason.MultilineLineText
+                : LabelDiagnosticReason.LinePathTooShort;
+            return false;
+        }
+
+        var glyphs = new List<PositionedGlyph>();
+        var lineWidths = new double[lines.Count];
+        var drawMinX = double.PositiveInfinity;
+        var drawMinY = double.PositiveInfinity;
+        var drawMaxX = double.NegativeInfinity;
+        var drawMaxY = double.NegativeInfinity;
+        var logicalMinX = double.PositiveInfinity;
+        var logicalMinY = double.PositiveInfinity;
+        var logicalMaxX = double.NegativeInfinity;
+        var logicalMaxY = double.NegativeInfinity;
+        var baselineRecords = new List<BaselineRecord>();
+
+        for (var lineIndex = 0; lineIndex < lines.Count; lineIndex++)
+        {
+            var line = lines[lineIndex];
+            var width = MeasureLine(line, scale, letterGap);
+            lineWidths[lineIndex] = width;
+            var startX = JustifyStart(style.TextJustify, style.TextAnchor, width);
+            var top = lineIndex * lineAdvance;
+            var baseline = top + style.TextSize;
+            var logicalCell = new RectD(startX, top, startX + width, top + lineAdvance);
+            AddRect(logicalCell, ref drawMinX, ref drawMinY, ref drawMaxX, ref drawMaxY);
+            AddRect(logicalCell, ref logicalMinX, ref logicalMinY, ref logicalMaxX, ref logicalMaxY);
+
+            var penX = startX;
+            for (var glyphIndex = 0; glyphIndex < line.Count; glyphIndex++)
+            {
+                if (glyphIndex > 0) penX += letterGap;
+                var item = line[glyphIndex];
+                var x0 = penX + item.Glyph.Left * scale;
+                var x1 = x0 + item.Glyph.Width * scale;
+                var y0 = baseline - item.Glyph.Top * scale;
+                var y1 = y0 + item.Glyph.Height * scale;
+                AddRect(new RectD(x0, y0, x1, y1), ref drawMinX, ref drawMinY, ref drawMaxX, ref drawMaxY);
+                baselineRecords.Add(new BaselineRecord(item.CodePoint, item.Glyph, penX, baseline, lineIndex));
+                penX += item.Glyph.Advance * scale;
+            }
+        }
+
+        if (!double.IsFinite(drawMinX) || !double.IsFinite(drawMinY)
+            || !double.IsFinite(logicalMinX) || !double.IsFinite(logicalMinY))
+        {
+            lineFailureReason = LabelDiagnosticReason.EvaluationFailure;
+            return false;
+        }
+
+        var drawWidthTotal = drawMaxX - drawMinX;
+        var drawHeightTotal = drawMaxY - drawMinY;
+        var (drawAnchorX, drawAnchorY) = AnchorOffset(style.TextAnchor, drawWidthTotal, drawHeightTotal);
+        var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] * style.TextSize : 0.0;
+        var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] * style.TextSize : 0.0;
+        var logicalWidthTotal = logicalMaxX - logicalMinX;
+        var logicalHeightTotal = logicalMaxY - logicalMinY;
+        var (logicalAnchorX, logicalAnchorY) = AnchorOffset(
+            style.TextAnchor,
+            logicalWidthTotal,
+            logicalHeightTotal);
+
+        foreach (var record in baselineRecords)
+        {
+            var x = record.X - drawMinX + drawAnchorX + offsetX;
+            var y = record.Y - drawMinY + drawAnchorY + offsetY;
+            glyphs.Add(new PositionedGlyph(record.CodePoint, record.Glyph, x, y, record.LineIndex));
+        }
+
+        template = new LineTextShapeTemplate(
+            text.ResolvedText,
+            text.FontStack,
+            glyphs,
+            lineWidths,
+            lineAdvance,
+            drawMinX,
+            drawMinY,
+            drawMaxX,
+            drawMaxY,
+            logicalMinX,
+            logicalMinY,
+            logicalMaxX,
+            logicalMaxY,
+            logicalAnchorX,
+            logicalAnchorY,
+            offsetX,
+            offsetY,
+            new CollisionBounds(drawMinX, drawMinY, drawMaxX, drawMaxY));
+        return true;
+    }
+
+    private bool TryMaterializeLineRepeatCandidate(
+        PreparedSymbolTileData prepared,
+        PreparedLabelData label,
+        TilePlacement placement,
+        ViewportSnapshot viewport,
+        ScreenProjector projector,
+        FrameSymbolStyle style,
+        LineTextShapeTemplate shape,
+        LineRepeatInstance instance,
+        double partLength,
+        MapPresentationOrigin origin,
+        out CandidatePair pair)
+    {
+        pair = null!;
+        var angle = ComputeLineRotation(style.TextRotationAlignment, instance.TangentDegreesScreen, style.TextRotate);
+        if (!double.IsFinite(angle)) return false;
+        var radians = angle * Math.PI / 180.0;
+        var cos = Math.Cos(radians);
+        var sin = Math.Sin(radians);
+        var tangentRadians = instance.TangentDegreesScreen * Math.PI / 180.0;
+        var tangentX = Math.Cos(tangentRadians);
+        var tangentY = Math.Sin(tangentRadians);
+        var fitMin = double.PositiveInfinity;
+        var fitMax = double.NegativeInfinity;
+        var collisionMinX = double.PositiveInfinity;
+        var collisionMinY = double.PositiveInfinity;
+        var collisionMaxX = double.NegativeInfinity;
+        var collisionMaxY = double.NegativeInfinity;
+        foreach (var corner in BoxCorners(
+                     shape.LogicalMinX - style.TextPadding,
+                     shape.LogicalMinY - style.TextPadding,
+                     shape.LogicalMaxX + style.TextPadding,
+                     shape.LogicalMaxY + style.TextPadding))
+        {
+            var x = corner.X - shape.LogicalMinX + shape.LogicalAnchorX + shape.OffsetX;
+            var y = corner.Y - shape.LogicalMinY + shape.LogicalAnchorY + shape.OffsetY;
+            var rotated = Rotate(x, y, cos, sin);
+            var projection = rotated.X * tangentX + rotated.Y * tangentY;
+            if (!double.IsFinite(projection)) return false;
+            fitMin = Math.Min(fitMin, projection);
+            fitMax = Math.Max(fitMax, projection);
+        }
+
+        if (!double.IsFinite(fitMin) || !double.IsFinite(fitMax)
+            || instance.DistanceLogical + fitMin < 0.0
+            || instance.DistanceLogical + fitMax > partLength)
+        {
+            return false;
+        }
+
+        foreach (var corner in BoxCorners(
+                     shape.LogicalMinX,
+                     shape.LogicalMinY,
+                     shape.LogicalMaxX,
+                     shape.LogicalMaxY))
+        {
+            var x = corner.X - shape.LogicalMinX + shape.LogicalAnchorX + shape.OffsetX;
+            var y = corner.Y - shape.LogicalMinY + shape.LogicalAnchorY + shape.OffsetY;
+            AddPoint(
+                Rotate(x, y, cos, sin),
+                ref collisionMinX,
+                ref collisionMinY,
+                ref collisionMaxX,
+                ref collisionMaxY);
+        }
+
+        var screenAnchor = instance.ScreenAnchor;
+        var bounds = new CollisionBounds(
+            screenAnchor.X + collisionMinX - style.TextPadding,
+            screenAnchor.Y + collisionMinY - style.TextPadding,
+            screenAnchor.X + collisionMaxX + style.TextPadding,
+            screenAnchor.Y + collisionMaxY + style.TextPadding);
+        var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
+        if (style.AvoidEdges && !InsideTileEdges(bounds, viewport, geometry, projector)) return false;
+
+        var (sortKey, orderMode, drawOrder) = ResolveOrder(style, screenAnchor.Y);
+        var groupId = GroupIdEncoder.Encode(label.Identity, placement, instance.RepeatOrdinal);
+        var stable = new StableGroupOrderKey(
+            label.Identity.SourceId,
+            label.Identity.StyleLayerId,
+            placement,
+            label.Identity.FeatureStableOrdinal,
+            instance.RepeatOrdinal);
+        var layout = new PointTextLayout(
+            label.Identity,
+            placement,
+            groupId,
+            shape.Text,
+            shape.FontStack,
+            shape.Glyphs,
+            style.TextSize,
+            angle,
+            style.TextColor,
+            style.TextHaloColor,
+            style.TextOpacity,
+            style.TextHaloWidth,
+            style.TextHaloBlur,
+            orderMode,
+            drawOrder,
+            shape.LineWidths,
+            shape.LineAdvance,
+            shape.UnrotatedBounds,
+            instance.RepeatOrdinal,
+            shape);
+        var candidate = new FrameLabelCandidate(
+            groupId,
+            0,
+            LabelRole.Text,
+            projector.Unproject(screenAnchor),
+            screenAnchor,
+            bounds,
+            sortKey,
+            label.Identity.DocumentLayerIndex,
+            stable,
+            style.TextOptional,
+            style.TextAllowOverlap,
+            style.TextIgnorePlacement);
+        pair = new CandidatePair(new PointTextCandidate(candidate, layout, origin), null);
+        return true;
+    }
+
+    private static LineRepeatPhaseDescriptor CreateLineRepeatPhaseDescriptor(
+        PreparedSymbolTileData prepared,
+        PreparedLabelData label,
+        TilePlacement placement,
+        MapPresentationOrigin origin,
+        FrameSymbolStyle style,
+        ScreenProjector projector,
+        LineRepeatInstance instance,
+        ulong prerequisiteSnapshotDigest)
+    {
+        var text = label.Text ?? throw new InvalidOperationException("A line repeat descriptor requires text.");
+        var duplicateFeatureId = label.Feature.Id is { } id
+            && prepared.Labels.Count(other =>
+                other.Feature.Id == id
+                && string.Equals(other.Identity.SourceLayer, label.Identity.SourceLayer, StringComparison.Ordinal)) > 1;
+        var discriminator = label.Feature.Id is { } featureId && !duplicateFeatureId
+            ? LineRepeatFeatureDiscriminator.FromFeatureId(featureId)
+            : LineRepeatFeatureDiscriminator.FromEvaluatedSignature(
+                $"{(int)label.Geometry.Kind}:{text.ResolvedText.Length}:{text.ResolvedText}");
+        var stable = new LineRepeatStableContentKey(
+            label.Identity.SourceId,
+            label.Identity.SourceLayer,
+            label.Identity.StyleLayerId,
+            label.Identity.DocumentLayerIndex,
+            text.ResolvedText,
+            text.FontStack,
+            discriminator);
+        var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] : 0.0;
+        var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] : 0.0;
+        var presentation = new LineRepeatPresentationKey(
+            style.TextSize,
+            style.TextLetterSpacing,
+            offsetX,
+            offsetY,
+            (int)style.TextAnchor,
+            style.TextRotate,
+            style.TextPadding,
+            style.TextAllowOverlap,
+            style.TextIgnorePlacement,
+            style.TextOptional,
+            style.SortKey,
+            style.Spacing);
+        var anchorScreen = instance.ScreenAnchor;
+        var supportRadius = Math.Min(style.Spacing / 2.0, 128.0);
+        var tangentRadians = instance.TangentDegreesScreen * Math.PI / 180.0;
+        var supportX = Math.Cos(tangentRadians) * supportRadius;
+        var supportY = Math.Sin(tangentRadians) * supportRadius;
+        var beforeScreen = new ScreenPoint(anchorScreen.X - supportX, anchorScreen.Y - supportY);
+        var afterScreen = new ScreenPoint(anchorScreen.X + supportX, anchorScreen.Y + supportY);
+        var anchorWorld = projector.Unproject(anchorScreen);
+        var beforeWorld = projector.Unproject(beforeScreen);
+        var afterWorld = projector.Unproject(afterScreen);
+        var support = new LineSupportFingerprint(
+            anchorWorld,
+            beforeWorld,
+            afterWorld,
+            anchorScreen,
+            beforeScreen,
+            afterScreen,
+            instance.TangentDegreesScreen,
+            placement.Wrap);
+        var context = new TileGeometryContext(placement, label.Geometry.Extent);
+        var local = TileGrid.WorldToTileLocal(anchorWorld, context);
+        var extent = (double)label.Geometry.Extent;
+        var interiorDepth = Math.Min(
+            Math.Min(local.X, extent - local.X),
+            Math.Min(local.Y, extent - local.Y));
+        var stableOrder = new StableGroupOrderKey(
+            label.Identity.SourceId,
+            label.Identity.StyleLayerId,
+            placement,
+            label.Identity.FeatureStableOrdinal,
+            instance.RepeatOrdinal);
+        return new LineRepeatPhaseDescriptor(
+            0,
+            label.Identity,
+            placement,
+            origin,
+            stable,
+            presentation,
+            support,
+            interiorDepth,
+            instance.SourcePartOrdinal,
+            instance.RepeatOrdinal,
+            stableOrder,
+            prerequisiteSnapshotDigest);
+    }
+
+    private LineRepeatPhaseFrameKey CreateLineRepeatPhaseFrameKey(
+        HostingFrameId? hostingFrame,
+        ulong inputDigest,
+        LineRepeatPhaseInputState state)
+    {
+        if (hostingFrame is not { } hosted)
+        {
+            return new LineRepeatPhaseFrameKey(
+                _runtime.RuntimeGeneration,
+                0,
+                0,
+                0,
+                inputDigest,
+                state,
+                inputDigest);
+        }
+
+        var viewportDigest = HashOrdinal(hosted.CameraDigest, HashOrdinal(hosted.ViewportDigest));
+        return new LineRepeatPhaseFrameKey(
+            _runtime.RuntimeGeneration,
+            hosted.SubmissionRevision,
+            hosted.PresentationRevision,
+            viewportDigest,
+            _runtime.GetLineRepeatPhaseInputRevision(hosted, inputDigest),
+            state,
+            inputDigest);
+    }
+
+    private static ulong ComputeLineRepeatInputDigest(IEnumerable<LineRepeatPhaseDescriptor> descriptors)
+    {
+        var hash = 14695981039346656037UL;
+        foreach (var descriptor in descriptors.OrderBy(static item => item.InputOrdinal))
+        {
+            hash = HashOrdinal(descriptor.StableContentKey.SourceId, hash);
+            hash = HashOrdinal(descriptor.StableContentKey.SourceLayer, hash);
+            hash = HashOrdinal(descriptor.StableContentKey.StyleLayerId, hash);
+            hash = HashOrdinal(descriptor.StableContentKey.ResolvedText, hash);
+            foreach (var font in descriptor.StableContentKey.FontStack) hash = HashOrdinal(font, hash);
+            hash = HashUInt64(unchecked((ulong)descriptor.Support.Wrap), hash);
+            hash = HashUInt64(unchecked((ulong)BitConverter.DoubleToInt64Bits(descriptor.Support.AnchorWorld.X)), hash);
+            hash = HashUInt64(unchecked((ulong)BitConverter.DoubleToInt64Bits(descriptor.Support.AnchorWorld.Y)), hash);
+            hash = HashUInt64(unchecked((ulong)descriptor.RawRepeatOrdinal), hash);
+            hash = HashUInt64(descriptor.PrerequisiteSnapshotDigest, hash);
+        }
+
+        return hash;
+    }
+
+    private static ulong HashOrdinal(string value, ulong hash = 14695981039346656037UL)
+    {
+        foreach (var character in value)
+        {
+            hash ^= character;
+            hash *= 1099511628211UL;
+        }
+
+        hash ^= 0xFF;
+        return hash * 1099511628211UL;
+    }
+
+    private static ulong HashUInt64(ulong value, ulong hash)
+    {
+        for (var shift = 0; shift < 64; shift += 8)
+        {
+            hash ^= (byte)(value >> shift);
+            hash *= 1099511628211UL;
+        }
+
+        return hash;
     }
 
     private bool TryCreateTextGlyphBundle(
@@ -1106,7 +2486,8 @@ internal sealed class PointLabelCandidatePlanner
         PreparedLabelData label,
         TilePlacement placement,
         MapPresentationOrigin origin,
-        HostingFrameId hostingFrame)
+        HostingFrameId hostingFrame,
+        LabelPathPresentationLease? presentationLease)
     {
         lock (_capacityDiagnosticGate)
         {
@@ -1114,7 +2495,8 @@ internal sealed class PointLabelCandidatePlanner
             _capacityDiagnosticMarkers.Add(label, new CapacityDiagnosticMarker());
         }
 
-        _runtime.LabelPathCollector?.RecordFrame(
+        RecordFrame(
+            presentationLease,
             hostingFrame,
             LabelDiagnosticOutcome.Terminal,
             LabelDiagnosticReason.TextWorkingSetCapacityExcluded,
@@ -1135,6 +2517,15 @@ internal sealed class PointLabelCandidatePlanner
             {
                 _capacityDiagnosticMarkers.Remove(label);
             }
+
+            // Remove line-repeat markers eagerly on dispose.  The weak tables
+            // already bound marker retention to live labels; explicit removal
+            // also makes owner cleanup observable immediately.
+            foreach (var label in prepared.Labels)
+            {
+                _lineRepeatCapacityMarkers.Remove(label);
+                _lineRepeatFailureMarkers.Remove(label);
+            }
         }
     }
 
@@ -1149,7 +2540,8 @@ internal sealed class PointLabelCandidatePlanner
         FrameIconIntent? iconIntent,
         TextWorkingSetAdmission textAdmission,
         MapPresentationOrigin origin,
-        HostingFrameId? hostingFrame)
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease)
     {
         var symbol = label.Layer.Symbol;
         if (symbol is null) return null;
@@ -1157,7 +2549,8 @@ internal sealed class PointLabelCandidatePlanner
         {
             if (hostingFrame is { } styleFrame)
             {
-                _runtime.LabelPathCollector?.RecordFrame(
+                RecordFrame(
+                    presentationLease,
                     styleFrame,
                     LabelDiagnosticOutcome.Terminal,
                     LabelDiagnosticReason.EvaluationFailure,
@@ -1177,7 +2570,8 @@ internal sealed class PointLabelCandidatePlanner
         {
             if (hostingFrame is { } placementFrame)
             {
-                _runtime.LabelPathCollector?.RecordFrame(
+                RecordFrame(
+                    presentationLease,
                     placementFrame,
                     LabelDiagnosticOutcome.Terminal,
                     label.Geometry.IsLine
@@ -1228,7 +2622,12 @@ internal sealed class PointLabelCandidatePlanner
             && textAdmission == TextWorkingSetAdmission.KnownFailure;
         if (textCapacityExcluded && hostingFrame is { } capacityFrame)
         {
-            RecordTextCapacityExclusion(label, placement, origin, capacityFrame);
+            RecordTextCapacityExclusion(
+                label,
+                placement,
+                origin,
+                capacityFrame,
+                presentationLease);
         }
 
         PointTextLayout? layout = null;
@@ -1260,6 +2659,7 @@ internal sealed class PointLabelCandidatePlanner
         {
             RecordLineFrameDiagnostic(
                 hostingFrame,
+                presentationLease,
                 failureReason,
                 label,
                 placement,
@@ -1271,7 +2671,24 @@ internal sealed class PointLabelCandidatePlanner
 
         if (label.Geometry.IsLine && textReady && hostingFrame is { } straightFrame)
         {
-            _runtime.RecordStraightLineSubsetOnce(prepared, label.Identity, placement, origin, straightFrame);
+            if (presentationLease is not null)
+            {
+                _runtime.RecordStraightLineSubsetOnce(
+                    prepared,
+                    label.Identity,
+                    placement,
+                    origin,
+                    presentationLease);
+            }
+            else
+            {
+                _runtime.RecordStraightLineSubsetOnce(
+                    prepared,
+                    label.Identity,
+                    placement,
+                    origin,
+                    straightFrame);
+            }
         }
 
         var (sortKey, orderMode, drawOrder) = ResolveOrder(style, screenAnchor.Y);
@@ -1333,7 +2750,8 @@ internal sealed class PointLabelCandidatePlanner
         {
             if (textRequested && !textReady && !textCapacityExcluded && !textKnownFailure)
             {
-                _runtime.LabelPathCollector?.RecordFrame(
+                RecordFrame(
+                    presentationLease,
                     layoutFrame,
                     LabelDiagnosticOutcome.Terminal,
                     LabelDiagnosticReason.MissingGlyph,
@@ -1351,7 +2769,8 @@ internal sealed class PointLabelCandidatePlanner
 
             if (iconRequested && !iconReady)
             {
-                _runtime.LabelPathCollector?.RecordFrame(
+                RecordFrame(
+                    presentationLease,
                     layoutFrame,
                     LabelDiagnosticOutcome.Terminal,
                     LabelDiagnosticReason.MissingIcon,
@@ -2075,6 +3494,154 @@ internal sealed class PointLabelCandidatePlanner
         maxY = Math.Max(maxY, point.Y);
     }
 
+    private sealed class LineTextShapeTemplate
+    {
+        internal LineTextShapeTemplate(
+            string text,
+            IReadOnlyList<string> fontStack,
+            IReadOnlyList<PositionedGlyph> glyphs,
+            IReadOnlyList<double> lineWidths,
+            double lineAdvance,
+            double drawMinX,
+            double drawMinY,
+            double drawMaxX,
+            double drawMaxY,
+            double logicalMinX,
+            double logicalMinY,
+            double logicalMaxX,
+            double logicalMaxY,
+            double logicalAnchorX,
+            double logicalAnchorY,
+            double offsetX,
+            double offsetY,
+            CollisionBounds unrotatedBounds)
+        {
+            Text = text ?? throw new ArgumentNullException(nameof(text));
+            FontStack = Snapshot(fontStack);
+            Glyphs = Snapshot(glyphs);
+            LineWidths = Snapshot(lineWidths);
+            if (!double.IsFinite(lineAdvance)
+                || !double.IsFinite(drawMinX)
+                || !double.IsFinite(drawMinY)
+                || !double.IsFinite(drawMaxX)
+                || !double.IsFinite(drawMaxY)
+                || !double.IsFinite(logicalMinX)
+                || !double.IsFinite(logicalMinY)
+                || !double.IsFinite(logicalMaxX)
+                || !double.IsFinite(logicalMaxY)
+                || !double.IsFinite(logicalAnchorX)
+                || !double.IsFinite(logicalAnchorY)
+                || !double.IsFinite(offsetX)
+                || !double.IsFinite(offsetY))
+            {
+                throw new ArgumentOutOfRangeException(nameof(lineAdvance));
+            }
+
+            LineAdvance = lineAdvance;
+            DrawMinX = drawMinX;
+            DrawMinY = drawMinY;
+            DrawMaxX = drawMaxX;
+            DrawMaxY = drawMaxY;
+            LogicalMinX = logicalMinX;
+            LogicalMinY = logicalMinY;
+            LogicalMaxX = logicalMaxX;
+            LogicalMaxY = logicalMaxY;
+            LogicalAnchorX = logicalAnchorX;
+            LogicalAnchorY = logicalAnchorY;
+            OffsetX = offsetX;
+            OffsetY = offsetY;
+            UnrotatedBounds = unrotatedBounds;
+        }
+
+        internal string Text { get; }
+        internal IReadOnlyList<string> FontStack { get; }
+        internal IReadOnlyList<PositionedGlyph> Glyphs { get; }
+        internal IReadOnlyList<double> LineWidths { get; }
+        internal double LineAdvance { get; }
+        internal double DrawMinX { get; }
+        internal double DrawMinY { get; }
+        internal double DrawMaxX { get; }
+        internal double DrawMaxY { get; }
+        internal double LogicalMinX { get; }
+        internal double LogicalMinY { get; }
+        internal double LogicalMaxX { get; }
+        internal double LogicalMaxY { get; }
+        internal double LogicalAnchorX { get; }
+        internal double LogicalAnchorY { get; }
+        internal double OffsetX { get; }
+        internal double OffsetY { get; }
+        internal CollisionBounds UnrotatedBounds { get; }
+
+        private static IReadOnlyList<T> Snapshot<T>(IReadOnlyList<T> values)
+        {
+            ArgumentNullException.ThrowIfNull(values);
+            if (values.Any(static value => value is null))
+            {
+                throw new ArgumentException("Template collections must not contain null entries.", nameof(values));
+            }
+
+            return Array.AsReadOnly(values.ToArray());
+        }
+    }
+
+    private sealed class LineRepeatCandidateBatch
+    {
+        internal LineRepeatCandidateBatch(
+            PreparedSymbolTileData prepared,
+            PreparedLabelData label,
+            TilePlacement placement,
+            MapPresentationOrigin origin,
+            StableGroupOrderKey stableGroupOrderKey,
+            double? sortKey)
+        {
+            Prepared = prepared;
+            Label = label;
+            Placement = placement;
+            Origin = origin;
+            StableGroupOrderKey = stableGroupOrderKey;
+            SortKey = sortKey;
+        }
+
+        internal PreparedSymbolTileData Prepared { get; }
+        internal PreparedLabelData Label { get; }
+        internal TilePlacement Placement { get; }
+        internal MapPresentationOrigin Origin { get; }
+        internal StableGroupOrderKey StableGroupOrderKey { get; }
+        internal double? SortKey { get; }
+        internal List<LineRepeatCandidateEntry> Pairs { get; } = [];
+        internal bool LabelOverflow { get; set; }
+        internal bool ScanOverflow { get; set; }
+        internal bool FrameOverflow { get; set; }
+        internal int ScannedCount { get; set; }
+        internal Func<LineRepeatCandidateBuildResult>? Rebuild { get; set; }
+
+        internal void Add(LineRepeatCandidateEntry pair)
+        {
+            ArgumentNullException.ThrowIfNull(pair);
+            Pairs.Add(pair);
+        }
+    }
+
+    private sealed record LineRepeatCandidateEntry(
+        CandidatePair Pair,
+        LineRepeatPhaseDescriptor Descriptor);
+
+    private sealed record LineRepeatCandidateBuildResult(
+        LineRepeatCandidateBatch? Batch,
+        bool PrerequisitesSettled);
+
+    private sealed record IndexedLineRepeatEntry(
+        int BatchIndex,
+        LineRepeatCandidateEntry Entry,
+        LineRepeatPhaseDescriptor Descriptor);
+
+    private sealed record LineRepeatAttemptSnapshot(
+        LineRepeatCandidateBatch[] Ordered,
+        IndexedLineRepeatEntry[] Indexed,
+        LineRepeatPhaseDescriptor[] Descriptors,
+        ulong InputDigest,
+        bool PrerequisitesSettled);
+
     private sealed record FrameSymbolStyle(
         SymbolPlacement Placement,
         double Spacing,
@@ -2144,7 +3711,8 @@ internal sealed class PointLabelCandidatePlanner
         ScreenPoint ScreenAnchor,
         double TangentDegreesScreen,
         double TotalLengthLogical,
-        int SourcePartOrdinal);
+        int SourcePartOrdinal,
+        LineRepeatFramePlan RepeatPlan);
 
     private sealed record CandidatePair(PointTextCandidate? Text, PointIconCandidate? Icon);
 
@@ -2158,7 +3726,18 @@ internal sealed class PointLabelCandidatePlanner
     private static class GroupIdEncoder
     {
         internal static string Encode(PreparedLabelIdentity identity, TilePlacement placement)
+            => Encode(identity, placement, 0);
+
+        internal static string Encode(
+            PreparedLabelIdentity identity,
+            TilePlacement placement,
+            int repeatOrdinal)
         {
+            if (repeatOrdinal < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(repeatOrdinal));
+            }
+
             var components = new[]
             {
                 identity.SourceId,
@@ -2177,6 +3756,14 @@ internal sealed class PointLabelCandidatePlanner
                 placement.Tile.Y.ToString(CultureInfo.InvariantCulture),
                 placement.Wrap.ToString(CultureInfo.InvariantCulture),
             };
+            if (repeatOrdinal > 0)
+            {
+                components = components
+                    .Append("repeat")
+                    .Append(repeatOrdinal.ToString(CultureInfo.InvariantCulture))
+                    .ToArray();
+            }
+
             var builder = new StringBuilder();
             builder.Append(components.Length.ToString(CultureInfo.InvariantCulture)).Append(';');
             foreach (var component in components)
@@ -2190,4 +3777,10 @@ internal sealed class PointLabelCandidatePlanner
             return builder.ToString();
         }
     }
+
+    private static bool IsProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException
+            or StackOverflowException
+            or AccessViolationException
+            or AppDomainUnloadedException;
 }

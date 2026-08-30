@@ -125,6 +125,99 @@ public sealed class S8bStraightLineTextSkiaTests
         Assert.Equal(0, pinCount);
     }
 
+    [Fact]
+    public async Task A11_RepeatedLinePlanProducesMultipleGlyphCommandsAndOneSharedPin()
+    {
+        const string json = "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"line\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",\"layout\":{\"symbol-placement\":\"line\",\"symbol-spacing\":20,\"text-field\":\"A\",\"text-font\":[\"A\"],\"text-size\":24,\"text-rotate\":0,\"text-rotation-alignment\":\"map\",\"icon-image\":\"\"}}]}";
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("base"));
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = static (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = static (_, codePoint) => new GlyphRecord(
+                (uint)codePoint,
+                Enumerable.Repeat((byte)255, 8 * 2).ToArray(),
+                8,
+                2,
+                8,
+                2,
+                0,
+                2,
+                8),
+        };
+
+        await using var runtime = new SymbolPreparationRuntime(
+            context,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            testHooks: hooks);
+        var tileId = new TileId(0, 0, 0);
+        var geometry = new MvtLineGeometry(new[]
+        {
+            (IReadOnlyList<TileLocalPoint>)new[]
+            {
+                new TileLocalPoint(0, 2048),
+                new TileLocalPoint(4096, 2048),
+            },
+        });
+        var decoded = new DecodedVectorTile(new[]
+        {
+            new DecodedLayer("roads", 2, 4096, new[]
+            {
+                new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>()),
+            }),
+        });
+        using var prepared = new SkiaSymbolTilePreparer(
+                new SkiaTileRenderer(),
+                runtime)
+            .PrepareTile("src", tileId, decoded, context.Style, new TileContentRevision(1));
+
+        var pinCount = 0;
+        using var lease = new PreparedTileLease<SkiaPreparedTile>(
+            prepared.Key,
+            _ =>
+            {
+                Interlocked.Increment(ref pinCount);
+                return new LeaseDrawPin<SkiaPreparedTile>(
+                    prepared,
+                    () => Interlocked.Decrement(ref pinCount));
+            },
+            static _ => { });
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(512, 512), 1));
+        var renderer = new SkiaTileRenderer();
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(512, 512), 1);
+        using var frame = renderer.BeginFrame(surface, viewport);
+        var framePlanner = new PointTextLabelFramePlanner<SkiaPreparedTile>(
+            new PointLabelCandidatePlanner(runtime),
+            candidate => candidate.IsDisposed ? null : candidate.PreparedSymbols);
+        using var plan = framePlanner.PrepareFrame(
+            [new LabelFrameItem<SkiaPreparedTile>(new TilePlacement(tileId, 0), lease)],
+            viewport,
+            CancellationToken.None);
+
+        Assert.True(plan.Placements.Count > 1);
+        Assert.Equal(plan.Placements.Count, plan.Placements.Select(static placement => placement.GroupId).Distinct(StringComparer.Ordinal).Count());
+        Assert.All(plan.Placements, static placement => Assert.Single(placement.Glyphs));
+        Assert.Equal(1, pinCount);
+
+        renderer.DrawLabels(frame, plan);
+        using var snapshot = surface.OwnedSurface!.Snapshot();
+        using var encoded = snapshot.Encode(SKEncodedImageFormat.Png, 100);
+        using var rendered = SKBitmap.Decode(encoded);
+        Assert.NotNull(rendered);
+        Assert.Contains(
+            Enumerable.Range(0, rendered!.Width * rendered.Height)
+                .Select(index => rendered.GetPixel(index % rendered.Width, index / rendered.Width)),
+            static pixel => pixel.Alpha > 0);
+
+        plan.Dispose();
+        Assert.Equal(0, pinCount);
+    }
+
     private static (int Width, int Height, SKColor[] Pixels) RenderPixels(double rotation)
     {
         using var surface = SkiaRenderSurface.CreateOwned(new SizeD(64, 64), 1);

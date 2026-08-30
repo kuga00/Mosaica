@@ -9,6 +9,8 @@ namespace Mosaica.Rendering;
 /// <summary>Internal deterministic seams used by the S6b-3 acceptance tests.</summary>
 internal sealed class SymbolPreparationRuntimeTestHooks
 {
+    internal long? RuntimeGeneration { get; init; }
+    internal LineRepeatPhaseRegistryOptions? LineRepeatPhaseRegistryOptions { get; init; }
     internal Action? BeforeCommitPermit { get; init; }
     internal Action<int>? BeforeEnsureCommit { get; init; }
     internal Action? BeforeRegistration { get; init; }
@@ -68,12 +70,15 @@ internal readonly record struct VisibleGlyphDemand(
 /// <summary>Runtime owner for viewport-independent symbol preparation.</summary>
 internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 {
+    private static long s_nextLineRepeatRuntimeGeneration;
     private readonly object _gate = new();
     private readonly StyleDocumentContext _context;
     private readonly IStyleAssetResolver _resolver;
     private readonly RuntimeDiagnosticCollector _collector;
+    private readonly Action _invalidate;
     private readonly LabelPathDiagnosticCollector? _labelPathCollector;
     private readonly GlyphAssetManager _glyphManager;
+    private readonly LineRepeatPhaseRegistry _lineRepeatPhaseRegistry;
     private readonly SpriteAssetManager? _spriteManager;
     private readonly SymbolPreparationRuntimeTestHooks? _testHooks;
     private readonly Func<IReadOnlyList<string>, int, GlyphEnsureResult> _ensureRangeRequested;
@@ -99,10 +104,15 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private long _nextFramePermitId;
     private readonly HashSet<long> _activeFramePermits = [];
     private readonly AsyncLocal<FrameBuildPermit?> _framePermitScope = new();
+    private readonly AsyncLocal<LineRepeatPhaseBuildContext?> _lineRepeatPhaseBuildScope = new();
     private readonly Dictionary<PreparedGlyphRequest, long> _activeIdentityClaims = [];
     private long _nextIdentityClaimId;
     private long _framePermitGateAcquires;
     private long _framePermitGateReleases;
+    private ulong _lineLabelPrerequisiteRevision;
+    private HostingFrameId? _lastLineRepeatPhaseHostingFrame;
+    private ulong _lastLineRepeatPhaseInputDigest;
+    private ulong _lineRepeatPhaseInputRevision;
 
     internal SymbolPreparationRuntime(
         StyleDocumentContext context,
@@ -118,15 +128,27 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(invalidate);
+        _invalidate = invalidate;
         _collector = new RuntimeDiagnosticCollector(context.Style, sink);
         _labelPathCollector = LabelPathDiagnosticRegistry.TryGet(sink, out var labelCollector)
             ? labelCollector
             : null;
+        var runtimeGeneration = testHooks?.RuntimeGeneration
+            ?? Interlocked.Increment(ref s_nextLineRepeatRuntimeGeneration);
+        if (runtimeGeneration <= 0)
+        {
+            throw new InvalidOperationException("Line repeat runtime generation was exhausted.");
+        }
+
+        RuntimeGeneration = runtimeGeneration;
+        _lineRepeatPhaseRegistry = new LineRepeatPhaseRegistry(
+            runtimeGeneration,
+            testHooks?.LineRepeatPhaseRegistryOptions);
         _glyphManager = new GlyphAssetManager(
             context,
             resolver,
             layout,
-            invalidate,
+            InvalidateLineLabelPrerequisites,
             new RuntimeGlyphAssetDiagnosticSink(_labelPathCollector),
             OnControlEvent,
             options);
@@ -160,11 +182,89 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     }
 
     internal StyleDocumentContext Context => _context;
+    internal long RuntimeGeneration { get; }
+    internal LineRepeatPhaseRegistry LineRepeatPhaseRegistry => _lineRepeatPhaseRegistry;
+    internal ulong LineLabelPrerequisiteRevision
+    {
+        get { lock (_gate) return _lineLabelPrerequisiteRevision; }
+    }
+
+    internal void AdvanceLineLabelPrerequisiteRevisionForTesting() =>
+        InvalidateLineLabelPrerequisites();
+
+    internal ulong GetLineRepeatPhaseInputRevision(HostingFrameId hostingFrame, ulong inputDigest)
+    {
+        lock (_gate)
+        {
+            if (_lastLineRepeatPhaseHostingFrame == hostingFrame
+                && _lastLineRepeatPhaseInputDigest == inputDigest)
+            {
+                return _lineRepeatPhaseInputRevision;
+            }
+
+            if (_lineRepeatPhaseInputRevision == ulong.MaxValue)
+            {
+                return ulong.MaxValue;
+            }
+
+            _lastLineRepeatPhaseHostingFrame = hostingFrame;
+            _lastLineRepeatPhaseInputDigest = inputDigest;
+            _lineRepeatPhaseInputRevision++;
+            return _lineRepeatPhaseInputRevision;
+        }
+    }
+
+    internal LineRepeatPhaseBuildContext? CurrentLineRepeatPhaseBuildContext =>
+        _lineRepeatPhaseBuildScope.Value;
+
+    internal IDisposable EnterLineRepeatPhaseBuildContext(LineRepeatPhaseBuildContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        var previous = _lineRepeatPhaseBuildScope.Value;
+        _lineRepeatPhaseBuildScope.Value = context;
+        return new LineRepeatPhaseContextScope(this, previous);
+    }
+
+    private sealed class LineRepeatPhaseContextScope : IDisposable
+    {
+        private readonly SymbolPreparationRuntime _owner;
+        private readonly LineRepeatPhaseBuildContext? _previous;
+        private int _disposed;
+
+        internal LineRepeatPhaseContextScope(
+            SymbolPreparationRuntime owner,
+            LineRepeatPhaseBuildContext? previous)
+        {
+            _owner = owner;
+            _previous = previous;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _owner._lineRepeatPhaseBuildScope.Value = _previous;
+            }
+        }
+    }
     internal CompiledStyle Style => _context.Style;
     internal RuntimeDiagnosticCollector Collector => _collector;
     internal LabelPathDiagnosticCollector? LabelPathCollector => _labelPathCollector;
     internal SpriteAssetManager? SpriteManager => _spriteManager;
     internal int GlyphReadyCapacity => _glyphReadyCapacity;
+
+    private void InvalidateLineLabelPrerequisites()
+    {
+        lock (_gate)
+        {
+            if (_lineLabelPrerequisiteRevision != ulong.MaxValue)
+            {
+                _lineLabelPrerequisiteRevision++;
+            }
+        }
+
+        _invalidate();
+    }
     internal Task DisposeCompletion => _disposeCompletion.Task;
     internal Task ExternalRetirementCompletion => _externalRetirementCompletion.Task;
     internal bool IsExternalRetiring
@@ -754,6 +854,109 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             LabelDiagnosticReason.StraightOnePerFeatureSubset,
             label: new LabelTraceId(labelIdentity, placement, origin, LabelRole.Text),
             detail: "one straight text label per feature; spacing/curved/line-center deferred");
+        return true;
+    }
+
+    internal bool RecordStraightLineSubsetOnce(
+        PreparedSymbolTileData prepared,
+        PreparedLabelIdentity labelIdentity,
+        TilePlacement placement,
+        MapPresentationOrigin origin,
+        LabelPathPresentationLease presentationLease)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(presentationLease);
+        if (!IsOwnedPrepared(prepared) || prepared.IsDisposed || !TryEnterOperation()) return false;
+
+        bool recorded;
+        try
+        {
+            recorded = !prepared.IsDisposed
+                && prepared.TryRecordCapabilityOnce(labelIdentity, FrameCapability.StraightOnePerFeatureSubset);
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+
+        if (!recorded || prepared.IsDisposed) return false;
+        LabelPathCollector?.RecordFrame(
+            presentationLease,
+            LabelDiagnosticOutcome.Reached,
+            LabelDiagnosticReason.StraightOnePerFeatureSubset,
+            label: new LabelTraceId(labelIdentity, placement, origin, LabelRole.Text),
+            detail: "one straight text label per feature; spacing/curved/line-center deferred");
+        return true;
+    }
+
+    /// <summary>
+    /// Records the non-fatal S8c-1 repeated-per-part subset marker in the
+    /// frame-local D5 trace.  It is deliberately separate from runtime
+    /// Unsupported/SkipLabel occurrences.  The exact-lease overload uses a
+    /// weak, bounded prepared-owned marker keyed by label identity and lease;
+    /// the legacy frame-id overload retains its established prepared-lifetime
+    /// behavior for compatibility callers.
+    /// </summary>
+    internal bool RecordRepeatedLineSubsetOnce(
+        PreparedSymbolTileData prepared,
+        PreparedLabelIdentity labelIdentity,
+        TilePlacement placement,
+        MapPresentationOrigin origin,
+        HostingFrameId hostingFrame)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        if (!IsOwnedPrepared(prepared) || prepared.IsDisposed || !TryEnterOperation()) return false;
+
+        bool recorded;
+        try
+        {
+            recorded = !prepared.IsDisposed
+                && prepared.TryRecordCapabilityOnce(labelIdentity, FrameCapability.RepeatedPerPartSubset);
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+
+        if (!recorded || prepared.IsDisposed) return false;
+        LabelPathCollector?.RecordFrame(
+            hostingFrame,
+            LabelDiagnosticOutcome.Reached,
+            LabelDiagnosticReason.RepeatedPerPartSubset,
+            label: new LabelTraceId(labelIdentity, placement, origin, LabelRole.Text),
+            detail: "repeated straight text per source part; tile/wrap cross-frame phase is S8c-2");
+        return true;
+    }
+
+    internal bool RecordRepeatedLineSubsetOnce(
+        PreparedSymbolTileData prepared,
+        PreparedLabelIdentity labelIdentity,
+        TilePlacement placement,
+        MapPresentationOrigin origin,
+        LabelPathPresentationLease presentationLease)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(presentationLease);
+        if (!IsOwnedPrepared(prepared) || prepared.IsDisposed || !TryEnterOperation()) return false;
+
+        bool recorded;
+        try
+        {
+            recorded = !prepared.IsDisposed
+                && prepared.TryRecordRepeatedLineSubsetOnce(labelIdentity, presentationLease);
+        }
+        finally
+        {
+            LeaveOperation();
+        }
+
+        if (!recorded || prepared.IsDisposed) return false;
+        LabelPathCollector?.RecordFrame(
+            presentationLease,
+            LabelDiagnosticOutcome.Reached,
+            LabelDiagnosticReason.RepeatedPerPartSubset,
+            label: new LabelTraceId(labelIdentity, placement, origin, LabelRole.Text),
+            detail: "repeated straight text per source part; tile/wrap cross-frame phase is S8c-2");
         return true;
     }
 
@@ -2268,6 +2471,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 _state = RuntimeState.Disposed;
             }
 
+            _lineRepeatPhaseRegistry.Dispose();
+
             foreach (var prepared in retired)
             {
                 try
@@ -2315,6 +2520,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
                 _state = RuntimeState.Disposed;
             }
+
+            _lineRepeatPhaseRegistry.Dispose();
 
             if (retired is not null)
             {

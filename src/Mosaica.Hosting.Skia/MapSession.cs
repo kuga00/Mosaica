@@ -51,6 +51,17 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
     private Action? _monitorPumpBeforeExitForTesting;
     private bool _running;
     private bool _disposed;
+    private LinePhasePresentationToken? _currentLinePhaseToken;
+    private readonly List<LinePhasePresentationToken> _retainedLinePhaseTokens = [];
+    private ulong _nextLinePhaseTokenIdentity;
+    private long _suppressedLinePhasePromotionRevision;
+    private ulong _suppressedLinePhasePromotionInputDigest;
+    private ulong _linePhaseReadmissionTicketCounter;
+    private ulong _activeLinePhaseReadmissionTicket;
+    private bool _linePhaseReadmissionScheduled;
+    private Func<Action, bool>? _linePhaseReadmissionQueueForTesting;
+    private Action? _beforeLinePhaseReadmissionForTesting;
+    private long _preparedAcquireCountForTesting;
     private long _generation;
     private long _submissionRevision;
     private long _presentationRevision;
@@ -158,6 +169,77 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
 
     internal long TryAcquireFrameCountForTesting =>
         Interlocked.Read(ref _tryAcquireFrameCount);
+
+    internal LinePhasePresentationToken? CurrentLinePhaseTokenForTesting
+    {
+        get { lock (_gate) return _currentLinePhaseToken; }
+    }
+
+    internal int RetainedLinePhaseTokenCountForTesting
+    {
+        get { lock (_gate) return _retainedLinePhaseTokens.Count; }
+    }
+
+    internal long SuppressedLinePhasePromotionRevisionForTesting
+    {
+        get { lock (_gate) return _suppressedLinePhasePromotionRevision; }
+    }
+
+    internal ulong LinePhaseReadmissionTicketCounterForTesting
+    {
+        get { lock (_gate) return _linePhaseReadmissionTicketCounter; }
+    }
+
+    internal ulong ActiveLinePhaseReadmissionTicketForTesting
+    {
+        get { lock (_gate) return _activeLinePhaseReadmissionTicket; }
+    }
+
+    internal bool LinePhaseReadmissionScheduledForTesting
+    {
+        get { lock (_gate) return _linePhaseReadmissionScheduled; }
+    }
+
+    internal long PreparedAcquireCountForTesting => Volatile.Read(ref _preparedAcquireCountForTesting);
+
+    internal Func<Action, bool>? LinePhaseReadmissionQueueForTesting
+    {
+        get { lock (_gate) return _linePhaseReadmissionQueueForTesting; }
+        set { lock (_gate) _linePhaseReadmissionQueueForTesting = value; }
+    }
+
+    internal Action? BeforeLinePhaseReadmissionForTesting
+    {
+        get { lock (_gate) return _beforeLinePhaseReadmissionForTesting; }
+        set { lock (_gate) _beforeLinePhaseReadmissionForTesting = value; }
+    }
+
+    internal void PromoteLinePhaseTokenForTesting(long presentationRevision)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_running || _runtimeOwner is null)
+            {
+                throw new InvalidOperationException("The session is not active.");
+            }
+
+            ReplaceLinePhaseTokenLocked(_generation, presentationRevision, unchecked((ulong)presentationRevision));
+        }
+    }
+
+    internal void SetLinePhaseReadmissionTicketCounterForTesting(ulong value)
+    {
+        if (value == ulong.MaxValue) throw new ArgumentOutOfRangeException(nameof(value));
+        lock (_gate)
+        {
+            if (_linePhaseReadmissionScheduled)
+            {
+                throw new InvalidOperationException("A readmission ticket is active.");
+            }
+
+            _linePhaseReadmissionTicketCounter = value;
+        }
+    }
 
     internal int RawShutdownTaskCountForTesting
     {
@@ -484,6 +566,13 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 return null;
             }
 
+            if (_currentLinePhaseToken is null
+                && _suppressedLinePhasePromotionRevision != 0
+                && _linePhaseReadmissionTicketCounter == ulong.MaxValue)
+            {
+                _ = TryAdmitLinePhaseTokenLocked();
+            }
+
             FrameBuildPermit? permit = null;
             if (_runtimeOwner is not null
                 && !_runtimeOwner.Runtime.TryAcquireFrameBuildPermit(out permit))
@@ -491,7 +580,9 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 return null;
             }
 
-            var hostingFrame = _runtimeOwner?.Runtime.LabelPathCollector is not null
+            // Phase identity is a rendering contract and must not disappear
+            // when the optional diagnostic collector/lease is absent.
+            var hostingFrame = _runtimeOwner is not null
                 ? HostingFrameId.Create(
                     _generation,
                     _submissionRevision,
@@ -506,21 +597,25 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                     presentationScope,
                     _runtimeOwner?.Runtime.LabelPathCollector)
                 : null;
+            var presentationLease = presentationScope?.Lease;
 
             capture = new BuildCapture(
                 _generation,
                 _submissionRevision,
                 hostingFrame,
                 presentationCapability,
+                presentationLease,
                 _viewport,
                 _targetPlacements.ToArray(),
                 _drawablePlacements.ToArray(),
                 _currentHandle,
                 _coordinator,
                 _runtimeOwner,
-                permit);
+                permit,
+                _currentLinePhaseToken);
         }
 
+        LineRepeatPhaseBuildContext? linePhaseContext = null;
         var leases = new Dictionary<TileId, PreparedTileLease<SkiaPreparedTile>>();
         var items = new List<MapFrame.FrameItem>();
         var observations = new List<MapSessionFrameObservation>();
@@ -528,8 +623,30 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         MapPresentationOrigin[] labelOrigins = [];
         try
         {
+            if (capture.RuntimeOwner is not null
+                && capture.Permit is not null
+                && capture.LinePhaseToken is { } capturedLinePhaseToken)
+            {
+                if (!capturedLinePhaseToken.TryAcquireBuildAttempt(
+                        out var capturedLineBuildOwner,
+                        out var capturedBuildAttemptSequence)
+                    || capturedLineBuildOwner is null)
+                {
+                    capture.PresentationCapability?.Abort(
+                        LabelPresentationTerminalReason.FrameUnavailable);
+                    return null;
+                }
+
+                linePhaseContext = new LineRepeatPhaseBuildContext(
+                    capturedLinePhaseToken,
+                    capturedLineBuildOwner,
+                    capturedBuildAttemptSequence,
+                    capture.RuntimeOwner.Runtime.LineLabelPrerequisiteRevision);
+            }
+
             foreach (var group in capture.DrawablePlacements.GroupBy(static placement => placement.Placement.Tile))
             {
+                Interlocked.Increment(ref _preparedAcquireCountForTesting);
                 var acquired = capture.Handle.TryAcquire(group.Key);
                 foreach (var placement in group)
                 {
@@ -575,18 +692,22 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                     .OrderByDescending(static item => item.Origin)
                     .Select(static item => item.Origin)
                     .ToArray();
-                labelPlan = capture.HostingFrame is { } hostingFrame
-                    ? capture.RuntimeOwner.Pass.Planner.PrepareFrame(
+                using var phaseScope = linePhaseContext is null
+                    ? null
+                    : capture.RuntimeOwner.Runtime.EnterLineRepeatPhaseBuildContext(linePhaseContext);
+                try
+                {
+                    labelPlan = capture.RuntimeOwner.Pass.Planner.PrepareFrame(
                         labelItems,
                         capture.Viewport,
-                        hostingFrame,
-                        capture.Permit,
-                        CancellationToken.None)
-                    : capture.RuntimeOwner.Pass.Planner.PrepareFrame(
-                        labelItems,
-                        capture.Viewport,
+                        capture.PresentationLease,
                         capture.Permit,
                         CancellationToken.None);
+                }
+                finally
+                {
+                    linePhaseContext?.ReleaseUnconsumed();
+                }
 
             }
 
@@ -605,6 +726,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                     labelOrigins,
                     capture.HostingFrame,
                     capture.RuntimeOwner?.Runtime.LabelPathCollector,
+                    capture.PresentationLease,
                     presentationScope: null);
             }
             catch
@@ -638,6 +760,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         }
         finally
         {
+            linePhaseContext?.ReleaseUnconsumed();
             capture.Permit?.Dispose();
         }
     }
@@ -677,6 +800,10 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
 
             _disposed = true;
             _running = false;
+            _linePhaseReadmissionScheduled = false;
+            _activeLinePhaseReadmissionTicket = 0;
+            _suppressedLinePhasePromotionRevision = 0;
+            _suppressedLinePhasePromotionInputDigest = 0;
             _currentHandle = null;
             ClearPresentationLocked();
             CancelMonitorCaptureLocked();
@@ -718,12 +845,26 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 firstFault ??= exception;
             }
 
+            Task[] linePhaseDrains;
+            lock (_gate)
+            {
+                linePhaseDrains = _retainedLinePhaseTokens
+                    .Select(static token => token.DrainCompletion)
+                    .ToArray();
+            }
+
+            if (linePhaseDrains.Length > 0)
+            {
+                await Task.WhenAll(linePhaseDrains).ConfigureAwait(false);
+            }
+
             lock (_gate)
             {
                 _shutdowns.RemoveWhere(static task => task.IsCompleted);
                 firstFault ??= _firstShutdownFault;
                 _monitorCapture = null;
                 _monitorTargetCancellation = null;
+                _retainedLinePhaseTokens.Clear();
             }
         }
         catch (Exception exception)
@@ -798,6 +939,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 placement,
                 MapPresentationOrigin.Target)))
             .ToArray();
+        RetireCurrentLinePhaseTokenLocked();
         _presentationRevision = CheckedNext(_presentationRevision);
         _currentHandle = _coordinator.SubmitSnapshot(
             target.Select(static placement => new TileSnapshotItem(placement, 0))
@@ -827,6 +969,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
 
     private void ClearPresentationLocked()
     {
+        RetireCurrentLinePhaseTokenLocked();
         _targetPlacements = Array.Empty<TilePlacement>();
         _stablePlacements = Array.Empty<TilePlacement>();
         _submittedPlacements = Array.Empty<TilePlacement>();
@@ -835,6 +978,176 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         {
             _presentationRevision++;
         }
+    }
+
+    private void ReplaceLinePhaseTokenLocked(
+        long generation,
+        long presentationRevision,
+        ulong promotionInputDigest)
+    {
+        RetireCurrentLinePhaseTokenLocked();
+        PruneDrainedLinePhaseTokensLocked();
+        if (_runtimeOwner is null
+            || _nextLinePhaseTokenIdentity == ulong.MaxValue)
+        {
+            _suppressedLinePhasePromotionRevision = 0;
+            _suppressedLinePhasePromotionInputDigest = 0;
+            return;
+        }
+
+        if (_retainedLinePhaseTokens.Count >= 16)
+        {
+            _suppressedLinePhasePromotionRevision = presentationRevision;
+            _suppressedLinePhasePromotionInputDigest = promotionInputDigest;
+            return;
+        }
+
+        _nextLinePhaseTokenIdentity++;
+        _currentLinePhaseToken = new LinePhasePresentationToken(
+            _nextLinePhaseTokenIdentity,
+            _runtimeOwner.Runtime.RuntimeGeneration,
+            presentationRevision,
+            promotionInputDigest: promotionInputDigest);
+        _suppressedLinePhasePromotionRevision = 0;
+        _suppressedLinePhasePromotionInputDigest = 0;
+    }
+
+    private void RetireCurrentLinePhaseTokenLocked()
+    {
+        var token = _currentLinePhaseToken;
+        _currentLinePhaseToken = null;
+        if (token is null) return;
+        token.RequestRetire();
+        _retainedLinePhaseTokens.Add(token);
+        _ = token.DrainCompletion.ContinueWith(
+            static (_, state) => ((MapSession)state!).RequestLinePhaseReadmission(),
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.None,
+            TaskScheduler.Default);
+        PruneDrainedLinePhaseTokensLocked();
+    }
+
+    private void PruneDrainedLinePhaseTokensLocked() =>
+        _retainedLinePhaseTokens.RemoveAll(static token => token.DrainCompletion.IsCompleted);
+
+    private bool TryAdmitLinePhaseTokenLocked()
+    {
+        PruneDrainedLinePhaseTokensLocked();
+        if (_disposed
+            || !_running
+            || _runtimeOwner is null
+            || _suppressedLinePhasePromotionRevision == 0
+            || _currentLinePhaseToken is not null
+            || _retainedLinePhaseTokens.Count >= 16
+            || _nextLinePhaseTokenIdentity == ulong.MaxValue)
+        {
+            return false;
+        }
+
+        _nextLinePhaseTokenIdentity++;
+        _currentLinePhaseToken = new LinePhasePresentationToken(
+            _nextLinePhaseTokenIdentity,
+            _runtimeOwner.Runtime.RuntimeGeneration,
+            _suppressedLinePhasePromotionRevision,
+            promotionInputDigest: _suppressedLinePhasePromotionInputDigest);
+        _suppressedLinePhasePromotionRevision = 0;
+        _suppressedLinePhasePromotionInputDigest = 0;
+        return true;
+    }
+
+    private void RequestLinePhaseReadmission()
+    {
+        Action? beforeReadmission;
+        lock (_gate) beforeReadmission = _beforeLinePhaseReadmissionForTesting;
+        beforeReadmission?.Invoke();
+
+        Action? worker = null;
+        ulong ticket = 0;
+        bool admitted = false;
+        lock (_gate)
+        {
+            if (_disposed || !_running || _suppressedLinePhasePromotionRevision == 0) return;
+            if (_linePhaseReadmissionTicketCounter == ulong.MaxValue)
+            {
+                admitted = TryAdmitLinePhaseTokenLocked();
+            }
+            else if (!_linePhaseReadmissionScheduled)
+            {
+                _linePhaseReadmissionTicketCounter++;
+                ticket = _linePhaseReadmissionTicketCounter;
+                _activeLinePhaseReadmissionTicket = ticket;
+                _linePhaseReadmissionScheduled = true;
+                worker = () => RunLinePhaseReadmission(ticket);
+            }
+        }
+
+        if (admitted)
+        {
+            RaiseInvalidated(SubmissionRevision);
+            return;
+        }
+
+        if (worker is null) return;
+        var accepted = false;
+        try
+        {
+            accepted = TryQueueLinePhaseReadmission(worker);
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            System.Diagnostics.Debug.WriteLine(exception);
+        }
+
+        if (!accepted) CleanupRejectedLinePhaseReadmission(ticket);
+    }
+
+    private bool TryQueueLinePhaseReadmission(Action worker)
+    {
+        Func<Action, bool>? seam;
+        lock (_gate) seam = _linePhaseReadmissionQueueForTesting;
+        if (seam is not null) return seam(worker);
+        _ = Task.Run(worker);
+        return true;
+    }
+
+    private void CleanupRejectedLinePhaseReadmission(ulong ticket)
+    {
+        var admitted = false;
+        lock (_gate)
+        {
+            if (!_linePhaseReadmissionScheduled
+                || _activeLinePhaseReadmissionTicket != ticket)
+            {
+                return;
+            }
+
+            _linePhaseReadmissionScheduled = false;
+            _activeLinePhaseReadmissionTicket = 0;
+            admitted = TryAdmitLinePhaseTokenLocked();
+        }
+
+        if (admitted) RaiseInvalidated(SubmissionRevision);
+    }
+
+    private void RunLinePhaseReadmission(ulong ticket)
+    {
+        var admitted = false;
+        lock (_gate)
+        {
+            if (_disposed
+                || !_linePhaseReadmissionScheduled
+                || _activeLinePhaseReadmissionTicket != ticket)
+            {
+                return;
+            }
+
+            _linePhaseReadmissionScheduled = false;
+            _activeLinePhaseReadmissionTicket = 0;
+            admitted = TryAdmitLinePhaseTokenLocked();
+        }
+
+        if (admitted) RaiseInvalidated(SubmissionRevision);
     }
 
     private void SetMonitorCaptureLocked(MonitorCapture capture)
@@ -1041,6 +1354,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         ReadyMonitorBeforePromotionForTesting?.Invoke();
         EventHandler<MapFrameInvalidatedEventArgs>? handlers = null;
         MapFrameInvalidatedEventArgs? args = null;
+        EmptyLinePhaseCommit? emptyLinePhaseCommit = null;
         lock (_gate)
         {
             if (!IsCurrentCaptureLocked(capture)
@@ -1064,11 +1378,55 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                     MapPresentationOrigin.Target))
                 .ToArray();
             _presentationRevision = CheckedNext(_presentationRevision);
+            var promotionInputDigest = ComputeLinePhasePromotionInputDigest(
+                capture.TargetPlacements,
+                outcomes);
+            ReplaceLinePhaseTokenLocked(
+                capture.Generation,
+                _presentationRevision,
+                promotionInputDigest);
+            if (readyTiles.Count == 0 && _runtimeOwner is not null)
+            {
+                emptyLinePhaseCommit = new EmptyLinePhaseCommit(
+                    _runtimeOwner.Runtime,
+                    HostingFrameId.Create(
+                        capture.Generation,
+                        capture.SubmissionRevision,
+                        _presentationRevision,
+                        _viewport),
+                    promotionInputDigest);
+            }
             handlers = FrameInvalidated;
             args = new MapFrameInvalidatedEventArgs(capture.Generation, capture.SubmissionRevision);
         }
 
+        if (emptyLinePhaseCommit is { } emptyCommit)
+        {
+            CommitEmptyLinePhase(emptyCommit);
+        }
         DeliverInvalidation(handlers, args);
+    }
+
+    private static void CommitEmptyLinePhase(EmptyLinePhaseCommit capture)
+    {
+        var inputDigest = HashLinePhaseValue(
+            capture.Runtime.LineLabelPrerequisiteRevision,
+            capture.PromotionInputDigest);
+        var hosted = capture.HostingFrame;
+        var viewportDigest = HashLinePhaseOrdinal(
+            hosted.CameraDigest,
+            HashLinePhaseOrdinal(hosted.ViewportDigest, 14695981039346656037UL));
+        var frameKey = new LineRepeatPhaseFrameKey(
+            capture.Runtime.RuntimeGeneration,
+            hosted.SubmissionRevision,
+            hosted.PresentationRevision,
+            viewportDigest,
+            capture.Runtime.GetLineRepeatPhaseInputRevision(hosted, inputDigest),
+            LineRepeatPhaseInputState.Committed,
+            inputDigest);
+        using var resolved = capture.Runtime.LineRepeatPhaseRegistry.Resolve(
+            frameKey,
+            Array.Empty<LineRepeatPhaseDescriptor>());
     }
 
     private bool IsCurrentCaptureLocked(MonitorCapture capture) =>
@@ -1086,6 +1444,53 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         value == long.MaxValue
             ? throw new OverflowException("MapSession counter reached Int64.MaxValue.")
             : value + 1;
+
+    private static ulong ComputeLinePhasePromotionInputDigest(
+        IReadOnlyList<TilePlacement> placements,
+        IReadOnlyDictionary<TileId, TileLoadOutcome> outcomes)
+    {
+        var hash = 14695981039346656037UL;
+        foreach (var placement in placements
+                     .OrderBy(static placement => placement.Tile.Z)
+                     .ThenBy(static placement => placement.Tile.X)
+                     .ThenBy(static placement => placement.Tile.Y)
+                     .ThenBy(static placement => placement.Wrap))
+        {
+            hash = HashLinePhaseValue(unchecked((ulong)placement.Tile.Z), hash);
+            hash = HashLinePhaseValue(unchecked((ulong)placement.Tile.X), hash);
+            hash = HashLinePhaseValue(unchecked((ulong)placement.Tile.Y), hash);
+            hash = HashLinePhaseValue(unchecked((ulong)placement.Wrap), hash);
+            var outcome = outcomes.TryGetValue(placement.Tile, out var value)
+                ? value.Kind
+                : TileLoadOutcomeKind.NotRequested;
+            hash = HashLinePhaseValue((ulong)outcome, hash);
+        }
+
+        return hash;
+    }
+
+    private static ulong HashLinePhaseValue(ulong value, ulong hash)
+    {
+        for (var shift = 0; shift < 64; shift += 8)
+        {
+            hash ^= (byte)(value >> shift);
+            hash *= 1099511628211UL;
+        }
+
+        return hash;
+    }
+
+    private static ulong HashLinePhaseOrdinal(string value, ulong hash)
+    {
+        foreach (var character in value)
+        {
+            hash ^= character;
+            hash *= 1099511628211UL;
+        }
+
+        hash ^= 0xFF;
+        return hash * 1099511628211UL;
+    }
 
     private void EnsureRuntimeOwnerLocked()
     {
@@ -1210,13 +1615,15 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         long SubmissionRevision,
         HostingFrameId? HostingFrame,
         LabelPathPresentationTerminalCapability? PresentationCapability,
+        LabelPathPresentationLease? PresentationLease,
         ViewportSnapshot Viewport,
         IReadOnlyList<TilePlacement> TargetPlacements,
         IReadOnlyList<MapPresentationPlacement> DrawablePlacements,
         TileSnapshotHandle<SkiaPreparedTile> Handle,
         TileLoadCoordinator<SkiaPreparedTile> Coordinator,
         RuntimeOwner? RuntimeOwner,
-        FrameBuildPermit? Permit);
+        FrameBuildPermit? Permit,
+        LinePhasePresentationToken? LinePhaseToken);
 
     private sealed record MonitorCapture(
         long Generation,
@@ -1225,6 +1632,11 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         IReadOnlyList<TilePlacement> TargetPlacements,
         IReadOnlyList<TileId> TargetTiles,
         long Version);
+
+    private sealed record EmptyLinePhaseCommit(
+        SymbolPreparationRuntime Runtime,
+        HostingFrameId HostingFrame,
+        ulong PromotionInputDigest);
 
     private sealed class RuntimeOwner
     {

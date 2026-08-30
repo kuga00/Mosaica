@@ -19,6 +19,7 @@ public sealed class MapFrame : IDisposable
     private readonly FrameItem[] _items;
     private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
     private readonly ResolvedLabelFramePlan<SkiaPreparedTile>? _labelPlan;
+    private readonly LabelPathPresentationLease? _presentationLease;
     private LabelPathPresentationScope? _presentationScope;
     private int _disposed;
     private int _disposeCount;
@@ -35,6 +36,7 @@ public sealed class MapFrame : IDisposable
         IReadOnlyList<MapPresentationOrigin>? labelOrigins = null,
         HostingFrameId? hostingFrame = null,
         LabelPathDiagnosticCollector? diagnostics = null,
+        LabelPathPresentationLease? presentationLease = null,
         LabelPathPresentationScope? presentationScope = null)
     {
         ConstructorObserverForTesting?.Invoke();
@@ -49,6 +51,7 @@ public sealed class MapFrame : IDisposable
         LabelOriginsForTesting = labelOrigins?.ToArray() ?? Array.Empty<MapPresentationOrigin>();
         HostingFrame = hostingFrame;
         LabelPathDiagnostics = diagnostics;
+        _presentationLease = presentationLease;
         _presentationScope = presentationScope;
     }
 
@@ -61,6 +64,7 @@ public sealed class MapFrame : IDisposable
     internal IReadOnlyList<MapPresentationOrigin> LabelOriginsForTesting { get; }
     internal HostingFrameId? HostingFrame { get; }
     internal LabelPathDiagnosticCollector? LabelPathDiagnostics { get; }
+    internal LabelPathPresentationLease? PresentationLeaseForTesting => _presentationLease;
     internal long PresentationRevisionForTesting => HostingFrame?.PresentationRevision ?? -1;
     internal IReadOnlyList<MapPresentationOrigin> OriginsForTesting =>
         _items.Select(static item => item.Origin).ToArray();
@@ -74,6 +78,11 @@ public sealed class MapFrame : IDisposable
             if (_presentationScope is not null)
             {
                 throw new InvalidOperationException("Presentation lifetime was already adopted.");
+            }
+
+            if (!ReferenceEquals(capability.Lease, _presentationLease))
+            {
+                throw new InvalidOperationException("Presentation lease does not match the captured frame lifetime.");
             }
 
             var adopted = capability.AdoptPresentationLifetime();
@@ -118,10 +127,10 @@ public sealed class MapFrame : IDisposable
                     {
                         labelsStarted = true;
                         RenderStageObserverForTesting?.Invoke("DrawLabels");
-                        if (HostingFrame is { } labelFrame)
+                        if (_presentationLease is { } presentationLease)
                         {
                             LabelPathDiagnostics?.RecordFrame(
-                                labelFrame,
+                                presentationLease,
                                 LabelDiagnosticOutcome.Reached,
                                 LabelDiagnosticReason.CommandBuilt,
                                 count: _labelPlan.Placements.Count,
@@ -132,7 +141,7 @@ public sealed class MapFrame : IDisposable
                             renderFrame,
                             _labelPlan,
                             LabelPathDiagnostics,
-                            HostingFrame);
+                            _presentationLease);
                     }
 
                     terminal = _labelPlan is null

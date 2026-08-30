@@ -30,6 +30,7 @@ public sealed class SkiaLabelRenderingTests
         var viewport = SkiaTestFixtures.Viewport(new SizeD(32, 32));
         var frameIdentity = HostingFrameId.Create(1, 2, 3, viewport);
         using var diagnosticScope = collector.BeginPresentation(frameIdentity);
+        var presentationLease = Assert.IsType<LabelPathPresentationLease>(diagnosticScope.Lease);
         var label = new LabelTraceId(
             new PreparedLabelIdentity(
                 "source",
@@ -61,7 +62,7 @@ public sealed class SkiaLabelRenderingTests
         using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
         using var frame = new SkiaTileRenderer().BeginFrame(surface, viewport);
         using var plan = Plan(placement);
-        new SkiaTileRenderer().DrawLabels(frame, plan, collector, frameIdentity);
+        new SkiaTileRenderer().DrawLabels(frame, plan, collector, presentationLease);
         diagnosticScope.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
 
         var events = collector.GetSnapshot()
@@ -83,6 +84,7 @@ public sealed class SkiaLabelRenderingTests
         var viewport = SkiaTestFixtures.Viewport(new SizeD(32, 32));
         var frameIdentity = HostingFrameId.Create(1, 2, 3, viewport);
         using var diagnosticScope = collector.BeginPresentation(frameIdentity);
+        var presentationLease = Assert.IsType<LabelPathPresentationLease>(diagnosticScope.Lease);
         var label = new LabelTraceId(
             new PreparedLabelIdentity(
                 "source",
@@ -114,7 +116,7 @@ public sealed class SkiaLabelRenderingTests
             [Glyph(bitmap: [255])],
             diagnosticLabels: [label])))
         {
-            new SkiaTileRenderer().DrawLabels(frame, plan, collector, frameIdentity);
+            new SkiaTileRenderer().DrawLabels(frame, plan, collector, presentationLease);
         }
 
         using (var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0)))
@@ -132,7 +134,7 @@ public sealed class SkiaLabelRenderingTests
             [Glyph(bitmap: [255])],
             diagnosticLabels: [label])))
         {
-            new SkiaTileRenderer().DrawLabels(frame, plan, collector, frameIdentity);
+            new SkiaTileRenderer().DrawLabels(frame, plan, collector, presentationLease);
         }
 
         using (var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0)))
@@ -151,7 +153,7 @@ public sealed class SkiaLabelRenderingTests
             diagnosticLabels: [label])))
         {
             Assert.Throws<InvalidOperationException>(() =>
-                new SkiaTileRenderer().DrawLabels(frame, plan, collector, frameIdentity));
+                new SkiaTileRenderer().DrawLabels(frame, plan, collector, presentationLease));
         }
 
         diagnosticScope.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
@@ -164,6 +166,154 @@ public sealed class SkiaLabelRenderingTests
             && @event.DrawMetrics is { AlphaWork: > 0 });
         Assert.Contains(events, @event => @event.Label == label && @event.Reason == LabelDiagnosticReason.EmptyPayload);
         Assert.Contains(events, @event => @event.Label == label && @event.Reason == LabelDiagnosticReason.DrawException);
+    }
+
+    [Fact]
+    public async Task A13_D9UsesExactLeaseAcrossSameIdInterleaveAndNullLeaseRecordsNothing()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var viewport = SkiaTestFixtures.Viewport(new SizeD(32, 32));
+        var frameIdentity = HostingFrameId.Create(8, 5, 3, viewport);
+        using var presentationA = collector.BeginPresentation(frameIdentity);
+        using var presentationB = collector.BeginPresentation(frameIdentity);
+        var leaseA = Assert.IsType<LabelPathPresentationLease>(presentationA.Lease);
+        var leaseB = Assert.IsType<LabelPathPresentationLease>(presentationB.Lease);
+        var labelA = Trace(featureOrdinal: 10);
+        var labelB = Trace(featureOrdinal: 20);
+        var drawEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseDraw = new ManualResetEventSlim(false);
+        var drawA = Task.Run(() =>
+        {
+            var adapterA = new TestCanvasAdapter
+            {
+                BeforeImageDraw = () =>
+                {
+                    drawEntered.TrySetResult(true);
+                    releaseDraw.Wait(TimeSpan.FromSeconds(5));
+                },
+            };
+            using var surfaceA = SkiaRenderSurface.ForTesting(
+                adapterA,
+                new SizeD(32, 32),
+                new PhysicalPoint(0, 0));
+            using var frameA = new SkiaTileRenderer().BeginFrame(surfaceA, viewport);
+            using var planA = D9Plan("A", labelA);
+            new SkiaTileRenderer().DrawLabels(frameA, planA, collector, leaseA);
+        });
+
+        await drawEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var adapterB = new TestCanvasAdapter();
+        using (var surfaceB = SkiaRenderSurface.ForTesting(
+                   adapterB,
+                   new SizeD(32, 32),
+                   new PhysicalPoint(0, 0)))
+        using (var frameB = new SkiaTileRenderer().BeginFrame(surfaceB, viewport))
+        using (var planB = D9Plan("B", labelB))
+        {
+            new SkiaTileRenderer().DrawLabels(frameB, planB, collector, leaseB);
+        }
+
+        presentationB.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+        Assert.True(leaseA.IsActive);
+        Assert.False(leaseB.IsActive);
+        releaseDraw.Set();
+        await drawA.WaitAsync(TimeSpan.FromSeconds(5));
+        presentationA.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+
+        using var nullPresentation = collector.BeginPresentation(frameIdentity);
+        var nullLabel = Trace(featureOrdinal: 30);
+        var nullAdapter = new TestCanvasAdapter();
+        using (var nullSurface = SkiaRenderSurface.ForTesting(
+                   nullAdapter,
+                   new SizeD(32, 32),
+                   new PhysicalPoint(0, 0)))
+        using (var nullFrame = new SkiaTileRenderer().BeginFrame(nullSurface, viewport))
+        using (var nullPlan = D9Plan("null", nullLabel))
+        {
+            new SkiaTileRenderer().DrawLabels(
+                nullFrame,
+                nullPlan,
+                collector,
+                presentationLease: null);
+        }
+        Assert.Contains("draw-image", nullAdapter.Operations);
+        nullPresentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+
+        var bundles = collector.GetExport().PresentationFrameBundles
+            .Where(bundle => bundle.HostingFrame == frameIdentity)
+            .ToArray();
+        Assert.Equal(3, bundles.Length);
+        AssertBundle(bundles, labelA, labelB, nullLabel);
+        AssertBundle(bundles, labelB, labelA, nullLabel);
+        var nullBundle = Assert.Single(
+            bundles,
+            bundle => bundle.PresentationSnapshot.Events.All(@event =>
+                @event.Label != labelA && @event.Label != labelB));
+        Assert.DoesNotContain(
+            nullBundle.PresentationSnapshot.Events,
+            @event => @event.Stage == LabelDiagnosticStage.D9Skia || @event.Label == nullLabel);
+
+        static void AssertBundle(
+            IReadOnlyList<PresentationFrameBundle> bundles,
+            LabelTraceId expected,
+            LabelTraceId other,
+            LabelTraceId nullLabel)
+        {
+            var bundle = Assert.Single(
+                bundles,
+                candidate => candidate.PresentationSnapshot.Events.Any(@event => @event.Label == expected));
+            Assert.Contains(
+                bundle.PresentationSnapshot.Events,
+                @event => @event.Label == expected && @event.Reason == LabelDiagnosticReason.Drawn);
+            Assert.Contains(
+                bundle.PresentationSnapshot.Events,
+                @event => @event.Label == expected && @event.Reason == LabelDiagnosticReason.ClipOutside);
+            Assert.DoesNotContain(
+                bundle.PresentationSnapshot.Events,
+                @event => @event.Label == other || @event.Label == nullLabel);
+        }
+
+        static ResolvedLabelFramePlan<SkiaPreparedTile> D9Plan(string group, LabelTraceId label) =>
+            Plan(
+                new LabelPlacementResult(
+                    group + "-drawn",
+                    new ScreenPoint(2, 2),
+                    24,
+                    0,
+                    LabelColor("#ff0000"),
+                    LabelColor("#000000"),
+                    1,
+                    0,
+                    0,
+                    [Glyph(bitmap: [255])],
+                    diagnosticLabels: [label]),
+                new LabelPlacementResult(
+                    group + "-outside",
+                    new ScreenPoint(-100, -100),
+                    24,
+                    0,
+                    LabelColor("#ff0000"),
+                    LabelColor("#000000"),
+                    1,
+                    0,
+                    0,
+                    [Glyph(bitmap: [255])],
+                    diagnosticLabels: [label]));
+
+        static LabelTraceId Trace(int featureOrdinal) => new(
+            new PreparedLabelIdentity(
+                "source",
+                new TileId(0, 0, 0),
+                new TileContentRevision(1),
+                1,
+                "label-" + featureOrdinal,
+                0,
+                "roads",
+                featureOrdinal,
+                0),
+            new TilePlacement(new TileId(0, 0, 0), 0),
+            MapPresentationOrigin.Target,
+            LabelRole.Text);
     }
 
     [Fact]

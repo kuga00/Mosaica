@@ -140,7 +140,8 @@ internal readonly record struct FrameLabelCandidate(
     StableGroupOrderKey StableGroupOrderKey,
     bool Optional = false,
     bool AllowOverlap = false,
-    bool IgnorePlacement = false);
+    bool IgnorePlacement = false,
+    LineRepeatDisplayIdentity? LineRepeatDisplayIdentity = null);
 
 internal readonly record struct ResolvedLabelPlacement(
     FrameLabelCandidate Candidate,

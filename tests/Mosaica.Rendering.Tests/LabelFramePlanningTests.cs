@@ -868,6 +868,9 @@ public sealed class LabelFramePlanningTests
     {
         await using var runtime = CreateRuntime();
         var screenPosition = new ScreenPoint(123.5, -45.25);
+        var repeatIdentity = LineRepeatDisplayIdentity.FrameLocal(
+            new LineRepeatPhaseFrameKey(1, 2, 3, 4, 5, LineRepeatPhaseInputState.Provisional, 6),
+            7);
         var candidate = ManualCandidate(
             "payload",
             PointLabelOrderMode.Source,
@@ -878,7 +881,8 @@ public sealed class LabelFramePlanningTests
             screenPosition: screenPosition,
             rotationDegreesScreen: 17.5,
             baselineX: 3.25,
-            baselineY: -2.75);
+            baselineY: -2.75,
+            lineRepeatDisplayIdentity: repeatIdentity);
         var hooks = new LabelFramePlannerTestHooks
         {
             CandidateFrameFactory = (_, _) => new PointLabelFrameResult(new[] { candidate }, 0),
@@ -900,6 +904,131 @@ public sealed class LabelFramePlanningTests
         Assert.Equal(27, placement.TextSizeLogical);
         Assert.Equal(3.25, glyph.BaselineX);
         Assert.Equal(-2.75, glyph.BaselineY);
+        Assert.Equal(repeatIdentity, placement.LineRepeatDisplayIdentity);
+    }
+
+    [Fact]
+    public async Task A13_CommandBuiltUsesExactLeaseAndNullLeaseRecordsNothing()
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        try
+        {
+            await using var runtime = CreateRuntime(sink: sink);
+            using var prepared = Prepare(runtime, "A");
+            var leaseData = CreateLease(prepared.Tile);
+            var items = new[]
+            {
+                new LabelFrameItem<FakePreparedTile>(
+                    new TilePlacement(prepared.Tile, 0),
+                    leaseData.Lease),
+            };
+            var viewport = Viewport(0);
+            var frame = HostingFrameId.Create(77, 5, 9, viewport);
+            using var presentationA = collector.BeginPresentation(frame);
+            using var presentationB = collector.BeginPresentation(frame);
+            var leaseA = Assert.IsType<LabelPathPresentationLease>(presentationA.Lease);
+            var leaseB = Assert.IsType<LabelPathPresentationLease>(presentationB.Lease);
+
+            using (var permitA = AcquirePermit(runtime))
+            using (var planA = CreateCommandPlanner(runtime, prepared, "command-A").PrepareFrame(
+                       items,
+                       viewport,
+                       leaseA,
+                       permitA,
+                       CancellationToken.None))
+            {
+                Assert.Equal("command-A", Assert.Single(planA.Placements).GroupId);
+            }
+
+            using (var permitB = AcquirePermit(runtime))
+            using (var planB = CreateCommandPlanner(runtime, prepared, "command-B").PrepareFrame(
+                       items,
+                       viewport,
+                       leaseB,
+                       permitB,
+                       CancellationToken.None))
+            {
+                Assert.Equal("command-B", Assert.Single(planB.Placements).GroupId);
+            }
+
+            presentationA.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+            Assert.False(leaseA.IsActive);
+            Assert.True(leaseB.IsActive);
+            var completedA = Assert.Single(
+                collector.GetExport().PresentationFrameBundles,
+                bundle => bundle.HostingFrame == frame);
+            Assert.Single(
+                completedA.PresentationSnapshot.Events,
+                @event => @event.Reason == LabelDiagnosticReason.CommandBuilt
+                    && @event.GroupId == "command-A");
+            Assert.DoesNotContain(
+                completedA.PresentationSnapshot.Events,
+                @event => @event.GroupId == "command-B");
+
+            presentationB.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+            var bundles = collector.GetExport().PresentationFrameBundles
+                .Where(bundle => bundle.HostingFrame == frame)
+                .ToArray();
+            Assert.Equal(2, bundles.Length);
+            var bundleA = Assert.Single(
+                bundles,
+                bundle => bundle.PresentationSnapshot.Events.Any(@event => @event.GroupId == "command-A"));
+            Assert.DoesNotContain(bundleA.PresentationSnapshot.Events, @event => @event.GroupId == "command-B");
+            var bundleB = Assert.Single(
+                bundles,
+                bundle => bundle.PresentationSnapshot.Events.Any(@event => @event.GroupId == "command-B"));
+            Assert.DoesNotContain(bundleB.PresentationSnapshot.Events, @event => @event.GroupId == "command-A");
+
+            using var nullPermit = AcquirePermit(runtime);
+            using var nullPlan = CreateCommandPlanner(runtime, prepared, "command-null").PrepareFrame(
+                items,
+                viewport,
+                presentationLease: null,
+                nullPermit,
+                CancellationToken.None);
+            Assert.Equal("command-null", Assert.Single(nullPlan.Placements).GroupId);
+            Assert.DoesNotContain(
+                collector.GetExport().PresentationFrameBundles
+                    .SelectMany(static bundle => bundle.PresentationSnapshot.Events),
+                @event => @event.GroupId == "command-null");
+        }
+        finally
+        {
+            Assert.Equal(0, collector.ActiveScopeCount);
+            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            collector.Retire();
+        }
+
+        static FrameBuildPermit AcquirePermit(SymbolPreparationRuntime runtime)
+        {
+            Assert.True(runtime.TryAcquireFrameBuildPermit(out var permit));
+            return Assert.IsType<FrameBuildPermit>(permit);
+        }
+
+        static PointTextLabelFramePlanner<FakePreparedTile> CreateCommandPlanner(
+            SymbolPreparationRuntime runtime,
+            PreparedSymbolTileData prepared,
+            string groupId)
+        {
+            var candidate = ManualCandidate(
+                groupId,
+                PointLabelOrderMode.Source,
+                null,
+                null,
+                stableOrdinal: 1);
+            return CreatePlanner(
+                runtime,
+                _ => prepared,
+                new LabelFramePlannerTestHooks
+                {
+                    CandidateFrameFactory = (_, _) => new PointLabelFrameResult(new[] { candidate }, 0),
+                    Resolver = (input, _) => input
+                        .Select(item => new ResolvedLabelPlacement(item, item.ScreenAnchor))
+                        .ToArray(),
+                });
+        }
     }
 
     [Theory]
@@ -1244,7 +1373,8 @@ public sealed class LabelFramePlanningTests
         string text = "A",
         Func<int, GlyphRecord?>? glyphFactory = null,
         string? paintJson = null,
-        double? minZoom = null)
+        double? minZoom = null,
+        IRuntimeDiagnosticSink? sink = null)
     {
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(StyleJson(text, paintJson, minZoom)), new StyleBaseLocation("base"));
         var hooks = new SymbolPreparationRuntimeTestHooks
@@ -1258,6 +1388,7 @@ public sealed class LabelFramePlanningTests
             new NoopResolver(),
             GlyphBitmapLayout.Create(0, 0),
             static () => { },
+            sink: sink,
             testHooks: hooks);
     }
 
@@ -1311,7 +1442,8 @@ public sealed class LabelFramePlanningTests
         bool optional = false,
         bool allowOverlap = true,
         bool ignorePlacement = false,
-        ReadOnlyMemory<byte>? bitmap = null)
+        ReadOnlyMemory<byte>? bitmap = null,
+        LineRepeatDisplayIdentity? lineRepeatDisplayIdentity = null)
     {
         var canonicalTile = tile ?? new TileId(0, 0, 0);
         var placement = new TilePlacement(canonicalTile, 0);
@@ -1348,7 +1480,8 @@ public sealed class LabelFramePlanningTests
             stable,
             Optional: optional,
             AllowOverlap: allowOverlap,
-            IgnorePlacement: ignorePlacement);
+            IgnorePlacement: ignorePlacement,
+            LineRepeatDisplayIdentity: lineRepeatDisplayIdentity);
         return new PointTextCandidate(candidate, layout);
     }
 
@@ -1504,5 +1637,10 @@ public sealed class LabelFramePlanningTests
 
         public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) =>
             ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+    }
+
+    private sealed class Sink : IRuntimeDiagnosticSink
+    {
+        public void Report(RuntimeDiagnosticEvent @event) { }
     }
 }

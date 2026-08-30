@@ -323,6 +323,7 @@ internal sealed class PreparedSymbolTileData : IDisposable
     private readonly Dictionary<PreparedSpriteLedgerKey, ulong> _spriteLedger = [];
     private readonly HashSet<PreparedCapabilityKey> _capabilityLedger = [];
     private readonly HashSet<PreparedIconCapabilityKey> _iconCapabilityLedger = [];
+    private readonly List<RepeatedSubsetLeaseMarker> _repeatedSubsetLeaseMarkers = [];
     private readonly int _capabilityLedgerLimit;
     private readonly int _iconCapabilityLedgerLimit;
 
@@ -630,6 +631,56 @@ internal sealed class PreparedSymbolTileData : IDisposable
         }
     }
 
+    internal bool TryRecordRepeatedLineSubsetOnce(
+        PreparedLabelIdentity identity,
+        LabelPathPresentationLease presentationLease)
+    {
+        ArgumentNullException.ThrowIfNull(presentationLease);
+        lock (_gate)
+        {
+            if (_disposed || !presentationLease.IsActive) return false;
+            PruneRepeatedSubsetLeaseMarkersLocked();
+            var marker = _repeatedSubsetLeaseMarkers.FirstOrDefault(item =>
+                item.Lease.TryGetTarget(out var current)
+                && ReferenceEquals(current, presentationLease));
+            if (marker is null)
+            {
+                if (_repeatedSubsetLeaseMarkers.Count
+                    >= LabelPathDiagnosticCollector.MaxActivePresentationScopes)
+                {
+                    throw new InvalidOperationException(
+                        "Prepared repeated-subset presentation marker limit exceeded.");
+                }
+
+                marker = new RepeatedSubsetLeaseMarker(presentationLease);
+                _repeatedSubsetLeaseMarkers.Add(marker);
+            }
+
+            if (marker.Labels.Contains(identity)) return false;
+            if (marker.Labels.Count >= _capabilityLedgerLimit)
+            {
+                throw new InvalidOperationException(
+                    "Prepared repeated-subset label marker limit exceeded.");
+            }
+
+            marker.Labels.Add(identity);
+            return true;
+        }
+    }
+
+    internal int RepeatedSubsetPresentationMarkerCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_disposed) return 0;
+                PruneRepeatedSubsetLeaseMarkersLocked();
+                return _repeatedSubsetLeaseMarkers.Sum(static marker => marker.Labels.Count);
+            }
+        }
+    }
+
     internal bool TryRecordIconCapabilityOnce(
         PreparedLabelIdentity identity,
         SpritePixelRatio ratio,
@@ -671,6 +722,7 @@ internal sealed class PreparedSymbolTileData : IDisposable
             _spriteLedger.Clear();
             _capabilityLedger.Clear();
             _iconCapabilityLedger.Clear();
+            _repeatedSubsetLeaseMarkers.Clear();
             notify = true;
         }
 
@@ -683,6 +735,24 @@ internal sealed class PreparedSymbolTileData : IDisposable
         internal bool RetryRequired { get; set; }
         internal bool RetryInFlight { get; set; }
         internal ulong RetryGeneration { get; set; }
+    }
+
+    private void PruneRepeatedSubsetLeaseMarkersLocked()
+    {
+        for (var index = _repeatedSubsetLeaseMarkers.Count - 1; index >= 0; index--)
+        {
+            if (!_repeatedSubsetLeaseMarkers[index].Lease.TryGetTarget(out var lease)
+                || !lease.IsActive)
+            {
+                _repeatedSubsetLeaseMarkers.RemoveAt(index);
+            }
+        }
+    }
+
+    private sealed class RepeatedSubsetLeaseMarker(LabelPathPresentationLease lease)
+    {
+        internal WeakReference<LabelPathPresentationLease> Lease { get; } = new(lease);
+        internal HashSet<PreparedLabelIdentity> Labels { get; } = [];
     }
 
     internal sealed class RetryPermit : IDisposable

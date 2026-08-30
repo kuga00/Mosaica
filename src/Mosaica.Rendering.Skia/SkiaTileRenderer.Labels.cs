@@ -679,7 +679,7 @@ public sealed partial class SkiaTileRenderer
     public void DrawLabels(
         SkiaRenderFrame frame,
         ResolvedLabelFramePlan<SkiaPreparedTile> plan)
-        => DrawLabelsCore(frame, plan, diagnostics: null, hostingFrame: null);
+        => DrawLabelsCore(frame, plan, diagnostics: null, presentationLease: null);
 
     /// <summary>
     /// Hosting-only diagnostic seam.  The public ILabelRenderer contract stays
@@ -690,14 +690,14 @@ public sealed partial class SkiaTileRenderer
         SkiaRenderFrame frame,
         ResolvedLabelFramePlan<SkiaPreparedTile> plan,
         LabelPathDiagnosticCollector? diagnostics,
-        HostingFrameId? hostingFrame)
-        => DrawLabelsCore(frame, plan, diagnostics, hostingFrame);
+        LabelPathPresentationLease? presentationLease)
+        => DrawLabelsCore(frame, plan, diagnostics, presentationLease);
 
     private void DrawLabelsCore(
         SkiaRenderFrame frame,
         ResolvedLabelFramePlan<SkiaPreparedTile> plan,
         LabelPathDiagnosticCollector? diagnostics,
-        HostingFrameId? hostingFrame)
+        LabelPathPresentationLease? presentationLease)
     {
         ArgumentNullException.ThrowIfNull(frame);
         ArgumentNullException.ThrowIfNull(plan);
@@ -714,13 +714,13 @@ public sealed partial class SkiaTileRenderer
 
         if (frame.IsNoOp)
         {
-            if (diagnostics is not null && hostingFrame is not null)
+            if (diagnostics is not null && presentationLease is not null)
             {
                 foreach (var placement in plan.Placements)
                 {
                     RecordSkiaForLabels(
                         diagnostics,
-                        hostingFrame,
+                        presentationLease,
                         placement.DiagnosticLabels,
                         LabelRole.Text,
                         LabelDiagnosticOutcome.Terminal,
@@ -728,7 +728,7 @@ public sealed partial class SkiaTileRenderer
                         detail: "Skia render frame is no-op");
                     RecordSkiaForLabels(
                         diagnostics,
-                        hostingFrame,
+                        presentationLease,
                         placement.DiagnosticLabels,
                         LabelRole.Icon,
                         LabelDiagnosticOutcome.Terminal,
@@ -741,7 +741,7 @@ public sealed partial class SkiaTileRenderer
         }
 
         var profile = SdfProfileForTesting ?? SkiaSdfTextProfile.Default;
-        var diagnosticLabelsEnabled = diagnostics is not null && hostingFrame is not null;
+        var diagnosticLabelsEnabled = diagnostics is not null && presentationLease is not null;
         List<SkiaValidatedPlacement> validated;
         try
         {
@@ -755,7 +755,7 @@ public sealed partial class SkiaTileRenderer
                 {
                     RecordSkiaForLabels(
                         diagnostics,
-                        hostingFrame,
+                        presentationLease,
                         placement.DiagnosticLabels,
                         LabelRole.Text,
                         LabelDiagnosticOutcome.Terminal,
@@ -763,7 +763,7 @@ public sealed partial class SkiaTileRenderer
                         detail: "placement validation failed");
                     RecordSkiaForLabels(
                         diagnostics,
-                        hostingFrame,
+                        presentationLease,
                         placement.DiagnosticLabels,
                         LabelRole.Icon,
                         LabelDiagnosticOutcome.Terminal,
@@ -785,7 +785,7 @@ public sealed partial class SkiaTileRenderer
             {
                 RecordSkiaForLabels(
                     diagnostics,
-                    hostingFrame,
+                    presentationLease,
                     item.DiagnosticLabels,
                     LabelRole.Text,
                     LabelDiagnosticOutcome.Terminal,
@@ -793,7 +793,7 @@ public sealed partial class SkiaTileRenderer
                     detail: "placement has no glyph or icon payload");
                 RecordSkiaForLabels(
                     diagnostics,
-                    hostingFrame,
+                    presentationLease,
                     item.DiagnosticLabels,
                     LabelRole.Icon,
                     LabelDiagnosticOutcome.Terminal,
@@ -827,7 +827,7 @@ public sealed partial class SkiaTileRenderer
 
             foreach (var placement in validated)
             {
-                DrawPlacement(frame, placement, atlas, spriteLease, diagnostics, hostingFrame);
+                DrawPlacement(frame, placement, atlas, spriteLease, diagnostics, presentationLease);
             }
         }
         catch (Exception exception)
@@ -1129,7 +1129,7 @@ public sealed partial class SkiaTileRenderer
         SkiaGlyphAtlasLease? atlas,
         SkiaSpriteImageLease? spriteLease,
         LabelPathDiagnosticCollector? diagnostics,
-        HostingFrameId? hostingFrame)
+        LabelPathPresentationLease? presentationLease)
     {
         var canvas = frame.Surface.Adapter;
         var checkpoint = canvas.Save();
@@ -1139,18 +1139,18 @@ public sealed partial class SkiaTileRenderer
             canvas.Translate(
                 ToFiniteFloat(placement.Placement.ScreenPosition.X, nameof(placement.Placement.ScreenPosition)),
                 ToFiniteFloat(placement.Placement.ScreenPosition.Y, nameof(placement.Placement.ScreenPosition)));
-            DrawIconPass(frame, placement, spriteLease, diagnostics, hostingFrame);
+            DrawIconPass(frame, placement, spriteLease, diagnostics, presentationLease);
             canvas.RotateDegrees(
                 ToFiniteFloat(placement.Placement.RotationDegreesScreen, nameof(placement.Placement.RotationDegreesScreen)));
-            DrawGlyphPass(frame, placement, atlas, halo: true, diagnostics, hostingFrame);
-            DrawGlyphPass(frame, placement, atlas, halo: false, diagnostics, hostingFrame);
+            DrawGlyphPass(frame, placement, atlas, halo: true, diagnostics, presentationLease);
+            DrawGlyphPass(frame, placement, atlas, halo: false, diagnostics, presentationLease);
         }
         catch (Exception exception)
         {
             drawFailure = ExceptionDispatchInfo.Capture(exception);
             RecordSkiaForLabels(
                 diagnostics,
-                hostingFrame,
+                presentationLease,
                 placement.DiagnosticLabels,
                 LabelRole.Text,
                 LabelDiagnosticOutcome.Terminal,
@@ -1158,7 +1158,7 @@ public sealed partial class SkiaTileRenderer
                 detail: "label placement draw failed");
             RecordSkiaForLabels(
                 diagnostics,
-                hostingFrame,
+                presentationLease,
                 placement.DiagnosticLabels,
                 LabelRole.Icon,
                 LabelDiagnosticOutcome.Terminal,
@@ -1192,7 +1192,7 @@ public sealed partial class SkiaTileRenderer
         SkiaGlyphAtlasLease? atlas,
         bool halo,
         LabelPathDiagnosticCollector? diagnostics,
-        HostingFrameId? hostingFrame)
+        LabelPathPresentationLease? presentationLease)
     {
         if (placement.Glyphs.Count > 0 && atlas is null)
         {
@@ -1203,7 +1203,7 @@ public sealed partial class SkiaTileRenderer
         {
             RecordSkiaForLabels(
                 diagnostics,
-                hostingFrame,
+                presentationLease,
                 placement.DiagnosticLabels,
                 LabelRole.Text,
                 LabelDiagnosticOutcome.Terminal,
@@ -1217,7 +1217,7 @@ public sealed partial class SkiaTileRenderer
         {
             RecordSkiaForLabels(
                 diagnostics,
-                hostingFrame,
+                presentationLease,
                 placement.DiagnosticLabels,
                 LabelRole.Text,
                 LabelDiagnosticOutcome.Terminal,
@@ -1256,7 +1256,7 @@ public sealed partial class SkiaTileRenderer
                     paint.Paint);
                 RecordSkiaForLabels(
                     diagnostics,
-                    hostingFrame,
+                    presentationLease,
                     placement.DiagnosticLabels,
                     LabelRole.Text,
                     LabelDiagnosticOutcome.Reached,
@@ -1274,7 +1274,7 @@ public sealed partial class SkiaTileRenderer
                 bodyFailure = ExceptionDispatchInfo.Capture(exception);
                 RecordSkiaForLabels(
                     diagnostics,
-                    hostingFrame,
+                    presentationLease,
                     placement.DiagnosticLabels,
                     LabelRole.Text,
                     LabelDiagnosticOutcome.Terminal,
@@ -1331,13 +1331,13 @@ public sealed partial class SkiaTileRenderer
         SkiaValidatedPlacement placement,
         SkiaSpriteImageLease? spriteLease,
         LabelPathDiagnosticCollector? diagnostics,
-        HostingFrameId? hostingFrame)
+        LabelPathPresentationLease? presentationLease)
     {
         if (placement.Icons.Count == 0)
         {
             RecordSkiaForLabels(
                 diagnostics,
-                hostingFrame,
+                presentationLease,
                 placement.DiagnosticLabels,
                 LabelRole.Icon,
                 LabelDiagnosticOutcome.Terminal,
@@ -1381,7 +1381,7 @@ public sealed partial class SkiaTileRenderer
                     paint);
                 RecordSkiaForLabels(
                     diagnostics,
-                    hostingFrame,
+                    presentationLease,
                     placement.DiagnosticLabels,
                     LabelRole.Icon,
                     LabelDiagnosticOutcome.Reached,
@@ -1399,7 +1399,7 @@ public sealed partial class SkiaTileRenderer
                 drawFailure = ExceptionDispatchInfo.Capture(exception);
                 RecordSkiaForLabels(
                     diagnostics,
-                    hostingFrame,
+                    presentationLease,
                     placement.DiagnosticLabels,
                     LabelRole.Icon,
                     LabelDiagnosticOutcome.Terminal,
@@ -1467,7 +1467,7 @@ public sealed partial class SkiaTileRenderer
 
     private static void RecordSkiaForLabels(
         LabelPathDiagnosticCollector? diagnostics,
-        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease,
         IReadOnlyList<LabelTraceId> labels,
         LabelRole role,
         LabelDiagnosticOutcome outcome,
@@ -1478,7 +1478,7 @@ public sealed partial class SkiaTileRenderer
         // This guard intentionally precedes the identity loop and event
         // construction.  The disabled path must not allocate diagnostic
         // identities, strings, or event objects.
-        if (diagnostics is null || hostingFrame is null)
+        if (diagnostics is null || presentationLease is null)
         {
             return;
         }
@@ -1491,7 +1491,7 @@ public sealed partial class SkiaTileRenderer
             }
 
             diagnostics.RecordFrame(
-                hostingFrame.Value,
+                presentationLease,
                 reason == LabelDiagnosticReason.ClipOutside
                     ? LabelDiagnosticOutcome.Terminal
                     : outcome,

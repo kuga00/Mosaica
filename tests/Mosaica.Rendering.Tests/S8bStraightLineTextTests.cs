@@ -60,7 +60,7 @@ public sealed class S8bStraightLineTextTests
         var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
             [new VisiblePreparedSymbolTile(prepared, placement)], viewport);
 
-        var candidate = Assert.Single(result.Candidates);
+        var candidate = Assert.Single(result.Candidates, static value => value.Layout.RepeatOrdinal == 0);
         Assert.True(prepared.Labels[0].Geometry.IsLine);
         Assert.Equal("A", candidate.Layout.Text);
         Assert.NotEmpty(candidate.Layout.Glyphs);
@@ -95,7 +95,7 @@ public sealed class S8bStraightLineTextTests
         var tieResult = new PointLabelCandidatePlanner(tieRuntime).PrepareFrame(
             [new VisiblePreparedSymbolTile(tiePrepared, new TilePlacement(tiePrepared.Tile, 0))],
             viewport);
-        var tieCandidate = Assert.Single(tieResult.Candidates);
+        var tieCandidate = Assert.Single(tieResult.Candidates, static value => value.Layout.RepeatOrdinal == 0);
         var firstPartMidpoint = projector.Project(new RenderInputPoint.TileLocal(
             new TileLocalPoint(2048, 1000),
             new TileGeometryContext(new TilePlacement(tiePrepared.Tile, 0), 4096)));
@@ -125,9 +125,11 @@ public sealed class S8bStraightLineTextTests
             projector);
         var expected = Assert.Single(path.Parts).Sample(path.Parts[0].TotalLengthLogical / 2.0).Position;
 
-        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
-            [new VisiblePreparedSymbolTile(prepared, placement)],
-            viewport).Candidates);
+        var candidate = Assert.Single(
+            new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, placement)],
+                viewport).Candidates,
+            static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(expected.X, candidate.Candidate.ScreenAnchor.X, 10);
         Assert.Equal(expected.Y, candidate.Candidate.ScreenAnchor.Y, 10);
     }
@@ -353,9 +355,9 @@ public sealed class S8bStraightLineTextTests
         var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
             [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
             Viewport(0, new WorldXY(0, 0)));
-        Assert.Equal(2, result.Candidates.Count);
+        Assert.Equal(6, result.Candidates.Count);
         var resolved = LabelCandidateResolver.Resolve(result.AllCandidates, new LabelCollisionIndex());
-        Assert.Single(resolved);
+        Assert.Equal(3, resolved.Count);
     }
 
     [Fact]
@@ -374,20 +376,26 @@ public sealed class S8bStraightLineTextTests
         await using var mapRuntime = CreateRuntime(line, "", "\"text-rotate\":10,\"text-rotation-alignment\":\"map\"");
         using var mapPrepared = Prepare(mapRuntime, geometry);
         var mapViewport = Viewport(0, new WorldXY(0, 0), bearing: 30);
-        var mapCandidate = Assert.Single(new PointLabelCandidatePlanner(mapRuntime).PrepareFrame(
-            [new VisiblePreparedSymbolTile(mapPrepared, new TilePlacement(mapPrepared.Tile, 0))], mapViewport).Candidates);
+        var mapCandidate = Assert.Single(
+            new PointLabelCandidatePlanner(mapRuntime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(mapPrepared, new TilePlacement(mapPrepared.Tile, 0))], mapViewport).Candidates,
+            static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(-20, mapCandidate.Layout.RotationDegreesScreen, 8);
 
         await using var viewportRuntime = CreateRuntime(line, "", "\"text-rotate\":10,\"text-rotation-alignment\":\"viewport\"");
         using var viewportPrepared = Prepare(viewportRuntime, geometry);
-        var viewportCandidate = Assert.Single(new PointLabelCandidatePlanner(viewportRuntime).PrepareFrame(
-            [new VisiblePreparedSymbolTile(viewportPrepared, new TilePlacement(viewportPrepared.Tile, 0))], mapViewport).Candidates);
+        var viewportCandidate = Assert.Single(
+            new PointLabelCandidatePlanner(viewportRuntime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(viewportPrepared, new TilePlacement(viewportPrepared.Tile, 0))], mapViewport).Candidates,
+            static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(10, viewportCandidate.Layout.RotationDegreesScreen, 8);
 
         await using var autoRuntime = CreateRuntime(line, "", "\"text-rotate\":10,\"text-rotation-alignment\":\"auto\"");
         using var autoPrepared = Prepare(autoRuntime, geometry);
-        var autoCandidate = Assert.Single(new PointLabelCandidatePlanner(autoRuntime).PrepareFrame(
-            [new VisiblePreparedSymbolTile(autoPrepared, new TilePlacement(autoPrepared.Tile, 0))], mapViewport).Candidates);
+        var autoCandidate = Assert.Single(
+            new PointLabelCandidatePlanner(autoRuntime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(autoPrepared, new TilePlacement(autoPrepared.Tile, 0))], mapViewport).Candidates,
+            static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(-20, autoCandidate.Layout.RotationDegreesScreen, 8);
 
         await using var reversedRuntime = CreateRuntime(
@@ -402,9 +410,11 @@ public sealed class S8bStraightLineTextTests
                 new TileLocalPoint(0, 2048),
             },
         }));
-        var reversedCandidate = Assert.Single(new PointLabelCandidatePlanner(reversedRuntime).PrepareFrame(
-            [new VisiblePreparedSymbolTile(reversedPrepared, new TilePlacement(reversedPrepared.Tile, 0))],
-            Viewport(0, new WorldXY(0, 0))).Candidates);
+        var reversedCandidate = Assert.Single(
+            new PointLabelCandidatePlanner(reversedRuntime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(reversedPrepared, new TilePlacement(reversedPrepared.Tile, 0))],
+                Viewport(0, new WorldXY(0, 0))).Candidates,
+            static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(0, reversedCandidate.Layout.RotationDegreesScreen, 8);
     }
 
@@ -458,9 +468,11 @@ public sealed class S8bStraightLineTextTests
             "",
             $"\"text-rotate\":{textRotate.ToString(System.Globalization.CultureInfo.InvariantCulture)},\"text-rotation-alignment\":\"{alignment}\"");
         using var prepared = Prepare(runtime, geometry);
-        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
-            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
-            Viewport(0, new WorldXY(0, 0))).Candidates);
+        var candidate = Assert.Single(
+            new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(0, new WorldXY(0, 0))).Candidates,
+            static value => value.Layout.RepeatOrdinal == 0);
         Assert.Equal(expectedRotation, candidate.Layout.RotationDegreesScreen, 6);
     }
 
@@ -629,7 +641,7 @@ public sealed class S8bStraightLineTextTests
         var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
             [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
             Viewport(0, new WorldXY(0, 0)));
-        Assert.Equal("A", Assert.Single(result.Candidates).Layout.Text);
+        Assert.Equal("A", Assert.Single(result.Candidates, static value => value.Layout.RepeatOrdinal == 0).Layout.Text);
     }
 
     [Fact]
@@ -656,16 +668,19 @@ public sealed class S8bStraightLineTextTests
             using var presentation = collector.BeginPresentation(frame);
             var planner = new PointLabelCandidatePlanner(runtime);
             Assert.Single(planner.PrepareFrame(
-                [new VisiblePreparedSymbolTile(prepared, placement)], viewport, frame).Candidates);
+                [new VisiblePreparedSymbolTile(prepared, placement)], viewport, frame).Candidates,
+                static value => value.Layout.RepeatOrdinal == 0);
             Assert.Single(planner.PrepareFrame(
-                [new VisiblePreparedSymbolTile(prepared, placement)], viewport, frame).Candidates);
+                [new VisiblePreparedSymbolTile(prepared, placement)], viewport, frame).Candidates,
+                static value => value.Layout.RepeatOrdinal == 0);
             Assert.Single(planner.PrepareFrame(
-                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 1))], viewport, frame).Candidates);
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 1))], viewport, frame).Candidates,
+                static value => value.Layout.RepeatOrdinal == 0);
             presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
 
             var events = collector.GetSnapshot()
                 .SelectMany(static snapshot => snapshot.Events)
-                .Where(static @event => @event.Reason == LabelDiagnosticReason.StraightOnePerFeatureSubset)
+                .Where(static @event => @event.Reason == LabelDiagnosticReason.RepeatedPerPartSubset)
                 .ToArray();
             Assert.Single(events);
             Assert.Equal(1, prepared.CapabilityLedgerCount);
@@ -711,14 +726,14 @@ public sealed class S8bStraightLineTextTests
             var first = planner.PrepareFrame(
                 [new VisiblePreparedSymbolTile(prepared, placement)],
                 Viewport(0, new WorldXY(0, 0)));
-            Assert.Single(first.Candidates);
+            Assert.Single(first.Candidates, static value => value.Layout.RepeatOrdinal == 0);
             Assert.Equal(1, calls);
             Assert.Equal(1, ensureCalls);
 
             var second = planner.PrepareFrame(
                 [new VisiblePreparedSymbolTile(prepared, placement)],
                 Viewport(0, new WorldXY(0, 0)));
-            Assert.Single(second.Candidates);
+            Assert.Single(second.Candidates, static value => value.Layout.RepeatOrdinal == 0);
             Assert.Equal(2, calls);
         }
         finally
@@ -840,7 +855,7 @@ public sealed class S8bStraightLineTextTests
         Assert.Contains(prepared.Labels, label => label.Layer.Id == "water_name_line-ja");
         var waterMarkers = collector.GetSnapshot()
             .SelectMany(static snapshot => snapshot.Events)
-            .Where(static @event => @event.Reason == LabelDiagnosticReason.StraightOnePerFeatureSubset)
+            .Where(static @event => @event.Reason == LabelDiagnosticReason.RepeatedPerPartSubset)
             .ToArray();
         Assert.Equal(2, waterMarkers.Length);
         Assert.Single(waterMarkers, @event => @event.Label?.Prepared == waterLatin.Layout.LabelIdentity);
@@ -923,18 +938,20 @@ public sealed class S8bStraightLineTextTests
         var roadByLayer = visibleCandidates
             .Where(candidate => candidate.Layout.LabelIdentity.StyleLayerId is "road_label" or "road_label-ja")
             .ToArray();
-        Assert.Equal(2, roadByLayer.Length);
+        Assert.True(roadByLayer.Length >= 2);
         var roadLatin = Assert.Single(
             roadByLayer,
-            candidate => candidate.Layout.LabelIdentity.StyleLayerId == "road_label");
+            candidate => candidate.Layout.LabelIdentity.StyleLayerId == "road_label"
+                && candidate.Layout.RepeatOrdinal == 0);
         var roadJapanese = Assert.Single(
             roadByLayer,
-            candidate => candidate.Layout.LabelIdentity.StyleLayerId == "road_label-ja");
+            candidate => candidate.Layout.LabelIdentity.StyleLayerId == "road_label-ja"
+                && candidate.Layout.RepeatOrdinal == 0);
         Assert.Equal("Route Latin", roadLatin.Layout.Text);
         Assert.Equal("道-日本語", roadJapanese.Layout.Text);
         var roadMarkers = collector.GetSnapshot()
             .SelectMany(static snapshot => snapshot.Events)
-            .Where(static @event => @event.Reason == LabelDiagnosticReason.StraightOnePerFeatureSubset)
+            .Where(static @event => @event.Reason == LabelDiagnosticReason.RepeatedPerPartSubset)
             .Where(static @event => @event.Label?.Prepared.StyleLayerId is "road_label" or "road_label-ja")
             .ToArray();
         Assert.Equal(2, roadMarkers.Length);
@@ -1206,12 +1223,12 @@ public sealed class S8bStraightLineTextTests
                 [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
                 viewport,
                 frame);
-            Assert.Equal(2, result.Candidates.Count);
+            Assert.Equal(6, result.Candidates.Count);
             presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
 
             var markers = collector.GetSnapshot()
                 .SelectMany(static snapshot => snapshot.Events)
-                .Where(static @event => @event.Reason == LabelDiagnosticReason.StraightOnePerFeatureSubset)
+                .Where(static @event => @event.Reason == LabelDiagnosticReason.RepeatedPerPartSubset)
                 .ToArray();
             Assert.Equal(2, markers.Length);
             Assert.Equal(2, markers.Select(static @event => @event.Label?.Prepared.FeatureStableOrdinal).Distinct().Count());

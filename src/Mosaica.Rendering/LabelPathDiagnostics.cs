@@ -57,6 +57,8 @@ internal enum LabelDiagnosticReason
     MultilineLineText,
     LinePlacementMismatch,
     StraightOnePerFeatureSubset,
+    RepeatedPerPartSubset,
+    LineRepeatCapacityExcluded,
     UnsupportedGeometry,
     EvaluationFailure,
     TextNotEvaluated,
@@ -1342,7 +1344,18 @@ internal abstract class LabelPathScope : IDisposable
     private void Finish(bool abort, LabelPresentationTerminalReason reason = LabelPresentationTerminalReason.None)
     {
         if (Interlocked.Exchange(ref _completed, 1) != 0) return;
-        _owner?.Complete(this, abort, reason);
+        try
+        {
+            _owner?.Complete(this, abort, reason);
+        }
+        finally
+        {
+            OnFinished();
+        }
+    }
+
+    protected virtual void OnFinished()
+    {
     }
 
     public void Dispose() => Complete();
@@ -1358,22 +1371,59 @@ internal sealed class LabelPathPreparationScope : LabelPathScope
 
 internal sealed class LabelPathPresentationScope : LabelPathScope
 {
-    internal LabelPathPresentationScope(LabelPathDiagnosticCollector? owner, long id, HostingFrameId identity)
-        : base(owner, id) => Identity = identity;
+    private LabelPathPresentationLease? _lease;
+
+    internal LabelPathPresentationScope(
+        LabelPathDiagnosticCollector? owner,
+        long id,
+        HostingFrameId identity,
+        LabelPathPresentationLease? lease = null)
+        : base(owner, id)
+    {
+        Identity = identity;
+        _lease = lease;
+    }
 
     internal HostingFrameId Identity { get; }
+    internal LabelPathPresentationLease? Lease => Volatile.Read(ref _lease);
+
+    protected override void OnFinished()
+    {
+        Interlocked.Exchange(ref _lease, null)?.Retire();
+    }
+}
+
+/// <summary>
+/// Lifetime token for one active presentation scope.  Repeat diagnostics use
+/// this token as a weak marker key so a completed presentation releases all
+/// frame-local state even when the same <see cref="HostingFrameId"/> is later
+/// reused by a new presentation.
+/// </summary>
+internal sealed class LabelPathPresentationLease
+{
+    private int _active = 1;
+
+    internal LabelPathPresentationLease(HostingFrameId identity) => Identity = identity;
+
+    internal HostingFrameId Identity { get; }
+    internal bool IsActive => Volatile.Read(ref _active) != 0;
+
+    internal void Retire() => Interlocked.Exchange(ref _active, 0);
 }
 
 /// <summary>Record-only view passed to planner/backend code.</summary>
 internal sealed class LabelPathPresentationRecordHandle
 {
     private readonly LabelPathDiagnosticCollector? _collector;
+    private readonly LabelPathPresentationLease? _lease;
 
     internal LabelPathPresentationRecordHandle(
         LabelPathDiagnosticCollector? collector,
+        LabelPathPresentationLease? lease,
         HostingFrameId identity)
     {
         _collector = collector;
+        _lease = lease;
         Identity = identity;
     }
 
@@ -1385,7 +1435,19 @@ internal sealed class LabelPathPresentationRecordHandle
         LabelDiagnosticReason reason,
         int count = 0,
         string? detail = null) =>
-        _collector?.RecordFrame(Identity, outcome, reason, count: count, detail: detail);
+        RecordCore(outcome, reason, count, detail);
+
+    private void RecordCore(
+        LabelDiagnosticOutcome outcome,
+        LabelDiagnosticReason reason,
+        int count,
+        string? detail)
+    {
+        if (_collector is not null && _lease is not null)
+        {
+            _collector.RecordFrame(_lease, outcome, reason, count: count, detail: detail);
+        }
+    }
 }
 
 /// <summary>
@@ -1400,10 +1462,11 @@ internal sealed class LabelPathPresentationTerminalCapability
     internal LabelPathPresentationTerminalCapability(LabelPathPresentationScope scope)
     {
         _scope = scope ?? throw new ArgumentNullException(nameof(scope));
-        RecordHandle = new LabelPathPresentationRecordHandle(null, scope.Identity);
+        RecordHandle = new LabelPathPresentationRecordHandle(null, scope.Lease, scope.Identity);
     }
 
     internal HostingFrameId Identity => _scope.Identity;
+    internal LabelPathPresentationLease? Lease => _scope.Lease;
     internal LabelPathPresentationRecordHandle RecordHandle { get; }
 
     internal LabelPathPresentationTerminalCapability(
@@ -1411,7 +1474,7 @@ internal sealed class LabelPathPresentationTerminalCapability
         LabelPathDiagnosticCollector? collector)
         : this(scope)
     {
-        RecordHandle = new LabelPathPresentationRecordHandle(collector, scope.Identity);
+        RecordHandle = new LabelPathPresentationRecordHandle(collector, scope.Lease, scope.Identity);
     }
 
     internal LabelPathPresentationScope? AdoptPresentationLifetime()
@@ -1655,9 +1718,39 @@ internal sealed class LabelPathDiagnosticCollector
                 return new LabelPathPresentationScope(null, 0, identity);
             }
             var id = checked(++_nextScopeId);
-            _active.Add(id, new MutableScope(id, ScopeKind.Presentation, null, identity, null));
-            return new LabelPathPresentationScope(this, id, identity);
+            var lease = new LabelPathPresentationLease(identity);
+            _active.Add(
+                id,
+                new MutableScope(id, ScopeKind.Presentation, null, identity, null)
+                {
+                    PresentationLease = lease,
+                });
+            return new LabelPathPresentationScope(this, id, identity, lease);
         }
+    }
+
+    internal bool TryGetPresentationLease(
+        HostingFrameId identity,
+        out LabelPathPresentationLease? lease)
+    {
+        lock (_gate)
+        {
+            foreach (var scope in _active.Values)
+            {
+                if (scope.Kind != ScopeKind.Presentation
+                    || scope.Presentation != identity
+                    || scope.PresentationLease is not { IsActive: true } active)
+                {
+                    continue;
+                }
+
+                lease = active;
+                return true;
+            }
+        }
+
+        lease = null;
+        return false;
     }
 
     internal LabelPathUiScope BeginUi(UiRenderAttemptId identity)
@@ -2033,6 +2126,7 @@ internal sealed class LabelPathDiagnosticCollector
             {
                 if (scope.Kind == ScopeKind.Presentation)
                 {
+                    scope.PresentationLease?.Retire();
                     SaturatingIncrement(ref _collectorRetiredPresentationCount);
                     _retiredByCollectorCount = checked(_retiredByCollectorCount + 1);
                     _lastRetirementReason = LabelDiagnosticReason.RetiredByCollector;
@@ -2382,6 +2476,103 @@ internal sealed class LabelPathDiagnosticCollector
             if (scope is null) return;
             TryRecordMutableLocked(scope, @event);
         }
+    }
+
+    /// <summary>
+    /// Records a frame event against the exact presentation lifetime that was
+    /// captured by the caller.  The lease is checked both before sequence
+    /// allocation and immediately before materialization so a presentation
+    /// which retires while the caller is outside this gate cannot have its
+    /// event rebound to a newer scope with the same <see cref="HostingFrameId"/>.
+    /// </summary>
+    internal void RecordFrame(
+        LabelPathPresentationLease lease,
+        LabelDiagnosticOutcome outcome,
+        LabelDiagnosticReason reason,
+        int count = 0,
+        string? groupId = null,
+        LabelTraceId? label = null,
+        LabelTraceId? blockingLabel = null,
+        string? detail = null,
+        string? assetRequest = null,
+        int? missingCodePoint = null,
+        LabelDrawMetrics? drawMetrics = null)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+
+        MutableScope? capturedScope;
+        long sequence;
+        lock (_gate)
+        {
+            if (_retired
+                || !lease.IsActive
+                || !TryGetActivePresentationLocked(lease, out capturedScope))
+            {
+                return;
+            }
+
+            sequence = checked(++_nextEventSequence);
+        }
+
+        var @event = new LabelPathDiagnosticEvent(
+            sequence,
+            reason switch
+            {
+                LabelDiagnosticReason.CandidateBuilt => LabelDiagnosticStage.D6Candidate,
+                LabelDiagnosticReason.CollisionBlocked or LabelDiagnosticReason.CompleteVariant
+                    or LabelDiagnosticReason.PartialVariant or LabelDiagnosticReason.AllVariantsRejected
+                    => LabelDiagnosticStage.D7Collision,
+                LabelDiagnosticReason.CommandBuilt => LabelDiagnosticStage.D8Command,
+                LabelDiagnosticReason.Drawn or LabelDiagnosticReason.ClipOutside
+                    or LabelDiagnosticReason.EmptyPayload or LabelDiagnosticReason.DrawException
+                    => LabelDiagnosticStage.D9Skia,
+                _ => LabelDiagnosticStage.D5bFrameAsset,
+            },
+            outcome,
+            reason,
+            hostingFrame: lease.Identity,
+            groupId: groupId,
+            label: label,
+            blockingLabel: blockingLabel,
+            assetRequest: assetRequest,
+            missingCodePoint: missingCodePoint,
+            drawMetrics: drawMetrics,
+            count: count,
+            detail: detail);
+
+        lock (_gate)
+        {
+            if (_retired
+                || !lease.IsActive
+                || capturedScope is null
+                || !_active.TryGetValue(capturedScope.Id, out var current)
+                || !ReferenceEquals(current, capturedScope)
+                || !ReferenceEquals(current.PresentationLease, lease))
+            {
+                return;
+            }
+
+            TryRecordMutableLocked(current, @event);
+        }
+    }
+
+    private bool TryGetActivePresentationLocked(
+        LabelPathPresentationLease lease,
+        out MutableScope? scope)
+    {
+        foreach (var candidate in _active.Values)
+        {
+            if (candidate.Kind == ScopeKind.Presentation
+                && ReferenceEquals(candidate.PresentationLease, lease)
+                && candidate.Presentation == lease.Identity)
+            {
+                scope = candidate;
+                return true;
+            }
+        }
+
+        scope = null;
+        return false;
     }
 
     private void TryRecordMutableLocked(MutableScope scope, LabelPathDiagnosticEvent @event)
@@ -2816,6 +3007,7 @@ internal sealed class LabelPathDiagnosticCollector
         internal ScopeKind Kind { get; } = kind;
         internal PreparationScopeId? Preparation { get; } = preparation;
         internal HostingFrameId? Presentation { get; } = presentation;
+        internal LabelPathPresentationLease? PresentationLease { get; init; }
         internal UiRenderAttemptId? Ui { get; } = ui;
         internal List<LabelPathDiagnosticEvent> Events { get; } = [];
         internal HashSet<string> Identities { get; } = new(StringComparer.Ordinal);

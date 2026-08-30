@@ -146,7 +146,8 @@ public sealed class LabelPlacementResult
         double haloBlur,
         IReadOnlyList<LabelGlyphDrawCommand> glyphs,
         LabelIconDrawCommand? icon = null,
-        IReadOnlyList<LabelTraceId>? diagnosticLabels = null)
+        IReadOnlyList<LabelTraceId>? diagnosticLabels = null,
+        LineRepeatDisplayIdentity? lineRepeatDisplayIdentity = null)
     {
         if (string.IsNullOrWhiteSpace(groupId))
         {
@@ -179,6 +180,7 @@ public sealed class LabelPlacementResult
         DiagnosticLabels = diagnosticLabels is null
             ? Array.Empty<LabelTraceId>()
             : Array.AsReadOnly(diagnosticLabels.ToArray());
+        LineRepeatDisplayIdentity = lineRepeatDisplayIdentity;
     }
 
     public string GroupId { get; }
@@ -201,6 +203,12 @@ public sealed class LabelPlacementResult
     /// value to attach D9 events to the exact text/icon trace that was drawn.
     /// </summary>
     internal IReadOnlyList<LabelTraceId> DiagnosticLabels { get; }
+
+    /// <summary>
+    /// The exact registered, frame-local, or provisional-stale repeat identity
+    /// selected for this placement. Null for labels outside the line-repeat path.
+    /// </summary>
+    internal LineRepeatDisplayIdentity? LineRepeatDisplayIdentity { get; }
 
     private static void RequireFinite(double value, string name)
     {
@@ -289,11 +297,13 @@ public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
     where TPrepared : IPreparedTile
 {
     private readonly LeaseDrawPin<TPrepared>[] _pins;
+    private readonly IDisposable? _additionalLifetime;
     private int _disposed;
 
     internal ResolvedLabelFramePlan(
         IReadOnlyList<LabelPlacementResult> placements,
-        IReadOnlyList<LeaseDrawPin<TPrepared>> pins)
+        IReadOnlyList<LeaseDrawPin<TPrepared>> pins,
+        IDisposable? additionalLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(placements);
         ArgumentNullException.ThrowIfNull(pins);
@@ -310,6 +320,7 @@ public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
         }
 
         Placements = Array.AsReadOnly(placementSnapshot);
+        _additionalLifetime = additionalLifetime;
     }
 
     public IReadOnlyList<LabelPlacementResult> Placements { get; }
@@ -324,6 +335,16 @@ public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
         }
 
         ExceptionDispatchInfo? firstFailure = null;
+        try
+        {
+            _additionalLifetime?.Dispose();
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            firstFailure = ExceptionDispatchInfo.Capture(exception);
+            TryWriteCleanupDiagnostic(exception, "Label frame phase permit disposal failed");
+        }
+
         for (var index = _pins.Length - 1; index >= 0; index--)
         {
             try
@@ -404,7 +425,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         using (permit)
         using (_candidatePlanner.Runtime.EnterFrameBuildPermit(permit))
         {
-            return PrepareFrameCore(items, viewport, cancellationToken, permit, null);
+            return PrepareFrameCore(items, viewport, cancellationToken, permit, null, null);
         }
     }
 
@@ -421,7 +442,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         }
 
         using var scope = _candidatePlanner.Runtime.EnterFrameBuildPermit(permit);
-        return PrepareFrameCore(items, viewport, cancellationToken, permit, null);
+        return PrepareFrameCore(items, viewport, cancellationToken, permit, null, null);
     }
 
     internal ResolvedLabelFramePlan<TPrepared> PrepareFrame(
@@ -438,7 +459,30 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         }
 
         using var scope = _candidatePlanner.Runtime.EnterFrameBuildPermit(permit);
-        return PrepareFrameCore(items, viewport, cancellationToken, permit, hostingFrame);
+        return PrepareFrameCore(items, viewport, cancellationToken, permit, hostingFrame, null);
+    }
+
+    internal ResolvedLabelFramePlan<TPrepared> PrepareFrame(
+        IReadOnlyList<LabelFrameItem<TPrepared>> items,
+        ViewportSnapshot viewport,
+        LabelPathPresentationLease? presentationLease,
+        FrameBuildPermit permit,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(permit);
+        if (!_candidatePlanner.Runtime.ValidateFrameBuildPermit(permit))
+        {
+            throw new ObjectDisposedException(nameof(FrameBuildPermit));
+        }
+
+        using var scope = _candidatePlanner.Runtime.EnterFrameBuildPermit(permit);
+        return PrepareFrameCore(
+            items,
+            viewport,
+            cancellationToken,
+            permit,
+            presentationLease?.Identity,
+            presentationLease);
     }
 
     private ResolvedLabelFramePlan<TPrepared> PrepareFrameCore(
@@ -446,7 +490,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         ViewportSnapshot viewport,
         CancellationToken cancellationToken,
         FrameBuildPermit? permit,
-        HostingFrameId? hostingFrame)
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease)
     {
         ArgumentNullException.ThrowIfNull(items);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -491,6 +536,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         }
 
         var pins = new List<LeaseDrawPin<TPrepared>>(distinctLeases.Count);
+        PointLabelFrameResult? frameResult = null;
         try
         {
             var pinByLease = new Dictionary<PreparedTileLease<TPrepared>, LeaseDrawPin<TPrepared>>(
@@ -535,12 +581,16 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
 
             _testHooks?.BeforeCandidatePlanner?.Invoke();
             cancellationToken.ThrowIfCancellationRequested();
-            var frame = _testHooks?.CandidateFrameFactory?.Invoke(visible, viewport)
+            var frame = frameResult = _testHooks?.CandidateFrameFactory?.Invoke(visible, viewport)
                 ?? (permit is null
-                    ? hostingFrame is { } hosted
+                    ? presentationLease is not null
+                        ? _candidatePlanner.PrepareFrame(visible, viewport, presentationLease)
+                        : hostingFrame is { } hosted
                         ? _candidatePlanner.PrepareFrame(visible, viewport, hosted)
                         : _candidatePlanner.PrepareFrame(visible, viewport)
-                    : hostingFrame is { } hostedWithPermit
+                    : presentationLease is not null
+                        ? _candidatePlanner.PrepareFrame(visible, viewport, presentationLease, permit)
+                        : hostingFrame is { } hostedWithPermit
                         ? _candidatePlanner.PrepareFrame(visible, viewport, hostedWithPermit, permit)
                         : _candidatePlanner.PrepareFrame(visible, viewport, permit));
 
@@ -554,7 +604,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 .Concat(iconCandidates.Select(static candidate => candidate.FrameCandidate))
                 .ToArray();
             var labelCollector = _candidatePlanner.Runtime.LabelPathCollector;
-            var diagnosticsEnabled = hostingFrame is not null && labelCollector is not null;
+            var diagnosticsEnabled = (presentationLease is not null || hostingFrame is not null)
+                && labelCollector is not null;
             Dictionary<WinnerKey, LabelTraceId>? candidateTraces = diagnosticsEnabled
                 ? new Dictionary<WinnerKey, LabelTraceId>()
                 : null;
@@ -579,16 +630,17 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 }
             }
 
-            var collisionIndex = new LabelCollisionIndex(trackOwners: hostingFrame is not null);
+            var collisionIndex = new LabelCollisionIndex(trackOwners: diagnosticsEnabled);
             var resolved = _testHooks?.Resolver?.Invoke(
                     allFrameCandidates,
                     collisionIndex)
                 ?? LabelCandidateResolver.Resolve(
                     allFrameCandidates,
                     collisionIndex,
-                    hostingFrame is { } observedFrame
-                        ? observation => _candidatePlanner.Runtime.LabelPathCollector?.RecordFrame(
-                            observedFrame,
+                    diagnosticsEnabled
+                        ? observation => RecordFrame(
+                            presentationLease,
+                            hostingFrame,
                             observation.Placeable
                                 ? LabelDiagnosticOutcome.Reached
                                 : LabelDiagnosticOutcome.Rejected,
@@ -612,10 +664,11 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                             detail: $"variant={observation.VariantId};role={observation.Role};optional={observation.Optional};allow={observation.AllowOverlap};ignore={observation.IgnorePlacement}")
                         : null);
 
-            if (hostingFrame is { } collisionFrame)
+            if (diagnosticsEnabled)
             {
-                _candidatePlanner.Runtime.LabelPathCollector?.RecordFrame(
-                    collisionFrame,
+                RecordFrame(
+                    presentationLease,
+                    hostingFrame,
                     LabelDiagnosticOutcome.Completed,
                     LabelDiagnosticReason.CompleteVariant,
                     count: resolved.Count,
@@ -729,10 +782,11 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 _testHooks?.BeforeCommand?.Invoke(placements.Count);
                 cancellationToken.ThrowIfCancellationRequested();
                 placements.Add(CreatePlacement(winnerPayload.Winner, winnerPayload.Payload));
-                if (hostingFrame is { } commandFrame)
+                if (presentationLease is not null || hostingFrame is not null)
                 {
-                    _candidatePlanner.Runtime.LabelPathCollector?.RecordFrame(
-                        commandFrame,
+                    RecordFrame(
+                        presentationLease,
+                        hostingFrame,
                         LabelDiagnosticOutcome.Reached,
                         LabelDiagnosticReason.CommandBuilt,
                         count: 1,
@@ -746,13 +800,64 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            return new ResolvedLabelFramePlan<TPrepared>(placements, pins);
+            return new ResolvedLabelFramePlan<TPrepared>(
+                placements,
+                pins,
+                frame.DetachLineRepeatPhasePermit());
         }
         catch (Exception primary) when (!IsProcessFatal(primary))
         {
+            // Candidate preparation may have acquired a registry replay
+            // permit before collision/command construction failed.
+            // PointLabelFrameResult is intentionally local to this method;
+            // all successful paths detach it into the returned plan.
+            frameResult?.ReleaseLineRepeatPhasePermit();
             ReleasePinsForRollback(pins);
             ExceptionDispatchInfo.Capture(primary).Throw();
             throw;
+        }
+    }
+
+    private void RecordFrame(
+        LabelPathPresentationLease? presentationLease,
+        HostingFrameId? hostingFrame,
+        LabelDiagnosticOutcome outcome,
+        LabelDiagnosticReason reason,
+        int count = 0,
+        string? groupId = null,
+        LabelTraceId? label = null,
+        LabelTraceId? blockingLabel = null,
+        string? detail = null)
+    {
+        var collector = _candidatePlanner.Runtime.LabelPathCollector;
+        if (collector is null)
+        {
+            return;
+        }
+
+        if (presentationLease is not null)
+        {
+            collector.RecordFrame(
+                presentationLease,
+                outcome,
+                reason,
+                count,
+                groupId,
+                label,
+                blockingLabel,
+                detail);
+        }
+        else if (hostingFrame is { } frame)
+        {
+            collector.RecordFrame(
+                frame,
+                outcome,
+                reason,
+                count,
+                groupId,
+                label,
+                blockingLabel,
+                detail);
         }
     }
 
@@ -797,7 +902,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             haloBlur,
             glyphs,
             icon,
-            payload.DiagnosticLabels);
+            payload.DiagnosticLabels,
+            winner.Candidate.LineRepeatDisplayIdentity);
     }
 
     private sealed class CandidatePayload

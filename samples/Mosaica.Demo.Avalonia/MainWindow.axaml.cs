@@ -38,6 +38,7 @@ public sealed partial class MainWindow : Window
         _dispatcherPost = dispatcherPost
             ?? (action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background));
         InitializeComponent();
+        Attribution.Configure(new DesktopAttributionLinkLauncher(), message => Status.Text = message);
 
         Opened += OnOpened;
         Closing += OnClosing;
@@ -64,7 +65,7 @@ public sealed partial class MainWindow : Window
         }
 
         _compositionCoordinator = new SampleCompositionCoordinator(
-            new MapControlCommitTarget(Map),
+            new MapControlCommitTarget(Map, Attribution.SetAttribution),
             _compositionBackend);
         _startupTask = StartAsync(_options, _startupCancellation.Token);
     }

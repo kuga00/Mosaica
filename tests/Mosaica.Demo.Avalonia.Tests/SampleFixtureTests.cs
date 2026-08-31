@@ -10,6 +10,7 @@ using Mosaica.UI.Avalonia;
 using SkiaSharp;
 using System.Collections;
 using System.Reflection;
+using System.Security.Cryptography;
 
 namespace Mosaica.Demo.Avalonia.Tests;
 
@@ -20,6 +21,7 @@ public sealed class SampleFixtureTests
     {
         var style = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_STYLE");
         var pmTiles = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_PMTILES");
+        var attribution = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_ATTRIBUTION");
         var source = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_SOURCE_ID");
         var longitude = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_LONGITUDE");
         var latitude = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_LATITUDE");
@@ -32,7 +34,7 @@ public sealed class SampleFixtureTests
 
         var args = new[]
         {
-            "--style", style!, "--pmtiles", pmTiles!, "--source-id", source!,
+            "--style", style!, "--pmtiles", pmTiles!, "--attribution-manifest", attribution!, "--source-id", source!,
             "--longitude", longitude!, "--latitude", latitude!, "--zoom", zoom!,
             "--label-trace", tracePath,
             "--label-trace-layer", "poi_transit",
@@ -53,6 +55,17 @@ public sealed class SampleFixtureTests
         try
         {
             resources = await SampleMapResources.ComposeAsync(options!, CancellationToken.None);
+            var manifest = await SampleAttributionManifest.ReadAsync(attribution!, CancellationToken.None);
+            Assert.Equal(manifest.Binding.PmTilesByteLength, new FileInfo(pmTiles!).Length);
+            Assert.Equal(manifest.Binding.StyleSha256, await HashFileAsync(style!));
+            Assert.Equal(manifest.Binding.PmTilesSha256, await HashFileAsync(pmTiles!));
+            Assert.Equal(manifest.Snapshot.Resources, resources.Attribution.Resources);
+            foreach (var kind in Enum.GetValues<SampleAttributionResourceKind>())
+            {
+                var hasResource = manifest.Snapshot.Resources.Any(resource => resource.Kind == kind);
+                var hasNotApplicable = manifest.NotApplicable.ContainsKey(kind);
+                Assert.NotEqual(hasResource, hasNotApplicable);
+            }
             Assert.NotNull(resources.LabelTraceCollectorForTesting);
             Assert.True(resources.LabelTraceFilterActiveForTesting);
             Assert.Equal(
@@ -70,9 +83,15 @@ public sealed class SampleFixtureTests
             await SampleLifecycleTests.RunOnUiThread(async () =>
             {
                 var map = new MapControl();
-                var window = new Window { Width = 512, Height = 384, Content = map };
+                var presenter = new SampleAttributionPresenter();
+                var fixtureLauncher = new FixtureLauncher();
+                presenter.Configure(fixtureLauncher, static _ => { });
+                var root = new Grid();
+                root.Children.Add(map);
+                root.Children.Add(presenter);
+                var window = new Window { Width = 512, Height = 384, Content = root };
                 var owner = new SampleCompositionOwner();
-                var commitTarget = new MapControlCommitTarget(map);
+                var commitTarget = new MapControlCommitTarget(map, presenter.SetAttribution);
                 owner.Attach(resources!, commitTarget);
                 try
                 {
@@ -92,6 +111,18 @@ public sealed class SampleFixtureTests
                     // Camera zoom is owned by MapControl.  The PMTiles native
                     // range only constrains the TileId selected for coverage.
                     Assert.Equal(options.Zoom, map.Zoom, precision: 12);
+                    Assert.Same(resources!.Attribution, presenter.Snapshot);
+                    Assert.True(presenter.IsInformationButtonVisible);
+                    Assert.Equal(resources.Attribution.TotalLinkCount, presenter.LinkButtons.Count);
+                    var firstDeclaredLink = resources.Attribution.Entries
+                        .SelectMany(static entry => entry.Links)
+                        .First();
+                    presenter.ActivateLinkForTesting(0);
+                    Assert.Same(firstDeclaredLink, Assert.Single(fixtureLauncher.Links));
+                    Assert.True(presenter.Bounds.Width > 0 && presenter.Bounds.Height > 0);
+                    Assert.NotSame(map, presenter);
+                    Assert.Same(root, map.Parent);
+                    Assert.Same(root, presenter.Parent);
 
                     TileVisibilitySnapshot? snapshot = null;
                     for (var attempt = 0; attempt < 240; attempt++)
@@ -130,7 +161,8 @@ public sealed class SampleFixtureTests
                         if (observation.HasGeometry
                             && observation.LabelPlacements > 0
                             && observation.HasRepresentativeLabel
-                            && observation.IconRequested > 0)
+                            && observation.IconRequested > 0
+                            && observation.ReadyGlyphs > 0)
                         {
                             break;
                         }
@@ -158,6 +190,9 @@ public sealed class SampleFixtureTests
                     using var bitmap = Decode(frame!);
                     Assert.True(HasVisiblePixel(bitmap),
                         "the fixture frame must not be transparent only");
+                    Assert.NotEmpty(presenter.LinkButtons);
+                    Assert.True(presenter.IsInformationButtonVisible || presenter.IsPanelVisible,
+                        "credit-specific control must coexist with the rendered map in the same visual tree");
                 }
                 finally
                 {
@@ -214,6 +249,7 @@ public sealed class SampleFixtureTests
     {
         var style = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_STYLE");
         var pmTiles = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_PMTILES");
+        var attribution = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_ATTRIBUTION");
         var source = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_SOURCE_ID");
         var longitude = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_LONGITUDE");
         var latitude = Environment.GetEnvironmentVariable("MOSAICA_SAMPLE_LATITUDE");
@@ -225,7 +261,7 @@ public sealed class SampleFixtureTests
         var tracePath = Path.Combine(traceDirectory, "labels.jsonl");
         var args = new[]
         {
-            "--style", style!, "--pmtiles", pmTiles!, "--source-id", source!,
+            "--style", style!, "--pmtiles", pmTiles!, "--attribution-manifest", attribution!, "--source-id", source!,
             "--longitude", longitude!, "--latitude", latitude!, "--zoom", zoom!,
             "--label-trace", tracePath,
         };
@@ -323,6 +359,21 @@ public sealed class SampleFixtureTests
         }
 
         return false;
+    }
+
+    private static async Task<string> HashFileAsync(string path)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[1024 * 1024];
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer);
+            if (read == 0) break;
+            hash.AppendData(buffer, 0, read);
+        }
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
     private static IReadOnlyDictionary<string, string> BuildSymbolTemplateMap(
@@ -671,6 +722,12 @@ public sealed class SampleFixtureTests
     }
 
     private static ulong Zig(int value) => (ulong)((value << 1) ^ (value >> 31));
+
+    private sealed class FixtureLauncher : IAttributionLinkLauncher
+    {
+        internal List<SampleAttributionLink> Links { get; } = [];
+        public void Launch(SampleAttributionLink link) => Links.Add(link);
+    }
 }
 
 [AttributeUsage(AttributeTargets.Method)]
@@ -682,6 +739,7 @@ public sealed class FixtureFactAttribute : FactAttribute
         {
             "MOSAICA_SAMPLE_STYLE",
             "MOSAICA_SAMPLE_PMTILES",
+            "MOSAICA_SAMPLE_ATTRIBUTION",
             "MOSAICA_SAMPLE_SOURCE_ID",
             "MOSAICA_SAMPLE_LONGITUDE",
             "MOSAICA_SAMPLE_LATITUDE",

@@ -4,7 +4,7 @@ MapLibre Style Spec を理解できる、C# ファーストなネイティブ地
 
 ベクタータイル（MVT）と Style JSON のエコシステムを活かしつつ、API は .NET 開発者にとって自然な形にすることを目指す。設計の全体像は EpoxySample リポジトリの `DESIGN.md` にある。
 
-> **現状**: コア・スタイル・レンダリング基盤と、ローカル Style/PMTiles を表示する正式 Avalonia サンプルを実装中。
+> **重要**: `samples/Mosaica.Demo.Avalonia` は内部回帰・実機確認専用です。公開Controlとdata/asset license契約が未確定のため、P8完了まではcanonical sampleではありません。再配布や利用例へのコピーをしないでください。
 
 ## ターゲットフレームワーク
 
@@ -39,21 +39,11 @@ Mosaica/
 
 `samples/` はこの制約の対象外とする。サンプルは利用者コードの実例であって配布物ではない。
 
-### 正式 Avalonia サンプル
+### 内部確認用 Avalonia アプリ
 
-`samples/Mosaica.Demo.Avalonia` は、ローカル Style JSON と PMTiles を読み込み、
-`MapControl` へ一度の UI コミットで接続するデスクトップ実行例である。Style の glyph/sprite
-参照は HTTP(S) のみを受け付け、ファイル所有権はサンプル側で逆順に解放する。
-
-```powershell
-dotnet run --project samples/Mosaica.Demo.Avalonia -- `
-  --style C:\path\style.json `
-  --pmtiles C:\path\map.pmtiles `
-  --source-id openmaptiles `
-  --longitude 135.593256889419 `
-  --latitude 34.8376352201565 `
-  --zoom 16
-```
+`samples/Mosaica.Demo.Avalonia` は、ローカル Style JSON と PMTiles を使う内部回帰・実機確認用アプリである。
+P8の公開契約とlicense/attribution監査が完了するまでは、supported/canonicalな利用例ではなく、配布物でもない。
+実行には入力artifactへbindingされたreview済みattribution manifestが必須であり、manifestなしの起動例は掲載しない。
 
 `MapControl.DisposeAsync()` は UI スレッド上で呼び出す公開ライフタイム境界であり、
 呼び出し元が所有する source/style/resolver を破棄しない。

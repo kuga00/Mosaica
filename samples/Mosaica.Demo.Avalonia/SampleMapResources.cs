@@ -57,7 +57,8 @@ internal sealed class SampleMapResources : ISampleComposedResources
         SampleDiagnosticSink diagnosticSink,
         LabelPathDiagnosticCollector? labelTraceCollector,
         LabelPathDiagnosticRegistrationToken? labelTraceRegistration,
-        LabelTraceWriter? labelTraceWriter)
+        LabelTraceWriter? labelTraceWriter,
+        SampleAttributionSnapshot attribution)
     {
         Context = context;
         Style = context.Style;
@@ -69,6 +70,7 @@ internal sealed class SampleMapResources : ISampleComposedResources
         _labelTraceCollector = labelTraceCollector;
         _labelTraceRegistration = labelTraceRegistration;
         _labelTraceWriter = labelTraceWriter;
+        Attribution = attribution ?? throw new ArgumentNullException(nameof(attribution));
         Interlocked.Increment(ref _activeOwnerCount);
     }
 
@@ -77,6 +79,8 @@ internal sealed class SampleMapResources : ISampleComposedResources
     internal PmTilesTileSource Source => _source;
     internal StyleRuntimeBinding RuntimeBinding { get; }
     internal SampleDiagnosticSink DiagnosticSink => _diagnosticSink;
+    internal SampleAttributionSnapshot Attribution { get; }
+    SampleAttributionSnapshot ISampleComposedResources.Attribution => Attribution;
     SampleDiagnosticSink ISampleComposedResources.DiagnosticSink => _diagnosticSink;
     internal LabelPathDiagnosticCollector? LabelTraceCollectorForTesting => _labelTraceCollector;
     internal bool LabelTraceFilterActiveForTesting => _labelTraceCollector?.HasLayerFilter == true;
@@ -142,15 +146,28 @@ internal sealed class SampleMapResources : ISampleComposedResources
         SampleDiagnosticSink? diagnosticSink = null;
         try
         {
+            if (options.AttributionManifestPath is null)
+            {
+                throw new InvalidOperationException("An attribution manifest is required.");
+            }
+            var manifest = await SampleAttributionManifest.ReadAsync(
+                    options.AttributionManifestPath,
+                    cancellationToken)
+                .ConfigureAwait(false);
             var bytes = await ReadStyleAsync(options.StylePath, cancellationToken)
                 .ConfigureAwait(false);
             var baseLocation = new StyleBaseLocation(
                 new Uri(options.StylePath, UriKind.Absolute).AbsoluteUri);
             var context = StyleDocumentContext.Load(bytes, baseLocation);
             ValidateStyle(context, options.SourceId);
+            SampleAttributionManifest.ValidateStyleBinding(manifest, options, context, bytes);
 
-            client = CreateHttpClient();
             reader = FileRandomAccessReader.Open(options.PmTilesPath);
+            await SampleAttributionManifest.ValidatePmTilesBindingAsync(
+                    manifest,
+                    reader,
+                    cancellationToken)
+                .ConfigureAwait(false);
             source = await PmTilesTileSource.OpenAsync(
                     reader,
                     options.SourceId,
@@ -166,6 +183,7 @@ internal sealed class SampleMapResources : ISampleComposedResources
                     $"PMTiles descriptor id '{source.Descriptor.Id}' does not match source '{options.SourceId}'.");
             }
 
+            client = CreateHttpClient();
             diagnosticSink = new SampleDiagnosticSink();
             if (options.LabelTracePath is { } tracePath)
             {
@@ -197,7 +215,8 @@ internal sealed class SampleMapResources : ISampleComposedResources
                 diagnosticSink,
                 labelTraceCollector,
                 labelTraceRegistration,
-                labelTraceWriter);
+                labelTraceWriter,
+                manifest.Snapshot);
         }
         catch
         {
@@ -296,18 +315,10 @@ internal sealed class SampleMapResources : ISampleComposedResources
         string sourceId) =>
         ValidateStyle(context, sourceId);
 
-    /// <summary>Applies the already-composed resources in one UI action.</summary>
-    internal void Commit(
-        Mosaica.UI.Avalonia.MapControl mapControl,
-        SampleOptions options)
-    {
-        Commit(new MapControlCommitTarget(mapControl), options);
-    }
-
     internal void Commit(
         ISampleMapCommitTarget target,
         SampleOptions options) =>
-        CommitCore(target, options, _source, RuntimeBinding);
+        CommitCore(target, options, Attribution, _source, RuntimeBinding);
 
     /// <summary>
     /// Applies composed camera and resource state in the one production order
@@ -316,13 +327,16 @@ internal sealed class SampleMapResources : ISampleComposedResources
     internal static void CommitCore(
         ISampleMapCommitTarget target,
         SampleOptions options,
+        SampleAttributionSnapshot attribution,
         IMvtTileSource? source,
         StyleRuntimeBinding? runtimeBinding)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(attribution);
         ValidateCommitOptions(options);
 
+        target.SetAttribution(attribution);
         target.SetCenter(new LngLat(options.Longitude, options.Latitude));
         target.SetZoom(options.Zoom);
         target.SetSource(source);

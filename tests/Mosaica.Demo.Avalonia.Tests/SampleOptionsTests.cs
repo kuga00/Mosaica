@@ -18,6 +18,22 @@ public sealed class SampleOptionsTests
         Assert.Equal(135.5, options.Longitude);
         Assert.Equal(34.8, options.Latitude);
         Assert.Equal(16, options.Zoom);
+        Assert.Equal(files.AttributionPath, options.AttributionManifestPath);
+    }
+
+    [Fact]
+    public void AttributionManifestIsRequiredUniqueAbsoluteRegularFile()
+    {
+        using var files = FixtureFiles.Create();
+        var valid = files.Args("source", "0", "0", "0");
+        Assert.True(SampleOptions.TryParse(valid, out _, out _));
+        Assert.False(SampleOptions.TryParse(
+            valid.Where((_, index) => index is not 4 and not 5).ToArray(), out _, out _));
+        Assert.False(SampleOptions.TryParse(
+            valid.Concat(["--attribution-manifest", files.AttributionPath]).ToArray(), out _, out _));
+        var relative = valid.ToArray();
+        relative[5] = "attribution.json";
+        Assert.False(SampleOptions.TryParse(relative, out _, out _));
     }
 
     [Fact]
@@ -235,10 +251,13 @@ public sealed class SampleOptionsTests
             _directory = directory;
             StylePath = stylePath;
             PmTilesPath = pmTilesPath;
+            AttributionPath = Path.Combine(directory, "attribution.json");
+            File.WriteAllText(AttributionPath, "{}");
         }
 
         internal string StylePath { get; }
         internal string PmTilesPath { get; }
+        internal string AttributionPath { get; }
         internal string DirectoryPath => _directory;
 
         internal static FixtureFiles Create()
@@ -256,6 +275,7 @@ public sealed class SampleOptionsTests
         [
             "--style", StylePath,
             "--pmtiles", PmTilesPath,
+            "--attribution-manifest", AttributionPath,
             "--source-id", source,
             "--longitude", longitude,
             "--latitude", latitude,

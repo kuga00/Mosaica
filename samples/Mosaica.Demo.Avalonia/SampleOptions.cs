@@ -13,10 +13,12 @@ internal sealed record SampleOptions(
     double Latitude,
     double Zoom,
     string? LabelTracePath = null,
-    IReadOnlyList<string>? LabelTraceLayerIds = null)
+    IReadOnlyList<string>? LabelTraceLayerIds = null,
+    string? AttributionManifestPath = null)
 {
     internal const string StyleOption = "--style";
     internal const string PmTilesOption = "--pmtiles";
+    internal const string AttributionManifestOption = "--attribution-manifest";
     internal const string SourceOption = "--source-id";
     internal const string LongitudeOption = "--longitude";
     internal const string LatitudeOption = "--latitude";
@@ -38,7 +40,7 @@ internal sealed record SampleOptions(
         for (var index = 0; index < args.Count; index++)
         {
             var name = args[index];
-            if (name is not (StyleOption or PmTilesOption or SourceOption
+            if (name is not (StyleOption or PmTilesOption or AttributionManifestOption or SourceOption
                 or LongitudeOption or LatitudeOption or ZoomOption or LabelTraceOption
                 or LabelTraceLayerOption))
             {
@@ -113,7 +115,7 @@ internal sealed record SampleOptions(
 
         var required = new[]
         {
-            StyleOption, PmTilesOption, SourceOption,
+            StyleOption, PmTilesOption, AttributionManifestOption, SourceOption,
             LongitudeOption, LatitudeOption, ZoomOption,
         };
         foreach (var name in required)
@@ -126,7 +128,8 @@ internal sealed record SampleOptions(
         }
 
         if (!TryRegularFile(values[StyleOption], out var stylePath, out error)
-            || !TryRegularFile(values[PmTilesOption], out var pmTilesPath, out error))
+            || !TryRegularFile(values[PmTilesOption], out var pmTilesPath, out error)
+            || !TryRegularFile(values[AttributionManifestOption], out var attributionManifestPath, out error))
         {
             return false;
         }
@@ -206,7 +209,8 @@ internal sealed record SampleOptions(
             latitude,
             zoom,
             labelTracePath,
-            layerSnapshot);
+            layerSnapshot,
+            attributionManifestPath);
         return true;
     }
 

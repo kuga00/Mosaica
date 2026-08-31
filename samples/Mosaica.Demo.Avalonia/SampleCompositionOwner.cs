@@ -9,6 +9,7 @@ namespace Mosaica.Demo.Avalonia;
 /// <summary>Small internal seam that makes the UI commit ownership explicit.</summary>
 internal interface ISampleMapCommitTarget : IAsyncDisposable
 {
+    void SetAttribution(SampleAttributionSnapshot attribution);
     void SetCenter(LngLat center);
     void SetZoom(double zoom);
     void SetSource(IMvtTileSource? source);
@@ -24,6 +25,7 @@ internal interface ISampleMapCommitTarget : IAsyncDisposable
 internal interface ISampleComposedResources : IAsyncDisposable
 {
     SampleDiagnosticSink DiagnosticSink { get; }
+    SampleAttributionSnapshot Attribution { get; }
     void Commit(ISampleMapCommitTarget target, SampleOptions options);
 }
 
@@ -31,9 +33,17 @@ internal interface ISampleComposedResources : IAsyncDisposable
 internal sealed class MapControlCommitTarget : ISampleMapCommitTarget
 {
     private readonly MapControl _mapControl;
+    private readonly Action<SampleAttributionSnapshot> _setAttribution;
 
-    internal MapControlCommitTarget(MapControl mapControl) =>
+    internal MapControlCommitTarget(
+        MapControl mapControl,
+        Action<SampleAttributionSnapshot> setAttribution)
+    {
         _mapControl = mapControl ?? throw new ArgumentNullException(nameof(mapControl));
+        _setAttribution = setAttribution ?? throw new ArgumentNullException(nameof(setAttribution));
+    }
+
+    public void SetAttribution(SampleAttributionSnapshot attribution) => _setAttribution(attribution);
 
     public void SetCenter(LngLat center) => _mapControl.Center = center;
 

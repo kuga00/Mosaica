@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ui="using:Mosaica.UI.Avalonia"
+        xmlns:local="using:Mosaica.Demo.Avalonia"
         x:Class="Mosaica.Demo.Avalonia.MainWindow"
         Width="1024"
         Height="720"
@@ -8,7 +9,10 @@
         MinHeight="240"
         Title="Mosaica Demo">
   <Grid RowDefinitions="*,Auto" Background="#D8DEE5">
-    <ui:MapControl x:Name="Map" />
+    <Grid>
+      <ui:MapControl x:Name="Map" />
+      <local:SampleAttributionPresenter x:Name="Attribution" />
+    </Grid>
     <Border Grid.Row="1" Background="#E8EEF4" Padding="8">
       <TextBlock x:Name="Status" TextWrapping="Wrap" />
     </Border>

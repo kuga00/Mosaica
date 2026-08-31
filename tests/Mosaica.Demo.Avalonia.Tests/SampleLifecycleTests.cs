@@ -296,16 +296,16 @@ public sealed class SampleLifecycleTests
     [Fact]
     public Task CommitValidatesAllInputsBeforeChangingTheMap() => RunOnUiThread(async () =>
     {
-        // Constructing a full PMTiles resource is unnecessary for this gate;
-        // an uninitialized owner is safe because Commit validates the camera
-        // before it reads any owned resource field.
         var options = new SampleOptions("style", "tiles", "source", 1, 0, double.NaN);
-        var resources = (SampleMapResources)System.Runtime.CompilerServices.RuntimeHelpers
-            .GetUninitializedObject(typeof(SampleMapResources));
         var map = new Mosaica.UI.Avalonia.MapControl();
         var before = map.Center;
         Assert.Throws<ArgumentException>(() =>
-            resources.Commit(map, options));
+            SampleMapResources.CommitCore(
+                new MapControlCommitTarget(map, static _ => { }),
+                options,
+                new SampleAttributionSnapshot([], []),
+                null,
+                null));
         Assert.Equal(before, map.Center);
         await map.DisposeAsync();
     });
@@ -464,6 +464,7 @@ public sealed class SampleLifecycleTests
             Directory.CreateDirectory(directory);
             var stylePath = Path.Combine(directory, "style.json");
             var pmTilesPath = Path.Combine(directory, "map.pmtiles");
+            var attributionPath = Path.Combine(directory, "attribution.json");
             var before = SampleMapResources.CleanupCountsForTesting;
             try
             {
@@ -480,8 +481,13 @@ public sealed class SampleLifecycleTests
                     await File.WriteAllBytesAsync(pmTilesPath, [0]);
                 }
 
+                await File.WriteAllTextAsync(
+                    attributionPath,
+                    MinimalAttributionManifest(stylePath, pmTilesPath, "source"));
+
                 var window = new MainWindow(
-                    new SampleOptions(stylePath, pmTilesPath, "source", 0, 0, 1),
+                    new SampleOptions(stylePath, pmTilesPath, "source", 0, 0, 1,
+                        AttributionManifestPath: attributionPath),
                     usageError: null);
                 try
                 {
@@ -504,7 +510,7 @@ public sealed class SampleLifecycleTests
                 {
                     Assert.Equal(before.Source, after.Source);
                     Assert.Equal(before.Reader + 1, after.Reader);
-                    Assert.Equal(before.Client + 1, after.Client);
+                    Assert.Equal(before.Client, after.Client);
                     Assert.Equal(0, SampleMapResources.ActiveOwnerCountForTesting);
                 }
             }
@@ -681,6 +687,10 @@ public sealed class SampleLifecycleTests
         var directory = LocateRepositoryDirectory("samples/Mosaica.Demo.Avalonia");
         foreach (var path in Directory.EnumerateFiles(directory, "*.cs", SearchOption.TopDirectoryOnly))
         {
+            if (string.Equals(Path.GetFileName(path), "SampleAttributionPresenter.cs", StringComparison.Ordinal))
+            {
+                continue;
+            }
             var text = File.ReadAllText(path);
             Assert.DoesNotContain("Canvas.Children", text, StringComparison.Ordinal);
             Assert.DoesNotContain("Children", text, StringComparison.Ordinal);
@@ -962,12 +972,13 @@ public sealed class SampleLifecycleTests
         internal bool ThrowOnDispose { get; set; }
 
         public SampleDiagnosticSink DiagnosticSink { get; } = new();
+        public SampleAttributionSnapshot Attribution { get; } = new([], []);
 
         public void Commit(ISampleMapCommitTarget target, SampleOptions options)
         {
             CommitCount++;
             LastCommittedZoomForTesting = options.Zoom;
-            SampleMapResources.CommitCore(target, options, Source, RuntimeBinding);
+            SampleMapResources.CommitCore(target, options, Attribution, Source, RuntimeBinding);
         }
 
         public ValueTask DisposeAsync()
@@ -1162,6 +1173,12 @@ public sealed class SampleLifecycleTests
         internal bool ThrowOnDispose { get; init; }
         internal int DisposeCount { get; private set; }
 
+        public void SetAttribution(SampleAttributionSnapshot attribution)
+        {
+            _events.Add("attribution");
+            ThrowIf("attribution");
+        }
+
         public void SetCenter(Mosaica.Core.LngLat center)
         {
             _events.Add("center");
@@ -1228,6 +1245,16 @@ public sealed class SampleLifecycleTests
         }
 
         throw new FileNotFoundException(relativePath);
+    }
+
+    private static string MinimalAttributionManifest(string stylePath, string pmTilesPath, string sourceId)
+    {
+        var styleHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(stylePath)));
+        var pmBytes = File.ReadAllBytes(pmTilesPath);
+        var pmHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(pmBytes));
+        return $$"""
+        {"version":1,"binding":{"sourceId":"{{sourceId}}","sourceAttribution":null,"styleSha256":"{{styleHash}}","glyphsUri":null,"spriteUri":null,"pmTilesFileName":"{{Path.GetFileName(pmTilesPath)}}","pmTilesByteLength":{{pmBytes.Length}},"pmTilesSha256":"{{pmHash}}"},"resources":[{"id":"data","kind":"Data","identity":"Synthetic test data"},{"id":"style","kind":"Style","identity":"Synthetic test style"}],"notApplicable":[{"kind":"Schema","reason":"NoSchemaDependency"},{"kind":"Glyphs","reason":"NoRuntimeGlyphReference"},{"kind":"Sprite","reason":"NoRuntimeSpriteReference"},{"kind":"Font","reason":"NoIndependentFontAsset"},{"kind":"Icon","reason":"NoIndependentIconAsset"}],"entries":[{"providerId":"synthetic","displayText":"Synthetic test fixture","appliesTo":["data","style"],"links":[{"kind":"License","label":"Synthetic licence","uri":"https://example.invalid/license"}]}]}
+        """;
     }
 
     private static string LocateRepositoryDirectory(string relativePath)

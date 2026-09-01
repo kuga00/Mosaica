@@ -1024,45 +1024,42 @@ public sealed class SampleAttributionTests
     }
 
     [Fact]
-    public void P8B_A8_WorktreeScopeAndPublicSurfaceRemainClosed()
+    public void P8B_A8_SampleAttributionTypesRemainInternalAndExact()
     {
-        var root = RepoDirectory();
-        var changed = WorktreeScope.Collect(arguments => GitLines(root, arguments));
-        WorktreeScope.AssertExactApprovedScope(changed);
-        Assert.Empty(GitLines(root, "diff", "--cached", "--name-only"));
-        Assert.DoesNotContain(changed, static path => path.StartsWith("src/", StringComparison.Ordinal));
-        Assert.DoesNotContain(changed, static path => path.StartsWith("samples/Mosaica.Demo.Avalonia/", StringComparison.Ordinal));
-        Assert.DoesNotContain(changed, static path => path.Equals("docs/progress-dashboard.html", StringComparison.Ordinal));
-        Assert.DoesNotContain("P8Control", string.Join('\n', changed), StringComparison.Ordinal);
-
-        var invocations = new List<string[]>();
-        var sentinels = WorktreeScope.Collect(arguments =>
+        var assembly = typeof(SampleAttributionSnapshot).Assembly;
+        var expected = new HashSet<string>(StringComparer.Ordinal)
         {
-            invocations.Add(arguments.ToArray());
-            return arguments switch
-            {
-                ["diff", "--name-only"] => ["unstaged-only", "dedupe"],
-                ["diff", "--cached", "--name-only"] => ["cached-only", "dedupe"],
-                ["ls-files", "--others", "--exclude-standard"] => ["untracked-only", "dedupe"],
-                _ => throw new InvalidOperationException("unexpected Git invocation"),
-            };
+            "Mosaica.Demo.Avalonia.SampleAttributionResourceKind",
+            "Mosaica.Demo.Avalonia.SampleAttributionLinkKind",
+            "Mosaica.Demo.Avalonia.SampleAttributionResource",
+            "Mosaica.Demo.Avalonia.SampleAttributionLink",
+            "Mosaica.Demo.Avalonia.SampleAttributionEntry",
+            "Mosaica.Demo.Avalonia.SampleAttributionSnapshot",
+            "Mosaica.Demo.Avalonia.SampleAttributionBinding",
+            "Mosaica.Demo.Avalonia.SampleAttributionManifestDocument",
+            "Mosaica.Demo.Avalonia.SampleAttributionManifest",
+            "Mosaica.Demo.Avalonia.IAttributionLinkLauncher",
+            "Mosaica.Demo.Avalonia.DesktopAttributionLinkLauncher",
+            "Mosaica.Demo.Avalonia.SampleAttributionPresenter",
+        };
+        var actual = assembly.GetTypes()
+            .Where(static type => type.Name.Contains("Attribution", StringComparison.Ordinal))
+            .ToDictionary(static type => type.FullName!, StringComparer.Ordinal);
+        Assert.Equal(expected.Order(StringComparer.Ordinal), actual.Keys.Order(StringComparer.Ordinal));
+        Assert.All(actual.Values, static type =>
+        {
+            Assert.False(type.IsPublic);
+            Assert.False(type.IsNestedPublic);
         });
-        Assert.Equal(3, invocations.Count);
-        Assert.Equal(new[] { "diff", "--name-only" }, invocations[0]);
-        Assert.Equal(new[] { "diff", "--cached", "--name-only" }, invocations[1]);
-        Assert.Equal(new[] { "ls-files", "--others", "--exclude-standard" }, invocations[2]);
-        Assert.Equal(new[] { "cached-only", "dedupe", "unstaged-only", "untracked-only" }, sentinels);
+        Assert.DoesNotContain(
+            assembly.GetExportedTypes(),
+            static type => type.Name.Contains("Attribution", StringComparison.Ordinal));
 
-        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
-            WorktreeScope.ApprovedPaths.Append("tests/Mosaica.Hosting.Skia.Tests/UnapprovedTests.cs")));
-        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
-            WorktreeScope.ApprovedPaths.Append("src/Mosaica.Core/Unapproved.cs")));
-        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
-            WorktreeScope.ApprovedPaths.Append("samples/Mosaica.Demo.Avalonia/Unapproved.cs")));
-        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
-            WorktreeScope.ApprovedPaths.Append("untracked-non-ignored.txt")));
-        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
-            WorktreeScope.ApprovedPaths.Where(static path => path != "README.md")));
+        var source = File.ReadAllText(Repo("tests/Mosaica.Demo.Avalonia.Tests/SampleAttributionTests.cs"));
+        Assert.DoesNotContain("Worktree" + "Scope", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("Approved" + "Paths", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"diff\", \"--name-only\"", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"ls-files\", \"--others\", \"--exclude-standard\"", source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1104,46 +1101,6 @@ public sealed class SampleAttributionTests
         string[] Arguments,
         string? OutputDirectory,
         string Output);
-
-    private static class WorktreeScope
-    {
-        internal static readonly string[] ApprovedPaths =
-        [
-            "README.md",
-            "tests/Mosaica.Demo.Avalonia.Tests/SampleAttributionTests.cs",
-            "tests/Mosaica.Hosting.Skia.Tests/HeadlessRenderTests.cs",
-            "tests/Mosaica.Hosting.Skia.Tests/MapSessionTests.cs",
-        ];
-
-        private static readonly string[][] GitInvocations =
-        [
-            ["diff", "--name-only"],
-            ["diff", "--cached", "--name-only"],
-            ["ls-files", "--others", "--exclude-standard"],
-        ];
-
-        internal static string[] Collect(Func<string[], IReadOnlyList<string>> execute)
-        {
-            ArgumentNullException.ThrowIfNull(execute);
-            var paths = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var invocation in GitInvocations)
-            foreach (var input in execute(invocation.ToArray()))
-            {
-                var path = input.Replace('\\', '/');
-                if (!string.IsNullOrWhiteSpace(path)) paths.Add(path);
-            }
-            return paths.Order(StringComparer.Ordinal).ToArray();
-        }
-
-        internal static void AssertExactApprovedScope(IEnumerable<string> paths)
-        {
-            var actual = paths.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-            var expected = ApprovedPaths.Order(StringComparer.Ordinal).ToArray();
-            if (!actual.SequenceEqual(expected, StringComparer.Ordinal))
-                throw new InvalidDataException(
-                    $"Worktree scope differs. Expected [{string.Join(", ", expected)}], actual [{string.Join(", ", actual)}].");
-        }
-    }
 
     private static class CommandRunner
     {

@@ -37,7 +37,7 @@ Mosaica/
 
 `fill-extrusion` は Skia backend では検証済みの 2D footprint fallback として描画する。3D mesh、pitch/perspective、root `light` による陰影は対応しない。
 
-`samples/` はこの制約の対象外とする。サンプルは利用者コードの実例であって配布物ではない。
+`samples/` はこの制約の対象外とする。現在の sample は内部回帰・実機確認の proof であり、利用者コードの実例、正式・supported・copy-ready sample ではない。公開 Control/API が確定するまでコピーや再配布をしないこと。
 
 ### 内部確認用 Avalonia アプリ
 

@@ -2,6 +2,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Diagnostics;
+using System.IO.Compression;
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Automation;
@@ -763,6 +766,823 @@ public sealed class SampleAttributionTests
         return Task.CompletedTask;
     });
 
+    [Fact]
+    public void P8B_A1_ReadmeDescribesOnlyAnInternalProof()
+    {
+        var readme = File.ReadAllText(Repo("README.md"));
+        Assert.Contains("内部回帰・実機確認", readme, StringComparison.Ordinal);
+        Assert.Contains("canonical sampleではありません", readme, StringComparison.Ordinal);
+        Assert.Contains("再配布や利用例へのコピーをしない", readme, StringComparison.Ordinal);
+        Assert.Contains("manifestなしの起動例は掲載しない", readme, StringComparison.Ordinal);
+        Assert.Contains("利用者コードの実例、正式・supported・copy-ready sample ではない", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("サンプルは利用者コードの実例", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("正式 Avalonia sample", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("dotnet run --project samples/Mosaica.Demo.Avalonia", readme, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void P8B_A2_TrackedPublicationSurfaceIsClosedAndSyntheticClassifierHasBothSigns()
+    {
+        var root = RepoDirectory();
+        var tracked = GitLines(root, "ls-files");
+        foreach (var path in tracked.Where(PublicationBoundary.IsTextSurface))
+        {
+            var fullPath = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(fullPath)) continue;
+            PublicationBoundary.AssertTextAllowed(path, File.ReadAllText(fullPath));
+        }
+
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
+            "samples/Mosaica.Demo.Avalonia/README.md", "Mosaica.Demo.Avalonia"));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
+            "docs/index.md", "samples/Mosaica.Demo.Avalonia"));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
+            ".github/workflows/release.yml", "steps:\n- run: dotnet publish samples/Mosaica.Demo.Avalonia"));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
+            "scripts/release.ps1", "git archive HEAD"));
+        PublicationBoundary.AssertTextAllowed("scripts/verify.ps1", "dotnet build; dotnet test");
+        PublicationBoundary.AssertTextAllowed("docs/architecture.md", "unrelated architecture diagram");
+        PublicationBoundary.AssertTextAllowed("src/Product/Product.csproj", "<Project><ItemGroup><Compile Include=\"../../samples/Mosaica.Demo.Avalonia/App.axaml.cs\" /></ItemGroup></Project>");
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
+            "src/Product/Product.csproj", "<Project><PropertyGroup><PackageDescription>Copy samples/Mosaica.Demo.Avalonia</PackageDescription></PropertyGroup></Project>"));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
+            "src/Product/Product.csproj", "<Project><ItemGroup><None Include=\"../../samples/Mosaica.Demo.Avalonia/App.axaml\" Pack=\"true\" PackagePath=\"proof.axaml\" /></ItemGroup></Project>"));
+        Assert.False(PublicationBoundary.IsTextSurface("src/Product.cs"));
+        Assert.False(PublicationBoundary.IsTextSurface("tests/ProductTests.cs"));
+    }
+
+    [Fact]
+    public void P8B_A3_EvaluatedSamplePropertiesRemainQuarantined()
+    {
+        var root = RepoDirectory();
+        var sample = MsBuildEvaluation.Read(root, "samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj", includeItems: false);
+        PublicationBoundary.AssertSampleProperties(sample.Properties);
+        var tests = MsBuildEvaluation.Read(root, "tests/Mosaica.Demo.Avalonia.Tests/Mosaica.Demo.Avalonia.Tests.csproj", includeItems: false);
+        Assert.Equal("false", tests.RequiredProperty("IsPackable"), ignoreCase: true);
+
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSampleProperties(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["IsPackable"] = "true", ["IsPublishable"] = "false", ["OutputType"] = "Exe" }));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSampleProperties(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["IsPackable"] = "false", ["IsPublishable"] = "true", ["OutputType"] = "Exe" }));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSampleProperties(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["IsPackable"] = "false", ["OutputType"] = "Exe" }));
+    }
+
+    [Fact]
+    public void P8B_A4_SolutionGraphAndEvaluatedItemsCannotReachSampleFiles()
+    {
+        var root = RepoDirectory();
+        var solution = File.ReadAllText(Path.Combine(root, "Mosaica.slnx"));
+        Assert.Contains("samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj", solution, StringComparison.Ordinal);
+        Assert.Contains("tests/Mosaica.Demo.Avalonia.Tests/Mosaica.Demo.Avalonia.Tests.csproj", solution, StringComparison.Ordinal);
+
+        var projects = GitLines(root, "ls-files", "*.csproj");
+        var evaluations = projects.ToDictionary(
+            static project => project,
+            project => MsBuildEvaluation.Read(root, project, includeItems: false),
+            StringComparer.Ordinal);
+        var audited = projects.Where(project => project.StartsWith("src/", StringComparison.Ordinal)
+            || string.Equals(evaluations[project].RequiredProperty("IsPackable"), "true", StringComparison.OrdinalIgnoreCase)).ToArray();
+        Assert.NotEmpty(audited);
+
+        foreach (var project in audited)
+        {
+            var evaluated = MsBuildEvaluation.Read(root, project, includeItems: true);
+            PublicationBoundary.AssertSingleTargetFramework(evaluated.Properties);
+            PublicationBoundary.AssertNoSampleItems(root, evaluated.Items);
+            if (project.StartsWith("src/", StringComparison.Ordinal))
+                Assert.DoesNotContain(evaluated.ProjectReferences, PublicationBoundary.IsSamplePath);
+        }
+
+        var testEvaluation = MsBuildEvaluation.Read(root, "tests/Mosaica.Demo.Avalonia.Tests/Mosaica.Demo.Avalonia.Tests.csproj", includeItems: true);
+        Assert.Contains(testEvaluation.ProjectReferences, PublicationBoundary.IsSamplePath);
+
+        var good = Path.Combine(root, "src", "Product", "Good.cs");
+        PublicationBoundary.AssertNoSampleItems(root, new Dictionary<string, EvaluatedItem[]>
+        {
+            ["Compile"] = [new EvaluatedItem("Compile", "Good.cs", good)],
+        }, requireExistingFiles: false);
+        foreach (var itemType in new[] { "Compile", "EmbeddedResource", "AdditionalFiles" })
+        {
+            var hidden = Path.Combine(root, "samples", "Mosaica.Demo.Avalonia", "MainWindow.axaml");
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertNoSampleItems(
+                root, new Dictionary<string, EvaluatedItem[]>
+                {
+                    [itemType] = [new EvaluatedItem(itemType, "../../samples/Mosaica.Demo.Avalonia/MainWindow.axaml", hidden)],
+                }, requireExistingFiles: false));
+        }
+
+        var missing = Path.Combine(root, "src", "Product", "missing.cs");
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertNoSampleItems(
+            root, new Dictionary<string, EvaluatedItem[]>
+            {
+                ["Compile"] = [new EvaluatedItem("Compile", "missing.cs", missing)],
+            }));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertNoSampleItems(
+            root, new Dictionary<string, EvaluatedItem[]>
+            {
+                ["None"] = [new EvaluatedItem("None", "../../samples/Mosaica.Demo.Avalonia/../../../README.md", Repo("README.md"))],
+            }));
+    }
+
+    [Fact]
+    public void P8B_A5_TrackedArtifactAndMediaRulesAreSampleSpecific()
+    {
+        var root = RepoDirectory();
+        var tracked = GitLines(root, "ls-files");
+        PublicationBoundary.AssertArtifactPaths(tracked);
+        PublicationBoundary.AssertArtifactPaths(["docs/architecture.png", "docs/system-design.svg"]);
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertArtifactPaths(
+            ["samples/Mosaica.Demo.Avalonia/screenshot.png"]));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertArtifactPaths(
+            ["artifacts/Mosaica.Demo.Avalonia.nupkg"]));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertArtifactPaths(
+            ["release/Mosaica.Demo.Avalonia.zip"]));
+    }
+
+    [Fact]
+    public async Task P8B_A6_AllPackableProjectsProduceSampleFreePackagesAndSampleProducesNothing()
+    {
+        var root = RepoDirectory();
+        var projects = GitLines(root, "ls-files", "*.csproj");
+        var projectEvaluations = projects.ToDictionary(
+            static project => project,
+            project => MsBuildEvaluation.Read(root, project, includeItems: false),
+            StringComparer.Ordinal);
+        var packable = projects.Where(project => string.Equals(
+            projectEvaluations[project].RequiredProperty("IsPackable"),
+            "true", StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal).ToArray();
+        Assert.NotEmpty(packable);
+
+        var temp = Path.Combine(Path.GetTempPath(), "mosaica-p8-0b-" + Guid.NewGuid().ToString("N"));
+        Assert.False(PublicationBoundary.IsWithin(root, temp));
+        Assert.False(Directory.Exists(temp));
+        Directory.CreateDirectory(temp);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(temp));
+        var sampleResults = new List<CommandResult>();
+        var packResults = new List<CommandResult>();
+        try
+        {
+            var samplePack = Path.Combine(temp, "sample-pack");
+            var samplePublish = Path.Combine(temp, "sample-publish");
+            Directory.CreateDirectory(samplePack);
+            Directory.CreateDirectory(samplePublish);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(samplePack));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(samplePublish));
+
+            sampleResults.Add(await CommandRunner.RunDotNetAsync(root, 120_000,
+                "pack", "samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj", "--no-restore", "--output", samplePack));
+            sampleResults.Add(await CommandRunner.RunDotNetAsync(root, 120_000,
+                "publish", "samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj", "--no-restore", "--output", samplePublish));
+            for (var index = 0; index < packable.Length; index++)
+            {
+                var output = Path.Combine(temp, $"package-{index:D2}");
+                Directory.CreateDirectory(output);
+                Assert.Empty(Directory.EnumerateFileSystemEntries(output));
+                packResults.Add(await CommandRunner.RunDotNetAsync(root, 120_000,
+                    "pack", packable[index], "--no-restore", "--output", output));
+            }
+
+            PublicationBoundary.AssertCommandResults(sampleResults, 2);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(samplePack));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(samplePublish));
+            var expectedPackages = packable.ToDictionary(
+                static project => project,
+                project => projectEvaluations[project].RequiredProperty("PackageId"),
+                StringComparer.Ordinal);
+            var archives = PublicationBoundary.AssertPackResults(packResults, expectedPackages);
+            var sampleDigests = GitLines(root, "ls-files", "samples/Mosaica.Demo.Avalonia")
+                .Select(path => Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar)))
+                .Where(File.Exists)
+                .Select(path => Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))))
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var archive in archives)
+                PublicationBoundary.AssertPackageClean(archive.ArchivePath, sampleDigests, archive.PackageId);
+
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults([], 1));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults(
+                [new CommandResult(false, 0, false, "project.csproj", ["pack", "project.csproj"], temp, "not started")], 1));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults(
+                [new CommandResult(true, 1, false, "project.csproj", ["pack", "project.csproj"], temp, "failed")], 1));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults(
+                [new CommandResult(true, 0, true, "project.csproj", ["pack", "project.csproj"], temp, "timeout")], 1));
+
+            var noPackage = Path.Combine(temp, "no-package");
+            Directory.CreateDirectory(noPackage);
+            var expectedPair = new Dictionary<string, string>(StringComparer.Ordinal) { ["a.csproj"] = "A" };
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPackResults(
+                [new CommandResult(true, 0, false, "a.csproj", ["pack", "a.csproj", "--no-restore", "--output", noPackage], noPackage, "")], expectedPair));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPackResults(
+                [
+                    new CommandResult(true, 0, false, "a.csproj", ["pack", "a.csproj", "--no-restore", "--output", noPackage], noPackage, ""),
+                    new CommandResult(true, 0, false, "a.csproj", ["pack", "a.csproj", "--no-restore", "--output", noPackage], noPackage, ""),
+                ], new Dictionary<string, string>(StringComparer.Ordinal) { ["a.csproj"] = "A", ["b.csproj"] = "B" }));
+        }
+        finally
+        {
+            if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
+        }
+        Assert.False(Directory.Exists(temp));
+    }
+
+    [Fact]
+    public async Task P8B_A7_RuntimeProofRemainsBuildableAndAcceptanceHasNoFixtureGate()
+    {
+        var root = RepoDirectory();
+        var binlog = Path.Combine(Path.GetTempPath(), "mosaica-p8-b6-" + Guid.NewGuid().ToString("N") + ".binlog");
+        var arguments = new[]
+        {
+            "build", "samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj",
+            "--no-restore", "--nologo", "-bl:" + binlog,
+        };
+        Assert.False(PublicationBoundary.IsWithin(root, binlog));
+        Assert.False(File.Exists(binlog));
+        var startedUtc = DateTime.UtcNow;
+        try
+        {
+            var result = await CommandRunner.RunDotNetAsync(root, 120_000, arguments);
+            PublicationBoundary.AssertCommandResults([result], 1);
+            Assert.True(result.Started);
+            Assert.False(result.TimedOut);
+            Assert.Equal(0, result.ExitCode);
+            Assert.Equal("samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj", result.Project);
+            Assert.Equal(arguments, result.Arguments);
+            Assert.True(File.Exists(binlog));
+            var witness = new FileInfo(binlog);
+            Assert.True(witness.Length > 0);
+            Assert.True(witness.CreationTimeUtc >= startedUtc);
+
+            var methods = typeof(SampleAttributionTests).GetMethods(
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.DeclaredOnly);
+            Assert.DoesNotContain(methods, method => method.GetCustomAttributes(inherit: true).Any(static a => a is FixtureFactAttribute));
+        }
+        finally
+        {
+            if (File.Exists(binlog)) File.Delete(binlog);
+        }
+        Assert.False(File.Exists(binlog));
+    }
+
+    [Fact]
+    public void P8B_A8_WorktreeScopeAndPublicSurfaceRemainClosed()
+    {
+        var root = RepoDirectory();
+        var changed = WorktreeScope.Collect(arguments => GitLines(root, arguments));
+        WorktreeScope.AssertExactApprovedScope(changed);
+        Assert.Empty(GitLines(root, "diff", "--cached", "--name-only"));
+        Assert.DoesNotContain(changed, static path => path.StartsWith("src/", StringComparison.Ordinal));
+        Assert.DoesNotContain(changed, static path => path.StartsWith("samples/Mosaica.Demo.Avalonia/", StringComparison.Ordinal));
+        Assert.DoesNotContain(changed, static path => path.Equals("docs/progress-dashboard.html", StringComparison.Ordinal));
+        Assert.DoesNotContain("P8Control", string.Join('\n', changed), StringComparison.Ordinal);
+
+        var invocations = new List<string[]>();
+        var sentinels = WorktreeScope.Collect(arguments =>
+        {
+            invocations.Add(arguments.ToArray());
+            return arguments switch
+            {
+                ["diff", "--name-only"] => ["unstaged-only", "dedupe"],
+                ["diff", "--cached", "--name-only"] => ["cached-only", "dedupe"],
+                ["ls-files", "--others", "--exclude-standard"] => ["untracked-only", "dedupe"],
+                _ => throw new InvalidOperationException("unexpected Git invocation"),
+            };
+        });
+        Assert.Equal(3, invocations.Count);
+        Assert.Equal(new[] { "diff", "--name-only" }, invocations[0]);
+        Assert.Equal(new[] { "diff", "--cached", "--name-only" }, invocations[1]);
+        Assert.Equal(new[] { "ls-files", "--others", "--exclude-standard" }, invocations[2]);
+        Assert.Equal(new[] { "cached-only", "dedupe", "unstaged-only", "untracked-only" }, sentinels);
+
+        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
+            WorktreeScope.ApprovedPaths.Append("tests/Mosaica.Hosting.Skia.Tests/UnapprovedTests.cs")));
+        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
+            WorktreeScope.ApprovedPaths.Append("src/Mosaica.Core/Unapproved.cs")));
+        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
+            WorktreeScope.ApprovedPaths.Append("samples/Mosaica.Demo.Avalonia/Unapproved.cs")));
+        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
+            WorktreeScope.ApprovedPaths.Append("untracked-non-ignored.txt")));
+        Assert.Throws<InvalidDataException>(() => WorktreeScope.AssertExactApprovedScope(
+            WorktreeScope.ApprovedPaths.Where(static path => path != "README.md")));
+    }
+
+    [Fact]
+    public void P8B_A9_ClosedHelpersRejectCorruptArchiveAndUnknownDimensions()
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "mosaica-p8-corrupt-" + Guid.NewGuid().ToString("N") + ".nupkg");
+        var contaminated = Path.Combine(Path.GetTempPath(), "mosaica-p8-contaminated-" + Guid.NewGuid().ToString("N") + ".nupkg");
+        try
+        {
+            File.WriteAllBytes(temp, [1, 2, 3, 4]);
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPackageClean(temp, new HashSet<string>(StringComparer.Ordinal)));
+            var sampleBytes = File.ReadAllBytes(Repo("samples/Mosaica.Demo.Avalonia/App.axaml"));
+            using (var archive = ZipFile.Open(contaminated, ZipArchiveMode.Create))
+            {
+                var entry = archive.CreateEntry("flattened/internal-proof.axaml");
+                using var stream = entry.Open();
+                stream.Write(sampleBytes);
+            }
+            var digests = new HashSet<string>(StringComparer.Ordinal)
+            {
+                Convert.ToHexStringLower(SHA256.HashData(sampleBytes)),
+            };
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPackageClean(contaminated, digests));
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+            if (File.Exists(contaminated)) File.Delete(contaminated);
+        }
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSingleTargetFramework(
+            new Dictionary<string, string> { ["TargetFrameworks"] = "net9.0;net10.0", ["TargetFramework"] = "" }));
+    }
+
+    private sealed record CommandResult(
+        bool Started,
+        int ExitCode,
+        bool TimedOut,
+        string Project,
+        string[] Arguments,
+        string? OutputDirectory,
+        string Output);
+
+    private static class WorktreeScope
+    {
+        internal static readonly string[] ApprovedPaths =
+        [
+            "README.md",
+            "tests/Mosaica.Demo.Avalonia.Tests/SampleAttributionTests.cs",
+            "tests/Mosaica.Hosting.Skia.Tests/HeadlessRenderTests.cs",
+            "tests/Mosaica.Hosting.Skia.Tests/MapSessionTests.cs",
+        ];
+
+        private static readonly string[][] GitInvocations =
+        [
+            ["diff", "--name-only"],
+            ["diff", "--cached", "--name-only"],
+            ["ls-files", "--others", "--exclude-standard"],
+        ];
+
+        internal static string[] Collect(Func<string[], IReadOnlyList<string>> execute)
+        {
+            ArgumentNullException.ThrowIfNull(execute);
+            var paths = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var invocation in GitInvocations)
+            foreach (var input in execute(invocation.ToArray()))
+            {
+                var path = input.Replace('\\', '/');
+                if (!string.IsNullOrWhiteSpace(path)) paths.Add(path);
+            }
+            return paths.Order(StringComparer.Ordinal).ToArray();
+        }
+
+        internal static void AssertExactApprovedScope(IEnumerable<string> paths)
+        {
+            var actual = paths.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+            var expected = ApprovedPaths.Order(StringComparer.Ordinal).ToArray();
+            if (!actual.SequenceEqual(expected, StringComparer.Ordinal))
+                throw new InvalidDataException(
+                    $"Worktree scope differs. Expected [{string.Join(", ", expected)}], actual [{string.Join(", ", actual)}].");
+        }
+    }
+
+    private static class CommandRunner
+    {
+        internal static async Task<CommandResult> RunDotNetAsync(string workingDirectory, int timeoutMilliseconds, params string[] arguments)
+        {
+            var project = arguments.Length > 1 ? arguments[1].Replace('\\', '/') : string.Empty;
+            var outputIndex = Array.IndexOf(arguments, "--output");
+            var outputDirectory = outputIndex >= 0 && outputIndex + 1 < arguments.Length
+                ? Path.GetFullPath(arguments[outputIndex + 1])
+                : null;
+            var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+            if (string.IsNullOrWhiteSpace(host))
+            {
+                var userHost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet", OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
+                host = File.Exists(userHost) ? userHost : "dotnet";
+            }
+            using var process = new Process
+            {
+                StartInfo = new ProcessStartInfo(host)
+                {
+                    WorkingDirectory = workingDirectory,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                },
+            };
+            process.StartInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+            process.StartInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
+            foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
+            try
+            {
+                if (!process.Start()) return new CommandResult(false, -1, false, project, arguments.ToArray(), outputDirectory, "start returned false");
+            }
+            catch (Exception exception)
+            {
+                return new CommandResult(false, -1, false, project, arguments.ToArray(), outputDirectory, exception.GetType().Name + ": " + exception.Message);
+            }
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(timeoutMilliseconds);
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                return new CommandResult(true, -1, true, project, arguments.ToArray(), outputDirectory, (await stdout) + (await stderr));
+            }
+            return new CommandResult(true, process.ExitCode, false, project, arguments.ToArray(), outputDirectory, (await stdout) + (await stderr));
+        }
+    }
+
+    private sealed record EvaluatedItem(string ItemType, string Identity, string FullPath);
+
+    private sealed record MsBuildEvaluation(
+        IReadOnlyDictionary<string, string> Properties,
+        IReadOnlyDictionary<string, EvaluatedItem[]> Items,
+        string[] ProjectReferences)
+    {
+        internal string RequiredProperty(string name) =>
+            Properties.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value)
+                ? value
+                : throw new InvalidDataException($"MSBuild property {name} is missing.");
+
+        internal static MsBuildEvaluation Read(string root, string project, bool includeItems)
+        {
+            var arguments = new List<string>
+            {
+                "msbuild", project, "-nologo", "-nodeReuse:false",
+                "-getProperty:IsPackable,IsPublishable,OutputType,TargetFramework,TargetFrameworks,PackageId",
+            };
+            if (includeItems)
+            {
+                arguments.Add("-target:GetCopyToPublishDirectoryItems");
+                arguments.Add("-getItem:ProjectReference,Compile,Content,None,EmbeddedResource,AdditionalFiles,Analyzer,ContentWithTargetPath,TfmSpecificPackageFile,BuildOutputInPackage,ResolvedFileToPublish");
+            }
+            var result = CommandRunner.RunDotNetAsync(root, 120_000, arguments.ToArray()).GetAwaiter().GetResult();
+            PublicationBoundary.AssertCommandResults([result], 1);
+            var first = result.Output.IndexOf('{');
+            var last = result.Output.LastIndexOf('}');
+            if (first < 0 || last <= first) throw new InvalidDataException("MSBuild JSON output is missing.");
+            try
+            {
+                using var document = JsonDocument.Parse(result.Output[first..(last + 1)]);
+                var properties = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var property in document.RootElement.GetProperty("Properties").EnumerateObject())
+                    properties[property.Name] = property.Value.GetString() ?? string.Empty;
+                var items = new Dictionary<string, EvaluatedItem[]>(StringComparer.Ordinal);
+                var references = Array.Empty<string>();
+                if (includeItems)
+                {
+                    foreach (var itemType in document.RootElement.GetProperty("Items").EnumerateObject())
+                    {
+                        var paths = itemType.Value.EnumerateArray().Select(item =>
+                        {
+                            if (!item.TryGetProperty("FullPath", out var fullPath) || string.IsNullOrWhiteSpace(fullPath.GetString()))
+                                throw new InvalidDataException($"{itemType.Name} item has no FullPath.");
+                            if (!item.TryGetProperty("Identity", out var identity) || string.IsNullOrWhiteSpace(identity.GetString()))
+                                throw new InvalidDataException($"{itemType.Name} item has no Identity.");
+                            return new EvaluatedItem(itemType.Name, identity.GetString()!, fullPath.GetString()!);
+                        }).ToArray();
+                        items[itemType.Name] = paths;
+                    }
+                    references = items.TryGetValue("ProjectReference", out var projectReferences)
+                        ? projectReferences.Select(static item => item.FullPath).ToArray()
+                        : [];
+                }
+                return new MsBuildEvaluation(properties, items, references);
+            }
+            catch (JsonException exception)
+            {
+                throw new InvalidDataException("MSBuild JSON output is invalid.", exception);
+            }
+        }
+    }
+
+    private static class PublicationBoundary
+    {
+        private static readonly string[] SampleIdentities =
+        [
+            "samples/Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.csproj", "Mosaica.Demo.Avalonia",
+        ];
+        private static readonly HashSet<string> ScriptExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".yml", ".yaml", ".ps1", ".sh", ".cmd", ".bat", ".py" };
+        private static readonly HashSet<string> MediaExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mp3", ".wav" };
+        private static readonly HashSet<string> ArchiveExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".nupkg", ".snupkg", ".zip", ".tar", ".gz", ".7z", ".exe", ".dll" };
+        private static readonly HashSet<string> PublicationProperties = new(StringComparer.Ordinal)
+        {
+            "PackageId", "Title", "Description", "PackageDescription", "Summary", "PackageReleaseNotes",
+            "PackageTags", "PackageReadmeFile", "PackageIcon", "PackageLicenseFile", "PackageProjectUrl",
+            "RepositoryUrl", "PublishUrl",
+        };
+        private static readonly HashSet<string> PublicationItemMetadata = new(StringComparer.Ordinal)
+        {
+            "Pack", "PackagePath", "Publish", "CopyToPublishDirectory", "TargetPath", "Link",
+        };
+        private static readonly Regex PromotionAction = new(
+            @"(?ix)(?<![\w-])(?:dotnet\s+(?:pack|publish)|(?:dotnet\s+)?nuget\s+push|upload-artifact|Compress-Archive|git\s+archive|tar|zip)(?![\w-])",
+            RegexOptions.CultureInvariant);
+
+        internal static bool IsTextSurface(string input)
+        {
+            var path = Normalize(input);
+            var extension = Path.GetExtension(path);
+            var fileName = Path.GetFileName(path);
+            var rootFile = !path.Contains('/');
+            if (rootFile && (fileName.StartsWith("README", StringComparison.OrdinalIgnoreCase)
+                || fileName.StartsWith("CHANGELOG", StringComparison.OrdinalIgnoreCase)
+                || fileName.StartsWith("RELEASE", StringComparison.OrdinalIgnoreCase))
+                && (extension.Length == 0 || extension.Equals(".md", StringComparison.OrdinalIgnoreCase) || extension.Equals(".html", StringComparison.OrdinalIgnoreCase))) return true;
+            if (path.StartsWith("docs/", StringComparison.Ordinal) && (extension.Equals(".md", StringComparison.OrdinalIgnoreCase) || extension.Equals(".html", StringComparison.OrdinalIgnoreCase))) return true;
+            if (path.StartsWith("samples/", StringComparison.Ordinal) && fileName.StartsWith("README", StringComparison.OrdinalIgnoreCase)) return true;
+            if ((path.StartsWith(".github/workflows/", StringComparison.Ordinal) || path.StartsWith(".github/actions/", StringComparison.Ordinal)
+                || path.StartsWith("scripts/", StringComparison.Ordinal) || path.StartsWith("eng/", StringComparison.Ordinal)) && ScriptExtensions.Contains(extension)) return true;
+            if (rootFile && ScriptExtensions.Contains(extension))
+            {
+                var stem = Path.GetFileNameWithoutExtension(fileName);
+                if (new[] { "build", "pack", "publish", "release" }.Any(prefix => stem.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))) return true;
+            }
+            return extension.Equals(".csproj", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".props", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".targets", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static void AssertTextAllowed(string input, string text)
+        {
+            var path = Normalize(input);
+            if (!IsTextSurface(path)) return;
+            if (path.Equals("README.md", StringComparison.Ordinal))
+            {
+                if (!text.Contains("内部回帰・実機確認", StringComparison.Ordinal)
+                    || !text.Contains("canonical sampleではありません", StringComparison.Ordinal)
+                    || !text.Contains("再配布や利用例へのコピーをしない", StringComparison.Ordinal))
+                    throw new InvalidDataException("Root README lost the exact quarantine statement.");
+                if (text.Contains("dotnet run --project samples/Mosaica.Demo.Avalonia", StringComparison.Ordinal))
+                    throw new InvalidDataException("Root README contains a copyable sample command.");
+                return;
+            }
+            var extension = Path.GetExtension(path);
+            var isProjectInput = extension.Equals(".csproj", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".props", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".targets", StringComparison.OrdinalIgnoreCase);
+            if (isProjectInput)
+            {
+                AssertProjectPublicationMetadata(path, text);
+                return;
+            }
+            if (SampleIdentities.Any(identity => Normalize(text).Contains(identity, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException($"{path} publishes the internal sample identity.");
+            var isCommandSurface = path.StartsWith(".github/", StringComparison.Ordinal)
+                || path.StartsWith("scripts/", StringComparison.Ordinal) || path.StartsWith("eng/", StringComparison.Ordinal)
+                || (!path.Contains('/') && ScriptExtensions.Contains(extension));
+            if (isCommandSurface && PromotionAction.IsMatch(text))
+                throw new InvalidDataException($"{path} contains an unapproved promotion action.");
+        }
+
+        internal static void AssertProjectPublicationMetadata(string path, string text)
+        {
+            XDocument document;
+            try { document = XDocument.Parse(text, LoadOptions.PreserveWhitespace | LoadOptions.SetLineInfo); }
+            catch (Exception exception) { throw new InvalidDataException($"{path} is not valid project XML.", exception); }
+            foreach (var element in document.Descendants())
+            {
+                var name = element.Name.LocalName;
+                if (PublicationProperties.Contains(name)) AssertMetadataText(path, element.Value);
+                var hasPublicationMetadata = element.Attributes().Any(attribute =>
+                        PublicationItemMetadata.Contains(attribute.Name.LocalName)
+                        && !string.Equals(attribute.Value, "false", StringComparison.OrdinalIgnoreCase))
+                    || element.Elements().Any(child => PublicationItemMetadata.Contains(child.Name.LocalName));
+                if (!hasPublicationMetadata) continue;
+                foreach (var attribute in element.Attributes()) AssertMetadataText(path, attribute.Value);
+                foreach (var child in element.Elements()) AssertMetadataText(path, child.Value);
+            }
+        }
+
+        internal static void AssertMetadataText(string source, string text)
+        {
+            var normalized = Normalize(text);
+            if (SampleIdentities.Any(identity => normalized.Contains(identity, StringComparison.OrdinalIgnoreCase))
+                || normalized.Contains("copy-ready", StringComparison.OrdinalIgnoreCase)
+                || normalized.Contains("supported sample", StringComparison.OrdinalIgnoreCase)
+                || normalized.Contains("canonical sample", StringComparison.OrdinalIgnoreCase)
+                || normalized.Contains("利用者コードの実例", StringComparison.Ordinal))
+                throw new InvalidDataException($"{source} contains internal-sample publication metadata.");
+        }
+
+        internal static void AssertSampleProperties(IReadOnlyDictionary<string, string> properties)
+        {
+            Require(properties, "IsPackable", "false");
+            Require(properties, "IsPublishable", "false");
+            Require(properties, "OutputType", "Exe");
+        }
+
+        internal static void AssertSingleTargetFramework(IReadOnlyDictionary<string, string> properties)
+        {
+            if (properties.TryGetValue("TargetFrameworks", out var frameworks) && frameworks.Split(';', StringSplitOptions.RemoveEmptyEntries).Length > 1)
+                throw new InvalidDataException("Multi-target dimensions require explicit inner-build evaluation.");
+            if ((!properties.TryGetValue("TargetFramework", out var framework) || string.IsNullOrWhiteSpace(framework))
+                && string.IsNullOrWhiteSpace(frameworks))
+                throw new InvalidDataException("TargetFramework metadata is missing.");
+        }
+
+        internal static void AssertNoSampleItems(
+            string root,
+            IReadOnlyDictionary<string, EvaluatedItem[]> items,
+            bool requireExistingFiles = true)
+        {
+            foreach (var (itemType, values) in items)
+            foreach (var item in values)
+            {
+                if (!string.Equals(itemType, item.ItemType, StringComparison.Ordinal))
+                    throw new InvalidDataException($"{itemType} item type metadata is inconsistent.");
+                if (string.IsNullOrWhiteSpace(item.Identity))
+                    throw new InvalidDataException($"{itemType} has an empty evaluated identity.");
+                var identity = Normalize(item.Identity);
+                if (identity.Contains("samples/Mosaica.Demo.Avalonia/", StringComparison.OrdinalIgnoreCase)
+                    || identity.EndsWith("samples/Mosaica.Demo.Avalonia", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"{itemType} identity traverses the internal sample: {identity}");
+                if (string.IsNullOrWhiteSpace(item.FullPath) || !Path.IsPathFullyQualified(item.FullPath))
+                    throw new InvalidDataException($"{itemType} has an invalid FullPath.");
+                var fullPath = Path.GetFullPath(item.FullPath);
+                if (IsWithin(Path.Combine(root, "samples", "Mosaica.Demo.Avalonia"), fullPath))
+                    throw new InvalidDataException($"{itemType} reaches the internal sample: {fullPath}");
+                if (requireExistingFiles && !File.Exists(fullPath))
+                    throw new InvalidDataException($"{itemType} FullPath is not an existing regular file: {fullPath}");
+            }
+        }
+
+        internal static void AssertArtifactPaths(IEnumerable<string> paths)
+        {
+            foreach (var input in paths)
+            {
+                var path = Normalize(input);
+                var extension = Path.GetExtension(path);
+                var sampleNamed = IsSamplePath(path) || path.Contains("Mosaica.Demo.Avalonia", StringComparison.OrdinalIgnoreCase);
+                if (sampleNamed && (MediaExtensions.Contains(extension) || ArchiveExtensions.Contains(extension)))
+                    throw new InvalidDataException($"Tracked sample artifact is forbidden: {path}");
+            }
+        }
+
+        internal static void AssertCommandResults(IReadOnlyCollection<CommandResult> results, int expected)
+        {
+            if (results.Count != expected) throw new InvalidDataException($"Expected {expected} commands, observed {results.Count}.");
+            var failure = results.FirstOrDefault(static result => !result.Started || result.TimedOut || result.ExitCode != 0);
+            if (failure is not null) throw new InvalidDataException($"Command failed or timed out: {failure.Output}");
+        }
+
+        internal static IReadOnlyList<(string ArchivePath, string PackageId)> AssertPackResults(
+            IReadOnlyCollection<CommandResult> results,
+            IReadOnlyDictionary<string, string> expectedProjects)
+        {
+            AssertCommandResults(results, expectedProjects.Count);
+            var byProject = new Dictionary<string, CommandResult>(StringComparer.Ordinal);
+            var outputs = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            foreach (var result in results)
+            {
+                if (!byProject.TryAdd(result.Project, result)) throw new InvalidDataException($"Project was packed more than once: {result.Project}");
+                if (!expectedProjects.ContainsKey(result.Project)) throw new InvalidDataException($"Unexpected packed project: {result.Project}");
+                if (result.Arguments.Length != 5
+                    || result.Arguments[0] != "pack" || result.Arguments[1] != result.Project
+                    || result.Arguments[2] != "--no-restore" || result.Arguments[3] != "--output"
+                    || string.IsNullOrWhiteSpace(result.OutputDirectory)
+                    || !Path.GetFullPath(result.Arguments[4]).Equals(Path.GetFullPath(result.OutputDirectory),
+                        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    throw new InvalidDataException($"Pack arguments/output do not match project {result.Project}.");
+                if (!outputs.Add(Path.GetFullPath(result.OutputDirectory)))
+                    throw new InvalidDataException("Pack projects must use distinct output directories.");
+            }
+            if (!byProject.Keys.Order(StringComparer.Ordinal).SequenceEqual(expectedProjects.Keys.Order(StringComparer.Ordinal), StringComparer.Ordinal))
+                throw new InvalidDataException("Packable project set has a missing or substituted project.");
+
+            var archives = new List<(string ArchivePath, string PackageId)>();
+            foreach (var (project, packageId) in expectedProjects)
+            {
+                var result = byProject[project];
+                if (!Directory.Exists(result.OutputDirectory)) throw new InvalidDataException($"Pack output directory is missing: {project}");
+                var projectArchives = Directory.EnumerateFiles(result.OutputDirectory, "*.*", SearchOption.TopDirectoryOnly)
+                    .Where(static path => path.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase)
+                        || path.EndsWith(".snupkg", StringComparison.OrdinalIgnoreCase)).ToArray();
+                var primary = projectArchives.Where(static path => path.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase)
+                    && !path.EndsWith(".snupkg", StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (primary.Length != 1) throw new InvalidDataException($"Expected exactly one nupkg for {project}, observed {primary.Length}.");
+                var actualPackageId = ReadPackageId(primary[0]);
+                if (!string.Equals(packageId, actualPackageId, StringComparison.Ordinal))
+                    throw new InvalidDataException($"PackageId mismatch for {project}: expected {packageId}, actual {actualPackageId}.");
+                archives.AddRange(projectArchives.Select(path => (path, packageId)));
+            }
+            return archives;
+        }
+
+        internal static void AssertPackageClean(string archivePath, IReadOnlySet<string> sampleDigests, string? expectedPackageId = null)
+        {
+            try
+            {
+                using var archive = ZipFile.OpenRead(archivePath);
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string? actualPackageId = null;
+                foreach (var entry in archive.Entries)
+                {
+                    var name = Normalize(entry.FullName);
+                    if (!names.Add(name)) throw new InvalidDataException($"Duplicate ZIP entry: {name}");
+                    if (SampleIdentities.Any(identity => name.Contains(identity, StringComparison.OrdinalIgnoreCase))
+                        || Regex.IsMatch(name, @"(?i)Mosaica\.Demo\.Avalonia\.(?:dll|pdb|deps\.json|runtimeconfig\.json)$"))
+                        throw new InvalidDataException($"Package contains sample identity: {name}");
+                    if (entry.FullName.EndsWith('/')) continue;
+                    using var stream = entry.Open();
+                    using var memory = new MemoryStream();
+                    stream.CopyTo(memory);
+                    var bytes = memory.ToArray();
+                    var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+                    if (sampleDigests.Contains(digest)) throw new InvalidDataException($"Package contains a tracked sample file: {name}");
+                    if (IsPackageTextMetadata(name))
+                    {
+                        string text;
+                        try { text = new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'); }
+                        catch (DecoderFallbackException exception) { throw new InvalidDataException($"Package metadata is not valid UTF-8: {name}", exception); }
+                        AssertMetadataText(name, text);
+                        if (name.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (actualPackageId is not null) throw new InvalidDataException("Package contains multiple nuspec files.");
+                            actualPackageId = ParsePackageId(text, name);
+                        }
+                    }
+                }
+                if (expectedPackageId is not null && !string.Equals(expectedPackageId, actualPackageId, StringComparison.Ordinal))
+                    throw new InvalidDataException($"Expected package id {expectedPackageId}, actual {actualPackageId ?? "<missing>"}.");
+            }
+            catch (InvalidDataException) { throw; }
+            catch (Exception exception) { throw new InvalidDataException("Package ZIP inspection failed closed.", exception); }
+        }
+
+        private static string ReadPackageId(string archivePath)
+        {
+            using var archive = ZipFile.OpenRead(archivePath);
+            var nuspec = Assert.Single(archive.Entries, static entry => entry.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase));
+            using var reader = new StreamReader(nuspec.Open(), new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: true);
+            var text = reader.ReadToEnd();
+            AssertMetadataText(nuspec.FullName, text);
+            return ParsePackageId(text, nuspec.FullName);
+        }
+
+        private static string ParsePackageId(string text, string source)
+        {
+            try
+            {
+                var document = XDocument.Parse(text, LoadOptions.PreserveWhitespace);
+                var ids = document.Descendants().Where(static element => element.Name.LocalName == "id")
+                    .Select(static element => element.Value).Where(static value => !string.IsNullOrWhiteSpace(value)).ToArray();
+                if (ids.Length != 1) throw new InvalidDataException($"{source} must contain exactly one package metadata id.");
+                return ids[0];
+            }
+            catch (InvalidDataException) { throw; }
+            catch (Exception exception) { throw new InvalidDataException($"Invalid nuspec metadata: {source}", exception); }
+        }
+
+        private static bool IsPackageTextMetadata(string name)
+        {
+            var extension = Path.GetExtension(name);
+            return extension.Equals(".nuspec", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".md", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".txt", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".html", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".htm", StringComparison.OrdinalIgnoreCase)
+                || Path.GetFileName(name).StartsWith("README", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsSamplePath(string path) =>
+            Normalize(path).Contains("samples/Mosaica.Demo.Avalonia", StringComparison.OrdinalIgnoreCase)
+            || Normalize(path).EndsWith("Mosaica.Demo.Avalonia.csproj", StringComparison.OrdinalIgnoreCase);
+
+        internal static bool IsWithin(string parent, string candidate)
+        {
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var parentPath = Path.GetFullPath(parent).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var candidatePath = Path.GetFullPath(candidate);
+            return candidatePath.StartsWith(parentPath, comparison);
+        }
+
+        private static string Normalize(string value) => value.Replace('\\', '/');
+
+        private static void Require(IReadOnlyDictionary<string, string> properties, string name, string expected)
+        {
+            if (!properties.TryGetValue(name, out var actual) || !string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Expected evaluated {name}={expected}, actual={actual ?? "<missing>"}.");
+        }
+    }
+
+    private static string[] GitLines(string root, params string[] arguments)
+    {
+        var result = Git(root, arguments);
+        if (result.ExitCode != 0) throw new InvalidDataException(result.Output);
+        return result.Output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(static path => path.Replace('\\', '/')).ToArray();
+    }
+
     private static string ValidManifest(
         string? entries = null,
         string? styleSha = null,
@@ -843,9 +1663,9 @@ public sealed class SampleAttributionTests
         foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
         Assert.True(process.Start());
         var output = process.StandardOutput.ReadToEnd();
-        output += process.StandardError.ReadToEnd();
+        var error = process.StandardError.ReadToEnd();
         Assert.True(process.WaitForExit(10_000));
-        return (process.ExitCode, output);
+        return (process.ExitCode, process.ExitCode == 0 ? output : output + error);
     }
 
     private static string Repo(string path)

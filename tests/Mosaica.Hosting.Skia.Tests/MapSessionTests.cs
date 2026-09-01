@@ -419,41 +419,76 @@ public sealed class MapSessionTests
     [Fact]
     public async Task ReadyMonitorRegenerationAndThrowingCallbacksStillShutdownCleanly()
     {
+        await RunReadyMonitorRegenerationScenarioAsync();
+    }
+
+    [Fact]
+    public async Task ReadyMonitorRegenerationIsLinearizedForFiftyInProcessIterations()
+    {
+        for (var iteration = 0; iteration < 50; iteration++)
+        {
+            await RunReadyMonitorRegenerationScenarioAsync();
+        }
+    }
+
+    private static async Task RunReadyMonitorRegenerationScenarioAsync()
+    {
         var source = new BlockingSource();
         var style = StyleCompiler.Compile(
             "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
         await using var session = new MapSession(Viewport());
-        session.FrameInvalidated += (_, _) => throw new InvalidOperationException("callback");
+        var callbackReached = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackCount = 0;
+        session.FrameInvalidated += (_, _) =>
+        {
+            Interlocked.Increment(ref callbackCount);
+            callbackReached.TrySetResult(true);
+            throw new InvalidOperationException("callback");
+        };
         session.SetSource(source);
         session.SetStyle(style);
         session.Start();
         await source.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitForAsync(
+            () => session.ActiveTargetCancellationCountForTesting == 1,
+            "the first ready monitor to own its target cancellation");
+        Assert.Equal(0, session.ReadyMonitorCancellationCountForTesting);
+        Assert.Equal(0, session.ReadyMonitorCancellationDisposeCountForTesting);
 
         session.Stop();
+        await WaitForAsync(
+            () => session.ReadyMonitorCancellationDisposeCountForTesting == 1
+                && session.ActiveTargetCancellationCountForTesting == 0,
+            "the stopped monitor target cancellation to be disposed");
+        var stoppedCancellationCount = session.ReadyMonitorCancellationCountForTesting;
+        Assert.InRange(stoppedCancellationCount, 0, 1);
+
         session.Start();
+        await WaitForAsync(
+            () => session.ActiveTargetCancellationCountForTesting == 1,
+            "the regenerated ready monitor to own its target cancellation");
         source.Release.TrySetResult(true);
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (session.ReadyMonitorCancellationCountForTesting < 1
-            && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(10);
-        }
+        await callbackReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitForAsync(
+            () => session.ActiveTargetCancellationCountForTesting == 0
+                && session.ReadyMonitorCancellationDisposeCountForTesting == 2,
+            "the regenerated monitor callback and target disposal to complete");
+        Assert.Equal(stoppedCancellationCount, session.ReadyMonitorCancellationCountForTesting);
+        Assert.Equal(1, Volatile.Read(ref callbackCount));
 
         await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.InRange(session.ReadyMonitorCancellationCountForTesting, 1, 2);
-        var disposalDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (session.ReadyMonitorCancellationDisposeCountForTesting
-                   < session.ReadyMonitorCancellationCountForTesting
-            && DateTime.UtcNow < disposalDeadline)
-        {
-            await Task.Delay(10);
-        }
-        Assert.InRange(session.ReadyMonitorCancellationDisposeCountForTesting, 1, 2);
-        Assert.True(
-            session.ReadyMonitorCancellationDisposeCountForTesting
-            >= session.ReadyMonitorCancellationCountForTesting);
+        await WaitForAsync(
+            () => session.RawShutdownTaskCountForTesting == 0,
+            "all ready-monitor shutdown tasks to retire");
+        Assert.Equal(stoppedCancellationCount, session.ReadyMonitorCancellationCountForTesting);
+        Assert.Equal(2, session.ReadyMonitorCancellationDisposeCountForTesting);
+        Assert.Equal(1, Volatile.Read(ref callbackCount));
         Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
+        Assert.Equal(0, session.RawShutdownTaskCountForTesting);
+        Assert.Equal(1, session.MonitorLifetimeDisposeCountForTesting);
+        Assert.Equal(1, session.MonitorSignalDisposeCountForTesting);
     }
 
     [Fact]
@@ -1169,6 +1204,18 @@ public sealed class MapSessionTests
         Assert.All(
             ((IMapSessionDiagnosticsBridge)session).PresentationSnapshot.DrawablePlacements,
             static placement => Assert.Equal(2, placement.Placement.Tile.Z));
+    }
+
+    private static async Task WaitForAsync(Func<bool> condition, string description)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition()) return;
+            await Task.Delay(10);
+        }
+
+        throw new TimeoutException($"Timed out waiting for {description}.");
     }
 
     private static async Task WaitForPromotionAsync(MapSession session, int expectedStableZoom)

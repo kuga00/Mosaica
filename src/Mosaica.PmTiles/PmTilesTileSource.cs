@@ -1,5 +1,6 @@
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using System.Security.Cryptography;
 
 namespace Mosaica.PmTiles;
 
@@ -43,12 +44,14 @@ public sealed class PmTilesTileSource : IMvtTileSource, IAsyncDisposable
         PmTilesHeader header,
         PmTilesDirectory rootDirectory,
         PmTilesTileSourceOptions options,
-        string id)
+        string id,
+        PmTilesMetadata metadata)
     {
         _reader = reader;
         _header = header;
         _rootDirectory = rootDirectory;
         _options = options;
+        Metadata = metadata;
         Descriptor = new MvtTileSourceDescriptor(
             id,
             new TilePyramidSpec(header.MinZoom, header.MaxZoom, options.WrapX),
@@ -87,11 +90,14 @@ public sealed class PmTilesTileSource : IMvtTileSource, IAsyncDisposable
                 nameof(id));
         }
 
-        return OpenCoreAsync(reader, id, options, cancellationToken);
+        return OpenCoreAsync(reader, id, options, cancellationToken, null, null);
     }
 
     /// <inheritdoc />
     public MvtTileSourceDescriptor Descriptor { get; }
+
+    /// <summary>Metadata captured atomically with this source-open instance.</summary>
+    public PmTilesMetadata Metadata { get; }
 
     /// <inheritdoc />
     /// <remarks>
@@ -177,7 +183,9 @@ public sealed class PmTilesTileSource : IMvtTileSource, IAsyncDisposable
         IRandomAccessReader reader,
         string id,
         PmTilesTileSourceOptions options,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ReadOnlyMemory<byte>? identityNonce,
+        PmTilesOpenTestHooks? testHooks)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -231,8 +239,88 @@ public sealed class PmTilesTileSource : IMvtTileSource, IAsyncDisposable
             options.MaxDirectoryEntries,
             options.MaxVarintBytes);
 
-        return new PmTilesTileSource(reader, header, rootDirectory, options, id);
+        byte[] compressedMetadata;
+        if (header.JsonMetadataLength == 0)
+        {
+            compressedMetadata = [];
+        }
+        else
+        {
+            if (header.JsonMetadataLength > options.MaxCompressedBytes)
+                throw new PmTilesArchiveException(
+                    "The compressed metadata exceeds the configured size limit.");
+            compressedMetadata = new byte[checked((int)header.JsonMetadataLength)];
+            await reader.ReadExactAsync(
+                    header.JsonMetadataOffset,
+                    compressedMetadata,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        testHooks?.BeforeMetadataDecompress?.Invoke();
+        cancellationToken.ThrowIfCancellationRequested();
+        var metadataBytes = compressedMetadata.Length == 0
+            ? Array.Empty<byte>()
+            : PmTilesDecompressor.Decompress(
+                compressedMetadata,
+                header.InternalCompression,
+                options.MaxDirectoryBytes,
+                options.MaxCompressedBytes);
+        testHooks?.AfterMetadataDecompress?.Invoke();
+        cancellationToken.ThrowIfCancellationRequested();
+        var parsedMetadata = PmTilesMetadataParser.Parse(
+            metadataBytes,
+            cancellationToken,
+            testHooks?.MetadataParseStarted);
+        testHooks?.AfterMetadataParse?.Invoke();
+        cancellationToken.ThrowIfCancellationRequested();
+        var nonce = identityNonce ?? RandomNumberGenerator.GetBytes(16);
+        var identity = CreateContentIdentity(
+            firstRead.AsSpan(0, PmTilesHeader.SerializedLength),
+            compressedMetadata,
+            firstRead.AsSpan(rootStart, rootLength),
+            nonce.Span);
+        var metadata = new PmTilesMetadata(
+            identity,
+            parsedMetadata.Attribution,
+            parsedMetadata.ProfileId,
+            parsedMetadata.NotRequired);
+
+        testHooks?.BeforeSourcePublish?.Invoke();
+        cancellationToken.ThrowIfCancellationRequested();
+        return new PmTilesTileSource(reader, header, rootDirectory, options, id, metadata);
     }
+
+    private static string CreateContentIdentity(
+        ReadOnlySpan<byte> header,
+        ReadOnlySpan<byte> metadata,
+        ReadOnlySpan<byte> rootDirectory,
+        ReadOnlySpan<byte> nonce)
+    {
+        if (nonce.IsEmpty)
+            throw new ArgumentException("The identity nonce must not be empty.", nameof(nonce));
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(header);
+        hash.AppendData(metadata);
+        hash.AppendData(rootDirectory);
+        return $"pmtiles:{Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant()}:{Convert.ToHexString(nonce).ToLowerInvariant()}";
+    }
+
+    internal static ValueTask<PmTilesTileSource> OpenForTestsAsync(
+        IRandomAccessReader reader,
+        string id,
+        PmTilesTileSourceOptions options,
+        CancellationToken cancellationToken,
+        ReadOnlyMemory<byte> identityNonce,
+        PmTilesOpenTestHooks? testHooks = null) =>
+        OpenCoreAsync(reader, id, options, cancellationToken, identityNonce, testHooks);
+
+    internal static string CreateContentIdentityForTests(
+        ReadOnlySpan<byte> header,
+        ReadOnlySpan<byte> metadata,
+        ReadOnlySpan<byte> rootDirectory,
+        ReadOnlySpan<byte> nonce) =>
+        CreateContentIdentity(header, metadata, rootDirectory, nonce);
 
     private async ValueTask<MvtFetchResult> FetchWithOperationAsync(
         TileId tile,

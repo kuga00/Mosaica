@@ -1,0 +1,431 @@
+using System.Threading.Channels;
+
+namespace Mosaica.Control;
+
+public sealed class MapModel : IAsyncDisposable
+{
+    private static readonly AsyncLocal<AdapterOperationContext?> AdapterContext = new();
+    [ThreadStatic]
+    private static MapModel? s_cancellingModel;
+
+    private readonly object _gate = new();
+    private readonly IMapPresentationAdapter _adapter;
+    private readonly Channel<LifecycleCommand> _commands;
+    private readonly Task _worker;
+    private readonly Queue<Action> _events = new();
+    private readonly HashSet<ulong> _callbackFaultRevisions = new();
+    private readonly Queue<ulong> _callbackFaultOrder = new();
+    private bool _eventDrainScheduled;
+    private LifecycleState _state;
+    private MapSnapshot _snapshot;
+    private TaskCompletionSource? _startCompletion;
+    private TaskCompletionSource? _restartCompletion;
+    private TaskCompletionSource? _stopCompletion;
+    private readonly TaskCompletionSource _disposeCompletion = NewCompletion();
+    private CancellationTokenSource? _runCancellation;
+    private ulong _generation;
+    private MapSnapshot? _pendingApply;
+    private bool _applyScheduled;
+    private Task _applyCompletion = Task.CompletedTask;
+    private ulong _lastInputSequence;
+    private bool _hasInputSequence;
+    private ulong _lastFrameSequence;
+    private bool _hasFrameSequence;
+    private ulong _frameRevision;
+    private bool _adapterDisposed;
+    private bool _adapterStopped = true;
+
+    public MapModel(IMapPresentationAdapter adapter, MapCamera camera, MapViewport viewport)
+    {
+        _adapter = adapter ?? throw new ArgumentNullException(nameof(adapter));
+        MapCamera.Validate(camera);
+        MapViewport.Validate(viewport);
+        var empty = new AttributionResolution(AttributionComplianceState.Resolved,
+            Array.Empty<AttributionEntry>(), Array.Empty<AttributionIssue>(), Array.Empty<AttributionResourceKey>());
+        _snapshot = new MapSnapshot(0, false, camera, viewport, null, Array.Empty<string>(), new AttributionSnapshot(0, empty));
+        _state = LifecycleState.Stopped;
+        _commands = Channel.CreateUnbounded<LifecycleCommand>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        _adapter.FrameInvalidated += OnFrameInvalidated;
+        _adapter.CameraRequested += OnCameraRequested;
+        _adapter.ViewportRequested += OnViewportRequested;
+        _worker = Task.Run(WorkerAsync);
+    }
+
+    public MapSnapshot Snapshot { get { lock (_gate) return _snapshot; } }
+    public event EventHandler<MapSnapshotChangedEventArgs>? SnapshotChanged;
+    public event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated;
+    public event EventHandler<MapPresentationFaultedEventArgs>? PresentationFaulted;
+
+    public ulong SetCamera(MapCamera value) { MapCamera.Validate(value); return SetSnapshot(value, null, null); }
+    public ulong SetViewport(MapViewport value) { MapViewport.Validate(value); return SetSnapshot(null, value, null); }
+    public ulong SetContent(MapContent? value) => SetSnapshot(null, null, new OptionalContent(value));
+
+    public ValueTask StartAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Task task;
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (_state == LifecycleState.Running) return ValueTask.CompletedTask;
+            if (_state == LifecycleState.Stopping)
+            {
+                if (_restartCompletion is null)
+                {
+                    _restartCompletion = NewCompletion();
+                    _commands.Writer.TryWrite(new LifecycleCommand(LifecycleCommandKind.Start, _restartCompletion));
+                }
+                task = _restartCompletion.Task;
+            }
+            else
+            {
+                if (_startCompletion is null)
+                {
+                    _startCompletion = NewCompletion();
+                    _state = LifecycleState.Starting;
+                    _commands.Writer.TryWrite(new LifecycleCommand(LifecycleCommandKind.Start, _startCompletion));
+                }
+                task = _startCompletion.Task;
+            }
+        }
+        return IsAdapterReentry()
+            ? ValueTask.CompletedTask
+            : new ValueTask(WaitCallerAsync(task, cancellationToken));
+    }
+
+    public ValueTask StopAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Task task; CancellationTokenSource? cancel = null;
+        lock (_gate)
+        {
+            if (_state is LifecycleState.Disposing or LifecycleState.Disposed or LifecycleState.Stopped)
+                return ValueTask.CompletedTask;
+            if (_stopCompletion is null)
+            {
+                _stopCompletion = NewCompletion();
+                _state = LifecycleState.Stopping;
+                cancel = _runCancellation;
+                _commands.Writer.TryWrite(new LifecycleCommand(LifecycleCommandKind.Stop, _stopCompletion));
+            }
+            task = _stopCompletion.Task;
+        }
+        CancelSafely(cancel);
+        return IsAdapterReentry()
+            ? ValueTask.CompletedTask
+            : new ValueTask(WaitCallerAsync(task, cancellationToken));
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        CancellationTokenSource? cancel;
+        lock (_gate)
+        {
+            if (_state == LifecycleState.Disposed)
+                return new ValueTask(_disposeCompletion.Task);
+            if (_state == LifecycleState.Disposing)
+                return ReferenceEquals(s_cancellingModel, this) || IsAdapterReentry()
+                    ? ValueTask.CompletedTask
+                    : new ValueTask(_disposeCompletion.Task);
+            _state = LifecycleState.Disposing;
+            _adapter.FrameInvalidated -= OnFrameInvalidated;
+            _adapter.CameraRequested -= OnCameraRequested;
+            _adapter.ViewportRequested -= OnViewportRequested;
+            cancel = _runCancellation;
+            _commands.Writer.TryWrite(new LifecycleCommand(LifecycleCommandKind.Dispose, null));
+        }
+        CancelSafely(cancel);
+        return IsAdapterReentry() ? ValueTask.CompletedTask : new ValueTask(_disposeCompletion.Task);
+    }
+
+    private ulong SetSnapshot(MapCamera? camera, MapViewport? viewport, OptionalContent? content)
+    {
+        MapSnapshot previous; MapSnapshot current; bool apply;
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            previous = _snapshot;
+            var nextCamera = camera ?? previous.Camera;
+            var nextViewport = viewport ?? previous.Viewport;
+            var nextContent = content is null ? previous.Content : content.Value.Value;
+            if (camera is not null && camera.Value.Equals(previous.Camera)
+                || viewport is not null && viewport.Value.Equals(previous.Viewport)
+                || content is not null && SameContent(nextContent, previous.Content)) return previous.Revision;
+            var revision = checked(previous.Revision + 1);
+            var resolved = Resolve(nextContent, nextCamera.Zoom);
+            if (nextContent?.AttributionPolicy == AttributionPolicy.RequireResolved
+                && resolved.Resolution.ComplianceState != AttributionComplianceState.Resolved)
+                throw new InvalidOperationException("Attribution policy rejected the proposed map state.");
+            current = new MapSnapshot(revision, previous.IsRunning, nextCamera, nextViewport,
+                nextContent, resolved.Visible, new AttributionSnapshot(revision, resolved.Resolution));
+            _snapshot = current;
+            apply = _state == LifecycleState.Running;
+            EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
+            if (apply) QueueApplyLocked(current);
+        }
+        return current.Revision;
+    }
+
+    private static (IReadOnlyList<string> Visible, AttributionResolution Resolution) Resolve(MapContent? content, double zoom)
+    {
+        if (content is not null) return content.Resolve(zoom);
+        return (Array.Empty<string>(), new AttributionResolution(AttributionComplianceState.Resolved,
+            Array.Empty<AttributionEntry>(), Array.Empty<AttributionIssue>(), Array.Empty<AttributionResourceKey>()));
+    }
+
+    private async Task WorkerAsync()
+    {
+        await foreach (var command in _commands.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            if (command.Kind == LifecycleCommandKind.Start) await ExecuteStartAsync(command.Completion!).ConfigureAwait(false);
+            else if (command.Kind == LifecycleCommandKind.Stop) await ExecuteStopAsync(false, command.Completion).ConfigureAwait(false);
+            else { await ExecuteStopAsync(true, null).ConfigureAwait(false); await ExecuteDisposeAsync().ConfigureAwait(false); return; }
+        }
+    }
+
+    private Task ExecuteStartAsync(TaskCompletionSource completion)
+    {
+        MapSnapshot previous; MapSnapshot current; CancellationTokenSource? cancel = null;
+        lock (_gate)
+        {
+            if (_state is LifecycleState.Disposing or LifecycleState.Disposed) { completion.TrySetException(new ObjectDisposedException(nameof(MapModel))); return Task.CompletedTask; }
+            _generation = checked(_generation + 1); _runCancellation = new CancellationTokenSource(); _lastFrameSequence = 0; _hasFrameSequence = false; _adapterStopped = false;
+            previous = _snapshot;
+            current = new MapSnapshot(previous.Revision, true, previous.Camera, previous.Viewport, previous.Content,
+                previous.VisibleSourceIds, previous.Attribution);
+            _snapshot = current; _state = LifecycleState.Running;
+            if (ReferenceEquals(_startCompletion, completion)) _startCompletion = null;
+            if (ReferenceEquals(_restartCompletion, completion)) _restartCompletion = null;
+            QueueApplyLocked(current);
+            if (_stopCompletion is not null) cancel = _runCancellation;
+            EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
+        }
+        completion?.TrySetResult();
+        if (cancel is not null) _ = Task.Run(() => CancelSafely(cancel));
+        return Task.CompletedTask;
+    }
+
+    private async Task ExecuteStopAsync(bool disposing, TaskCompletionSource? commandCompletion)
+    {
+        Task apply; CancellationTokenSource? run; TaskCompletionSource? completion; bool stopAdapter;
+        lock (_gate) { run = _runCancellation; apply = _applyCompletion; completion = commandCompletion; stopAdapter = !_adapterStopped; }
+        try { await apply.ConfigureAwait(false); } catch { }
+        if (stopAdapter)
+        {
+            try { await InvokeAdapterAsync(AdapterOperationKind.Stop, () => _adapter.StopAsync(CancellationToken.None)).ConfigureAwait(false); }
+            catch (Exception ex) { RaiseFault(ex); }
+            finally { lock (_gate) _adapterStopped = true; }
+        }
+        MapSnapshot? previous = null, current = null;
+        lock (_gate)
+        {
+            run?.Dispose(); if (ReferenceEquals(_runCancellation, run)) _runCancellation = null;
+            _pendingApply = null; _applyScheduled = false;
+            if (_snapshot.IsRunning)
+            {
+                previous = _snapshot; current = new MapSnapshot(previous.Revision, false, previous.Camera, previous.Viewport,
+                    previous.Content, previous.VisibleSourceIds, previous.Attribution); _snapshot = current;
+                EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
+            }
+            if (!disposing && _state != LifecycleState.Disposing) _state = LifecycleState.Stopped;
+            if (ReferenceEquals(_stopCompletion, commandCompletion)) _stopCompletion = null;
+        }
+        completion?.TrySetResult();
+    }
+
+    private async Task ExecuteDisposeAsync()
+    {
+        try
+        {
+            if (!_adapterDisposed) { _adapterDisposed = true; await InvokeAdapterAsync(AdapterOperationKind.Dispose, _adapter.DisposeAsync).ConfigureAwait(false); }
+        }
+        catch (Exception ex) { RaiseFault(ex); }
+        finally
+        {
+            lock (_gate) { _state = LifecycleState.Disposed; _commands.Writer.TryComplete(); }
+            _disposeCompletion.TrySetResult();
+        }
+    }
+
+    private void QueueApplyLocked(MapSnapshot snapshot)
+    {
+        _pendingApply = snapshot;
+        if (_applyScheduled) return;
+        _applyScheduled = true;
+        var generation = _generation;
+        _applyCompletion = Task.Run(() => ApplyLoopAsync(generation));
+    }
+
+    private async Task ApplyLoopAsync(ulong generation)
+    {
+        while (true)
+        {
+            MapSnapshot snapshot; CancellationToken token;
+            lock (_gate)
+            {
+                if (_state != LifecycleState.Running || generation != _generation || _pendingApply is null) { _applyScheduled = false; return; }
+                snapshot = _pendingApply; _pendingApply = null; token = _runCancellation!.Token;
+            }
+            try { await InvokeAdapterAsync(AdapterOperationKind.Apply, () => _adapter.ApplyAsync(snapshot, token)).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                bool current;
+                lock (_gate) current = _state == LifecycleState.Running && generation == _generation;
+                if (current) RaiseFault(ex, snapshot.Revision);
+            }
+        }
+    }
+
+    private void OnCameraRequested(object? sender, MapCameraRequestedEventArgs args) => HandleInput(args.InputSequence, () => SetCamera(args.Camera));
+    private void OnViewportRequested(object? sender, MapViewportRequestedEventArgs args) => HandleInput(args.InputSequence, () => SetViewport(args.Viewport));
+
+    private void HandleInput(ulong sequence, Func<ulong> set)
+    {
+        MapSnapshot? corrective = null;
+        lock (_gate)
+        {
+            if (_state != LifecycleState.Running || (_hasInputSequence && sequence <= _lastInputSequence)) return;
+            _lastInputSequence = sequence; _hasInputSequence = true;
+        }
+        try { set(); }
+        catch (Exception ex)
+        {
+            RaiseFault(ex);
+            lock (_gate) { if (_state == LifecycleState.Running) { corrective = _snapshot; QueueApplyLocked(corrective); } }
+        }
+    }
+
+    private void OnFrameInvalidated(object? sender, MapFrameInvalidatedEventArgs args)
+    {
+        lock (_gate)
+        {
+            if (_state != LifecycleState.Running || args.Revision != _snapshot.Revision) return;
+            if (_frameRevision != args.Revision) { _frameRevision = args.Revision; _hasFrameSequence = false; }
+            if (_hasFrameSequence && args.Sequence <= _lastFrameSequence) return;
+            _lastFrameSequence = args.Sequence; _hasFrameSequence = true;
+            EnqueueEventLocked(() => InvokeSafely(FrameInvalidated, args, args.Revision));
+        }
+    }
+
+    private void RaiseFault(Exception exception, ulong? revision = null)
+    {
+        lock (_gate)
+        {
+            var args = new MapPresentationFaultedEventArgs(revision ?? _snapshot.Revision, exception);
+            EnqueueEventLocked(() => { try { PresentationFaulted?.Invoke(this, args); } catch { } });
+        }
+    }
+
+    private void EnqueueEventLocked(Action action)
+    {
+        _events.Enqueue(action);
+        if (_eventDrainScheduled) return;
+        _eventDrainScheduled = true;
+        _ = Task.Run(DrainEvents);
+    }
+
+    private void DrainEvents()
+    {
+        while (true)
+        {
+            Action action;
+            lock (_gate) { if (_events.Count == 0) { _eventDrainScheduled = false; return; } action = _events.Dequeue(); }
+            try { action(); } catch { }
+        }
+    }
+
+    private void InvokeSafely<T>(EventHandler<T>? handler, T args, ulong revision) where T : EventArgs
+    {
+        if (handler is null) return;
+        foreach (EventHandler<T> subscriber in handler.GetInvocationList())
+            try { subscriber(this, args); } catch (Exception ex) { if (typeof(T) != typeof(MapPresentationFaultedEventArgs)) RaiseCallbackFault(ex, revision); }
+    }
+
+    private void RaiseCallbackFault(Exception exception, ulong revision)
+    {
+        lock (_gate)
+        {
+            if (!_callbackFaultRevisions.Add(revision)) return;
+            _callbackFaultOrder.Enqueue(revision);
+            while (_callbackFaultOrder.Count > 128) _callbackFaultRevisions.Remove(_callbackFaultOrder.Dequeue());
+            var args = new MapPresentationFaultedEventArgs(revision, exception);
+            EnqueueEventLocked(() => { try { PresentationFaulted?.Invoke(this, args); } catch { } });
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_state is LifecycleState.Disposing or LifecycleState.Disposed) throw new ObjectDisposedException(nameof(MapModel));
+    }
+
+    private void CancelSafely(CancellationTokenSource? cancellation)
+    {
+        if (cancellation is null) return;
+        try
+        {
+            s_cancellingModel = this;
+            cancellation.Cancel(throwOnFirstException: false);
+        }
+        catch (Exception ex) { RaiseFault(ex); }
+        finally { s_cancellingModel = null; }
+    }
+
+    private static bool SameContent(MapContent? left, MapContent? right)
+    {
+        if (ReferenceEquals(left, right)) return true;
+        if (left is null || right is null || left.AttributionPolicy != right.AttributionPolicy
+            || !ReferenceEquals(left.Style.Style, right.Style.Style) || !ReferenceEquals(left.RuntimeBinding, right.RuntimeBinding)
+            || left.Sources.Count != right.Sources.Count || left.Assets.Count != right.Assets.Count) return false;
+        return BindingValueEquals(left.Style.ResourceKey, left.Style.Inputs, right.Style.ResourceKey, right.Style.Inputs)
+            && left.Sources.Zip(right.Sources).All(pair =>
+                ReferenceEquals(pair.First.Source, pair.Second.Source)
+                && string.Equals(pair.First.StyleSourceId, pair.Second.StyleSourceId, StringComparison.Ordinal)
+                && BindingValueEquals(pair.First.ResourceKey, pair.First.Inputs, pair.Second.ResourceKey, pair.Second.Inputs))
+            && left.Assets.Zip(right.Assets).All(pair => pair.First.Kind == pair.Second.Kind
+                && BindingValueEquals(pair.First.ResourceKey, pair.First.Inputs, pair.Second.ResourceKey, pair.Second.Inputs));
+    }
+
+    private static bool BindingValueEquals(AttributionResourceKey leftKey, IReadOnlyList<AttributionContribution> left,
+        AttributionResourceKey rightKey, IReadOnlyList<AttributionContribution> right) =>
+        leftKey.Equals(rightKey) && left.Count == right.Count && left.Zip(right).All(pair => ContributionEquals(pair.First, pair.Second));
+
+    private static bool ContributionEquals(AttributionContribution left, AttributionContribution right) =>
+        left.Key.Equals(right.Key) && left.InputKind == right.InputKind && left.InputSequence == right.InputSequence
+        && left.Declaration.Kind == right.Declaration.Kind
+        && string.Equals(left.Declaration.Reason, right.Declaration.Reason, StringComparison.Ordinal)
+        && left.Declaration.Entries.SequenceEqual(right.Declaration.Entries);
+
+    private bool IsAdapterReentry(AdapterOperationKind? kind = null) =>
+        AdapterContext.Value is { Model: var model, Kind: var current, Lease.IsActive: true }
+        && ReferenceEquals(model, this) && (kind is null || current == kind);
+
+    private async ValueTask InvokeAdapterAsync(AdapterOperationKind kind, Func<ValueTask> operation)
+    {
+        var previous = AdapterContext.Value;
+        var lease = new AdapterOperationLease();
+        AdapterContext.Value = new AdapterOperationContext(this, kind, lease);
+        try { await operation().ConfigureAwait(false); }
+        finally
+        {
+            lease.Deactivate();
+            AdapterContext.Value = previous;
+        }
+    }
+
+    private static TaskCompletionSource NewCompletion() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private static async Task WaitCallerAsync(Task task, CancellationToken token) { if (!token.CanBeCanceled) { await task.ConfigureAwait(false); return; } await task.WaitAsync(token).ConfigureAwait(false); }
+    private readonly record struct OptionalContent(MapContent? Value);
+    private readonly record struct LifecycleCommand(LifecycleCommandKind Kind, TaskCompletionSource? Completion);
+    private enum LifecycleCommandKind { Start, Stop, Dispose }
+    private enum LifecycleState { Stopped, Starting, Running, Stopping, Disposing, Disposed }
+    private enum AdapterOperationKind { Apply, Stop, Dispose }
+    private sealed record AdapterOperationContext(MapModel Model, AdapterOperationKind Kind, AdapterOperationLease Lease);
+
+    private sealed class AdapterOperationLease
+    {
+        private int _active = 1;
+        internal bool IsActive => Volatile.Read(ref _active) != 0;
+        internal void Deactivate() => Interlocked.Exchange(ref _active, 0);
+    }
+}

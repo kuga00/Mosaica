@@ -264,6 +264,46 @@ public sealed class SymbolStyleCompilerTests
         Assert.Equal("b", a.IconImage.Value);
     }
 
+    [Fact]
+    public void SymbolAssetReferenceQuery_CoversEveryGeneratedShapeWithoutTrimmingOrCrossCoupling()
+    {
+        var empty = CompileLayer("{\"text-field\":\"\",\"icon-image\":\"\"}");
+        Assert.False(empty.ReferencesTextAsset);
+        Assert.False(empty.ReferencesIconAsset);
+
+        var textConstant = CompileLayer("{\"text-field\":\"label\"}");
+        Assert.True(textConstant.ReferencesTextAsset);
+        Assert.False(textConstant.ReferencesIconAsset);
+
+        var textWhitespace = CompileLayer("{\"text-field\":\" \"}");
+        Assert.True(textWhitespace.ReferencesTextAsset);
+        Assert.False(textWhitespace.ReferencesIconAsset);
+
+        var textToken = CompileLayer("{\"text-field\":\"{name}\"}");
+        Assert.True(textToken.ReferencesTextAsset);
+        Assert.False(textToken.ReferencesIconAsset);
+
+        var iconConstant = CompileLayer("{\"icon-image\":\"marker\"}");
+        Assert.False(iconConstant.ReferencesTextAsset);
+        Assert.True(iconConstant.ReferencesIconAsset);
+
+        var iconWhitespace = CompileLayer("{\"icon-image\":\" \"}");
+        Assert.False(iconWhitespace.ReferencesTextAsset);
+        Assert.True(iconWhitespace.ReferencesIconAsset);
+
+        var iconToken = CompileLayer("{\"icon-image\":\"{icon}\"}");
+        Assert.False(iconToken.ReferencesTextAsset);
+        Assert.True(iconToken.ReferencesIconAsset);
+
+        var iconCamera = CompileLayer("{\"icon-image\":{\"stops\":[[1,\"low\"],[2,\"high\"]]}}");
+        Assert.False(iconCamera.ReferencesTextAsset);
+        Assert.True(iconCamera.ReferencesIconAsset);
+
+        var line = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(string.Empty, "line")).Layers[0];
+        Assert.False(line.ReferencesTextAsset);
+        Assert.False(line.ReferencesIconAsset);
+    }
+
     [Theory]
     [InlineData("{\"text-field\":\"{name}\"}", "FeatureProperties", "Data")]
     [InlineData("{\"icon-image\":\"{name}\"}", "FeatureProperties", "Data")]

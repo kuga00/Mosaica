@@ -1,0 +1,682 @@
+using System.Collections.Concurrent;
+using System.Text;
+using Mosaica.Core;
+using Mosaica.Core.Sources;
+using Mosaica.Rendering;
+using Mosaica.Style;
+
+namespace Mosaica.Control.Tests;
+
+public sealed class MapModelTests
+{
+    [Fact]
+    public void A4_CameraViewportValidateEveryBoundaryWithoutClamping()
+    {
+        var camera = new MapCamera(new LngLat(721, WebMercator.MaxLatitudeDegrees), TileId.MaxZoomLevel);
+        Assert.Equal(721, camera.Center.Longitude);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapCamera(new LngLat(0, WebMercator.MaxLatitudeDegrees + .001), 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapCamera(new LngLat(double.NaN, 0), 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapCamera(new LngLat(0, 0), -1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapCamera(new LngLat(0, 0), double.PositiveInfinity));
+        Assert.Equal(0, new MapViewport(0, 0, .5).Width);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapViewport(-1, 0, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapViewport(0, double.NaN, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapViewport(0, 0, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapModel(new Adapter(), Camera(), default));
+    }
+
+    [Fact]
+    public async Task A4_DefaultViewportIsRejectedAtSetAndReverseEntrancesWithoutMutation()
+    {
+        var adapter = new Adapter();
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        var initial = model.Snapshot;
+        Assert.Throws<ArgumentOutOfRangeException>(() => model.SetViewport(default));
+        Assert.Same(initial, model.Snapshot);
+        await model.StartAsync();
+        var before = model.Snapshot;
+        var faults = new ConcurrentQueue<MapPresentationFaultedEventArgs>();
+        model.PresentationFaulted += (_, args) => faults.Enqueue(args);
+        adapter.RequestViewport(default, 0);
+        await Eventually(() => faults.Count == 1 && adapter.Applied.Count >= 2);
+        Assert.Same(before, model.Snapshot);
+        adapter.RequestCamera(new MapCamera(new LngLat(7, 0), 1), 0);
+        Assert.Equal(0, model.Snapshot.Camera.Center.Longitude);
+        Assert.Contains(adapter.Applied, snapshot => snapshot.Revision == before.Revision && snapshot.Viewport.Equals(before.Viewport));
+    }
+
+    [Fact]
+    public async Task A4_RevisionNoOpImmutableSnapshotAndEmptyAttributionAreExact()
+    {
+        var adapter = new Adapter();
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        var initial = model.Snapshot;
+        Assert.Equal(0UL, initial.Revision);
+        Assert.Null(initial.Content);
+        Assert.Equal(AttributionComplianceState.Resolved, initial.Attribution.ComplianceState);
+        Assert.Empty(initial.Attribution.Entries);
+        Assert.Equal(0UL, model.SetCamera(Camera()));
+        Assert.Same(initial, model.Snapshot);
+        Assert.Equal(1UL, model.SetViewport(new MapViewport(200, 100, 1)));
+        Assert.Equal(0, initial.Viewport.Width);
+        Assert.Equal(model.Snapshot.Revision, model.Snapshot.Attribution.Revision);
+        var max = new MapSnapshot(ulong.MaxValue, false, model.Snapshot.Camera, model.Snapshot.Viewport, null,
+            Array.Empty<string>(), new AttributionSnapshot(ulong.MaxValue, new AttributionResolution(
+                AttributionComplianceState.Resolved, Array.Empty<AttributionEntry>(), Array.Empty<AttributionIssue>(), Array.Empty<AttributionResourceKey>())));
+        typeof(MapModel).GetField("_snapshot", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(model, max);
+        Assert.Throws<OverflowException>(() => model.SetViewport(new MapViewport(201, 100, 1)));
+        Assert.Same(max, model.Snapshot);
+    }
+
+    [Fact]
+    public void A4_BindingsSnapshotInputsAndRejectAllGraphMismatches()
+    {
+        var setup = CreateContent(AttributionPolicy.RequireResolved);
+        Assert.Single(setup.Content.Sources);
+        Assert.Equal("s", setup.Content.Sources[0].StyleSourceId);
+        Assert.NotEqual(Guid.Empty, setup.Content.Sources[0].ResourceKey.BindingId);
+        Assert.Throws<ArgumentException>(() => MapSourceBinding.CreateCaller(setup.Source, setup.Context.Style, "missing", "id", AttributionResourceOriginKind.Caller, Inputs()));
+        Assert.Throws<ArgumentException>(() => MapSourceBinding.CreateCaller(setup.Source, setup.Context.Style, "s", "id", AttributionResourceOriginKind.Caller,
+            [new AttributionDeclarationInput(AttributionInputKind.StyleMetadata, 0, AttributionDeclaration.NotRequired("x"))]));
+        Assert.Throws<ArgumentException>(() => new MapContent(Array.Empty<MapSourceBinding>(), setup.Content.Style, setup.Runtime, Array.Empty<MapAssetBinding>(), AttributionPolicy.AllowUnknown));
+        var other = Context();
+        var otherRuntime = new StyleRuntimeBinding(other, new Resolver());
+        Assert.Throws<ArgumentException>(() => new MapContent(setup.Content.Sources, setup.Content.Style, otherRuntime, Array.Empty<MapAssetBinding>(), AttributionPolicy.AllowUnknown));
+    }
+
+    [Fact]
+    public void A4_MultiSourceVisibilityIsStyleDocumentOrderAndAttributionIsAtomic()
+    {
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes("""
+            {"version":8,"sources":{"a":{"type":"vector","tiles":["x"]},"b":{"type":"vector","tiles":["y"]}},"layers":[
+            {"id":"b","type":"line","source":"b","source-layer":"r","minzoom":5},
+            {"id":"a","type":"line","source":"a","source-layer":"r"}]}
+            """), new StyleBaseLocation("base"));
+        var runtime = new StyleRuntimeBinding(context, new Resolver());
+        var a = MapSourceBinding.CreateCaller(new Source("a"), context.Style, "a", "a-id", AttributionResourceOriginKind.Caller, Inputs());
+        var b = MapSourceBinding.CreateCaller(new Source("b"), context.Style, "b", "b-id", AttributionResourceOriginKind.Caller, Inputs());
+        var style = MapStyleBinding.Create(context.Style, Inputs());
+        var content = new MapContent([a, b], style, runtime, Array.Empty<MapAssetBinding>(), AttributionPolicy.RequireResolved);
+        var low = content.Resolve(1);
+        Assert.Equal(["a"], low.Visible);
+        Assert.Equal(2, low.Resolution.CoveredResources.Count);
+        var high = content.Resolve(5);
+        Assert.Equal(["a", "b"], high.Visible);
+        Assert.Equal(3, high.Resolution.CoveredResources.Count);
+    }
+
+    [Fact]
+    public async Task A5_StartApplyCoalescesAndStopStartUsesLatestSnapshot()
+    {
+        var adapter = new Adapter { BlockApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        model.SetViewport(new MapViewport(10, 10, 1));
+        model.SetViewport(new MapViewport(20, 20, 1));
+        adapter.BlockApply.SetResult();
+        await Eventually(() => adapter.Applied.Any(item => item.Viewport.Width == 20));
+        Assert.DoesNotContain(adapter.Applied, item => item.Viewport.Width == 10);
+        await model.StopAsync();
+        model.SetViewport(new MapViewport(30, 30, 1));
+        Assert.Equal(30, model.Snapshot.Viewport.Width);
+        await model.StartAsync();
+        await Eventually(() => adapter.Applied.Any(item => item.Viewport.Width == 30));
+    }
+
+    [Fact]
+    public async Task A5_GlobalReverseSequenceRejectsCrossKindStaleAndRelaysCurrentFrames()
+    {
+        var adapter = new Adapter();
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        adapter.RequestCamera(new MapCamera(new LngLat(1, 2), 3), 0);
+        adapter.RequestViewport(new MapViewport(9, 8, 1), 0);
+        Assert.Equal(1, model.Snapshot.Camera.Center.Longitude);
+        Assert.NotEqual(9, model.Snapshot.Viewport.Width);
+        adapter.RequestViewport(new MapViewport(9, 8, 1), 1);
+        Assert.Equal(9, model.Snapshot.Viewport.Width);
+        var relayed = new ConcurrentQueue<MapFrameInvalidatedEventArgs>();
+        model.FrameInvalidated += (_, args) => relayed.Enqueue(args);
+        adapter.Invalidate(model.Snapshot.Revision, 0);
+        adapter.Invalidate(model.Snapshot.Revision, 0);
+        adapter.Invalidate(model.Snapshot.Revision - 1, 1);
+        await Eventually(() => relayed.Count == 1);
+        model.SetViewport(new MapViewport(10, 10, 1));
+        adapter.Invalidate(model.Snapshot.Revision, 0);
+        await Eventually(() => relayed.Count == 2);
+    }
+
+    [Fact]
+    public async Task A5_CallerCancellationDoesNotCancelAcceptedSharedLifecycleCommand()
+    {
+        var adapter = new Adapter { BlockStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        var stop = model.StopAsync().AsTask();
+        await adapter.StopEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var cancellation = new CancellationTokenSource();
+        var first = model.StartAsync(cancellation.Token).AsTask();
+        var second = model.StartAsync().AsTask();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        adapter.BlockStop.SetResult();
+        await stop;
+        await second;
+        Assert.True(model.Snapshot.IsRunning);
+    }
+
+    [Fact]
+    public async Task A5_DisposeUnsubscribesAndDisposesAdapterExactlyOnce()
+    {
+        var adapter = new Adapter();
+        var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await model.DisposeAsync();
+        await model.DisposeAsync();
+        Assert.Equal(1, adapter.DisposeCalls);
+        Assert.Throws<ObjectDisposedException>(() => model.SetCamera(Camera()));
+        await model.StopAsync();
+        Assert.NotNull(model.Snapshot);
+    }
+
+    [Fact]
+    public async Task A5_LifetimeCancellationCallbackCanSynchronouslyReenterDispose()
+    {
+        var adapter = new Adapter { WaitForCancellation = true };
+        var model = new MapModel(adapter, Camera(), Viewport());
+        adapter.CancellationCallback = () => model.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        await model.StartAsync();
+        await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, adapter.DisposeCalls);
+        Assert.False(model.Snapshot.IsRunning);
+    }
+
+    [Fact]
+    public async Task A5_StopThenDisposeJoinsOneStopAndConcurrentDisposeSharesCompletion()
+    {
+        var adapter = new Adapter { BlockStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        var stop = model.StopAsync().AsTask();
+        await adapter.StopEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var firstDispose = model.DisposeAsync().AsTask();
+        var secondDispose = model.DisposeAsync().AsTask();
+        Assert.False(firstDispose.IsCompleted);
+        Assert.Equal(1, adapter.StopCalls);
+        adapter.BlockStop.SetResult();
+        await Task.WhenAll(stop, firstDispose, secondDispose).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, adapter.StopCalls);
+        Assert.Equal(1, adapter.DisposeCalls);
+        Assert.False(model.Snapshot.IsRunning);
+    }
+
+    [Fact]
+    public async Task A5_StoppingSetPreservesRunningSnapshotAndRestartAppliesLatest()
+    {
+        var adapter = new Adapter { BlockStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        var stop = model.StopAsync().AsTask();
+        await adapter.StopEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            model.SetViewport(new MapViewport(42, 24, 1));
+            Assert.True(model.Snapshot.IsRunning);
+            var restart = model.StartAsync().AsTask();
+            adapter.BlockStop.SetResult();
+            await Task.WhenAll(stop, restart).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(model.Snapshot.IsRunning);
+            await Eventually(() => adapter.Applied.Any(snapshot => snapshot.Viewport.Width == 42));
+            Assert.Equal(1, adapter.StopCalls);
+        }
+        finally { adapter.BlockStop.TrySetResult(); }
+    }
+
+    [Fact]
+    public void A5_SymbolAssetsAreRequiredPerActualTextAndIconReference()
+    {
+        var text = CreateSymbolContent("\"text-field\":\"label\"");
+        Assert.Equal([AttributionResourceKind.Data, AttributionResourceKind.Style, AttributionResourceKind.Glyphs],
+            text.Content.Resolve(0).Resolution.CoveredResources.Select(key => key.Kind));
+        var icon = CreateSymbolContent("\"icon-image\":\"marker\"");
+        Assert.Equal([AttributionResourceKind.Data, AttributionResourceKind.Style, AttributionResourceKind.Sprite],
+            icon.Content.Resolve(0).Resolution.CoveredResources.Select(key => key.Kind));
+        var mixed = CreateSymbolContent("\"text-field\":\"{name}\",\"icon-image\":{\"stops\":[[0,\"a\"],[5,\"b\"]]}");
+        Assert.Equal([AttributionResourceKind.Data, AttributionResourceKind.Style, AttributionResourceKind.Glyphs, AttributionResourceKind.Sprite],
+            mixed.Content.Resolve(0).Resolution.CoveredResources.Select(key => key.Kind));
+        var empty = CreateSymbolContent("\"text-field\":\"\",\"icon-image\":\"\"");
+        Assert.Equal([AttributionResourceKind.Data, AttributionResourceKind.Style],
+            empty.Content.Resolve(0).Resolution.CoveredResources.Select(key => key.Kind));
+        var hidden = CreateSymbolContent("\"text-field\":\"label\"", minZoom: 5);
+        Assert.Equal([AttributionResourceKind.Style], hidden.Content.Resolve(0).Resolution.CoveredResources.Select(key => key.Kind));
+        var invisible = CreateSymbolContent("\"visibility\":\"none\",\"text-field\":\"label\"");
+        Assert.Equal([AttributionResourceKind.Style], invisible.Content.Resolve(0).Resolution.CoveredResources.Select(key => key.Kind));
+    }
+
+    [Fact]
+    public async Task A5_PerAssetRequireResolvedRejectsOnlyTheReferencedAsset()
+    {
+        var setup = CreateSymbolContent("\"icon-image\":\"marker\"", spriteInputs: Array.Empty<AttributionDeclarationInput>());
+        var adapter = new Adapter();
+        var model = new MapModel(adapter, Camera(), Viewport());
+        Assert.Throws<InvalidOperationException>(() => model.SetContent(setup.Content));
+        Assert.Null(model.Snapshot.Content);
+        await model.DisposeAsync();
+        var textOnly = CreateSymbolContent("\"text-field\":\"label\"", spriteInputs: Array.Empty<AttributionDeclarationInput>());
+        await using var accepted = new MapModel(new Adapter(), Camera(), Viewport());
+        Assert.Equal(1UL, accepted.SetContent(textOnly.Content));
+    }
+
+    [Fact]
+    public async Task A5_StyleBindingValueChangeAdvancesRevisionCoverageAndApply()
+    {
+        var setup = CreateContent(AttributionPolicy.RequireResolved);
+        var first = setup.Content;
+        var changedStyle = MapStyleBinding.Create(setup.Context.Style,
+            [new AttributionDeclarationInput(AttributionInputKind.Caller, 0, AttributionDeclaration.Declared(
+                [new AttributionEntry("changed", "Changed credit", Array.Empty<AttributionLink>())]))]);
+        var second = new MapContent(first.Sources, changedStyle, setup.Runtime, first.Assets, first.AttributionPolicy);
+        var adapter = new Adapter();
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        var firstRevision = model.SetContent(first);
+        var firstStyleKey = Assert.Single(model.Snapshot.Attribution.CoveredResources, key => key.Kind == AttributionResourceKind.Style);
+        await model.StartAsync();
+        var secondRevision = model.SetContent(second);
+        Assert.Equal(firstRevision + 1, secondRevision);
+        var secondStyleKey = Assert.Single(model.Snapshot.Attribution.CoveredResources, key => key.Kind == AttributionResourceKind.Style);
+        Assert.NotEqual(firstStyleKey.BindingId, secondStyleKey.BindingId);
+        Assert.Contains(model.Snapshot.Attribution.Entries, entry => entry.ProviderId == "changed");
+        await Eventually(() => adapter.Applied.Any(snapshot => snapshot.Revision == secondRevision));
+        var sameKeyInputs = new[]
+        {
+            new AttributionContribution(changedStyle.ResourceKey, AttributionInputKind.Caller, 0,
+                AttributionDeclaration.Declared([new AttributionEntry("changed-again", "Changed again", Array.Empty<AttributionLink>())])),
+        };
+        var sameKeyChangedInputs = new MapStyleBinding(setup.Context.Style, changedStyle.ResourceKey, sameKeyInputs);
+        var third = new MapContent(first.Sources, sameKeyChangedInputs, setup.Runtime, first.Assets, first.AttributionPolicy);
+        var thirdRevision = model.SetContent(third);
+        Assert.Equal(secondRevision + 1, thirdRevision);
+        Assert.Contains(model.Snapshot.Attribution.Entries, entry => entry.ProviderId == "changed-again");
+    }
+
+    [Fact]
+    public void A5_InternalBridgeFactoriesRejectEveryKeyAndContributionMismatch()
+    {
+        var context = Context(); var source = new Source("s");
+        var data = new AttributionResourceKey(AttributionResourceKind.Data, "s", "data", AttributionResourceOriginKind.Caller, Guid.NewGuid());
+        var otherData = new AttributionResourceKey(AttributionResourceKind.Data, "s", "other", AttributionResourceOriginKind.Caller, Guid.NewGuid());
+        var declaration = AttributionDeclaration.NotRequired("n/a");
+        Assert.Throws<ArgumentException>(() => MapSourceBinding.CreateBridge(source, context.Style, "s",
+            new AttributionResourceKey(AttributionResourceKind.Style, "s", "data", AttributionResourceOriginKind.Caller, Guid.NewGuid()), Array.Empty<AttributionContribution>()));
+        Assert.Throws<ArgumentException>(() => MapSourceBinding.CreateBridge(source, context.Style, "s",
+            new AttributionResourceKey(AttributionResourceKind.Data, "other", "data", AttributionResourceOriginKind.Caller, Guid.NewGuid()), Array.Empty<AttributionContribution>()));
+        Assert.Throws<ArgumentException>(() => MapSourceBinding.CreateBridge(source, context.Style, "s", data,
+            [new AttributionContribution(otherData, AttributionInputKind.Caller, 0, declaration)]));
+        var glyph = new AttributionResourceKey(AttributionResourceKind.Glyphs, "g", "g", AttributionResourceOriginKind.Caller, Guid.NewGuid());
+        var sprite = new AttributionResourceKey(AttributionResourceKind.Sprite, "g", "g", AttributionResourceOriginKind.Caller, Guid.NewGuid());
+        Assert.Throws<ArgumentOutOfRangeException>(() => MapAssetBinding.CreateBridge(AttributionResourceKind.Data, data, Array.Empty<AttributionContribution>()));
+        Assert.Throws<ArgumentException>(() => MapAssetBinding.CreateBridge(AttributionResourceKind.Glyphs, sprite, Array.Empty<AttributionContribution>()));
+        Assert.Throws<ArgumentException>(() => MapAssetBinding.CreateBridge(AttributionResourceKind.Glyphs, glyph,
+            [new AttributionContribution(sprite, AttributionInputKind.Caller, 0, declaration)]));
+        var symbol = CreateSymbolContent("\"text-field\":\"label\",\"icon-image\":\"marker\"");
+        Assert.Throws<ArgumentException>(() => new MapContent(symbol.Content.Sources, symbol.Content.Style, symbol.Runtime,
+            [symbol.Content.Assets[0], symbol.Content.Assets[0], symbol.Content.Assets[1]], AttributionPolicy.RequireResolved));
+        var wrongId = MapAssetBinding.CreateCaller(AttributionResourceKind.Glyphs, "wrong", "wrong", AttributionResourceOriginKind.Caller, Inputs());
+        Assert.Throws<ArgumentException>(() => new MapContent(symbol.Content.Sources, symbol.Content.Style, symbol.Runtime,
+            [wrongId, symbol.Content.Assets[1]], AttributionPolicy.RequireResolved));
+        var wrongIdentity = MapAssetBinding.CreateCaller(AttributionResourceKind.Glyphs, "glyphs", "wrong", AttributionResourceOriginKind.Caller, Inputs());
+        Assert.Throws<ArgumentException>(() => new MapContent(symbol.Content.Sources, symbol.Content.Style, symbol.Runtime,
+            [wrongIdentity, symbol.Content.Assets[1]], AttributionPolicy.RequireResolved));
+    }
+
+    [Fact]
+    public async Task A5_AdapterApplyCanAwaitReentrantStopWithoutSelfDeadlock()
+    {
+        var adapter = new Adapter(); MapModel? model = null;
+        adapter.ApplyCallback = () => model!.StopAsync();
+        model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await Eventually(() => !model.Snapshot.IsRunning && adapter.StopCalls == 1);
+        await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task A5_AdapterStopCanAwaitReentrantDisposeWithoutSelfDeadlock()
+    {
+        var adapter = new Adapter(); MapModel? model = null;
+        adapter.StopCallback = () => model!.DisposeAsync();
+        model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await model.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await Eventually(() => adapter.DisposeCalls == 1);
+        Assert.Throws<ObjectDisposedException>(() => model.SetCamera(Camera()));
+    }
+
+    [Fact]
+    public async Task A5_AdapterDisposeCanAwaitReentrantDisposeWithoutSelfDeadlock()
+    {
+        var adapter = new Adapter(); MapModel? model = null;
+        adapter.DisposeCallback = () => model!.DisposeAsync();
+        model = new MapModel(adapter, Camera(), Viewport());
+        await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, adapter.DisposeCalls);
+    }
+
+    [Fact]
+    public async Task A5_AdapterStopCanAwaitReentrantStartAndRunsANewGenerationWithLatestSnapshot()
+    {
+        var callbackEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new Adapter(); MapModel? model = null;
+        adapter.StopCallback = async () =>
+        {
+            callbackEntered.TrySetResult();
+            await releaseCallback.Task;
+            await model!.StartAsync();
+            callbackReturned.TrySetResult();
+        };
+        model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        var stop = model.StopAsync().AsTask();
+        await callbackEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        model.SetViewport(new MapViewport(73, 37, 1));
+        releaseCallback.TrySetResult();
+        await callbackReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await stop.WaitAsync(TimeSpan.FromSeconds(5));
+        await Eventually(() => model.Snapshot.IsRunning
+            && adapter.Applied.Any(snapshot => snapshot.Viewport.Width == 73 && snapshot.IsRunning));
+        Assert.Equal(1, adapter.StopCalls);
+        await model.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A5_AdapterApplyCanAwaitStopThenStartAndRunsANewGenerationWithLatestSnapshot()
+    {
+        var callbackEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new Adapter(); MapModel? model = null;
+        adapter.ApplyCallback = async () =>
+        {
+            callbackEntered.TrySetResult();
+            await releaseCallback.Task;
+            await model!.StopAsync();
+            await model.StartAsync();
+            callbackReturned.TrySetResult();
+        };
+        model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await callbackEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        model.SetViewport(new MapViewport(91, 19, 1));
+        releaseCallback.TrySetResult();
+        await callbackReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Eventually(() => model.Snapshot.IsRunning
+            && adapter.Applied.Any(snapshot => snapshot.Viewport.Width == 91 && snapshot.IsRunning));
+        Assert.Equal(1, adapter.StopCalls);
+        await model.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A5_DetachedStopWithCapturedContextWaitsForCleanupAfterAdapterCallbackReturns()
+    {
+        var releaseDetached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detachedStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new Adapter { BlockStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        MapModel? model = null; Task? detached = null; Task? returned = null;
+        adapter.ApplyCallback = () =>
+        {
+            detached = Task.Run(async () =>
+            {
+                detachedStarted.TrySetResult();
+                await releaseDetached.Task;
+                returned = model!.StopAsync().AsTask();
+                await returned;
+            });
+            return ValueTask.CompletedTask;
+        };
+        model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await detachedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await CurrentApplyCompletion(model).WaitAsync(TimeSpan.FromSeconds(5));
+        releaseDetached.TrySetResult();
+        await adapter.StopEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Eventually(() => returned is not null);
+        Assert.NotNull(returned);
+        Assert.False(returned.IsCompleted);
+        adapter.BlockStop.TrySetResult();
+        await detached!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(model.Snapshot.IsRunning);
+        Assert.Equal(1, adapter.StopCalls);
+        await model.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A5_DetachedDisposeWithCapturedContextWaitsForAllCleanupAfterAdapterCallbackReturns()
+    {
+        var releaseDetached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detachedStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new Adapter { BlockDispose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        MapModel? model = null; Task? detached = null; Task? returned = null;
+        adapter.ApplyCallback = () =>
+        {
+            detached = Task.Run(async () =>
+            {
+                detachedStarted.TrySetResult();
+                await releaseDetached.Task;
+                returned = model!.DisposeAsync().AsTask();
+                await returned;
+            });
+            return ValueTask.CompletedTask;
+        };
+        model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await detachedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await CurrentApplyCompletion(model).WaitAsync(TimeSpan.FromSeconds(5));
+        releaseDetached.TrySetResult();
+        await adapter.DisposeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Eventually(() => returned is not null);
+        Assert.NotNull(returned);
+        Assert.False(returned.IsCompleted);
+        adapter.BlockDispose.TrySetResult();
+        await detached!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(model.Snapshot.IsRunning);
+        Assert.Equal(1, adapter.StopCalls);
+        Assert.Equal(1, adapter.DisposeCalls);
+        Assert.Throws<ObjectDisposedException>(() => model.SetViewport(Viewport()));
+        Assert.Throws<ObjectDisposedException>(() => { _ = model.StartAsync(); });
+        await model.StopAsync();
+        await model.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A5_ComplianceRejectedInputFaultsCorrectsAndConsumesGlobalSequence()
+    {
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes("""
+            {"version":8,"sources":{"a":{"type":"vector","tiles":["x"]},"b":{"type":"vector","tiles":["y"]}},"layers":[
+            {"id":"a","type":"line","source":"a","source-layer":"r"},
+            {"id":"b","type":"line","source":"b","source-layer":"r","minzoom":5}]}
+            """), new StyleBaseLocation("base"));
+        var runtime = new StyleRuntimeBinding(context, new Resolver());
+        var a = MapSourceBinding.CreateCaller(new Source("a"), context.Style, "a", "a", AttributionResourceOriginKind.Caller, Inputs());
+        var b = MapSourceBinding.CreateCaller(new Source("b"), context.Style, "b", "b", AttributionResourceOriginKind.Caller, Array.Empty<AttributionDeclarationInput>());
+        var content = new MapContent([a, b], MapStyleBinding.Create(context.Style, Inputs()), runtime, Array.Empty<MapAssetBinding>(), AttributionPolicy.RequireResolved);
+        var adapter = new Adapter();
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        model.SetContent(content);
+        await model.StartAsync();
+        var faults = new ConcurrentQueue<MapPresentationFaultedEventArgs>();
+        model.PresentationFaulted += (_, args) => faults.Enqueue(args);
+        adapter.RequestCamera(new MapCamera(new LngLat(0, 0), 5), 10);
+        await Eventually(() => faults.Count == 1 && adapter.Applied.Count >= 2);
+        Assert.Equal(0, model.Snapshot.Camera.Zoom);
+        adapter.RequestViewport(new MapViewport(77, 77, 1), 10);
+        Assert.NotEqual(77, model.Snapshot.Viewport.Width);
+        Assert.Contains(adapter.Applied, snapshot => snapshot.Revision == model.Snapshot.Revision && snapshot.Camera.Zoom == 0);
+    }
+
+    [Fact]
+    public async Task A5_StoppedRequestsDoNotConsumeSequenceAndCallbacksAreGateOutsideBounded()
+    {
+        var adapter = new Adapter();
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        adapter.RequestCamera(new MapCamera(new LngLat(9, 0), 1), 1);
+        Assert.Equal(0, model.Snapshot.Camera.Center.Longitude);
+        var faults = new ConcurrentQueue<MapPresentationFaultedEventArgs>();
+        var gateTimeouts = 0;
+        model.PresentationFaulted += (_, args) => faults.Enqueue(args);
+        model.SnapshotChanged += (_, _) =>
+        {
+            var completed = new ManualResetEventSlim();
+            var reentry = new Thread(() =>
+            {
+                try { model.SetViewport(new MapViewport(3, 3, 1)); }
+                catch (ObjectDisposedException) { }
+                finally { completed.Set(); }
+            }) { IsBackground = true };
+            reentry.Start();
+            if (!completed.Wait(TimeSpan.FromSeconds(2))) Interlocked.Increment(ref gateTimeouts);
+            throw new InvalidOperationException("callback-a");
+        };
+        model.SnapshotChanged += (_, _) => throw new InvalidOperationException("callback-b");
+        await model.StartAsync();
+        adapter.RequestCamera(new MapCamera(new LngLat(2, 0), 1), 1);
+        Assert.Equal(2, model.Snapshot.Camera.Center.Longitude);
+        await Eventually(() => model.Snapshot.Viewport.Width == 3 && faults.Count >= 2);
+        Assert.Equal(0, Volatile.Read(ref gateTimeouts));
+        Assert.All(faults.GroupBy(fault => fault.Revision), group => Assert.Single(group));
+        var before = faults.Count;
+        model.SetCamera(new MapCamera(new LngLat(4, 0), 1));
+        await Eventually(() => faults.Count == before + 1);
+        Assert.All(faults.GroupBy(fault => fault.Revision), group => Assert.Single(group));
+    }
+
+    [Fact]
+    public async Task A5_ContentSwapUsesOnlyNewBindingCoverageAndBorrowedResourcesAreNotDisposed()
+    {
+        var first = CreateContent(AttributionPolicy.RequireResolved);
+        var second = CreateContent(AttributionPolicy.RequireResolved);
+        var adapter = new Adapter();
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        model.SetContent(first.Content);
+        var oldKey = Assert.Single(model.Snapshot.Attribution.CoveredResources, key => key.Kind == AttributionResourceKind.Data);
+        model.SetContent(second.Content);
+        var newKey = Assert.Single(model.Snapshot.Attribution.CoveredResources, key => key.Kind == AttributionResourceKind.Data);
+        Assert.NotEqual(oldKey.BindingId, newKey.BindingId);
+        Assert.DoesNotContain(model.Snapshot.Attribution.CoveredResources, key => key.BindingId == oldKey.BindingId);
+        await model.DisposeAsync();
+        Assert.Equal(0, first.Source.DisposeCalls);
+        Assert.Equal(0, second.Source.DisposeCalls);
+    }
+
+    private static MapCamera Camera() => new(new LngLat(0, 0), 0);
+    private static MapViewport Viewport() => new(0, 0, 1);
+    private static IReadOnlyList<AttributionDeclarationInput> Inputs() =>
+        [new AttributionDeclarationInput(AttributionInputKind.Caller, 0, AttributionDeclaration.NotRequired("not required"))];
+
+    private static Setup CreateContent(AttributionPolicy policy)
+    {
+        var context = Context(); var resolver = new Resolver(); var runtime = new StyleRuntimeBinding(context, resolver); var source = new Source("s");
+        var sourceBinding = MapSourceBinding.CreateCaller(source, context.Style, "s", "source-id", AttributionResourceOriginKind.Caller, Inputs());
+        var style = MapStyleBinding.Create(context.Style, Inputs());
+        return new Setup(context, runtime, source, new MapContent([sourceBinding], style, runtime, Array.Empty<MapAssetBinding>(), policy));
+    }
+
+    private static Setup CreateSymbolContent(string layout, double minZoom = 0,
+        IReadOnlyList<AttributionDeclarationInput>? spriteInputs = null)
+    {
+        var json = "{\"version\":8,\"glyphs\":\"glyphs\",\"sprite\":\"sprite\",\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":["
+            + "{\"id\":\"symbol\",\"type\":\"symbol\",\"source\":\"s\",\"source-layer\":\"r\",\"minzoom\":"
+            + minZoom.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",\"layout\":{" + layout + "}}]}";
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var runtime = new StyleRuntimeBinding(context, new Resolver()); var source = new Source("s");
+        var sourceBinding = MapSourceBinding.CreateCaller(source, context.Style, "s", "source", AttributionResourceOriginKind.Caller, Inputs());
+        var style = MapStyleBinding.Create(context.Style, Inputs());
+        var glyph = MapAssetBinding.CreateCaller(AttributionResourceKind.Glyphs, "glyphs", "glyphs", AttributionResourceOriginKind.Caller, Inputs());
+        var sprite = MapAssetBinding.CreateCaller(AttributionResourceKind.Sprite, "sprite", "sprite", AttributionResourceOriginKind.Caller, spriteInputs ?? Inputs());
+        return new Setup(context, runtime, source, new MapContent([sourceBinding], style, runtime, [glyph, sprite], AttributionPolicy.RequireResolved));
+    }
+
+    private static StyleDocumentContext Context() => StyleDocumentContext.Load(
+        "{\"version\":8,\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"l\",\"type\":\"line\",\"source\":\"s\",\"source-layer\":\"r\"}]}"u8,
+        new StyleBaseLocation("base"));
+
+    private static async Task Eventually(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!condition()) { timeout.Token.ThrowIfCancellationRequested(); await Task.Delay(10, timeout.Token); }
+    }
+
+    private static Task CurrentApplyCompletion(MapModel model) =>
+        (Task)typeof(MapModel).GetField("_applyCompletion", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(model)!;
+
+    private sealed record Setup(StyleDocumentContext Context, StyleRuntimeBinding Runtime, Source Source, MapContent Content);
+
+    private sealed class Source(string id) : IMvtTileSource, IAsyncDisposable
+    {
+        public int DisposeCalls;
+        public MvtTileSourceDescriptor Descriptor { get; } = new(id, new TilePyramidSpec(0, 30, false));
+        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) => new(MvtFetchResult.FromData(tile, [1]));
+        public ValueTask DisposeAsync() { Interlocked.Increment(ref DisposeCalls); return ValueTask.CompletedTask; }
+    }
+
+    private sealed class Resolver : IStyleAssetResolver
+    {
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken) => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+    }
+
+    private sealed class Adapter : IMapPresentationAdapter
+    {
+        public event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated;
+        public event EventHandler<MapCameraRequestedEventArgs>? CameraRequested;
+        public event EventHandler<MapViewportRequestedEventArgs>? ViewportRequested;
+        public ConcurrentQueue<MapSnapshot> Applied { get; } = new();
+        public TaskCompletionSource ApplyEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource StopEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource DisposeEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource? BlockApply { get; init; }
+        public TaskCompletionSource? BlockStop { get; init; }
+        public TaskCompletionSource? BlockDispose { get; init; }
+        public bool WaitForCancellation { get; init; }
+        public Action? CancellationCallback { get; set; }
+        public Func<ValueTask>? ApplyCallback { get; set; }
+        public Func<ValueTask>? StopCallback { get; set; }
+        public Func<ValueTask>? DisposeCallback { get; set; }
+        private int _applyCallbackInvoked;
+        private int _stopCallbackInvoked;
+        private int _disposeCallbackInvoked;
+        public int DisposeCalls;
+        public int StopCalls;
+        public async ValueTask ApplyAsync(MapSnapshot snapshot, CancellationToken cancellationToken)
+        {
+            Applied.Enqueue(snapshot); ApplyEntered.TrySetResult();
+            if (ApplyCallback is not null && Interlocked.Exchange(ref _applyCallbackInvoked, 1) == 0) await ApplyCallback();
+            if (BlockApply is not null) await BlockApply.Task.WaitAsync(cancellationToken);
+            if (WaitForCancellation)
+            {
+                using var registration = cancellationToken.Register(() => CancellationCallback?.Invoke());
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+        }
+        public async ValueTask StopAsync(CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref StopCalls);
+            StopEntered.TrySetResult();
+            if (StopCallback is not null && Interlocked.Exchange(ref _stopCallbackInvoked, 1) == 0) await StopCallback();
+            if (BlockStop is not null) await BlockStop.Task;
+        }
+        public async ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref DisposeCalls);
+            DisposeEntered.TrySetResult();
+            if (DisposeCallback is not null && Interlocked.Exchange(ref _disposeCallbackInvoked, 1) == 0) await DisposeCallback();
+            if (BlockDispose is not null) await BlockDispose.Task;
+        }
+        public void RequestCamera(MapCamera camera, ulong sequence) => CameraRequested?.Invoke(this, new MapCameraRequestedEventArgs(camera, sequence));
+        public void RequestViewport(MapViewport viewport, ulong sequence) => ViewportRequested?.Invoke(this, new MapViewportRequestedEventArgs(viewport, sequence));
+        public void Invalidate(ulong revision, ulong sequence) => FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(revision, sequence));
+    }
+}

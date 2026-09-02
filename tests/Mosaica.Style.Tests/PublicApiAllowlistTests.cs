@@ -16,7 +16,7 @@ public sealed class PublicApiAllowlistTests
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
 
-        Assert.Equal(["Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style.Tests"], friends);
+        Assert.Equal(["Mosaica.Control", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style.Tests"], friends);
     }
 
     [Fact]
@@ -33,6 +33,7 @@ public sealed class PublicApiAllowlistTests
             typeof(FailureKind),
             typeof(FillPaint),
             typeof(GlyphAssetBindingRequest),
+            typeof(IStyleAssetAttributionProvider),
             typeof(IStyleAssetResolver),
             typeof(LinePaint),
             typeof(RecoveryScope),
@@ -45,6 +46,8 @@ public sealed class PublicApiAllowlistTests
             typeof(StyleDependencies),
             typeof(StyleDiagnostic),
             typeof(StyleAssetRetryDisposition),
+            typeof(StyleAssetAttributionMetadata),
+            typeof(StyleAssetResourceKind),
             typeof(StyleAssetResult),
             typeof(StyleAssetResult.Failure),
             typeof(StyleAssetResult.Found),
@@ -148,6 +151,10 @@ public sealed class PublicApiAllowlistTests
             [
                 "P:Base", "P:FontStack", "P:OriginalReference", "P:Range",
             ],
+            [typeof(IStyleAssetAttributionProvider)] =
+            [
+                "M:TryGetAttributionMetadata(" + typeof(StyleAssetResourceKind).FullName + ",System.String," + typeof(StyleAssetAttributionMetadata).MakeByRefType().FullName + ")",
+            ],
             [typeof(IStyleAssetResolver)] =
             [
                 "M:ResolveAsync(" + typeof(GlyphAssetBindingRequest).FullName + ",System.Threading.CancellationToken)",
@@ -186,6 +193,12 @@ public sealed class PublicApiAllowlistTests
                 "P:Code", "P:Disposition", "P:JsonPath", "P:Message", "P:Scope",
             ],
             [typeof(StyleAssetRetryDisposition)] = ["F:Terminal", "F:Transient", "F:value__"],
+            [typeof(StyleAssetAttributionMetadata)] =
+            [
+                "C:.ctor(" + typeof(StyleAssetResourceKind).FullName + ",System.String,System.String,System.String,System.String,System.Boolean)",
+                "P:Attribution", "P:AttributionProfileId", "P:ContentIdentity", "P:IsAttributionNotRequired", "P:Kind", "P:ResourceId",
+            ],
+            [typeof(StyleAssetResourceKind)] = ["F:Glyphs", "F:Sprite", "F:value__"],
             [typeof(StyleAssetResult)] =
             [
                 "M:FromFailure(" + typeof(FailureInfo).FullName + "," + typeof(StyleAssetRetryDisposition).FullName + ")",

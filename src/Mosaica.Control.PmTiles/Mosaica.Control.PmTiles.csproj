@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Mosaica.Control\Mosaica.Control.csproj" />
+    <ProjectReference Include="..\Mosaica.PmTiles\Mosaica.PmTiles.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.Control.PmTiles.Tests" />
+  </ItemGroup>
+</Project>

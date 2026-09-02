@@ -14,6 +14,23 @@ public sealed class StyleRuntimeBinding
         int glyphPaddingX = 0,
         int glyphPaddingY = 0,
         IRuntimeDiagnosticSink? diagnosticSink = null)
+        : this(
+            context,
+            assetResolver,
+            glyphPaddingX,
+            glyphPaddingY,
+            diagnosticSink,
+            assetResolver as IStyleAssetAttributionProvider)
+    {
+    }
+
+    public StyleRuntimeBinding(
+        StyleDocumentContext context,
+        IStyleAssetResolver assetResolver,
+        int glyphPaddingX,
+        int glyphPaddingY,
+        IRuntimeDiagnosticSink? diagnosticSink,
+        IStyleAssetAttributionProvider? assetAttributionProvider)
     {
         Context = context ?? throw new ArgumentNullException(nameof(context));
         AssetResolver = assetResolver ?? throw new ArgumentNullException(nameof(assetResolver));
@@ -22,6 +39,8 @@ public sealed class StyleRuntimeBinding
         GlyphPaddingX = glyphPaddingX;
         GlyphPaddingY = glyphPaddingY;
         DiagnosticSink = diagnosticSink;
+        AssetAttributionProvider = assetAttributionProvider
+            ?? assetResolver as IStyleAssetAttributionProvider;
         LabelPathCollector = LabelPathDiagnosticRegistry.TryGet(
             diagnosticSink,
             out var collector)
@@ -34,6 +53,7 @@ public sealed class StyleRuntimeBinding
     public int GlyphPaddingX { get; }
     public int GlyphPaddingY { get; }
     public IRuntimeDiagnosticSink? DiagnosticSink { get; }
+    public IStyleAssetAttributionProvider? AssetAttributionProvider { get; }
 
     /// <summary>
     /// Rendering-owned opt-in label-path collector.  This is intentionally

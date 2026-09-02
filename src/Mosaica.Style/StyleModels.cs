@@ -481,6 +481,10 @@ public sealed class CompiledLayer
 
     internal ExpressionClass SymbolClass => _symbol?.Class ?? ExpressionClass.Constant;
 
+    internal bool ReferencesTextAsset => ReferencesAsset(_symbol?.TextField);
+
+    internal bool ReferencesIconAsset => ReferencesAsset(_symbol?.IconImage);
+
     public bool IsVisibleAt(double zoom) => Visible && zoom >= MinZoom && zoom < MaxZoom;
 
     /// <summary>Resolves a fill paint, including camera-dependent legacy stops.</summary>
@@ -645,6 +649,9 @@ public sealed class CompiledLayer
         constant = default!;
         return false;
     }
+
+    private static bool ReferencesAsset(StyleValue<string>? value) =>
+        value is not null && (!value.TryGetConstant(out var constant) || !string.IsNullOrEmpty(constant));
 
     private static FillPaint? TryCreateConstantFill(
         StyleValue<StyleColor> color,

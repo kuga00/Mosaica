@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Text;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
 
@@ -26,6 +27,7 @@ internal sealed class PmTilesArchiveBuilder
     private bool _forceLeafDirectories;
     private int _leafCount;
     private int? _truncateTo;
+    private byte[] _metadata = [];
 
     internal PmTilesArchiveBuilder WithMagic(string magic)
     {
@@ -82,6 +84,20 @@ internal sealed class PmTilesArchiveBuilder
     {
         _bounds = null;
         _worldBoundsZero = true;
+        return this;
+    }
+
+    internal PmTilesArchiveBuilder WithMetadata(string json)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        _metadata = Encoding.UTF8.GetBytes(json);
+        return this;
+    }
+
+    internal PmTilesArchiveBuilder WithMetadataBytes(byte[] bytes)
+    {
+        ArgumentNullException.ThrowIfNull(bytes);
+        _metadata = bytes.ToArray();
         return this;
     }
 
@@ -224,9 +240,10 @@ internal sealed class PmTilesArchiveBuilder
         }
 
         var rootData = Compress(EncodeDirectory(rootEntries), _internalCompression);
+        var metadataData = _metadata.Length == 0 ? [] : Compress(_metadata, _internalCompression);
         var rootOffset = PmTilesHeader.SerializedLength;
         var metadataOffset = checked(rootOffset + rootData.LongLength);
-        var leafOffsetInArchive = metadataOffset;
+        var leafOffsetInArchive = checked(metadataOffset + metadataData.LongLength);
         var tileOffsetInArchive = checked(leafOffsetInArchive + leafData.LongLength);
         var output = new byte[checked((int)(tileOffsetInArchive + tileData.LongLength))];
         WriteHeader(
@@ -234,7 +251,7 @@ internal sealed class PmTilesArchiveBuilder
             rootOffset,
             rootData.LongLength,
             metadataOffset,
-            0,
+            metadataData.LongLength,
             leafOffsetInArchive,
             leafData.LongLength,
             tileOffsetInArchive,
@@ -243,6 +260,7 @@ internal sealed class PmTilesArchiveBuilder
             _bounds);
 
         rootData.CopyTo(output, (int)rootOffset);
+        metadataData.CopyTo(output, (int)metadataOffset);
         leafData.CopyTo(output, (int)leafOffsetInArchive);
         tileData.CopyTo(output, (int)tileOffsetInArchive);
 

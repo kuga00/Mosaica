@@ -1,0 +1,143 @@
+using Mosaica.Core;
+using Mosaica.Core.Sources;
+using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
+using Mosaica.Style;
+
+namespace Mosaica.Hosting.Skia;
+
+internal readonly record struct MultiSourceBranchBinding(
+    CompositeSourceIdentity Identity,
+    IMvtTileSource Source);
+
+internal sealed record MultiSourceBranchSnapshot(
+    CompositeSourceIdentity Identity,
+    IMvtTileSource OriginalSource,
+    IMvtTileSource StableSource,
+    MvtTileSourceDescriptor Descriptor);
+
+internal sealed class CapturedDescriptorTileSource(
+    IMvtTileSource inner,
+    MvtTileSourceDescriptor descriptor) : IMvtTileSource
+{
+    internal IMvtTileSource Inner { get; } = inner;
+    public MvtTileSourceDescriptor Descriptor { get; } = descriptor;
+    public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) =>
+        Inner.FetchAsync(tile, cancellationToken);
+}
+
+internal sealed class SourceTileBranch : IAsyncDisposable
+{
+    private readonly TileLoadCoordinator<SkiaPreparedTile> _coordinator;
+    private readonly SkiaSymbolTilePreparer _preparer;
+    private TileSnapshotHandle<SkiaPreparedTile>? _handle;
+    private TilePlacement[] _targets = [];
+    private int _disposed;
+
+    internal SourceTileBranch(
+        MultiSourceBranchSnapshot binding,
+        SkiaSymbolTilePreparer preparer,
+        TileLoadCoordinatorOptions? options = null)
+    {
+        Binding = binding;
+        _preparer = preparer ?? throw new ArgumentNullException(nameof(preparer));
+        _coordinator = new TileLoadCoordinator<SkiaPreparedTile>(preparer, binding.StableSource, options);
+    }
+
+    internal MultiSourceBranchSnapshot Binding { get; }
+    internal TileLoadCoordinator<SkiaPreparedTile> Coordinator => _coordinator;
+    internal SkiaSymbolTilePreparer Preparer => _preparer;
+    internal TileSnapshotHandle<SkiaPreparedTile>? Handle => _handle;
+    internal IReadOnlyList<TilePlacement> Targets => _targets;
+
+    internal void Submit(ViewportSnapshot viewport, CompiledStyle style)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        _targets = TileCoverage.ComputeNorthUp(
+                viewport.Camera.CenterWorld,
+                viewport.Camera.Zoom,
+                viewport.Metrics,
+                Binding.Descriptor.Pyramid)
+            .ToArray();
+        _handle = _coordinator.SubmitSnapshot(_targets, style);
+    }
+
+    internal BranchCapture Capture()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (_handle is null) return new BranchCapture([], [], false, true);
+
+        var leases = new List<PreparedTileLease<SkiaPreparedTile>>();
+        var items = new List<BranchReadyItem>();
+        var complete = true;
+        try
+        {
+            foreach (var placement in _targets)
+            {
+                var acquired = _handle.TryAcquire(placement.Tile);
+                if (!acquired.Outcome.IsTerminal) complete = false;
+                if (!acquired.IsReady || acquired.Lease is null) continue;
+                using var pin = acquired.Lease.AcquireDrawPin();
+                if (pin.Raw.TypedDrawables.Count == 0)
+                {
+                    using var category = PreparedTileLease<SkiaPreparedTile>.BeginReleaseCategoryForTesting(
+                        PreparedTileLeaseReleaseCategory.CaptureNoDrawable);
+                    acquired.Lease.Dispose();
+                    continue;
+                }
+                leases.Add(acquired.Lease);
+                items.Add(new BranchReadyItem(placement, acquired.Lease));
+            }
+
+            return new BranchCapture(items.ToArray(), leases.ToArray(), items.Count != 0, complete);
+        }
+        catch
+        {
+            using var category = PreparedTileLease<SkiaPreparedTile>.BeginReleaseCategoryForTesting(
+                PreparedTileLeaseReleaseCategory.CaptureFailureCleanup);
+            for (var index = leases.Count - 1; index >= 0; index--) leases[index].Dispose();
+            throw;
+        }
+    }
+
+    internal async Task<bool> WaitForProgressAsync(CancellationToken cancellationToken)
+    {
+        var handle = _handle;
+        if (handle is null) return false;
+        var waits = new List<Task<TileLoadOutcome>>();
+        foreach (var tile in _targets.Select(static item => item.Tile).Distinct())
+        {
+            var acquired = handle.TryAcquire(tile);
+            if (acquired.Lease is { } lease)
+            {
+                using var category = PreparedTileLease<SkiaPreparedTile>.BeginReleaseCategoryForTesting(
+                    PreparedTileLeaseReleaseCategory.BranchProgressProbe);
+                lease.Dispose();
+            }
+            if (!acquired.Outcome.IsTerminal)
+            {
+                waits.Add(handle.WaitForOutcomeAsync(tile, cancellationToken).AsTask());
+            }
+        }
+
+        if (waits.Count == 0) return false;
+        await Task.WhenAny(waits).ConfigureAwait(false);
+        return true;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await _coordinator.DisposeAsync().ConfigureAwait(false);
+    }
+
+    internal readonly record struct BranchReadyItem(
+        TilePlacement Placement,
+        PreparedTileLease<SkiaPreparedTile> Lease);
+
+    internal sealed record BranchCapture(
+        IReadOnlyList<BranchReadyItem> Items,
+        IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> Leases,
+        bool HasDrawable,
+        bool IsComplete);
+}

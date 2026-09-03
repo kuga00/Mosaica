@@ -146,6 +146,27 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
     /// </summary>
     internal int ReadyCapacity => _options.MaxReadyEntries;
 
+    internal bool HasPendingWork
+    {
+        get { lock (_gate) return _entries.Values.Any(static entry => entry.State == EntryState.Pending); }
+    }
+
+    internal bool IsDemandResolved(IReadOnlyList<string> fontStack, int codePoint)
+    {
+        if (!TryCreateKey(fontStack, codePoint, out var key, out _)) return false;
+        lock (_gate)
+        {
+            if (_controlState == GlyphAssetManagerControlState.Disposed) return false;
+            if (_entries.TryGetValue(key, out var entry))
+            {
+                return entry.State is EntryState.Ready or EntryState.TerminalFailure
+                    || entry.State == EntryState.TransientFailure
+                    && _controlState == GlyphAssetManagerControlState.EpochExhausted;
+            }
+            return _controlState == GlyphAssetManagerControlState.EpochExhausted;
+        }
+    }
+
     internal bool TryGetFailure(IReadOnlyList<string> fontStack, int codePoint, out GlyphFailureSnapshot failure)
     {
         failure = null!;

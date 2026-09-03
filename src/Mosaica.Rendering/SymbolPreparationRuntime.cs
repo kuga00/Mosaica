@@ -67,6 +67,13 @@ internal readonly record struct VisibleGlyphDemand(
     PreparedGlyphRequest Request,
     int RequestIndex);
 
+internal readonly record struct FrameAssetDemandReadiness(
+    bool GlyphsResolved,
+    bool SpritesResolved)
+{
+    internal bool IsResolved => GlyphsResolved && SpritesResolved;
+}
+
 /// <summary>Runtime owner for viewport-independent symbol preparation.</summary>
 internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 {
@@ -252,6 +259,53 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal LabelPathDiagnosticCollector? LabelPathCollector => _labelPathCollector;
     internal SpriteAssetManager? SpriteManager => _spriteManager;
     internal int GlyphReadyCapacity => _glyphReadyCapacity;
+    internal bool HasAssetWorkInFlight =>
+        _glyphManager.HasPendingWork || (_spriteManager?.HasPendingWork ?? false);
+    internal void InvalidateGlyphDemandForTesting(IReadOnlyList<string> fontStack, int codePoint)
+    {
+        _glyphManager.Invalidate(fontStack, codePoint);
+        InvalidateLineLabelPrerequisites();
+    }
+    internal void InvalidateSpriteDemandForTesting(SpritePixelRatio ratio) =>
+        _spriteManager?.Invalidate(ratio);
+
+    internal FrameAssetDemandReadiness EnsureFrameAssetDemands(
+        IReadOnlyList<PreparedSymbolTileData> preparedTiles,
+        double deviceScale)
+    {
+        ArgumentNullException.ThrowIfNull(preparedTiles);
+        var demands = new List<VisibleGlyphDemand>();
+        var requiresSprite = false;
+        foreach (var prepared in preparedTiles.Distinct(ReferenceComparer<PreparedSymbolTileData>.Instance))
+        {
+            ValidateOwnedPrepared(prepared);
+            if (prepared.IsDisposed) continue;
+            for (var index = 0; index < prepared.RequestCount; index++)
+            {
+                demands.Add(new VisibleGlyphDemand(prepared, prepared.GetRequest(index), index));
+            }
+            requiresSprite |= prepared.Labels.Any(static label => label.IconRequiresAtlas);
+        }
+
+        EnsureVisibleGlyphDemands(demands);
+        var glyphsResolved = true;
+        foreach (var demand in demands)
+        {
+            if (!_glyphManager.IsDemandResolved(demand.Request.FontStack, demand.Request.RepresentativeCodePoint))
+            {
+                glyphsResolved = false;
+                break;
+            }
+        }
+        var spritesResolved = true;
+        if (requiresSprite && _spriteManager is not null)
+        {
+            var ratio = SpriteAssetManager.SelectPixelRatio(deviceScale);
+            EnsureSpriteAtlasRequested(ratio);
+            spritesResolved = _spriteManager.IsDemandResolved(ratio);
+        }
+        return new FrameAssetDemandReadiness(glyphsResolved, spritesResolved);
+    }
 
     private void InvalidateLineLabelPrerequisites()
     {

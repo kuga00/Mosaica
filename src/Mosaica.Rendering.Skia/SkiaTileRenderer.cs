@@ -20,6 +20,12 @@ public sealed partial class SkiaTileRenderer :
     ITileRenderer<SkiaPreparedTile, SkiaRenderSurface, SkiaRenderFrame>,
     ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame>
 {
+    private static readonly AsyncLocal<Action<string>?> LayerDrawObserver = new();
+    internal static Action<string>? LayerDrawObserverForTesting
+    {
+        get => LayerDrawObserver.Value;
+        set => LayerDrawObserver.Value = value;
+    }
     private static readonly AsyncLocal<Action<SkiaPaintSnapshot>?> PaintSnapshotObserver = new();
     private static readonly AsyncLocal<Action<SKPaint>?> PaintDisposedObserver = new();
     private static readonly AsyncLocal<Action<SKPathEffect>?> PathEffectDisposedObserver = new();
@@ -303,6 +309,20 @@ public sealed partial class SkiaTileRenderer :
     }
 
     public void DrawTile(SkiaRenderFrame frame, SkiaPreparedTile prepared, TilePlacement placement)
+        => DrawTileCore(frame, prepared, placement, documentLayerIndex: null);
+
+    internal void DrawTileLayerSlice(
+        SkiaRenderFrame frame,
+        SkiaPreparedTile prepared,
+        TilePlacement placement,
+        int documentLayerIndex)
+        => DrawTileCore(frame, prepared, placement, documentLayerIndex);
+
+    private void DrawTileCore(
+        SkiaRenderFrame frame,
+        SkiaPreparedTile prepared,
+        TilePlacement placement,
+        int? documentLayerIndex)
     {
         ArgumentNullException.ThrowIfNull(frame);
         ArgumentNullException.ThrowIfNull(prepared);
@@ -328,10 +348,18 @@ public sealed partial class SkiaTileRenderer :
         var visibleBatches = new List<PreparedBatchTransform>();
         foreach (var drawable in prepared.TypedDrawables)
         {
+            if (documentLayerIndex is { } requiredIndex
+                && drawable.Layer.DocumentLayerIndex != requiredIndex)
+            {
+                continue;
+            }
+
             if (!drawable.Layer.IsVisibleAt(viewport.Camera.Zoom))
             {
                 continue;
             }
+
+            LayerDrawObserverForTesting?.Invoke(drawable.Layer.Id);
 
             var evaluatedPaint = ResolveLayerPaint(drawable.Layer, evaluationContext, out var evaluatedOutline);
             if (evaluatedPaint is null)
@@ -459,6 +487,17 @@ public sealed partial class SkiaTileRenderer :
         // even if the coordinator retires the resident while this draw is running.
         using var pin = lease.AcquireDrawPin();
         DrawTile(frame, pin.Raw, placement);
+    }
+
+    internal void DrawTileLayerSlice(
+        SkiaRenderFrame frame,
+        PreparedTileLease<SkiaPreparedTile> lease,
+        TilePlacement placement,
+        int documentLayerIndex)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        using var pin = lease.AcquireDrawPin();
+        DrawTileLayerSlice(frame, pin.Raw, placement, documentLayerIndex);
     }
 
     private static SkiaPaintDescriptor? ResolveLayerPaint(

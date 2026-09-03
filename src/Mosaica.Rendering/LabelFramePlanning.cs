@@ -42,6 +42,32 @@ internal readonly record struct MapPresentationPlacement(
     TilePlacement Placement,
     MapPresentationOrigin Origin);
 
+internal readonly record struct CompositeSourceIdentity
+{
+    internal CompositeSourceIdentity(Guid bindingId, string sourceId)
+    {
+        if (bindingId == Guid.Empty) throw new ArgumentException("A binding identity is required.", nameof(bindingId));
+        if (string.IsNullOrWhiteSpace(sourceId)) throw new ArgumentException("A source id is required.", nameof(sourceId));
+        BindingId = bindingId;
+        SourceId = sourceId;
+    }
+
+    internal Guid BindingId { get; }
+    internal string SourceId { get; }
+}
+
+internal readonly record struct CompositePreparedTileKey(
+    CompositeSourceIdentity Source,
+    PreparedTileKey Prepared);
+
+internal readonly record struct SourceLayerFrameItem<TPrepared>(
+    CompositePreparedTileKey Key,
+    int DocumentLayerIndex,
+    TilePlacement Placement,
+    PreparedTileLease<TPrepared> Lease,
+    MapPresentationOrigin Origin = MapPresentationOrigin.Target)
+    where TPrepared : IPreparedTile;
+
 internal sealed class MapSessionPresentationSnapshot
 {
     internal MapSessionPresentationSnapshot(

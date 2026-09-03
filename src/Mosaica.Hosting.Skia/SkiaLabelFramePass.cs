@@ -18,8 +18,10 @@ internal sealed class SkiaLabelFramePass
             new PointLabelCandidatePlanner(runtime),
             static tile => tile.PreparedSymbols);
         Renderer = renderer;
+        Runtime = runtime;
     }
 
     internal PointTextLabelFramePlanner<SkiaPreparedTile> Planner { get; }
     internal SkiaTileRenderer Renderer { get; }
+    internal SymbolPreparationRuntime Runtime { get; }
 }

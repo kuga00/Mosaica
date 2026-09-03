@@ -96,6 +96,11 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         return state;
     }
 
+    internal bool HasPendingWork
+    {
+        get { lock (_gate) return _entries.Values.Any(static entry => entry.State == EntryState.Pending); }
+    }
+
     internal SpriteCallbackFault? AssetCallbackFault
     {
         get { lock (_gate) return _assetCallbackFault; }
@@ -129,6 +134,22 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         }
         QueueFlight(flight);
         return SpriteEnsureResult.Accepted(identity);
+    }
+
+    internal bool IsDemandResolved(SpritePixelRatio ratio)
+    {
+        IdentityFor(ratio);
+        lock (_gate)
+        {
+            if (_controlState == SpriteAssetManagerControlState.Disposed) return false;
+            if (_entries.TryGetValue(ratio, out var entry))
+            {
+                return entry.State is EntryState.Ready or EntryState.TerminalFailure
+                    || entry.State == EntryState.TransientFailure
+                    && _controlState == SpriteAssetManagerControlState.EpochExhausted;
+            }
+            return _controlState == SpriteAssetManagerControlState.EpochExhausted;
+        }
     }
 
     internal ValueTask<SpriteLoadResult> LoadAtlasAsync(SpritePixelRatio ratio, CancellationToken callerToken)

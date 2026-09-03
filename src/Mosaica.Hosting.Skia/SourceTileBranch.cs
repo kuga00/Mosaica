@@ -65,33 +65,38 @@ internal sealed class SourceTileBranch : IAsyncDisposable
     internal BranchCapture Capture()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (_handle is null) return new BranchCapture([], [], false, true);
+        if (_handle is null) return new BranchCapture([], [], [], false, true);
 
         var leases = new List<PreparedTileLease<SkiaPreparedTile>>();
         var items = new List<BranchReadyItem>();
+        var outcomes = new List<BranchTileOutcome>();
         var complete = true;
+        var hasDrawable = false;
         try
         {
             foreach (var placement in _targets)
             {
                 var acquired = _handle.TryAcquire(placement.Tile);
+                outcomes.Add(new BranchTileOutcome(
+                    placement,
+                    acquired.Outcome.Kind,
+                    acquired.Lease?.Key.ContentRevision));
                 if (!acquired.Outcome.IsTerminal) complete = false;
                 if (!acquired.IsReady || acquired.Lease is null) continue;
                 using var pin = acquired.Lease.AcquireDrawPin();
                 var hasLabels = pin.Raw.PreparedSymbols is { } symbols
                     && (symbols.Labels.Count != 0 || symbols.DeferredSymbols.Count != 0);
-                if (pin.Raw.TypedDrawables.Count == 0 && !hasLabels)
-                {
-                    using var category = PreparedTileLease<SkiaPreparedTile>.BeginReleaseCategoryForTesting(
-                        PreparedTileLeaseReleaseCategory.CaptureNoDrawable);
-                    acquired.Lease.Dispose();
-                    continue;
-                }
+                hasDrawable |= pin.Raw.TypedDrawables.Count != 0 || hasLabels;
                 leases.Add(acquired.Lease);
                 items.Add(new BranchReadyItem(placement, acquired.Lease));
             }
 
-            return new BranchCapture(items.ToArray(), leases.ToArray(), items.Count != 0, complete);
+            return new BranchCapture(
+                items.ToArray(),
+                leases.ToArray(),
+                outcomes.ToArray(),
+                hasDrawable,
+                complete);
         }
         catch
         {
@@ -137,9 +142,15 @@ internal sealed class SourceTileBranch : IAsyncDisposable
         TilePlacement Placement,
         PreparedTileLease<SkiaPreparedTile> Lease);
 
+    internal readonly record struct BranchTileOutcome(
+        TilePlacement Placement,
+        TileLoadOutcomeKind Outcome,
+        TileContentRevision? ContentRevision);
+
     internal sealed record BranchCapture(
         IReadOnlyList<BranchReadyItem> Items,
         IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> Leases,
+        IReadOnlyList<BranchTileOutcome> Outcomes,
         bool HasDrawable,
         bool IsComplete);
 }

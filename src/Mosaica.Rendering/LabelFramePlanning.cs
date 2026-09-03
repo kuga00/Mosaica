@@ -375,7 +375,8 @@ public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
     internal ResolvedLabelFramePlan(
         IReadOnlyList<LabelPlacementResult> placements,
         IReadOnlyList<LeaseDrawPin<TPrepared>> pins,
-        IDisposable? additionalLifetime = null)
+        IDisposable? additionalLifetime = null,
+        LinePhaseAttemptResult linePhaseAttempt = default)
     {
         ArgumentNullException.ThrowIfNull(placements);
         ArgumentNullException.ThrowIfNull(pins);
@@ -393,6 +394,7 @@ public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
 
         Placements = Array.AsReadOnly(placementSnapshot);
         _additionalLifetime = additionalLifetime;
+        LinePhaseAttempt = linePhaseAttempt;
     }
 
     public IReadOnlyList<LabelPlacementResult> Placements { get; }
@@ -400,6 +402,7 @@ public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
     internal int PinCountForTesting => _pins.Length;
     internal int ReleasedPinCountForTesting => Volatile.Read(ref _releasedPinsForTesting);
+    internal LinePhaseAttemptResult LinePhaseAttempt { get; }
 
     public void Dispose()
     {
@@ -885,7 +888,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             return new ResolvedLabelFramePlan<TPrepared>(
                 placements,
                 pins,
-                frame.DetachLineRepeatPhasePermit());
+                frame.DetachLineRepeatPhasePermit(),
+                frame.LinePhaseAttempt);
         }
         catch (Exception primary) when (!IsProcessFatal(primary))
         {

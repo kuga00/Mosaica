@@ -139,7 +139,8 @@ internal sealed class PointLabelFrameResult
         IReadOnlyList<PointTextCandidate> candidates,
         int retryAttempts,
         IReadOnlyList<PointIconCandidate>? iconCandidates = null,
-        LineRepeatPhaseFramePermit? lineRepeatPhasePermit = null)
+        LineRepeatPhaseFramePermit? lineRepeatPhasePermit = null,
+        LinePhaseAttemptResult linePhaseAttempt = default)
     {
         ArgumentNullException.ThrowIfNull(candidates);
         if (retryAttempts < 0) throw new ArgumentOutOfRangeException(nameof(retryAttempts));
@@ -158,6 +159,7 @@ internal sealed class PointLabelFrameResult
 
         IconCandidates = Array.AsReadOnly(iconSnapshot);
         RetryAttempts = retryAttempts;
+        LinePhaseAttempt = linePhaseAttempt;
         _lineRepeatPhasePermit = lineRepeatPhasePermit;
     }
 
@@ -168,10 +170,30 @@ internal sealed class PointLabelFrameResult
             .Concat(IconCandidates.Select(static candidate => candidate.FrameCandidate))
             .ToArray();
     internal int RetryAttempts { get; }
+    internal LinePhaseAttemptResult LinePhaseAttempt { get; }
     internal LineRepeatPhaseFramePermit? DetachLineRepeatPhasePermit() =>
         Interlocked.Exchange(ref _lineRepeatPhasePermit, null);
     internal void ReleaseLineRepeatPhasePermit() =>
         Interlocked.Exchange(ref _lineRepeatPhasePermit, null)?.Dispose();
+}
+
+internal enum LinePhaseAttemptOutcome
+{
+    NoDescriptors = 0,
+    Committed = 1,
+    Provisional = 2,
+    ProvisionalStale = 3,
+    Failed = 4,
+}
+
+internal readonly record struct LinePhaseAttemptResult(
+    int DescriptorCount,
+    LinePhaseAttemptOutcome Outcome)
+{
+    internal bool HasLineDescriptors => DescriptorCount != 0;
+
+    internal static LinePhaseAttemptResult NoDescriptors { get; } =
+        new(0, LinePhaseAttemptOutcome.NoDescriptors);
 }
 
 /// <summary>Text candidate and its immutable backend-neutral layout payload.</summary>
@@ -475,6 +497,9 @@ internal sealed class PointLabelCandidatePlannerTestHooks
     internal Action<int>? BeforeLineRepeatResolveAttempt { get; init; }
     internal Action<int, IReadOnlyList<LineRepeatPhaseDescriptor>, ulong>? LineRepeatAttemptSnapshotBuilt { get; init; }
     internal Action<int>? BeforeLineRepeatAttemptSnapshot { get; init; }
+    internal Func<bool>? RejectLineRepeatCommitClaim { get; init; }
+    internal Func<int, bool>? FailLineRepeatRebuild { get; init; }
+    internal Func<bool, bool>? LinePhaseInputSettledOverride { get; init; }
     internal LineRepeatPlannerOptions? LineRepeatOptions { get; init; }
     internal double? LineRepeatSpacingOverride { get; init; }
 }
@@ -1185,6 +1210,8 @@ internal sealed class PointLabelCandidatePlanner
         }
 
         _testHooks?.BeforeLineRepeatCommit?.Invoke();
+        linePhaseInputSettled = _testHooks?.LinePhaseInputSettledOverride?.Invoke(linePhaseInputSettled)
+            ?? linePhaseInputSettled;
         var lineRepeatPhasePermit = CommitLineRepeatBatches(
             lineBatches,
             candidates,
@@ -1193,7 +1220,8 @@ internal sealed class PointLabelCandidatePlanner
             iconCandidateOwners,
             hostingFrame,
             presentationLease,
-            linePhaseInputSettled);
+            linePhaseInputSettled,
+            out var linePhaseAttempt);
 
         var ordered = candidates
             .Where((candidate, index) => !candidateOwners[index].IsDisposed)
@@ -1224,7 +1252,8 @@ internal sealed class PointLabelCandidatePlanner
             ordered,
             retryAttempts,
             orderedIcons,
-            lineRepeatPhasePermit);
+            lineRepeatPhasePermit,
+            linePhaseAttempt);
     }
 
     private FrameIconIntent? ResolveFrameIconIntent(
@@ -1409,6 +1438,7 @@ internal sealed class PointLabelCandidatePlanner
         out bool prerequisitesSettled)
     {
         prerequisitesSettled = true;
+        var compositeIdentity = CompositeLabelIdentityContext.Resolve(label.Identity, placement);
         var text = label.Text;
         var textRequested = text is { ResolvedText.Length: > 0 };
         var iconRequested = iconIntent is not null;
@@ -1554,11 +1584,13 @@ internal sealed class PointLabelCandidatePlanner
             placement,
             origin,
             new StableGroupOrderKey(
-                label.Identity.SourceId,
-                label.Identity.StyleLayerId,
+                new StableSourceLayerIdentity(
+                    label.Identity.SourceId,
+                    label.Identity.StyleLayerId),
                 placement,
                 label.Identity.FeatureStableOrdinal,
-                label.Identity.LabelInstanceOrdinal),
+                label.Identity.LabelInstanceOrdinal,
+                compositeIdentity?.Source.BindingId ?? default),
             primarySortKey);
 
         var scanned = 0;
@@ -1604,6 +1636,11 @@ internal sealed class PointLabelCandidatePlanner
             {
                 continue;
             }
+
+            pair = AttachCompositeIdentity(
+                pair,
+                compositeIdentity?.Source,
+                label.Identity)!;
 
             if (fitSuccesses < _lineRepeatOptions.MaxLineRepeatInstancesPerLabel)
             {
@@ -1754,14 +1791,19 @@ internal sealed class PointLabelCandidatePlanner
         List<PreparedSymbolTileData> iconCandidateOwners,
         HostingFrameId? hostingFrame,
         LabelPathPresentationLease? presentationLease,
-        bool linePhaseInputSettled)
+        bool linePhaseInputSettled,
+        out LinePhaseAttemptResult attemptResult)
     {
+        attemptResult = LinePhaseAttemptResult.NoDescriptors;
         if (batches.Count == 0) return null;
         var attemptBatches = batches.ToArray();
         var attemptSnapshot = CreateLineRepeatAttemptSnapshot(
             attemptBatches,
             linePhaseInputSettled);
         if (attemptSnapshot is null) return null;
+        attemptResult = new LinePhaseAttemptResult(
+            attemptSnapshot.Descriptors.Length,
+            LinePhaseAttemptOutcome.Failed);
         var buildContext = _runtime.CurrentLineRepeatPhaseBuildContext;
         LineRepeatPhaseResolveResult? phase = null;
         if (buildContext is null)
@@ -1771,6 +1813,9 @@ internal sealed class PointLabelCandidatePlanner
                 attemptSnapshot.InputDigest,
                 LineRepeatPhaseInputState.Provisional);
             phase = _runtime.LineRepeatPhaseRegistry.Resolve(frameKey, attemptSnapshot.Descriptors);
+            attemptResult = new LinePhaseAttemptResult(
+                attemptSnapshot.Descriptors.Length,
+                LinePhaseAttemptOutcome.Provisional);
         }
         else
         {
@@ -1785,6 +1830,11 @@ internal sealed class PointLabelCandidatePlanner
                 {
                     if (attempt > 0)
                     {
+                        if (_testHooks?.FailLineRepeatRebuild?.Invoke(attempt + 1) == true)
+                        {
+                            return null;
+                        }
+
                         LineRepeatCandidateBuildResult[] rebuilt;
                         try
                         {
@@ -1825,7 +1875,9 @@ internal sealed class PointLabelCandidatePlanner
                     }
                     else if (attemptSnapshot.PrerequisitesSettled)
                     {
-                        if (!buildOwner.TryAcquireCommitClaim(out var claim) || claim is null)
+                        if (_testHooks?.RejectLineRepeatCommitClaim?.Invoke() == true
+                            || !buildOwner.TryAcquireCommitClaim(out var claim)
+                            || claim is null)
                         {
                             return null;
                         }
@@ -1847,6 +1899,9 @@ internal sealed class PointLabelCandidatePlanner
                                     inputDigest,
                                     LineRepeatPhaseInputState.Committed);
                                 phase = _runtime.LineRepeatPhaseRegistry.Resolve(frameKey, attemptSnapshot.Descriptors);
+                                attemptResult = new LinePhaseAttemptResult(
+                                    attemptSnapshot.Descriptors.Length,
+                                    LinePhaseAttemptOutcome.Committed);
                             }
                         }
                     }
@@ -1861,6 +1916,9 @@ internal sealed class PointLabelCandidatePlanner
                             inputDigest,
                             LineRepeatPhaseInputState.Provisional);
                         phase = _runtime.LineRepeatPhaseRegistry.Resolve(frameKey, attemptSnapshot.Descriptors);
+                        attemptResult = new LinePhaseAttemptResult(
+                            attemptSnapshot.Descriptors.Length,
+                            LinePhaseAttemptOutcome.Provisional);
                     }
 
                     if (!retry || phase is not null) break;
@@ -1871,6 +1929,9 @@ internal sealed class PointLabelCandidatePlanner
                             buildContext.Token.Identity,
                             buildAttemptSequence,
                             capturedPrerequisiteGeneration);
+                        attemptResult = new LinePhaseAttemptResult(
+                            attemptSnapshot.Descriptors.Length,
+                            LinePhaseAttemptOutcome.ProvisionalStale);
                         break;
                     }
                 }
@@ -2852,6 +2913,7 @@ internal sealed class PointLabelCandidatePlanner
         bool iconRequested,
         string iconName)
     {
+        var compositeIdentity = CompositeLabelIdentityContext.Resolve(label.Identity, placement);
         var text = label.Text;
         var requestedRoles = (textRequested ? LineSymbolRoleSet.Text : LineSymbolRoleSet.None)
             | (iconRequested ? LineSymbolRoleSet.Icon : LineSymbolRoleSet.None);
@@ -2874,7 +2936,8 @@ internal sealed class PointLabelCandidatePlanner
             iconRequested ? iconName : string.Empty,
             discriminator,
             style.Placement,
-            style.Placement == SymbolPlacement.LineCenter ? instance.SourcePartOrdinal : null);
+            style.Placement == SymbolPlacement.LineCenter ? instance.SourcePartOrdinal : null,
+            compositeIdentity?.Source.BindingId ?? default);
         var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] : 0.0;
         var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] : 0.0;
         var presentation = new LineRepeatPresentationKey(
@@ -2930,11 +2993,13 @@ internal sealed class PointLabelCandidatePlanner
             Math.Min(local.X, extent - local.X),
             Math.Min(local.Y, extent - local.Y));
         var stableOrder = new StableGroupOrderKey(
-            label.Identity.SourceId,
-            label.Identity.StyleLayerId,
+            new StableSourceLayerIdentity(
+                label.Identity.SourceId,
+                label.Identity.StyleLayerId),
             placement,
             label.Identity.FeatureStableOrdinal,
-            instance.RepeatOrdinal);
+            instance.RepeatOrdinal,
+            compositeIdentity?.Source.BindingId ?? default);
         return new LineRepeatPhaseDescriptor(
             0,
             label.Identity,
@@ -2947,7 +3012,8 @@ internal sealed class PointLabelCandidatePlanner
             instance.SourcePartOrdinal,
             instance.RepeatOrdinal,
             stableOrder,
-            prerequisiteSnapshotDigest);
+            prerequisiteSnapshotDigest,
+            compositeIdentity);
     }
 
     private LineRepeatPhaseFrameKey CreateLineRepeatPhaseFrameKey(
@@ -2989,6 +3055,7 @@ internal sealed class PointLabelCandidatePlanner
             hash = HashOrdinal(descriptor.StableContentKey.ResolvedText, hash);
             hash = HashUInt64((ulong)descriptor.StableContentKey.RequestedRoles, hash);
             hash = HashOrdinal(descriptor.StableContentKey.ResolvedIconName, hash);
+            hash = HashGuid(descriptor.StableContentKey.BindingId, hash);
             foreach (var font in descriptor.StableContentKey.FontStack) hash = HashOrdinal(font, hash);
             hash = HashUInt64(unchecked((ulong)descriptor.Support.Wrap), hash);
             hash = HashUInt64(unchecked((ulong)BitConverter.DoubleToInt64Bits(descriptor.Support.AnchorWorld.X)), hash);
@@ -2997,6 +3064,18 @@ internal sealed class PointLabelCandidatePlanner
             hash = HashUInt64(descriptor.PrerequisiteSnapshotDigest, hash);
         }
 
+        return hash;
+    }
+
+    private static ulong HashGuid(Guid value, ulong hash)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        value.TryWriteBytes(bytes);
+        foreach (var item in bytes)
+        {
+            hash ^= item;
+            hash *= 1099511628211UL;
+        }
         return hash;
     }
 

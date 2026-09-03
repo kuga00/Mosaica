@@ -239,6 +239,62 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         LineRepeatFeatureDiscriminator feature,
         SymbolPlacement placement = SymbolPlacement.Line,
         int? sourcePartOrdinal = null)
+        : this(
+            sourceId,
+            sourceLayer,
+            styleLayerId,
+            documentLayerIndex,
+            requestedRoles,
+            resolvedText,
+            fontStack,
+            resolvedIconName,
+            feature,
+            placement,
+            sourcePartOrdinal,
+            default)
+    {
+    }
+
+    internal LineRepeatStableContentKey(
+        string sourceId,
+        string sourceLayer,
+        string styleLayerId,
+        int documentLayerIndex,
+        LineSymbolRoleSet requestedRoles,
+        string resolvedText,
+        IReadOnlyList<string> fontStack,
+        string resolvedIconName,
+        LineRepeatFeatureDiscriminator feature,
+        Guid bindingId)
+        : this(
+            sourceId,
+            sourceLayer,
+            styleLayerId,
+            documentLayerIndex,
+            requestedRoles,
+            resolvedText,
+            fontStack,
+            resolvedIconName,
+            feature,
+            SymbolPlacement.Line,
+            null,
+            bindingId)
+    {
+    }
+
+    internal LineRepeatStableContentKey(
+        string sourceId,
+        string sourceLayer,
+        string styleLayerId,
+        int documentLayerIndex,
+        LineSymbolRoleSet requestedRoles,
+        string resolvedText,
+        IReadOnlyList<string> fontStack,
+        string resolvedIconName,
+        LineRepeatFeatureDiscriminator feature,
+        SymbolPlacement placement,
+        int? sourcePartOrdinal,
+        Guid bindingId)
     {
         ArgumentNullException.ThrowIfNull(sourceId);
         ArgumentNullException.ThrowIfNull(sourceLayer);
@@ -289,6 +345,7 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         Feature = feature;
         Placement = placement;
         SourcePartOrdinal = sourcePartOrdinal;
+        BindingId = bindingId;
     }
 
     internal string SourceId { get; }
@@ -302,6 +359,7 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
     internal LineRepeatFeatureDiscriminator Feature { get; }
     internal SymbolPlacement Placement { get; }
     internal int? SourcePartOrdinal { get; }
+    internal Guid BindingId { get; }
 
     public bool Equals(LineRepeatStableContentKey? other)
     {
@@ -309,6 +367,7 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
             || DocumentLayerIndex != other.DocumentLayerIndex
             || Placement != other.Placement
             || SourcePartOrdinal != other.SourcePartOrdinal
+            || BindingId != other.BindingId
             || Feature != other.Feature
             || RequestedRoles != other.RequestedRoles
             || !string.Equals(SourceId, other.SourceId, StringComparison.Ordinal)
@@ -345,6 +404,7 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         hash.Add(Feature);
         hash.Add(Placement);
         hash.Add(SourcePartOrdinal);
+        hash.Add(BindingId);
         return hash.ToHashCode();
     }
 
@@ -380,9 +440,9 @@ internal sealed class LineRepeatStableContentKey : IEquatable<LineRepeatStableCo
         result = Feature.Kind.CompareTo(other.Feature.Kind);
         if (result != 0) return result;
         result = Feature.FeatureId.CompareTo(other.Feature.FeatureId);
-        return result != 0
-            ? result
-            : StringComparer.Ordinal.Compare(Feature.EvaluatedSignature, other.Feature.EvaluatedSignature);
+        if (result != 0) return result;
+        result = StringComparer.Ordinal.Compare(Feature.EvaluatedSignature, other.Feature.EvaluatedSignature);
+        return result != 0 ? result : BindingId.CompareTo(other.BindingId);
     }
 }
 
@@ -584,7 +644,8 @@ internal sealed record LineRepeatPhaseDescriptor(
     int SourcePartOrdinal,
     int RawRepeatOrdinal,
     StableGroupOrderKey StableOrderKey,
-    ulong PrerequisiteSnapshotDigest = 0)
+    ulong PrerequisiteSnapshotDigest = 0,
+    CompositeLabelIdentity? CompositeIdentity = null)
 {
     internal void Validate()
     {

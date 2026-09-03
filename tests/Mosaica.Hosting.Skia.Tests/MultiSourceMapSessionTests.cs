@@ -110,7 +110,7 @@ public sealed class MultiSourceMapSessionTests
     }
 
     [Fact]
-    public async Task D0b1_A3_A5x_PointPlanRendersAfterAllSlicesAndNeverMutatesLinePhase()
+    public async Task D0b1_A3_D0b2_A6_PointAndLinePlanRendersOnceThroughSharedLinePhase()
     {
         var (context, binding, registration, collector) = PointAndLineStyle();
         await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
@@ -120,14 +120,17 @@ public sealed class MultiSourceMapSessionTests
 
         var runtime = session.RuntimeForTesting!;
         var registry = runtime.LineRepeatPhaseRegistry;
-        var lineInputs = 0;
+        var lineInputs = new List<PreparedLabelData>();
         var previousLineObserver = CompositeLabelIdentityContext.LineInputObserverForTesting;
-        CompositeLabelIdentityContext.LineInputObserverForTesting = _ => Interlocked.Increment(ref lineInputs);
+        CompositeLabelIdentityContext.LineInputObserverForTesting = identity => lineInputs.Add(identity);
         MultiSourceMapFrame frame;
         try
         {
-            frame = await AcquireAsync(session, static candidate =>
-                candidate.LabelPlanForTesting.Placements.Count != 0);
+            frame = await AcquireAsync(session, candidate =>
+                candidate.IsComplete
+                && candidate.LabelPlanForTesting.Placements.Count != 0
+                && session.CurrentLinePhaseTokenForTesting is not null
+                && registry.CommitEpoch != 0);
         }
         finally
         {
@@ -136,15 +139,17 @@ public sealed class MultiSourceMapSessionTests
         using (frame)
         {
         var plan = frame.LabelPlanForTesting;
-        Assert.All(plan.Placements, static placement =>
-        {
-            Assert.Null(placement.LineRepeatDisplayIdentity);
-            Assert.All(placement.DiagnosticLabels, static label =>
-                Assert.Equal("point", label.Prepared.StyleLayerId));
-        });
+        Assert.Contains(plan.Placements, static placement => placement.LineRepeatDisplayIdentity is null);
+        var currentLineToken = Assert.IsType<LinePhasePresentationToken>(
+            session.CurrentLinePhaseTokenForTesting);
+        Assert.Equal(1UL, registry.CommitEpoch);
+        Assert.Equal(1UL, currentLineToken.NextBuildAttemptSequence);
+        Assert.Equal(0, currentLineToken.BuildPermitCount);
         Assert.Equal(0, registry.ContentKeyCount);
         Assert.Equal(0, registry.ActiveFrameKeyCount);
-        Assert.Equal(0, lineInputs);
+        Assert.NotEmpty(lineInputs);
+        Assert.Contains(lineInputs, static input => input.Identity.StyleLayerId == "point");
+        Assert.Contains(lineInputs, static input => input.Identity.StyleLayerId == "line");
 
         var stages = new List<string>();
         var previous = MultiSourceMapFrame.RenderStageObserverForTesting;
@@ -167,11 +172,829 @@ public sealed class MultiSourceMapSessionTests
         frame.Dispose();
         Assert.True(plan.IsDisposed);
         Assert.Equal(1, frame.DisposeCountForTesting);
-        Assert.Equal(0, registry.ContentKeyCount);
+        Assert.Equal(1UL, registry.CommitEpoch);
         Assert.Equal(0, registry.ActiveFrameKeyCount);
         Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
         collector.Retire();
         }
+    }
+
+    [Fact]
+    public void D0b2_A2l_LineStableContentUsesBindingIdentityAsFinalTieBreak()
+    {
+        var feature = LineRepeatFeatureDiscriminator.FromFeatureId(7);
+        var firstBinding = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var secondBinding = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        var first = new LineRepeatStableContentKey(
+            "a", "land", "line", 1, LineSymbolRoleSet.Text,
+            "road", new[] { "Test" }, string.Empty, feature,
+            bindingId: firstBinding);
+        var same = new LineRepeatStableContentKey(
+            "a", "land", "line", 1, LineSymbolRoleSet.Text,
+            "road", new[] { "Test" }, string.Empty, feature,
+            bindingId: firstBinding);
+        var rebound = new LineRepeatStableContentKey(
+            "a", "land", "line", 1, LineSymbolRoleSet.Text,
+            "road", new[] { "Test" }, string.Empty, feature,
+            bindingId: secondBinding);
+
+        Assert.Equal(first, same);
+        Assert.Equal(first.GetHashCode(), same.GetHashCode());
+        Assert.NotEqual(first, rebound);
+        Assert.True(first.CompareTo(rebound) < 0);
+        Assert.Equal(firstBinding, first.BindingId);
+        Assert.Equal(secondBinding, rebound.BindingId);
+    }
+
+    [Fact]
+    public async Task D0b2_A2l_RebindingSameSourceChangesCompositePromotionDigest()
+    {
+        var first = await CaptureLinePromotionDigestAsync(
+            Guid.Parse("11111111-1111-1111-1111-111111111111"));
+        var rebound = await CaptureLinePromotionDigestAsync(
+            Guid.Parse("22222222-2222-2222-2222-222222222222"));
+
+        Assert.NotEqual(first, rebound);
+    }
+
+    [Fact]
+    public async Task D0b2_A2l_A8l_RebindRejectsOldLinePlanPermitAndLateDiagnostics()
+    {
+        var context = GlobalLineContext(singleSource: true);
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        try
+        {
+            var binding = new StyleRuntimeBinding(context, new FoundGlyphResolver(), diagnosticSink: sink);
+            var oldIdentity = new CompositeSourceIdentity(
+                Guid.Parse("11111111-1111-1111-1111-111111111111"), "a");
+            var newIdentity = new CompositeSourceIdentity(
+                Guid.Parse("22222222-2222-2222-2222-222222222222"), "a");
+            await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+            session.SetContent(context.Style, binding, [new(oldIdentity, new LineGeometrySource("a"))]);
+            session.Start();
+            using (var initial = await AcquireAsync(session, static candidate =>
+                       candidate.IsComplete
+                       && candidate.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed))
+            {
+            }
+
+            var oldRuntime = session.RuntimeForTesting!;
+            var oldToken = Assert.IsType<LinePhasePresentationToken>(session.CurrentLinePhaseTokenForTesting);
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            ResolvedLabelFramePlan<SkiaPreparedTile>? rejectedPlan = null;
+            session.AfterCompositePointPlanForTesting = plan =>
+            {
+                rejectedPlan = plan;
+                entered.Set();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+            };
+            var priorSequence = session.InvalidationSequence;
+            session.QueueInvalidationForTesting(session.Generation);
+            await WaitUntilAsync(() => session.InvalidationSequence > priorSequence);
+            var acquisition = Task.Run(session.TryAcquireFrame);
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+            session.SetContent(context.Style, binding, [new(newIdentity, new LineGeometrySource("a"))]);
+            release.Set();
+            Assert.Null(await acquisition.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.NotNull(rejectedPlan);
+            Assert.True(rejectedPlan!.IsDisposed);
+            await oldToken.DrainCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, oldToken.BuildPermitCount);
+            Assert.Equal(0, oldRuntime.LineRepeatPhaseRegistry.ActiveFrameKeyCount);
+
+            session.AfterCompositePointPlanForTesting = null;
+            using var rebound = await AcquireAsync(session, static candidate =>
+                candidate.IsComplete
+                && candidate.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed);
+            Assert.All(
+                rebound.LabelPlanForTesting.Placements.SelectMany(static placement => placement.DiagnosticLabels),
+                trace => Assert.Equal(newIdentity, Assert.IsType<CompositeLabelIdentity>(trace.CompositeIdentity).Source));
+            using (var surface = SkiaRenderSurface.CreateOwned(rebound.Viewport.Metrics))
+            {
+                rebound.Render(surface);
+            }
+            rebound.Dispose();
+            var currentBundle = collector.GetExport().PresentationFrameBundles
+                .Where(item => item.HostingFrame == rebound.HostingFrame)
+                .Last();
+            Assert.All(
+                currentBundle.PresentationSnapshot.Events
+                    .SelectMany(static item => new[] { item.Label, item.BlockingLabel })
+                    .Where(static item => item?.CompositeIdentity is not null),
+                trace => Assert.Equal(newIdentity, trace!.Value.CompositeIdentity!.Value.Source));
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task D0b2_A6_PartialLineInputIsProvisionalAndCompleteInputCommitsOnce()
+    {
+        var context = GlobalLineContext();
+        var blocked = new BlockingLineGeometrySource("b");
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [
+                new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new LineGeometrySource("a")),
+                new(new CompositeSourceIdentity(Guid.NewGuid(), "b"), blocked),
+            ]);
+        session.Start();
+        var registry = session.RuntimeForTesting!.LineRepeatPhaseRegistry;
+
+        using var partial = await AcquireAsync(session, static frame => !frame.IsComplete);
+        Assert.Equal(0UL, registry.CommitEpoch);
+        Assert.Contains(partial.LabelPlanForTesting.Placements,
+            static item => item.LineRepeatDisplayIdentity is not null);
+        blocked.Release.TrySetResult(true);
+
+        var complete = await AcquireAsync(session, frame =>
+            frame.IsComplete && registry.CommitEpoch == 1);
+        Assert.Equal(1UL, registry.CommitEpoch);
+        Assert.Equal(1UL, session.CurrentLinePhaseTokenForTesting!.NextBuildAttemptSequence);
+        Assert.True(registry.ContentKeyCount > 0);
+        Assert.Equal(1, registry.ActiveFrameKeyCount);
+        complete.Dispose();
+        Assert.Equal(0, registry.ActiveFrameKeyCount);
+    }
+
+    [Fact]
+    public async Task D0b2_A5_A6_TwoSourcesShareOneLineAttemptCollisionAndReplayPermit()
+    {
+        var context = GlobalLineContext();
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        try
+        {
+            await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+            var a = new CompositeSourceIdentity(
+                Guid.Parse("11111111-1111-1111-1111-111111111111"), "a");
+            var b = new CompositeSourceIdentity(
+                Guid.Parse("22222222-2222-2222-2222-222222222222"), "b");
+            session.SetContent(
+                context.Style,
+                new StyleRuntimeBinding(context, new FoundGlyphResolver(), diagnosticSink: sink),
+                [new(a, new LineGeometrySource("a")), new(b, new LineGeometrySource("b"))]);
+            session.Start();
+            var runtime = session.RuntimeForTesting!;
+            var frame = await AcquireAsync(session, static candidate =>
+                candidate.IsComplete
+                && candidate.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed);
+            var plan = frame.LabelPlanForTesting;
+            var token = Assert.IsType<LinePhasePresentationToken>(session.CurrentLinePhaseTokenForTesting);
+            Assert.True(plan.LinePhaseAttempt.DescriptorCount > 1);
+            Assert.Equal(1UL, token.NextBuildAttemptSequence);
+            Assert.Equal(0, token.BuildPermitCount);
+            Assert.Equal(1UL, runtime.LineRepeatPhaseRegistry.CommitEpoch);
+            Assert.Equal(1, runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount);
+            var winnerSources = plan.Placements
+                .Where(static placement => placement.LineRepeatDisplayIdentity is not null)
+                .SelectMany(static placement => placement.DiagnosticLabels)
+                .Select(static trace => Assert.IsType<CompositeLabelIdentity>(trace.CompositeIdentity).Source)
+                .ToHashSet();
+            Assert.NotEmpty(winnerSources);
+            Assert.True(winnerSources.Count < 2, "Overlapping cross-source line candidates must have one global survivor source.");
+
+            using (frame)
+            using (var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics))
+            {
+                frame.Render(surface);
+            }
+            Assert.Equal(0, runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount);
+            Assert.Equal(1, frame.DisposeCountForTesting);
+            var bundle = Assert.Single(collector.GetExport().PresentationFrameBundles,
+                item => item.HostingFrame == frame.HostingFrame);
+            var observedSources = bundle.PresentationSnapshot.Events
+                .SelectMany(static item => new[] { item.Label, item.BlockingLabel })
+                .Where(static item => item?.CompositeIdentity is not null)
+                .Select(static item => item!.Value.CompositeIdentity!.Value.Source)
+                .ToHashSet();
+            Assert.Contains(a, observedSources);
+            Assert.Contains(b, observedSources);
+            Assert.Contains(bundle.PresentationSnapshot.Events, static item =>
+                item.Reason == LabelDiagnosticReason.CollisionBlocked
+                && item.Label?.CompositeIdentity is not null
+                && item.BlockingLabel?.CompositeIdentity is not null
+                && item.Label.Value.CompositeIdentity.Value.Source
+                    != item.BlockingLabel.Value.CompositeIdentity.Value.Source);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+            collector.Retire();
+        }
+    }
+
+    [Fact]
+    public async Task D0b2_A6_CompleteEmptyCompositeCommitsOneGlobalPhase()
+    {
+        var context = GlobalLineContext();
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new NoopResolver()),
+            [
+                new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new NoDataSource("a")),
+                new(new CompositeSourceIdentity(Guid.NewGuid(), "b"), new NoDataSource("b")),
+            ]);
+        session.Start();
+        var registry = session.RuntimeForTesting!.LineRepeatPhaseRegistry;
+
+        using var frame = await AcquireAsync(session, candidate =>
+            candidate.IsComplete && registry.CommitEpoch == 1);
+        Assert.Empty(frame.Items);
+        Assert.Empty(frame.LabelPlanForTesting.Placements);
+        Assert.Equal(1UL, registry.CommitEpoch);
+        Assert.Equal(0, registry.ContentKeyCount);
+        Assert.Equal(0, registry.ActiveFrameKeyCount);
+    }
+
+    [Theory]
+    [InlineData("late-twice", (int)LinePhaseAttemptOutcome.ProvisionalStale)]
+    [InlineData("claim-rejected", (int)LinePhaseAttemptOutcome.Failed)]
+    [InlineData("rebuild-failed", (int)LinePhaseAttemptOutcome.Failed)]
+    public async Task D0b2_A6_LineDescriptorFailureNeverFallsBackToEmptyCommit(
+        string failure,
+        int expectedOutcome)
+    {
+        var context = GlobalLineContext(singleSource: true);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.LineCandidateHooksForTesting = new PointLabelCandidatePlannerTestHooks
+        {
+            BeforeLineRepeatResolveAttempt = attempt =>
+            {
+                if (failure == "late-twice" && attempt <= 2
+                    || failure == "rebuild-failed" && attempt == 1)
+                {
+                    session.RuntimeForTesting!.AdvanceLineLabelPrerequisiteRevisionForTesting();
+                }
+            },
+            RejectLineRepeatCommitClaim = () => failure == "claim-rejected",
+            FailLineRepeatRebuild = attempt => failure == "rebuild-failed" && attempt == 2,
+        };
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new LineGeometrySource("a"))]);
+        session.Start();
+        var runtime = session.RuntimeForTesting!;
+
+        using var frame = await AcquireAsync(session, candidate =>
+            candidate.IsComplete
+            && candidate.LabelPlanForTesting.LinePhaseAttempt.HasLineDescriptors);
+        var attempt = frame.LabelPlanForTesting.LinePhaseAttempt;
+        Assert.True(attempt.DescriptorCount > 0);
+        Assert.Equal((LinePhaseAttemptOutcome)expectedOutcome, attempt.Outcome);
+        Assert.Equal(0UL, runtime.LineRepeatPhaseRegistry.CommitEpoch);
+        Assert.Equal(0, runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount);
+        Assert.Equal(0, session.CurrentLinePhaseTokenForTesting!.BuildPermitCount);
+    }
+
+    [Fact]
+    public async Task D0b2_A7_SixteenRetiredTokensReadmitOnlyLatestWithOneInvalidation()
+    {
+        var context = GlobalLineContext(singleSource: true);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new NoDataSource("a"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        await WaitUntilAsync(() => !session.IsInvalidationDispatcherRunningForTesting);
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        Action? queued = null;
+        var queueCalls = 0;
+        session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            Assert.Null(queued);
+            Interlocked.Increment(ref queueCalls);
+            queued = action;
+            return true;
+        };
+        var invalidations = 0;
+        var readmissionInvalidations = 0;
+        session.LinePhaseReadmissionInvalidationQueuedForTesting =
+            () => Interlocked.Increment(ref readmissionInvalidations);
+        session.FrameInvalidated += (_, _) => Interlocked.Increment(ref invalidations);
+
+        try
+        {
+            for (var revision = 100L; revision < 116L; revision++)
+            {
+                session.PromoteLinePhaseTokenForTesting(revision);
+                var token = Assert.IsType<LinePhasePresentationToken>(
+                    session.CurrentLinePhaseTokenForTesting);
+                Assert.True(token.TryAcquireBuildAttempt(out var owner, out _));
+                owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+            }
+
+            session.PromoteLinePhaseTokenForTesting(116);
+            session.PromoteLinePhaseTokenForTesting(117);
+            session.PromoteLinePhaseTokenForTesting(118);
+            Assert.Null(session.CurrentLinePhaseTokenForTesting);
+            Assert.Equal(16, session.RetainedLinePhaseTokenCountForTesting);
+            Assert.Equal(118, session.SuppressedLinePhasePromotionRevisionForTesting);
+
+            owners[0].Dispose();
+            await WaitUntilAsync(() => queued is not null);
+            owners[1].Dispose();
+            Assert.Equal(1, Volatile.Read(ref queueCalls));
+            Assert.True(session.LinePhaseReadmissionScheduledForTesting);
+            queued!();
+            await WaitUntilAsync(() => session.CurrentLinePhaseTokenForTesting is not null);
+            Assert.Equal(118, session.CurrentLinePhaseTokenForTesting!.PromotionGeneration);
+            await WaitUntilAsync(() => Volatile.Read(ref invalidations) == 1);
+            Assert.Equal(1, Volatile.Read(ref invalidations));
+            Assert.Equal(1, Volatile.Read(ref readmissionInvalidations));
+            Assert.Equal(0UL, session.ActiveLinePhaseReadmissionTicketForTesting);
+            Assert.False(session.LinePhaseReadmissionScheduledForTesting);
+            Assert.Equal(0, session.SuppressedLinePhasePromotionRevisionForTesting);
+        }
+        finally
+        {
+            foreach (var owner in owners) owner.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task D0b2_A8l_StopMakesDelayedReadmissionWorkerAStaleNoOp()
+    {
+        var context = GlobalLineContext(singleSource: true);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new NoDataSource("a"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        await WaitUntilAsync(() => !session.IsInvalidationDispatcherRunningForTesting);
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        Action? queued = null;
+        session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            queued = action;
+            return true;
+        };
+        var invalidations = 0;
+        var readmissionInvalidations = 0;
+        session.LinePhaseReadmissionInvalidationQueuedForTesting =
+            () => Interlocked.Increment(ref readmissionInvalidations);
+        session.FrameInvalidated += (_, _) => Interlocked.Increment(ref invalidations);
+
+        try
+        {
+            for (var revision = 200L; revision < 216L; revision++)
+            {
+                session.PromoteLinePhaseTokenForTesting(revision);
+                var token = Assert.IsType<LinePhasePresentationToken>(
+                    session.CurrentLinePhaseTokenForTesting);
+                Assert.True(token.TryAcquireBuildAttempt(out var owner, out _));
+                owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+            }
+            session.PromoteLinePhaseTokenForTesting(216);
+            owners[0].Dispose();
+            await WaitUntilAsync(() => queued is not null);
+
+            session.Stop();
+            queued!();
+            Assert.Null(session.CurrentLinePhaseTokenForTesting);
+            Assert.Equal(0, session.SuppressedLinePhasePromotionRevisionForTesting);
+            Assert.Equal(0UL, session.ActiveLinePhaseReadmissionTicketForTesting);
+            Assert.False(session.LinePhaseReadmissionScheduledForTesting);
+            Assert.Equal(0, Volatile.Read(ref invalidations));
+            Assert.Equal(0, Volatile.Read(ref readmissionInvalidations));
+        }
+        finally
+        {
+            foreach (var owner in owners) owner.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task D0b2_A7_A8l_DisposeMakesQueuedReadmissionStaleAndDrainsOwnersOnce()
+    {
+        var context = GlobalLineContext(singleSource: true);
+        var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new NoDataSource("a"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        await WaitUntilAsync(() => !session.IsInvalidationDispatcherRunningForTesting);
+        Action? queued = null;
+        session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            queued = action;
+            return true;
+        };
+        var invalidations = 0;
+        session.LinePhaseReadmissionInvalidationQueuedForTesting = () =>
+            Interlocked.Increment(ref invalidations);
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        try
+        {
+            for (var revision = 800L; revision < 816L; revision++)
+            {
+                session.PromoteLinePhaseTokenForTesting(revision);
+                Assert.True(session.CurrentLinePhaseTokenForTesting!
+                    .TryAcquireBuildAttempt(out var owner, out _));
+                owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+            }
+            session.PromoteLinePhaseTokenForTesting(816);
+            owners[0].Dispose();
+            await WaitUntilAsync(() => queued is not null);
+
+            var disposing = session.DisposeAsync().AsTask();
+            queued!();
+            Assert.False(session.LinePhaseReadmissionScheduledForTesting);
+            Assert.Equal(0UL, session.ActiveLinePhaseReadmissionTicketForTesting);
+            Assert.Equal(0, Volatile.Read(ref invalidations));
+            foreach (var owner in owners) owner.Dispose();
+            await disposing.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Null(session.CurrentLinePhaseTokenForTesting);
+            Assert.Equal(0, session.RetainedLinePhaseTokenCountForTesting);
+        }
+        finally
+        {
+            foreach (var owner in owners) owner.Dispose();
+            await session.DisposeAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task D0b2_A7_QueueRejectOrThrowCleansTicketAndReadmitsSynchronously(bool throws)
+    {
+        var context = GlobalLineContext(singleSource: true);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new NoDataSource("a"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        await WaitUntilAsync(() => !session.IsInvalidationDispatcherRunningForTesting);
+        Action? retained = null;
+        session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            retained = action;
+            if (throws) throw new InvalidOperationException("synthetic queue failure");
+            return false;
+        };
+        var invalidations = 0;
+        var readmissionInvalidations = 0;
+        session.LinePhaseReadmissionInvalidationQueuedForTesting =
+            () => Interlocked.Increment(ref readmissionInvalidations);
+        session.FrameInvalidated += (_, _) => Interlocked.Increment(ref invalidations);
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        try
+        {
+            for (var revision = 300L; revision < 316L; revision++)
+            {
+                session.PromoteLinePhaseTokenForTesting(revision);
+                var token = Assert.IsType<LinePhasePresentationToken>(
+                    session.CurrentLinePhaseTokenForTesting);
+                Assert.True(token.TryAcquireBuildAttempt(out var owner, out _));
+                owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+            }
+            session.PromoteLinePhaseTokenForTesting(316);
+
+            owners[0].Dispose();
+            await WaitUntilAsync(() => session.CurrentLinePhaseTokenForTesting is not null);
+            await WaitUntilAsync(() => Volatile.Read(ref invalidations) == 1);
+            Assert.False(session.LinePhaseReadmissionScheduledForTesting);
+            Assert.Equal(0UL, session.ActiveLinePhaseReadmissionTicketForTesting);
+            Assert.Equal(316, session.CurrentLinePhaseTokenForTesting!.PromotionGeneration);
+            Assert.Equal(1, Volatile.Read(ref readmissionInvalidations));
+            if (throws)
+            {
+                Assert.NotNull(retained);
+                retained!();
+                Assert.Equal(1, Volatile.Read(ref invalidations));
+            }
+        }
+        finally
+        {
+            foreach (var owner in owners) owner.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task D0b2_A7_WorkerThrowAndInvalidationCallbackReentryLeaveNoTicket(
+        bool crossThread)
+    {
+        var context = GlobalLineContext(singleSource: true);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new NoDataSource("a"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        await WaitUntilAsync(() => !session.IsInvalidationDispatcherRunningForTesting);
+        Action? queued = null;
+        session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            queued = action;
+            return true;
+        };
+        session.LinePhaseReadmissionWorkerForTesting = () =>
+            throw new InvalidOperationException("synthetic worker failure");
+        var callbackCount = 0;
+        session.LinePhaseReadmissionInvalidationQueuedForTesting = () =>
+        {
+            Assert.False(session.IsGateEnteredForTesting);
+            Interlocked.Increment(ref callbackCount);
+            var current = HeadlessRenderTests.Viewport();
+            var changed = new ViewportSnapshot(
+                new CameraState(
+                    current.Camera.CenterWorld,
+                    current.Camera.Zoom + 1,
+                    current.Camera.BearingDegrees,
+                    current.Camera.PaddingLogical),
+                current.Metrics);
+            if (crossThread)
+            {
+                Task.Run(() => session.SetViewport(changed))
+                    .GetAwaiter().GetResult();
+            }
+            else
+            {
+                session.SetViewport(changed);
+            }
+        };
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        try
+        {
+            for (var revision = 700L; revision < 716L; revision++)
+            {
+                session.PromoteLinePhaseTokenForTesting(revision);
+                Assert.True(session.CurrentLinePhaseTokenForTesting!
+                    .TryAcquireBuildAttempt(out var owner, out _));
+                owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+            }
+            session.PromoteLinePhaseTokenForTesting(716);
+            owners[0].Dispose();
+            await WaitUntilAsync(() => queued is not null);
+            queued!();
+
+            Assert.Equal(1, Volatile.Read(ref callbackCount));
+            Assert.False(session.LinePhaseReadmissionScheduledForTesting);
+            Assert.Equal(0UL, session.ActiveLinePhaseReadmissionTicketForTesting);
+            Assert.Equal(0, session.SuppressedLinePhasePromotionRevisionForTesting);
+            Assert.Null(session.CurrentLinePhaseTokenForTesting);
+        }
+        finally
+        {
+            foreach (var owner in owners) owner.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task D0b2_A7_TicketMaxValueTransitionsToSynchronousReadmissionWithoutStuckState()
+    {
+        var context = GlobalLineContext(singleSource: true);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new NoDataSource("a"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        await WaitUntilAsync(() => !session.IsInvalidationDispatcherRunningForTesting);
+        Action? queued = null;
+        var queueCalls = 0;
+        session.LinePhaseReadmissionQueueForTesting = action =>
+        {
+            Interlocked.Increment(ref queueCalls);
+            queued = action;
+            return true;
+        };
+        var invalidations = 0;
+        session.FrameInvalidated += (_, _) => Interlocked.Increment(ref invalidations);
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        try
+        {
+            session.SetLinePhaseReadmissionTicketCounterForTesting(ulong.MaxValue - 1);
+            Fill(500);
+            owners[0].Dispose();
+            await WaitUntilAsync(() => queued is not null);
+            Assert.Equal(ulong.MaxValue, session.LinePhaseReadmissionTicketCounterForTesting);
+            Assert.Equal(ulong.MaxValue, session.ActiveLinePhaseReadmissionTicketForTesting);
+            queued!();
+            await WaitUntilAsync(() => session.CurrentLinePhaseTokenForTesting is not null);
+            await WaitUntilAsync(() => Volatile.Read(ref invalidations) == 1);
+            Assert.False(session.LinePhaseReadmissionScheduledForTesting);
+            Assert.Equal(0UL, session.ActiveLinePhaseReadmissionTicketForTesting);
+
+            foreach (var owner in owners) owner.Dispose();
+            owners.Clear();
+            queued = null;
+            Fill(600);
+            owners[0].Dispose();
+            await WaitUntilAsync(() => session.CurrentLinePhaseTokenForTesting is not null);
+            await WaitUntilAsync(() => Volatile.Read(ref invalidations) == 2);
+            Assert.Null(queued);
+            Assert.Equal(1, Volatile.Read(ref queueCalls));
+            Assert.Equal(ulong.MaxValue, session.LinePhaseReadmissionTicketCounterForTesting);
+            Assert.False(session.LinePhaseReadmissionScheduledForTesting);
+            Assert.Equal(0UL, session.ActiveLinePhaseReadmissionTicketForTesting);
+        }
+        finally
+        {
+            foreach (var owner in owners) owner.Dispose();
+        }
+
+        void Fill(long firstRevision)
+        {
+            for (var revision = firstRevision; revision < firstRevision + 16; revision++)
+            {
+                session.PromoteLinePhaseTokenForTesting(revision);
+                var token = Assert.IsType<LinePhasePresentationToken>(
+                    session.CurrentLinePhaseTokenForTesting);
+                Assert.True(token.TryAcquireBuildAttempt(out var owner, out _));
+                owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+            }
+            session.PromoteLinePhaseTokenForTesting(firstRevision + 16);
+            Assert.Null(session.CurrentLinePhaseTokenForTesting);
+        }
+    }
+
+    [Fact]
+    public void D0b2_A9l_OneSourceLineRegistrySemanticsMatchAfterIdentityNormalization()
+    {
+        using var singleRegistry = new LineRepeatPhaseRegistry(1);
+        using var compositeRegistry = new LineRepeatPhaseRegistry(1);
+        var bindingId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        var singleDescriptor = Descriptor(default, null);
+        var compositeIdentity = new CompositeLabelIdentity(
+            new CompositeSourceIdentity(bindingId, "a"),
+            singleDescriptor.PreparedIdentity);
+        var compositeDescriptor = Descriptor(bindingId, compositeIdentity);
+        var key = new LineRepeatPhaseFrameKey(
+            1, 1, 1, 1, 1, LineRepeatPhaseInputState.Committed, 1);
+
+        using var single = singleRegistry.Resolve(key, [singleDescriptor]);
+        using var composite = compositeRegistry.Resolve(key, [compositeDescriptor]);
+        Assert.Equal(Normalize(single), Normalize(composite));
+        Assert.Equal(1, singleRegistry.ActiveFrameKeyCount);
+        Assert.Equal(1, compositeRegistry.ActiveFrameKeyCount);
+
+        using var singleReplay = singleRegistry.Resolve(key, [singleDescriptor]);
+        using var compositeReplay = compositeRegistry.Resolve(key, [compositeDescriptor]);
+        Assert.True(singleReplay.Replayed);
+        Assert.True(compositeReplay.Replayed);
+        Assert.Equal(Normalize(singleReplay), Normalize(compositeReplay));
+        Assert.Equal(1UL, singleRegistry.CommitEpoch);
+        Assert.Equal(1UL, compositeRegistry.CommitEpoch);
+
+        static string[] Normalize(LineRepeatPhaseResolveResult result) =>
+            result.Descriptors.Select(static item =>
+                    $"{item.Descriptor.PreparedIdentity.SourceId}/" +
+                    $"{item.Descriptor.PreparedIdentity.StyleLayerId}/" +
+                    $"{item.Descriptor.SourcePartOrdinal}/" +
+                    $"{item.Descriptor.RawRepeatOrdinal}/" +
+                    $"{item.DisplayIdentity.Kind}/" +
+                    $"{item.CanonicalWorldAnchor.X:R}/{item.CanonicalWorldAnchor.Y:R}")
+                .ToArray();
+
+        static LineRepeatPhaseDescriptor Descriptor(
+            Guid bindingId,
+            CompositeLabelIdentity? compositeIdentity)
+        {
+            var placement = new TilePlacement(new TileId(1, 0, 0), 0);
+            var prepared = new PreparedLabelIdentity(
+                "a", placement.Tile, new TileContentRevision(1), 1,
+                "line", 0, "land", 7, 0);
+            var stable = new LineRepeatStableContentKey(
+                "a", "land", "line", 0, LineSymbolRoleSet.Text,
+                "Road", new[] { "Test" }, string.Empty,
+                LineRepeatFeatureDiscriminator.FromFeatureId(7),
+                bindingId);
+            var presentation = new LineRepeatPresentationKey(
+                24, 1.2, 0, 0, 0, 0, 0, false, false, false, null, 250);
+            var support = new LineSupportFingerprint(
+                new WorldXY(10, 20), new WorldXY(9, 20), new WorldXY(11, 20),
+                new ScreenPoint(10, 20), new ScreenPoint(9, 20), new ScreenPoint(11, 20),
+                0, 0);
+            return new LineRepeatPhaseDescriptor(
+                0, prepared, placement, MapPresentationOrigin.Target,
+                stable, presentation, support, 10, 0, 0,
+                new StableGroupOrderKey(
+                    new StableSourceLayerIdentity("a", "line"),
+                    placement, 7, 0, bindingId),
+                CompositeIdentity: compositeIdentity);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task D0b2_A9l_OneBranchSessionMatchesMapSessionForLineAndMixedFrames(bool mixed)
+    {
+        var context = mixed ? GlobalMixedLabelContext() : GlobalLineContext(singleSource: true);
+        var single = await CaptureSingleSourceLineParityAsync(context, multiSource: false, mixed);
+        var multi = await CaptureSingleSourceLineParityAsync(context, multiSource: true, mixed);
+
+        Assert.Equal(single.Pixels, multi.Pixels);
+        Assert.Equal(single.Placements, multi.Placements);
+        Assert.Equal(single.Events, multi.Events);
+        Assert.Equal(single.TerminalReason, multi.TerminalReason);
+        Assert.Equal(single.LineOutcome, multi.LineOutcome);
+        Assert.Equal(single.DescriptorCount, multi.DescriptorCount);
+        Assert.True(single.SequencesStrictlyIncrease);
+        Assert.True(multi.SequencesStrictlyIncrease);
+        Assert.Equal(single.PinCount, single.ReleasedPinCount);
+        Assert.Equal(multi.PinCount, multi.ReleasedPinCount);
+        Assert.Equal(1, single.FrameDisposeCount);
+        Assert.Equal(1, multi.FrameDisposeCount);
+    }
+
+    [Fact]
+    public async Task D0b2_A9l_OneBranchReadmissionMatchesMapSessionCountsAndState()
+    {
+        var single = await CaptureLineReadmissionParityAsync(multiSource: false);
+        var multi = await CaptureLineReadmissionParityAsync(multiSource: true);
+
+        Assert.Equal(single, multi);
+        Assert.Equal(916, single.CurrentPromotionRevision);
+        Assert.Equal(1, single.QueueCalls);
+        Assert.Equal(1, single.InvalidationCount);
+        Assert.Equal(15, single.RetainedCount);
+        Assert.False(single.Scheduled);
+        Assert.Equal(0UL, single.ActiveTicket);
+    }
+
+    [Fact]
+    public async Task D0b2_A9l_OneBranchProvisionalThenCommittedMatchesMapSession()
+    {
+        var single = await CaptureLineProgressionParityAsync(multiSource: false);
+        var multi = await CaptureLineProgressionParityAsync(multiSource: true);
+
+        Assert.Equal(single.Outcomes, multi.Outcomes);
+        Assert.Equal(single.DescriptorCounts, multi.DescriptorCounts);
+        Assert.Equal(single.ProvisionalPlacements, multi.ProvisionalPlacements);
+        Assert.Equal(single.CommittedPlacements, multi.CommittedPlacements);
+        Assert.Equal(
+            [LinePhaseAttemptOutcome.Provisional, LinePhaseAttemptOutcome.Committed],
+            single.Outcomes);
+        Assert.All(single.DescriptorCounts, static count => Assert.True(count > 0));
+        Assert.Equal(single.ProvisionalPlacements, single.CommittedPlacements);
+    }
+
+    [Fact]
+    public async Task D0b2_A9l_LineCapableCompleteEmptyCommitsAndCleansUpWithSessionParity()
+    {
+        var single = await CaptureCompleteEmptyLineParityAsync(multiSource: false);
+        var multi = await CaptureCompleteEmptyLineParityAsync(multiSource: true);
+
+        Assert.Equal(single.Pixels, multi.Pixels);
+        Assert.Equal(single.Events, multi.Events);
+        Assert.Equal(single.LineOutcome, multi.LineOutcome);
+        Assert.Equal(single.DescriptorCount, multi.DescriptorCount);
+        Assert.Equal(single.CommitEpoch, multi.CommitEpoch);
+        Assert.Equal(single.ContentKeyCount, multi.ContentKeyCount);
+        Assert.Equal(single.ActiveFrameKeyCount, multi.ActiveFrameKeyCount);
+        Assert.Equal(single.TerminalReason, multi.TerminalReason);
+        Assert.Equal(single.SequencesStrictlyIncrease, multi.SequencesStrictlyIncrease);
+        Assert.Equal(single.InvalidationCount, multi.InvalidationCount);
+        Assert.Equal(single.ReadmissionQueueCount, multi.ReadmissionQueueCount);
+        Assert.Equal(single.PinCount, multi.PinCount);
+        Assert.Equal(single.ReleasedPinCount, multi.ReleasedPinCount);
+        Assert.Equal(single.PlanDisposed, multi.PlanDisposed);
+        Assert.Equal(single.FrameDisposeCount, multi.FrameDisposeCount);
+        Assert.Equal(single.TokenDrained, multi.TokenDrained);
+        Assert.Equal(single.CurrentTokenCleared, multi.CurrentTokenCleared);
+        Assert.Equal(single.RetainedTokenCount, multi.RetainedTokenCount);
+        Assert.Equal(LinePhaseAttemptOutcome.NoDescriptors, single.LineOutcome);
+        Assert.Equal(0, single.DescriptorCount);
+        Assert.Equal(1UL, single.CommitEpoch);
+        Assert.Equal(0, single.ContentKeyCount);
+        Assert.Equal(0, single.ActiveFrameKeyCount);
+        Assert.Equal(LabelPresentationTerminalReason.NoLabelPlacements, single.TerminalReason);
+        Assert.True(single.SequencesStrictlyIncrease);
+        Assert.Equal(0, single.InvalidationCount);
+        Assert.Equal(0, single.ReadmissionQueueCount);
+        Assert.Equal(single.PinCount, single.ReleasedPinCount);
+        Assert.True(single.PlanDisposed);
+        Assert.Equal(1, single.FrameDisposeCount);
+        Assert.True(single.TokenDrained);
+        Assert.True(single.CurrentTokenCleared);
+        Assert.Equal(0, single.RetainedTokenCount);
     }
 
     [Fact]
@@ -565,6 +1388,7 @@ public sealed class MultiSourceMapSessionTests
             LabelPresentationTerminalReason singleTerminal;
             int singlePins;
             int singleReleasedPins;
+            LinePhaseAttemptResult singleLineAttempt;
             await using (var single = new MapSession(HeadlessRenderTests.Viewport()))
             {
                 single.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver(), diagnosticSink: sink));
@@ -584,6 +1408,8 @@ public sealed class MultiSourceMapSessionTests
                 Assert.Equal(1, frame.DisposeCountForTesting);
                 singlePins = singlePlan?.PinCountForTesting ?? 0;
                 singleReleasedPins = singlePlan?.ReleasedPinCountForTesting ?? 0;
+                singleLineAttempt = Assert.IsType<ResolvedLabelFramePlan<SkiaPreparedTile>>(singlePlan)
+                    .LinePhaseAttempt;
                 var bundle = collector.GetExport().PresentationFrameBundles
                     .Where(item => item.HostingFrame == hostingFrame).Last();
                 singleEvents = NormalizePointEvents(bundle);
@@ -599,6 +1425,8 @@ public sealed class MultiSourceMapSessionTests
             var multiFrame = await AcquireAsync(multi, static frame => frame.IsComplete);
             var plan = multiFrame.LabelPlanForTesting;
             Assert.Empty(plan.Placements);
+            Assert.Equal(LinePhaseAttemptResult.NoDescriptors, singleLineAttempt);
+            Assert.Equal(singleLineAttempt, plan.LinePhaseAttempt);
             using (multiFrame)
             using (var surface = SkiaRenderSurface.CreateOwned(multiFrame.Viewport.Metrics))
             {
@@ -1989,7 +2817,15 @@ public sealed class MultiSourceMapSessionTests
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
         try
         {
+            var source = new MixedGeometrySource("a");
+            var expectedPlacementCount = TileCoverage.ComputeNorthUp(
+                    HeadlessRenderTests.Viewport().Camera.CenterWorld,
+                    HeadlessRenderTests.Viewport().Camera.Zoom,
+                    HeadlessRenderTests.Viewport().Metrics,
+                    source.Descriptor.Pyramid)
+                .Count;
             HostingFrameId? hostingFrame = null;
+            PresentationFrameBundle? selectedBundle = null;
             uint[] pixels;
             if (multiSource)
             {
@@ -1999,13 +2835,17 @@ public sealed class MultiSourceMapSessionTests
                     new StyleRuntimeBinding(context, resolver ?? new FoundGlyphResolver(), diagnosticSink: sink),
                     [new(new CompositeSourceIdentity(
                         Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "a"),
-                        new MixedGeometrySource("a"))]);
+                        source)]);
                 session.Start();
-                using var frame = await AcquireAsync(session, static candidate =>
-                    candidate.IsComplete && candidate.LabelPlanForTesting.Placements.Count != 0);
+                using var frame = await AcquireAsync(session, candidate =>
+                    candidate.IsComplete
+                    && candidate.LabelPlanForTesting.Placements.Count == expectedPlacementCount);
                 hostingFrame = frame.HostingFrame;
                 using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+                var previousSnapshotSequence = LastPresentationSnapshotSequence(collector);
                 frame.Render(surface);
+                selectedBundle = CaptureCompletedPresentationBundle(
+                    collector, previousSnapshotSequence, frame.HostingFrame);
                 pixels = Pixels(surface);
             }
             else
@@ -2015,47 +2855,55 @@ public sealed class MultiSourceMapSessionTests
                     context,
                     resolver ?? new FoundGlyphResolver(),
                     diagnosticSink: sink));
-                session.SetSource(new MixedGeometrySource("a"));
+                session.SetSource(source);
                 session.Start();
                 var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
                 MapFrame? accepted = null;
                 uint[]? acceptedPixels = null;
                 while (DateTime.UtcNow < deadline)
                 {
+                    if (session.StablePlacementsForTesting.Count
+                        != session.TargetPlacementsForTesting.Count)
+                    {
+                        await Task.Delay(10);
+                        continue;
+                    }
                     var candidate = session.TryAcquireFrame();
                     if (candidate is null)
                     {
                         await Task.Delay(10);
                         continue;
                     }
+                    var candidatePlan = (ResolvedLabelFramePlan<SkiaPreparedTile>?)
+                        typeof(MapFrame).GetField("_labelPlan", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                            .GetValue(candidate);
+                    if (candidatePlan is null
+                        || candidatePlan.Placements.Count != expectedPlacementCount)
+                    {
+                        candidate.Dispose();
+                        continue;
+                    }
+
                     using (candidate)
                     using (var surface = SkiaRenderSurface.CreateOwned(candidate.Viewport.Metrics))
                     {
+                        var previousSnapshotSequence = LastPresentationSnapshotSequence(collector);
                         candidate.Render(surface);
-                        var candidatePixels = Pixels(surface);
+                        acceptedPixels = Pixels(surface);
                         var candidateHostingFrame = Assert.IsType<HostingFrameId>(candidate.HostingFrame);
-                        var hasPointCandidate = collector.GetExport().PresentationFrameBundles
-                            .Where(item => item.HostingFrame == candidateHostingFrame)
-                            .SelectMany(static item => item.PresentationSnapshot.Events)
-                            .Any(static item => item.Stage == LabelDiagnosticStage.D6Candidate
-                                && item.Reason == LabelDiagnosticReason.CandidateBuilt);
-                        if (candidate.HasResolvedLabelPlanForTesting && hasPointCandidate)
-                        {
-                            accepted = candidate;
-                            acceptedPixels = candidatePixels;
-                            hostingFrame = candidateHostingFrame;
-                            break;
-                        }
+                        selectedBundle = CaptureCompletedPresentationBundle(
+                            collector, previousSnapshotSequence, candidateHostingFrame);
+                        accepted = candidate;
+                        hostingFrame = candidateHostingFrame;
                     }
+                    break;
                 }
                 Assert.NotNull(accepted);
                 pixels = Assert.IsType<uint[]>(acceptedPixels);
             }
 
-            var acceptedHostingFrame = Assert.IsType<HostingFrameId>(hostingFrame);
-            var bundle = collector.GetExport().PresentationFrameBundles
-                .Where(item => item.HostingFrame == acceptedHostingFrame)
-                .Last();
+            _ = Assert.IsType<HostingFrameId>(hostingFrame);
+            var bundle = Assert.IsType<PresentationFrameBundle>(selectedBundle);
             var events = bundle.PresentationSnapshot.Events
                 .Where(static item => item.Stage is >= LabelDiagnosticStage.D6Candidate)
                 .Select(NormalizePointEvent)
@@ -2066,6 +2914,455 @@ public sealed class MultiSourceMapSessionTests
         {
             Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
             collector.Retire();
+        }
+    }
+
+    private static async Task<LineParitySnapshot> CaptureSingleSourceLineParityAsync(
+        StyleDocumentContext context,
+        bool multiSource,
+        bool mixed)
+    {
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        try
+        {
+            ResolvedLabelFramePlan<SkiaPreparedTile> plan;
+            HostingFrameId hostingFrame;
+            PresentationFrameBundle bundle;
+            uint[] pixels;
+            int frameDisposeCount;
+            if (multiSource)
+            {
+                await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+                session.SetContent(
+                    context.Style,
+                    new StyleRuntimeBinding(context, new FoundGlyphResolver(), diagnosticSink: sink),
+                    [new(new CompositeSourceIdentity(
+                        Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "a"),
+                        mixed ? new PointLineGeometrySource("a") : new LineGeometrySource("a"))]);
+                session.Start();
+                var frame = await AcquireAsync(session, static candidate =>
+                    candidate.IsComplete
+                    && candidate.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed);
+                plan = frame.LabelPlanForTesting;
+                hostingFrame = frame.HostingFrame;
+                using (frame)
+                using (var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics))
+                {
+                    var previousSnapshotSequence = LastPresentationSnapshotSequence(collector);
+                    frame.Render(surface);
+                    bundle = CaptureCompletedPresentationBundle(
+                        collector, previousSnapshotSequence, frame.HostingFrame);
+                    pixels = Pixels(surface);
+                }
+                frameDisposeCount = frame.DisposeCountForTesting;
+            }
+            else
+            {
+                await using var session = new MapSession(HeadlessRenderTests.Viewport());
+                session.SetRuntimeBinding(new StyleRuntimeBinding(
+                    context,
+                    new FoundGlyphResolver(),
+                    diagnosticSink: sink));
+                session.SetSource(mixed ? new PointLineGeometrySource("a") : new LineGeometrySource("a"));
+                session.Start();
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+                MapFrame? accepted = null;
+                ResolvedLabelFramePlan<SkiaPreparedTile>? acceptedPlan = null;
+                while (DateTime.UtcNow < deadline)
+                {
+                    var candidate = session.TryAcquireFrame();
+                    if (candidate is null)
+                    {
+                        await Task.Delay(10);
+                        continue;
+                    }
+                    var candidatePlan = (ResolvedLabelFramePlan<SkiaPreparedTile>?)
+                        typeof(MapFrame).GetField("_labelPlan", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                            .GetValue(candidate);
+                    if (candidatePlan?.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed)
+                    {
+                        accepted = candidate;
+                        acceptedPlan = candidatePlan;
+                        break;
+                    }
+                    candidate.Dispose();
+                }
+                Assert.NotNull(accepted);
+                plan = Assert.IsType<ResolvedLabelFramePlan<SkiaPreparedTile>>(acceptedPlan);
+                hostingFrame = Assert.IsType<HostingFrameId>(accepted!.HostingFrame);
+                using (accepted)
+                using (var surface = SkiaRenderSurface.CreateOwned(accepted.Viewport.Metrics))
+                {
+                    var previousSnapshotSequence = LastPresentationSnapshotSequence(collector);
+                    accepted.Render(surface);
+                    bundle = CaptureCompletedPresentationBundle(
+                        collector, previousSnapshotSequence, hostingFrame);
+                    pixels = Pixels(surface);
+                }
+                frameDisposeCount = accepted.DisposeCountForTesting;
+            }
+
+            var sequences = bundle.PresentationSnapshot.Events.Select(static item => item.Sequence).ToArray();
+            return new LineParitySnapshot(
+                pixels,
+                plan.Placements.Select(NormalizeLinePlacement).ToArray(),
+                NormalizePointEvents(bundle),
+                bundle.PresentationSnapshot.TerminalReason,
+                plan.LinePhaseAttempt.Outcome,
+                plan.LinePhaseAttempt.DescriptorCount,
+                sequences.Zip(sequences.Skip(1)).All(static pair => pair.First < pair.Second),
+                plan.PinCountForTesting,
+                plan.ReleasedPinCountForTesting,
+                frameDisposeCount);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+            collector.Retire();
+        }
+
+        static string NormalizeLinePlacement(LabelPlacementResult placement)
+        {
+            var identity = placement.LineRepeatDisplayIdentity?.Kind.ToString() ?? "Point";
+            var labels = string.Join(",", placement.DiagnosticLabels.Select(static label =>
+                $"{label.Prepared.SourceId}/{label.Prepared.StyleLayerId}/{label.Prepared.FeatureStableOrdinal}/{label.Role}"));
+            return $"{identity}/{placement.ScreenPosition.X:R}/{placement.ScreenPosition.Y:R}/{placement.Glyphs.Count}/{labels}";
+        }
+    }
+
+    private static async Task<LineReadmissionParitySnapshot> CaptureLineReadmissionParityAsync(
+        bool multiSource)
+    {
+        var context = GlobalLineContext(singleSource: true);
+        var blocked = new BlockingLineGeometrySource("a");
+        var owners = new List<LinePhaseBuildPermitOwner>();
+        if (multiSource)
+        {
+            await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+            session.SetContent(
+                context.Style,
+                new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+                [new(new CompositeSourceIdentity(
+                    Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "a"), blocked)]);
+            session.Start();
+            await blocked.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Action? queued = null;
+            var queueCalls = 0;
+            var invalidations = 0;
+            session.LinePhaseReadmissionQueueForTesting = action =>
+            {
+                Interlocked.Increment(ref queueCalls);
+                queued = action;
+                return true;
+            };
+            session.FrameInvalidated += (_, _) => Interlocked.Increment(ref invalidations);
+            try
+            {
+                Fill(revision =>
+                {
+                    session.PromoteLinePhaseTokenForTesting(revision);
+                    return session.CurrentLinePhaseTokenForTesting;
+                });
+                session.PromoteLinePhaseTokenForTesting(916);
+                owners[0].Dispose();
+                await WaitUntilAsync(() => queued is not null);
+                Interlocked.Exchange(ref invalidations, 0);
+                queued!();
+                await WaitUntilAsync(() => Volatile.Read(ref invalidations) > 0);
+                return new LineReadmissionParitySnapshot(
+                    session.CurrentLinePhaseTokenForTesting!.PromotionGeneration,
+                    Volatile.Read(ref queueCalls),
+                    Volatile.Read(ref invalidations),
+                    session.RetainedLinePhaseTokenCountForTesting,
+                    session.LinePhaseReadmissionScheduledForTesting,
+                    session.ActiveLinePhaseReadmissionTicketForTesting);
+            }
+            finally
+            {
+                foreach (var owner in owners) owner.Dispose();
+                blocked.Release.TrySetResult(true);
+            }
+        }
+
+        await using (var session = new MapSession(HeadlessRenderTests.Viewport()))
+        {
+            session.SetRuntimeBinding(new StyleRuntimeBinding(context, new FoundGlyphResolver()));
+            session.SetSource(blocked);
+            session.Start();
+            await blocked.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Action? queued = null;
+            var queueCalls = 0;
+            var invalidations = 0;
+            session.LinePhaseReadmissionQueueForTesting = action =>
+            {
+                Interlocked.Increment(ref queueCalls);
+                queued = action;
+                return true;
+            };
+            session.FrameInvalidated += (_, _) => Interlocked.Increment(ref invalidations);
+            try
+            {
+                Fill(revision =>
+                {
+                    session.PromoteLinePhaseTokenForTesting(revision);
+                    return session.CurrentLinePhaseTokenForTesting;
+                });
+                session.PromoteLinePhaseTokenForTesting(916);
+                owners[0].Dispose();
+                await WaitUntilAsync(() => queued is not null);
+                Interlocked.Exchange(ref invalidations, 0);
+                queued!();
+                await WaitUntilAsync(() => Volatile.Read(ref invalidations) > 0);
+                return new LineReadmissionParitySnapshot(
+                    session.CurrentLinePhaseTokenForTesting!.PromotionGeneration,
+                    Volatile.Read(ref queueCalls),
+                    Volatile.Read(ref invalidations),
+                    session.RetainedLinePhaseTokenCountForTesting,
+                    session.LinePhaseReadmissionScheduledForTesting,
+                    session.ActiveLinePhaseReadmissionTicketForTesting);
+            }
+            finally
+            {
+                foreach (var owner in owners) owner.Dispose();
+                blocked.Release.TrySetResult(true);
+            }
+        }
+
+        void Fill(Func<long, LinePhasePresentationToken?> promote)
+        {
+            for (var revision = 900L; revision < 916L; revision++)
+            {
+                var token = Assert.IsType<LinePhasePresentationToken>(promote(revision));
+                Assert.True(token.TryAcquireBuildAttempt(out var owner, out _));
+                owners.Add(Assert.IsType<LinePhaseBuildPermitOwner>(owner));
+            }
+        }
+    }
+
+    private static async Task<CompleteEmptyLineParitySnapshot> CaptureCompleteEmptyLineParityAsync(
+        bool multiSource)
+    {
+        var context = GlobalEmptyLineContext();
+        var collector = new LabelPathDiagnosticCollector();
+        var sink = new Sink();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        try
+        {
+            var invalidations = 0;
+            var readmissionQueues = 0;
+            ResolvedLabelFramePlan<SkiaPreparedTile> plan;
+            PresentationFrameBundle bundle;
+            LinePhasePresentationToken token;
+            SymbolPreparationRuntime runtime;
+            uint[] pixels;
+            int frameDisposeCount;
+            bool currentTokenCleared;
+            int retainedTokenCount;
+
+            if (multiSource)
+            {
+                await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+                session.LinePhaseReadmissionInvalidationQueuedForTesting = () => invalidations++;
+                session.LinePhaseReadmissionQueueForTesting = _ =>
+                {
+                    readmissionQueues++;
+                    return false;
+                };
+                session.SetContent(
+                    context.Style,
+                    new StyleRuntimeBinding(context, new FoundGlyphResolver(), diagnosticSink: sink),
+                    [new(new CompositeSourceIdentity(
+                        Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "a"),
+                        new LineGeometrySource("a"))]);
+                session.Start();
+                runtime = Assert.IsType<SymbolPreparationRuntime>(session.RuntimeForTesting);
+                var frame = await AcquireAsync(session, candidate =>
+                    candidate.IsComplete
+                    && runtime.LineRepeatPhaseRegistry.CommitEpoch == 1);
+                using (frame)
+                {
+                    plan = frame.LabelPlanForTesting;
+                    token = Assert.IsType<LinePhasePresentationToken>(session.CurrentLinePhaseTokenForTesting);
+                    using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+                    var previousSnapshotSequence = LastPresentationSnapshotSequence(collector);
+                    frame.Render(surface);
+                    bundle = CaptureCompletedPresentationBundle(
+                        collector, previousSnapshotSequence, frame.HostingFrame);
+                    pixels = Pixels(surface);
+                }
+                frameDisposeCount = frame.DisposeCountForTesting;
+                await session.DisposeAsync();
+                currentTokenCleared = session.CurrentLinePhaseTokenForTesting is null;
+                retainedTokenCount = session.RetainedLinePhaseTokenCountForTesting;
+            }
+            else
+            {
+                await using var session = new MapSession(HeadlessRenderTests.Viewport());
+                session.LinePhaseReadmissionInvalidationQueuedForTesting = () => invalidations++;
+                session.LinePhaseReadmissionQueueForTesting = _ =>
+                {
+                    readmissionQueues++;
+                    return false;
+                };
+                session.SetRuntimeBinding(new StyleRuntimeBinding(
+                    context, new FoundGlyphResolver(), diagnosticSink: sink));
+                session.SetSource(new LineGeometrySource("a"));
+                session.Start();
+                runtime = await WaitForMapRuntimeAsync(session);
+                var frame = await AcquireAsync(session, candidate =>
+                {
+                    var candidatePlan = (ResolvedLabelFramePlan<SkiaPreparedTile>?)
+                        typeof(MapFrame).GetField("_labelPlan", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                            .GetValue(candidate);
+                    return candidatePlan?.LinePhaseAttempt == LinePhaseAttemptResult.NoDescriptors
+                        && runtime.LineRepeatPhaseRegistry.CommitEpoch == 1;
+                });
+                using (frame)
+                {
+                    plan = Assert.IsType<ResolvedLabelFramePlan<SkiaPreparedTile>>(
+                        typeof(MapFrame).GetField("_labelPlan", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                            .GetValue(frame));
+                    token = Assert.IsType<LinePhasePresentationToken>(session.CurrentLinePhaseTokenForTesting);
+                    Assert.Equal(1UL, runtime.LineRepeatPhaseRegistry.CommitEpoch);
+                    var hostingFrame = Assert.IsType<HostingFrameId>(frame.HostingFrame);
+                    using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+                    var previousSnapshotSequence = LastPresentationSnapshotSequence(collector);
+                    frame.Render(surface);
+                    bundle = CaptureCompletedPresentationBundle(
+                        collector, previousSnapshotSequence, hostingFrame);
+                    pixels = Pixels(surface);
+                }
+                frameDisposeCount = frame.DisposeCountForTesting;
+                await session.DisposeAsync();
+                currentTokenCleared = session.CurrentLinePhaseTokenForTesting is null;
+                retainedTokenCount = session.RetainedLinePhaseTokenCountForTesting;
+            }
+
+            var sequences = bundle.PresentationSnapshot.Events.Select(static item => item.Sequence).ToArray();
+            return new CompleteEmptyLineParitySnapshot(
+                plan.LinePhaseAttempt.Outcome,
+                plan.LinePhaseAttempt.DescriptorCount,
+                runtime.LineRepeatPhaseRegistry.CommitEpoch,
+                runtime.LineRepeatPhaseRegistry.ContentKeyCount,
+                runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount,
+                pixels,
+                NormalizePointEvents(bundle),
+                bundle.PresentationSnapshot.TerminalReason,
+                sequences.Zip(sequences.Skip(1)).All(static pair => pair.First < pair.Second),
+                invalidations,
+                readmissionQueues,
+                plan.PinCountForTesting,
+                plan.ReleasedPinCountForTesting,
+                plan.IsDisposed,
+                frameDisposeCount,
+                token.DrainCompletion.IsCompleted,
+                currentTokenCleared,
+                retainedTokenCount);
+        }
+        finally
+        {
+            Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+            collector.Retire();
+        }
+    }
+
+    private static async Task<SymbolPreparationRuntime> WaitForMapRuntimeAsync(MapSession session)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (session.RuntimeForTesting is { } runtime) return runtime;
+            await Task.Delay(10);
+        }
+        throw new TimeoutException("The single-source runtime was not created.");
+    }
+
+    private static async Task<LineProgressionParitySnapshot> CaptureLineProgressionParityAsync(
+        bool multiSource)
+    {
+        var context = GlobalLineContext(singleSource: true);
+        var settled = false;
+        var hooks = new PointLabelCandidatePlannerTestHooks
+        {
+            LinePhaseInputSettledOverride = _ => Volatile.Read(ref settled),
+        };
+        if (multiSource)
+        {
+            await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+            session.LineCandidateHooksForTesting = hooks;
+            session.SetContent(
+                context.Style,
+                new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+                [new(new CompositeSourceIdentity(
+                    Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "a"),
+                    new LineGeometrySource("a"))]);
+            session.Start();
+            using var provisional = await AcquireAsync(session, static frame =>
+                frame.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Provisional);
+            var first = Capture(provisional.LabelPlanForTesting);
+            Volatile.Write(ref settled, true);
+            var priorSequence = session.InvalidationSequence;
+            session.QueueInvalidationForTesting(session.Generation);
+            await WaitUntilAsync(() => session.InvalidationSequence > priorSequence);
+            using var committed = await AcquireAsync(session, static frame =>
+                frame.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed);
+            var second = Capture(committed.LabelPlanForTesting);
+            return Snapshot(first, second);
+        }
+
+        await using (var session = new MapSession(HeadlessRenderTests.Viewport()))
+        {
+            session.LineCandidateHooksForTesting = hooks;
+            session.SetRuntimeBinding(new StyleRuntimeBinding(context, new FoundGlyphResolver()));
+            session.SetSource(new LineGeometrySource("a"));
+            session.Start();
+            var provisional = await AcquireMapPlanAsync(session, LinePhaseAttemptOutcome.Provisional);
+            var first = Capture(provisional.Plan);
+            provisional.Frame.Dispose();
+            Volatile.Write(ref settled, true);
+            var committed = await AcquireMapPlanAsync(session, LinePhaseAttemptOutcome.Committed);
+            var second = Capture(committed.Plan);
+            committed.Frame.Dispose();
+            return Snapshot(first, second);
+        }
+
+        static (LinePhaseAttemptResult Attempt, string[] Placements) Capture(
+            ResolvedLabelFramePlan<SkiaPreparedTile> plan) =>
+            (plan.LinePhaseAttempt, plan.Placements.Select(static placement =>
+                $"{placement.LineRepeatDisplayIdentity is not null}/{placement.ScreenPosition.X:R}/" +
+                $"{placement.ScreenPosition.Y:R}/{placement.Glyphs.Count}").ToArray());
+
+        static LineProgressionParitySnapshot Snapshot(
+            (LinePhaseAttemptResult Attempt, string[] Placements) first,
+            (LinePhaseAttemptResult Attempt, string[] Placements) second) =>
+            new(
+                [first.Attempt.Outcome, second.Attempt.Outcome],
+                [first.Attempt.DescriptorCount, second.Attempt.DescriptorCount],
+                first.Placements,
+                second.Placements);
+
+        static async Task<(MapFrame Frame, ResolvedLabelFramePlan<SkiaPreparedTile> Plan)> AcquireMapPlanAsync(
+            MapSession session,
+            LinePhaseAttemptOutcome outcome)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                var frame = session.TryAcquireFrame();
+                if (frame is null)
+                {
+                    await Task.Delay(10);
+                    continue;
+                }
+                var plan = (ResolvedLabelFramePlan<SkiaPreparedTile>?)
+                    typeof(MapFrame).GetField("_labelPlan", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .GetValue(frame);
+                if (plan?.LinePhaseAttempt.Outcome == outcome) return (frame, plan);
+                frame.Dispose();
+            }
+            throw new TimeoutException($"MapSession did not produce a {outcome} line phase.");
         }
     }
 
@@ -2159,6 +3456,27 @@ public sealed class MultiSourceMapSessionTests
             .Select(NormalizePointEvent)
             .ToArray();
 
+    private static PresentationFrameBundle CaptureCompletedPresentationBundle(
+        LabelPathDiagnosticCollector collector,
+        long previousSnapshotSequence,
+        HostingFrameId hostingFrame)
+    {
+        var export = collector.GetExport();
+        var bundle = Assert.Single(export.PresentationFrameBundles,
+            candidate => candidate.SnapshotSequence > previousSnapshotSequence);
+        Assert.Equal(hostingFrame, bundle.HostingFrame);
+        Assert.NotEqual(LabelPresentationTerminalReason.None, bundle.PresentationSnapshot.TerminalReason);
+        return bundle;
+    }
+
+    private static long LastPresentationSnapshotSequence(LabelPathDiagnosticCollector collector)
+    {
+        var bundles = collector.GetExport().PresentationFrameBundles;
+        return bundles.Count == 0
+            ? 0
+            : bundles.Max(static bundle => bundle.SnapshotSequence);
+    }
+
     private static string NormalizePointEvent(LabelPathDiagnosticEvent item)
     {
         static string Label(LabelTraceId? trace) => trace is not { } value
@@ -2197,6 +3515,22 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    private static async Task<ulong> CaptureLinePromotionDigestAsync(Guid bindingId)
+    {
+        var context = GlobalLineContext(singleSource: true);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(bindingId, "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using var frame = await AcquireAsync(session, candidate =>
+            candidate.IsComplete
+            && session.CurrentLinePhaseTokenForTesting is not null
+            && session.RuntimeForTesting!.LineRepeatPhaseRegistry.CommitEpoch == 1);
+        return session.CurrentLinePhaseTokenForTesting!.PromotionInputDigest;
+    }
+
     private static CompositeLabelIdentity[] PointWinnerIdentities(MultiSourceMapFrame frame) =>
         frame.LabelPlanForTesting.Placements
             .SelectMany(static placement => placement.DiagnosticLabels)
@@ -2216,6 +3550,47 @@ public sealed class MultiSourceMapSessionTests
                 {"id":"a-label","type":"symbol","source":"a","source-layer":"land","layout":{"text-field":"A","text-font":["Test"],"text-size":24}},
                 {"id":"b-label","type":"symbol","source":"b","source-layer":"land","layout":{"text-field":"B","text-font":["Test"],"text-size":24}}]}
               """;
+        return StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("base"));
+    }
+
+    private static StyleDocumentContext GlobalLineContext(bool singleSource = false)
+    {
+        var json = singleSource
+            ? """
+              {"version":8,"glyphs":"opaque/{fontstack}/{range}.pbf","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
+                {"id":"a-line","type":"symbol","source":"a","source-layer":"land","layout":{"symbol-placement":"line","symbol-spacing":250,"text-field":"A","text-font":["Test"],"text-size":24}}]}
+              """
+            : """
+              {"version":8,"glyphs":"opaque/{fontstack}/{range}.pbf","sources":{"a":{"type":"vector","tiles":["x"]},"b":{"type":"vector","tiles":["x"]}},"layers":[
+                {"id":"a-line","type":"symbol","source":"a","source-layer":"land","layout":{"symbol-placement":"line","symbol-spacing":250,"text-field":"A","text-font":["Test"],"text-size":24}},
+                {"id":"b-line","type":"symbol","source":"b","source-layer":"land","layout":{"symbol-placement":"line","symbol-spacing":250,"text-field":"B","text-font":["Test"],"text-size":24}}]}
+              """;
+        return StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("base"));
+    }
+
+    private static StyleDocumentContext GlobalMixedLabelContext()
+    {
+        const string json = """
+            {"version":8,"glyphs":"opaque/{fontstack}/{range}.pbf","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"fill","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#336699"}},
+              {"id":"point","type":"symbol","source":"a","source-layer":"land","layout":{"symbol-placement":"point","text-field":"A","text-font":["Test"],"text-size":24}},
+              {"id":"line","type":"symbol","source":"a","source-layer":"land","layout":{"symbol-placement":"line","text-field":"B","text-font":["Test"],"text-size":24}}]}
+            """;
+        return StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("base"));
+    }
+
+    private static StyleDocumentContext GlobalEmptyLineContext()
+    {
+        const string json = """
+            {"version":8,"glyphs":"opaque/{fontstack}/{range}.pbf","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"line","type":"symbol","source":"a","source-layer":"land","layout":{"symbol-placement":"line","text-field":"","text-font":["Test"],"text-size":24}}]}
+            """;
         return StyleDocumentContext.Load(
             System.Text.Encoding.UTF8.GetBytes(json),
             new StyleBaseLocation("base"));
@@ -2249,6 +3624,52 @@ public sealed class MultiSourceMapSessionTests
         uint[] Pixels,
         string[] Events,
         LabelPresentationTerminalReason TerminalReason);
+
+    private sealed record LineParitySnapshot(
+        uint[] Pixels,
+        string[] Placements,
+        string[] Events,
+        LabelPresentationTerminalReason TerminalReason,
+        LinePhaseAttemptOutcome LineOutcome,
+        int DescriptorCount,
+        bool SequencesStrictlyIncrease,
+        int PinCount,
+        int ReleasedPinCount,
+        int FrameDisposeCount);
+
+    private sealed record LineReadmissionParitySnapshot(
+        long CurrentPromotionRevision,
+        int QueueCalls,
+        int InvalidationCount,
+        int RetainedCount,
+        bool Scheduled,
+        ulong ActiveTicket);
+
+    private sealed record LineProgressionParitySnapshot(
+        LinePhaseAttemptOutcome[] Outcomes,
+        int[] DescriptorCounts,
+        string[] ProvisionalPlacements,
+        string[] CommittedPlacements);
+
+    private sealed record CompleteEmptyLineParitySnapshot(
+        LinePhaseAttemptOutcome LineOutcome,
+        int DescriptorCount,
+        ulong CommitEpoch,
+        int ContentKeyCount,
+        int ActiveFrameKeyCount,
+        uint[] Pixels,
+        string[] Events,
+        LabelPresentationTerminalReason TerminalReason,
+        bool SequencesStrictlyIncrease,
+        int InvalidationCount,
+        int ReadmissionQueueCount,
+        int PinCount,
+        int ReleasedPinCount,
+        bool PlanDisposed,
+        int FrameDisposeCount,
+        bool TokenDrained,
+        bool CurrentTokenCleared,
+        int RetainedTokenCount);
 
     private sealed record PartialParitySnapshot(
         uint[] Pixels,
@@ -2287,6 +3708,23 @@ public sealed class MultiSourceMapSessionTests
             await Task.Delay(10);
         }
         throw new TimeoutException("A single-source frame was not produced.");
+    }
+
+    private static async Task<MapFrame> AcquireAsync(
+        MapSession session,
+        Func<MapFrame, bool> predicate)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (session.TryAcquireFrame() is { } frame)
+            {
+                if (predicate(frame)) return frame;
+                frame.Dispose();
+            }
+            await Task.Delay(10);
+        }
+        throw new TimeoutException("A matching single-source frame was not produced.");
     }
 
     private static async Task<MultiSourceMapFrame> AcquireAfterInvalidationAsync(MultiSourceMapSession session)
@@ -2474,9 +3912,55 @@ public sealed class MultiSourceMapSessionTests
                 MvtFeature(1, [MoveTo(1), ZigZag(256), ZigZag(256)]))));
     }
 
+    private sealed class LineGeometrySource(string id) : IMvtTileSource
+    {
+        public MvtTileSourceDescriptor Descriptor { get; } =
+            new(id, new TilePyramidSpec(0, 4, wrapX: true));
+        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) =>
+            ValueTask.FromResult<MvtFetchResult>(MvtFetchResult.FromData(tile, MvtTile(
+                "land", 512,
+                MvtFeature(2,
+                [
+                    MoveTo(1), ZigZag(10), ZigZag(256),
+                    LineTo(1), ZigZag(492), ZigZag(0),
+                ]))));
+    }
+
+    private sealed class PointLineGeometrySource(string id) : IMvtTileSource
+    {
+        public MvtTileSourceDescriptor Descriptor { get; } =
+            new(id, new TilePyramidSpec(0, 4, wrapX: true));
+        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) =>
+            ValueTask.FromResult<MvtFetchResult>(MvtFetchResult.FromData(tile, MvtTile(
+                "land", 512,
+                MvtFeature(2,
+                [
+                    MoveTo(1), ZigZag(10), ZigZag(256),
+                    LineTo(1), ZigZag(492), ZigZag(0),
+                ]),
+                MvtFeature(1, [MoveTo(1), ZigZag(256), ZigZag(256)]))));
+    }
+
     private sealed class BlockingMixedGeometrySource(string id) : IMvtTileSource
     {
         private readonly MixedGeometrySource _inner = new(id);
+        public MvtTileSourceDescriptor Descriptor => _inner.Descriptor;
+        internal TaskCompletionSource<bool> Started { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<bool> Release { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult(true);
+            await Release.Task.WaitAsync(cancellationToken);
+            return await _inner.FetchAsync(tile, cancellationToken);
+        }
+    }
+
+    private sealed class BlockingLineGeometrySource(string id) : IMvtTileSource
+    {
+        private readonly LineGeometrySource _inner = new(id);
         public MvtTileSourceDescriptor Descriptor => _inner.Descriptor;
         internal TaskCompletionSource<bool> Started { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);

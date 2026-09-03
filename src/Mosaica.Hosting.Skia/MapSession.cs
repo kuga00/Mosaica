@@ -61,6 +61,8 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
     private bool _linePhaseReadmissionScheduled;
     private Func<Action, bool>? _linePhaseReadmissionQueueForTesting;
     private Action? _beforeLinePhaseReadmissionForTesting;
+    private Action? _linePhaseReadmissionInvalidationQueuedForTesting;
+    private PointLabelCandidatePlannerTestHooks? _lineCandidateHooksForTesting;
     private long _preparedAcquireCountForTesting;
     private long _generation;
     private long _submissionRevision;
@@ -131,6 +133,11 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
     }
 
     internal int MonitorPumpCountForTesting => 1;
+
+    internal SymbolPreparationRuntime? RuntimeForTesting
+    {
+        get { lock (_gate) return _runtimeOwner?.Runtime; }
+    }
 
     internal int ActiveTargetCancellationCountForTesting
     {
@@ -212,6 +219,18 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
     {
         get { lock (_gate) return _beforeLinePhaseReadmissionForTesting; }
         set { lock (_gate) _beforeLinePhaseReadmissionForTesting = value; }
+    }
+
+    internal Action? LinePhaseReadmissionInvalidationQueuedForTesting
+    {
+        get { lock (_gate) return _linePhaseReadmissionInvalidationQueuedForTesting; }
+        set { lock (_gate) _linePhaseReadmissionInvalidationQueuedForTesting = value; }
+    }
+
+    internal PointLabelCandidatePlannerTestHooks? LineCandidateHooksForTesting
+    {
+        get { lock (_gate) return _lineCandidateHooksForTesting; }
+        set { lock (_gate) _lineCandidateHooksForTesting = value; }
     }
 
     internal void PromoteLinePhaseTokenForTesting(long presentationRevision)
@@ -709,6 +728,16 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                     linePhaseContext?.ReleaseUnconsumed();
                 }
 
+                if (capture.LinePhaseToken is { } completedLinePhaseToken
+                    && capture.HostingFrame is { } completedHostingFrame
+                    && labelPlan.LinePhaseAttempt == LinePhaseAttemptResult.NoDescriptors)
+                {
+                    CommitEmptyLinePhase(new EmptyLinePhaseCommit(
+                        capture.RuntimeOwner.Runtime,
+                        completedHostingFrame,
+                        completedLinePhaseToken.PromotionInputDigest));
+                }
+
             }
 
             MapFrame frame;
@@ -1127,7 +1156,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             admitted = TryAdmitLinePhaseTokenLocked();
         }
 
-        if (admitted) RaiseInvalidated(SubmissionRevision);
+        if (admitted) QueueLinePhaseReadmissionInvalidation();
     }
 
     private void RunLinePhaseReadmission(ulong ticket)
@@ -1147,7 +1176,24 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             admitted = TryAdmitLinePhaseTokenLocked();
         }
 
-        if (admitted) RaiseInvalidated(SubmissionRevision);
+        if (admitted) QueueLinePhaseReadmissionInvalidation();
+    }
+
+    private void QueueLinePhaseReadmissionInvalidation()
+    {
+        Action? observer;
+        long submissionRevision;
+        lock (_gate)
+        {
+            observer = _linePhaseReadmissionInvalidationQueuedForTesting;
+            submissionRevision = _submissionRevision;
+        }
+        try { observer?.Invoke(); }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            System.Diagnostics.Debug.WriteLine(exception);
+        }
+        RaiseInvalidated(submissionRevision);
     }
 
     private void SetMonitorCaptureLocked(MonitorCapture capture)
@@ -1500,7 +1546,8 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             _renderer,
             RaiseInvalidatedForOwner,
             _generation,
-            _runtimeFactory);
+            _runtimeFactory,
+            _lineCandidateHooksForTesting);
     }
 
     private void StopCoordinatorLocked()
@@ -1651,12 +1698,13 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             SkiaTileRenderer renderer,
             Action<RuntimeOwner> invalidate,
             long generation,
-            Func<StyleRuntimeBinding, Action, object>? runtimeFactory)
+            Func<StyleRuntimeBinding, Action, object>? runtimeFactory,
+            PointLabelCandidatePlannerTestHooks? candidateHooks)
         {
             Generation = generation;
             Runtime = CreateRuntime(binding, () => invalidate(this), runtimeFactory);
             Preparer = new SkiaSymbolTilePreparer(renderer, Runtime);
-            Pass = new SkiaLabelFramePass(Runtime, renderer);
+            Pass = new SkiaLabelFramePass(Runtime, renderer, candidateHooks);
             _ = Runtime.ExternalRetirementCompletion.ContinueWith(
                 static (_, state) => ((RuntimeOwner)state!).TryComplete(),
                 this,

@@ -14,12 +14,15 @@ internal sealed class SkiaLabelFramePass
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
         ResolvedLabelFramePlan<SkiaPreparedTile>, CompositePointFrameBuildAttempt> _attemptCounts = new();
     private readonly AsyncLocal<CompositePointFrameBuildAttempt?> _activeAttempt = new();
-    internal SkiaLabelFramePass(SymbolPreparationRuntime runtime, SkiaTileRenderer renderer)
+    internal SkiaLabelFramePass(
+        SymbolPreparationRuntime runtime,
+        SkiaTileRenderer renderer,
+        PointLabelCandidatePlannerTestHooks? candidateHooks = null)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         ArgumentNullException.ThrowIfNull(renderer);
         Planner = new PointTextLabelFramePlanner<SkiaPreparedTile>(
-            new PointLabelCandidatePlanner(runtime),
+            new PointLabelCandidatePlanner(runtime, candidateHooks),
             static tile => tile.PreparedSymbols,
             new LabelFramePlannerTestHooks
             {

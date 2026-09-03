@@ -22,6 +22,83 @@ internal enum FrameCapability
     RepeatedPerPartSubset = 5,
 }
 
+internal static class CompositeLabelIdentityContext
+{
+    private static readonly AsyncLocal<State?> Current = new();
+    internal static Action<PreparedLabelData>? LineInputObserverForTesting { get; set; }
+
+    internal static IDisposable Enter(IReadOnlyList<VisiblePreparedSymbolTile> visible)
+    {
+        var prior = Current.Value;
+        var identities = new Dictionary<Key, CompositeSourceIdentity>();
+        foreach (var item in visible)
+        {
+            if (item.CompositeSource is not { } source) continue;
+            foreach (var label in item.Prepared.Labels)
+            {
+                if (!item.PointOnly && label.Geometry.IsLine)
+                {
+                    LineInputObserverForTesting?.Invoke(label);
+                }
+                identities[new Key(label.Identity, item.Placement)] = source;
+            }
+        }
+
+        Current.Value = new State(identities);
+        return new Scope(prior);
+    }
+
+    internal static CompositeLabelIdentity? Resolve(
+        PreparedLabelIdentity prepared,
+        TilePlacement placement)
+    {
+        if (Current.Value is not { } state) return null;
+        var key = new Key(prepared, placement);
+        if (state.Active is { } active
+            && active.Placement == placement
+            && active.Prepared.Contains(prepared))
+        {
+            return new CompositeLabelIdentity(active.Source, prepared);
+        }
+        return state.Identities.TryGetValue(key, out var source)
+            ? new CompositeLabelIdentity(source, prepared)
+            : null;
+    }
+
+    internal static IDisposable EnterItem(VisiblePreparedSymbolTile item)
+    {
+        var prior = Current.Value;
+        if (prior is null || item.CompositeSource is not { } source) return new Scope(prior);
+        Current.Value = prior with
+        {
+            Active = new ActiveIdentity(
+                item.Prepared.Labels.Select(static label => label.Identity).ToHashSet(),
+                item.Placement,
+                source),
+        };
+        return new Scope(prior);
+    }
+
+    private sealed record State(
+        IReadOnlyDictionary<Key, CompositeSourceIdentity> Identities,
+        ActiveIdentity? Active = null);
+    private readonly record struct ActiveIdentity(
+        IReadOnlySet<PreparedLabelIdentity> Prepared,
+        TilePlacement Placement,
+        CompositeSourceIdentity Source);
+    private readonly record struct Key(PreparedLabelIdentity Prepared, TilePlacement Placement);
+
+    private sealed class Scope(State? prior) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0) Current.Value = prior;
+        }
+    }
+}
+
 internal enum PointLabelOrderMode
 {
     Source = 0,
@@ -35,16 +112,22 @@ internal sealed class VisiblePreparedSymbolTile
     internal VisiblePreparedSymbolTile(
         PreparedSymbolTileData prepared,
         TilePlacement placement,
-        MapPresentationOrigin origin = MapPresentationOrigin.Target)
+        MapPresentationOrigin origin = MapPresentationOrigin.Target,
+        CompositeSourceIdentity? compositeSource = null,
+        bool pointOnly = false)
     {
         Prepared = prepared ?? throw new ArgumentNullException(nameof(prepared));
         Placement = placement;
         Origin = origin;
+        CompositeSource = compositeSource;
+        PointOnly = pointOnly;
     }
 
     internal PreparedSymbolTileData Prepared { get; }
     internal TilePlacement Placement { get; }
     internal MapPresentationOrigin Origin { get; }
+    internal CompositeSourceIdentity? CompositeSource { get; }
+    internal bool PointOnly { get; }
 }
 
 /// <summary>Immutable result of one point-label frame preparation.</summary>
@@ -687,6 +770,8 @@ internal sealed class PointLabelCandidatePlanner
             throw new ArgumentOutOfRangeException(nameof(maxRetryAttempts), maxRetryAttempts, "Attempts must be in [1, 32].");
         }
 
+        using var compositeIdentityScope = CompositeLabelIdentityContext.Enter(visible);
+
         var pairs = new HashSet<PreparedPlacementKey>();
         var distinctLive = new List<PreparedSymbolTileData>();
         var distinctSet = new HashSet<PreparedSymbolTileData>(ReferenceComparer<PreparedSymbolTileData>.Instance);
@@ -731,6 +816,7 @@ internal sealed class PointLabelCandidatePlanner
             ReferenceComparer<PreparedLabelData>.Instance);
         foreach (var item in visible)
         {
+            using var itemIdentityScope = CompositeLabelIdentityContext.EnterItem(item);
             if (item.Prepared.IsDisposed)
             {
                 ForgetCapacityDiagnostics(item.Prepared);
@@ -738,6 +824,7 @@ internal sealed class PointLabelCandidatePlanner
             }
             foreach (var label in item.Prepared.Labels)
             {
+                if (item.PointOnly && !label.Geometry.IsPoint) continue;
                 if (!label.Layer.IsVisibleAt(viewport.Camera.Zoom))
                 {
                     if (hostingFrame is { } excludedFrame)
@@ -747,7 +834,7 @@ internal sealed class PointLabelCandidatePlanner
                             excludedFrame,
                             LabelDiagnosticOutcome.Terminal,
                             LabelDiagnosticReason.ExpectedZoomExclusion,
-                            label: new LabelTraceId(
+                            label: LabelTraceId.Create(
                                 label.Identity,
                                 item.Placement,
                                 item.Origin,
@@ -858,7 +945,7 @@ internal sealed class PointLabelCandidatePlanner
                             label.Icon.IsDeferredCamera
                                 ? LabelDiagnosticReason.DeferredCameraIcon
                                 : LabelDiagnosticReason.None,
-                            label: new LabelTraceId(
+                            label: LabelTraceId.Create(
                                 label.Identity,
                                 item.Placement,
                                 item.Origin,
@@ -905,6 +992,7 @@ internal sealed class PointLabelCandidatePlanner
 
         foreach (var item in visible)
         {
+            using var itemIdentityScope = CompositeLabelIdentityContext.EnterItem(item);
             if (item.Prepared.IsDisposed)
             {
                 ForgetCapacityDiagnostics(item.Prepared);
@@ -920,6 +1008,7 @@ internal sealed class PointLabelCandidatePlanner
 
             foreach (var deferred in item.Prepared.DeferredSymbols)
             {
+                if (item.PointOnly) continue;
                 if (deferred.Layer.IsVisibleAt(viewport.Camera.Zoom))
                 {
                     var placement = EvaluatePlacement(deferred.Layer, viewport.Camera.Zoom);
@@ -950,6 +1039,7 @@ internal sealed class PointLabelCandidatePlanner
                     ForgetCapacityDiagnostics(item.Prepared);
                     break;
                 }
+                if (item.PointOnly && !label.Geometry.IsPoint) continue;
                 if (!label.Layer.IsVisibleAt(viewport.Camera.Zoom)) continue;
 
                 _testHooks?.BeforeCandidateCommit?.Invoke(label);
@@ -1025,6 +1115,7 @@ internal sealed class PointLabelCandidatePlanner
                     item.Origin,
                     hostingFrame,
                     presentationLease);
+                candidate = AttachCompositeIdentity(candidate, item.CompositeSource, label.Identity);
                 if (candidate is not null && hostingFrame is { } candidateFrame)
                 {
                     if (candidate.Text is not null)
@@ -1036,7 +1127,7 @@ internal sealed class PointLabelCandidatePlanner
                             LabelDiagnosticReason.CandidateBuilt,
                             count: 1,
                             groupId: candidate.Text.Candidate.GroupId,
-                            label: new LabelTraceId(
+                            label: LabelTraceId.Create(
                                 label.Identity,
                                 item.Placement,
                                 item.Origin,
@@ -1053,7 +1144,7 @@ internal sealed class PointLabelCandidatePlanner
                             LabelDiagnosticReason.CandidateBuilt,
                             count: 1,
                             groupId: candidate.Icon.Candidate.GroupId,
-                            label: new LabelTraceId(
+                            label: LabelTraceId.Create(
                                 label.Identity,
                                 item.Placement,
                                 item.Origin,
@@ -1409,7 +1500,7 @@ internal sealed class PointLabelCandidatePlanner
                     missingFrame,
                     LabelDiagnosticOutcome.Terminal,
                     LabelDiagnosticReason.MissingGlyph,
-                    label: new LabelTraceId(label.Identity, placement, origin, LabelRole.Text),
+                    label: LabelTraceId.Create(label.Identity, placement, origin, LabelRole.Text),
                     detail: "line repeat text glyph is not ready",
                     assetRequest: FormatGlyphRequest(text!, codePoint),
                     missingCodePoint: codePoint);
@@ -2002,7 +2093,7 @@ internal sealed class PointLabelCandidatePlanner
             LabelDiagnosticReason.CandidateBuilt,
             count: 1,
             groupId: candidate.GroupId,
-            label: new LabelTraceId(label.Identity, placement, origin, candidate.Role),
+            label: LabelTraceId.Create(label.Identity, placement, origin, candidate.Role),
             detail: $"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal};role=text;repeat={candidate.StableGroupOrderKey.LabelInstanceOrdinal}");
     }
 
@@ -2109,7 +2200,7 @@ internal sealed class PointLabelCandidatePlanner
             presentationLease,
             LabelDiagnosticOutcome.Reached,
             LabelDiagnosticReason.LineRepeatCapacityExcluded,
-            label: new LabelTraceId(batch.Label.Identity, batch.Placement, batch.Origin, LabelRole.Text),
+            label: LabelTraceId.Create(batch.Label.Identity, batch.Placement, batch.Origin, LabelRole.Text),
             detail: detail);
     }
 
@@ -2157,7 +2248,7 @@ internal sealed class PointLabelCandidatePlanner
             hostingFrame,
             LabelDiagnosticOutcome.Terminal,
             reason,
-            label: new LabelTraceId(label.Identity, placement, origin, LabelRole.Text),
+            label: LabelTraceId.Create(label.Identity, placement, origin, LabelRole.Text),
             detail: detail);
     }
 
@@ -3067,7 +3158,7 @@ internal sealed class PointLabelCandidatePlanner
             LabelDiagnosticOutcome.Terminal,
             LabelDiagnosticReason.TextWorkingSetCapacityExcluded,
             count: label.Text?.GlyphRequests.Count ?? 0,
-            label: new LabelTraceId(
+            label: LabelTraceId.Create(
                 label.Identity,
                 placement,
                 origin,
@@ -3095,6 +3186,47 @@ internal sealed class PointLabelCandidatePlanner
         }
     }
 
+    private static CandidatePair? AttachCompositeIdentity(
+        CandidatePair? pair,
+        CompositeSourceIdentity? source,
+        PreparedLabelIdentity prepared)
+    {
+        if (pair is null || source is not { } compositeSource) return pair;
+        var identity = new CompositeLabelIdentity(compositeSource, prepared);
+        PointTextCandidate? text = null;
+        if (pair.Text is { } sourceText)
+        {
+            var frameCandidate = sourceText.FrameCandidate with
+            {
+                CompositeIdentity = identity,
+                StableGroupOrderKey = sourceText.FrameCandidate.StableGroupOrderKey with
+                {
+                    BindingId = compositeSource.BindingId,
+                },
+            };
+            text = new PointTextCandidate(
+                frameCandidate,
+                sourceText.Layout,
+                sourceText.IconLayout,
+                sourceText.Origin);
+        }
+
+        PointIconCandidate? icon = null;
+        if (pair.Icon is { } sourceIcon)
+        {
+            var frameCandidate = sourceIcon.FrameCandidate with
+            {
+                CompositeIdentity = identity,
+                StableGroupOrderKey = sourceIcon.FrameCandidate.StableGroupOrderKey with
+                {
+                    BindingId = compositeSource.BindingId,
+                },
+            };
+            icon = new PointIconCandidate(frameCandidate, sourceIcon.Layout, sourceIcon.Origin);
+        }
+        return new CandidatePair(text, icon);
+    }
+
     private CandidatePair? BuildCandidate(
         PreparedSymbolTileData prepared,
         PreparedLabelData label,
@@ -3120,7 +3252,7 @@ internal sealed class PointLabelCandidatePlanner
                     styleFrame,
                     LabelDiagnosticOutcome.Terminal,
                     LabelDiagnosticReason.EvaluationFailure,
-                    label: new LabelTraceId(
+                    label: LabelTraceId.Create(
                         label.Identity,
                         placement,
                         origin,
@@ -3145,7 +3277,7 @@ internal sealed class PointLabelCandidatePlanner
                     label.Geometry.IsLine
                         ? LabelDiagnosticReason.LinePlacementMismatch
                         : LabelDiagnosticReason.DeferredPlacement,
-                    label: new LabelTraceId(
+                    label: LabelTraceId.Create(
                         label.Identity,
                         placement,
                         origin,
@@ -3323,7 +3455,7 @@ internal sealed class PointLabelCandidatePlanner
                     layoutFrame,
                     LabelDiagnosticOutcome.Terminal,
                     LabelDiagnosticReason.MissingGlyph,
-                    label: new LabelTraceId(
+                    label: LabelTraceId.Create(
                         label.Identity,
                         placement,
                         origin,
@@ -3342,7 +3474,7 @@ internal sealed class PointLabelCandidatePlanner
                     layoutFrame,
                     LabelDiagnosticOutcome.Terminal,
                     LabelDiagnosticReason.MissingIcon,
-                    label: new LabelTraceId(
+                    label: LabelTraceId.Create(
                         label.Identity,
                         placement,
                         origin,

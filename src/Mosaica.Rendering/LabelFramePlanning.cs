@@ -60,6 +60,26 @@ internal readonly record struct CompositePreparedTileKey(
     CompositeSourceIdentity Source,
     PreparedTileKey Prepared);
 
+internal readonly record struct CompositeLabelIdentity
+{
+    internal CompositeLabelIdentity(
+        CompositeSourceIdentity source,
+        PreparedLabelIdentity prepared)
+    {
+        if (!string.Equals(source.SourceId, prepared.SourceId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "Composite and prepared source ids must match ordinally.",
+                nameof(prepared));
+        }
+        Source = source;
+        Prepared = prepared;
+    }
+
+    internal CompositeSourceIdentity Source { get; }
+    internal PreparedLabelIdentity Prepared { get; }
+}
+
 internal readonly record struct SourceLayerFrameItem<TPrepared>(
     CompositePreparedTileKey Key,
     int DocumentLayerIndex,
@@ -121,14 +141,28 @@ public readonly record struct LabelFrameItem<TPrepared>
         TilePlacement Placement,
         PreparedTileLease<TPrepared> Lease,
         MapPresentationOrigin origin)
+        : this(Placement, Lease, origin, null, pointOnly: false)
+    {
+    }
+
+    internal LabelFrameItem(
+        TilePlacement Placement,
+        PreparedTileLease<TPrepared> Lease,
+        MapPresentationOrigin origin,
+        CompositeSourceIdentity? compositeSource,
+        bool pointOnly)
         : this(Placement, Lease)
     {
         Origin = origin;
+        CompositeSource = compositeSource;
+        PointOnly = pointOnly;
     }
 
     public TilePlacement Placement { get; }
     public PreparedTileLease<TPrepared> Lease { get; }
     internal MapPresentationOrigin Origin { get; }
+    internal CompositeSourceIdentity? CompositeSource { get; }
+    internal bool PointOnly { get; }
 
     public void Deconstruct(
         out TilePlacement Placement,
@@ -336,6 +370,7 @@ public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
     private readonly LeaseDrawPin<TPrepared>[] _pins;
     private readonly IDisposable? _additionalLifetime;
     private int _disposed;
+    private int _releasedPinsForTesting;
 
     internal ResolvedLabelFramePlan(
         IReadOnlyList<LabelPlacementResult> placements,
@@ -363,6 +398,8 @@ public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
     public IReadOnlyList<LabelPlacementResult> Placements { get; }
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+    internal int PinCountForTesting => _pins.Length;
+    internal int ReleasedPinCountForTesting => Volatile.Read(ref _releasedPinsForTesting);
 
     public void Dispose()
     {
@@ -387,6 +424,7 @@ public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
             try
             {
                 _pins[index].Dispose();
+                Interlocked.Increment(ref _releasedPinsForTesting);
             }
             catch (Exception exception) when (!IsProcessFatal(exception))
             {
@@ -602,7 +640,12 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 cancellationToken.ThrowIfCancellationRequested();
                 if (preparedByLease[item.Lease] is { } prepared)
                 {
-                    visible.Add(new VisiblePreparedSymbolTile(prepared, item.Placement, item.Origin));
+                    visible.Add(new VisiblePreparedSymbolTile(
+                        prepared,
+                        item.Placement,
+                        item.Origin,
+                        item.CompositeSource,
+                        item.PointOnly));
                 }
             }
 
@@ -654,7 +697,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                         candidate.Layout.LabelIdentity,
                         candidate.Layout.Placement,
                         candidate.Origin,
-                        LabelRole.Text);
+                        LabelRole.Text,
+                        candidate.FrameCandidate.CompositeIdentity);
                 }
 
                 foreach (var candidate in iconCandidates)
@@ -663,7 +707,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                         candidate.Layout.LabelIdentity,
                         candidate.Layout.Placement,
                         candidate.Origin,
-                        LabelRole.Icon);
+                        LabelRole.Icon,
+                        candidate.FrameCandidate.CompositeIdentity);
                 }
             }
 

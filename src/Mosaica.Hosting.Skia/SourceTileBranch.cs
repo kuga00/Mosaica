@@ -78,7 +78,9 @@ internal sealed class SourceTileBranch : IAsyncDisposable
                 if (!acquired.Outcome.IsTerminal) complete = false;
                 if (!acquired.IsReady || acquired.Lease is null) continue;
                 using var pin = acquired.Lease.AcquireDrawPin();
-                if (pin.Raw.TypedDrawables.Count == 0)
+                var hasLabels = pin.Raw.PreparedSymbols is { } symbols
+                    && (symbols.Labels.Count != 0 || symbols.DeferredSymbols.Count != 0);
+                if (pin.Raw.TypedDrawables.Count == 0 && !hasLabels)
                 {
                     using var category = PreparedTileLease<SkiaPreparedTile>.BeginReleaseCategoryForTesting(
                         PreparedTileLeaseReleaseCategory.CaptureNoDrawable);

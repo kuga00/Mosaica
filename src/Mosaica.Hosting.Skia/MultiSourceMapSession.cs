@@ -3,6 +3,7 @@ using Mosaica.Core.Sources;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using Mosaica.Style;
+using System.Runtime.ExceptionServices;
 
 namespace Mosaica.Hosting.Skia;
 
@@ -41,7 +42,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private Action? _beforeStaleLeaseCleanupForTesting;
     private Action? _beforeInvalidationDeliveryAdmissionForTesting;
     private Action? _afterInvalidationDeliveryAdmissionForTesting;
+    private Action? _beforeCompositePointPlanForTesting;
+    private Action<ResolvedLabelFramePlan<SkiaPreparedTile>>? _afterCompositePointPlanForTesting;
+    private Action<string>? _preFrameCleanupObserverForTesting;
     private int _lastCapturedLeaseCountForTesting;
+    private CompositePointFrameBuildAttempt? _lastFrameBuildAttemptForTesting;
+    private Action<FrameBuildPermit>? _frameBuildPermitCaptureForTesting;
 
     internal MultiSourceMapSession(
         ViewportSnapshot viewport,
@@ -84,6 +90,13 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         set { lock (_gate) _beforeFinalAdmissionForTesting = value; }
     }
     internal int LastCapturedLeaseCountForTesting => Volatile.Read(ref _lastCapturedLeaseCountForTesting);
+    internal CompositePointFrameBuildAttempt? LastFrameBuildAttemptForTesting =>
+        Volatile.Read(ref _lastFrameBuildAttemptForTesting);
+    internal Action<FrameBuildPermit>? FrameBuildPermitCaptureForTesting
+    {
+        get { lock (_gate) return _frameBuildPermitCaptureForTesting; }
+        set { lock (_gate) _frameBuildPermitCaptureForTesting = value; }
+    }
     internal bool IsGateEnteredForTesting => Monitor.IsEntered(_gate);
     internal Action? BeforeStaleLeaseCleanupForTesting
     {
@@ -101,6 +114,21 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         set { lock (_gate) _afterInvalidationDeliveryAdmissionForTesting = value; }
     }
     internal void QueueInvalidationForTesting(long generation) => QueueInvalidation(generation);
+    internal Action<ResolvedLabelFramePlan<SkiaPreparedTile>>? AfterCompositePointPlanForTesting
+    {
+        get { lock (_gate) return _afterCompositePointPlanForTesting; }
+        set { lock (_gate) _afterCompositePointPlanForTesting = value; }
+    }
+    internal Action? BeforeCompositePointPlanForTesting
+    {
+        get { lock (_gate) return _beforeCompositePointPlanForTesting; }
+        set { lock (_gate) _beforeCompositePointPlanForTesting = value; }
+    }
+    internal Action<string>? PreFrameCleanupObserverForTesting
+    {
+        get { lock (_gate) return _preFrameCleanupObserverForTesting; }
+        set { lock (_gate) _preFrameCleanupObserverForTesting = value; }
+    }
 
     internal void SetContent(
         CompiledStyle style,
@@ -249,6 +277,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         long revision;
         long sequence;
         SymbolPreparationRuntime runtime;
+        SkiaLabelFramePass labelPass;
         StyleRuntimeBinding runtimeBinding;
         MultiSourceBranchSnapshot[] bindingSnapshots;
         lock (_gate)
@@ -262,6 +291,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             revision = _submissionRevision;
             sequence = _invalidationSequence;
             runtime = _runtime;
+            labelPass = _labelPass!;
             runtimeBinding = _runtimeBinding!;
             bindingSnapshots = _bindings;
             if (sequence <= _lastIssuedSequence) return null;
@@ -271,6 +301,14 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
 
         var captures = new List<(SourceTileBranch Branch, SourceTileBranch.BranchCapture Capture)>();
         var leases = new List<PreparedTileLease<SkiaPreparedTile>>();
+        var rollback = new PreFrameRollback(leases, () => PreFrameCleanupObserverForTesting);
+        var attempt = new CompositePointFrameBuildAttempt();
+        Interlocked.Increment(ref attempt.PermitAcquires);
+        Volatile.Write(ref _lastFrameBuildAttemptForTesting, attempt);
+        try { FrameBuildPermitCaptureForTesting?.Invoke(permit); }
+        catch { }
+        MultiSourceMapFrame? frame = null;
+        var frameConstructionStarted = false;
         try
         {
             foreach (var branch in branches)
@@ -295,7 +333,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 && assetReadiness.IsResolved;
             if (!complete && captures.All(static item => !item.Capture.HasDrawable))
             {
-                DisposeReverse(leases);
+                rollback.ThrowIfFailed(rollback.Rollback(null, LabelPresentationTerminalReason.FrameBuildAborted));
                 return null;
             }
 
@@ -328,12 +366,45 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 .ThenBy(static item => item.Key.Source.SourceId, StringComparer.Ordinal)
                 .ToArray();
 
+            var hostingFrame = HostingFrameId.Create(generation, revision, sequence, viewport);
+            var presentationScope = runtime.LabelPathCollector?.BeginPresentation(hostingFrame);
+            rollback.PresentationCapability = presentationScope is null
+                ? null
+                : new LabelPathPresentationTerminalCapability(
+                    presentationScope,
+                    runtime.LabelPathCollector);
+            var presentationLease = presentationScope?.Lease;
+            var labelItems = captures
+                .SelectMany(static pair => pair.Capture.Items.Select(item => new LabelFrameItem<SkiaPreparedTile>(
+                    item.Placement,
+                    item.Lease,
+                    MapPresentationOrigin.Target,
+                    pair.Branch.Binding.Identity,
+                    pointOnly: true)))
+                .OrderBy(static item => item.Placement.Tile.Z)
+                .ThenBy(static item => item.Placement.Tile.Y)
+                .ThenBy(static item => item.Placement.UnwrappedX)
+                .ThenBy(static item => item.CompositeSource!.Value.SourceId, StringComparer.Ordinal)
+                .ThenBy(static item => item.CompositeSource!.Value.BindingId)
+                .ToArray();
+            BeforeCompositePointPlanForTesting?.Invoke();
+            rollback.LabelPlan = labelPass.PrepareCompositePointFrame(
+                attempt,
+                labelItems,
+                viewport,
+                presentationLease,
+                hostingFrame,
+                permit,
+                CancellationToken.None);
+            AfterCompositePointPlanForTesting?.Invoke(rollback.LabelPlan);
+
             BeforeFinalAdmissionForTesting?.Invoke();
             var stale = false;
             lock (_gate)
             {
                 if (_disposed || !_running || generation != _generation || revision != _submissionRevision
                     || !ReferenceEquals(branches, _branches) || !ReferenceEquals(runtime, _runtime)
+                    || !ReferenceEquals(labelPass, _labelPass)
                     || !ReferenceEquals(style, _style) || !ReferenceEquals(runtimeBinding, _runtimeBinding)
                     || !ReferenceEquals(bindingSnapshots, _bindings)
                     || branches.Any(branch => !bindingSnapshots.Contains(branch.Binding))
@@ -348,31 +419,56 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             }
             if (stale)
             {
-                BeforeStaleLeaseCleanupForTesting?.Invoke();
-                using var category = PreparedTileLease<SkiaPreparedTile>.BeginReleaseCategoryForTesting(
-                    PreparedTileLeaseReleaseCategory.StaleCaptureCleanup);
-                DisposeReverse(leases);
+                rollback.ThrowIfFailed(rollback.Rollback(
+                    null,
+                    LabelPresentationTerminalReason.FrameBuildAborted,
+                    PreparedTileLeaseReleaseCategory.StaleCaptureCleanup,
+                    BeforeStaleLeaseCleanupForTesting));
                 return null;
             }
 
-            return new MultiSourceMapFrame(
-                generation,
-                revision,
-                sequence,
-                complete,
-                viewport,
-                _renderer,
-                canonical,
-                leases);
+            frameConstructionStarted = true;
+            frame = new MultiSourceMapFrame(
+                    generation,
+                    revision,
+                    sequence,
+                    complete,
+                    viewport,
+                    _renderer,
+                    canonical,
+                    leases,
+                    rollback.LabelPlan!,
+                    hostingFrame,
+                    runtime.LabelPathCollector,
+                    presentationLease,
+                    attempt);
+            rollback.TransferPlanAndLeases();
+
+            if (rollback.PresentationCapability is not null)
+            {
+                frame.AdoptPresentationLifetime(rollback.PresentationCapability);
+                rollback.TransferPresentation();
+            }
+            return frame;
         }
-        catch
+        catch (Exception exception)
         {
-            DisposeReverse(leases);
+            var primary = ExceptionDispatchInfo.Capture(exception);
+            var failure = rollback.Rollback(primary, frame is null && frameConstructionStarted
+                ? LabelPresentationTerminalReason.ConstructorFailure
+                : LabelPresentationTerminalReason.FrameBuildAborted);
+            if (frame is not null)
+            {
+                try { frame.Dispose(); }
+                catch (Exception cleanupException) { failure ??= ExceptionDispatchInfo.Capture(cleanupException); }
+            }
+            (failure ?? primary).Throw();
             throw;
         }
         finally
         {
-            permit.Dispose();
+            try { permit.Dispose(); }
+            finally { Interlocked.Increment(ref attempt.PermitReleases); }
         }
     }
 
@@ -585,9 +681,66 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         if (_disposed) throw new ObjectDisposedException(nameof(MultiSourceMapSession));
     }
 
-    private static void DisposeReverse(IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> leases)
+    private sealed class PreFrameRollback(
+        IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> leases,
+        Func<Action<string>?> observer)
     {
-        for (var index = leases.Count - 1; index >= 0; index--) leases[index].Dispose();
+        private int _rolledBack;
+        private bool _planAndLeasesTransferred;
+        internal ResolvedLabelFramePlan<SkiaPreparedTile>? LabelPlan { get; set; }
+        internal LabelPathPresentationTerminalCapability? PresentationCapability { get; set; }
+
+        internal void TransferPlanAndLeases()
+        {
+            _planAndLeasesTransferred = true;
+            LabelPlan = null;
+        }
+
+        internal void TransferPresentation() => PresentationCapability = null;
+
+        internal ExceptionDispatchInfo? Rollback(
+            ExceptionDispatchInfo? primary,
+            LabelPresentationTerminalReason terminal,
+            PreparedTileLeaseReleaseCategory category = PreparedTileLeaseReleaseCategory.CaptureFailureCleanup,
+            Action? beforeLeases = null)
+        {
+            if (Interlocked.Exchange(ref _rolledBack, 1) != 0) return primary;
+            var first = primary;
+            void Continue(string stage, Action action)
+            {
+                try { observer()?.Invoke(stage); }
+                catch (Exception exception) { first ??= ExceptionDispatchInfo.Capture(exception); }
+                try { action(); }
+                catch (Exception exception) { first ??= ExceptionDispatchInfo.Capture(exception); }
+            }
+
+            if (!_planAndLeasesTransferred && LabelPlan is { } plan)
+            {
+                Continue("DisposeLabelPlan", plan.Dispose);
+                LabelPlan = null;
+            }
+            if (PresentationCapability is { } capability)
+            {
+                Continue("AbortPresentation", () => capability.Abort(terminal));
+                PresentationCapability = null;
+            }
+            if (!_planAndLeasesTransferred)
+            {
+                Continue("BeforeTileLeases", () => beforeLeases?.Invoke());
+                IDisposable? categoryScope = null;
+                Continue("BeginTileLeaseCategory", () =>
+                    categoryScope = PreparedTileLease<SkiaPreparedTile>.BeginReleaseCategoryForTesting(category));
+                for (var index = leases.Count - 1; index >= 0; index--)
+                {
+                    var lease = leases[index];
+                    Continue("DisposeTileLease", lease.Dispose);
+                }
+                if (categoryScope is not null) Continue("EndTileLeaseCategory", categoryScope.Dispose);
+            }
+            return first;
+        }
+
+        internal void ThrowIfFailed(ExceptionDispatchInfo? failure) => failure?.Throw();
     }
 }
 

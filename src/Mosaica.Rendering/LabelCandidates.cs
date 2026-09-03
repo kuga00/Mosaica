@@ -25,7 +25,8 @@ internal readonly record struct StableGroupOrderKey(
     StableSourceLayerIdentity SourceLayerIdentity,
     TilePlacement TilePlacement,
     long FeatureStableOrdinal,
-    int LabelInstanceOrdinal) : IComparable<StableGroupOrderKey>
+    int LabelInstanceOrdinal,
+    Guid BindingId = default) : IComparable<StableGroupOrderKey>
 {
     internal StableGroupOrderKey(
         string sourceId,
@@ -37,7 +38,8 @@ internal readonly record struct StableGroupOrderKey(
             new StableSourceLayerIdentity(sourceId, styleLayerId),
             tilePlacement,
             featureStableOrdinal,
-            labelInstanceOrdinal)
+            labelInstanceOrdinal,
+            Guid.Empty)
     {
     }
 
@@ -74,9 +76,10 @@ internal readonly record struct StableGroupOrderKey(
         }
 
         result = FeatureStableOrdinal.CompareTo(other.FeatureStableOrdinal);
-        return result != 0
-            ? result
-            : LabelInstanceOrdinal.CompareTo(other.LabelInstanceOrdinal);
+        if (result != 0) return result;
+
+        result = LabelInstanceOrdinal.CompareTo(other.LabelInstanceOrdinal);
+        return result != 0 ? result : BindingId.CompareTo(other.BindingId);
     }
 }
 
@@ -142,7 +145,8 @@ internal readonly record struct FrameLabelCandidate(
     bool AllowOverlap = false,
     bool IgnorePlacement = false,
     LineRepeatDisplayIdentity? LineRepeatDisplayIdentity = null,
-    CollisionFootprint? CollisionFootprint = null);
+    CollisionFootprint? CollisionFootprint = null,
+    CompositeLabelIdentity? CompositeIdentity = null);
 
 internal readonly record struct ResolvedLabelPlacement(
     FrameLabelCandidate Candidate,

@@ -233,7 +233,21 @@ internal readonly record struct LabelTraceId(
     PreparedLabelIdentity Prepared,
     TilePlacement Placement,
     MapPresentationOrigin PresentationOrigin,
-    LabelRole Role);
+    LabelRole Role,
+    CompositeLabelIdentity? CompositeIdentity = null)
+{
+    internal static LabelTraceId Create(
+        PreparedLabelIdentity prepared,
+        TilePlacement placement,
+        MapPresentationOrigin presentationOrigin,
+        LabelRole role) =>
+        new(
+            prepared,
+            placement,
+            presentationOrigin,
+            role,
+            CompositeLabelIdentityContext.Resolve(prepared, placement));
+}
 
 /// <summary>Identity of a real MapSession frame, captured under its gate.</summary>
 internal readonly record struct HostingFrameId(
@@ -1108,8 +1122,12 @@ internal static class LabelPathDivergenceComparer
                 $"{Escape(IdentityCanonical(feature.Layer))}/{feature.FeatureStableOrdinal}",
             PreparedLabelId prepared =>
                 $"{Escape(IdentityCanonical(prepared.Feature))}/{prepared.LabelInstanceOrdinal}",
+            CompositeSourceIdentity source =>
+                $"{source.BindingId:D}/{Escape(source.SourceId)}",
+            CompositeLabelIdentity composite =>
+                $"{Escape(IdentityCanonical(composite.Source))}/{Escape(IdentityCanonical(composite.Prepared))}",
             LabelTraceId label =>
-                $"{Escape(IdentityCanonical(label.Prepared))}/{label.Placement.Tile.Z}/{label.Placement.Tile.X}/{label.Placement.Tile.Y}/{label.Placement.Wrap}/{(int)label.PresentationOrigin}/{(int)label.Role}",
+                $"{Escape(IdentityCanonical(label.CompositeIdentity))}/{Escape(IdentityCanonical(label.Prepared))}/{label.Placement.Tile.Z}/{label.Placement.Tile.X}/{label.Placement.Tile.Y}/{label.Placement.Wrap}/{(int)label.PresentationOrigin}/{(int)label.Role}",
             UiInvalidationTraceId invalidation =>
                 $"{invalidation.ControllerInstanceId}/{invalidation.ApplyEpoch}/{invalidation.ReadyNotificationSequence}/{invalidation.NotificationEpoch}/{invalidation.HandleGeneration}/{invalidation.SessionGeneration}/{invalidation.SubmissionRevision}",
             UiRenderAttemptId attempt =>
@@ -1158,8 +1176,17 @@ internal static class LabelPathDivergenceComparer
                 nameof(PreparedLabelId),
                 IdentityKey(prepared.Feature),
                 prepared.LabelInstanceOrdinal.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            CompositeSourceIdentity source => ComposeKey(
+                nameof(CompositeSourceIdentity),
+                source.BindingId.ToString("D", System.Globalization.CultureInfo.InvariantCulture),
+                source.SourceId),
+            CompositeLabelIdentity composite => ComposeKey(
+                nameof(CompositeLabelIdentity),
+                IdentityKey(composite.Source),
+                IdentityKey(composite.Prepared)),
             LabelTraceId label => ComposeKey(
                 nameof(LabelTraceId),
+                IdentityKey(label.CompositeIdentity),
                 IdentityKey(label.Prepared),
                 label.Placement.Tile.Z.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 label.Placement.Tile.X.ToString(System.Globalization.CultureInfo.InvariantCulture),

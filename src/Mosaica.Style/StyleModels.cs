@@ -95,7 +95,10 @@ public sealed class StyleSourceDeclaration
         double minZoom,
         double maxZoom,
         GeoBounds bounds,
-        string? attribution)
+        string? attribution,
+        bool hasExplicitMinZoom,
+        bool hasExplicitMaxZoom,
+        bool hasExplicitBounds)
     {
         Id = id;
         Type = StyleSourceType.Vector;
@@ -104,6 +107,9 @@ public sealed class StyleSourceDeclaration
         MaxZoom = maxZoom;
         Bounds = bounds;
         Attribution = attribution;
+        HasExplicitMinZoom = hasExplicitMinZoom;
+        HasExplicitMaxZoom = hasExplicitMaxZoom;
+        HasExplicitBounds = hasExplicitBounds;
     }
 
     public string Id { get; }
@@ -113,6 +119,9 @@ public sealed class StyleSourceDeclaration
     public double MaxZoom { get; }
     public GeoBounds Bounds { get; }
     public string? Attribution { get; }
+    public bool HasExplicitMinZoom { get; }
+    public bool HasExplicitMaxZoom { get; }
+    public bool HasExplicitBounds { get; }
 }
 
 /// <summary>Constant fill paint in the validated minimal style subset.</summary>

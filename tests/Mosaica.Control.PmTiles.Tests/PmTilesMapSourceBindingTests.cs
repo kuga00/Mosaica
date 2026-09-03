@@ -116,7 +116,7 @@ public sealed class PmTilesMapSourceBindingTests
         Assert.DoesNotContain("<ProjectReference Include=\"..\\Mosaica.PmTiles", controlProject, StringComparison.Ordinal);
 
         Assert.Equal(
-            new[] { "Mosaica.Control.PmTiles", "Mosaica.Control.Tests" },
+            new[] { "Mosaica.Control.Http", "Mosaica.Control.PmTiles", "Mosaica.Control.Tests" },
             typeof(MapSourceBinding).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>()
                 .Select(value => value.AssemblyName).Order(StringComparer.Ordinal));
         Assert.Equal(

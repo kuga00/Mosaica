@@ -16,7 +16,13 @@ public sealed class DependencyBoundaryTests
             .ToArray();
 
         Assert.Equal(
-            [typeof(HttpStyleAssetResolver), typeof(HttpStyleAssetResolverOptions)],
+            [
+                typeof(HttpStyleAssetResolver),
+                typeof(HttpStyleAssetResolverOptions),
+                typeof(TileJsonDocument),
+                typeof(TileJsonLoader),
+                typeof(TileJsonLoaderOptions),
+            ],
             exported);
     }
 
@@ -189,6 +195,13 @@ public sealed class DependencyBoundaryTests
         foreach (var project in Directory.EnumerateFiles(productionRoot, "*.csproj", SearchOption.AllDirectories))
         {
             if (string.Equals(project, productionProject, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (project.EndsWith(
+                Path.Combine("Mosaica.Control.Http", "Mosaica.Control.Http.csproj"),
+                StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }

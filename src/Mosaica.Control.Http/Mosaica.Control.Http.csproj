@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Mosaica.Control\Mosaica.Control.csproj" />
+    <ProjectReference Include="..\Mosaica.Style.Http\Mosaica.Style.Http.csproj" />
+    <ProjectReference Include="..\Mosaica.Core.Http\Mosaica.Core.Http.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.Control.Http.Tests" />
+  </ItemGroup>
+</Project>

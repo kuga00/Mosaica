@@ -6,6 +6,20 @@ namespace Mosaica.Style.Tests;
 public class SourceAndFilterTests
 {
     [Theory]
+    [InlineData(",\"tiles\":[\"x\"],\"minzoom\":1.5", "sources.source.minzoom")]
+    [InlineData(",\"tiles\":[\"x\"],\"maxzoom\":21.25", "sources.source.maxzoom")]
+    [InlineData(",\"tiles\":[\"x\"],\"minzoom\":-1", "sources.source.minzoom")]
+    [InlineData(",\"tiles\":[\"x\"],\"maxzoom\":31", "sources.source.maxzoom")]
+    public void SourceZoom_MustBeAnExactSupportedInteger(string sourceFields, string path)
+    {
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithSourceFields(sourceFields));
+        Assert.Empty(style.Sources);
+        var diagnostic = Assert.Single(style.Diagnostics, item => item.JsonPath == path);
+        Assert.Equal(StyleErrorCode.InvalidValue, diagnostic.Code);
+        Assert.Equal(DiagnosticDisposition.SkipSource, diagnostic.Disposition);
+    }
+
+    [Theory]
     [InlineData(",\"tiles\":[\"x\"],\"minzoom\":1e400", StyleErrorCode.InvalidValue, "sources.source.minzoom")]
     [InlineData(",\"tiles\":[\"x\"],\"maxzoom\":1e400", StyleErrorCode.InvalidValue, "sources.source.maxzoom")]
     [InlineData(",\"tiles\":[\"x\"],\"minzoom\":5,\"maxzoom\":4", StyleErrorCode.InvalidValue, "sources.source")]

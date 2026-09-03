@@ -234,7 +234,7 @@ public sealed class PublicApiAllowlistTests
             [typeof(SourceReferenceDescriptor)] =
             ["P:SingleReference", "P:TileTemplates"],
             [typeof(StyleSourceDeclaration)] =
-            ["P:Attribution", "P:Bounds", "P:Id", "P:MaxZoom", "P:MinZoom", "P:Reference", "P:Type"],
+            ["P:Attribution", "P:Bounds", "P:HasExplicitBounds", "P:HasExplicitMaxZoom", "P:HasExplicitMinZoom", "P:Id", "P:MaxZoom", "P:MinZoom", "P:Reference", "P:Type"],
             [typeof(StyleSourceType)] = ["F:value__", "F:Vector"],
         };
 

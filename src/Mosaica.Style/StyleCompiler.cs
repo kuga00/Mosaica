@@ -192,8 +192,11 @@ public static class StyleCompiler
                     "A vector source must provide url, tiles, or both.");
             }
 
-            var minZoom = OptionalFiniteDouble(properties, "minzoom", path, 0.0);
-            var maxZoom = OptionalFiniteDouble(properties, "maxzoom", path, 22.0);
+            var hasExplicitMinZoom = properties.ContainsKey("minzoom");
+            var hasExplicitMaxZoom = properties.ContainsKey("maxzoom");
+            var hasExplicitBounds = properties.ContainsKey("bounds");
+            var minZoom = OptionalSourceZoom(properties, "minzoom", path, 0.0);
+            var maxZoom = OptionalSourceZoom(properties, "maxzoom", path, 22.0);
             if (minZoom > maxZoom)
             {
                 throw Error(StyleErrorCode.InvalidValue, path, "Source minzoom must not exceed maxzoom.");
@@ -229,7 +232,10 @@ public static class StyleCompiler
                 minZoom,
                 maxZoom,
                 bounds,
-                attribution);
+                attribution,
+                hasExplicitMinZoom,
+                hasExplicitMaxZoom,
+                hasExplicitBounds);
         }
         catch (StyleCompileException exception)
         {
@@ -2775,6 +2781,29 @@ public static class StyleCompiler
         properties.TryGetValue(name, out var element)
             ? ReadFiniteDouble(element, $"{path}.{name}")
             : fallback;
+
+    private static double OptionalSourceZoom(
+        IReadOnlyDictionary<string, JsonElement> properties,
+        string name,
+        string path,
+        double fallback)
+    {
+        if (!properties.TryGetValue(name, out var element))
+        {
+            return fallback;
+        }
+
+        var value = ReadFiniteDouble(element, $"{path}.{name}");
+        if (value < 0.0 || value > Mosaica.Core.TileId.MaxZoomLevel || value != Math.Truncate(value))
+        {
+            throw Error(
+                StyleErrorCode.InvalidValue,
+                $"{path}.{name}",
+                $"'{name}' must be an integer in [0, {Mosaica.Core.TileId.MaxZoomLevel}].");
+        }
+
+        return value;
+    }
 
     private static double ReadFiniteDouble(JsonElement element, string path)
     {

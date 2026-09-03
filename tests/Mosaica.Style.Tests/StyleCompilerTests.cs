@@ -58,20 +58,27 @@ public class StyleCompilerTests
         Assert.Equal(0, source.MinZoom);
         Assert.Equal(22, source.MaxZoom);
         Assert.Equal(new GeoBounds(-180, -85.051129, 180, 85.051129), source.Bounds);
+        Assert.False(source.HasExplicitMinZoom);
+        Assert.False(source.HasExplicitMaxZoom);
+        Assert.False(source.HasExplicitBounds);
     }
 
     [Fact]
-    public void Source_NonIntegerZoomAndBothLocations_AreRetained()
+    public void Source_ExplicitFlagsAreRetainedForValidatedMembers()
     {
         var json = StyleTestData.StyleWithSourceFields(
-            ",\"url\":\"map://source\",\"tiles\":[\"relative/{z}/{x}/{y}\"],\"minzoom\":3.5,\"maxzoom\":20.25");
+            ",\"url\":\"map://source\",\"tiles\":[\"relative/{z}/{x}/{y}\"],\"minzoom\":3,\"maxzoom\":20,\"bounds\":[-10,-20,30,40]");
 
         var source = StyleCompiler.Compile(json).Sources[0];
 
         Assert.Equal("map://source", source.Reference.SingleReference);
         Assert.Single(source.Reference.TileTemplates);
-        Assert.Equal(3.5, source.MinZoom);
-        Assert.Equal(20.25, source.MaxZoom);
+        Assert.Equal(3, source.MinZoom);
+        Assert.Equal(20, source.MaxZoom);
+        Assert.Equal(new GeoBounds(-10, -20, 30, 40), source.Bounds);
+        Assert.True(source.HasExplicitMinZoom);
+        Assert.True(source.HasExplicitMaxZoom);
+        Assert.True(source.HasExplicitBounds);
     }
 
     [Fact]

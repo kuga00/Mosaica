@@ -47,7 +47,8 @@ public sealed class MapSourceBinding
         string? attribution,
         string? attributionProfileId,
         bool isAttributionNotRequired,
-        IReadOnlyList<AttributionDeclarationInput> callerInputs)
+        IReadOnlyList<AttributionDeclarationInput> callerInputs,
+        AttributionResourceOriginKind originKind = AttributionResourceOriginKind.Archive)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(style);
@@ -66,7 +67,7 @@ public sealed class MapSourceBinding
             AttributionResourceKind.Data,
             styleSourceId,
             contentIdentity,
-            AttributionResourceOriginKind.Archive,
+            originKind,
             Guid.NewGuid());
         var contributions = new List<AttributionContribution>();
         if (declaration.Attribution is not null)
@@ -82,7 +83,7 @@ public sealed class MapSourceBinding
                 key,
                 AttributionInputKind.ContainerMetadata,
                 sequence++,
-                AttributionDeclaration.NotRequired("PMTiles metadata declared attribution not required.")));
+                AttributionDeclaration.NotRequired("Container metadata declared attribution not required.")));
         }
         else
         {

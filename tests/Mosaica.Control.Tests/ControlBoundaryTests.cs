@@ -121,7 +121,7 @@ public sealed class ControlBoundaryTests
         var friends = assembly.GetCustomAttributes<InternalsVisibleToAttribute>()
             .Select(attribute => attribute.AssemblyName)
             .Order(StringComparer.Ordinal);
-        Assert.Equal(new[] { "Mosaica.Control.PmTiles", "Mosaica.Control.Tests" }, friends);
+        Assert.Equal(new[] { "Mosaica.Control.Http", "Mosaica.Control.PmTiles", "Mosaica.Control.Tests" }, friends);
 
         var project = File.ReadAllText(Repo("src/Mosaica.Control/Mosaica.Control.csproj"));
         Assert.Contains("<IsPackable>false</IsPackable>", project, StringComparison.Ordinal);
@@ -138,8 +138,11 @@ public sealed class ControlBoundaryTests
             .Where(path => File.ReadAllText(path).Contains(
                 "<ProjectReference Include=\"..\\Mosaica.Control", StringComparison.Ordinal))
             .ToArray();
-        var bridge = Assert.Single(reverseReferences);
-        Assert.EndsWith("Mosaica.Control.PmTiles.csproj", bridge, StringComparison.Ordinal);
+        Assert.Equal(2, reverseReferences.Length);
+        Assert.Contains(reverseReferences, path =>
+            path.EndsWith("Mosaica.Control.Http.csproj", StringComparison.Ordinal));
+        Assert.Contains(reverseReferences, path =>
+            path.EndsWith("Mosaica.Control.PmTiles.csproj", StringComparison.Ordinal));
     }
 
     [Fact]

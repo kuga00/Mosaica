@@ -30,7 +30,9 @@ public sealed class D1PresentationAdapterTests
         Assert.Single(references, item => item.Name == "Mosaica.Control");
         Assert.DoesNotContain(typeof(MapModel).Assembly.GetReferencedAssemblies(), item =>
             item.Name is "Avalonia" or "Avalonia.Base" or "SkiaSharp");
-        Assert.Null(typeof(MapControl).GetMethod("CreatePresentationAdapter"));
+        Assert.Equal(
+            typeof(IMapPresentationAdapter),
+            typeof(MapControl).GetMethod(nameof(MapControl.CreatePresentationAdapter))!.ReturnType);
     }
 
     [Fact]
@@ -503,11 +505,16 @@ public sealed class D1PresentationAdapterTests
                 Assert.True(adapter.SessionGenerationForTesting > firstGeneration);
                 Assert.Equal(stoppedGeneration + 2, adapter.SessionGenerationForTesting);
 
-                var delivered = 0;
-                adapter.FrameInvalidated += (_, _) => delivered++;
-                adapter.DeliverInvalidationForTesting(firstGeneration, 0, 1);
+                const ulong injectedSequence = 4_294_967_000;
+                var deliveredInjectedEvent = 0;
+                adapter.FrameInvalidated += (_, args) =>
+                {
+                    if (args.Revision == model.Snapshot.Revision && args.Sequence == injectedSequence)
+                        deliveredInjectedEvent++;
+                };
+                adapter.DeliverInvalidationForTesting(firstGeneration, 0, (long)injectedSequence);
                 await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { });
-                Assert.Equal(0, delivered);
+                Assert.Equal(0, deliveredInjectedEvent);
             }
             finally
             {

@@ -4,6 +4,7 @@ using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Rendering;
 using Avalonia.VisualTree;
+using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
 using Mosaica.Rendering;
@@ -42,6 +43,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     static MapControl()
     {
         AffectsRender<MapControl>(CenterProperty, ZoomProperty, StyleProperty, SourceProperty);
+        AttributionDisplayModeProperty.Changed.AddClassHandler<MapControl>(
+            static (control, _) => control.OnAttributionDisplayModeChanged());
         CenterProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnCenterChanged(args));
         ZoomProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnZoomChanged(args));
         MinimumZoomProperty.Changed.AddClassHandler<MapControl>(
@@ -157,6 +160,19 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     public static readonly StyledProperty<IMvtTileSource?> SourceProperty =
         AvaloniaProperty.Register<MapControl, IMvtTileSource?>(
             nameof(Source), coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
+
+    public static readonly StyledProperty<AttributionDisplayMode> AttributionDisplayModeProperty =
+        AvaloniaProperty.Register<MapControl, AttributionDisplayMode>(
+            nameof(AttributionDisplayMode),
+            defaultValue: AttributionDisplayMode.Default,
+            coerce: static (_, value) => Enum.IsDefined(value)
+                ? value
+                : throw new ArgumentOutOfRangeException(nameof(value)));
+
+    public static readonly DirectProperty<MapControl, AttributionSnapshot?> CurrentAttributionProperty =
+        AvaloniaProperty.RegisterDirect<MapControl, AttributionSnapshot?>(
+            nameof(CurrentAttribution),
+            static control => control.CurrentAttribution);
 
     /// <summary>Enables the opt-in tile visibility diagnostic capture and poll.</summary>
     public static readonly StyledProperty<bool> IsTileVisibilityDiagnosticsEnabledProperty =
@@ -279,6 +295,21 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             SetValue(SourceProperty, value);
         }
     }
+
+    public AttributionDisplayMode AttributionDisplayMode
+    {
+        get => GetValue(AttributionDisplayModeProperty);
+        set
+        {
+            EnsureUiThread();
+            if (_disposed) return;
+            SetValue(AttributionDisplayModeProperty, value);
+        }
+    }
+
+    public AttributionSnapshot? CurrentAttribution => _currentAttribution;
+
+    public event EventHandler<AttributionSnapshotChangedEventArgs>? AttributionSnapshotChanged;
 
     /// <summary>Gets or sets whether tile visibility diagnostics are enabled.</summary>
     /// <remarks>
@@ -430,6 +461,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         if (TryRenderPresentationAdapter(context))
         {
+            RenderAttributionOverlay(context);
             return;
         }
 
@@ -450,6 +482,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         base.OnPointerPressed(e);
         EnsureUiThread();
+        if (TryActivateAttributionAt(e.GetPosition(this)))
+        {
+            e.Handled = true;
+            return;
+        }
         if (_disposed || _isPanning || !e.Pointer.IsPrimary || !CanStartPointerInput())
         {
             return;

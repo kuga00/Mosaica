@@ -1,0 +1,274 @@
+using System.Globalization;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using Mosaica.Control;
+
+namespace Mosaica.UI.Avalonia;
+
+public enum AttributionDisplayMode
+{
+    Default = 0,
+    HostProvided = 1,
+}
+
+public sealed class AttributionSnapshotChangedEventArgs : EventArgs
+{
+    internal AttributionSnapshotChangedEventArgs(AttributionSnapshot current) =>
+        Current = current ?? throw new ArgumentNullException(nameof(current));
+
+    public AttributionSnapshot Current { get; }
+}
+
+internal readonly record struct AttributionHitTarget(Rect Bounds, Uri Uri, int EntryIndex, int LinkIndex);
+
+public sealed partial class MapControl
+{
+    private const double AttributionFontSize = 11;
+    private const double AttributionPadding = 4;
+    private const double AttributionLineGap = 2;
+    private static readonly Typeface AttributionTypeface = Typeface.Default;
+    private static readonly IBrush AttributionForeground = Brushes.White;
+    private static readonly IBrush AttributionBackground =
+        new SolidColorBrush(Color.FromArgb(190, 0, 0, 0));
+
+    private AttributionSnapshot? _currentAttribution;
+    private AttributionHitTarget[] _attributionHitTargets = [];
+    private ulong? _renderedAttributionRevision;
+    private readonly Queue<AttributionSnapshot> _attributionNotifications = new();
+    private int _attributionCommitDepth;
+    private bool _attributionCommitRequestsDeferredDrain;
+    private bool _attributionNotificationDrainScheduled;
+    private bool _attributionNotificationDraining;
+    private Exception? _attributionFault;
+
+    internal Func<Uri, Task<bool>>? AttributionLauncherForTesting { get; set; }
+    internal IReadOnlyList<AttributionHitTarget> AttributionHitTargetsForTesting => _attributionHitTargets;
+    internal Exception? AttributionFaultForTesting => _attributionFault;
+    internal static Action<string>? AttributionRenderStageObserverForTesting { get; set; }
+    internal void SetCurrentAttributionForTesting(AttributionSnapshot attribution, bool deferNotification) =>
+        SetCurrentAttribution(attribution, deferNotification);
+
+    internal void CommitAdapterBlankPresentation(AttributionSnapshot attribution)
+    {
+        RetireAdapterFrame();
+        SetCurrentAttribution(attribution);
+    }
+
+    internal void CommitAdapterLoadingPresentation(AttributionSnapshot attribution)
+    {
+        if (_adapterDrawOperation is null) SetCurrentAttribution(attribution);
+    }
+
+    private void SetCurrentAttribution(AttributionSnapshot attribution, bool duringRender = false)
+    {
+        ArgumentNullException.ThrowIfNull(attribution);
+        if (_currentAttribution?.Revision == attribution.Revision) return;
+        _attributionNotifications.Enqueue(attribution);
+        _attributionCommitDepth++;
+        _attributionCommitRequestsDeferredDrain |= duringRender;
+        try
+        {
+            SetAndRaise(CurrentAttributionProperty, ref _currentAttribution, attribution);
+        }
+        finally
+        {
+            _attributionCommitDepth--;
+            if (_attributionCommitDepth == 0)
+            {
+                var deferDrain = _attributionCommitRequestsDeferredDrain;
+                _attributionCommitRequestsDeferredDrain = false;
+                StartAttributionNotificationDrain(deferDrain);
+            }
+        }
+        if (duringRender)
+        {
+            return;
+        }
+        RequestInvalidate();
+    }
+
+    private void StartAttributionNotificationDrain(bool deferDrain)
+    {
+        if (_attributionNotificationDraining || _attributionNotificationDrainScheduled) return;
+        if (deferDrain)
+        {
+            _attributionNotificationDrainScheduled = true;
+            global::Avalonia.Threading.Dispatcher.UIThread.Post(DrainAttributionNotifications);
+            return;
+        }
+        DrainAttributionNotifications();
+    }
+
+    private void DrainAttributionNotifications()
+    {
+        _attributionNotificationDrainScheduled = false;
+        if (_attributionNotificationDraining) return;
+        _attributionNotificationDraining = true;
+        try
+        {
+            while (_attributionNotifications.TryDequeue(out var attribution))
+            {
+                var handlers = AttributionSnapshotChanged;
+                if (handlers is null) continue;
+                var args = new AttributionSnapshotChangedEventArgs(attribution);
+                foreach (EventHandler<AttributionSnapshotChangedEventArgs> handler in handlers.GetInvocationList())
+                {
+                    try { handler(this, args); }
+                    catch (Exception exception) when (!IsAttributionProcessFatal(exception)) { _attributionFault ??= exception; }
+                }
+            }
+        }
+        finally
+        {
+            _attributionNotificationDraining = false;
+        }
+    }
+
+    private void HideAttributionOverlay()
+    {
+        _attributionHitTargets = [];
+        _renderedAttributionRevision = null;
+    }
+
+    private void OnAttributionDisplayModeChanged()
+    {
+        HideAttributionOverlay();
+        RequestInvalidate();
+    }
+
+    private void RenderAttributionOverlay(DrawingContext context)
+    {
+        if (AttributionDisplayMode != AttributionDisplayMode.Default
+            || _presentationMode != MapPresentationMode.AdapterLive
+            || _presentationAdapter?.IsStoppedForTesting != false
+            || _currentAttribution is not { Entries.Count: > 0 }
+            || Bounds.Width <= 0
+            || Bounds.Height <= 0)
+        {
+            HideAttributionOverlay();
+            return;
+        }
+
+        var entries = _currentAttribution.Entries;
+        var lines = new FormattedText[entries.Count];
+        var width = 0d;
+        var height = AttributionPadding * 2;
+        for (var index = 0; index < entries.Count; index++)
+        {
+            var line = CreateAttributionText(entries[index].DisplayText);
+            lines[index] = line;
+            width = Math.Max(width, line.WidthIncludingTrailingWhitespace);
+            height += line.Height;
+            if (index > 0) height += AttributionLineGap;
+        }
+        width += AttributionPadding * 2;
+
+        var origin = new Point(
+            Math.Max(0, Bounds.Width - width),
+            Math.Max(0, Bounds.Height - height));
+        context.DrawRectangle(AttributionBackground, null, new Rect(origin, new Size(width, height)));
+
+        var targets = new List<AttributionHitTarget>();
+        var y = origin.Y + AttributionPadding;
+        for (var entryIndex = 0; entryIndex < entries.Count; entryIndex++)
+        {
+            var entry = entries[entryIndex];
+            var line = lines[entryIndex];
+            var lineOrigin = new Point(origin.X + AttributionPadding, y);
+            context.DrawText(line, lineOrigin);
+            AddLinkTargets(targets, entry, entryIndex, lineOrigin, line.Height, line.WidthIncludingTrailingWhitespace);
+            y += line.Height + AttributionLineGap;
+        }
+        _attributionHitTargets = targets.ToArray();
+        _renderedAttributionRevision = _currentAttribution.Revision;
+        AttributionRenderStageObserverForTesting?.Invoke("attribution");
+    }
+
+    private static void AddLinkTargets(
+        List<AttributionHitTarget> targets,
+        AttributionEntry entry,
+        int entryIndex,
+        Point origin,
+        double lineHeight,
+        double lineWidth)
+    {
+        var searchStart = 0;
+        for (var linkIndex = 0; linkIndex < entry.Links.Count; linkIndex++)
+        {
+            var link = entry.Links[linkIndex];
+            var found = entry.DisplayText.IndexOf(link.Label, searchStart, StringComparison.Ordinal);
+            Rect bounds;
+            if (found >= 0)
+            {
+                var prefixWidth = MeasureAttributionText(entry.DisplayText[..found]);
+                var labelWidth = Math.Max(1, MeasureAttributionText(link.Label));
+                bounds = new Rect(origin.X + prefixWidth, origin.Y, labelWidth, lineHeight);
+                searchStart = found + link.Label.Length;
+            }
+            else
+            {
+                var segmentWidth = Math.Max(1, lineWidth / Math.Max(1, entry.Links.Count));
+                bounds = new Rect(origin.X + segmentWidth * linkIndex, origin.Y, segmentWidth, lineHeight);
+            }
+            targets.Add(new AttributionHitTarget(bounds, link.Uri, entryIndex, linkIndex));
+        }
+    }
+
+    private bool TryActivateAttributionAt(Point point)
+    {
+        if (_disposed
+            || AttributionDisplayMode != AttributionDisplayMode.Default
+            || _presentationMode != MapPresentationMode.AdapterLive
+            || _presentationAdapter?.IsStoppedForTesting != false
+            || _currentAttribution is not { } current
+            || _renderedAttributionRevision != current.Revision)
+        {
+            return false;
+        }
+        foreach (var target in _attributionHitTargets)
+        {
+            if (!target.Bounds.Contains(point)) continue;
+            _ = LaunchAttributionLinkAsync(target.Uri);
+            return true;
+        }
+        return false;
+    }
+
+    internal bool TryActivateAttributionAtForTesting(Point point) => TryActivateAttributionAt(point);
+
+    private async Task LaunchAttributionLinkAsync(Uri uri)
+    {
+        try
+        {
+            if (!uri.IsAbsoluteUri || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (AttributionLauncherForTesting is { } testing)
+            {
+                await testing(uri).ConfigureAwait(false);
+                return;
+            }
+            if (TopLevel.GetTopLevel(this)?.Launcher is ILauncher launcher)
+                await launcher.LaunchUriAsync(uri).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!IsAttributionProcessFatal(exception))
+        {
+            _attributionFault ??= exception;
+        }
+    }
+
+    private static FormattedText CreateAttributionText(string text) => new(
+        text,
+        CultureInfo.InvariantCulture,
+        FlowDirection.LeftToRight,
+        AttributionTypeface,
+        AttributionFontSize,
+        AttributionForeground);
+
+    private static double MeasureAttributionText(string text) =>
+        text.Length == 0 ? 0 : CreateAttributionText(text).WidthIncludingTrailingWhitespace;
+
+    private static bool IsAttributionProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException or StackOverflowException or AccessViolationException or BadImageFormatException;
+}

@@ -34,7 +34,8 @@ internal readonly record struct AdapterFrameIdentity(
 
 internal sealed record AdapterFrameCandidate(
     MultiSourceMapFrame Frame,
-    AdapterFrameIdentity Identity);
+    AdapterFrameIdentity Identity,
+    AttributionSnapshot Attribution);
 
 internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
 {
@@ -180,6 +181,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
             return null;
         }
         AdapterFrameIdentity identity = default;
+        AttributionSnapshot? attribution = null;
         var rejected = false;
         lock (_gate)
         {
@@ -198,6 +200,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
                     frame.Items.Count,
                     frame.LabelPlanForTesting.Placements.Count,
                     _content.Sources.Select(static source => source.ResourceKey.BindingId).ToArray());
+                attribution = _snapshot!.Attribution;
             }
         }
         if (rejected)
@@ -207,7 +210,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
             LastRejectedFrameDisposeCountForTesting = frame.DisposeCountForTesting;
             return null;
         }
-        return new AdapterFrameCandidate(frame, identity);
+        return new AdapterFrameCandidate(frame, identity, attribution!);
     }
 
     internal AdapterFrameIdentity CreateFrameIdentityForTesting(
@@ -368,7 +371,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
         {
             lock (_gate) _sessionContentRetired = true;
             _session.Stop();
-            _control.RetireAdapterFrame();
+            _control.CommitAdapterBlankPresentation(snapshot.Attribution);
             return;
         }
 
@@ -395,12 +398,13 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
                 _stopped = false;
                 _sessionGeneration = _session.Generation;
             }
+            _control.CommitAdapterLoadingPresentation(snapshot.Attribution);
         }
         else
         {
             lock (_gate) _sessionContentRetired = true;
             _session.Stop();
-            _control.RetireAdapterFrame();
+            _control.CommitAdapterBlankPresentation(snapshot.Attribution);
         }
     }
 
@@ -534,6 +538,13 @@ public sealed partial class MapControl
     internal object? AdapterDrawOperationForTesting => _adapterDrawOperation;
     internal AdapterFrameIdentity? AdapterFrameIdentityForTesting => _adapterFrameIdentity;
     internal AvaloniaMapPresentationAdapter CreatePresentationAdapterForTesting()
+        => CreatePresentationAdapterCore();
+
+    /// <summary>Creates the framework-neutral presentation adapter owned by a MapModel.</summary>
+    public IMapPresentationAdapter CreatePresentationAdapter()
+        => CreatePresentationAdapterCore();
+
+    private AvaloniaMapPresentationAdapter CreatePresentationAdapterCore()
     {
         EnsureUiThread();
         if (_disposed || _presentationMode is MapPresentationMode.Disposed or MapPresentationMode.Unavailable)
@@ -604,6 +615,7 @@ public sealed partial class MapControl
             if (_adapterDrawOperation is { } retained)
             {
                 context.Custom(retained);
+                AttributionRenderStageObserverForTesting?.Invoke("map-labels");
             }
             return true;
         }
@@ -611,15 +623,21 @@ public sealed partial class MapControl
         if (!CanAdmitAdapterFrame(candidate.Identity))
         {
             operation.Dispose();
-            if (_adapterDrawOperation is { } retained) context.Custom(retained);
+            if (_adapterDrawOperation is { } retained)
+            {
+                context.Custom(retained);
+                AttributionRenderStageObserverForTesting?.Invoke("map-labels");
+            }
             return true;
         }
         try
         {
             FrameDrawOwnership.Transfer(operation, context.Custom, operation.Dispose);
+            AttributionRenderStageObserverForTesting?.Invoke("map-labels");
             var previous = _adapterDrawOperation;
             _adapterDrawOperation = operation;
             _adapterFrameIdentity = candidate.Identity;
+            SetCurrentAttribution(candidate.Attribution, duringRender: true);
             previous?.Dispose();
         }
         catch
@@ -650,6 +668,7 @@ public sealed partial class MapControl
     internal void RetireAdapterFrame()
     {
         EnsureUiThread();
+        HideAttributionOverlay();
         var operation = _adapterDrawOperation;
         _adapterDrawOperation = null;
         _adapterFrameIdentity = null;
@@ -697,7 +716,10 @@ public sealed partial class MapControl
         return true;
     }
 
-    internal bool AdmitAdapterFrameForTesting(AdapterFrameIdentity identity, FrameDrawOperation operation)
+    internal bool AdmitAdapterFrameForTesting(
+        AdapterFrameIdentity identity,
+        FrameDrawOperation operation,
+        AttributionSnapshot? attribution = null)
     {
         EnsureUiThread();
         ArgumentNullException.ThrowIfNull(operation);
@@ -709,6 +731,7 @@ public sealed partial class MapControl
         var previous = _adapterDrawOperation;
         _adapterDrawOperation = operation;
         _adapterFrameIdentity = identity;
+        if (attribution is not null) SetCurrentAttribution(attribution);
         previous?.Dispose();
         return true;
     }

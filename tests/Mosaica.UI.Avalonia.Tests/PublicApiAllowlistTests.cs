@@ -1,5 +1,6 @@
 using System.Reflection;
 using Avalonia.Media;
+using Mosaica.Control;
 using Mosaica.UI.Avalonia;
 
 namespace Mosaica.UI.Avalonia.Tests;
@@ -7,11 +8,54 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class PublicApiAllowlistTests
 {
     [Fact]
+    public void D1AttributionPublicDeltaHasExactValuesAccessorsTypesAndNullability()
+    {
+        Assert.Equal(0, (int)AttributionDisplayMode.Default);
+        Assert.Equal(1, (int)AttributionDisplayMode.HostProvided);
+        Assert.Equal(new[] { "Default", "HostProvided" }, Enum.GetNames<AttributionDisplayMode>());
+
+        var mode = typeof(MapControl).GetProperty(nameof(MapControl.AttributionDisplayMode))!;
+        Assert.Equal(typeof(AttributionDisplayMode), mode.PropertyType);
+        Assert.True(mode.GetMethod!.IsPublic);
+        Assert.True(mode.SetMethod!.IsPublic);
+
+        var current = typeof(MapControl).GetProperty(nameof(MapControl.CurrentAttribution))!;
+        Assert.Equal(typeof(AttributionSnapshot), current.PropertyType);
+        Assert.True(current.GetMethod!.IsPublic);
+        Assert.Null(current.SetMethod);
+
+        var changed = typeof(MapControl).GetEvent(nameof(MapControl.AttributionSnapshotChanged))!;
+        Assert.Equal(typeof(EventHandler<AttributionSnapshotChangedEventArgs>), changed.EventHandlerType);
+        Assert.True(changed.AddMethod!.IsPublic);
+        Assert.True(changed.RemoveMethod!.IsPublic);
+
+        var factory = typeof(MapControl).GetMethod(nameof(MapControl.CreatePresentationAdapter), Type.EmptyTypes)!;
+        Assert.False(factory.IsStatic);
+        Assert.True(factory.IsPublic);
+        Assert.Equal(typeof(IMapPresentationAdapter), factory.ReturnType);
+
+        var argsType = typeof(AttributionSnapshotChangedEventArgs);
+        Assert.True(argsType.IsSealed);
+        Assert.Empty(argsType.GetConstructors(BindingFlags.Public | BindingFlags.Instance));
+        var argsCurrent = argsType.GetProperty(nameof(AttributionSnapshotChangedEventArgs.Current))!;
+        Assert.Equal(typeof(AttributionSnapshot), argsCurrent.PropertyType);
+        Assert.True(argsCurrent.GetMethod!.IsPublic);
+        Assert.Null(argsCurrent.SetMethod);
+
+        var nullability = new NullabilityInfoContext();
+        Assert.Equal(NullabilityState.Nullable, nullability.Create(current).ReadState);
+        Assert.Equal(NullabilityState.NotNull, nullability.Create(argsCurrent).ReadState);
+        Assert.Equal(NullabilityState.NotNull, nullability.Create(factory.ReturnParameter).ReadState);
+    }
+
+    [Fact]
     public void ProductAssemblyExposesOnlyThePlannedMapControlSurface()
     {
         var assembly = typeof(MapControl).Assembly;
         var expectedTypes = new[]
         {
+            typeof(AttributionDisplayMode),
+            typeof(AttributionSnapshotChangedEventArgs),
             typeof(MapCameraChangedEventArgs),
             typeof(MapControl),
             typeof(TileVisibilityEntry),
@@ -34,8 +78,11 @@ public sealed class PublicApiAllowlistTests
             new[]
             {
                 "C:.ctor()",
+                "E:AttributionSnapshotChanged",
                 "E:CameraChanged",
+                "F:AttributionDisplayModeProperty",
                 "F:CenterProperty",
+                "F:CurrentAttributionProperty",
                 "F:IsTileVisibilityDiagnosticsEnabledProperty",
                 "F:MaximumZoomProperty",
                 "F:MinimumZoomProperty",
@@ -45,9 +92,12 @@ public sealed class PublicApiAllowlistTests
                 "F:StyleRuntimeBindingProperty",
                 "F:TileVisibilitySnapshotProperty",
                 "F:ZoomProperty",
+                "M:CreatePresentationAdapter()",
                 "M:DisposeAsync()",
                 "M:Render(" + typeof(DrawingContext).FullName + ")",
+                "P:AttributionDisplayMode",
                 "P:Center",
+                "P:CurrentAttribution",
                 "P:IsTileVisibilityDiagnosticsEnabled",
                 "P:MaximumZoom",
                 "P:MinimumZoom",
@@ -59,6 +109,13 @@ public sealed class PublicApiAllowlistTests
                 "P:Zoom",
             },
             PublicMemberSignatures(typeof(MapControl)));
+
+        Assert.Equal(
+            new[] { "F:Default", "F:HostProvided", "F:value__" },
+            PublicMemberSignatures(typeof(AttributionDisplayMode)));
+        Assert.Equal(
+            new[] { "P:Current" },
+            PublicMemberSignatures(typeof(AttributionSnapshotChangedEventArgs)));
 
         Assert.Equal(
             new[]

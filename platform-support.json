@@ -1,0 +1,218 @@
+{
+  "schemaVersion": 1,
+  "baselineCommit": "33b19e415a1070a489b4daa7e42d7bc5d1d736b7",
+  "generatedAtUtc": "2026-09-04T21:46:35.9460647Z",
+  "statuses": {
+    "preview": "runtime evidence exists on the named host; public release gates remain",
+    "compile-only": "compile/link/publish evidence exists; runtime/rendering support is not claimed",
+    "not-tested": "no compatibility claim; the named runtime/toolchain was not executed"
+  },
+  "capabilities": [
+    {
+      "id": "control-dotnet10-windows",
+      "platform": "Windows .NET 10",
+      "surface": "Mosaica.Control model/lifecycle",
+      "status": "preview",
+      "evidence": [
+        "tests/Mosaica.Control.Tests",
+        "public-control-runtime"
+      ],
+      "limitations": [
+        "not packable",
+        "release pending P8-2..P8-5"
+      ]
+    },
+    {
+      "id": "avalonia-windows",
+      "platform": "Windows desktop",
+      "surface": "interactive Avalonia adapter",
+      "status": "preview",
+      "evidence": [
+        "tests/Mosaica.UI.Avalonia.Tests"
+      ],
+      "limitations": [
+        "only Windows runtime verified",
+        "current sample non-canonical"
+      ]
+    },
+    {
+      "id": "headless-windows",
+      "platform": "Windows desktop/server process",
+      "surface": "in-process Skia PNG result",
+      "status": "preview",
+      "evidence": [
+        "tests/Mosaica.Hosting.Skia.Tests"
+      ],
+      "limitations": [
+        "no CLI/server/Kitty transport"
+      ]
+    },
+    {
+      "id": "wpf-windows",
+      "platform": "Windows net10.0-windows",
+      "surface": "public Control consumption",
+      "status": "compile-only",
+      "evidence": [
+        "wpf-control-build"
+      ],
+      "limitations": [
+        "no WPF adapter/render/input runtime"
+      ]
+    },
+    {
+      "id": "avalonia-macos",
+      "platform": "macOS",
+      "surface": "interactive adapter",
+      "status": "not-tested",
+      "evidence": [
+        "tests/PlatformProbes/probe-results.json"
+      ],
+      "limitations": [
+        "no macOS execution evidence",
+        "next owner P10"
+      ]
+    },
+    {
+      "id": "avalonia-linux",
+      "platform": "Linux",
+      "surface": "interactive adapter",
+      "status": "not-tested",
+      "evidence": [
+        "tests/PlatformProbes/probe-results.json"
+      ],
+      "limitations": [
+        "no Linux execution evidence",
+        "next owner P10"
+      ]
+    },
+    {
+      "id": "avalonia-ios",
+      "platform": "iOS",
+      "surface": "interactive adapter",
+      "status": "not-tested",
+      "evidence": [
+        "platform-support.json#risks"
+      ],
+      "limitations": [
+        "Desktop adapter/package is not a mobile proof",
+        "next owner P10"
+      ]
+    },
+    {
+      "id": "avalonia-android",
+      "platform": "Android",
+      "surface": "interactive adapter",
+      "status": "not-tested",
+      "evidence": [
+        "platform-support.json#risks"
+      ],
+      "limitations": [
+        "Desktop adapter/package is not a mobile proof",
+        "next owner P10"
+      ]
+    },
+    {
+      "id": "blazor-wasm-control",
+      "platform": "browser WebAssembly",
+      "surface": "public Control only",
+      "status": "not-tested",
+      "evidence": [
+        "browser-control-compile",
+        "browser-control-trimmed-publish"
+      ],
+      "limitations": [
+        "does not include Skia rendering or DOM/canvas adapter",
+        "wasm prerequisites unavailable; next owner P10"
+      ]
+    },
+    {
+      "id": "unity-managed",
+      "platform": "Unity desktop/mobile",
+      "surface": "public Control graph",
+      "status": "not-tested",
+      "evidence": [
+        "platform-support.json#risks"
+      ],
+      "limitations": [
+        "current net10.0 assembly is not claimed consumable by Unity/IL2CPP",
+        "next owner P10"
+      ]
+    },
+    {
+      "id": "kitty-terminal",
+      "platform": "Kitty-capable terminal",
+      "surface": "headless image transport",
+      "status": "not-tested",
+      "evidence": [
+        "src/Mosaica.Hosting.Skia/Headless"
+      ],
+      "limitations": [
+        "protocol transport, placement/update and throughput unimplemented",
+        "later Kitty plan"
+      ]
+    },
+    {
+      "id": "cli-static-image",
+      "platform": "command line",
+      "surface": "file-producing map image command",
+      "status": "not-tested",
+      "evidence": [
+        "src/Mosaica.Hosting.Skia/Headless"
+      ],
+      "limitations": [
+        "executable/options/path/exit-code contract unimplemented",
+        "later CLI plan"
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "id": "R-thread-worker",
+      "scope": "Control",
+      "fact": "Control uses Task.Run and a channel-backed worker; browser scheduling needs runtime proof",
+      "handoff": "P10 Blazor/platform adapter"
+    },
+    {
+      "id": "R-thread-static",
+      "scope": "Control",
+      "fact": "Control uses ThreadStatic plus AsyncLocal; IL2CPP/browser behavior is not inferred",
+      "handoff": "P10 Unity/Blazor probe"
+    },
+    {
+      "id": "R-transitive-rendering",
+      "scope": "Control graph",
+      "fact": "Rendering must remain Skia/Avalonia-free but is larger than DTO-only state",
+      "handoff": "P8-4 and P10 facade decision"
+    },
+    {
+      "id": "R-net10-unity",
+      "scope": "Unity",
+      "fact": "net10.0 is not declared Unity/IL2CPP-compatible",
+      "handoff": "P10 Unity facade/source-package decision"
+    },
+    {
+      "id": "R-avalonia-desktop",
+      "scope": "Avalonia",
+      "fact": "Desktop/Skia adapter has only Windows runtime evidence",
+      "handoff": "P10 Avalonia macOS/Linux/mobile"
+    },
+    {
+      "id": "R-native-skia",
+      "scope": "Rendering",
+      "fact": "headless and UI rendering depend on Skia native assets outside Control",
+      "handoff": "P10 per-runtime packaging"
+    },
+    {
+      "id": "R-trimming-aot",
+      "scope": "Linker/AOT",
+      "fact": "reflection/dynamic/public graph scan alone does not prove linker/AOT behavior",
+      "handoff": "browser probe when available, then P10"
+    },
+    {
+      "id": "R-no-cli-kitty",
+      "scope": "Transport",
+      "fact": "reusable image API exists but process/terminal transports do not",
+      "handoff": "later CLI/P10 Kitty plan"
+    }
+  ]
+}

@@ -1,0 +1,268 @@
+{
+  "schemaVersion": 1,
+  "baselineCommit": "33b19e415a1070a489b4daa7e42d7bc5d1d736b7",
+  "hostOs": "Microsoft Windows NT 10.0.26200.0",
+  "dotnetSdk": "10.0.302",
+  "probes": [
+    {
+      "id": "public-control-runtime",
+      "kind": "runtime",
+      "availability": "available",
+      "status": "passed",
+      "prerequisite": {
+        "required": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph"
+        ],
+        "present": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph"
+        ],
+        "missing": [],
+        "summary": "All exact prerequisites are present."
+      },
+      "phases": [
+        {
+          "id": "restore",
+          "plannedCommand": "dotnet restore tests/PlatformProbes/Mosaica.Control.PublicProbe/Mosaica.Control.PublicProbe.csproj --configfile tests/PlatformProbes/NuGet.offline.config -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo",
+          "command": "dotnet restore tests/PlatformProbes/Mosaica.Control.PublicProbe/Mosaica.Control.PublicProbe.csproj --configfile tests/PlatformProbes/NuGet.offline.config -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo",
+          "status": "passed",
+          "processExitCode": 0,
+          "gateCode": 0,
+          "stdoutSha256": "000e98ead297a3b2bc75542eb5825e571fcef231ceca4ab5275893e82b12ae94",
+          "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "warnings": [],
+          "reason": "passed"
+        },
+        {
+          "id": "build",
+          "plannedCommand": "dotnet build tests/PlatformProbes/Mosaica.Control.PublicProbe/Mosaica.Control.PublicProbe.csproj --no-restore --nologo",
+          "command": "dotnet build tests/PlatformProbes/Mosaica.Control.PublicProbe/Mosaica.Control.PublicProbe.csproj --no-restore --nologo",
+          "status": "passed",
+          "processExitCode": 0,
+          "gateCode": 0,
+          "stdoutSha256": "815044a5748a2d413e9b5d71de0024456d2c776f05858f1eb0d721e67fe8883b",
+          "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "warnings": [],
+          "reason": "passed"
+        },
+        {
+          "id": "run",
+          "plannedCommand": "dotnet run --project tests/PlatformProbes/Mosaica.Control.PublicProbe/Mosaica.Control.PublicProbe.csproj --no-build --no-restore",
+          "command": "dotnet run --project tests/PlatformProbes/Mosaica.Control.PublicProbe/Mosaica.Control.PublicProbe.csproj --no-build --no-restore",
+          "status": "passed",
+          "processExitCode": 0,
+          "gateCode": 0,
+          "stdoutSha256": "166eaeb08f4938dbcdaf2704c8f1e73a204e4331ad78fde45fa5f4451050bfaa",
+          "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "warnings": [],
+          "reason": "passed"
+        }
+      ]
+    },
+    {
+      "id": "wpf-control-build",
+      "kind": "compile",
+      "availability": "available",
+      "status": "passed",
+      "prerequisite": {
+        "required": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph",
+          "microsoft.windowsdesktop.app.ref-10.0.10"
+        ],
+        "present": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph",
+          "microsoft.windowsdesktop.app.ref-10.0.10"
+        ],
+        "missing": [],
+        "summary": "All exact prerequisites are present."
+      },
+      "phases": [
+        {
+          "id": "restore",
+          "plannedCommand": "dotnet restore tests/PlatformProbes/Mosaica.Control.WpfProbe/Mosaica.Control.WpfProbe.csproj --configfile tests/PlatformProbes/NuGet.offline.config -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo",
+          "command": "dotnet restore tests/PlatformProbes/Mosaica.Control.WpfProbe/Mosaica.Control.WpfProbe.csproj --configfile tests/PlatformProbes/NuGet.offline.config -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo",
+          "status": "passed",
+          "processExitCode": 0,
+          "gateCode": 0,
+          "stdoutSha256": "000e98ead297a3b2bc75542eb5825e571fcef231ceca4ab5275893e82b12ae94",
+          "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "warnings": [],
+          "reason": "passed"
+        },
+        {
+          "id": "build",
+          "plannedCommand": "dotnet build tests/PlatformProbes/Mosaica.Control.WpfProbe/Mosaica.Control.WpfProbe.csproj --no-restore --nologo",
+          "command": "dotnet build tests/PlatformProbes/Mosaica.Control.WpfProbe/Mosaica.Control.WpfProbe.csproj --no-restore --nologo",
+          "status": "passed",
+          "processExitCode": 0,
+          "gateCode": 0,
+          "stdoutSha256": "eaf2fc470df33da45198f061b96294c7d6bc56426b35da4a8b389c48ea2d1638",
+          "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "warnings": [],
+          "reason": "passed"
+        }
+      ]
+    },
+    {
+      "id": "browser-control-compile",
+      "kind": "compile",
+      "availability": "unavailable",
+      "status": "unavailable",
+      "prerequisite": {
+        "required": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph",
+          "workload-install-record-wasm-tools",
+          "workload-manifest-mono-toolchain-10.0.110",
+          "workload-manifest-emscripten-10.0.110",
+          "microsoft.net.runtime.webassembly.sdk.net10-10.0.10",
+          "microsoft.net.sdk.webassembly.pack.net10-10.0.10",
+          "microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10",
+          "microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10",
+          "microsoft.net.runtime.emscripten.node.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.python.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.cache.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.sdk.net10-10.0.10"
+        ],
+        "present": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph",
+          "workload-manifest-mono-toolchain-10.0.110",
+          "workload-manifest-emscripten-10.0.110"
+        ],
+        "missing": [
+          "workload-install-record-wasm-tools",
+          "microsoft.net.runtime.webassembly.sdk.net10-10.0.10",
+          "microsoft.net.sdk.webassembly.pack.net10-10.0.10",
+          "microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10",
+          "microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10",
+          "microsoft.net.runtime.emscripten.node.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.python.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.cache.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.sdk.net10-10.0.10"
+        ],
+        "summary": "Missing exact prerequisites: workload-install-record-wasm-tools, microsoft.net.runtime.webassembly.sdk.net10-10.0.10, microsoft.net.sdk.webassembly.pack.net10-10.0.10, microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10, microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10, microsoft.net.runtime.emscripten.node.net10-10.0.10, microsoft.net.runtime.emscripten.python.net10-10.0.10, microsoft.net.runtime.emscripten.cache.net10-10.0.10, microsoft.net.runtime.emscripten.sdk.net10-10.0.10."
+      },
+      "phases": [
+        {
+          "id": "restore",
+          "plannedCommand": "dotnet restore tests/PlatformProbes/Mosaica.Control.BrowserProbe/Mosaica.Control.BrowserProbe.csproj --configfile tests/PlatformProbes/NuGet.offline.config -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo",
+          "command": null,
+          "status": "not-started",
+          "processExitCode": null,
+          "gateCode": null,
+          "stdoutSha256": null,
+          "stderrSha256": null,
+          "warnings": [],
+          "reason": "prerequisite-unavailable:workload-install-record-wasm-tools+microsoft.net.runtime.webassembly.sdk.net10-10.0.10+microsoft.net.sdk.webassembly.pack.net10-10.0.10+microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10+microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10+microsoft.net.runtime.emscripten.node.net10-10.0.10+microsoft.net.runtime.emscripten.python.net10-10.0.10+microsoft.net.runtime.emscripten.cache.net10-10.0.10+microsoft.net.runtime.emscripten.sdk.net10-10.0.10"
+        },
+        {
+          "id": "build",
+          "plannedCommand": "dotnet build tests/PlatformProbes/Mosaica.Control.BrowserProbe/Mosaica.Control.BrowserProbe.csproj --no-restore --nologo -c Release",
+          "command": null,
+          "status": "not-started",
+          "processExitCode": null,
+          "gateCode": null,
+          "stdoutSha256": null,
+          "stderrSha256": null,
+          "warnings": [],
+          "reason": "prerequisite-unavailable:workload-install-record-wasm-tools+microsoft.net.runtime.webassembly.sdk.net10-10.0.10+microsoft.net.sdk.webassembly.pack.net10-10.0.10+microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10+microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10+microsoft.net.runtime.emscripten.node.net10-10.0.10+microsoft.net.runtime.emscripten.python.net10-10.0.10+microsoft.net.runtime.emscripten.cache.net10-10.0.10+microsoft.net.runtime.emscripten.sdk.net10-10.0.10"
+        }
+      ]
+    },
+    {
+      "id": "browser-control-trimmed-publish",
+      "kind": "publish",
+      "availability": "unavailable",
+      "status": "unavailable",
+      "prerequisite": {
+        "required": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph",
+          "workload-install-record-wasm-tools",
+          "workload-manifest-mono-toolchain-10.0.110",
+          "workload-manifest-emscripten-10.0.110",
+          "microsoft.net.runtime.webassembly.sdk.net10-10.0.10",
+          "microsoft.net.sdk.webassembly.pack.net10-10.0.10",
+          "microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10",
+          "microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10",
+          "microsoft.net.runtime.emscripten.node.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.python.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.cache.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.sdk.net10-10.0.10"
+        ],
+        "present": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph",
+          "workload-manifest-mono-toolchain-10.0.110",
+          "workload-manifest-emscripten-10.0.110"
+        ],
+        "missing": [
+          "workload-install-record-wasm-tools",
+          "microsoft.net.runtime.webassembly.sdk.net10-10.0.10",
+          "microsoft.net.sdk.webassembly.pack.net10-10.0.10",
+          "microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10",
+          "microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10",
+          "microsoft.net.runtime.emscripten.node.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.python.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.cache.net10-10.0.10",
+          "microsoft.net.runtime.emscripten.sdk.net10-10.0.10"
+        ],
+        "summary": "Missing exact prerequisites: workload-install-record-wasm-tools, microsoft.net.runtime.webassembly.sdk.net10-10.0.10, microsoft.net.sdk.webassembly.pack.net10-10.0.10, microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10, microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10, microsoft.net.runtime.emscripten.node.net10-10.0.10, microsoft.net.runtime.emscripten.python.net10-10.0.10, microsoft.net.runtime.emscripten.cache.net10-10.0.10, microsoft.net.runtime.emscripten.sdk.net10-10.0.10."
+      },
+      "phases": [
+        {
+          "id": "publish",
+          "plannedCommand": "dotnet publish tests/PlatformProbes/Mosaica.Control.BrowserProbe/Mosaica.Control.BrowserProbe.csproj --no-restore --nologo -c Release -o artifacts/unit-f/browser-publish",
+          "command": null,
+          "status": "not-started",
+          "processExitCode": null,
+          "gateCode": null,
+          "stdoutSha256": null,
+          "stderrSha256": null,
+          "warnings": [],
+          "reason": "prerequisite-unavailable:workload-install-record-wasm-tools+microsoft.net.runtime.webassembly.sdk.net10-10.0.10+microsoft.net.sdk.webassembly.pack.net10-10.0.10+microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10+microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10+microsoft.net.runtime.emscripten.node.net10-10.0.10+microsoft.net.runtime.emscripten.python.net10-10.0.10+microsoft.net.runtime.emscripten.cache.net10-10.0.10+microsoft.net.runtime.emscripten.sdk.net10-10.0.10"
+        },
+        {
+          "id": "cleanup",
+          "plannedCommand": "Remove-Item -LiteralPath artifacts/unit-f/browser-publish -Recurse -Force -ErrorAction SilentlyContinue",
+          "command": null,
+          "status": "not-started",
+          "processExitCode": null,
+          "gateCode": null,
+          "stdoutSha256": null,
+          "stderrSha256": null,
+          "warnings": [],
+          "reason": "prerequisite-unavailable:workload-install-record-wasm-tools+microsoft.net.runtime.webassembly.sdk.net10-10.0.10+microsoft.net.sdk.webassembly.pack.net10-10.0.10+microsoft.netcore.app.runtime.mono.net10.browser-wasm-10.0.10+microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10+microsoft.net.runtime.emscripten.node.net10-10.0.10+microsoft.net.runtime.emscripten.python.net10-10.0.10+microsoft.net.runtime.emscripten.cache.net10-10.0.10+microsoft.net.runtime.emscripten.sdk.net10-10.0.10"
+        }
+      ]
+    }
+  ]
+}

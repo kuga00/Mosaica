@@ -4,6 +4,7 @@
     <RootNamespace>Mosaica.Hosting.Skia.Tests</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Mosaica.Control\Mosaica.Control.csproj" />
     <Using Include="Xunit" />
     <ProjectReference Include="..\..\src\Mosaica.Hosting.Skia\Mosaica.Hosting.Skia.csproj" />
   </ItemGroup>

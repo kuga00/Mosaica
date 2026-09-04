@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Xml.Linq;
 using Mosaica.Hosting.Skia;
 
 namespace Mosaica.Hosting.Skia.Tests;
@@ -38,6 +39,23 @@ public sealed class PublicApiAllowlistTests
                 typeof(MapSession),
             }.OrderBy(static type => type.FullName, StringComparer.Ordinal),
             actual);
+    }
+
+    [Fact]
+    public void E1ProjectGraphAddsControlOnlyInTheHostingDirection()
+    {
+        var root = FindRepositoryRoot();
+        static string[] References(string path) => XDocument.Load(path)
+            .Descendants("ProjectReference")
+            .Select(static element => Path.GetFileNameWithoutExtension((string)element.Attribute("Include")!))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(
+            new[] { "Mosaica.Control", "Mosaica.Core", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style" },
+            References(Path.Combine(root, "src", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.csproj")));
+        Assert.DoesNotContain("Mosaica.Hosting.Skia",
+            References(Path.Combine(root, "src", "Mosaica.Control", "Mosaica.Control.csproj")));
     }
 
     [Fact]

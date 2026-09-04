@@ -32,6 +32,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
     private readonly SkiaTileRenderer _renderer;
     private readonly MapFrame? _mapFrame;
+    private readonly MultiSourceMapFrame? _multiSourceFrame;
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
     private bool _disposed;
@@ -40,6 +41,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly UiRenderAttemptId? _renderAttempt;
     private readonly LabelPathUiScope? _uiScope;
     private int _executionStarted;
+    private int _disposeCount;
 
     public FrameDrawOperation(
         ViewportSnapshot viewport,
@@ -131,6 +133,22 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             frame.Viewport.Metrics.LogicalSize.Height);
     }
 
+    internal FrameDrawOperation(MultiSourceMapFrame frame)
+    {
+        _multiSourceFrame = frame ?? throw new ArgumentNullException(nameof(frame));
+        _viewport = frame.Viewport;
+        _items = Array.Empty<FrameDrawItem>();
+        _labelPass = null;
+        _labelItems = null;
+        _leases = Array.Empty<PreparedTileLease<SkiaPreparedTile>>();
+        _renderer = new SkiaTileRenderer();
+        _backingSize = new SizeD(
+            Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Width),
+            Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Height));
+        _viewportOriginPhysical = new PhysicalPoint(0, 0);
+        Bounds = new Rect(0, 0, frame.Viewport.Metrics.LogicalSize.Width, frame.Viewport.Metrics.LogicalSize.Height);
+    }
+
     public Rect Bounds { get; }
 
     internal IReadOnlyList<FrameDrawItem> ItemsForTesting => _items;
@@ -138,6 +156,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     internal IReadOnlyList<LabelFrameItem<SkiaPreparedTile>>? LabelItemsForTesting => _labelItems;
     internal IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> LeasesForTesting => _leases;
     internal bool UsesHostingMapFrameForTesting => _mapFrame is not null;
+    internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
 
     internal static Action<string>? RenderStageObserverForTesting { get; set; }
     internal static Action<FrameDrawOperation>? RenderOperationObserverForTesting { get; set; }
@@ -241,7 +260,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             return;
         }
 
-        if (_mapFrame is not null)
+        if (_mapFrame is not null || _multiSourceFrame is not null)
         {
             IDisposable? mapApiLeaseForCleanup = null;
             SkiaRenderSurface? mapSurfaceForCleanup = null;
@@ -256,7 +275,14 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                     _viewportOriginPhysical,
                     canvasHasDeviceScale: true);
                 mapSurfaceForCleanup = surface;
-                _mapFrame.Render(surface);
+                if (_multiSourceFrame is not null)
+                {
+                    _multiSourceFrame.Render(surface);
+                }
+                else
+                {
+                    _mapFrame!.Render(surface);
+                }
             }
             catch (Exception exception)
             {
@@ -505,6 +531,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             }
 
             _disposed = true;
+            Interlocked.Increment(ref _disposeCount);
             if (Volatile.Read(ref _executionStarted) == 0
                 && _hostingFrame is { } disposedFrame
                 && _renderAttempt is { } disposedAttempt)
@@ -523,6 +550,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             try
             {
                 _mapFrame?.Dispose();
+                _multiSourceFrame?.Dispose();
             }
             catch (Exception exception) when (!IsProcessFatal(exception))
             {

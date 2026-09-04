@@ -82,6 +82,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     internal long Generation { get { lock (_gate) return _generation; } }
     internal long SubmissionRevision { get { lock (_gate) return _submissionRevision; } }
     internal long InvalidationSequence { get { lock (_gate) return _invalidationSequence; } }
+    internal ViewportSnapshot ViewportForTesting { get { lock (_gate) return _viewport; } }
+    internal bool IsRunningForTesting { get { lock (_gate) return _running; } }
     internal bool IsInvalidationDispatcherRunningForTesting
     {
         get { lock (_gate) return _invalidationDispatcherRunning; }

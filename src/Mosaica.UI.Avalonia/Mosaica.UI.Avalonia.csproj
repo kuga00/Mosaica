@@ -10,6 +10,7 @@
     <ProjectReference Include="..\Mosaica.Rendering.Skia\Mosaica.Rendering.Skia.csproj" />
     <ProjectReference Include="..\Mosaica.Hosting.Skia\Mosaica.Hosting.Skia.csproj" />
     <ProjectReference Include="..\Mosaica.Style\Mosaica.Style.csproj" />
+    <ProjectReference Include="..\Mosaica.Control\Mosaica.Control.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -138,11 +138,13 @@ public sealed class ControlBoundaryTests
             .Where(path => File.ReadAllText(path).Contains(
                 "<ProjectReference Include=\"..\\Mosaica.Control", StringComparison.Ordinal))
             .ToArray();
-        Assert.Equal(2, reverseReferences.Length);
+        Assert.Equal(3, reverseReferences.Length);
         Assert.Contains(reverseReferences, path =>
             path.EndsWith("Mosaica.Control.Http.csproj", StringComparison.Ordinal));
         Assert.Contains(reverseReferences, path =>
             path.EndsWith("Mosaica.Control.PmTiles.csproj", StringComparison.Ordinal));
+        Assert.Contains(reverseReferences, path =>
+            path.EndsWith("Mosaica.UI.Avalonia.csproj", StringComparison.Ordinal));
     }
 
     [Fact]

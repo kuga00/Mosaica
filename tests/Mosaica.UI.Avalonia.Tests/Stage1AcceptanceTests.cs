@@ -40,6 +40,11 @@ public sealed class Stage1AcceptanceTests
             {
             }
 
+            // L2-1 exercises the legacy presentation path. Unclaimed camera
+            // properties are tentative until a presentation owner is chosen.
+            control.SetCamera(control.Center, control.Zoom);
+            Assert.Equal(MapPresentationMode.Legacy, control.PresentationModeForTesting);
+
             var beforeRender = control.RenderPassCountForTesting;
             var beforeInvalidation = control.InvalidateRequestCount;
 
@@ -589,7 +594,7 @@ public sealed class Stage1AcceptanceTests
                 });
     }
 
-    private sealed class MarkerControl : Control
+    private sealed class MarkerControl : global::Avalonia.Controls.Control
     {
         public override void Render(DrawingContext context)
         {

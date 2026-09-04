@@ -13,13 +13,14 @@ using Avalonia.Threading;
 namespace Mosaica.UI.Avalonia;
 
 /// <summary>Avalonia map control for the Stage1 camera and display adapter.</summary>
-public sealed class MapControl : Control, IAsyncDisposable
+public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsyncDisposable
 {
     private readonly MapController _controller;
     private readonly CameraRefreshCoalescer _interactiveRefresh;
     private bool _cameraBatch;
     private bool _disposed;
     private Task? _disposeTask;
+    private Task? _adapterControlDisposeTask;
     private Exception? _disposeFault;
     private bool _runtimeBindingTransition;
     private static readonly AsyncLocal<Func<bool>?> StyleControllerDispatchObserver = new();
@@ -115,10 +116,13 @@ public sealed class MapControl : Control, IAsyncDisposable
             nameof(Zoom), defaultValue: 0, coerce: static (control, value) => ((MapControl)control).CoerceZoom(value));
 
     public static readonly StyledProperty<CompiledStyle?> StyleProperty =
-        AvaloniaProperty.Register<MapControl, CompiledStyle?>(nameof(Style));
+        AvaloniaProperty.Register<MapControl, CompiledStyle?>(
+            nameof(Style), coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
 
     public static readonly StyledProperty<StyleRuntimeBinding?> StyleRuntimeBindingProperty =
-            AvaloniaProperty.Register<MapControl, StyleRuntimeBinding?>(nameof(StyleRuntimeBinding));
+            AvaloniaProperty.Register<MapControl, StyleRuntimeBinding?>(
+                nameof(StyleRuntimeBinding),
+                coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
 
     internal static Func<bool>? StyleControllerDispatchForTesting
     {
@@ -151,7 +155,8 @@ public sealed class MapControl : Control, IAsyncDisposable
     }
 
     public static readonly StyledProperty<IMvtTileSource?> SourceProperty =
-        AvaloniaProperty.Register<MapControl, IMvtTileSource?>(nameof(Source));
+        AvaloniaProperty.Register<MapControl, IMvtTileSource?>(
+            nameof(Source), coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
 
     /// <summary>Enables the opt-in tile visibility diagnostic capture and poll.</summary>
     public static readonly StyledProperty<bool> IsTileVisibilityDiagnosticsEnabledProperty =
@@ -320,7 +325,14 @@ public sealed class MapControl : Control, IAsyncDisposable
 
     public event EventHandler<MapCameraChangedEventArgs>? CameraChanged;
 
-    internal MapController Controller => _controller;
+    internal MapController Controller
+    {
+        get
+        {
+            ClaimLegacyForTesting();
+            return _controller;
+        }
+    }
     internal ViewportSnapshot Viewport => _controller.Viewport;
     internal IReadOnlyList<TilePlacement> Placements => _controller.Placements;
     internal long Epoch => _controller.Epoch;
@@ -334,6 +346,8 @@ public sealed class MapControl : Control, IAsyncDisposable
     internal int RenderPassCountForTesting => Volatile.Read(ref _renderPassCount);
     internal bool IsAnimationFramePendingForTesting => _interactiveRefresh.IsFramePending;
     internal Exception? DisposeFaultForTesting => _disposeFault;
+    internal void UpdatePresentationViewportForTesting(SizeD logicalSize, double deviceScale) =>
+        UpdatePresentationViewport(logicalSize, deviceScale);
 
     /// <summary>Sets Center and Zoom as one camera transaction.</summary>
     internal void SetCamera(LngLat center, double zoom)
@@ -344,6 +358,7 @@ public sealed class MapControl : Control, IAsyncDisposable
             return;
         }
 
+        ClaimLegacyForTesting(synchronizeCamera: false);
         ApplyCamera(center, zoom);
     }
 
@@ -351,7 +366,7 @@ public sealed class MapControl : Control, IAsyncDisposable
     {
         EnsureUiThread();
         var arranged = base.ArrangeOverride(finalSize);
-        UpdateViewportMetrics(new SizeD(arranged.Width, arranged.Height), GetRenderScaling());
+        UpdatePresentationViewport(new SizeD(arranged.Width, arranged.Height), GetRenderScaling());
         return arranged;
     }
 
@@ -364,6 +379,12 @@ public sealed class MapControl : Control, IAsyncDisposable
         }
 
         base.OnAttachedToVisualTree(e);
+        if (AttachPresentationAdapter())
+        {
+            UpdatePresentationViewport(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
+            RequestInvalidate();
+            return;
+        }
         _interactiveRefresh.CancelWithoutRefresh();
         _controller.Attach();
         UpdateViewportMetrics(
@@ -381,6 +402,12 @@ public sealed class MapControl : Control, IAsyncDisposable
         }
 
         StopPointerInteraction(refreshCoverage: false);
+        if (DetachPresentationAdapter())
+        {
+            RequestInvalidate();
+            base.OnDetachedFromVisualTree(e);
+            return;
+        }
         _controller.Detach();
         RequestInvalidate();
         base.OnDetachedFromVisualTree(e);
@@ -395,11 +422,16 @@ public sealed class MapControl : Control, IAsyncDisposable
         }
 
         Interlocked.Increment(ref _renderPassCount);
-        UpdateViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
+        UpdatePresentationViewport(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
         base.Render(context);
         // Drawing a background also keeps the control hit-testable in headless
         // and desktop composition paths.
         context.FillRectangle(Brushes.Transparent, new Rect(Bounds.Size));
+
+        if (TryRenderPresentationAdapter(context))
+        {
+            return;
+        }
 
         var renderAttempt = _controller.BeginUiRenderAttempt();
         var plan = _controller.TryCreateMapFramePlan(renderAttempt);
@@ -418,7 +450,7 @@ public sealed class MapControl : Control, IAsyncDisposable
     {
         base.OnPointerPressed(e);
         EnsureUiThread();
-        if (_disposed || _isPanning || !e.Pointer.IsPrimary)
+        if (_disposed || _isPanning || !e.Pointer.IsPrimary || !CanStartPointerInput())
         {
             return;
         }
@@ -449,7 +481,7 @@ public sealed class MapControl : Control, IAsyncDisposable
         }
 
         var current = e.GetPosition(this);
-        var viewport = _controller.Viewport;
+        var viewport = GetInputViewport();
         var projector = new ScreenProjector(viewport);
         var previousWorld = projector.Unproject(
             new ScreenPoint(_previousPointer.X, _previousPointer.Y));
@@ -460,10 +492,11 @@ public sealed class MapControl : Control, IAsyncDisposable
             oldCenter.X + previousWorld.X - currentWorld.X,
             oldCenter.Y + previousWorld.Y - currentWorld.Y);
 
-        ApplyCamera(
-            WebMercator.Unproject(newCenterWorld),
-            viewport.Camera.Zoom,
-            refreshCoverage: false);
+        var requestedCenter = WebMercator.Unproject(newCenterWorld);
+        if (!RequestAdapterCamera(requestedCenter, viewport.Camera.Zoom))
+        {
+            ApplyCamera(requestedCenter, viewport.Camera.Zoom, refreshCoverage: false);
+        }
         _previousPointer = current;
         e.PreventGestureRecognition();
         e.Handled = true;
@@ -514,7 +547,7 @@ public sealed class MapControl : Control, IAsyncDisposable
             return false;
         }
 
-        var viewport = _controller.Viewport;
+        var viewport = GetInputViewport();
         var requestedZoom = viewport.Camera.Zoom + delta * WheelZoomStep;
         // Clamp before constructing the provisional projector. The anchor is
         // solved against the effective zoom, not the out-of-range request.
@@ -541,10 +574,11 @@ public sealed class MapControl : Control, IAsyncDisposable
             oldCenter.X + worldBefore.X - worldAtProvisional.X,
             oldCenter.Y + worldBefore.Y - worldAtProvisional.Y);
 
-        ApplyCamera(
-            WebMercator.Unproject(newCenterWorld),
-            effectiveZoom,
-            refreshCoverage: false);
+        var requestedCenter = WebMercator.Unproject(newCenterWorld);
+        if (!RequestAdapterCamera(requestedCenter, effectiveZoom))
+        {
+            ApplyCamera(requestedCenter, effectiveZoom, refreshCoverage: false);
+        }
         return true;
     }
 
@@ -566,6 +600,8 @@ public sealed class MapControl : Control, IAsyncDisposable
         StopPointerInteraction(refreshCoverage: false);
         _disposed = true;
 
+        NotifyPresentationControlDisposed();
+
         var shutdown = DisposeControllerAsync();
         _disposeTask = shutdown;
         return new ValueTask(shutdown);
@@ -582,6 +618,10 @@ public sealed class MapControl : Control, IAsyncDisposable
             else
             {
                 await _controller.DisposeAsync().ConfigureAwait(false);
+            }
+            if (_adapterControlDisposeTask is { } adapterCleanup)
+            {
+                await adapterCleanup.ConfigureAwait(false);
             }
         }
         catch (Exception exception)
@@ -687,7 +727,10 @@ public sealed class MapControl : Control, IAsyncDisposable
             return;
         }
 
-        CommitCamera();
+        if (!NotifyAdapterCameraPropertyChanged())
+        {
+            CommitCamera();
+        }
     }
 
     private void OnZoomChanged(AvaloniaPropertyChangedEventArgs args)
@@ -698,7 +741,10 @@ public sealed class MapControl : Control, IAsyncDisposable
             return;
         }
 
-        CommitCamera();
+        if (!NotifyAdapterCameraPropertyChanged())
+        {
+            CommitCamera();
+        }
     }
 
     private void OnMinimumZoomChanged(AvaloniaPropertyChangedEventArgs args)
@@ -750,6 +796,8 @@ public sealed class MapControl : Control, IAsyncDisposable
             return;
         }
 
+        ClaimLegacyProperty(args.GetNewValue<CompiledStyle?>());
+
         _interactiveRefresh.CancelWithoutRefresh();
         var style = args.GetNewValue<CompiledStyle?>();
         if (!_runtimeBindingTransition
@@ -783,6 +831,8 @@ public sealed class MapControl : Control, IAsyncDisposable
             return;
         }
 
+        ClaimLegacyProperty(args.GetNewValue<StyleRuntimeBinding?>());
+
         var binding = args.GetNewValue<StyleRuntimeBinding?>();
         _interactiveRefresh.CancelWithoutRefresh();
         _controller.SetStyleRuntimeBinding(binding);
@@ -810,6 +860,8 @@ public sealed class MapControl : Control, IAsyncDisposable
         {
             return;
         }
+
+        ClaimLegacyProperty(args.GetNewValue<IMvtTileSource?>());
 
         _interactiveRefresh.CancelWithoutRefresh();
         var source = args.GetNewValue<IMvtTileSource?>();
@@ -919,6 +971,14 @@ public sealed class MapControl : Control, IAsyncDisposable
         RequestInvalidate();
     }
 
+    private void UpdatePresentationViewport(SizeD logicalSize, double deviceScale)
+    {
+        if (!RequestAdapterViewport(logicalSize, deviceScale))
+        {
+            UpdateViewportMetrics(logicalSize, deviceScale);
+        }
+    }
+
     private double GetRenderScaling()
     {
         var scale = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
@@ -945,6 +1005,11 @@ public sealed class MapControl : Control, IAsyncDisposable
 
     private double CoerceMinimumZoom(double value)
     {
+        if (_presentationMode is MapPresentationMode.AdapterLive or MapPresentationMode.AdapterVacant
+            && value != GetValue(MinimumZoomProperty))
+        {
+            throw new InvalidOperationException("Zoom bounds are fixed in adapter mode.");
+        }
         if (!double.IsFinite(value)
             || value < 0
             || value > TileId.MaxZoomLevel
@@ -961,6 +1026,11 @@ public sealed class MapControl : Control, IAsyncDisposable
 
     private double CoerceMaximumZoom(double value)
     {
+        if (_presentationMode is MapPresentationMode.AdapterLive or MapPresentationMode.AdapterVacant
+            && value != GetValue(MaximumZoomProperty))
+        {
+            throw new InvalidOperationException("Zoom bounds are fixed in adapter mode.");
+        }
         if (!double.IsFinite(value)
             || value < 0
             || value > TileId.MaxZoomLevel

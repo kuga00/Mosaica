@@ -11,9 +11,9 @@ internal interface IAnimationFrameScheduler
 /// <summary>Production adapter for Avalonia's frame scheduler.</summary>
 internal sealed class AvaloniaAnimationFrameScheduler : IAnimationFrameScheduler
 {
-    private readonly Control _owner;
+    private readonly global::Avalonia.Controls.Control _owner;
 
-    internal AvaloniaAnimationFrameScheduler(Control owner)
+    internal AvaloniaAnimationFrameScheduler(global::Avalonia.Controls.Control owner)
     {
         _owner = owner ?? throw new ArgumentNullException(nameof(owner));
     }

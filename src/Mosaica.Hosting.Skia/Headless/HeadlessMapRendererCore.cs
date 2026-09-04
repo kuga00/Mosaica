@@ -43,6 +43,10 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
     internal bool WorkerWakeScheduledForTesting { get { lock (_gate) return _workerWakeScheduled; } }
     internal int WorkerSignalCountForTesting => _queueSignal.CurrentCount;
     internal bool IsGateEnteredForTesting => Monitor.IsEntered(_gate);
+    internal void ThrowIfDisposed()
+    {
+        lock (_gate) ThrowIfDisposedLocked();
+    }
     internal bool TimeoutCallForTesting(long callId)
     {
         RenderCall? call;
@@ -313,12 +317,14 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
                 _hooks?.AfterSurfaceCreate?.Invoke(call.Id);
                 surface.Canvas.Clear(SKColors.Transparent);
                 frame.Render(surface);
+                call.Request.AttributionPlan?.Burn(surface.Canvas);
                 using var image = surface.OwnedSurface!.Snapshot();
                 using var encoded = image.Encode(SKEncodedImageFormat.Png, 100)
                     ?? throw new InvalidOperationException("Skia could not encode the rendered image as PNG.");
                 candidate = new HeadlessCoreRenderResult(
                     encoded.ToArray(), call.Request.Width, call.Request.Height,
-                    call.Request.Revision, call.Request.Attribution, frame.IsComplete);
+                    call.Request.Revision, call.Request.Attribution, frame.IsComplete,
+                    call.Request.AttributionPlan?.AdjacentManifest);
             }
         }
         catch (Exception exception) when (!IsProcessFatal(exception))
@@ -501,7 +507,7 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
             new CameraState(WebMercator.Project(snapshot.Camera.Center), snapshot.Camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(snapshot.Viewport.Width, snapshot.Viewport.Height), snapshot.Viewport.DeviceScale));
         return new RenderRequest(snapshot.Revision, snapshot.Attribution, snapshot.Content,
-            options.Readiness, options.Timeout, width, height, viewport);
+            options.Readiness, options.Timeout, width, height, viewport, options.AttributionPlan);
     }
 
     private static int CheckedDimension(double logical, double scale, string parameterName)
@@ -586,7 +592,8 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
         TimeSpan Timeout,
         int Width,
         int Height,
-        ViewportSnapshot Viewport);
+        ViewportSnapshot Viewport,
+        HeadlessAttributionRenderPlan? AttributionPlan);
 
     private sealed record CancellationCallback(HeadlessMapRendererCore Owner, RenderCall Call);
     private sealed record DeadlineCallback(HeadlessMapRendererCore Owner, RenderCall Call);

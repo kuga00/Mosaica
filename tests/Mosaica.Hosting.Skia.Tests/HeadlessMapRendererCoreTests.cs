@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using Mosaica.Control;
 using Mosaica.Core;
@@ -15,11 +16,17 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class HeadlessMapRendererCoreTests
 {
     [Fact]
-    public void A1_E1KeepsThePublicSurfaceAndAddsOnlyTheOneWayControlReference()
+    public void A1_A9_E2AddsOnlyTheApprovedAtomicPublicSurfaceAndKeepsOneWayControlReference()
     {
         var assembly = typeof(MapSession).Assembly;
         Assert.Equal(
-            new[] { typeof(MapFrame), typeof(MapFrameInvalidatedEventArgs), typeof(MapSession) }
+            new[]
+            {
+                typeof(HeadlessAttributionOutput), typeof(HeadlessAttributionTextOptions),
+                typeof(HeadlessFrameReadiness), typeof(HeadlessMapRenderer),
+                typeof(HeadlessRenderOptions), typeof(HeadlessRenderResult),
+                typeof(MapFrame), typeof(MapFrameInvalidatedEventArgs), typeof(MapSession),
+            }
                 .OrderBy(static type => type.FullName, StringComparer.Ordinal),
             assembly.GetExportedTypes()
                 .Where(static type => type.Namespace == "Mosaica.Hosting.Skia")
@@ -1251,6 +1258,517 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, Assert.IsType<MultiSourceMapFrame>(accepted).DisposeCountForTesting);
     }
 
+    [Fact]
+    public void A9_PublicOptionsAndResultsUseClosedValuesAndDefensiveBuffers()
+    {
+        var source = new byte[] { 1, 2, 3 };
+        var text = new HeadlessAttributionTextOptions(source, 12);
+        source[0] = 9;
+        Assert.Equal(new byte[] { 1, 2, 3 }, text.OpenTypeFontBytes.ToArray());
+        Assert.True(MemoryMarshal.TryGetArray(text.OpenTypeFontBytes, out var exposedFont));
+        exposedFont.Array![exposedFont.Offset] = 8;
+        Assert.Equal((byte)1, text.OpenTypeFontBytes.Span[0]);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new HeadlessAttributionTextOptions(Array.Empty<byte>(), 12));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new HeadlessAttributionTextOptions(new byte[] { 1 }, float.NaN));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new HeadlessRenderOptions(
+            HeadlessAttributionOutput.None, HeadlessFrameReadiness.FirstMatchingFrame, TimeSpan.FromSeconds(1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new HeadlessRenderOptions(
+            (HeadlessAttributionOutput)4, HeadlessFrameReadiness.FirstMatchingFrame, TimeSpan.FromSeconds(1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest, (HeadlessFrameReadiness)2, TimeSpan.FromSeconds(1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest, HeadlessFrameReadiness.FirstMatchingFrame, TimeSpan.Zero));
+        Assert.Throws<ArgumentException>(() => new HeadlessRenderOptions(
+            HeadlessAttributionOutput.BurnIntoImage, HeadlessFrameReadiness.FirstMatchingFrame,
+            TimeSpan.FromSeconds(1)));
+        var adjacentOnly = new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest, HeadlessFrameReadiness.CompleteVisibleTiles,
+            TimeSpan.FromHours(24), text);
+        Assert.Same(text, adjacentOnly.TextOptions);
+
+        Assert.Equal(1, new HeadlessAttributionTextOptions(new byte[1], 12).OpenTypeFontBytes.Length);
+        Assert.Equal(16_777_216,
+            new HeadlessAttributionTextOptions(new byte[16_777_216], 256).OpenTypeFontBytes.Length);
+        foreach (var invalidSize in new[] { 11.999f, 256.001f, float.NegativeInfinity, float.PositiveInfinity })
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                new HeadlessAttributionTextOptions(new byte[1], invalidSize));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new HeadlessAttributionTextOptions(new byte[16_777_217], 12));
+        Assert.NotNull(new HeadlessRenderOptions(
+            HeadlessAttributionOutput.BurnIntoImage | HeadlessAttributionOutput.AdjacentManifest,
+            HeadlessFrameReadiness.FirstMatchingFrame, TimeSpan.FromTicks(1), text));
+        Assert.NotNull(new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest, HeadlessFrameReadiness.FirstMatchingFrame,
+            TimeSpan.FromHours(24)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest, HeadlessFrameReadiness.FirstMatchingFrame,
+            TimeSpan.FromHours(24).Add(TimeSpan.FromTicks(1))));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest, HeadlessFrameReadiness.FirstMatchingFrame,
+            TimeSpan.FromTicks(-1)));
+    }
+
+    [Fact]
+    public async Task A10_PublicValidationMatrixFailsBeforeAdmissionAndAdjacentOnlySkipsFontWork()
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var admissions = 0;
+        var fontChecks = 0;
+        var renderer = new HeadlessMapRenderer(new HeadlessCoreTestHooks
+        {
+            RequestAdmitted = (_, _, _) => admissions++,
+            ExecuteOverride = (_, _) => ValueTask.FromResult(Result(snapshot)),
+        }, new HeadlessAttributionTestHooks
+        {
+            ValidateFont = _ => { fontChecks++; return false; },
+        });
+        var adjacent = new HeadlessRenderOptions(HeadlessAttributionOutput.AdjacentManifest,
+            HeadlessFrameReadiness.FirstMatchingFrame, TimeSpan.FromSeconds(1),
+            new HeadlessAttributionTextOptions(new byte[] { 1 }, 12));
+
+        var result = await renderer.RenderAsync(snapshot, adjacent);
+        Assert.NotNull(result.AdjacentManifest);
+        Assert.Equal(1, admissions);
+        Assert.Equal(0, fontChecks);
+
+        admissions = 0;
+        Assert.Throws<ArgumentNullException>(() => renderer.RenderAsync(null!, adjacent));
+        Assert.Throws<ArgumentNullException>(() => renderer.RenderAsync(snapshot, null!));
+        using (var canceled = new CancellationTokenSource())
+        {
+            canceled.Cancel();
+            Assert.Throws<OperationCanceledException>(() => renderer.RenderAsync(snapshot, adjacent, canceled.Token));
+        }
+        var stopped = CloneSnapshot(snapshot, isRunning: false);
+        Assert.Throws<InvalidOperationException>(() => renderer.RenderAsync(stopped, adjacent));
+        var noContent = CloneSnapshot(snapshot, content: null, replaceContent: true);
+        Assert.Throws<InvalidOperationException>(() => renderer.RenderAsync(noContent, adjacent));
+        var wrongAttribution = CreateAttributionSnapshot(snapshot.Revision + 1,
+            snapshot.Attribution.ComplianceState, snapshot.Attribution.Entries,
+            snapshot.Attribution.Issues, snapshot.Attribution.CoveredResources);
+        Assert.Throws<InvalidOperationException>(() => renderer.RenderAsync(
+            CloneSnapshot(snapshot, attribution: wrongAttribution), adjacent));
+        foreach (var viewport in new[]
+                 {
+                     default(MapViewport),
+                     new MapViewport(8192, 8192, 1),
+                     new MapViewport(8192, 8192, 1.0001),
+                 })
+        {
+            var candidate = CloneSnapshot(snapshot, viewport: viewport);
+            if (viewport.Width == 8192 && viewport.DeviceScale == 1)
+                Assert.Equal((8192, 8192), HeadlessAttributionRenderer.CheckedDimensions(candidate));
+            else
+                Assert.Throws<ArgumentOutOfRangeException>(() => renderer.RenderAsync(candidate, adjacent));
+        }
+        Assert.Equal(0, admissions);
+        await renderer.DisposeAsync();
+        Assert.Throws<ObjectDisposedException>(() => renderer.RenderAsync(snapshot, adjacent));
+    }
+
+    [Fact]
+    public async Task A10_MissingColonGlyphFailsBeforeCoreAdmissionSessionOrSurface()
+    {
+        var entry = new AttributionEntry("provider", "Credit",
+            [new AttributionLink(AttributionLinkKind.Origin, "Site", new Uri("https://example.test/"))]);
+        var snapshot = await SnapshotAsync(ContentWithAttribution([entry]), 240, 120);
+        var admissions = 0;
+        var sessions = 0;
+        var surfaces = 0;
+        var colonCount = 0;
+        var renderer = new HeadlessMapRenderer(new HeadlessCoreTestHooks
+        {
+            RequestAdmitted = (_, _, _) => admissions++,
+            BeforeSessionCreate = _ => sessions++,
+            AfterSurfaceCreate = _ => surfaces++,
+        }, SyntheticAttributionHooks(codePoint =>
+            codePoint != ':' || Interlocked.Increment(ref colonCount) != 2));
+        var options = new HeadlessRenderOptions(
+            HeadlessAttributionOutput.BurnIntoImage,
+            HeadlessFrameReadiness.FirstMatchingFrame,
+            TimeSpan.FromSeconds(5),
+            new HeadlessAttributionTextOptions(new byte[] { 1 }, 12));
+
+        Assert.Throws<ArgumentException>(() => renderer.RenderAsync(snapshot, options));
+        Assert.Equal(0, admissions);
+        Assert.Equal(0, sessions);
+        Assert.Equal(0, surfaces);
+        await renderer.DisposeAsync();
+
+        var invalidFontAdmissions = 0;
+        var invalidFontRenderer = new HeadlessMapRenderer(new HeadlessCoreTestHooks
+        {
+            RequestAdmitted = (_, _, _) => invalidFontAdmissions++,
+        }, null);
+        Assert.Throws<ArgumentException>(() => invalidFontRenderer.RenderAsync(snapshot, options));
+        Assert.Equal(0, invalidFontAdmissions);
+        await invalidFontRenderer.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A11_AdjacentManifestUsesCanonicalOrderShapeEscapingAndOriginalUri()
+    {
+        var entry = new AttributionEntry("provider", "Credit © <x>",
+            [new AttributionLink(AttributionLinkKind.Origin, "Site", new Uri("https://example.test/a?x=1&y=2"))]);
+        var snapshot = await SnapshotAsync(ContentWithAttribution([entry]), 320, 200);
+        var actual = HeadlessAttributionRenderer.CreateManifest(snapshot.Attribution);
+        var covered = string.Join(',', snapshot.Attribution.CoveredResources.Select(static key =>
+            $"{{\"kind\":\"{key.Kind}\",\"resourceId\":\"{key.ResourceId}\",\"contentIdentity\":\"{key.ContentIdentity}\",\"originKind\":\"{key.OriginKind}\",\"bindingId\":\"{key.BindingId:D}\"}}"));
+        var expected = $"{{\"revision\":{snapshot.Revision},\"complianceState\":\"Resolved\",\"entries\":[{{\"providerId\":\"provider\",\"displayText\":\"Credit \\u00A9 \\u003Cx\\u003E\",\"links\":[{{\"kind\":\"Origin\",\"label\":\"Site\",\"uri\":\"https://example.test/a?x=1\\u0026y=2\"}}]}}],\"issues\":[],\"coveredResources\":[{covered}]}}";
+        Assert.Equal(expected, actual);
+        Assert.DoesNotContain('\n', actual);
+        Assert.DoesNotContain('\r', actual);
+        using var document = System.Text.Json.JsonDocument.Parse(actual);
+        Assert.Equal(snapshot.Revision, document.RootElement.GetProperty("revision").GetUInt64());
+        Assert.Equal(new[] { "revision", "complianceState", "entries", "issues", "coveredResources" },
+            document.RootElement.EnumerateObject().Select(static property => property.Name));
+
+        var unknownSnapshot = await SnapshotAsync(ContentWithSourceDeclaration(
+            AttributionDeclaration.Unknown("unknown test"), AttributionPolicy.AllowUnknown), 320, 200);
+        using var unknownDocument = System.Text.Json.JsonDocument.Parse(
+            HeadlessAttributionRenderer.CreateManifest(unknownSnapshot.Attribution));
+        var issue = Assert.Single(unknownDocument.RootElement.GetProperty("issues").EnumerateArray());
+        Assert.Equal(new[] { "kind", "key", "message", "inputKinds" },
+            issue.EnumerateObject().Select(static property => property.Name));
+        Assert.Equal(new[] { "kind", "resourceId", "contentIdentity", "originKind", "bindingId" },
+            issue.GetProperty("key").EnumerateObject().Select(static property => property.Name));
+        Assert.Equal("Caller", Assert.Single(issue.GetProperty("inputKinds").EnumerateArray()).GetString());
+
+        var emptySnapshot = await SnapshotAsync(Content("a"), 16, 16);
+        Assert.Contains("\"entries\":[],\"issues\":[]",
+            HeadlessAttributionRenderer.CreateManifest(emptySnapshot.Attribution), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A11_ManifestExactFullShapePreservesEveryArrayAndEscapedField()
+    {
+        var key1 = CreateResourceKey(AttributionResourceKind.Data, "r\"1", "c\\1\n©<>&",
+            AttributionResourceOriginKind.Uri, Guid.Parse("00000000-0000-0000-0000-0000000000ab"));
+        var key2 = CreateResourceKey(AttributionResourceKind.Glyphs, "r2", "c2",
+            AttributionResourceOriginKind.Generated, Guid.Parse("ABCDEFAB-CDEF-ABCD-EFAB-CDEFABCDEFAB"));
+        var issues = new[]
+        {
+            CreateIssue(AttributionIssueKind.Missing, key1, "m\"\\\n©<>&",
+                [AttributionInputKind.ContainerMetadata, AttributionInputKind.Caller]),
+            CreateIssue(AttributionIssueKind.Invalid, key2, "second", Array.Empty<AttributionInputKind>()),
+        };
+        var entries = new[]
+        {
+            new AttributionEntry("p\"1", "d\\1\n©<>&",
+            [
+                new AttributionLink(AttributionLinkKind.Origin, "l1", new Uri("https://example.test/a%2fb?x=1&y=2")),
+                new AttributionLink(AttributionLinkKind.Terms, "l2", new Uri("https://example.test/T")),
+            ]),
+            new AttributionEntry("p2", "d2", Array.Empty<AttributionLink>()),
+        };
+        var snapshot = CreateAttributionSnapshot(42, AttributionComplianceState.Invalid,
+            entries, issues, [key2, key1]);
+
+        const string expected = "{\"revision\":42,\"complianceState\":\"Invalid\",\"entries\":[{\"providerId\":\"p\\u00221\",\"displayText\":\"d\\\\1\\n\\u00A9\\u003C\\u003E\\u0026\",\"links\":[{\"kind\":\"Origin\",\"label\":\"l1\",\"uri\":\"https://example.test/a%2fb?x=1\\u0026y=2\"},{\"kind\":\"Terms\",\"label\":\"l2\",\"uri\":\"https://example.test/T\"}]},{\"providerId\":\"p2\",\"displayText\":\"d2\",\"links\":[]}],\"issues\":[{\"kind\":\"Missing\",\"key\":{\"kind\":\"Data\",\"resourceId\":\"r\\u00221\",\"contentIdentity\":\"c\\\\1\\n\\u00A9\\u003C\\u003E\\u0026\",\"originKind\":\"Uri\",\"bindingId\":\"00000000-0000-0000-0000-0000000000ab\"},\"message\":\"m\\u0022\\\\\\n\\u00A9\\u003C\\u003E\\u0026\",\"inputKinds\":[\"ContainerMetadata\",\"Caller\"]},{\"kind\":\"Invalid\",\"key\":{\"kind\":\"Glyphs\",\"resourceId\":\"r2\",\"contentIdentity\":\"c2\",\"originKind\":\"Generated\",\"bindingId\":\"abcdefab-cdef-abcd-efab-cdefabcdefab\"},\"message\":\"second\",\"inputKinds\":[]}],\"coveredResources\":[{\"kind\":\"Glyphs\",\"resourceId\":\"r2\",\"contentIdentity\":\"c2\",\"originKind\":\"Generated\",\"bindingId\":\"abcdefab-cdef-abcd-efab-cdefabcdefab\"},{\"kind\":\"Data\",\"resourceId\":\"r\\u00221\",\"contentIdentity\":\"c\\\\1\\n\\u00A9\\u003C\\u003E\\u0026\",\"originKind\":\"Uri\",\"bindingId\":\"00000000-0000-0000-0000-0000000000ab\"}]}";
+        Assert.Equal(expected, HeadlessAttributionRenderer.CreateManifest(snapshot));
+    }
+
+    [Fact]
+    public async Task A12_BurnLayoutPreservesParagraphOrderSpacesBoundsPaddingAndAnchors()
+    {
+        var entry = new AttributionEntry("provider", "Display text",
+            [new AttributionLink(AttributionLinkKind.License, "Terms", new Uri("https://example.test/license"))]);
+        var snapshot = await SnapshotAsync(ContentWithAttribution([entry]), 320, 200);
+        HeadlessBurnLayout? observed = null;
+        var hooks = SyntheticAttributionHooks(_ => true);
+        hooks.LayoutObserved = layout => observed = layout;
+        _ = HeadlessAttributionRenderer.Prepare(snapshot.Attribution, 320, 200,
+            HeadlessAttributionOutput.BurnIntoImage,
+            new HeadlessAttributionTextOptions(new byte[] { 1 }, 12), hooks);
+        var layout = Assert.IsType<HeadlessBurnLayout>(observed);
+        Assert.Equal(312, layout.BoxRightExclusive);
+        Assert.Equal(192, layout.BoxBottomExclusive);
+        Assert.Equal(14, layout.LineAdvance);
+        Assert.Equal(3, layout.ParagraphGap);
+        Assert.Equal(new[] { "Display text", "Terms: https://example.test/license" },
+            layout.Lines.Select(static line => line.Text));
+        Assert.Equal(new[] { 0, 1 }, layout.Lines.Select(static line => line.ParagraphIndex));
+        Assert.Equal(148, layout.BoxTop);
+        Assert.Equal(new[] { 165, 182 }, layout.Lines.Select(static line => line.BaselineY));
+        Assert.All(layout.Lines, line =>
+        {
+            Assert.True(line.OriginX + line.PixelLeft >= layout.BoxLeft + 6);
+            Assert.True(line.OriginX + line.PixelRight <= layout.BoxRightExclusive - 6);
+        });
+        Assert.True(layout.BoxLeft >= 8);
+        Assert.True(layout.BoxTop >= 8);
+    }
+
+    [Fact]
+    public async Task A12_WrapBudgetPreservesSpacesAndSplitsOnlyAtUnicodeScalarBoundaries()
+    {
+        var entry = new AttributionEntry("provider", "A 😀B", Array.Empty<AttributionLink>());
+        var snapshot = await SnapshotAsync(ContentWithAttribution([entry]), 38, 100);
+        HeadlessBurnLayout? observed = null;
+        var hooks = new HeadlessAttributionTestHooks
+        {
+            ValidateFont = static _ => true,
+            HasGlyph = static _ => true,
+            Metrics = new HeadlessFontMetrics(-8, 2, 10),
+            Measure = static value =>
+            {
+                var width = value.EnumerateRunes().Count() * 5f;
+                return new HeadlessTextMeasurement(width, new SKRect(0, -8, width, 2));
+            },
+            LayoutObserved = layout => observed = layout,
+            DrawOverride = static (_, _) => { },
+        };
+        _ = HeadlessAttributionRenderer.Prepare(snapshot.Attribution, 38, 100,
+            HeadlessAttributionOutput.BurnIntoImage,
+            new HeadlessAttributionTextOptions(new byte[] { 1 }, 12), hooks);
+        var layout = Assert.IsType<HeadlessBurnLayout>(observed);
+        Assert.Equal(10, 38 - 28);
+        Assert.Equal(new[] { "A ", "😀B" }, layout.Lines.Select(static line => line.Text));
+        Assert.All(layout.Lines, static line =>
+            Assert.DoesNotContain('\uFFFD', line.Text));
+    }
+
+    [Fact]
+    public async Task A12_ExactFitOverhangMetricsAndFailureBoundariesAreDeterministic()
+    {
+        var snapshot = await SnapshotAsync(ContentWithAttribution(
+            [new AttributionEntry("p", "ABC", Array.Empty<AttributionLink>())]), 43, 80);
+        HeadlessBurnLayout? observed = null;
+        var hooks = SyntheticAttributionHooks(_ => true);
+        hooks.Metrics = new HeadlessFontMetrics(-7.2f, 2.1f, 10.1f);
+        hooks.Measure = value => value switch
+        {
+            "A" => new HeadlessTextMeasurement(4, new SKRect(-1.2f, -9.2f, 4.1f, 3.2f)),
+            "AB" => new HeadlessTextMeasurement(9, new SKRect(-1.2f, -9.2f, 12.8f, 3.2f)),
+            "ABC" => new HeadlessTextMeasurement(14, new SKRect(0, -9.2f, 15.2f, 3.2f)),
+            "B" => new HeadlessTextMeasurement(5, new SKRect(0, -9.2f, 5, 3.2f)),
+            "BC" => new HeadlessTextMeasurement(10, new SKRect(0, -9.2f, 10, 3.2f)),
+            "C" => new HeadlessTextMeasurement(5, new SKRect(0, -9.2f, 5, 3.2f)),
+            _ => throw new Xunit.Sdk.XunitException(value),
+        };
+        hooks.LayoutObserved = value => observed = value;
+        _ = HeadlessAttributionRenderer.Prepare(snapshot.Attribution, 43, 80,
+            HeadlessAttributionOutput.BurnIntoImage,
+            new HeadlessAttributionTextOptions(new byte[] { 1 }, 12), hooks);
+        var layout = Assert.IsType<HeadlessBurnLayout>(observed);
+        Assert.Equal(15, 43 - 28);
+        Assert.Equal(new[] { "AB", "C" }, layout.Lines.Select(static line => line.Text));
+        Assert.Equal(15, layout.Lines[0].PixelRight - layout.Lines[0].PixelLeft);
+        Assert.Equal(11, layout.LineAdvance);
+        Assert.Equal(3, layout.ParagraphGap);
+        Assert.Equal(layout.BoxRightExclusive - 6,
+            layout.Lines[0].OriginX + layout.Lines[0].PixelRight);
+        Assert.True(layout.Lines[0].OriginX + layout.Lines[0].PixelLeft >= layout.BoxLeft + 6);
+        Assert.Equal(72, layout.BoxBottomExclusive);
+        Assert.True(layout.BoxLeft >= 8 && layout.BoxTop >= 8);
+
+        foreach (var broken in new[]
+                 {
+                     new HeadlessFontMetrics(float.NaN, 2, 10),
+                     new HeadlessFontMetrics(-8, float.PositiveInfinity, 10),
+                     new HeadlessFontMetrics(-8, 2, 0),
+                 })
+        {
+            var invalid = SyntheticAttributionHooks(_ => true);
+            invalid.Metrics = broken;
+            Assert.Throws<InvalidOperationException>(() => HeadlessAttributionRenderer.Prepare(
+                snapshot.Attribution, 43, 80, HeadlessAttributionOutput.BurnIntoImage,
+                new HeadlessAttributionTextOptions(new byte[] { 1 }, 12), invalid));
+        }
+        var nonfinite = SyntheticAttributionHooks(_ => true);
+        nonfinite.Measure = _ => new HeadlessTextMeasurement(float.NaN, SKRect.Empty);
+        Assert.Throws<InvalidOperationException>(() => HeadlessAttributionRenderer.Prepare(
+            snapshot.Attribution, 43, 80, HeadlessAttributionOutput.BurnIntoImage,
+            new HeadlessAttributionTextOptions(new byte[] { 1 }, 12), nonfinite));
+        Assert.Throws<InvalidOperationException>(() => HeadlessAttributionRenderer.Prepare(
+            snapshot.Attribution, 28, 80, HeadlessAttributionOutput.BurnIntoImage,
+            new HeadlessAttributionTextOptions(new byte[] { 1 }, 12), hooks));
+        Assert.Throws<InvalidOperationException>(() => HeadlessAttributionRenderer.Prepare(
+            snapshot.Attribution, 43, 20, HeadlessAttributionOutput.BurnIntoImage,
+            new HeadlessAttributionTextOptions(new byte[] { 1 }, 12), hooks));
+
+        var tooWideSnapshot = await SnapshotAsync(ContentWithAttribution(
+            [new AttributionEntry("p", "Z", Array.Empty<AttributionLink>())]), 43, 80);
+        var singleTooWide = SyntheticAttributionHooks(_ => true);
+        singleTooWide.Measure = _ => new HeadlessTextMeasurement(16, new SKRect(0, -8, 16, 2));
+        Assert.Throws<InvalidOperationException>(() => HeadlessAttributionRenderer.Prepare(
+            tooWideSnapshot.Attribution, 43, 80, HeadlessAttributionOutput.BurnIntoImage,
+            new HeadlessAttributionTextOptions(new byte[] { 1 }, 12), singleTooWide));
+    }
+
+    [Fact]
+    public async Task A13_CombinedModeKeepsBurnLayoutAndAdjacentManifestParity()
+    {
+        var entry = new AttributionEntry("provider", "Credit",
+            [new AttributionLink(AttributionLinkKind.Provider, "Home", new Uri("https://example.test/"))]);
+        var snapshot = await SnapshotAsync(ContentWithAttribution([entry]), 320, 200);
+        HeadlessBurnLayout? burnLayout = null;
+        HeadlessBurnLayout? combinedLayout = null;
+        var burnHooks = SyntheticAttributionHooks(_ => true);
+        burnHooks.LayoutObserved = layout => burnLayout = layout;
+        var combinedHooks = SyntheticAttributionHooks(_ => true);
+        combinedHooks.LayoutObserved = layout => combinedLayout = layout;
+        var text = new HeadlessAttributionTextOptions(new byte[] { 1 }, 12);
+        var burn = HeadlessAttributionRenderer.Prepare(snapshot.Attribution, 320, 200,
+            HeadlessAttributionOutput.BurnIntoImage, text, burnHooks);
+        var adjacent = HeadlessAttributionRenderer.Prepare(snapshot.Attribution, 320, 200,
+            HeadlessAttributionOutput.AdjacentManifest, null);
+        var combined = HeadlessAttributionRenderer.Prepare(snapshot.Attribution, 320, 200,
+            HeadlessAttributionOutput.BurnIntoImage | HeadlessAttributionOutput.AdjacentManifest,
+            text, combinedHooks);
+        Assert.Null(burn.AdjacentManifest);
+        Assert.Equal(adjacent.AdjacentManifest, combined.AdjacentManifest);
+        Assert.Equal(burnLayout!.Lines.Select(static line => (line.Text, line.OriginX, line.BaselineY)),
+            combinedLayout!.Lines.Select(static line => (line.Text, line.OriginX, line.BaselineY)));
+        Assert.Equal((burnLayout.BoxLeft, burnLayout.BoxTop, burnLayout.BoxRightExclusive, burnLayout.BoxBottomExclusive),
+            (combinedLayout.BoxLeft, combinedLayout.BoxTop, combinedLayout.BoxRightExclusive, combinedLayout.BoxBottomExclusive));
+    }
+
+    [Fact]
+    public async Task A12_A13_RealPngBurnDrawsEveryParagraphWithFixedColorsAndCombinedPixelParity()
+    {
+        var entries = new[]
+        {
+            new AttributionEntry("p1", "First credit",
+            [
+                new AttributionLink(AttributionLinkKind.Origin, "Origin", new Uri("https://a.test/")),
+                new AttributionLink(AttributionLinkKind.License, "License", new Uri("https://a.test/license")),
+            ]),
+            new AttributionEntry("p2", "Second credit",
+            [new AttributionLink(AttributionLinkKind.Provider, "Home", new Uri("https://b.test/"))]),
+        };
+        var snapshot = await SnapshotAsync(ContentWithAttribution(entries), 480, 260);
+        var fontBytes = CreateDeterministicTestFont();
+        using (var fontData = SKData.CreateCopy(fontBytes))
+        using (var typeface = Assert.IsType<SKTypeface>(SKTypeface.FromData(fontData)))
+            Assert.All("First creditOrigin: https://a.test/LicenseSecondHomeb".Distinct(), character =>
+                Assert.NotEqual(0, typeface.GetGlyph(character)));
+        var text = new HeadlessAttributionTextOptions(fontBytes, 14);
+        HeadlessBurnLayout? burnLayout = null;
+        HeadlessBurnLayout? combinedLayout = null;
+        await using var burnRenderer = new HeadlessMapRenderer(null,
+            new HeadlessAttributionTestHooks { LayoutObserved = value => burnLayout = value });
+        await using var combinedRenderer = new HeadlessMapRenderer(null,
+            new HeadlessAttributionTestHooks { LayoutObserved = value => combinedLayout = value });
+        await using var adjacentRenderer = new HeadlessMapRenderer();
+        var burn = await burnRenderer.RenderAsync(snapshot, new HeadlessRenderOptions(
+            HeadlessAttributionOutput.BurnIntoImage, HeadlessFrameReadiness.CompleteVisibleTiles,
+            TimeSpan.FromSeconds(10), text));
+        var combined = await combinedRenderer.RenderAsync(snapshot, new HeadlessRenderOptions(
+            HeadlessAttributionOutput.BurnIntoImage | HeadlessAttributionOutput.AdjacentManifest,
+            HeadlessFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10), text));
+        var adjacent = await adjacentRenderer.RenderAsync(snapshot, new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest, HeadlessFrameReadiness.CompleteVisibleTiles,
+            TimeSpan.FromSeconds(10)));
+
+        using var burnBitmap = Assert.IsType<SKBitmap>(SKBitmap.Decode(burn.ImageBytes.ToArray()));
+        using var combinedBitmap = Assert.IsType<SKBitmap>(SKBitmap.Decode(combined.ImageBytes.ToArray()));
+        using var adjacentBitmap = Assert.IsType<SKBitmap>(SKBitmap.Decode(adjacent.ImageBytes.ToArray()));
+        Assert.Equal(burnBitmap.Pixels, combinedBitmap.Pixels);
+        Assert.Equal(HeadlessAttributionRenderer.CreateManifest(snapshot.Attribution), combined.AdjacentManifest);
+        Assert.Null(burn.AdjacentManifest);
+        Assert.NotNull(adjacent.AdjacentManifest);
+        var layout = Assert.IsType<HeadlessBurnLayout>(burnLayout);
+        Assert.Equal(layout.Lines.Select(static line => line.Text),
+            Assert.IsType<HeadlessBurnLayout>(combinedLayout).Lines.Select(static line => line.Text));
+        Assert.Equal(new[]
+        {
+            "First credit", "Origin: https://a.test/", "License: https://a.test/license",
+            "Second credit", "Home: https://b.test/",
+        }, layout.Lines.Select(static line => line.Text));
+
+        var backgroundPixels = 0;
+        var whiteGlyphPixels = 0;
+        for (var y = layout.BoxTop; y < layout.BoxBottomExclusive; y++)
+        for (var x = layout.BoxLeft; x < layout.BoxRightExclusive; x++)
+        {
+            var pixel = burnBitmap.GetPixel(x, y);
+            if (pixel.Alpha == 0xB3 && pixel.Red == 0 && pixel.Green == 0 && pixel.Blue == 0)
+                backgroundPixels++;
+            if (pixel.Red > 220 && pixel.Green > 220 && pixel.Blue > 220 && pixel.Alpha > 0xB3)
+                whiteGlyphPixels++;
+        }
+        Assert.True(backgroundPixels > 0);
+        Assert.True(whiteGlyphPixels > 0);
+        Assert.NotEqual(adjacentBitmap.Pixels, burnBitmap.Pixels);
+        Assert.Equal(adjacentBitmap.GetPixel(0, 0), burnBitmap.GetPixel(0, 0));
+        foreach (var line in layout.Lines)
+        {
+            var left = Math.Max(layout.BoxLeft, (int)MathF.Floor(line.OriginX + line.Bounds.Left));
+            var right = Math.Min(layout.BoxRightExclusive, (int)MathF.Ceiling(line.OriginX + line.Bounds.Right));
+            var top = Math.Max(layout.BoxTop, (int)MathF.Floor(line.BaselineY + line.Bounds.Top));
+            var bottom = Math.Min(layout.BoxBottomExclusive, (int)MathF.Ceiling(line.BaselineY + line.Bounds.Bottom));
+            Assert.Contains(true, Enumerable.Range(top, Math.Max(0, bottom - top)).SelectMany(y =>
+                Enumerable.Range(left, Math.Max(0, right - left)).Select(x =>
+                    burnBitmap.GetPixel(x, y) != adjacentBitmap.GetPixel(x, y))));
+        }
+    }
+
+    [Fact]
+    public async Task A14_PublicRendererDelegatesToCoreAndReturnsAtomicResultShape()
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var renderer = new HeadlessMapRenderer(new HeadlessCoreTestHooks
+        {
+            ExecuteOverride = (_, _) => ValueTask.FromResult(
+                new HeadlessCoreRenderResult([1, 2, 3], 16, 16, snapshot.Revision,
+                    snapshot.Attribution, true)),
+        }, null);
+        var options = new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest,
+            HeadlessFrameReadiness.FirstMatchingFrame,
+            TimeSpan.FromSeconds(5));
+        var result = await renderer.RenderAsync(snapshot, options);
+        Assert.Equal("image/png", result.MediaType);
+        Assert.Equal((16, 16, snapshot.Revision, true),
+            (result.Width, result.Height, result.Revision, result.IsComplete));
+        Assert.Same(snapshot.Attribution, result.Attribution);
+        Assert.Equal(HeadlessAttributionRenderer.CreateManifest(snapshot.Attribution), result.AdjacentManifest);
+        Assert.True(MemoryMarshal.TryGetArray(result.ImageBytes, out var exposed));
+        exposed.Array![exposed.Offset] = 9;
+        Assert.Equal((byte)1, result.ImageBytes.Span[0]);
+        Assert.Equal(typeof(HeadlessMapRendererCore), typeof(HeadlessMapRenderer)
+            .GetField("_core", BindingFlags.NonPublic | BindingFlags.Instance)!.FieldType);
+        await renderer.DisposeAsync();
+        Assert.Throws<ObjectDisposedException>(() => renderer.RenderAsync(snapshot, options));
+    }
+
+    [Fact]
+    public async Task A14_PublicRendererUsesTheRealE1FrameSurfaceAndPngPath()
+    {
+        var snapshot = await SnapshotAsync(Content(NoDataSource("a")), 32, 24);
+        await using var renderer = new HeadlessMapRenderer();
+        var result = await renderer.RenderAsync(snapshot, new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest,
+            HeadlessFrameReadiness.CompleteVisibleTiles,
+            TimeSpan.FromSeconds(10)));
+        using var bitmap = SKBitmap.Decode(result.ImageBytes.ToArray());
+        Assert.NotNull(bitmap);
+        Assert.Equal((32, 24), (bitmap.Width, bitmap.Height));
+        Assert.True(result.IsComplete);
+        Assert.Equal(snapshot.Revision, result.Revision);
+        Assert.Same(snapshot.Attribution, result.Attribution);
+        Assert.NotNull(result.AdjacentManifest);
+    }
+
+    [Fact]
+    public void A15_E2SourceContainsNoCliHttpAvaloniaOrSystemFontFallback()
+    {
+        var root = FindRepositoryRoot();
+        var sources = Directory.GetFiles(Path.Combine(root, "src", "Mosaica.Hosting.Skia", "Headless"), "*.cs")
+            .SelectMany(File.ReadAllLines).ToArray();
+        Assert.DoesNotContain(sources, static line => line.Contains("System.IO.File", StringComparison.Ordinal)
+            || line.Contains("HttpClient", StringComparison.Ordinal)
+            || line.Contains("Avalonia", StringComparison.Ordinal)
+            || line.Contains("SKTypeface." + "Default", StringComparison.Ordinal)
+            || line.Contains("SKTypeface." + "FromFamilyName", StringComparison.Ordinal));
+        var testSource = File.ReadAllLines(Path.Combine(root, "tests", "Mosaica.Hosting.Skia.Tests",
+            "HeadlessMapRendererCoreTests.cs"));
+        Assert.DoesNotContain(testSource, static line =>
+            line.Contains("SKTypeface." + "Default", StringComparison.Ordinal)
+            || line.Contains("SKTypeface." + "FromFamilyName", StringComparison.Ordinal));
+    }
+
     private static HeadlessCoreRenderResult Result(MapSnapshot snapshot) =>
         new([137, 80, 78, 71], 16, 16, snapshot.Revision, snapshot.Attribution, true);
 
@@ -1284,6 +1802,214 @@ public sealed class HeadlessMapRendererCoreTests
             AttributionResourceOriginKind.Caller, Inputs())).ToArray();
         return new MapContent(bindings, MapStyleBinding.Create(context.Style, Inputs()), runtime,
             Array.Empty<MapAssetBinding>(), AttributionPolicy.RequireResolved);
+    }
+
+    private static MapContent ContentWithAttribution(IReadOnlyList<AttributionEntry> entries)
+        => ContentWithSourceDeclaration(AttributionDeclaration.Declared(entries), AttributionPolicy.RequireResolved);
+
+    private static MapContent ContentWithSourceDeclaration(
+        AttributionDeclaration declaration,
+        AttributionPolicy policy)
+    {
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(
+            "{\"version\":8,\"sources\":{\"a\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"l\",\"type\":\"line\",\"source\":\"a\",\"source-layer\":\"r\"}]}"),
+            new StyleBaseLocation("base"));
+        var declared = new AttributionDeclarationInput(
+            AttributionInputKind.Caller, 0, declaration);
+        var notRequired = new AttributionDeclarationInput(
+            AttributionInputKind.Caller, 0, AttributionDeclaration.NotRequired("test"));
+        var source = new Source("a", Tile());
+        var binding = MapSourceBinding.CreateCaller(source, context.Style, "a", "content-a",
+            AttributionResourceOriginKind.Caller, [declared]);
+        return new MapContent([binding], MapStyleBinding.Create(context.Style, [notRequired]),
+            new StyleRuntimeBinding(context, new Resolver()), Array.Empty<MapAssetBinding>(),
+            policy);
+    }
+
+    private static HeadlessAttributionTestHooks SyntheticAttributionHooks(Func<int, bool> coverage) => new()
+    {
+        ValidateFont = static _ => true,
+        HasGlyph = coverage,
+        Metrics = new HeadlessFontMetrics(-10, 3, 14),
+        Measure = static value =>
+        {
+            var width = value.EnumerateRunes().Count() * 5f;
+            return new HeadlessTextMeasurement(width, new SKRect(-1, -11, width + 2, 4));
+        },
+        DrawOverride = static (_, _) => { },
+    };
+
+    private static AttributionResourceKey CreateResourceKey(
+        AttributionResourceKind kind, string resourceId, string contentIdentity,
+        AttributionResourceOriginKind originKind, Guid bindingId) =>
+        (AttributionResourceKey)typeof(AttributionResourceKey)
+            .GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single()
+            .Invoke([kind, resourceId, contentIdentity, originKind, bindingId]);
+
+    private static AttributionIssue CreateIssue(
+        AttributionIssueKind kind, AttributionResourceKey key, string message,
+        IReadOnlyList<AttributionInputKind> inputKinds) =>
+        (AttributionIssue)typeof(AttributionIssue)
+            .GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single()
+            .Invoke([kind, key, message, inputKinds]);
+
+    private static AttributionSnapshot CreateAttributionSnapshot(
+        ulong revision,
+        AttributionComplianceState complianceState,
+        IReadOnlyList<AttributionEntry> entries,
+        IReadOnlyList<AttributionIssue> issues,
+        IReadOnlyList<AttributionResourceKey> coveredResources)
+    {
+        var resolution = (AttributionResolution)typeof(AttributionResolution)
+            .GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single()
+            .Invoke([complianceState, entries, issues, coveredResources]);
+        return (AttributionSnapshot)typeof(AttributionSnapshot)
+            .GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single()
+            .Invoke([revision, resolution]);
+    }
+
+    private static MapSnapshot CloneSnapshot(
+        MapSnapshot source,
+        bool? isRunning = null,
+        MapViewport? viewport = null,
+        MapContent? content = null,
+        bool replaceContent = false,
+        AttributionSnapshot? attribution = null) =>
+        (MapSnapshot)typeof(MapSnapshot)
+            .GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single()
+            .Invoke([
+                source.Revision,
+                isRunning ?? source.IsRunning,
+                source.Camera,
+                viewport ?? source.Viewport,
+                replaceContent ? content : source.Content,
+                source.VisibleSourceIds,
+                attribution ?? source.Attribution,
+            ]);
+
+    private static byte[] CreateDeterministicTestFont()
+    {
+        static void U16(List<byte> bytes, int value)
+        {
+            bytes.Add((byte)(value >> 8));
+            bytes.Add((byte)value);
+        }
+        static void S16(List<byte> bytes, int value) => U16(bytes, unchecked((ushort)value));
+        static void U32(List<byte> bytes, uint value)
+        {
+            bytes.Add((byte)(value >> 24)); bytes.Add((byte)(value >> 16));
+            bytes.Add((byte)(value >> 8)); bytes.Add((byte)value);
+        }
+        static byte[] Table(Action<List<byte>> write)
+        {
+            var bytes = new List<byte>();
+            write(bytes);
+            return bytes.ToArray();
+        }
+        static uint Checksum(byte[] bytes)
+        {
+            uint sum = 0;
+            for (var i = 0; i < bytes.Length; i += 4)
+            {
+                uint word = 0;
+                for (var j = 0; j < 4; j++) word = (word << 8) | (i + j < bytes.Length ? bytes[i + j] : 0u);
+                sum = unchecked(sum + word);
+            }
+            return sum;
+        }
+
+        var glyph = Table(bytes =>
+        {
+            S16(bytes, 1); S16(bytes, 0); S16(bytes, 0); S16(bytes, 500); S16(bytes, 700);
+            U16(bytes, 3); U16(bytes, 0);
+            bytes.AddRange([1, 1, 1, 1]);
+            S16(bytes, 0); S16(bytes, 500); S16(bytes, 0); S16(bytes, -500);
+            S16(bytes, 0); S16(bytes, 0); S16(bytes, 700); S16(bytes, 0);
+        });
+        var glyf = glyph.Concat(glyph).ToArray();
+        var tables = new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            ["cmap"] = Table(bytes =>
+            {
+                U16(bytes, 0); U16(bytes, 1); U16(bytes, 3); U16(bytes, 1); U32(bytes, 12);
+                U16(bytes, 4); U16(bytes, 222); U16(bytes, 0); U16(bytes, 4);
+                U16(bytes, 4); U16(bytes, 1); U16(bytes, 0);
+                U16(bytes, 126); U16(bytes, 0xffff); U16(bytes, 0);
+                U16(bytes, 32); U16(bytes, 0xffff);
+                S16(bytes, 0); S16(bytes, 1); U16(bytes, 4); U16(bytes, 0);
+                for (var code = 32; code <= 126; code++) U16(bytes, 1);
+            }),
+            ["glyf"] = glyf,
+            ["head"] = Table(bytes =>
+            {
+                U32(bytes, 0x00010000); U32(bytes, 0x00010000); U32(bytes, 0); U32(bytes, 0x5f0f3cf5);
+                U16(bytes, 3); U16(bytes, 1000); U32(bytes, 0); U32(bytes, 0); U32(bytes, 0); U32(bytes, 0);
+                S16(bytes, 0); S16(bytes, 0); S16(bytes, 500); S16(bytes, 700);
+                U16(bytes, 0); U16(bytes, 8); S16(bytes, 2); S16(bytes, 0); S16(bytes, 0);
+            }),
+            ["hhea"] = Table(bytes =>
+            {
+                U32(bytes, 0x00010000); S16(bytes, 800); S16(bytes, -200); S16(bytes, 200);
+                U16(bytes, 600); S16(bytes, 0); S16(bytes, 100); S16(bytes, 500);
+                S16(bytes, 1); S16(bytes, 0); S16(bytes, 0);
+                for (var i = 0; i < 5; i++) S16(bytes, 0);
+                U16(bytes, 2);
+            }),
+            ["hmtx"] = Table(bytes => { U16(bytes, 600); S16(bytes, 0); U16(bytes, 600); S16(bytes, 0); }),
+            ["loca"] = Table(bytes => { U16(bytes, 0); U16(bytes, glyph.Length / 2); U16(bytes, glyf.Length / 2); }),
+            ["maxp"] = Table(bytes =>
+            {
+                U32(bytes, 0x00010000); U16(bytes, 2); U16(bytes, 4); U16(bytes, 1);
+                for (var i = 0; i < 11; i++) U16(bytes, 0);
+            }),
+            ["name"] = Table(bytes =>
+            {
+                var name = Encoding.BigEndianUnicode.GetBytes("MosaicaTest");
+                U16(bytes, 0); U16(bytes, 1); U16(bytes, 18);
+                U16(bytes, 3); U16(bytes, 1); U16(bytes, 0x0409); U16(bytes, 1); U16(bytes, name.Length); U16(bytes, 0);
+                bytes.AddRange(name);
+            }),
+            ["post"] = Table(bytes =>
+            {
+                U32(bytes, 0x00030000); U32(bytes, 0); S16(bytes, 0); S16(bytes, 0);
+                U32(bytes, 0); U32(bytes, 0); U32(bytes, 0); U32(bytes, 0); U32(bytes, 0);
+            }),
+        };
+        var font = new List<byte>();
+        U32(font, 0x00010000); U16(font, tables.Count); U16(font, 128); U16(font, 3); U16(font, tables.Count * 16 - 128);
+        var offset = 12 + tables.Count * 16;
+        foreach (var pair in tables)
+        {
+            font.AddRange(Encoding.ASCII.GetBytes(pair.Key)); U32(font, Checksum(pair.Value));
+            U32(font, (uint)offset); U32(font, (uint)pair.Value.Length);
+            offset += (pair.Value.Length + 3) & ~3;
+        }
+        foreach (var pair in tables)
+        {
+            font.AddRange(pair.Value);
+            while ((font.Count & 3) != 0) font.Add(0);
+        }
+        var result = font.ToArray();
+        var headOffset = 12 + tables.Keys.ToList().IndexOf("head") * 16;
+        var headTableOffset = (result[headOffset + 8] << 24) | (result[headOffset + 9] << 16)
+            | (result[headOffset + 10] << 8) | result[headOffset + 11];
+        var adjustment = unchecked(0xb1b0afbaU - Checksum(result));
+        result[headTableOffset + 8] = (byte)(adjustment >> 24);
+        result[headTableOffset + 9] = (byte)(adjustment >> 16);
+        result[headTableOffset + 10] = (byte)(adjustment >> 8);
+        result[headTableOffset + 11] = (byte)adjustment;
+        return result;
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Mosaica.slnx"))) return directory.FullName;
+            directory = directory.Parent;
+        }
+        throw new DirectoryNotFoundException("Mosaica repository root was not found.");
     }
 
     private static MapContent Content(params IMvtTileSource[] sources)

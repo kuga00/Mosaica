@@ -12,14 +12,17 @@ internal sealed class HeadlessCoreRenderOptions
 {
     internal HeadlessCoreRenderOptions(
         HeadlessCoreFrameReadiness readiness,
-        TimeSpan timeout)
+        TimeSpan timeout,
+        HeadlessAttributionRenderPlan? attributionPlan = null)
     {
         Readiness = readiness;
         Timeout = timeout;
+        AttributionPlan = attributionPlan;
     }
 
     internal HeadlessCoreFrameReadiness Readiness { get; }
     internal TimeSpan Timeout { get; }
+    internal HeadlessAttributionRenderPlan? AttributionPlan { get; }
 }
 
 internal sealed class HeadlessCoreRenderResult
@@ -30,7 +33,8 @@ internal sealed class HeadlessCoreRenderResult
         int height,
         ulong revision,
         AttributionSnapshot attribution,
-        bool isComplete)
+        bool isComplete,
+        string? adjacentManifest = null)
     {
         ImageBytes = imageBytes.ToArray();
         Width = width;
@@ -38,6 +42,7 @@ internal sealed class HeadlessCoreRenderResult
         Revision = revision;
         Attribution = attribution ?? throw new ArgumentNullException(nameof(attribution));
         IsComplete = isComplete;
+        AdjacentManifest = adjacentManifest;
     }
 
     internal ReadOnlyMemory<byte> ImageBytes { get; }
@@ -46,6 +51,7 @@ internal sealed class HeadlessCoreRenderResult
     internal ulong Revision { get; }
     internal AttributionSnapshot Attribution { get; }
     internal bool IsComplete { get; }
+    internal string? AdjacentManifest { get; }
 }
 
 internal sealed class HeadlessCoreTestHooks

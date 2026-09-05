@@ -48,7 +48,8 @@ public sealed class MapSourceBinding
         string? attributionProfileId,
         bool isAttributionNotRequired,
         IReadOnlyList<AttributionDeclarationInput> callerInputs,
-        AttributionResourceOriginKind originKind = AttributionResourceOriginKind.Archive)
+        AttributionResourceOriginKind originKind = AttributionResourceOriginKind.Archive,
+        bool replaceStyleAttribution = false)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(style);
@@ -70,7 +71,7 @@ public sealed class MapSourceBinding
             originKind,
             Guid.NewGuid());
         var contributions = new List<AttributionContribution>();
-        if (declaration.Attribution is not null)
+        if (!replaceStyleAttribution && declaration.Attribution is not null)
         {
             contributions.Add(AttributionMarkupParser.Parse(declaration.Attribution, styleSourceId)
                 .Bind(key, AttributionInputKind.StyleMetadata, 0));

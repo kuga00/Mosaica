@@ -317,6 +317,8 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
                 _hooks?.AfterSurfaceCreate?.Invoke(call.Id);
                 surface.Canvas.Clear(SKColors.Transparent);
                 frame.Render(surface);
+                SkiaOverlayRenderer.Render(surface, call.Request.Viewport, call.Request.OverlayPlan,
+                    call.Request.Overlays);
                 call.Request.AttributionPlan?.Burn(surface.Canvas);
                 using var image = surface.OwnedSurface!.Snapshot();
                 using var encoded = image.Encode(SKEncodedImageFormat.Png, 100)
@@ -493,8 +495,11 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options));
         if (!snapshot.IsRunning || snapshot.Content is null)
             throw new InvalidOperationException("A running map content snapshot is required.");
-        if (snapshot.Attribution.Revision != snapshot.Revision)
-            throw new InvalidOperationException("Attribution revision must match the map snapshot revision.");
+        // Overlay-only revisions deliberately retain the already-resolved attribution
+        // snapshot. A future attribution revision is impossible for an admitted map
+        // snapshot and still indicates an incoherent request.
+        if (snapshot.Attribution.Revision > snapshot.Revision)
+            throw new InvalidOperationException("Attribution revision must not exceed the map snapshot revision.");
         if (snapshot.Content.AttributionPolicy == AttributionPolicy.RequireResolved
             && snapshot.Attribution.ComplianceState != AttributionComplianceState.Resolved)
             throw new InvalidOperationException("The map snapshot attribution is not resolved.");
@@ -506,8 +511,10 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
         var viewport = new ViewportSnapshot(
             new CameraState(WebMercator.Project(snapshot.Camera.Center), snapshot.Camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(snapshot.Viewport.Width, snapshot.Viewport.Height), snapshot.Viewport.DeviceScale));
+        var overlayPlan = SkiaOverlayRenderer.CreatePlan(snapshot);
         return new RenderRequest(snapshot.Revision, snapshot.Attribution, snapshot.Content,
-            options.Readiness, options.Timeout, width, height, viewport, options.AttributionPlan);
+            options.Readiness, options.Timeout, width, height, viewport, snapshot.Overlays,
+            overlayPlan, options.AttributionPlan);
     }
 
     private static int CheckedDimension(double logical, double scale, string parameterName)
@@ -593,6 +600,8 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
         int Width,
         int Height,
         ViewportSnapshot Viewport,
+        IReadOnlyList<MapOverlay> Overlays,
+        ProjectedOverlayPlan OverlayPlan,
         HeadlessAttributionRenderPlan? AttributionPlan);
 
     private sealed record CancellationCallback(HeadlessMapRendererCore Owner, RenderCall Call);

@@ -25,6 +25,9 @@ public readonly record struct MapCamera
             || value.Center.Latitude < -WebMercator.MaxLatitudeDegrees
             || value.Center.Latitude > WebMercator.MaxLatitudeDegrees)
             throw new ArgumentOutOfRangeException(nameof(value), "Map camera center is outside the canonical range.");
+        try { _ = WebMercator.Project(value.Center); }
+        catch (Exception ex) when (ex is ArgumentException or ArgumentOutOfRangeException or OverflowException)
+        { throw new ArgumentOutOfRangeException(nameof(value), "Map camera center is not projectable."); }
         if (!double.IsFinite(value.Zoom) || value.Zoom < 0 || value.Zoom > TileId.MaxZoomLevel)
             throw new ArgumentOutOfRangeException(nameof(value), "Map camera zoom is outside the canonical range.");
     }
@@ -85,7 +88,14 @@ public sealed class MapSnapshot
         Content = content;
         VisibleSourceIds = AttributionValidation.Snapshot(visibleSourceIds, nameof(visibleSourceIds));
         Attribution = attribution;
+        Overlays = Array.AsReadOnly(Array.Empty<MapOverlay>());
     }
+
+    internal static MapSnapshot Create(ulong revision, bool isRunning, MapCamera camera, MapViewport viewport,
+        MapContent? content, IReadOnlyList<string> visibleSourceIds, AttributionSnapshot attribution,
+        IReadOnlyList<MapOverlay> overlays) =>
+        new(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution)
+        { Overlays = overlays ?? throw new ArgumentNullException(nameof(overlays)) };
 
     public ulong Revision { get; }
     public bool IsRunning { get; }
@@ -94,6 +104,14 @@ public sealed class MapSnapshot
     public MapContent? Content { get; }
     public IReadOnlyList<string> VisibleSourceIds { get; }
     public AttributionSnapshot Attribution { get; }
+    public IReadOnlyList<MapOverlay> Overlays { get; private init; }
+
+    public MapOverlay? HitTest(Mosaica.Rendering.ScreenPoint point, double tolerance = 0)
+    {
+        if (!double.IsFinite(point.X) || !double.IsFinite(point.Y)) throw new ArgumentOutOfRangeException(nameof(point));
+        if (!double.IsFinite(tolerance) || tolerance < 0 || tolerance > 512) throw new ArgumentOutOfRangeException(nameof(tolerance));
+        return ProjectedOverlayPlan.Create(this).HitTest(point, tolerance);
+    }
 }
 
 public sealed class MapSnapshotChangedEventArgs : EventArgs

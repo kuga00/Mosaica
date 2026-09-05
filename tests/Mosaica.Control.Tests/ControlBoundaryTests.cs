@@ -38,8 +38,17 @@ public sealed class ControlBoundaryTests
             "Mosaica.Control.MapCameraRequestedEventArgs",
             "Mosaica.Control.MapContent",
             "Mosaica.Control.MapFrameInvalidatedEventArgs",
+            "Mosaica.Control.MapMarker",
+            "Mosaica.Control.MapMarkerAnchor",
             "Mosaica.Control.MapModel",
+            "Mosaica.Control.MapOverlay",
+            "Mosaica.Control.MapOverlayColor",
+            "Mosaica.Control.MapOverlayKind",
+            "Mosaica.Control.MapOverlayLineCap",
+            "Mosaica.Control.MapOverlayLineJoin",
+            "Mosaica.Control.MapPolygon",
             "Mosaica.Control.MapPresentationFaultedEventArgs",
+            "Mosaica.Control.MapPolyline",
             "Mosaica.Control.MapSnapshot",
             "Mosaica.Control.MapSnapshotChangedEventArgs",
             "Mosaica.Control.MapSourceBinding",
@@ -53,6 +62,10 @@ public sealed class ControlBoundaryTests
     [Fact]
     public void A1_PublicMembersAndConstructorVisibilityMatchTheExactUnitAShape()
     {
+        Assert.True(typeof(MapOverlay).IsAbstract);
+        Assert.All(new[] { typeof(MapMarker), typeof(MapPolyline), typeof(MapPolygon) }, type => Assert.True(type.IsSealed));
+        var overlayConstructor = Assert.Single(typeof(MapOverlay).GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance));
+        Assert.True(overlayConstructor.IsFamilyAndAssembly);
         AssertMembers<AttributionResourceKey>(
             "Property:BindingId", "Property:ContentIdentity", "Method:Equals", "Method:Equals",
             "Method:GetHashCode", "Property:Kind", "Property:OriginKind", "Property:ResourceId");
@@ -84,14 +97,19 @@ public sealed class ControlBoundaryTests
         AssertMembers<MapStyleBinding>("Method:Create", "Property:Inputs", "Property:ResourceKey", "Property:Style");
         AssertMembers<MapAssetBinding>("Method:CreateCaller", "Property:Inputs", "Property:Kind", "Property:ResourceKey");
         AssertMembers<MapContent>("Constructor:.ctor", "Property:Assets", "Property:AttributionPolicy", "Property:RuntimeBinding", "Property:Sources", "Property:Style");
-        AssertMembers<MapSnapshot>("Property:Attribution", "Property:Camera", "Property:Content", "Property:IsRunning", "Property:Revision", "Property:Viewport", "Property:VisibleSourceIds");
+        AssertMembers<MapOverlay>("Property:Id", "Property:IsVisible", "Property:Kind", "Property:ZIndex");
+        Assert.Empty(typeof(MapOverlay).GetConstructors());
+        AssertMembers<MapMarker>("Constructor:.ctor", "Property:Anchor", "Property:Diameter", "Property:FillColor", "Property:Position", "Property:StrokeColor", "Property:StrokeWidth");
+        AssertMembers<MapPolyline>("Constructor:.ctor", "Property:Color", "Property:LineCap", "Property:LineJoin", "Property:Opacity", "Property:Points", "Property:Width");
+        AssertMembers<MapPolygon>("Constructor:.ctor", "Property:Exterior", "Property:FillColor", "Property:FillOpacity", "Property:Holes", "Property:OutlineColor", "Property:OutlineJoin", "Property:OutlineOpacity", "Property:OutlineWidth");
+        AssertMembers<MapSnapshot>("Property:Attribution", "Property:Camera", "Property:Content", "Method:HitTest", "Property:IsRunning", "Property:Overlays", "Property:Revision", "Property:Viewport", "Property:VisibleSourceIds");
         AssertMembers<AttributionSnapshot>("Property:ComplianceState", "Property:CoveredResources", "Property:Entries", "Property:Issues", "Property:Revision");
         AssertMembers<MapSnapshotChangedEventArgs>("Property:Current", "Property:Previous");
         AssertMembers<MapFrameInvalidatedEventArgs>("Constructor:.ctor", "Property:Revision", "Property:Sequence");
         AssertMembers<MapPresentationFaultedEventArgs>("Property:Exception", "Property:Revision");
         AssertMembers<MapCameraRequestedEventArgs>("Constructor:.ctor", "Property:Camera", "Property:InputSequence");
         AssertMembers<MapViewportRequestedEventArgs>("Constructor:.ctor", "Property:InputSequence", "Property:Viewport");
-        AssertMembers<MapModel>("Constructor:.ctor", "Event:FrameInvalidated", "Event:PresentationFaulted", "Method:DisposeAsync", "Method:SetCamera", "Method:SetContent", "Method:SetViewport", "Property:Snapshot", "Event:SnapshotChanged", "Method:StartAsync", "Method:StopAsync");
+        AssertMembers<MapModel>("Method:AddOverlay", "Constructor:.ctor", "Event:FrameInvalidated", "Event:PresentationFaulted", "Method:DisposeAsync", "Method:RemoveOverlay", "Method:ReplaceOverlays", "Method:SetCamera", "Method:SetContent", "Method:SetViewport", "Property:Snapshot", "Event:SnapshotChanged", "Method:StartAsync", "Method:StopAsync", "Method:UpdateOverlay");
     }
 
     [Fact]
@@ -105,6 +123,10 @@ public sealed class ControlBoundaryTests
         Assert.Equal(new[] { "RequireResolved", "AllowUnknown" }, Enum.GetNames<AttributionPolicy>());
         Assert.Equal(new[] { "Resolved", "HasUnknown", "Invalid" }, Enum.GetNames<AttributionComplianceState>());
         Assert.Equal(new[] { "Missing", "Unknown", "Invalid", "Conflict", "Extra", "BindingMismatch" }, Enum.GetNames<AttributionIssueKind>());
+        Assert.Equal(new[] { "Marker", "Polyline", "Polygon" }, Enum.GetNames<MapOverlayKind>());
+        Assert.Equal(new[] { "Center", "Top", "TopRight", "Right", "BottomRight", "Bottom", "BottomLeft", "Left", "TopLeft" }, Enum.GetNames<MapMarkerAnchor>());
+        Assert.Equal(new[] { "Butt", "Round", "Square" }, Enum.GetNames<MapOverlayLineCap>());
+        Assert.Equal(new[] { "Miter", "Round", "Bevel" }, Enum.GetNames<MapOverlayLineJoin>());
     }
 
     [Fact]
@@ -168,6 +190,18 @@ public sealed class ControlBoundaryTests
     public void A1_PublicNullabilityAndStaticMethodSignaturesAreExact()
     {
         var nullability = new NullabilityInfoContext();
+        var hitTest = typeof(MapSnapshot).GetMethod(nameof(MapSnapshot.HitTest))!;
+        Assert.Equal(typeof(MapOverlay), hitTest.ReturnType);
+        Assert.Equal(NullabilityState.Nullable, nullability.Create(hitTest.ReturnParameter).ReadState);
+        Assert.Equal(new[] { typeof(Mosaica.Rendering.ScreenPoint), typeof(double) }, hitTest.GetParameters().Select(p => p.ParameterType));
+        Assert.Equal(0d, hitTest.GetParameters()[1].DefaultValue);
+
+        foreach (var name in new[] { nameof(MapModel.AddOverlay), nameof(MapModel.UpdateOverlay), nameof(MapModel.RemoveOverlay), nameof(MapModel.ReplaceOverlays) })
+        {
+            var method = typeof(MapModel).GetMethod(name)!;
+            Assert.Equal(typeof(ulong), method.ReturnType);
+            Assert.Equal(NullabilityState.NotNull, nullability.Create(Assert.Single(method.GetParameters())).ReadState);
+        }
         var resolve = typeof(AttributionAggregator).GetMethod(nameof(AttributionAggregator.Resolve))!;
         Assert.Equal(typeof(AttributionResolution), resolve.ReturnType);
         Assert.Equal(NullabilityState.NotNull, nullability.Create(resolve.ReturnParameter).ReadState);
@@ -219,7 +253,11 @@ public sealed class ControlBoundaryTests
                 "MapCameraRequestedEventArgs..ctor(camera,inputSequence)",
                 "MapContent..ctor(sources,style,runtimeBinding,assets,attributionPolicy)",
                 "MapFrameInvalidatedEventArgs..ctor(revision,sequence)",
+                "MapMarker..ctor(id,position,fillColor,diameter,anchor,isVisible,zIndex,strokeColor,strokeWidth)",
                 "MapModel..ctor(adapter,camera,viewport)",
+                "MapOverlayColor..ctor(Red,Green,Blue,Alpha)",
+                "MapPolygon..ctor(id,exterior,holes,fillColor,fillOpacity,outlineColor,outlineWidth,outlineOpacity,outlineJoin,isVisible,zIndex)",
+                "MapPolyline..ctor(id,points,color,width,opacity,lineJoin,lineCap,isVisible,zIndex)",
                 "MapSourceBinding.CreateCaller(source,style,styleSourceId,contentIdentity,originKind,callerInputs)",
                 "MapStyleBinding.Create(style,inputs)",
                 "MapViewport..ctor(width,height,deviceScale)",

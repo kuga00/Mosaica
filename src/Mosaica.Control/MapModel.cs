@@ -42,7 +42,8 @@ public sealed class MapModel : IAsyncDisposable
         MapViewport.Validate(viewport);
         var empty = new AttributionResolution(AttributionComplianceState.Resolved,
             Array.Empty<AttributionEntry>(), Array.Empty<AttributionIssue>(), Array.Empty<AttributionResourceKey>());
-        _snapshot = new MapSnapshot(0, false, camera, viewport, null, Array.Empty<string>(), new AttributionSnapshot(0, empty));
+        _snapshot = MapSnapshot.Create(0, false, camera, viewport, null, Array.Empty<string>(), new AttributionSnapshot(0, empty),
+            Array.AsReadOnly(Array.Empty<MapOverlay>()));
         _state = LifecycleState.Stopped;
         _commands = Channel.CreateUnbounded<LifecycleCommand>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
         _adapter.FrameInvalidated += OnFrameInvalidated;
@@ -59,6 +60,52 @@ public sealed class MapModel : IAsyncDisposable
     public ulong SetCamera(MapCamera value) { MapCamera.Validate(value); return SetSnapshot(value, null, null); }
     public ulong SetViewport(MapViewport value) { MapViewport.Validate(value); return SetSnapshot(null, value, null); }
     public ulong SetContent(MapContent? value) => SetSnapshot(null, null, new OptionalContent(value));
+
+    public ulong AddOverlay(MapOverlay overlay)
+    {
+        EnsureNotDisposed();
+        ArgumentNullException.ThrowIfNull(overlay);
+        return MutateOverlays(current =>
+        {
+            if (current.Any(value => string.Equals(value.Id, overlay.Id, StringComparison.Ordinal)))
+                throw new ArgumentException("An overlay with the same id already exists.", nameof(overlay));
+            var next = current.Concat(new[] { overlay }).ToArray();
+            return OverlayValidation.Snapshot(next, nameof(overlay));
+        });
+    }
+
+    public ulong UpdateOverlay(MapOverlay overlay)
+    {
+        EnsureNotDisposed();
+        ArgumentNullException.ThrowIfNull(overlay);
+        return MutateOverlays(current =>
+        {
+            var index = IndexOf(current, overlay.Id);
+            if (index < 0) throw new ArgumentException("The overlay does not exist.", nameof(overlay));
+            var next = current.ToArray(); next[index] = overlay;
+            return OverlayValidation.Snapshot(next, nameof(overlay));
+        });
+    }
+
+    public ulong RemoveOverlay(string id)
+    {
+        EnsureNotDisposed();
+        OverlayValidation.Id(id, nameof(id));
+        return MutateOverlays(current =>
+        {
+            var index = IndexOf(current, id);
+            if (index < 0) return null;
+            var next = current.Where((_, position) => position != index).ToArray();
+            return OverlayValidation.Snapshot(next, nameof(id));
+        });
+    }
+
+    public ulong ReplaceOverlays(IReadOnlyList<MapOverlay> overlays)
+    {
+        EnsureNotDisposed();
+        var replacement = OverlayValidation.Snapshot(overlays, nameof(overlays));
+        return MutateOverlays(_ => replacement);
+    }
 
     public ValueTask StartAsync(CancellationToken cancellationToken = default)
     {
@@ -156,14 +203,45 @@ public sealed class MapModel : IAsyncDisposable
             if (nextContent?.AttributionPolicy == AttributionPolicy.RequireResolved
                 && resolved.Resolution.ComplianceState != AttributionComplianceState.Resolved)
                 throw new InvalidOperationException("Attribution policy rejected the proposed map state.");
-            current = new MapSnapshot(revision, previous.IsRunning, nextCamera, nextViewport,
-                nextContent, resolved.Visible, new AttributionSnapshot(revision, resolved.Resolution));
+            current = MapSnapshot.Create(revision, previous.IsRunning, nextCamera, nextViewport,
+                nextContent, resolved.Visible, new AttributionSnapshot(revision, resolved.Resolution), previous.Overlays);
             _snapshot = current;
             apply = _state == LifecycleState.Running;
             EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
             if (apply) QueueApplyLocked(current);
         }
         return current.Revision;
+    }
+
+    private ulong MutateOverlays(Func<IReadOnlyList<MapOverlay>, IReadOnlyList<MapOverlay>?> mutation)
+    {
+        MapSnapshot previous; MapSnapshot current; bool apply;
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            previous = _snapshot;
+            var overlays = mutation(previous.Overlays);
+            if (overlays is null) return previous.Revision;
+            var revision = checked(previous.Revision + 1);
+            current = MapSnapshot.Create(revision, previous.IsRunning, previous.Camera, previous.Viewport,
+                previous.Content, previous.VisibleSourceIds, previous.Attribution, overlays);
+            _snapshot = current;
+            apply = _state == LifecycleState.Running;
+            EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
+            if (apply) QueueApplyLocked(current);
+        }
+        return current.Revision;
+    }
+
+    private void EnsureNotDisposed()
+    {
+        lock (_gate) ThrowIfDisposed();
+    }
+
+    private static int IndexOf(IReadOnlyList<MapOverlay> overlays, string id)
+    {
+        for (var i = 0; i < overlays.Count; i++) if (string.Equals(overlays[i].Id, id, StringComparison.Ordinal)) return i;
+        return -1;
     }
 
     private static (IReadOnlyList<string> Visible, AttributionResolution Resolution) Resolve(MapContent? content, double zoom)
@@ -191,8 +269,8 @@ public sealed class MapModel : IAsyncDisposable
             if (_state is LifecycleState.Disposing or LifecycleState.Disposed) { completion.TrySetException(new ObjectDisposedException(nameof(MapModel))); return Task.CompletedTask; }
             _generation = checked(_generation + 1); _runCancellation = new CancellationTokenSource(); _lastFrameSequence = 0; _hasFrameSequence = false; _adapterStopped = false;
             previous = _snapshot;
-            current = new MapSnapshot(previous.Revision, true, previous.Camera, previous.Viewport, previous.Content,
-                previous.VisibleSourceIds, previous.Attribution);
+            current = MapSnapshot.Create(previous.Revision, true, previous.Camera, previous.Viewport, previous.Content,
+                previous.VisibleSourceIds, previous.Attribution, previous.Overlays);
             _snapshot = current; _state = LifecycleState.Running;
             if (ReferenceEquals(_startCompletion, completion)) _startCompletion = null;
             if (ReferenceEquals(_restartCompletion, completion)) _restartCompletion = null;
@@ -223,8 +301,8 @@ public sealed class MapModel : IAsyncDisposable
             _pendingApply = null; _applyScheduled = false;
             if (_snapshot.IsRunning)
             {
-                previous = _snapshot; current = new MapSnapshot(previous.Revision, false, previous.Camera, previous.Viewport,
-                    previous.Content, previous.VisibleSourceIds, previous.Attribution); _snapshot = current;
+                previous = _snapshot; current = MapSnapshot.Create(previous.Revision, false, previous.Camera, previous.Viewport,
+                    previous.Content, previous.VisibleSourceIds, previous.Attribution, previous.Overlays); _snapshot = current;
                 EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
             }
             if (!disposing && _state != LifecycleState.Disposing) _state = LifecycleState.Stopped;

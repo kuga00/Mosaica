@@ -81,6 +81,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
     internal bool IsStoppedForTesting { get { lock (_gate) return _stopped; } }
     internal long SessionGenerationForTesting { get { lock (_gate) return _sessionGeneration; } }
     internal long CurrentSessionGenerationForTesting => _session.Generation;
+    internal long SessionSubmissionRevisionForTesting => _session.SubmissionRevision;
     internal bool IsGateEnteredForTesting => Monitor.IsEntered(_gate);
     internal Action? AfterFrameAcquiredForTesting { get; set; }
     internal Action? RejectedFrameDisposeObserverForTesting { get; set; }
@@ -137,11 +138,16 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
 
     internal void SetAttached(bool attached)
     {
+        MapSnapshot? snapshot = null;
         lock (_gate)
         {
             if (_disposed || _unavailable) return;
             _attached = attached;
+            if (attached && !_stopped && _snapshot is { IsRunning: true, Content: not null } current)
+                snapshot = current;
         }
+        if (snapshot is null) _control.RetireAdapterOverlay();
+        else _control.CommitAdapterOverlay(snapshot);
     }
 
     internal bool RequestCamera(MapCamera camera) =>
@@ -350,10 +356,13 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
 
         var equal = false;
         MapContent? previousContent;
+        MapSnapshot? previousSnapshot;
         bool sessionContentRetired;
+        bool attached;
         lock (_gate)
         {
             equal = _acceptedRevision == snapshot.Revision;
+            previousSnapshot = _snapshot;
             previousContent = _content;
             sessionContentRetired = _sessionContentRetired;
             _acceptedRevision = snapshot.Revision;
@@ -361,6 +370,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
             _content = snapshot.Content;
             _stopped = !snapshot.IsRunning || snapshot.Content is null;
             _lastInputViewport = snapshot.Viewport;
+            attached = _attached;
         }
 
         _control.ApplyAdapterCamera(snapshot.Camera);
@@ -375,7 +385,13 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
             return;
         }
 
-        if (sessionContentRetired || !equal || !ReferenceEquals(previousContent, snapshot.Content))
+        var overlayOnly = previousSnapshot is not null
+            && ReferenceEquals(previousSnapshot.Content, snapshot.Content)
+            && previousSnapshot.Camera == snapshot.Camera
+            && previousSnapshot.Viewport == snapshot.Viewport
+            && SourceIdsEqual(previousSnapshot.VisibleSourceIds, snapshot.VisibleSourceIds)
+            && ReferenceEquals(previousSnapshot.Attribution, snapshot.Attribution);
+        if (sessionContentRetired || (!equal && !overlayOnly) || !ReferenceEquals(previousContent, snapshot.Content))
         {
             var bindings = snapshot.Content.Sources
                 .Select(static source => new MultiSourceBranchBinding(
@@ -398,6 +414,8 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
                 _stopped = false;
                 _sessionGeneration = _session.Generation;
             }
+            if (attached) _control.CommitAdapterOverlay(snapshot);
+            else _control.RetireAdapterOverlay();
             _control.CommitAdapterLoadingPresentation(snapshot.Attribution);
         }
         else
@@ -439,6 +457,14 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
         {
             InvokeSafely(ViewportRequested, new MapViewportRequestedEventArgs(viewport!.Value, sequence));
         }
+        return true;
+    }
+
+    private static bool SourceIdsEqual(IReadOnlyList<string> left, IReadOnlyList<string> right)
+    {
+        if (left.Count != right.Count) return false;
+        for (var index = 0; index < left.Count; index++)
+            if (!string.Equals(left[index], right[index], StringComparison.Ordinal)) return false;
         return true;
     }
 
@@ -532,10 +558,12 @@ public sealed partial class MapControl
     private AvaloniaMapPresentationAdapter? _presentationAdapter;
     private bool _adapterApply;
     private FrameDrawOperation? _adapterDrawOperation;
+    private OverlayDrawOperation? _adapterOverlayOperation;
     private AdapterFrameIdentity? _adapterFrameIdentity;
 
     internal MapPresentationMode PresentationModeForTesting => _presentationMode;
     internal object? AdapterDrawOperationForTesting => _adapterDrawOperation;
+    internal OverlayDrawOperation? AdapterOverlayOperationForTesting => _adapterOverlayOperation;
     internal AdapterFrameIdentity? AdapterFrameIdentityForTesting => _adapterFrameIdentity;
     internal AvaloniaMapPresentationAdapter CreatePresentationAdapterForTesting()
         => CreatePresentationAdapterCore();
@@ -647,6 +675,37 @@ public sealed partial class MapControl
         return true;
     }
 
+    internal void CommitAdapterOverlay(MapSnapshot snapshot)
+    {
+        EnsureUiThread();
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (_adapterOverlayOperation is { } current
+            && current.SnapshotRevision == snapshot.Revision
+            && ReferenceEquals(current.CapturedOverlays, snapshot.Overlays))
+            return;
+        var operation = snapshot.Overlays.Count == 0 ? null : new OverlayDrawOperation(snapshot);
+        var previous = _adapterOverlayOperation;
+        _adapterOverlayOperation = operation;
+        previous?.Dispose();
+        RequestInvalidate();
+    }
+
+    internal void RetireAdapterOverlay()
+    {
+        EnsureUiThread();
+        var operation = _adapterOverlayOperation;
+        _adapterOverlayOperation = null;
+        operation?.Dispose();
+        RequestInvalidate();
+    }
+
+    internal void RenderAdapterOverlay(DrawingContext context)
+    {
+        if (_adapterOverlayOperation is not { } operation) return;
+        context.Custom(operation);
+        AttributionRenderStageObserverForTesting?.Invoke("overlay");
+    }
+
     internal void ApplyAdapterCamera(MapCamera camera)
     {
         EnsureUiThread();
@@ -670,9 +729,12 @@ public sealed partial class MapControl
         EnsureUiThread();
         HideAttributionOverlay();
         var operation = _adapterDrawOperation;
+        var overlay = _adapterOverlayOperation;
         _adapterDrawOperation = null;
+        _adapterOverlayOperation = null;
         _adapterFrameIdentity = null;
         operation?.Dispose();
+        overlay?.Dispose();
         RequestInvalidate();
     }
 

@@ -461,6 +461,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         if (TryRenderPresentationAdapter(context))
         {
+            RenderAdapterOverlay(context);
             RenderAttributionOverlay(context);
             return;
         }

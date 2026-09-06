@@ -567,6 +567,114 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Fact]
+    public async Task A6_DirectPropertyCallbackFaultIsBoundedAndEventQueueStillDrains()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var snapshotAdapter = new SnapshotAdapter();
+            await using var model = new MapModel(
+                snapshotAdapter,
+                new MapCamera(new LngLat(0, 0), 2),
+                new MapViewport(80, 80, 1));
+            model.SetContent(CreateContent("property-fault", Entry("property-fault", "credit")));
+            await model.StartAsync();
+
+            var control = new MapControl();
+            var events = 0;
+            control.PropertyChanged += (_, args) =>
+            {
+                if (args.Property == MapControl.CurrentAttributionProperty)
+                    throw new InvalidOperationException("property observer fault");
+            };
+            control.AttributionSnapshotChanged += (_, _) => events++;
+
+            var attribution = model.Snapshot.Attribution;
+            var exception = Record.Exception(() =>
+                control.SetCurrentAttributionForTesting(attribution, deferNotification: false));
+            Assert.Null(exception);
+            Assert.Same(attribution, control.CurrentAttribution);
+            Assert.Equal(1, events);
+            Assert.IsType<InvalidOperationException>(control.AttributionFaultForTesting);
+
+            await control.DisposeAsync();
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionAttributionCallbacksKeepFirstFaultAndRetireOldOwner()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 80, Height = 80, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 2),
+                    new MapViewport(80, 80, 1));
+                model.SetContent(CreateContent("production-callback-old", Entry("old", "old credit")));
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameLifetimeForTesting is not null;
+                });
+
+                var oldOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                var oldLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                Assert.False(oldOwner.ExecutionStartedForTesting);
+
+                var propertyFault = new InvalidOperationException("production property fault");
+                var eventFault = new ArgumentException("production event fault");
+                var propertySawRetiredOwner = false;
+                var eventTail = 0;
+                ulong targetRevision = 0;
+                control.PropertyChanged += (_, args) =>
+                {
+                    if (args.Property != MapControl.CurrentAttributionProperty
+                        || control.CurrentAttribution?.Revision != targetRevision) return;
+                    propertySawRetiredOwner = oldOwner.DisposeCountForTesting == 1;
+                    throw propertyFault;
+                };
+                control.AttributionSnapshotChanged += (_, args) =>
+                {
+                    if (args.Current.Revision == targetRevision) throw eventFault;
+                };
+                control.AttributionSnapshotChanged += (_, args) =>
+                {
+                    if (args.Current.Revision == targetRevision) eventTail++;
+                };
+
+                model.SetContent(CreateContent("production-callback-new", Entry("new", "new credit")));
+                targetRevision = model.Snapshot.Revision;
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == targetRevision;
+                });
+                await Eventually(() => eventTail == 1);
+
+                Assert.True(propertySawRetiredOwner);
+                Assert.Same(propertyFault, control.AttributionFaultForTesting);
+                Assert.NotSame(eventFault, control.AttributionFaultForTesting);
+                Assert.Equal(1, oldOwner.DisposeCountForTesting);
+                await Eventually(() => oldLifetime.IsFrameDisposedForTesting);
+                Assert.Same(model.Snapshot.Attribution, control.CurrentAttribution);
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
     private static AttributionEntry Entry(string provider, string text, params AttributionLink[] links) =>
         new(provider, text, links);
 

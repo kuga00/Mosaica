@@ -23,6 +23,10 @@ public sealed class AttributionSnapshotChangedEventArgs : EventArgs
 
 internal readonly record struct AttributionHitTarget(Rect Bounds, Uri Uri, int EntryIndex, int LinkIndex);
 
+internal readonly record struct AttributionPresentationCommit(
+    AttributionSnapshot? Previous,
+    AttributionSnapshot Current);
+
 public sealed partial class MapControl
 {
     private const double AttributionFontSize = 11;
@@ -50,27 +54,42 @@ public sealed partial class MapControl
     internal void SetCurrentAttributionForTesting(AttributionSnapshot attribution, bool deferNotification) =>
         SetCurrentAttribution(attribution, deferNotification);
 
-    internal void CommitAdapterBlankPresentation(AttributionSnapshot attribution)
-    {
-        RetireAdapterFrame();
-        SetCurrentAttribution(attribution);
-    }
-
-    internal void CommitAdapterLoadingPresentation(AttributionSnapshot attribution)
-    {
-        if (_adapterDrawOperation is null) SetCurrentAttribution(attribution);
-    }
-
-    private void SetCurrentAttribution(AttributionSnapshot attribution, bool duringRender = false)
+    /// <summary>
+    /// Commits the attribution backing snapshot and notification queue without
+    /// crossing an Avalonia or user callback boundary.  The adapter uses this
+    /// during compositor transfer so callbacks cannot observe a half-committed
+    /// accepted frame.
+    /// </summary>
+    internal AttributionPresentationCommit? BeginAttributionPresentation(
+        AttributionSnapshot attribution,
+        bool deferNotification = false)
     {
         ArgumentNullException.ThrowIfNull(attribution);
-        if (_currentAttribution?.Revision == attribution.Revision) return;
-        _attributionNotifications.Enqueue(attribution);
+        if (_currentAttribution?.Revision == attribution.Revision) return null;
+
+        var commit = new AttributionPresentationCommit(_currentAttribution, attribution);
         _attributionCommitDepth++;
-        _attributionCommitRequestsDeferredDrain |= duringRender;
+        _attributionCommitRequestsDeferredDrain |= deferNotification;
+        _currentAttribution = attribution;
+        _attributionNotifications.Enqueue(attribution);
+        return commit;
+    }
+
+    /// <summary>
+    /// Publishes a previously committed attribution snapshot.  This method is
+    /// intentionally separate from <see cref="BeginAttributionPresentation"/>
+    /// so callers can release an old frame owner before invoking external
+    /// notification callbacks.
+    /// </summary>
+    internal void PublishAttributionPresentation(AttributionPresentationCommit commit)
+    {
         try
         {
-            SetAndRaise(CurrentAttributionProperty, ref _currentAttribution, attribution);
+            RaisePropertyChanged(CurrentAttributionProperty, commit.Previous, commit.Current);
+        }
+        catch (Exception exception) when (!IsAttributionProcessFatal(exception))
+        {
+            _attributionFault ??= exception;
         }
         finally
         {
@@ -82,11 +101,25 @@ public sealed partial class MapControl
                 StartAttributionNotificationDrain(deferDrain);
             }
         }
-        if (duringRender)
-        {
-            return;
-        }
-        RequestInvalidate();
+    }
+
+    internal void CommitAdapterBlankPresentation(AttributionSnapshot attribution)
+    {
+        RetireAdapterFrame();
+        SetCurrentAttribution(attribution);
+    }
+
+    internal void CommitAdapterLoadingPresentation(AttributionSnapshot attribution)
+    {
+        if (_adapterDrawOperation is null) SetCurrentAttribution(attribution);
+    }
+
+    private void SetCurrentAttribution(AttributionSnapshot attribution, bool deferNotification = false)
+    {
+        var commit = BeginAttributionPresentation(attribution, deferNotification);
+        if (commit is not { } value) return;
+        PublishAttributionPresentation(value);
+        if (!deferNotification) RequestInvalidate();
     }
 
     private void StartAttributionNotificationDrain(bool deferDrain)
@@ -183,7 +216,7 @@ public sealed partial class MapControl
         }
         _attributionHitTargets = targets.ToArray();
         _renderedAttributionRevision = _currentAttribution.Revision;
-        AttributionRenderStageObserverForTesting?.Invoke("attribution");
+        InvokeRenderStageObserverNoThrow("attribution");
     }
 
     private static void AddLinkTargets(

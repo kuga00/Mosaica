@@ -19,6 +19,136 @@ internal readonly record struct FrameDrawItem(
     PreparedTileLease<SkiaPreparedTile> Lease);
 
 /// <summary>
+/// Lifetime shared by the accepted-frame owner and every compositor
+/// presentation operation.  The owner and presentation references are
+/// deliberately distinct: retiring the accepted owner cannot dispose the
+/// frame while an operation that has already crossed <c>context.Custom</c>
+/// is still waiting for Render (or is being disposed before Render).
+/// </summary>
+internal sealed class AcceptedFrameLifetime
+{
+    private readonly object _gate = new();
+    private MultiSourceMapFrame? _frame;
+    private int _referenceCount = 1;
+    private bool _ownerReferenceCreated;
+    private bool _ownerReferenceReleased;
+    private int _baseDisposeCount;
+
+    internal AcceptedFrameLifetime(MultiSourceMapFrame frame) =>
+        _frame = frame ?? throw new ArgumentNullException(nameof(frame));
+
+    internal MultiSourceMapFrame Frame
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _frame ?? throw new ObjectDisposedException(nameof(AcceptedFrameLifetime));
+            }
+        }
+    }
+
+    internal int ReferenceCountForTesting
+    {
+        get { lock (_gate) return _referenceCount; }
+    }
+
+    internal bool IsRetiredForTesting
+    {
+        get { lock (_gate) return _ownerReferenceReleased; }
+    }
+
+    internal bool IsFrameDisposedForTesting
+    {
+        get { lock (_gate) return _frame is null; }
+    }
+
+    internal int BaseDisposeCountForTesting => Volatile.Read(ref _baseDisposeCount);
+
+    internal AcceptedFrameReference AcquireOwnerReference()
+    {
+        lock (_gate)
+        {
+            if (_frame is null || _ownerReferenceReleased || _ownerReferenceCreated)
+                throw new InvalidOperationException("The accepted-frame owner reference is unavailable.");
+            _ownerReferenceCreated = true;
+            return new AcceptedFrameReference(this, isOwner: true);
+        }
+    }
+
+    internal AcceptedFrameReference? TryAcquirePresentationReference()
+    {
+        lock (_gate)
+        {
+            if (_frame is null || _ownerReferenceReleased) return null;
+            checked { _referenceCount++; }
+            return new AcceptedFrameReference(this, isOwner: false);
+        }
+    }
+
+    internal void ReleaseOwnerReference() => Release(isOwner: true);
+
+    internal void ReleasePresentationReference() => Release(isOwner: false);
+
+    private void Release(bool isOwner)
+    {
+        MultiSourceMapFrame? frameToDispose = null;
+        lock (_gate)
+        {
+            if (isOwner)
+            {
+                if (_ownerReferenceReleased) return;
+                _ownerReferenceReleased = true;
+            }
+
+            if (_referenceCount <= 0) return;
+            _referenceCount--;
+            if (_referenceCount == 0)
+            {
+                frameToDispose = _frame;
+                _frame = null;
+                Interlocked.Increment(ref _baseDisposeCount);
+            }
+        }
+
+        // Never invoke user/hosting cleanup while holding the holder gate.
+        frameToDispose?.Dispose();
+    }
+}
+
+/// <summary>One idempotent owner or presentation reference to an accepted frame.</summary>
+internal sealed class AcceptedFrameReference : IDisposable
+{
+    private AcceptedFrameLifetime? _lifetime;
+    private readonly bool _isOwner;
+    private int _disposeCount;
+
+    internal AcceptedFrameReference(AcceptedFrameLifetime lifetime, bool isOwner)
+    {
+        _lifetime = lifetime ?? throw new ArgumentNullException(nameof(lifetime));
+        _isOwner = isOwner;
+    }
+
+    internal MultiSourceMapFrame Frame =>
+        (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).Frame;
+
+    internal AcceptedFrameLifetime LifetimeForTesting =>
+        _lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference));
+
+    internal bool IsOwnerForTesting => _isOwner;
+    internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
+
+    public void Dispose()
+    {
+        var lifetime = Interlocked.Exchange(ref _lifetime, null);
+        if (lifetime is null) return;
+        Interlocked.Increment(ref _disposeCount);
+        if (_isOwner) lifetime.ReleaseOwnerReference();
+        else lifetime.ReleasePresentationReference();
+    }
+}
+
+/// <summary>
 /// Immutable Avalonia custom operation. It owns one lease per canonical TileId
 /// and serializes Render and Dispose so Avalonia may call either concurrently.
 /// </summary>
@@ -32,7 +162,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
     private readonly SkiaTileRenderer _renderer;
     private readonly MapFrame? _mapFrame;
-    private readonly MultiSourceMapFrame? _multiSourceFrame;
+    private readonly AcceptedFrameReference? _acceptedFrameReference;
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
     private bool _disposed;
@@ -93,6 +223,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
 
         _leases = uniqueLeases.ToArray();
         _renderer = renderer;
+        _acceptedFrameReference = null;
         _backingSize = backingSize;
         _viewportOriginPhysical = viewportOriginPhysical;
         Bounds = new Rect(
@@ -112,6 +243,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         LabelPathUiScope? uiScope = null)
     {
         _mapFrame = frame ?? throw new ArgumentNullException(nameof(frame));
+        _acceptedFrameReference = null;
         _viewport = frame.Viewport;
         _items = Array.Empty<FrameDrawItem>();
         _labelPass = null;
@@ -135,7 +267,26 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
 
     internal FrameDrawOperation(MultiSourceMapFrame frame)
     {
-        _multiSourceFrame = frame ?? throw new ArgumentNullException(nameof(frame));
+        ArgumentNullException.ThrowIfNull(frame);
+        var lifetime = new AcceptedFrameLifetime(frame);
+        _acceptedFrameReference = lifetime.AcquireOwnerReference();
+        _viewport = frame.Viewport;
+        _items = Array.Empty<FrameDrawItem>();
+        _labelPass = null;
+        _labelItems = null;
+        _leases = Array.Empty<PreparedTileLease<SkiaPreparedTile>>();
+        _renderer = new SkiaTileRenderer();
+        _backingSize = new SizeD(
+            Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Width),
+            Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Height));
+        _viewportOriginPhysical = new PhysicalPoint(0, 0);
+        Bounds = new Rect(0, 0, frame.Viewport.Metrics.LogicalSize.Width, frame.Viewport.Metrics.LogicalSize.Height);
+    }
+
+    internal FrameDrawOperation(AcceptedFrameReference frameReference)
+    {
+        _acceptedFrameReference = frameReference ?? throw new ArgumentNullException(nameof(frameReference));
+        var frame = frameReference.Frame;
         _viewport = frame.Viewport;
         _items = Array.Empty<FrameDrawItem>();
         _labelPass = null;
@@ -157,10 +308,15 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     internal IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> LeasesForTesting => _leases;
     internal bool UsesHostingMapFrameForTesting => _mapFrame is not null;
     internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
+    internal bool ExecutionStartedForTesting => Volatile.Read(ref _executionStarted) != 0;
+    internal AcceptedFrameReference? AcceptedFrameReferenceForTesting => _acceptedFrameReference;
+    internal AcceptedFrameLifetime? AcceptedFrameLifetimeForTesting =>
+        _acceptedFrameReference?.LifetimeForTesting;
 
     internal static Action<string>? RenderStageObserverForTesting { get; set; }
     internal static Action<FrameDrawOperation>? RenderOperationObserverForTesting { get; set; }
     internal static Action<Exception>? RenderFailureObserverForTesting { get; set; }
+    internal static Action<FrameDrawOperation>? TransferBeforeCustomForTesting { get; set; }
     internal static Action<string>? CleanupDiagnosticObserverForTesting { get; set; }
     internal static Action<IReadOnlyList<PreparedTileLease<SkiaPreparedTile>>>?
         RenderLeaseStateObserverForTesting { get; set; }
@@ -169,6 +325,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         RenderStageObserverForTesting is not null
         || RenderOperationObserverForTesting is not null
         || RenderFailureObserverForTesting is not null
+        || TransferBeforeCustomForTesting is not null
         || CleanupDiagnosticObserverForTesting is not null
         || RenderLeaseStateObserverForTesting is not null
         || FeatureLookupForTesting is not null
@@ -210,7 +367,8 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 RunRenderBodyLocked(() =>
                 {
                     RenderOperationObserverForTesting?.Invoke(this);
-                    RenderCore(context);
+                    ArgumentNullException.ThrowIfNull(context);
+                    RenderCore(ResolveFeature(context));
                 });
                 if (_hostingFrame is { } completedFrame && _renderAttempt is { } completedAttempt)
                 {
@@ -247,20 +405,24 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         }
     }
 
-    private void RenderCore(global::Avalonia.Media.ImmediateDrawingContext context)
+    private static ISkiaSharpApiLeaseFeature? ResolveFeature(
+        global::Avalonia.Media.ImmediateDrawingContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
-
         var featureLookup = FeatureLookupForTesting;
-        var feature = featureLookup is null
+        return featureLookup is null
             ? context.TryGetFeature<ISkiaSharpApiLeaseFeature>()
             : featureLookup(context);
+    }
+
+    private void RenderCore(ISkiaSharpApiLeaseFeature? feature)
+    {
         if (feature is null)
         {
             return;
         }
 
-        if (_mapFrame is not null || _multiSourceFrame is not null)
+        var multiSourceFrame = _acceptedFrameReference?.Frame;
+        if (_mapFrame is not null || multiSourceFrame is not null)
         {
             IDisposable? mapApiLeaseForCleanup = null;
             SkiaRenderSurface? mapSurfaceForCleanup = null;
@@ -275,9 +437,9 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                     _viewportOriginPhysical,
                     canvasHasDeviceScale: true);
                 mapSurfaceForCleanup = surface;
-                if (_multiSourceFrame is not null)
+                if (multiSourceFrame is not null)
                 {
-                    _multiSourceFrame.Render(surface);
+                    multiSourceFrame.Render(surface);
                 }
                 else
                 {
@@ -502,6 +664,28 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     }
 
     /// <summary>
+    /// Runs the same render-body and operation gate as production Render while
+    /// injecting only the Skia lease feature.  The caller owns the feature's
+    /// surface; this entry never replaces accepted identity, frame, or matrix.
+    /// </summary>
+    internal void RenderForTesting(ISkiaSharpApiLeaseFeature feature)
+    {
+        ArgumentNullException.ThrowIfNull(feature);
+        lock (_gate)
+        {
+            Interlocked.Exchange(ref _executionStarted, 1);
+            try
+            {
+                RunRenderBodyLocked(() => RenderCore(feature));
+            }
+            finally
+            {
+                _uiScope?.Complete();
+            }
+        }
+    }
+
+    /// <summary>
     /// Test-only barrier invoked while the same gate used by Render is held.
     /// It lets the race contract be exercised without manufacturing an
     /// Avalonia ImmediateDrawingContext.
@@ -550,7 +734,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             try
             {
                 _mapFrame?.Dispose();
-                _multiSourceFrame?.Dispose();
+                _acceptedFrameReference?.Dispose();
             }
             catch (Exception exception) when (!IsProcessFatal(exception))
             {
@@ -866,6 +1050,7 @@ internal static class FrameDrawOwnership
         var transferred = false;
         try
         {
+            FrameDrawOperation.TransferBeforeCustomForTesting?.Invoke(operation);
             custom(operation);
             transferred = true;
         }

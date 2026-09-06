@@ -76,6 +76,11 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
     internal bool IsInputEnabled { get { lock (_gate) return !_disposed && !_unavailable && _attached && !_stopped && _snapshot?.IsRunning == true; } }
     internal int BranchCount => _session.BranchCount;
     internal MultiSourceMapSession SessionForTesting => _session;
+    internal AcceptedFrameLifetime? TryCreateFrameLifetimeForTesting()
+    {
+        var frame = _session.TryAcquireFrame();
+        return frame is null ? null : new AcceptedFrameLifetime(frame);
+    }
     internal bool IsSessionRunningForTesting => _session.IsRunningForTesting;
     internal ulong InputSequenceForTesting { get { lock (_gate) return _inputSequence; } }
     internal bool IsStoppedForTesting { get { lock (_gate) return _stopped; } }
@@ -543,12 +548,18 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
         lock (_gate) _fault ??= exception;
     }
 
+    internal void RecordRenderStageFault(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        RecordFault(exception);
+    }
+
     private static ViewportSnapshot CreateViewport(MapCamera camera, MapViewport viewport) =>
         new(
             new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(viewport.Width, viewport.Height), viewport.DeviceScale));
 
-    private static bool IsProcessFatal(Exception exception) =>
+    internal static bool IsProcessFatal(Exception exception) =>
         exception is OutOfMemoryException or StackOverflowException or AccessViolationException or BadImageFormatException;
 }
 
@@ -558,11 +569,19 @@ public sealed partial class MapControl
     private AvaloniaMapPresentationAdapter? _presentationAdapter;
     private bool _adapterApply;
     private FrameDrawOperation? _adapterDrawOperation;
+    private AcceptedFrameLifetime? _adapterFrameOwner;
     private OverlayDrawOperation? _adapterOverlayOperation;
     private AdapterFrameIdentity? _adapterFrameIdentity;
 
     internal MapPresentationMode PresentationModeForTesting => _presentationMode;
+    /// <summary>
+    /// Optional deterministic sink used by acceptance tests.  The production
+    /// path leaves this null and passes the real compositor's
+    /// <c>DrawingContext.Custom</c> to the shared transfer helper.
+    /// </summary>
+    internal Action<FrameDrawOperation>? CustomSinkForTesting { get; set; }
     internal object? AdapterDrawOperationForTesting => _adapterDrawOperation;
+    internal AcceptedFrameLifetime? AdapterFrameLifetimeForTesting => _adapterFrameOwner;
     internal OverlayDrawOperation? AdapterOverlayOperationForTesting => _adapterOverlayOperation;
     internal AdapterFrameIdentity? AdapterFrameIdentityForTesting => _adapterFrameIdentity;
     internal AvaloniaMapPresentationAdapter CreatePresentationAdapterForTesting()
@@ -640,39 +659,137 @@ public sealed partial class MapControl
         var candidate = _presentationAdapter!.TryAcquireFrameCandidate();
         if (candidate is null)
         {
-            if (_adapterDrawOperation is { } retained)
-            {
-                context.Custom(retained);
-                AttributionRenderStageObserverForTesting?.Invoke("map-labels");
-            }
+            RenderRetainedAdapterFrame(context);
             return true;
         }
-        var operation = new FrameDrawOperation(candidate.Frame);
-        if (!CanAdmitAdapterFrame(candidate.Identity))
-        {
-            operation.Dispose();
-            if (_adapterDrawOperation is { } retained)
-            {
-                context.Custom(retained);
-                AttributionRenderStageObserverForTesting?.Invoke("map-labels");
-            }
-            return true;
-        }
+
+        AcceptedFrameLifetime? lifetime = null;
+        FrameDrawOperation? owner = null;
+        var committed = false;
         try
         {
-            FrameDrawOwnership.Transfer(operation, context.Custom, operation.Dispose);
-            AttributionRenderStageObserverForTesting?.Invoke("map-labels");
+            lifetime = new AcceptedFrameLifetime(candidate.Frame);
+            owner = new FrameDrawOperation(lifetime.AcquireOwnerReference());
+            if (!CanAdmitAdapterFrame(candidate.Identity))
+            {
+                owner.Dispose();
+                owner = null;
+                lifetime = null;
+                RenderRetainedAdapterFrame(context);
+                return true;
+            }
+
+            // The compositor owns and disposes the submitted operation.  The
+            // operation owns a presentation ref; the adapter keeps a separate
+            // owner ref in the retained marker until it is retired.
+            var presentationReference = lifetime.TryAcquirePresentationReference()
+                ?? throw new InvalidOperationException("The accepted frame was retired before transfer.");
+            FrameDrawOperation presentation;
+            try
+            {
+                presentation = new FrameDrawOperation(presentationReference);
+            }
+            catch
+            {
+                presentationReference.Dispose();
+                throw;
+            }
+            TransferPresentation(presentation, CustomSinkForTesting ?? context.Custom);
+
             var previous = _adapterDrawOperation;
-            _adapterDrawOperation = operation;
+            var previousLifetime = _adapterFrameOwner;
+            _adapterDrawOperation = owner;
+            _adapterFrameOwner = lifetime;
             _adapterFrameIdentity = candidate.Identity;
-            SetCurrentAttribution(candidate.Attribution, duringRender: true);
-            previous?.Dispose();
+            committed = true;
+            owner = null;
+
+            // Release the previous owner before any external callback can
+            // observe the new accepted identity.  Presentation refs already
+            // transferred from that owner remain valid in their holder.
+            AttributionPresentationCommit? attributionCommit = null;
+            try
+            {
+                attributionCommit = BeginAttributionPresentation(candidate.Attribution);
+            }
+            finally
+            {
+                ReleaseAcceptedFrame(previous, previousLifetime);
+            }
+
+            InvokeRenderStageObserverNoThrow("map-labels");
+            if (attributionCommit is { } commit)
+                PublishAttributionPresentation(commit);
         }
-        catch
+        catch (Exception exception)
         {
+            // A Custom transfer failure is part of the adapter boundary. Keep
+            // the first non-fatal fault for diagnostics.  The compositor
+            // callback boundary absorbs recoverable callback faults; the
+            // previous accepted owner remains authoritative for the next
+            // render pass.
+            var processFatal = AvaloniaMapPresentationAdapter.IsProcessFatal(exception);
+            if (!processFatal)
+            {
+                _presentationAdapter?.RecordRenderStageFault(exception);
+            }
+
+            if (!committed)
+            {
+                try { owner?.Dispose(); }
+                catch { lifetime?.ReleaseOwnerReference(); }
+            }
+            if (!processFatal) return true;
             throw;
         }
         return true;
+    }
+
+    private void RenderRetainedAdapterFrame(DrawingContext context)
+    {
+        if (_adapterFrameOwner is { } lifetime)
+        {
+            var presentationReference = lifetime.TryAcquirePresentationReference();
+            if (presentationReference is null) return;
+            FrameDrawOperation presentation;
+            try
+            {
+                presentation = new FrameDrawOperation(presentationReference);
+            }
+            catch
+            {
+                presentationReference.Dispose();
+                throw;
+            }
+            try
+            {
+                TransferPresentation(presentation, CustomSinkForTesting ?? context.Custom);
+            }
+            catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+            {
+                _presentationAdapter?.RecordRenderStageFault(exception);
+                return;
+            }
+            InvokeRenderStageObserverNoThrow("map-labels");
+            return;
+        }
+
+        // The deterministic adapter seam installs an operation directly.  It
+        // is not backed by a compositor-owned frame and remains compatible
+        // with the existing state-machine tests.
+        if (_adapterDrawOperation is { } retained)
+        {
+            try
+            {
+                context.Custom(retained);
+            }
+            catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+            {
+                _presentationAdapter?.RecordRenderStageFault(exception);
+                return;
+            }
+            InvokeRenderStageObserverNoThrow("map-labels");
+        }
     }
 
     internal void CommitAdapterOverlay(MapSnapshot snapshot)
@@ -703,7 +820,7 @@ public sealed partial class MapControl
     {
         if (_adapterOverlayOperation is not { } operation) return;
         context.Custom(operation);
-        AttributionRenderStageObserverForTesting?.Invoke("overlay");
+        InvokeRenderStageObserverNoThrow("overlay");
     }
 
     internal void ApplyAdapterCamera(MapCamera camera)
@@ -729,11 +846,13 @@ public sealed partial class MapControl
         EnsureUiThread();
         HideAttributionOverlay();
         var operation = _adapterDrawOperation;
+        var frameOwner = _adapterFrameOwner;
         var overlay = _adapterOverlayOperation;
         _adapterDrawOperation = null;
+        _adapterFrameOwner = null;
         _adapterOverlayOperation = null;
         _adapterFrameIdentity = null;
-        operation?.Dispose();
+        ReleaseAcceptedFrame(operation, frameOwner);
         overlay?.Dispose();
         RequestInvalidate();
     }
@@ -785,20 +904,84 @@ public sealed partial class MapControl
     {
         EnsureUiThread();
         ArgumentNullException.ThrowIfNull(operation);
-        if (!CanAdmitAdapterFrame(identity))
+        // The deterministic seam also drives attribution-only transitions
+        // with a synthetic incomplete operation at a newer snapshot.  The
+        // production compositor path below keeps the complete-frame guard.
+        if (!CanAdmitAdapterFrame(identity, allowNewerIncomplete: true))
         {
             operation.Dispose();
             return false;
         }
         var previous = _adapterDrawOperation;
+        var previousFrameOwner = _adapterFrameOwner;
+        var attributionCommit = attribution is null ? null : BeginAttributionPresentation(attribution);
         _adapterDrawOperation = operation;
+        _adapterFrameOwner = null;
         _adapterFrameIdentity = identity;
-        if (attribution is not null) SetCurrentAttribution(attribution);
-        previous?.Dispose();
+        ReleaseAcceptedFrame(previous, previousFrameOwner);
+        if (attributionCommit is { } commit)
+            PublishAttributionPresentation(commit);
         return true;
     }
 
-    private bool CanAdmitAdapterFrame(AdapterFrameIdentity candidate)
+    private static void TransferPresentation(
+        FrameDrawOperation operation,
+        Action<FrameDrawOperation> sink) =>
+        FrameDrawOwnership.Transfer(operation, sink, operation.Dispose);
+
+    private static void ReleaseAcceptedFrame(
+        FrameDrawOperation? ownerOperation,
+        AcceptedFrameLifetime? ownerLifetime)
+    {
+        if (ownerOperation is not null)
+        {
+            ownerOperation.Dispose();
+            return;
+        }
+
+        ownerLifetime?.ReleaseOwnerReference();
+    }
+
+    private void InvokeRenderStageObserverNoThrow(string stage)
+    {
+        try
+        {
+            AttributionRenderStageObserverForTesting?.Invoke(stage);
+        }
+        catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+        {
+            _presentationAdapter?.RecordRenderStageFault(exception);
+        }
+    }
+
+    /// <summary>
+    /// Exercises the production admission predicate with an old-generation
+    /// identity without creating or publishing a synthetic frame.  This seam
+    /// is consumed by the sample continuity acceptance to make the stale
+    /// checkpoint explicit while the adapter remains the owner of identity
+    /// ordering.
+    /// </summary>
+    internal bool RejectStaleAdapterFrameForTesting()
+    {
+        EnsureUiThread();
+        if (_presentationAdapter is not { } adapter
+            || _adapterFrameIdentity is not { } current)
+        {
+            return false;
+        }
+
+        var stale = current with
+        {
+            SessionGeneration = current.SessionGeneration == long.MinValue
+                ? long.MaxValue
+                : current.SessionGeneration - 1,
+        };
+        return !CanAdmitAdapterFrame(stale);
+    }
+
+    private bool CanAdmitAdapterFrame(
+        AdapterFrameIdentity candidate,
+        bool allowNewerIncomplete = false)
     {
         if (_disposed || _presentationMode != MapPresentationMode.AdapterLive
             || !_presentationAdapter!.IsFrameCurrent(candidate))
@@ -807,6 +990,14 @@ public sealed partial class MapControl
         }
         if (!candidate.IsComplete && candidate.Richness == 0) return false;
         if (_adapterFrameIdentity is not { } current) return true;
+        // Once a complete frame is being presented, an incomplete refresh
+        // candidate must never replace it.  The compositor keeps the accepted
+        // operation retained until the next complete generation is ready.
+        if (current.IsComplete && !candidate.IsComplete
+            && !(allowNewerIncomplete && candidate.SnapshotRevision > current.SnapshotRevision))
+        {
+            return false;
+        }
         if (candidate.SnapshotRevision < current.SnapshotRevision) return false;
         if (candidate.SnapshotRevision == current.SnapshotRevision)
         {
@@ -816,7 +1007,6 @@ public sealed partial class MapControl
                 return false;
             }
             if (candidate.InvalidationSequence <= current.InvalidationSequence) return false;
-            if (current.IsComplete && !candidate.IsComplete) return false;
             if (!current.IsComplete && !candidate.IsComplete && candidate.Richness <= current.Richness) return false;
         }
         return true;

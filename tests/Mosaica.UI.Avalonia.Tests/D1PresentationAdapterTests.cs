@@ -7,6 +7,9 @@ using Avalonia.Controls;
 using Avalonia.Data;
 using Avalonia.Headless;
 using Avalonia.Input;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Skia;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
@@ -14,6 +17,7 @@ using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using Mosaica.Style;
 using Mosaica.UI.Avalonia;
+using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia.Tests;
 
@@ -561,6 +565,843 @@ public sealed class D1PresentationAdapterTests
             finally
             {
                 window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_AcceptedFrameLifetimeSeparatesOwnerAndPresentationRefs()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            var setup = CreateContent("lifetime");
+            await using var model = new MapModel(
+                adapter,
+                new MapCamera(new LngLat(0, 0), 1),
+                new MapViewport(80, 80, 1));
+            try
+            {
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+
+                AcceptedFrameLifetime? lifetime = null;
+                await Eventually(() => (lifetime = adapter.TryCreateFrameLifetimeForTesting()) is not null);
+                Assert.NotNull(lifetime);
+                using var owner = lifetime!.AcquireOwnerReference();
+                using var firstPresentation = lifetime.TryAcquirePresentationReference();
+                using var secondPresentation = lifetime.TryAcquirePresentationReference();
+                Assert.NotNull(firstPresentation);
+                Assert.NotNull(secondPresentation);
+                var acceptedFrame = lifetime.Frame;
+                using var firstOperation = new FrameDrawOperation(firstPresentation!);
+                Assert.Equal(3, lifetime.ReferenceCountForTesting);
+
+                owner.Dispose();
+                owner.Dispose();
+                Assert.True(lifetime.IsRetiredForTesting);
+                Assert.Equal(2, lifetime.ReferenceCountForTesting);
+                Assert.False(lifetime.IsFrameDisposedForTesting);
+                Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
+
+                // The compositor may hold this operation without having
+                // started Render.  Retiring the owner must not invalidate the
+                // presentation's frame reference.
+                Assert.Same(acceptedFrame, firstOperation.AcceptedFrameReferenceForTesting!.Frame);
+                firstOperation.Dispose();
+                firstOperation.Dispose();
+                Assert.Equal(1, lifetime.ReferenceCountForTesting);
+                Assert.False(lifetime.IsFrameDisposedForTesting);
+
+                secondPresentation!.Dispose();
+                secondPresentation.Dispose();
+                Assert.Equal(0, lifetime.ReferenceCountForTesting);
+                Assert.True(lifetime.IsFrameDisposedForTesting);
+                Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+            }
+            finally
+            {
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_TransferFailureReleasesProvisionalPresentationAndOwnerRefs()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            var setup = CreateContent("transfer");
+            await using var model = new MapModel(
+                adapter,
+                new MapCamera(new LngLat(0, 0), 1),
+                new MapViewport(80, 80, 1));
+            try
+            {
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                AcceptedFrameLifetime? lifetime = null;
+                await Eventually(() => (lifetime = adapter.TryCreateFrameLifetimeForTesting()) is not null);
+                Assert.NotNull(lifetime);
+                using var owner = lifetime!.AcquireOwnerReference();
+                var presentationReference = lifetime.TryAcquirePresentationReference();
+                Assert.NotNull(presentationReference);
+                var operation = new FrameDrawOperation(presentationReference!);
+
+                Assert.Throws<InvalidOperationException>(() => FrameDrawOwnership.Transfer(
+                    operation,
+                    static _ => throw new InvalidOperationException("transfer failed"),
+                    operation.Dispose));
+                Assert.Equal(1, operation.DisposeCountForTesting);
+                Assert.Equal(1, lifetime.ReferenceCountForTesting);
+
+                owner.Dispose();
+                Assert.Equal(0, lifetime.ReferenceCountForTesting);
+                Assert.True(lifetime.IsFrameDisposedForTesting);
+                Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+            }
+            finally
+            {
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public void A6_FrameDrawOwnershipAlwaysInvokesCustomSinkOnSuccess()
+    {
+        var operation = EmptyAdapterOperation();
+        var sink = new CapturingCustomSink();
+        try
+        {
+            FrameDrawOwnership.Transfer(operation, sink.Accept, operation.Dispose);
+
+            Assert.Equal(1, sink.AcceptCount);
+            Assert.Equal(1, sink.CapturedCount);
+            Assert.Equal(0, operation.DisposeCountForTesting);
+        }
+        finally
+        {
+            operation.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task A6_RenderStageCallbackFaultIsBoundedAfterAcceptedSwap()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 80, Height = 80, Content = control };
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreateContent("render-stage-fault");
+                await using var model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(80, 80, 1));
+                var previous = MapControl.AttributionRenderStageObserverForTesting;
+                MapControl.AttributionRenderStageObserverForTesting = static _ =>
+                    throw new OperationCanceledException("render-stage fault");
+                try
+                {
+                    model.SetContent(setup.Content);
+                    await model.StartAsync();
+                    await Eventually(() => adapter.IsInputEnabled);
+                    using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
+                    Assert.IsType<OperationCanceledException>(adapter.FaultForTesting);
+                    Assert.NotNull(control.AdapterFrameLifetimeForTesting);
+                }
+                finally
+                {
+                    MapControl.AttributionRenderStageObserverForTesting = previous;
+                }
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionNextFrameRendersPixelAndRetiresUnstartedOldOwner()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var previousOperationObserver = FrameDrawOperation.RenderOperationObserverForTesting;
+            var renderedOperations = new List<FrameDrawOperation>();
+            FrameDrawOperation.RenderOperationObserverForTesting = operation => renderedOperations.Add(operation);
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var first = CreatePixelContent("old-pixel", "#ff0000", "old-credit");
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(64, 64, 1));
+                model.SetContent(first.Content);
+                await model.StartAsync();
+
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameLifetimeForTesting is not null
+                        && renderedOperations.Count > 0;
+                });
+
+                using (var firstFrame = window.CaptureRenderedFrame())
+                using (var firstBitmap = Decode(firstFrame))
+                {
+                    Assert.True(ContainsColor(firstBitmap, IsRed),
+                        "expected the first accepted frame to paint at least one red pixel");
+                }
+
+                var oldOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                var oldLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                Assert.False(oldOwner.ExecutionStartedForTesting);
+                Assert.Equal(0, oldOwner.DisposeCountForTesting);
+                Assert.DoesNotContain(renderedOperations, operation => ReferenceEquals(operation, oldOwner));
+
+                var replacement = CreatePixelContent("new-pixel", "#0000ff", "new-credit");
+                var replacementRevision = model.SetContent(replacement.Content);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == replacementRevision;
+                });
+
+                Assert.Equal(1, oldOwner.DisposeCountForTesting);
+                Assert.False(oldOwner.ExecutionStartedForTesting);
+                await Eventually(() => oldLifetime.IsFrameDisposedForTesting);
+                var newOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                Assert.NotSame(oldOwner, newOwner);
+                Assert.False(newOwner.ExecutionStartedForTesting);
+
+                using (var replacementFrame = window.CaptureRenderedFrame())
+                using (var replacementBitmap = Decode(replacementFrame))
+                {
+                    Assert.True(ContainsColor(replacementBitmap, IsBlue),
+                        "expected the replacement accepted frame to paint at least one blue pixel");
+                }
+            }
+            finally
+            {
+                FrameDrawOperation.RenderOperationObserverForTesting = previousOperationObserver;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionRetireDisposesCapturedUnstartedOwnerExactlyOnce()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var first = CreatePixelContent("retire-old", "#ff0000", "old-credit");
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(64, 64, 1));
+                model.SetContent(first.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterDrawOperationForTesting is FrameDrawOperation;
+                });
+
+                var oldOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                var oldLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                Assert.False(oldOwner.ExecutionStartedForTesting);
+                Assert.Equal(0, oldOwner.DisposeCountForTesting);
+                var oldReference = Assert.IsType<AcceptedFrameReference>(oldOwner.AcceptedFrameReferenceForTesting);
+
+                var replacement = CreatePixelContent("retire-new", "#0000ff", "new-credit");
+                var replacementRevision = model.SetContent(replacement.Content);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == replacementRevision;
+                });
+
+                Assert.Equal(1, oldOwner.DisposeCountForTesting);
+                Assert.False(oldOwner.ExecutionStartedForTesting);
+                await Eventually(() => oldLifetime.IsFrameDisposedForTesting);
+                Assert.Throws<ObjectDisposedException>(() => _ = oldReference.Frame);
+                Assert.Equal(1, oldOwner.DisposeCountForTesting);
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionPresentationOperationCaptureRendersSameInstanceAfterRetire()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            FrameDrawOperation? presentation = null;
+            var sink = new CapturingCustomSink();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(64, 64, 1));
+                model.SetContent(CreatePixelContent("captured-presentation", "#ff0000", "capture-credit").Content);
+                control.CustomSinkForTesting = sink.Accept;
+                await model.StartAsync();
+                await Eventually(() =>
+                    sink.AcceptCount > 0 && control.AdapterFrameLifetimeForTesting is not null);
+                control.CustomSinkForTesting = null;
+                var acceptedIdentity = control.AdapterFrameIdentityForTesting;
+                presentation = sink.TakeSingle();
+                Assert.Equal(1, sink.CapturedCount);
+                var lifetime = Assert.IsType<AcceptedFrameLifetime>(presentation.AcceptedFrameLifetimeForTesting);
+                var presentationReference = Assert.IsType<AcceptedFrameReference>(
+                    presentation.AcceptedFrameReferenceForTesting);
+                Assert.False(presentation.ExecutionStartedForTesting);
+                Assert.Equal(2, lifetime.ReferenceCountForTesting);
+                Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
+                Assert.False(lifetime.IsFrameDisposedForTesting);
+                Assert.Same(lifetime.Frame, presentationReference.Frame);
+                Assert.Equal(acceptedIdentity, control.AdapterFrameIdentityForTesting);
+
+                await model.StopAsync();
+                Assert.False(presentation.ExecutionStartedForTesting);
+                Assert.Equal(1, lifetime.ReferenceCountForTesting);
+                Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
+                Assert.False(lifetime.IsFrameDisposedForTesting);
+
+                using var feature = new InjectedSkiaFeature(64, 64, 1);
+                using (var before = feature.Snapshot())
+                {
+                    Assert.True(ContainsColor(before, IsSentinel));
+                    Assert.False(ContainsColor(before, IsRed));
+                }
+                presentation.RenderForTesting(feature);
+                using (var after = feature.SnapshotAfterLeasesReleased())
+                    Assert.True(ContainsColor(after, IsRed));
+                Assert.True(feature.LeaseCount > 0);
+                Assert.Equal(feature.LeaseCount, feature.LeaseDisposeCount);
+
+                Assert.True(presentation.ExecutionStartedForTesting);
+                Assert.Equal(0, presentation.DisposeCountForTesting);
+                Assert.Equal(1, lifetime.ReferenceCountForTesting);
+                Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
+                Assert.False(lifetime.IsFrameDisposedForTesting);
+
+                presentation.Dispose();
+                Assert.Equal(1, presentation.DisposeCountForTesting);
+                Assert.Equal(0, lifetime.ReferenceCountForTesting);
+                Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+                Assert.True(lifetime.IsFrameDisposedForTesting);
+                feature.Dispose();
+                Assert.Equal(1, feature.SurfaceDisposeCountForTesting);
+            }
+            finally
+            {
+                control.CustomSinkForTesting = null;
+                presentation?.Dispose();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionCapturedPresentationRenderDisposeRaceReleasesPresentationAfterRender()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            FrameDrawOperation? presentation = null;
+            Task? renderTask = null;
+            Task? disposeTask = null;
+            var sink = new CapturingCustomSink();
+            var renderEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseRender = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var disposeEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(64, 64, 1));
+                model.SetContent(CreatePixelContent(
+                    "captured-presentation-race",
+                    "#ff0000",
+                    "race-credit").Content);
+                control.CustomSinkForTesting = sink.Accept;
+                await model.StartAsync();
+                await Eventually(() =>
+                    sink.AcceptCount > 0 && control.AdapterFrameLifetimeForTesting is not null);
+                control.CustomSinkForTesting = null;
+
+                presentation = sink.TakeSingle();
+                var lifetime = Assert.IsType<AcceptedFrameLifetime>(presentation.AcceptedFrameLifetimeForTesting);
+                Assert.Equal(2, lifetime.ReferenceCountForTesting);
+                Assert.False(presentation.ExecutionStartedForTesting);
+
+                // Retire the accepted owner while the compositor still holds
+                // the exact operation captured through the production sink.
+                await model.StopAsync();
+                await Eventually(() => lifetime.ReferenceCountForTesting == 1);
+                Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
+                Assert.False(lifetime.IsFrameDisposedForTesting);
+
+                presentation.BeforeRenderForTesting = () =>
+                {
+                    renderEntered.TrySetResult(true);
+                    releaseRender.Task.GetAwaiter().GetResult();
+                };
+                presentation.BeforeDisposeLockForTesting = () => disposeEntered.TrySetResult(true);
+
+                using var feature = new InjectedSkiaFeature(64, 64, 1);
+                using (var before = feature.Snapshot())
+                {
+                    Assert.True(ContainsColor(before, IsSentinel));
+                    Assert.False(ContainsColor(before, IsRed));
+                }
+
+                renderTask = Task.Run(() => presentation.RenderForTesting(feature));
+                await renderEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(renderTask.IsCompleted);
+
+                disposeTask = Task.Run(presentation.Dispose);
+                await disposeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Task.Delay(50);
+                Assert.False(disposeTask.IsCompleted);
+                Assert.Equal(1, lifetime.ReferenceCountForTesting);
+                Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
+
+                releaseRender.TrySetResult(true);
+                await Task.WhenAll(renderTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(5));
+
+                using (var after = feature.SnapshotAfterLeasesReleased())
+                    Assert.True(ContainsColor(after, IsRed));
+                Assert.True(presentation.ExecutionStartedForTesting);
+                Assert.Equal(1, presentation.DisposeCountForTesting);
+                Assert.Equal(0, lifetime.ReferenceCountForTesting);
+                Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+                Assert.True(lifetime.IsFrameDisposedForTesting);
+
+                // The compositor may issue a duplicate Dispose after the
+                // race; it must not release the presentation ref twice.
+                presentation.Dispose();
+                Assert.Equal(1, presentation.DisposeCountForTesting);
+                Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+                Assert.Equal(1, feature.LeaseCount);
+                Assert.Equal(feature.LeaseCount, feature.LeaseDisposeCount);
+            }
+            finally
+            {
+                releaseRender.TrySetResult(true);
+                if (renderTask is not null)
+                {
+                    try { await renderTask.WaitAsync(TimeSpan.FromSeconds(5)); }
+                    catch { }
+                }
+                if (disposeTask is not null)
+                {
+                    try { await disposeTask.WaitAsync(TimeSpan.FromSeconds(5)); }
+                    catch { }
+                }
+                if (presentation is not null)
+                {
+                    presentation.BeforeRenderForTesting = null;
+                    presentation.BeforeDisposeLockForTesting = null;
+                    presentation.Dispose();
+                }
+                control.CustomSinkForTesting = null;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_AttributionSnapshotHandlersContinueAfterThrowingHandler()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(64, 64, 1));
+                var ordered = new List<string>();
+                control.AttributionSnapshotChanged += (_, _) => ordered.Add("first");
+                control.AttributionSnapshotChanged += (_, _) =>
+                    throw new InvalidOperationException("isolated attribution callback");
+                control.AttributionSnapshotChanged += (_, _) => ordered.Add("last");
+
+                control.SetCurrentAttributionForTesting(model.Snapshot.Attribution, deferNotification: false);
+
+                Assert.Equal(new[] { "first", "last" }, ordered);
+                Assert.IsType<InvalidOperationException>(control.AttributionFaultForTesting);
+            }
+            finally
+            {
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionNextFrameAdoptsNewHolderWhileCapturedOldPresentationRendersAfterRetire()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            FrameDrawOperation? oldPresentation = null;
+            var sink = new CapturingCustomSink();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(64, 64, 1));
+                model.SetContent(CreatePixelContent("next-old-presentation", "#ff0000", "old-credit").Content);
+                control.CustomSinkForTesting = sink.Accept;
+                await model.StartAsync();
+                await Eventually(() =>
+                    sink.AcceptCount > 0 && control.AdapterFrameLifetimeForTesting is not null);
+                control.CustomSinkForTesting = null;
+                var oldIdentity = control.AdapterFrameIdentityForTesting;
+                oldPresentation = sink.TakeSingle();
+                Assert.Equal(1, sink.CapturedCount);
+                var oldLifetime = Assert.IsType<AcceptedFrameLifetime>(
+                    oldPresentation.AcceptedFrameLifetimeForTesting);
+                Assert.False(oldPresentation.ExecutionStartedForTesting);
+                Assert.Equal(2, oldLifetime.ReferenceCountForTesting);
+                Assert.Equal(0, oldLifetime.BaseDisposeCountForTesting);
+                Assert.False(oldLifetime.IsFrameDisposedForTesting);
+                Assert.Equal(oldIdentity, control.AdapterFrameIdentityForTesting);
+
+                var replacement = CreatePixelContent(
+                    "next-new-presentation",
+                    "#0000ff",
+                    "new-credit");
+                var replacementRevision = model.SetContent(replacement.Content);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == replacementRevision;
+                });
+
+                var newOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                var newLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                Assert.NotSame(oldLifetime, newLifetime);
+                Assert.NotSame(oldPresentation, newOwner);
+                Assert.Equal(replacementRevision, control.AdapterFrameIdentityForTesting!.Value.SnapshotRevision);
+                Assert.False(newOwner.ExecutionStartedForTesting);
+                using (var replacementFrame = window.CaptureRenderedFrame())
+                using (var replacementBitmap = Decode(replacementFrame))
+                    Assert.True(ContainsColor(replacementBitmap, IsBlue));
+
+                // The replacement commit must release only the old owner.
+                // The captured presentation reference keeps the old frame
+                // alive independently of the new accepted holder.
+                await Eventually(() => oldLifetime.ReferenceCountForTesting == 1);
+                Assert.Equal(1, oldLifetime.ReferenceCountForTesting);
+                Assert.Equal(0, oldLifetime.BaseDisposeCountForTesting);
+                Assert.False(oldLifetime.IsFrameDisposedForTesting);
+                Assert.False(oldPresentation.ExecutionStartedForTesting);
+
+                // Stop only after the replacement has been accepted.  This
+                // prevents a new candidate from racing the explicit replay
+                // while preserving the already-observed replacement swap.
+                await model.StopAsync();
+                Assert.Equal(1, oldLifetime.ReferenceCountForTesting);
+                Assert.Equal(0, oldLifetime.BaseDisposeCountForTesting);
+                Assert.False(oldLifetime.IsFrameDisposedForTesting);
+                Assert.False(oldPresentation.ExecutionStartedForTesting);
+
+                using var feature = new InjectedSkiaFeature(64, 64, 1);
+                using (var before = feature.Snapshot())
+                {
+                    Assert.True(ContainsColor(before, IsSentinel));
+                    Assert.False(ContainsColor(before, IsRed));
+                }
+                oldPresentation.RenderForTesting(feature);
+                using (var after = feature.SnapshotAfterLeasesReleased())
+                    Assert.True(ContainsColor(after, IsRed));
+                Assert.True(feature.LeaseCount > 0);
+                Assert.Equal(feature.LeaseCount, feature.LeaseDisposeCount);
+
+                Assert.True(oldPresentation.ExecutionStartedForTesting);
+                Assert.Equal(0, oldPresentation.DisposeCountForTesting);
+                Assert.Equal(1, oldLifetime.ReferenceCountForTesting);
+                Assert.Equal(0, oldLifetime.BaseDisposeCountForTesting);
+                Assert.False(oldLifetime.IsFrameDisposedForTesting);
+
+                oldPresentation.Dispose();
+                Assert.Equal(1, oldPresentation.DisposeCountForTesting);
+                Assert.Equal(0, oldLifetime.ReferenceCountForTesting);
+                Assert.Equal(1, oldLifetime.BaseDisposeCountForTesting);
+                Assert.True(oldLifetime.IsFrameDisposedForTesting);
+                feature.Dispose();
+                Assert.Equal(1, feature.SurfaceDisposeCountForTesting);
+            }
+            finally
+            {
+                control.CustomSinkForTesting = null;
+                oldPresentation?.Dispose();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionCapturedPresentationDisposeAfterRetireIsIdempotent()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            FrameDrawOperation? presentation = null;
+            var sink = new CapturingCustomSink();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(64, 64, 1));
+                model.SetContent(CreatePixelContent("dispose-old-presentation", "#ff0000", "old-credit").Content);
+                control.CustomSinkForTesting = sink.Accept;
+                await model.StartAsync();
+                await Eventually(() =>
+                    sink.AcceptCount > 0 && control.AdapterFrameLifetimeForTesting is not null);
+                control.CustomSinkForTesting = null;
+                presentation = sink.TakeSingle();
+                Assert.Equal(1, sink.CapturedCount);
+                var lifetime = Assert.IsType<AcceptedFrameLifetime>(presentation.AcceptedFrameLifetimeForTesting);
+                Assert.False(presentation.ExecutionStartedForTesting);
+                Assert.Equal(2, lifetime.ReferenceCountForTesting);
+                Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
+
+                var replacement = CreatePixelContent("dispose-new-presentation", "#0000ff", "new-credit");
+                var replacementRevision = model.SetContent(replacement.Content);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == replacementRevision;
+                });
+                Assert.Equal(1, lifetime.ReferenceCountForTesting);
+                Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
+                Assert.False(lifetime.IsFrameDisposedForTesting);
+                Assert.False(presentation.ExecutionStartedForTesting);
+
+                // Retire the now-replaced owner, but deliberately never call
+                // Render on the captured production presentation operation.
+                await model.StopAsync();
+                Assert.False(presentation.ExecutionStartedForTesting);
+                Assert.Equal(1, lifetime.ReferenceCountForTesting);
+                Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
+                Assert.False(lifetime.IsFrameDisposedForTesting);
+
+                presentation.Dispose();
+                presentation.Dispose();
+                Assert.False(presentation.ExecutionStartedForTesting);
+                Assert.Equal(1, presentation.DisposeCountForTesting);
+                Assert.Equal(0, lifetime.ReferenceCountForTesting);
+                Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+                Assert.True(lifetime.IsFrameDisposedForTesting);
+            }
+            finally
+            {
+                control.CustomSinkForTesting = null;
+                presentation?.Dispose();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionTransferFailureRetainsOldOwnerAndCleansItOnNextAdmission()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var previousTransferHook = FrameDrawOperation.TransferBeforeCustomForTesting;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var first = CreatePixelContent("transfer-old", "#ff0000", "old-credit");
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(64, 64, 1));
+                model.SetContent(first.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterDrawOperationForTesting is FrameDrawOperation;
+                });
+
+                var oldOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                var oldLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                var transferFailure = new InvalidOperationException("production transfer failure");
+                var failOnce = 1;
+                FrameDrawOperation.TransferBeforeCustomForTesting = operation =>
+                {
+                    // Ignore retained replays; fail only the new production
+                    // frame transfer so the old owner remains accepted.
+                    if (!ReferenceEquals(operation.AcceptedFrameReferenceForTesting?.Frame, oldLifetime.Frame)
+                        && Interlocked.Exchange(ref failOnce, 0) == 1)
+                        throw transferFailure;
+                };
+
+                var failed = CreatePixelContent("transfer-failed", "#00ff00", "failed-credit");
+                var failedRevision = model.SetContent(failed.Content);
+                await Eventually(() => adapter.AcceptedRevision == failedRevision);
+                control.InvalidateVisual();
+                var observed = Record.Exception(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                });
+
+                Assert.Null(observed);
+                Assert.Same(transferFailure, adapter.FaultForTesting);
+                Assert.Equal(first.Content.Sources[0].ResourceKey.BindingId, control.AdapterFrameIdentityForTesting!.Value.BindingIds[0]);
+                Assert.NotEqual(failedRevision, control.AdapterFrameIdentityForTesting!.Value.SnapshotRevision);
+                Assert.Equal(0, oldOwner.DisposeCountForTesting);
+                Assert.False(oldLifetime.IsFrameDisposedForTesting);
+
+                FrameDrawOperation.TransferBeforeCustomForTesting = previousTransferHook;
+                var replacement = CreatePixelContent("transfer-recovered", "#0000ff", "recovered-credit");
+                var replacementRevision = model.SetContent(replacement.Content);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == replacementRevision;
+                });
+
+                Assert.Equal(1, oldOwner.DisposeCountForTesting);
+                await Eventually(() => oldLifetime.IsFrameDisposedForTesting);
+            }
+            finally
+            {
+                FrameDrawOperation.TransferBeforeCustomForTesting = previousTransferHook;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_ProductionRenderObserverKeepsTheFirstFaultAcrossMapAndAttributionStages()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var previousStageObserver = MapControl.AttributionRenderStageObserverForTesting;
+            var stages = new List<string>();
+            var first = new OperationCanceledException("first render callback");
+            var second = new InvalidOperationException("second render callback");
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreatePixelContent("render-callbacks-old", "#ff0000", "render-credit-old");
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(64, 64, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameLifetimeForTesting is not null;
+                });
+
+                MapControl.AttributionRenderStageObserverForTesting = stage =>
+                {
+                    stages.Add(stage);
+                    if (stage == "map-labels") throw first;
+                    if (stage == "attribution") throw second;
+                };
+                var replacement = CreatePixelContent("render-callbacks-new", "#0000ff", "render-credit-new");
+                var replacementRevision = model.SetContent(replacement.Content);
+                await Eventually(() => adapter.AcceptedRevision == replacementRevision);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return stages.Contains("map-labels") && stages.Contains("attribution");
+                });
+
+                Assert.Same(first, adapter.FaultForTesting);
+                Assert.NotSame(second, adapter.FaultForTesting);
+                Assert.Equal(new[] { "map-labels", "attribution" }, stages.Take(2));
+                Assert.NotNull(control.AdapterFrameLifetimeForTesting);
+                Assert.Same(model.Snapshot.Attribution, control.CurrentAttribution);
+            }
+            finally
+            {
+                MapControl.AttributionRenderStageObserverForTesting = previousStageObserver;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
             }
         });
@@ -1132,6 +1973,86 @@ public sealed class D1PresentationAdapterTests
             AttributionPolicy.RequireResolved), sources);
     }
 
+    private static Setup CreatePixelContent(string id, string color, string credit)
+    {
+        var json = $$"""
+            {
+              "version":8,
+              "sources": {
+                "{{id}}": {"type":"vector","tiles":["x"]}
+              },
+              "layers": [
+                {
+                  "id":"roads",
+                  "type":"line",
+                  "source":"{{id}}",
+                  "source-layer":"roads",
+                  "paint":{"line-color":"{{color}}","line-width":12}
+                }
+              ]
+            }
+            """;
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("base"));
+        var source = new Source(id, PixelLineTile());
+        var declaration = new AttributionDeclarationInput(
+            AttributionInputKind.Caller,
+            0,
+            AttributionDeclaration.Declared([
+                new AttributionEntry(id, credit, Array.Empty<AttributionLink>())]));
+        var sourceBinding = MapSourceBinding.CreateCaller(
+            source,
+            context.Style,
+            id,
+            "pixel-" + id,
+            AttributionResourceOriginKind.Caller,
+            [declaration]);
+        var content = new MapContent(
+            [sourceBinding],
+            MapStyleBinding.Create(context.Style, Inputs()),
+            new StyleRuntimeBinding(context, new Resolver()),
+            Array.Empty<MapAssetBinding>(),
+            AttributionPolicy.RequireResolved);
+        return new Setup(content, [source]);
+    }
+
+    private static SKBitmap Decode(Bitmap? frame)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        using var stream = new MemoryStream();
+        frame.Save(stream, PngBitmapEncoderOptions.Default);
+        stream.Position = 0;
+        var bitmap = SKBitmap.Decode(stream);
+        Assert.NotNull(bitmap);
+        return bitmap!;
+    }
+
+    private static bool IsRed(SKColor color) =>
+        color.Alpha > 0 && color.Red > color.Green + 50 && color.Red > color.Blue + 50;
+
+    private static bool IsBlue(SKColor color) =>
+        color.Alpha > 0 && color.Blue > color.Red + 50 && color.Blue > color.Green + 50;
+
+    private static bool IsSentinel(SKColor color) =>
+        color.Alpha == 255
+        && color.Red == InjectedSkiaFeature.Sentinel.Red
+        && color.Green == InjectedSkiaFeature.Sentinel.Green
+        && color.Blue == InjectedSkiaFeature.Sentinel.Blue;
+
+    private static bool ContainsColor(SKBitmap bitmap, Func<SKColor, bool> predicate)
+    {
+        for (var y = 0; y < bitmap.Height; y++)
+        {
+            for (var x = 0; x < bitmap.Width; x++)
+            {
+                if (predicate(bitmap.GetPixel(x, y))) return true;
+            }
+        }
+
+        return false;
+    }
+
     private static object CloneDirectMultiSourceSession(object template)
     {
         var type = template.GetType();
@@ -1241,6 +2162,13 @@ public sealed class D1PresentationAdapterTests
         "land", 512,
         MvtFeature(2, [MoveTo(1), ZigZag(10), ZigZag(64), LineTo(1), ZigZag(492), ZigZag(0)]),
         MvtFeature(1, [MoveTo(1), ZigZag(256), ZigZag(400)]));
+
+    private static byte[] PixelLineTile() => MvtTile(
+        "roads",
+        512,
+        MvtFeature(
+            2,
+            [MoveTo(1), ZigZag(0), ZigZag(256), LineTo(1), ZigZag(512), ZigZag(0)]));
 
     private static byte[] MvtTile(string layerName, uint extent, params byte[][] features)
     {
@@ -1360,6 +2288,117 @@ public sealed class D1PresentationAdapterTests
         IReadOnlyList<string> PointWinners,
         bool HasSharedLinePhase,
         string? LinePhaseIdentity);
+
+    private sealed class CapturingCustomSink
+    {
+        private readonly List<FrameDrawOperation> _operations = [];
+        private int _acceptCount;
+
+        internal int AcceptCount => Volatile.Read(ref _acceptCount);
+        internal int CapturedCount => _operations.Count;
+
+        internal void Accept(FrameDrawOperation operation)
+        {
+            ArgumentNullException.ThrowIfNull(operation);
+            if (Interlocked.Increment(ref _acceptCount) == 1)
+            {
+                _operations.Add(operation);
+            }
+            else
+            {
+                // The sink owns every operation after a successful transfer;
+                // retain only the first deterministic capture and release
+                // duplicate compositor submissions immediately.
+                operation.Dispose();
+            }
+        }
+
+        internal FrameDrawOperation TakeSingle()
+        {
+            Assert.Single(_operations);
+            return _operations[0];
+        }
+    }
+
+    /// <summary>
+    /// Owns a fresh raster surface while exposing only a non-owning Skia
+    /// lease to the operation.  The sentinel makes stale surface residue
+    /// distinguishable from the captured frame's pixel signature.
+    /// </summary>
+    private sealed class InjectedSkiaFeature : ISkiaSharpApiLeaseFeature, IDisposable
+    {
+        internal static readonly SKColor Sentinel = new(171, 37, 211, 255);
+
+        private readonly SKSurface _surface;
+        private int _disposed;
+
+        internal InjectedSkiaFeature(int logicalWidth, int logicalHeight, double deviceScale)
+        {
+            var physicalWidth = checked((int)(logicalWidth * deviceScale));
+            var physicalHeight = checked((int)(logicalHeight * deviceScale));
+            Assert.Equal(logicalWidth * deviceScale, physicalWidth);
+            Assert.Equal(logicalHeight * deviceScale, physicalHeight);
+            _surface = SKSurface.Create(new SKImageInfo(physicalWidth, physicalHeight))
+                ?? throw new InvalidOperationException("Unable to create a fresh raster surface.");
+            _surface.Canvas.Clear(Sentinel);
+            _surface.Canvas.Scale((float)deviceScale);
+        }
+
+        internal int ActiveLeases { get; private set; }
+        internal int LeaseCount { get; private set; }
+        internal int LeaseDisposeCount { get; private set; }
+        internal int SurfaceDisposeCountForTesting { get; private set; }
+
+        public ISkiaSharpApiLease Lease()
+        {
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            LeaseCount++;
+            ActiveLeases++;
+            return new InjectedSkiaLease(this);
+        }
+
+        internal SKBitmap Snapshot()
+        {
+            Assert.Equal(0, ActiveLeases);
+            using var image = _surface.Snapshot();
+            return SKBitmap.FromImage(image);
+        }
+
+        internal SKBitmap SnapshotAfterLeasesReleased() => Snapshot();
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Assert.Equal(0, ActiveLeases);
+            _surface.Dispose();
+            SurfaceDisposeCountForTesting++;
+        }
+
+        private void ReleaseLease()
+        {
+            ActiveLeases--;
+            LeaseDisposeCount++;
+        }
+
+        private sealed class InjectedSkiaLease : ISkiaSharpApiLease
+        {
+            private InjectedSkiaFeature? _owner;
+
+            internal InjectedSkiaLease(InjectedSkiaFeature owner) => _owner = owner;
+
+            public SKCanvas SkCanvas => _owner!._surface.Canvas;
+            public GRContext? GrContext => null;
+            public SKSurface SkSurface => _owner!._surface;
+            public double CurrentOpacity => 1;
+            public ISkiaSharpPlatformGraphicsApiLease? TryLeasePlatformGraphicsApi() => null;
+
+            public void Dispose()
+            {
+                var owner = Interlocked.Exchange(ref _owner, null);
+                owner?.ReleaseLease();
+            }
+        }
+    }
 
     private sealed class DiagnosticSink : IRuntimeDiagnosticSink
     {

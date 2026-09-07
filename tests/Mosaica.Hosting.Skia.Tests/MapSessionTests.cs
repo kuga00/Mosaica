@@ -498,25 +498,71 @@ public sealed class MapSessionTests
     [Fact]
     public async Task ReadyMonitorCancellationAndCompletionAreOwnedExactlyOnce()
     {
+        await RunReadyMonitorOwnershipScenarioAsync();
+    }
+
+    [Fact]
+    public async Task ReadyMonitorOwnershipIsLinearizedForFiftyInProcessIterations()
+    {
+        for (var iteration = 0; iteration < 50; iteration++)
+        {
+            await RunReadyMonitorOwnershipScenarioAsync();
+        }
+    }
+
+    private static async Task RunReadyMonitorOwnershipScenarioAsync()
+    {
         var source = new BlockingSource();
         var style = StyleCompiler.Compile(
             "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}");
         await using var session = new MapSession(Viewport());
-        session.SetSource(source);
-        session.SetStyle(style);
-        session.Start();
-        await source.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            session.SetSource(source);
+            session.SetStyle(style);
+            session.Start();
+            await source.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitForAsync(
+                () => session.ActiveTargetCancellationCountForTesting == 1,
+                "ready monitor target cancellation ownership");
 
-        var bridge = (IMapSessionDiagnosticsBridge)session;
-        Assert.Equal(1, session.MonitorPumpCountForTesting);
-        var first = session.DisposeAsync().AsTask();
-        source.Release.TrySetResult(true);
-        await first.WaitAsync(TimeSpan.FromSeconds(5));
-        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, session.MonitorPumpCountForTesting);
+            Assert.Equal(1, session.ActiveTargetCancellationCountForTesting);
+            Assert.Equal(0, session.ReadyMonitorCancellationDisposeCountForTesting);
+            Assert.Equal(0, session.ReadyMonitorCancellationCountForTesting);
 
-        Assert.InRange(session.ReadyMonitorCancellationCountForTesting, 0, 1);
-        Assert.Equal(1, session.ReadyMonitorCancellationDisposeCountForTesting);
-        Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
+            var first = session.DisposeAsync();
+            var firstTask = first.AsTask();
+            source.Release.TrySetResult(true);
+            await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var targetDisposeCountBeforeSecond =
+                session.ReadyMonitorCancellationDisposeCountForTesting;
+            var lifetimeDisposeCountBeforeSecond = session.MonitorLifetimeDisposeCountForTesting;
+            var signalDisposeCountBeforeSecond = session.MonitorSignalDisposeCountForTesting;
+            var second = session.DisposeAsync();
+            var secondTask = second.AsTask();
+            Assert.Same(firstTask, secondTask);
+            await secondTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.InRange(session.ReadyMonitorCancellationCountForTesting, 0, 1);
+            Assert.Equal(1, session.ReadyMonitorCancellationDisposeCountForTesting);
+            Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
+            Assert.Equal(0, session.RawShutdownTaskCountForTesting);
+            Assert.Equal(1, session.MonitorLifetimeDisposeCountForTesting);
+            Assert.Equal(1, session.MonitorSignalDisposeCountForTesting);
+            Assert.True(session.MonitorLifetimeDisposedForTesting);
+            Assert.True(session.MonitorSignalDisposedForTesting);
+            Assert.Equal(
+                targetDisposeCountBeforeSecond,
+                session.ReadyMonitorCancellationDisposeCountForTesting);
+            Assert.Equal(lifetimeDisposeCountBeforeSecond, session.MonitorLifetimeDisposeCountForTesting);
+            Assert.Equal(signalDisposeCountBeforeSecond, session.MonitorSignalDisposeCountForTesting);
+        }
+        finally
+        {
+            source.Release.TrySetResult(true);
+        }
     }
 
     [Fact]

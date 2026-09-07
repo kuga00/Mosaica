@@ -286,43 +286,146 @@ public sealed class MapSessionTests
             "{\"version\":8,\"sources\":{},\"layers\":[]}"u8,
             new StyleBaseLocation("base"));
         var binding = new StyleRuntimeBinding(styleContext, new NoopResolver());
+        var captureReached = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCapture = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var barrierUsed = 0;
+        var normalCleanupCount = 0;
+        var ledger = new List<NotificationObservation>();
+        var ledgerGate = new object();
+        var observationSequence = 0L;
+        var postReleaseObservation = new TaskCompletionSource<NotificationObservation>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        long releaseBoundarySequence = -1;
+        NotificationObservation currentObservation = default;
+        long currentGeneration = 0;
+        long currentRevision = 0;
+        var oldSource = new ReadySource();
+        var newSource = new ReadySource();
         await using var session = new MapSession(Viewport());
         var bridge = (IMapSessionDiagnosticsBridge)session;
-        bridge.SetRuntimeFactory((runtimeBinding, invalidate) =>
+        session.ReadyMonitorBeforeCaptureForTesting = () =>
         {
-            callbacks.Add(invalidate);
-            return new SymbolPreparationRuntime(
-                runtimeBinding.Context,
-                runtimeBinding.AssetResolver,
-                GlyphBitmapLayout.Create(runtimeBinding.GlyphPaddingX, runtimeBinding.GlyphPaddingY),
-                invalidate);
-        });
-
-        var notifications = 0;
-        session.FrameInvalidated += (_, _) => Interlocked.Increment(ref notifications);
-        session.SetRuntimeBinding(binding);
-        session.SetSource(new EmptySource());
-        session.Start();
-        Assert.True(callbacks.Count >= 2);
-        var oldCallback = callbacks[^1];
-        var oldRuntime = Assert.IsType<SymbolPreparationRuntime>(bridge.RuntimeObject);
-
-        session.SetSource(new EmptySource());
-        Assert.True(callbacks.Count >= 3);
-        var newCallback = callbacks[^1];
-        await oldRuntime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
-        var monitorDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (session.ActiveTargetCancellationCountForTesting != 0
-            && DateTime.UtcNow < monitorDeadline)
+            if (Interlocked.Exchange(ref barrierUsed, 1) != 0) return;
+            captureReached.TrySetResult(true);
+            releaseCapture.Task.GetAwaiter().GetResult();
+        };
+        session.FrameInvalidated += (_, args) =>
         {
-            await Task.Delay(10);
+            lock (ledgerGate)
+            {
+                var observation = new NotificationObservation(
+                    ++observationSequence,
+                    args.Generation,
+                    args.SubmissionRevision);
+                ledger.Add(observation);
+                if (releaseBoundarySequence >= 0
+                    && observation.Sequence > releaseBoundarySequence)
+                {
+                    postReleaseObservation.TrySetResult(observation);
+                }
+            }
+        };
+
+        try
+        {
+            try
+            {
+                bridge.SetRuntimeFactory((runtimeBinding, invalidate) =>
+                {
+                    callbacks.Add(invalidate);
+                    return new SymbolPreparationRuntime(
+                        runtimeBinding.Context,
+                        runtimeBinding.AssetResolver,
+                        GlyphBitmapLayout.Create(runtimeBinding.GlyphPaddingX, runtimeBinding.GlyphPaddingY),
+                        invalidate);
+                });
+
+                session.SetRuntimeBinding(binding);
+                session.SetSource(oldSource);
+                session.Start();
+                await oldSource.FirstFetch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await captureReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(1, Volatile.Read(ref barrierUsed));
+                Assert.True(oldSource.FetchCount > 0);
+                Assert.False(releaseCapture.Task.IsCompleted);
+
+                int baselineCount;
+                long baselineSequence;
+                lock (ledgerGate)
+                {
+                    baselineCount = ledger.Count;
+                    baselineSequence = observationSequence;
+                }
+
+                Assert.True(callbacks.Count >= 2);
+                var oldCallback = callbacks[^1];
+                var oldRuntime = Assert.IsType<SymbolPreparationRuntime>(bridge.RuntimeObject);
+
+                session.SetSource(newSource);
+                Assert.True(callbacks.Count >= 3);
+                var newCallback = callbacks[^1];
+                var newRuntime = Assert.IsType<SymbolPreparationRuntime>(bridge.RuntimeObject);
+                Assert.NotSame(oldRuntime, newRuntime);
+                Assert.NotSame(oldCallback, newCallback);
+
+                await oldRuntime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(oldRuntime.ExternalRetirementCompletion.IsCompleted);
+                Assert.False(releaseCapture.Task.IsCompleted);
+
+                lock (ledgerGate) Assert.Equal(baselineCount, ledger.Count);
+                oldCallback();
+                lock (ledgerGate) Assert.Equal(baselineCount, ledger.Count);
+
+                Assert.False(releaseCapture.Task.IsCompleted);
+                currentGeneration = session.Generation;
+                currentRevision = session.SubmissionRevision;
+                newCallback();
+
+                lock (ledgerGate)
+                {
+                    Assert.Equal(baselineCount + 1, ledger.Count);
+                    currentObservation = ledger[^1];
+                }
+
+                Assert.Equal(baselineSequence + 1, currentObservation.Sequence);
+                Assert.Equal(currentGeneration, currentObservation.Generation);
+                Assert.Equal(currentRevision, currentObservation.SubmissionRevision);
+            }
+            finally
+            {
+                Interlocked.Increment(ref normalCleanupCount);
+                lock (ledgerGate)
+                {
+                    releaseBoundarySequence = observationSequence;
+                    releaseCapture.TrySetResult(true);
+                }
+                session.ReadyMonitorBeforeCaptureForTesting = null;
+            }
+
+            Assert.Equal(1, Volatile.Read(ref normalCleanupCount));
+            Assert.True(releaseCapture.Task.IsCompleted);
+            Assert.Null(session.ReadyMonitorBeforeCaptureForTesting);
+            var postRelease = await postReleaseObservation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            long observedReleaseBoundary;
+            lock (ledgerGate) observedReleaseBoundary = releaseBoundarySequence;
+            Assert.True(observedReleaseBoundary >= 0);
+            Assert.True(postRelease.Sequence > observedReleaseBoundary);
+            Assert.True(postRelease.Sequence > currentObservation.Sequence);
+            Assert.Equal(currentGeneration, postRelease.Generation);
+            Assert.Equal(currentRevision, postRelease.SubmissionRevision);
+            await newSource.FirstFetch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(newSource.FetchCount > 0);
+            await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
+            Assert.Equal(0, session.RawShutdownTaskCountForTesting);
         }
-        Volatile.Write(ref notifications, 0);
-
-        oldCallback();
-        Assert.Equal(0, Volatile.Read(ref notifications));
-        newCallback();
-        Assert.Equal(1, Volatile.Read(ref notifications));
+        finally
+        {
+            releaseCapture.TrySetResult(true);
+            session.ReadyMonitorBeforeCaptureForTesting = null;
+        }
     }
 
     [Fact]
@@ -1281,6 +1384,27 @@ public sealed class MapSessionTests
         }
     }
 
+    private sealed class ReadySource : IMvtTileSource
+    {
+        private readonly HeadlessRenderTests.DataSource _inner = new();
+
+        public MvtTileSourceDescriptor Descriptor => _inner.Descriptor;
+
+        internal int FetchCount;
+
+        internal TaskCompletionSource<bool> FirstFetch { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<MvtFetchResult> FetchAsync(
+            TileId tile,
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref FetchCount);
+            FirstFetch.TrySetResult(true);
+            return await _inner.FetchAsync(tile, cancellationToken);
+        }
+    }
+
     private sealed class ZoomGateSource(int blockedZoom) : IMvtTileSource
     {
         private readonly HeadlessRenderTests.DataSource _inner = new();
@@ -1371,6 +1495,11 @@ public sealed class MapSessionTests
             return MvtFetchResult.FromNoData(tile, NoDataReason.Empty);
         }
     }
+
+    private readonly record struct NotificationObservation(
+        long Sequence,
+        long Generation,
+        long SubmissionRevision);
 
     private sealed class NoopResolver : IStyleAssetResolver
     {

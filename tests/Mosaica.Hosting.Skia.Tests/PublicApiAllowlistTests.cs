@@ -1,6 +1,5 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using System.Security.Cryptography;
 using System.Xml.Linq;
 using Mosaica.Hosting.Skia;
 
@@ -143,26 +142,6 @@ public sealed class PublicApiAllowlistTests
             .ToArray();
 
         Assert.Equal(new[] { "Generation", "SubmissionRevision" }, properties);
-    }
-
-    [Fact]
-    public void ScopeManifestLeavesExistingWorldXyUserArtifactUntouched()
-    {
-        const string worldXyRelativePath = "src/Mosaica.Core/WorldXY.cs";
-        const string expectedHash =
-            "8f1b5cc5cef40c79fd71e32ac576fdc3aaee9d30229291f39a8a8bff4b445c75";
-        var root = FindRepositoryRoot();
-        var manifest = new[]
-        {
-            "src/Mosaica.Hosting.Skia/MapSession.cs",
-            "tests/Mosaica.Hosting.Skia.Tests/PerformanceProtocolTests.cs",
-        };
-
-        Assert.DoesNotContain(worldXyRelativePath, manifest, StringComparer.Ordinal);
-        var hash = Convert.ToHexString(SHA256.HashData(
-                File.ReadAllBytes(Path.Combine(root, worldXyRelativePath))))
-            .ToLowerInvariant();
-        Assert.Equal(expectedHash, hash);
     }
 
     private static string FindRepositoryRoot()

@@ -493,6 +493,10 @@ public sealed class MultiSourceMapSessionTests
         string failure,
         int expectedOutcome)
     {
+        var rejectReached = 0;
+        var firstAdvanced = 0;
+        var secondAdvanced = 0;
+        var rebuildReached = 0;
         var context = GlobalLineContext(singleSource: true);
         await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
         session.LineCandidateHooksForTesting = new PointLabelCandidatePlannerTestHooks
@@ -503,10 +507,22 @@ public sealed class MultiSourceMapSessionTests
                     || failure == "rebuild-failed" && attempt == 1)
                 {
                     session.RuntimeForTesting!.AdvanceLineLabelPrerequisiteRevisionForTesting();
+                    if (attempt == 1) Interlocked.Increment(ref firstAdvanced);
+                    if (attempt == 2) Interlocked.Increment(ref secondAdvanced);
                 }
             },
-            RejectLineRepeatCommitClaim = () => failure == "claim-rejected",
-            FailLineRepeatRebuild = attempt => failure == "rebuild-failed" && attempt == 2,
+            RejectLineRepeatCommitClaim = () =>
+            {
+                if (failure != "claim-rejected") return false;
+                Interlocked.Increment(ref rejectReached);
+                return true;
+            },
+            FailLineRepeatRebuild = attempt =>
+            {
+                if (failure != "rebuild-failed" || attempt != 2) return false;
+                Interlocked.Increment(ref rebuildReached);
+                return true;
+            },
         };
         session.SetContent(
             context.Style,
@@ -515,15 +531,76 @@ public sealed class MultiSourceMapSessionTests
         session.Start();
         var runtime = session.RuntimeForTesting!;
 
-        using var frame = await AcquireAsync(session, candidate =>
-            candidate.IsComplete
-            && candidate.LabelPlanForTesting.LinePhaseAttempt.HasLineDescriptors);
-        var attempt = frame.LabelPlanForTesting.LinePhaseAttempt;
-        Assert.True(attempt.DescriptorCount > 0);
-        Assert.Equal((LinePhaseAttemptOutcome)expectedOutcome, attempt.Outcome);
-        Assert.Equal(0UL, runtime.LineRepeatPhaseRegistry.CommitEpoch);
-        Assert.Equal(0, runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount);
-        Assert.Equal(0, session.CurrentLinePhaseTokenForTesting!.BuildPermitCount);
+        var frame = await AcquireAsync(session, candidate => AcceptsInjectedLineFailureFrame(
+            candidate.IsComplete,
+            candidate.LabelPlanForTesting.LinePhaseAttempt,
+            (LinePhaseAttemptOutcome)expectedOutcome,
+            failure switch
+            {
+                "late-twice" => Volatile.Read(ref firstAdvanced) > 0 && Volatile.Read(ref secondAdvanced) > 0,
+                "claim-rejected" => Volatile.Read(ref rejectReached) > 0,
+                "rebuild-failed" => Volatile.Read(ref rebuildReached) > 0,
+                _ => false,
+            }));
+        using (frame)
+        {
+            var attempt = frame.LabelPlanForTesting.LinePhaseAttempt;
+            Assert.True(frame.IsComplete);
+            Assert.True(attempt.DescriptorCount > 0);
+            Assert.Equal((LinePhaseAttemptOutcome)expectedOutcome, attempt.Outcome);
+            switch (failure)
+            {
+                case "late-twice":
+                    Assert.True(Volatile.Read(ref firstAdvanced) > 0);
+                    Assert.True(Volatile.Read(ref secondAdvanced) > 0);
+                    break;
+                case "claim-rejected":
+                    Assert.True(Volatile.Read(ref rejectReached) > 0);
+                    break;
+                case "rebuild-failed":
+                    Assert.True(Volatile.Read(ref firstAdvanced) > 0);
+                    Assert.True(Volatile.Read(ref rebuildReached) > 0);
+                    break;
+            }
+            Assert.Equal(0UL, runtime.LineRepeatPhaseRegistry.CommitEpoch);
+            Assert.Equal(0, runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount);
+            Assert.Equal(0, session.CurrentLinePhaseTokenForTesting!.BuildPermitCount);
+        }
+        Assert.Equal(1, frame.DisposeCountForTesting);
+    }
+
+    private static bool AcceptsInjectedLineFailureFrame(
+        bool isComplete,
+        LinePhaseAttemptResult attempt,
+        LinePhaseAttemptOutcome expectedOutcome,
+        bool injectionReached) =>
+        isComplete && attempt.HasLineDescriptors
+        && attempt.Outcome == expectedOutcome && injectionReached;
+
+    [Fact]
+    public void InjectedLineFailureAcceptanceTruthTable()
+    {
+        foreach (var complete in new[] { false, true })
+        foreach (var descriptors in new[] { 0, 1 })
+        foreach (var reached in new[] { false, true })
+        foreach (var actual in Enum.GetValues<LinePhaseAttemptOutcome>())
+        foreach (var expected in new[] { LinePhaseAttemptOutcome.Failed, LinePhaseAttemptOutcome.ProvisionalStale })
+        {
+            var accepted = complete && descriptors == 1 && reached && actual == expected;
+            Assert.Equal(accepted, AcceptsInjectedLineFailureFrame(
+                complete, new LinePhaseAttemptResult(descriptors, actual), expected, reached));
+        }
+    }
+
+    [Fact]
+    public async Task InjectedLineFailureThreeCasesForFiftyIterations()
+    {
+        for (var iteration = 0; iteration < 50; iteration++)
+        {
+            await D0b2_A6_LineDescriptorFailureNeverFallsBackToEmptyCommit("late-twice", (int)LinePhaseAttemptOutcome.ProvisionalStale);
+            await D0b2_A6_LineDescriptorFailureNeverFallsBackToEmptyCommit("claim-rejected", (int)LinePhaseAttemptOutcome.Failed);
+            await D0b2_A6_LineDescriptorFailureNeverFallsBackToEmptyCommit("rebuild-failed", (int)LinePhaseAttemptOutcome.Failed);
+        }
     }
 
     [Fact]

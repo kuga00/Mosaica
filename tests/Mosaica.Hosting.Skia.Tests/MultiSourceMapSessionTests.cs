@@ -5,6 +5,7 @@ using Mosaica.Rendering;
 using Mosaica.Style;
 using Mosaica.Rendering.Skia;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 
 namespace Mosaica.Hosting.Skia.Tests;
 
@@ -2969,33 +2970,177 @@ public sealed class MultiSourceMapSessionTests
     [Fact]
     public async Task D0a_OneBranchHasSingleSourceMapSessionPixelParity()
     {
-        const string json = """
-            {"version":8,"sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
-              {"id":"a1","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#336699","fill-opacity":1}}]}
-            """;
-        var context = StyleDocumentContext.Load(
-            System.Text.Encoding.UTF8.GetBytes(json),
-            new StyleBaseLocation("base"));
+        var context = PixelParityContext();
         var binding = new StyleRuntimeBinding(context, new NoopResolver());
-        var source = new RenamedSource("a");
 
         await using var single = new MapSession(HeadlessRenderTests.Viewport());
-        single.SetSource(source);
+        single.SetSource(new RenamedSource("a"));
         single.SetRuntimeBinding(binding);
         single.Start();
-        using var singleFrame = await AcquireAsync(single);
+        var singleFrame = await AcquireCompleteSingleSourceParityFrameAsync(single);
+        uint[] singlePixels;
+        try
+        {
+            Assert.Equal(single.TargetPlacementsForTesting.Count, singleFrame.OriginsForTesting.Count);
+            Assert.All(singleFrame.OriginsForTesting,
+                static origin => Assert.Equal(MapPresentationOrigin.Target, origin));
+            using var surface = SkiaRenderSurface.CreateOwned(singleFrame.Viewport.Metrics);
+            singleFrame.Render(surface);
+            singlePixels = Pixels(surface);
+        }
+        finally
+        {
+            singleFrame.Dispose();
+        }
+        Assert.Equal(1, singleFrame.DisposeCountForTesting);
+        Assert.Contains(0xFF336699u, singlePixels);
 
+        var multiContext = PixelParityContext();
+        var multiBinding = new StyleRuntimeBinding(multiContext, new NoopResolver());
         await using var multi = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
-        multi.SetContent(context.Style, binding,
+        multi.SetContent(multiContext.Style, multiBinding,
             [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new RenamedSource("a"))]);
         multi.Start();
-        using var multiFrame = await AcquireAsync(multi, static frame => frame.IsComplete);
+        var multiFrame = await AcquireAsync(multi, static frame => frame.IsComplete);
+        uint[] multiPixels;
+        try
+        {
+            using var surface = SkiaRenderSurface.CreateOwned(multiFrame.Viewport.Metrics);
+            multiFrame.Render(surface);
+            multiPixels = Pixels(surface);
+        }
+        finally
+        {
+            multiFrame.Dispose();
+        }
+        Assert.Equal(1, multiFrame.DisposeCountForTesting);
+        Assert.Contains(0xFF336699u, multiPixels);
+        Assert.Equal(singlePixels, multiPixels);
+    }
 
-        using var singleSurface = SkiaRenderSurface.CreateOwned(HeadlessRenderTests.Viewport().Metrics);
-        using var multiSurface = SkiaRenderSurface.CreateOwned(HeadlessRenderTests.Viewport().Metrics);
-        singleFrame.Render(singleSurface);
-        multiFrame.Render(multiSurface);
-        Assert.Equal(Pixels(singleSurface), Pixels(multiSurface));
+    [Fact]
+    public async Task D0a_CompleteSingleSourceParityRejectsPartialBeforeHeldTileRelease()
+    {
+        await RunCompleteSingleSourceParityBarrierAsync();
+    }
+
+    [Fact]
+    public async Task D0a_CompleteSingleSourceParityBarrierAndParityRepeatFiftyIterations()
+    {
+        for (var iteration = 0; iteration < 50; iteration++)
+        {
+            await RunCompleteSingleSourceParityBarrierAsync();
+        }
+    }
+
+    [Fact]
+    public void D0a_CompleteSingleSourceParityOracleUsesExactTargetCoverage()
+    {
+        const int expected = 4;
+        var cases = new (MapPresentationOrigin[] Origins, int Expected, bool Accepted)[]
+        {
+            ([], expected, false),
+            ([MapPresentationOrigin.Target], expected, false),
+            ([MapPresentationOrigin.Target, MapPresentationOrigin.Target, MapPresentationOrigin.Target], expected, false),
+            ([MapPresentationOrigin.Target, MapPresentationOrigin.Target, MapPresentationOrigin.Target, MapPresentationOrigin.Target], expected, true),
+            ([MapPresentationOrigin.Target, MapPresentationOrigin.Target, MapPresentationOrigin.Target, MapPresentationOrigin.Target, MapPresentationOrigin.Target], expected, false),
+            ([MapPresentationOrigin.Target, MapPresentationOrigin.Target, MapPresentationOrigin.Target, MapPresentationOrigin.StableFallback], expected, false),
+            ([], 0, false),
+        };
+
+        foreach (var (origins, expectedCount, accepted) in cases)
+        {
+            Assert.Equal(
+                accepted,
+                AcceptsCompleteSingleSourceParityFrame(origins, expectedCount));
+        }
+    }
+
+    [Fact]
+    public async Task D0a_CompleteSingleSourceParityFailureReleasesSourceBeforeSessionDispose()
+    {
+        var viewport = HeadlessRenderTests.Viewport();
+        var descriptor = new MvtTileSourceDescriptor(
+            "a",
+            new TilePyramidSpec(0, 4, wrapX: true));
+        var expectedTargetCount = TileCoverage.ComputeNorthUp(
+            viewport.Camera.CenterWorld,
+            viewport.Camera.Zoom,
+            viewport.Metrics,
+            descriptor.Pyramid).Count;
+        Assert.InRange(expectedTargetCount, 2, TileCoverage.MaxTileCount);
+        var source = new ControlledParitySource("a", expectedTargetCount);
+        var options = new TileLoadCoordinatorOptions(
+            maxConcurrentFetches: expectedTargetCount,
+            maxConcurrentDecodePrepares: expectedTargetCount,
+            workerCount: expectedTargetCount);
+
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            {
+                await using (var session = new MapSession(
+                    viewport,
+                    renderer: null,
+                    coordinatorOptions: options,
+                    timeProvider: null))
+                {
+                    session.ShutdownContinuationBeforeGateForTesting =
+                        source.ObserveSessionDisposeForTesting;
+                    session.SetSource(source);
+                    session.SetRuntimeBinding(new StyleRuntimeBinding(
+                        PixelParityContext(),
+                        new NoopResolver()));
+                    session.Start();
+                    await source.AllTargetsStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                    try
+                    {
+                        throw new InvalidOperationException("D0a cleanup order probe");
+                    }
+                    finally
+                    {
+                        source.ReleaseAll();
+                        await source.WaitForIdleAsync(TimeSpan.FromSeconds(5));
+                    }
+                }
+            });
+
+            await source.SessionDisposeObserved.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(source.ReleaseAllSequenceForTesting > 0);
+            Assert.True(source.SessionDisposeSequenceForTesting > source.ReleaseAllSequenceForTesting);
+        }
+        finally
+        {
+            source.ReleaseAll();
+            await source.WaitForIdleAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task D0a_CompleteSingleSourceParityFailureDisposesAcquisitionBeforeSessionDispose()
+    {
+        var probe = new AcquisitionCleanupProbe();
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RunCompleteSingleSourceParityBarrierAsync(
+                injectFailureAfterFirstReject: true,
+                observeSessionDispose: true,
+                cleanupObserver: probe.Observe));
+
+        Assert.Equal("D0a acquisition cleanup probe", exception.Message);
+        var observation = await probe.Observed.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(observation.Started);
+        Assert.True(observation.TerminalObserved);
+        Assert.Equal(TaskStatus.RanToCompletion, observation.Status);
+        Assert.True(observation.ReturnedFrame);
+        Assert.Equal(1, observation.ReturnedFrameDisposeCount);
+        Assert.True(observation.SourceIdle);
+        Assert.Null(observation.TerminalException);
+        Assert.Null(probe.CleanupException);
+        Assert.NotNull(probe.Source);
+        Assert.True(probe.Source!.ReleaseAllSequenceForTesting > 0);
+        Assert.True(probe.Source.AcquisitionDisposeSequenceForTesting > probe.Source.ReleaseAllSequenceForTesting);
+        Assert.True(probe.Source.SessionDisposeSequenceForTesting > probe.Source.AcquisitionDisposeSequenceForTesting);
     }
 
     [Fact]
@@ -4936,6 +5081,17 @@ public sealed class MultiSourceMapSessionTests
             new StyleBaseLocation("base"));
     }
 
+    private static StyleDocumentContext PixelParityContext(string fillColor = "#336699")
+    {
+        const string json = """
+            {"version":8,"sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"a1","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#336699","fill-opacity":1}}]}
+            """;
+        return StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(json.Replace("#336699", fillColor, StringComparison.Ordinal)),
+            new StyleBaseLocation("base"));
+    }
+
     private static StyleDocumentContext GlobalLineContext(bool singleSource = false)
     {
         var json = singleSource
@@ -5108,6 +5264,313 @@ public sealed class MultiSourceMapSessionTests
         throw new TimeoutException("A matching single-source frame was not produced.");
     }
 
+    private static bool AcceptsCompleteSingleSourceParityFrame(
+        IReadOnlyList<MapPresentationOrigin> origins,
+        int expectedTargetPlacementCount) =>
+        expectedTargetPlacementCount > 0
+        && origins.Count == expectedTargetPlacementCount
+        && origins.All(static origin => origin == MapPresentationOrigin.Target);
+
+    private static async Task<MapFrame> AcquireCompleteSingleSourceParityFrameAsync(
+        MapSession session,
+        Action<RejectedSingleSourceParityCandidate>? rejectObserver = null)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        var expectedTargetPlacementCount = session.TargetPlacementsForTesting.Count;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (session.TryAcquireFrame() is { } candidate)
+            {
+                var origins = candidate.OriginsForTesting.ToArray();
+                var accepted = AcceptsCompleteSingleSourceParityFrame(
+                    origins,
+                    expectedTargetPlacementCount);
+                if (accepted) return candidate;
+
+                candidate.Dispose();
+                rejectObserver?.Invoke(new RejectedSingleSourceParityCandidate(
+                    candidate,
+                    origins,
+                    accepted,
+                    candidate.DisposeCountForTesting));
+            }
+
+            await Task.Delay(10);
+        }
+
+        throw new TimeoutException("A complete single-source parity frame was not produced.");
+    }
+
+    private static async Task<AcquisitionCleanupObservation> ObserveAndDisposeAcquisitionAsync(
+        Task<MapFrame>? acquisition)
+    {
+        if (acquisition is null)
+        {
+            return new AcquisitionCleanupObservation(
+                Started: false,
+                TerminalObserved: true,
+                Status: TaskStatus.Created,
+                ReturnedFrame: false,
+                ReturnedFrameDisposeCount: 0,
+                TerminalException: null,
+                SourceIdle: false);
+        }
+
+        try
+        {
+            var frame = await acquisition.WaitAsync(TimeSpan.FromSeconds(5));
+            frame.Dispose();
+            return new AcquisitionCleanupObservation(
+                Started: true,
+                TerminalObserved: true,
+                Status: acquisition.Status,
+                ReturnedFrame: true,
+                ReturnedFrameDisposeCount: frame.DisposeCountForTesting,
+                TerminalException: null,
+                SourceIdle: false);
+        }
+        catch (Exception exception)
+        {
+            return new AcquisitionCleanupObservation(
+                Started: true,
+                TerminalObserved: acquisition.IsCompleted,
+                Status: acquisition.Status,
+                ReturnedFrame: false,
+                ReturnedFrameDisposeCount: 0,
+                TerminalException: exception,
+                SourceIdle: false);
+        }
+    }
+
+    private static async Task RunCompleteSingleSourceParityBarrierAsync(
+        bool injectFailureAfterFirstReject = false,
+        bool observeSessionDispose = false,
+        Action<ControlledParitySource, AcquisitionCleanupObservation, Exception?>? cleanupObserver = null)
+    {
+        var viewport = HeadlessRenderTests.Viewport();
+        var context = PixelParityContext();
+        var binding = new StyleRuntimeBinding(context, new NoopResolver());
+        var descriptor = new MvtTileSourceDescriptor(
+            "a",
+            new TilePyramidSpec(0, 4, wrapX: true));
+        var expectedTargetCount = TileCoverage.ComputeNorthUp(
+            viewport.Camera.CenterWorld,
+            viewport.Camera.Zoom,
+            viewport.Metrics,
+            descriptor.Pyramid).Count;
+        Assert.InRange(expectedTargetCount, 2, TileCoverage.MaxTileCount);
+        var source = new ControlledParitySource("a", expectedTargetCount);
+        var options = new TileLoadCoordinatorOptions(
+            maxConcurrentFetches: expectedTargetCount,
+            maxConcurrentDecodePrepares: expectedTargetCount,
+            workerCount: expectedTargetCount);
+        Assert.Equal(expectedTargetCount, options.MaxConcurrentFetches);
+        Assert.Equal(expectedTargetCount, options.MaxConcurrentDecodePrepares);
+        Assert.Equal(expectedTargetCount, options.WorkerCount);
+
+        Task<MapFrame>? acquisition = null;
+        Exception? primaryException = null;
+        Exception? cleanupException = null;
+
+        try
+        {
+            await using (var single = new MapSession(
+                viewport,
+                renderer: null,
+                coordinatorOptions: options,
+                timeProvider: null))
+            {
+                if (observeSessionDispose)
+                {
+                    single.ShutdownContinuationBeforeGateForTesting =
+                        source.ObserveSessionDisposeForTesting;
+                }
+
+                var cleanupObservation = new AcquisitionCleanupObservation(
+                    Started: false,
+                    TerminalObserved: true,
+                    Status: TaskStatus.Created,
+                    ReturnedFrame: false,
+                    ReturnedFrameDisposeCount: 0,
+                    TerminalException: null,
+                    SourceIdle: false);
+                try
+                {
+                    single.SetSource(source);
+                    single.SetRuntimeBinding(binding);
+                    single.Start();
+
+                    var targets = single.TargetPlacementsForTesting
+                        .Select(static placement => placement.Tile)
+                        .Distinct()
+                        .ToArray();
+                    Assert.Equal(expectedTargetCount, targets.Length);
+                    Assert.InRange(targets.Length, 2, options.MaxConcurrentFetches);
+                    await source.AllTargetsStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(expectedTargetCount, source.StartedCount);
+
+                    var held = targets.OrderBy(static tile => tile.Z)
+                        .ThenBy(static tile => tile.Y)
+                        .ThenBy(static tile => tile.X)
+                        .Last();
+                    source.ReleaseExcept(held);
+                    Assert.Equal(expectedTargetCount - 1, source.ReleasedCount);
+                    Assert.Equal(1, source.UnreleasedCount);
+
+                    var rejected = new RejectedSingleSourceParityCollector();
+                    acquisition = AcquireCompleteSingleSourceParityFrameAsync(
+                        single,
+                        rejected.Capture);
+                    var first = await Task.WhenAny(rejected.FirstObserved, acquisition)
+                        .WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Same(rejected.FirstObserved, first);
+                    var partial = await rejected.FirstObserved.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Same(partial.Frame, rejected.First.Frame);
+                    await rejected.SecondObserved.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.True(rejected.CallbackCount >= 2);
+                    Assert.Same(partial.Frame, rejected.First.Frame);
+                    Assert.Same(partial.Origins, rejected.First.Origins);
+                    Assert.False(rejected.First.OracleAccepted);
+                    Assert.Equal(1, rejected.First.DisposeCount);
+                    Assert.InRange(partial.Origins.Count, 1, expectedTargetCount - 1);
+                    Assert.All(partial.Origins,
+                        static origin => Assert.Equal(MapPresentationOrigin.Target, origin));
+                    Assert.Equal(1, partial.DisposeCount);
+                    Assert.Equal(1, partial.Frame.DisposeCountForTesting);
+                    Assert.False(acquisition.IsCompleted);
+                    Assert.Equal(expectedTargetCount - 1, source.ReleasedCount);
+                    Assert.Equal(1, source.UnreleasedCount);
+
+                    if (injectFailureAfterFirstReject)
+                    {
+                        throw new InvalidOperationException("D0a acquisition cleanup probe");
+                    }
+
+                    source.Release(held);
+                    Assert.Equal(expectedTargetCount, await source.WaitForReleasedCountAsync(expectedTargetCount));
+                    var complete = await acquisition.WaitAsync(TimeSpan.FromSeconds(5));
+                    uint[] singlePixels;
+                    try
+                    {
+                        Assert.Equal(expectedTargetCount, complete.OriginsForTesting.Count);
+                        Assert.All(complete.OriginsForTesting,
+                            static origin => Assert.Equal(MapPresentationOrigin.Target, origin));
+                        using var surface = SkiaRenderSurface.CreateOwned(complete.Viewport.Metrics);
+                        complete.Render(surface);
+                        singlePixels = Pixels(surface);
+                        Assert.Contains(0xFF336699u, singlePixels);
+                    }
+                    finally
+                    {
+                        complete.Dispose();
+                    }
+                    Assert.Equal(1, complete.DisposeCountForTesting);
+
+                    await using var multi = new MultiSourceMapSession(viewport);
+                    multi.SetContent(
+                        context.Style,
+                        binding,
+                        [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new RenamedSource("a"))]);
+                    multi.Start();
+                    var multiFrame = await AcquireAsync(multi, static frame => frame.IsComplete);
+                    uint[] multiPixels;
+                    try
+                    {
+                        using var surface = SkiaRenderSurface.CreateOwned(multiFrame.Viewport.Metrics);
+                        multiFrame.Render(surface);
+                        multiPixels = Pixels(surface);
+                        Assert.Contains(0xFF336699u, multiPixels);
+                    }
+                    finally
+                    {
+                        multiFrame.Dispose();
+                    }
+                    Assert.Equal(1, multiFrame.DisposeCountForTesting);
+                    Assert.Equal(singlePixels, multiPixels);
+                }
+                catch (Exception exception)
+                {
+                    primaryException = exception;
+                }
+                finally
+                {
+                    source.ReleaseAll();
+                    try
+                    {
+                        cleanupObservation = await ObserveAndDisposeAcquisitionAsync(acquisition);
+                        if (!cleanupObservation.TerminalObserved)
+                        {
+                            cleanupException ??= cleanupObservation.TerminalException
+                                ?? new TimeoutException("Acquisition did not reach a terminal state during cleanup.");
+                        }
+                        if (cleanupObservation.ReturnedFrame)
+                        {
+                            source.ObserveAcquisitionDisposeForTesting();
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        cleanupException ??= exception;
+                    }
+
+                    try
+                    {
+                        await source.WaitForIdleAsync(TimeSpan.FromSeconds(5));
+                        cleanupObservation = cleanupObservation with { SourceIdle = true };
+                    }
+                    catch (Exception exception)
+                    {
+                        cleanupException ??= exception;
+                    }
+
+                    try
+                    {
+                        cleanupObserver?.Invoke(source, cleanupObservation, cleanupException);
+                    }
+                    catch (Exception exception)
+                    {
+                        cleanupException ??= exception;
+                    }
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            primaryException ??= exception;
+        }
+        finally
+        {
+            try
+            {
+                source.ReleaseAll();
+            }
+            catch (Exception exception)
+            {
+                cleanupException ??= exception;
+            }
+
+            try
+            {
+                await source.WaitForIdleAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (Exception exception)
+            {
+                cleanupException ??= exception;
+            }
+        }
+
+        if (primaryException is not null)
+        {
+            ExceptionDispatchInfo.Capture(primaryException).Throw();
+        }
+
+        if (cleanupException is not null)
+        {
+            ExceptionDispatchInfo.Capture(cleanupException).Throw();
+        }
+    }
+
     private static async Task<MultiSourceMapFrame> AcquireAfterInvalidationAsync(MultiSourceMapSession session)
     {
         var generation = session.Generation;
@@ -5200,6 +5663,173 @@ public sealed class MultiSourceMapSessionTests
             {
                 await branch.Handle!.WaitForOutcomeAsync(tile).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
             }
+        }
+    }
+
+    private sealed record AcquisitionCleanupObservation(
+        bool Started,
+        bool TerminalObserved,
+        TaskStatus Status,
+        bool ReturnedFrame,
+        int ReturnedFrameDisposeCount,
+        Exception? TerminalException,
+        bool SourceIdle);
+
+    private sealed class AcquisitionCleanupProbe
+    {
+        private readonly TaskCompletionSource<AcquisitionCleanupObservation> _observed =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Task<AcquisitionCleanupObservation> Observed => _observed.Task;
+        internal ControlledParitySource? Source { get; private set; }
+        internal Exception? CleanupException { get; private set; }
+
+        internal void Observe(
+            ControlledParitySource source,
+            AcquisitionCleanupObservation observation,
+            Exception? cleanupException)
+        {
+            Source = source;
+            CleanupException = cleanupException;
+            _observed.TrySetResult(observation);
+        }
+    }
+
+    private sealed record RejectedSingleSourceParityCandidate(
+        MapFrame Frame,
+        IReadOnlyList<MapPresentationOrigin> Origins,
+        bool OracleAccepted,
+        int DisposeCount);
+
+    private sealed class RejectedSingleSourceParityCollector
+    {
+        private readonly TaskCompletionSource<RejectedSingleSourceParityCandidate> _firstObserved =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<int> _secondObserved =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private RejectedSingleSourceParityCandidate? _first;
+        private int _callbackCount;
+
+        internal Task<RejectedSingleSourceParityCandidate> FirstObserved => _firstObserved.Task;
+        internal Task<int> SecondObserved => _secondObserved.Task;
+        internal int CallbackCount => Volatile.Read(ref _callbackCount);
+        internal RejectedSingleSourceParityCandidate First =>
+            Volatile.Read(ref _first) ?? throw new InvalidOperationException("No reject was captured.");
+
+        internal void Capture(RejectedSingleSourceParityCandidate candidate)
+        {
+            var count = Interlocked.Increment(ref _callbackCount);
+            if (Interlocked.CompareExchange(ref _first, candidate, null) is null)
+            {
+                _firstObserved.TrySetResult(candidate);
+            }
+
+            if (count >= 2)
+            {
+                _secondObserved.TrySetResult(count);
+            }
+        }
+    }
+
+    private sealed class ControlledParitySource(string id, int expectedTargetCount) : IMvtTileSource
+    {
+        private readonly HeadlessRenderTests.DataSource _inner = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<
+            TileId, TaskCompletionSource<bool>> _releaseByTile = new();
+        private readonly int _expectedTargetCount = expectedTargetCount > 0
+            ? expectedTargetCount
+            : throw new ArgumentOutOfRangeException(nameof(expectedTargetCount));
+        private int _releasedCount;
+        private int _sequence;
+        private int _releaseAllSequence;
+        private int _acquisitionDisposeSequence;
+        private int _sessionDisposeSequence;
+        private readonly TaskCompletionSource<bool> _sessionDisposeObserved =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public MvtTileSourceDescriptor Descriptor { get; } =
+            new(id, new TilePyramidSpec(0, 4, wrapX: true));
+        internal TaskCompletionSource<bool> AllTargetsStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int StartedCount => _releaseByTile.Count;
+        internal int ReleasedCount => Volatile.Read(ref _releasedCount);
+        internal int UnreleasedCount =>
+            _releaseByTile.Values.Count(static release => !release.Task.IsCompleted);
+        internal Task SessionDisposeObserved => _sessionDisposeObserved.Task;
+        internal int ReleaseAllSequenceForTesting => Volatile.Read(ref _releaseAllSequence);
+        internal int AcquisitionDisposeSequenceForTesting => Volatile.Read(ref _acquisitionDisposeSequence);
+        internal int SessionDisposeSequenceForTesting => Volatile.Read(ref _sessionDisposeSequence);
+
+        public async ValueTask<MvtFetchResult> FetchAsync(
+            TileId tile,
+            CancellationToken cancellationToken)
+        {
+            var release = _releaseByTile.GetOrAdd(
+                tile,
+                static _ => new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously));
+            if (_releaseByTile.Count >= _expectedTargetCount)
+            {
+                AllTargetsStarted.TrySetResult(true);
+            }
+
+            await release.Task.WaitAsync(cancellationToken);
+            return await _inner.FetchAsync(tile, cancellationToken);
+        }
+
+        internal void ReleaseExcept(TileId held)
+        {
+            foreach (var pair in _releaseByTile)
+            {
+                if (pair.Key != held) Release(pair.Key);
+            }
+        }
+
+        internal void Release(TileId tile)
+        {
+            if (_releaseByTile.TryGetValue(tile, out var release)
+                && release.TrySetResult(true))
+            {
+                Interlocked.Increment(ref _releasedCount);
+            }
+        }
+
+        internal void ObserveSessionDisposeForTesting()
+        {
+            var sequence = Interlocked.Increment(ref _sequence);
+            Interlocked.CompareExchange(ref _sessionDisposeSequence, sequence, 0);
+            _sessionDisposeObserved.TrySetResult(true);
+        }
+
+        internal void ObserveAcquisitionDisposeForTesting()
+        {
+            var sequence = Interlocked.Increment(ref _sequence);
+            Interlocked.CompareExchange(ref _acquisitionDisposeSequence, sequence, 0);
+        }
+
+        internal void ReleaseAll()
+        {
+            var sequence = Interlocked.Increment(ref _sequence);
+            Interlocked.CompareExchange(ref _releaseAllSequence, sequence, 0);
+            foreach (var tile in _releaseByTile.Keys) Release(tile);
+        }
+
+        internal async Task<int> WaitForReleasedCountAsync(int expected)
+        {
+            await WaitUntilAsync(() => ReleasedCount >= expected);
+            return ReleasedCount;
+        }
+
+        internal async Task WaitForIdleAsync(TimeSpan timeout)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (UnreleasedCount == 0) return;
+                await Task.Delay(10);
+            }
+
+            throw new TimeoutException("Controlled parity source did not become idle.");
         }
     }
 

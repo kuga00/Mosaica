@@ -966,6 +966,435 @@ public sealed class HeadlessMapRendererCoreTests
         await renderer.DisposeAsync();
     }
 
+    [Fact]
+    public async Task A1_WorkerStoppedCallbackCanSynchronouslyReenterDisposeWithoutDeadlock()
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var workEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        HeadlessMapRendererCore? renderer = null;
+        renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            ExecuteOverride = async (_, token) =>
+            {
+                workEntered.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return Result(snapshot);
+            },
+            AfterWorkerStoppedDuringDispose = () =>
+            {
+                callbackEntered.TrySetResult();
+                renderer!.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                callbackReturned.TrySetResult();
+            },
+        });
+
+        var call = renderer.RenderAsync(snapshot,
+            new HeadlessCoreRenderOptions(HeadlessCoreFrameReadiness.FirstMatchingFrame,
+                TimeSpan.FromSeconds(20))).AsTask();
+        await workEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var dispose = renderer.DisposeAsync().AsTask();
+
+        await callbackEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await callbackReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => call);
+        Assert.Throws<ObjectDisposedException>(() => renderer.RenderAsync(snapshot,
+            new HeadlessCoreRenderOptions(HeadlessCoreFrameReadiness.FirstMatchingFrame,
+                TimeSpan.FromSeconds(5))));
+        await renderer.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A2_PendingPublicationCallbackCanSynchronouslyReenterDisposeDirectOrHandoff(bool handoff)
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var activeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        HeadlessMapRendererCore? renderer = null;
+        renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            ExecuteOverride = async (id, token) =>
+            {
+                if (id == 1)
+                {
+                    activeEntered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                return Result(snapshot);
+            },
+            BeforeCompletionPublication = id =>
+            {
+                if (id != 2) return;
+                publicationEntered.TrySetResult();
+                if (handoff)
+                {
+                    Task.Run(() => renderer!.DisposeAsync().AsTask().GetAwaiter().GetResult())
+                        .GetAwaiter().GetResult();
+                }
+                else
+                {
+                    renderer!.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                }
+                publicationReturned.TrySetResult();
+            },
+        });
+
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.FirstMatchingFrame, TimeSpan.FromSeconds(20));
+        var active = renderer.RenderAsync(snapshot, options).AsTask();
+        await activeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = renderer.RenderAsync(snapshot, options).AsTask();
+        var dispose = renderer.DisposeAsync().AsTask();
+
+        await publicationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await publicationReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => active);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => queued);
+        AssertQueueCounts(renderer, 0);
+        await renderer.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A4_DetachedPendingPublicationScopeMustAwaitActualDisposeCompletion()
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var activeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detachedStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detachedCallEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationScopeInactive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerStoppedScopeInactive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scopeEvents = new ConcurrentQueue<string>();
+        var releaseDetached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseWorkerStopped = new ManualResetEventSlim();
+        HeadlessMapRendererCore? renderer = null;
+        Task? detachedDispose = null;
+        renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            ExecuteOverride = async (id, token) =>
+            {
+                if (id == 1)
+                {
+                    activeEntered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                return Result(snapshot);
+            },
+            BeforeCompletionPublication = id =>
+            {
+                if (id != 2) return;
+                detachedDispose = Task.Run(async () =>
+                {
+                    detachedStarted.TrySetResult();
+                    await releaseDetached.Task;
+                    await publicationScopeInactive.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    detachedCallEntered.TrySetResult();
+                    await renderer!.DisposeAsync().AsTask();
+                });
+                publicationEntered.TrySetResult();
+            },
+            AfterWorkerStoppedDuringDispose = () =>
+            {
+                workerStopped.TrySetResult();
+                releaseWorkerStopped.Wait();
+            },
+        });
+        renderer.ScopeDeactivatedForTesting = site =>
+        {
+            scopeEvents.Enqueue(site);
+            if (site == "pending-publication") publicationScopeInactive.TrySetResult();
+            if (site == "worker-stopped") workerStoppedScopeInactive.TrySetResult();
+        };
+
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.FirstMatchingFrame, TimeSpan.FromSeconds(20));
+        var active = renderer.RenderAsync(snapshot, options).AsTask();
+        await activeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = renderer.RenderAsync(snapshot, options).AsTask();
+        var dispose = renderer.DisposeAsync().AsTask();
+
+        await publicationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await detachedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => queued);
+        await workerStopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        releaseDetached.TrySetResult();
+        await detachedCallEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var detached = detachedDispose ?? throw new InvalidOperationException("Detached dispose was not scheduled.");
+        Assert.False(detached.IsCompleted);
+        releaseWorkerStopped.Set();
+        await workerStoppedScopeInactive.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await detached.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => active);
+        AssertQueueCounts(renderer, 0);
+        Assert.Equal(1, scopeEvents.Count(static site => site == "execute"));
+        Assert.Equal(1, scopeEvents.Count(static site => site == "pending-publication"));
+        Assert.Equal(1, scopeEvents.Count(static site => site == "worker-stopped"));
+    }
+
+    [Fact]
+    public async Task A4_DetachedExecuteScopeMustAwaitActualDisposeCompletion()
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var workEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detachedStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detachedCallEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executeScopeInactive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerStoppedScopeInactive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scopeEvents = new ConcurrentQueue<string>();
+        var releaseWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDetached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseWorkerStopped = new ManualResetEventSlim();
+        HeadlessMapRendererCore? renderer = null;
+        Task? detachedDispose = null;
+        renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            ExecuteOverride = async (_, _) =>
+            {
+                detachedDispose = Task.Run(async () =>
+                {
+                    detachedStarted.TrySetResult();
+                    await releaseDetached.Task;
+                    await executeScopeInactive.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    detachedCallEntered.TrySetResult();
+                    await renderer!.DisposeAsync().AsTask();
+                });
+                workEntered.TrySetResult();
+                await releaseWork.Task;
+                return Result(snapshot);
+            },
+            AfterWorkerStoppedDuringDispose = () =>
+            {
+                workerStopped.TrySetResult();
+                releaseWorkerStopped.Wait();
+            },
+        });
+        renderer.ScopeDeactivatedForTesting = site =>
+        {
+            scopeEvents.Enqueue(site);
+            if (site == "execute") executeScopeInactive.TrySetResult();
+            if (site == "worker-stopped") workerStoppedScopeInactive.TrySetResult();
+        };
+
+        var call = renderer.RenderAsync(snapshot,
+            new HeadlessCoreRenderOptions(HeadlessCoreFrameReadiness.FirstMatchingFrame,
+                TimeSpan.FromSeconds(20))).AsTask();
+        await workEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await detachedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var dispose = renderer.DisposeAsync().AsTask();
+        releaseWork.TrySetResult();
+
+        await workerStopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        releaseDetached.TrySetResult();
+        await detachedCallEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var detached = detachedDispose ?? throw new InvalidOperationException("Detached dispose was not scheduled.");
+        Assert.False(detached.IsCompleted);
+        releaseWorkerStopped.Set();
+        await workerStoppedScopeInactive.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await detached.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => call);
+        AssertQueueCounts(renderer, 0);
+        Assert.Equal(1, scopeEvents.Count(static site => site == "execute"));
+        Assert.Equal(1, scopeEvents.Count(static site => site == "worker-stopped"));
+    }
+
+    [Fact]
+    public async Task A4_DetachedWorkerStoppedScopeMustAwaitPendingPublicationCompletion()
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var activeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detachedStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detachedCallEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerStoppedScopeInactive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scopeEvents = new ConcurrentQueue<string>();
+        var releaseDetached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releasePublication = new ManualResetEventSlim();
+        HeadlessMapRendererCore? renderer = null;
+        Task? detachedDispose = null;
+        renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            ExecuteOverride = async (id, token) =>
+            {
+                if (id == 1)
+                {
+                    activeEntered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                return Result(snapshot);
+            },
+            BeforeCompletionPublication = id =>
+            {
+                if (id != 2) return;
+                publicationEntered.TrySetResult();
+                releasePublication.Wait();
+            },
+            AfterWorkerStoppedDuringDispose = () =>
+            {
+                detachedDispose = Task.Run(async () =>
+                {
+                    detachedStarted.TrySetResult();
+                    await releaseDetached.Task;
+                    await workerStoppedScopeInactive.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    detachedCallEntered.TrySetResult();
+                    await renderer!.DisposeAsync().AsTask();
+                });
+                workerStopped.TrySetResult();
+            },
+        });
+        renderer.ScopeDeactivatedForTesting = site =>
+        {
+            scopeEvents.Enqueue(site);
+            if (site == "worker-stopped") workerStoppedScopeInactive.TrySetResult();
+        };
+
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.FirstMatchingFrame, TimeSpan.FromSeconds(20));
+        var active = renderer.RenderAsync(snapshot, options).AsTask();
+        await activeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = renderer.RenderAsync(snapshot, options).AsTask();
+        var dispose = renderer.DisposeAsync().AsTask();
+
+        await publicationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await workerStopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await detachedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        releaseDetached.TrySetResult();
+        await detachedCallEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var detached = detachedDispose ?? throw new InvalidOperationException("Detached dispose was not scheduled.");
+        Assert.False(detached.IsCompleted);
+        releasePublication.Set();
+
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await detached.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => active);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => queued);
+        AssertQueueCounts(renderer, 0);
+        Assert.Equal(1, scopeEvents.Count(static site => site == "execute"));
+        Assert.Equal(1, scopeEvents.Count(static site => site == "pending-publication"));
+        Assert.Equal(1, scopeEvents.Count(static site => site == "worker-stopped"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A6_WorkerStoppedCallbackExceptionDoesNotInterruptDisposeCleanup(bool operationCanceled)
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var callbackEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        HeadlessMapRendererCore? renderer = null;
+        renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            ExecuteOverride = (_, _) => ValueTask.FromResult(Result(snapshot)),
+            AfterWorkerStoppedDuringDispose = () =>
+            {
+                callbackEntered.TrySetResult();
+                renderer!.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                callbackReturned.TrySetResult();
+                if (operationCanceled) throw new OperationCanceledException("callback");
+                throw new InvalidOperationException("callback");
+            },
+        });
+
+        var call = await renderer.RenderAsync(snapshot,
+            new HeadlessCoreRenderOptions(HeadlessCoreFrameReadiness.FirstMatchingFrame,
+                TimeSpan.FromSeconds(5)));
+        Assert.Equal(snapshot.Revision, call.Revision);
+        var dispose = renderer.DisposeAsync().AsTask();
+        await callbackEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await callbackReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Throws<ObjectDisposedException>(() => renderer.RenderAsync(snapshot,
+            new HeadlessCoreRenderOptions(HeadlessCoreFrameReadiness.FirstMatchingFrame,
+                TimeSpan.FromSeconds(5))));
+        await renderer.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A6_PendingPublicationCallbackExceptionStillSignalsCleanup(bool operationCanceled)
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var activeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanup = new ConcurrentQueue<string>();
+        HeadlessMapRendererCore? renderer = null;
+        renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            ExecuteOverride = async (id, token) =>
+            {
+                if (id == 1)
+                {
+                    activeEntered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                return Result(snapshot);
+            },
+            BeforeCompletionPublication = id =>
+            {
+                if (id != 2) return;
+                publicationEntered.TrySetResult();
+                renderer!.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                publicationReturned.TrySetResult();
+                if (operationCanceled) throw new OperationCanceledException("callback");
+                throw new InvalidOperationException("callback");
+            },
+            CallResourceCleanupObserved = (id, resource) =>
+            {
+                if (id == 2) cleanup.Enqueue(resource);
+            },
+        });
+
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.FirstMatchingFrame, TimeSpan.FromSeconds(20));
+        var active = renderer.RenderAsync(snapshot, options).AsTask();
+        await activeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = renderer.RenderAsync(snapshot, options).AsTask();
+        var dispose = renderer.DisposeAsync().AsTask();
+
+        await publicationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await publicationReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => active);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => queued);
+        Assert.Equal(
+            new[] { "caller-registration", "deadline-timer", "work-cancellation" }, cleanup.ToArray());
+        AssertQueueCounts(renderer, 0);
+        await renderer.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A7_HeadlessOwnedScopeRemainsStableAcrossFiftySameProcessRuns()
+    {
+        var snapshot = await SnapshotAsync(Content("a"), 16, 16);
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.FirstMatchingFrame, TimeSpan.FromSeconds(5));
+        for (var iteration = 0; iteration < 50; iteration++)
+        {
+            await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+            {
+                ExecuteOverride = (_, _) => ValueTask.FromResult(Result(snapshot)),
+            });
+            var result = await renderer.RenderAsync(snapshot, options);
+            Assert.Equal(snapshot.Revision, result.Revision);
+            await renderer.DisposeAsync();
+        }
+    }
+
     [Theory]
     [InlineData("caller", false)]
     [InlineData("caller", true)]
@@ -1082,9 +1511,12 @@ public sealed class HeadlessMapRendererCoreTests
         await workerStopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await Assert.ThrowsAsync<TimeoutException>(
             () => dispose.WaitAsync(TimeSpan.FromMilliseconds(100)));
+        var secondDispose = renderer.DisposeAsync().AsTask();
+        Assert.False(secondDispose.IsCompleted);
         Assert.False(queued[0].IsCompleted);
         releasePublication.Set();
         await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await secondDispose.WaitAsync(TimeSpan.FromSeconds(5));
 
         await Assert.ThrowsAsync<ObjectDisposedException>(() => active);
         foreach (var task in queued)

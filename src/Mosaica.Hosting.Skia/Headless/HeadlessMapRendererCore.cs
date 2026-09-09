@@ -12,7 +12,7 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
     private const int MaximumQueuedCalls = 64;
     private const long MaximumPixels = 67_108_864;
     private static readonly TimeSpan MaximumTimeout = TimeSpan.FromHours(24);
-    private static readonly AsyncLocal<HeadlessMapRendererCore?> WorkFlowOwner = new();
+    private static readonly AsyncLocal<OwnedWorkScope?> WorkFlowScope = new();
 
     private readonly object _gate = new();
     private readonly LinkedList<RenderCall> _queue = [];
@@ -43,6 +43,10 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
     internal bool WorkerWakeScheduledForTesting { get { lock (_gate) return _workerWakeScheduled; } }
     internal int WorkerSignalCountForTesting => _queueSignal.CurrentCount;
     internal bool IsGateEnteredForTesting => Monitor.IsEntered(_gate);
+    // Internal-only deterministic seam for stale owned-scope tests. The callback
+    // is invoked after the one-shot scope has been atomically deactivated and
+    // never while the renderer gate is held.
+    internal Action<string>? ScopeDeactivatedForTesting { get; set; }
     internal void ThrowIfDisposed()
     {
         lock (_gate) ThrowIfDisposedLocked();
@@ -151,7 +155,10 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
         List<RenderCall>? pending = null;
         RenderCall? active = null;
         Task[] pendingPublications;
-        var reentrantFromOwnedWork = ReferenceEquals(WorkFlowOwner.Value, this);
+        var currentScope = WorkFlowScope.Value;
+        var reentrantFromOwnedWork = currentScope is not null
+            && ReferenceEquals(currentScope.Owner, this)
+            && currentScope.IsActive;
         lock (_gate)
         {
             if (_disposed)
@@ -200,8 +207,19 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
         try
         {
             await _worker.ConfigureAwait(false);
-            try { _hooks?.AfterWorkerStoppedDuringDispose?.Invoke(); }
-            catch (Exception exception) when (!IsProcessFatal(exception)) { }
+            var priorWorkFlowScope = WorkFlowScope.Value;
+            var ownedScope = new OwnedWorkScope(this);
+            WorkFlowScope.Value = ownedScope;
+            try
+            {
+                try { _hooks?.AfterWorkerStoppedDuringDispose?.Invoke(); }
+                catch (Exception exception) when (!IsProcessFatal(exception)) { }
+            }
+            finally
+            {
+                DeactivateOwnedScope(ownedScope, "worker-stopped");
+                WorkFlowScope.Value = priorWorkFlowScope;
+            }
             await Task.WhenAll(pendingPublications).ConfigureAwait(false);
             _disposeCompletion.TrySetResult();
         }
@@ -211,8 +229,8 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
         }
         finally
         {
-            _lifetime.Dispose();
-            _queueSignal.Dispose();
+            try { _lifetime.Dispose(); }
+            finally { _queueSignal.Dispose(); }
         }
     }
 
@@ -249,136 +267,144 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
 
     private async Task ExecuteCallAsync(RenderCall call)
     {
-        var priorWorkFlowOwner = WorkFlowOwner.Value;
-        WorkFlowOwner.Value = this;
-        HeadlessCoreRenderResult? candidate = null;
-        Exception? workFault = null;
-        MultiSourceMapSession? session = null;
-        MultiSourceMapFrame? frame = null;
-        SkiaRenderSurface? surface = null;
-        EventHandler<MultiSourceFrameInvalidatedEventArgs>? invalidated = null;
+        var priorWorkFlowScope = WorkFlowScope.Value;
+        var ownedScope = new OwnedWorkScope(this);
+        WorkFlowScope.Value = ownedScope;
         try
         {
-            _hooks?.BeforeCallStart?.Invoke(call.Id);
-            call.WorkCancellation.Token.ThrowIfCancellationRequested();
-            if (_hooks?.ExecuteOverride is { } executeOverride)
+            HeadlessCoreRenderResult? candidate = null;
+            Exception? workFault = null;
+            MultiSourceMapSession? session = null;
+            MultiSourceMapFrame? frame = null;
+            SkiaRenderSurface? surface = null;
+            EventHandler<MultiSourceFrameInvalidatedEventArgs>? invalidated = null;
+            try
             {
-                candidate = await executeOverride(call.Id, call.WorkCancellation.Token).ConfigureAwait(false);
-            }
-            else
-            {
-                _hooks?.BeforeSessionCreate?.Invoke(call.Id);
-                session = new MultiSourceMapSession(call.Request.Viewport);
-                var pulse = new InvalidationPulse();
-                invalidated = (_, _) => pulse.Signal();
-                session.FrameInvalidated += invalidated;
-                session.SetContent(call.Request.Content.Style.Style, call.Request.Content.RuntimeBinding,
-                    call.Request.Content.Sources.Select(static source => new MultiSourceBranchBinding(
-                        new CompositeSourceIdentity(source.ResourceKey.BindingId, source.StyleSourceId),
-                        source.Source)).ToArray());
-                session.Start();
-                var expectedGeneration = session.Generation;
-                var expectedSubmission = session.SubmissionRevision;
-
-                while (true)
+                _hooks?.BeforeCallStart?.Invoke(call.Id);
+                call.WorkCancellation.Token.ThrowIfCancellationRequested();
+                if (_hooks?.ExecuteOverride is { } executeOverride)
                 {
-                    call.WorkCancellation.Token.ThrowIfCancellationRequested();
-                    var observed = pulse.Version;
-                    var acquired = session.TryAcquireFrame();
-                    if (acquired is not null)
-                    {
-                        var identity = _hooks?.FrameIdentity?.Invoke(call.Id, acquired)
-                            ?? (acquired.Generation, acquired.SubmissionRevision);
-                        if (identity.Generation != expectedGeneration
-                            || identity.Submission != expectedSubmission)
-                        {
-                            acquired.Dispose();
-                            _hooks?.FrameRejected?.Invoke(call.Id, acquired);
-                            if (_hooks?.SignalAfterRejectedFrame == true)
-                                session.QueueInvalidationForTesting(session.Generation);
-                        }
-                        else if ((call.Request.Readiness == HeadlessCoreFrameReadiness.FirstMatchingFrame
-                                  || acquired.IsComplete)
-                                 && (_hooks?.FrameAdmission?.Invoke(call.Id, acquired) ?? true))
-                        {
-                            frame = acquired;
-                            _hooks?.FrameAccepted?.Invoke(call.Id, frame);
-                            break;
-                        }
-                        else
-                        {
-                            acquired.Dispose();
-                        }
-                    }
-                    await pulse.WaitForChangeAsync(observed, call.WorkCancellation.Token).ConfigureAwait(false);
+                    candidate = await executeOverride(call.Id, call.WorkCancellation.Token).ConfigureAwait(false);
                 }
+                else
+                {
+                    _hooks?.BeforeSessionCreate?.Invoke(call.Id);
+                    session = new MultiSourceMapSession(call.Request.Viewport);
+                    var pulse = new InvalidationPulse();
+                    invalidated = (_, _) => pulse.Signal();
+                    session.FrameInvalidated += invalidated;
+                    session.SetContent(call.Request.Content.Style.Style, call.Request.Content.RuntimeBinding,
+                        call.Request.Content.Sources.Select(static source => new MultiSourceBranchBinding(
+                            new CompositeSourceIdentity(source.ResourceKey.BindingId, source.StyleSourceId),
+                            source.Source)).ToArray());
+                    session.Start();
+                    var expectedGeneration = session.Generation;
+                    var expectedSubmission = session.SubmissionRevision;
 
-                surface = SkiaRenderSurface.CreateOwned(call.Request.Width, call.Request.Height);
-                _hooks?.AfterSurfaceCreate?.Invoke(call.Id);
-                surface.Canvas.Clear(SKColors.Transparent);
-                frame.Render(surface);
-                SkiaOverlayRenderer.Render(surface, call.Request.Viewport, call.Request.OverlayPlan,
-                    call.Request.Overlays);
-                call.Request.AttributionPlan?.Burn(surface.Canvas);
-                using var image = surface.OwnedSurface!.Snapshot();
-                using var encoded = image.Encode(SKEncodedImageFormat.Png, 100)
-                    ?? throw new InvalidOperationException("Skia could not encode the rendered image as PNG.");
-                candidate = new HeadlessCoreRenderResult(
-                    encoded.ToArray(), call.Request.Width, call.Request.Height,
-                    call.Request.Revision, call.Request.Attribution, frame.IsComplete,
-                    call.Request.AttributionPlan?.AdjacentManifest);
+                    while (true)
+                    {
+                        call.WorkCancellation.Token.ThrowIfCancellationRequested();
+                        var observed = pulse.Version;
+                        var acquired = session.TryAcquireFrame();
+                        if (acquired is not null)
+                        {
+                            var identity = _hooks?.FrameIdentity?.Invoke(call.Id, acquired)
+                                ?? (acquired.Generation, acquired.SubmissionRevision);
+                            if (identity.Generation != expectedGeneration
+                                || identity.Submission != expectedSubmission)
+                            {
+                                acquired.Dispose();
+                                _hooks?.FrameRejected?.Invoke(call.Id, acquired);
+                                if (_hooks?.SignalAfterRejectedFrame == true)
+                                    session.QueueInvalidationForTesting(session.Generation);
+                            }
+                            else if ((call.Request.Readiness == HeadlessCoreFrameReadiness.FirstMatchingFrame
+                                      || acquired.IsComplete)
+                                     && (_hooks?.FrameAdmission?.Invoke(call.Id, acquired) ?? true))
+                            {
+                                frame = acquired;
+                                _hooks?.FrameAccepted?.Invoke(call.Id, frame);
+                                break;
+                            }
+                            else
+                            {
+                                acquired.Dispose();
+                            }
+                        }
+                        await pulse.WaitForChangeAsync(observed, call.WorkCancellation.Token).ConfigureAwait(false);
+                    }
+
+                    surface = SkiaRenderSurface.CreateOwned(call.Request.Width, call.Request.Height);
+                    _hooks?.AfterSurfaceCreate?.Invoke(call.Id);
+                    surface.Canvas.Clear(SKColors.Transparent);
+                    frame.Render(surface);
+                    SkiaOverlayRenderer.Render(surface, call.Request.Viewport, call.Request.OverlayPlan,
+                        call.Request.Overlays);
+                    call.Request.AttributionPlan?.Burn(surface.Canvas);
+                    using var image = surface.OwnedSurface!.Snapshot();
+                    using var encoded = image.Encode(SKEncodedImageFormat.Png, 100)
+                        ?? throw new InvalidOperationException("Skia could not encode the rendered image as PNG.");
+                    candidate = new HeadlessCoreRenderResult(
+                        encoded.ToArray(), call.Request.Width, call.Request.Height,
+                        call.Request.Revision, call.Request.Attribution, frame.IsComplete,
+                        call.Request.AttributionPlan?.AdjacentManifest);
+                }
             }
-        }
-        catch (Exception exception) when (!IsProcessFatal(exception))
-        {
-            workFault = exception is OperationCanceledException && !HasReservedCancellation(call)
-                ? new InvalidOperationException("Internal headless render work was canceled unexpectedly.", exception)
-                : exception;
-            ReserveTerminal(call, TerminalKind.Faulted, workFault);
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                workFault = exception is OperationCanceledException && !HasReservedCancellation(call)
+                    ? new InvalidOperationException("Internal headless render work was canceled unexpectedly.", exception)
+                    : exception;
+                ReserveTerminal(call, TerminalKind.Faulted, workFault);
+            }
+            finally
+            {
+                Exception? cleanupFault = null;
+                void Cleanup(Action action)
+                {
+                    try { action(); }
+                    catch (Exception exception) when (!IsProcessFatal(exception)) { cleanupFault ??= exception; }
+                }
+                if (invalidated is not null && session is not null) Cleanup(() =>
+                {
+                    session.FrameInvalidated -= invalidated;
+                    _hooks?.CleanupObserved?.Invoke(call.Id, "handler");
+                });
+                if (frame is not null) Cleanup(() => { frame.Dispose(); _hooks?.CleanupObserved?.Invoke(call.Id, "frame"); });
+                if (surface is not null) Cleanup(() => { surface.Dispose(); _hooks?.CleanupObserved?.Invoke(call.Id, "surface"); });
+                if (session is not null) Cleanup(() =>
+                {
+                    session.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    _hooks?.CleanupObserved?.Invoke(call.Id, "session");
+                });
+                Cleanup(() => _hooks?.AfterOwnedCleanup?.Invoke(call.Id));
+                if (cleanupFault is not null) ReserveTerminal(call, TerminalKind.Faulted, cleanupFault);
+                else if (candidate is not null)
+                {
+                    try
+                    {
+                        _hooks?.BeforeSuccessReservation?.Invoke(call.Id);
+                        ReserveTerminal(call, TerminalKind.Succeeded, candidate);
+                    }
+                    catch (Exception exception) when (!IsProcessFatal(exception))
+                    {
+                        ReserveTerminal(call, TerminalKind.Faulted, exception);
+                    }
+                }
+                else if (!HasTerminal(call) && workFault is null)
+                {
+                    ReserveTerminal(call, TerminalKind.Faulted,
+                        new InvalidOperationException("Headless render ended without a result."));
+                }
+            }
+
+            CompleteActive(call);
         }
         finally
         {
-            Exception? cleanupFault = null;
-            void Cleanup(Action action)
-            {
-                try { action(); }
-                catch (Exception exception) when (!IsProcessFatal(exception)) { cleanupFault ??= exception; }
-            }
-            if (invalidated is not null && session is not null) Cleanup(() =>
-            {
-                session.FrameInvalidated -= invalidated;
-                _hooks?.CleanupObserved?.Invoke(call.Id, "handler");
-            });
-            if (frame is not null) Cleanup(() => { frame.Dispose(); _hooks?.CleanupObserved?.Invoke(call.Id, "frame"); });
-            if (surface is not null) Cleanup(() => { surface.Dispose(); _hooks?.CleanupObserved?.Invoke(call.Id, "surface"); });
-            if (session is not null) Cleanup(() =>
-            {
-                session.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                _hooks?.CleanupObserved?.Invoke(call.Id, "session");
-            });
-            Cleanup(() => _hooks?.AfterOwnedCleanup?.Invoke(call.Id));
-            if (cleanupFault is not null) ReserveTerminal(call, TerminalKind.Faulted, cleanupFault);
-            else if (candidate is not null)
-            {
-                try
-                {
-                    _hooks?.BeforeSuccessReservation?.Invoke(call.Id);
-                    ReserveTerminal(call, TerminalKind.Succeeded, candidate);
-                }
-                catch (Exception exception) when (!IsProcessFatal(exception))
-                {
-                    ReserveTerminal(call, TerminalKind.Faulted, exception);
-                }
-            }
-            else if (!HasTerminal(call) && workFault is null)
-            {
-                ReserveTerminal(call, TerminalKind.Faulted,
-                    new InvalidOperationException("Headless render ended without a result."));
-            }
+            DeactivateOwnedScope(ownedScope, "execute");
+            WorkFlowScope.Value = priorWorkFlowScope;
         }
-
-        CompleteActive(call);
-        WorkFlowOwner.Value = priorWorkFlowOwner;
     }
 
     private void OnCallerCanceled(RenderCall call)
@@ -440,21 +466,34 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
         PublishCompletion(call);
     }
 
-    private void QueuePendingCompletion(RenderCall call) =>
+    private void QueuePendingCompletion(RenderCall call)
+    {
         _ = Task.Run(() =>
         {
-            lock (_gate)
+            var priorWorkFlowScope = WorkFlowScope.Value;
+            var ownedScope = new OwnedWorkScope(this);
+            WorkFlowScope.Value = ownedScope;
+            try
             {
-                if (call.State != CallState.TerminalReserved || call.WasActiveAtReservation) return;
-                call.State = CallState.Completed;
+                lock (_gate)
+                {
+                    if (call.State != CallState.TerminalReserved || call.WasActiveAtReservation) return;
+                    call.State = CallState.Completed;
+                }
+                try { PublishCompletion(call); }
+                finally
+                {
+                    lock (_gate) _pendingPublications.Remove(call);
+                    call.PendingPublicationCompletion.TrySetResult();
+                }
             }
-            try { PublishCompletion(call); }
             finally
             {
-                lock (_gate) _pendingPublications.Remove(call);
-                call.PendingPublicationCompletion.TrySetResult();
+                DeactivateOwnedScope(ownedScope, "pending-publication");
+                WorkFlowScope.Value = priorWorkFlowScope;
             }
         });
+    }
 
     private void PublishCompletion(RenderCall call)
     {
@@ -555,6 +594,19 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
         catch (Exception exception) when (!IsProcessFatal(exception)) { }
     }
 
+    private void DeactivateOwnedScope(OwnedWorkScope scope, string site)
+    {
+        scope.Deactivate();
+        NotifyScopeDeactivatedForTesting(site, scope);
+    }
+
+    private void NotifyScopeDeactivatedForTesting(string site, OwnedWorkScope scope)
+    {
+        if (scope.IsActive) return;
+        try { ScopeDeactivatedForTesting?.Invoke(site); }
+        catch (Exception exception) when (!IsProcessFatal(exception)) { }
+    }
+
     private static void CancelSafely(CancellationTokenSource? source)
     {
         if (source is null) return;
@@ -563,6 +615,15 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
 
     private static bool IsProcessFatal(Exception exception) =>
         exception is OutOfMemoryException or StackOverflowException or AccessViolationException or BadImageFormatException;
+
+    private sealed class OwnedWorkScope(HeadlessMapRendererCore owner)
+    {
+        private int _active = 1;
+
+        internal HeadlessMapRendererCore Owner { get; } = owner;
+        internal bool IsActive => Volatile.Read(ref _active) != 0;
+        internal void Deactivate() => Interlocked.Exchange(ref _active, 0);
+    }
 
     private enum CallState { Pending, Active, TerminalReserved, Completed }
     private enum TerminalKind { None, Disposed, CallerCanceled, TimedOut, Faulted, Succeeded }

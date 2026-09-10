@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
+using Mosaica.Control;
 using Mosaica.UI.Avalonia;
 
 namespace Mosaica.Demo.Avalonia;
@@ -12,7 +13,11 @@ public sealed partial class MainWindow : Window
     private readonly CancellationTokenSource _startupCancellation = new();
     private readonly ISampleCompositionBackend _compositionBackend;
     private readonly Action<Action> _dispatcherPost;
+    private readonly Action? _hitTestObserver;
     private SampleCompositionCoordinator? _compositionCoordinator;
+    private MapControlCommitTarget? _commitTarget;
+    private SampleMapClickRouter? _clickRouter;
+    private string _lastHitId = "none";
     private ISampleComposedResources? _resources;
     private Task? _startupTask;
     private Task? _closeTask;
@@ -30,20 +35,18 @@ public sealed partial class MainWindow : Window
         SampleOptions? options,
         string? usageError,
         ISampleCompositionBackend? compositionBackend = null,
-        Action<Action>? dispatcherPost = null)
+        Action<Action>? dispatcherPost = null,
+        Action? hitTestObserver = null)
     {
         _options = options;
         _usageError = usageError;
         _compositionBackend = compositionBackend ?? new ProductionSampleCompositionBackend();
         _dispatcherPost = dispatcherPost
             ?? (action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background));
+        _hitTestObserver = hitTestObserver;
         InitializeComponent();
-        Attribution.Configure(new DesktopAttributionLinkLauncher(), message => Status.Text = message);
-
         Opened += OnOpened;
         Closing += OnClosing;
-        Map.CameraChanged += OnCameraChanged;
-        Map.PropertyChanged += OnMapPropertyChanged;
         Status.Text = options is null
             ? $"UsageError: {usageError ?? "required options are missing"}"
             : "Loading…";
@@ -54,6 +57,29 @@ public sealed partial class MainWindow : Window
     internal Task? StartupTaskForTesting => _startupTask;
     internal Task? CloseTaskForTesting => _closeTask;
     internal int CloseStartCountForTesting => Volatile.Read(ref _closeStartCount);
+    internal MapSnapshot? SnapshotForTesting => _commitTarget?.Snapshot;
+    internal double? SnapshotZoomForTesting => _commitTarget?.Snapshot?.Camera.Zoom;
+    internal ulong? SnapshotRevisionForTesting => _commitTarget?.Snapshot?.Revision;
+    internal Mosaica.Core.LngLat? SnapshotCenterForTesting => _commitTarget?.Snapshot?.Camera.Center;
+    internal double? SnapshotViewportWidthForTesting => _commitTarget?.SnapshotViewportWidthForTesting;
+    internal double? SnapshotViewportHeightForTesting => _commitTarget?.SnapshotViewportHeightForTesting;
+    internal double? SnapshotViewportDeviceScaleForTesting => _commitTarget?.Snapshot?.Viewport.DeviceScale;
+    internal double? SnapshotDeviceScaleForTesting => _commitTarget?.SnapshotDeviceScaleForTesting;
+    internal string LastHitIdForTesting => _lastHitId;
+    internal IReadOnlyList<string> OverlayKindsForTesting =>
+        _commitTarget?.OverlayKindsForTesting ?? Array.Empty<string>();
+    internal IReadOnlyList<string> OverlayOrderForTesting =>
+        _commitTarget?.OverlayOrderForTesting ?? Array.Empty<string>();
+    internal string? HitTestIdForTesting(double x, double y, double tolerance = 0) =>
+        _commitTarget?.HitTestIdForTesting(x, y, tolerance);
+    internal bool OverlaySnapshotRejectsMutationForTesting =>
+        _commitTarget?.OverlaySnapshotRejectsMutationForTesting() ?? false;
+    internal void SetSnapshotCameraForTesting(Mosaica.Core.LngLat center, double zoom) =>
+        (_commitTarget ?? throw new InvalidOperationException("The commit target is unavailable."))
+            .SetCameraForTesting(center, zoom);
+    internal void SetPolygonFrontForTesting(bool polygonFront) =>
+        (_commitTarget ?? throw new InvalidOperationException("The commit target is unavailable."))
+            .SetPolygonFrontForTesting(polygonFront);
     internal SampleCompositionCoordinator? CompositionCoordinatorForTesting =>
         _compositionCoordinator;
 
@@ -64,9 +90,14 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _compositionCoordinator = new SampleCompositionCoordinator(
-            new MapControlCommitTarget(Map, Attribution.SetAttribution),
-            _compositionBackend);
+        _commitTarget = new MapControlCommitTarget(Map);
+        _commitTarget.SnapshotChanged += OnSnapshotChanged;
+        _clickRouter = new SampleMapClickRouter(Map, () => _commitTarget?.Snapshot, id =>
+        {
+            _lastHitId = id;
+            PostStatusUpdate();
+        }, _hitTestObserver);
+        _compositionCoordinator = new SampleCompositionCoordinator(_commitTarget, _compositionBackend);
         _startupTask = StartAsync(_options, _startupCancellation.Token);
     }
 
@@ -132,6 +163,10 @@ public sealed partial class MainWindow : Window
         if (Interlocked.Exchange(ref _closing, 1) == 0)
         {
             Interlocked.Increment(ref _closeStartCount);
+            // Retire routed-input state at the same close linearization
+            // point so a late release cannot become a map selection while
+            // startup/resource cleanup is still joining.
+            Interlocked.Exchange(ref _clickRouter, null)?.Dispose();
             // Retire the committed diagnostic sink at the same UI
             // linearization point as closing.  Already queued status posts
             // are stale, and worker callbacks after this point must not
@@ -167,6 +202,7 @@ public sealed partial class MainWindow : Window
             }
 
             var coordinator = Interlocked.Exchange(ref _compositionCoordinator, null);
+            Interlocked.Exchange(ref _clickRouter, null)?.Dispose();
             if (coordinator is not null)
             {
                 await coordinator.DisposeAsync().ConfigureAwait(true);
@@ -197,16 +233,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnCameraChanged(object? sender, MapCameraChangedEventArgs e) => PostStatusUpdate();
-
-    private void OnMapPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
-    {
-        if (e.Property == MapControl.SourceStyleDiagnosticProperty
-            || e.Property == MapControl.TileVisibilitySnapshotProperty)
-        {
-            PostStatusUpdate();
-        }
-    }
+    private void OnSnapshotChanged(object? sender, MapSnapshotChangedEventArgs e) => PostStatusUpdate();
 
     private void PostDiagnosticUpdate() => PostStatusUpdate();
 
@@ -227,11 +254,18 @@ public sealed partial class MainWindow : Window
                     Volatile.Write(ref _statusPostPending, 0);
                     if (Volatile.Read(ref _closing) == 0)
                     {
-                        var source = Map.Source?.Descriptor.Id ?? "none";
-                        var tiles = Map.TileVisibilitySnapshot?.Entries.Count ?? 0;
+                        var snapshot = _commitTarget?.Snapshot;
+                        if (snapshot is null)
+                        {
+                            Status.Text = "Loading…";
+                            return;
+                        }
+                        var source = snapshot.VisibleSourceIds.Count == 0
+                            ? "none"
+                            : string.Join(",", snapshot.VisibleSourceIds);
                         Status.Text =
-                            $"Ready  camera=({Map.Center.Longitude:F6}, {Map.Center.Latitude:F6}) z={Map.Zoom:F2} "
-                            + $"source={source} tiles={tiles} "
+                            $"Ready revision={snapshot.Revision} camera=({snapshot.Camera.Center.Longitude:F6}, {snapshot.Camera.Center.Latitude:F6}) z={snapshot.Camera.Zoom:F2} "
+                            + $"source={source} attribution={snapshot.Attribution.ComplianceState} hit={_lastHitId} "
                             + (_resources?.DiagnosticSink.FormatSummary() ?? string.Empty);
                     }
                 }

@@ -128,6 +128,31 @@ public sealed class D1PresentationAdapterTests
     }
 
     [Fact]
+    public void A3_TransferFailureCallbacksAreInstanceLocal()
+    {
+        var type = typeof(MapControl);
+        var injection = type.GetProperty(
+            nameof(MapControl.TransferPresentationInjectionForTesting),
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var observer = type.GetProperty(
+            nameof(MapControl.TransferFailureObserverForTesting),
+            BindingFlags.Instance | BindingFlags.NonPublic);
+
+        Assert.NotNull(injection);
+        Assert.NotNull(observer);
+        Assert.NotNull(injection!.GetMethod);
+        Assert.NotNull(observer!.GetMethod);
+        Assert.False(injection.GetMethod!.IsStatic);
+        Assert.False(observer.GetMethod!.IsStatic);
+        Assert.Null(type.GetProperty(
+            nameof(MapControl.TransferPresentationInjectionForTesting),
+            BindingFlags.Static | BindingFlags.NonPublic));
+        Assert.Null(type.GetProperty(
+            nameof(MapControl.TransferFailureObserverForTesting),
+            BindingFlags.Static | BindingFlags.NonPublic));
+    }
+
+    [Fact]
     public async Task A4_AdapterOwnedSessionMatchesDirectMultiSourcePointAndLineNormalization()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -1279,7 +1304,24 @@ public sealed class D1PresentationAdapterTests
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;
-            var previousTransferHook = FrameDrawOperation.TransferBeforeCustomForTesting;
+            MapControl? secondControl = null;
+            Window? secondWindow = null;
+            MapModel? secondModel = null;
+            var previousStageObserver = MapControl.AttributionRenderStageObserverForTesting;
+            var transferFailure = new InvalidOperationException("production transfer failure");
+            var observerFailure = new InvalidOperationException("transfer observer failure");
+            var firstFailure = new TaskCompletionSource<TransferFailureObservation>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var laterFailure = new TaskCompletionSource<TransferFailureObservation>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var attempts = new Queue<TransferAttempt>();
+            var observations = new List<TransferFailureObservation>();
+            var observationGate = new object();
+            long attemptSequence = 0;
+            long baselineSequence = 0;
+            var baselineEstablished = 0;
+            var retryReleased = 0;
+            var observerThrowRemaining = 1;
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
@@ -1298,51 +1340,229 @@ public sealed class D1PresentationAdapterTests
 
                 var oldOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
                 var oldLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
-                var transferFailure = new InvalidOperationException("production transfer failure");
-                var failOnce = 1;
-                FrameDrawOperation.TransferBeforeCustomForTesting = operation =>
+                var oldIdentity = control.AdapterFrameIdentityForTesting;
+                var oldAttribution = control.CurrentAttribution;
+                using (var oldFrame = window.CaptureRenderedFrame())
+                using (var oldBitmap = Decode(oldFrame))
                 {
-                    // Ignore retained replays; fail only the new production
-                    // frame transfer so the old owner remains accepted.
-                    if (!ReferenceEquals(operation.AcceptedFrameReferenceForTesting?.Frame, oldLifetime.Frame)
-                        && Interlocked.Exchange(ref failOnce, 0) == 1)
-                        throw transferFailure;
+                    Assert.True(ContainsColor(oldBitmap, IsRed),
+                        "the accepted old frame must be observable before arming transfer failure");
+                }
+
+                control.TransferPresentationInjectionForTesting = operation =>
+                {
+                    var sequence = Interlocked.Increment(ref attemptSequence);
+                    AcceptedFrameLifetime? lifetime = null;
+                    try { lifetime = operation.AcceptedFrameLifetimeForTesting; }
+                    catch { /* the observer will report a missing correlation */ }
+                    lock (observationGate)
+                    {
+                        attempts.Enqueue(new TransferAttempt(sequence, operation, lifetime));
+                    }
+
+                    // Keep every candidate transfer blocked until the test
+                    // explicitly clears this instance-local callback.  If a
+                    // mutation forgets to clear it, the distinct exception
+                    // makes the failed retry visible instead of accepting it.
+                    if (Volatile.Read(ref retryReleased) != 0)
+                        throw new InvalidOperationException("transfer injection was not cleared before retry");
+                    throw transferFailure;
+                };
+
+                control.TransferFailureObserverForTesting = exception =>
+                {
+                    TransferAttempt? attempt = null;
+                    lock (observationGate)
+                    {
+                        if (attempts.Count > 0) attempt = attempts.Dequeue();
+                    }
+
+                    var candidate = attempt?.Operation;
+                    var candidateLifetime = attempt?.Lifetime;
+                    var acceptedOwner = control.AdapterDrawOperationForTesting as FrameDrawOperation;
+                    var acceptedLifetime = control.AdapterFrameLifetimeForTesting;
+                    var observation = new TransferFailureObservation(
+                        attempt?.Sequence ?? -1,
+                        exception,
+                        adapter.FaultForTesting,
+                        candidate,
+                        candidateLifetime,
+                        candidate?.DisposeCountForTesting ?? -1,
+                        candidateLifetime?.ReferenceCountForTesting ?? -1,
+                        candidateLifetime?.BaseDisposeCountForTesting ?? -1,
+                        candidateLifetime?.IsFrameDisposedForTesting ?? false,
+                        control.AdapterFrameIdentityForTesting,
+                        acceptedOwner,
+                        acceptedLifetime,
+                        acceptedOwner?.DisposeCountForTesting ?? -1,
+                        acceptedLifetime?.ReferenceCountForTesting ?? -1,
+                        acceptedLifetime?.BaseDisposeCountForTesting ?? -1,
+                        acceptedLifetime?.IsFrameDisposedForTesting ?? true,
+                        control.CurrentAttribution);
+                    lock (observationGate) observations.Add(observation);
+                    firstFailure.TrySetResult(observation);
+                    if (Volatile.Read(ref baselineEstablished) != 0
+                        && observation.Sequence > Volatile.Read(ref baselineSequence))
+                    {
+                        laterFailure.TrySetResult(observation);
+                    }
+
+                    // This intentionally throws once.  The adapter must absorb
+                    // this non-fatal diagnostic failure without replacing the
+                    // already-recorded transfer sentinel or escaping Render.
+                    if (Interlocked.Exchange(ref observerThrowRemaining, 0) == 1)
+                        throw observerFailure;
                 };
 
                 var failed = CreatePixelContent("transfer-failed", "#00ff00", "failed-credit");
-                var failedRevision = model.SetContent(failed.Content);
-                await Eventually(() => adapter.AcceptedRevision == failedRevision);
-                control.InvalidateVisual();
-                var observed = Record.Exception(() =>
+                _ = model.SetContent(failed.Content);
+                var firstObservation = await firstFailure.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(firstObservation.Sequence > 0);
+                Assert.Same(transferFailure, firstObservation.Exception);
+                Assert.Same(transferFailure, firstObservation.RecordedFault);
+
+                Volatile.Write(ref baselineSequence, Volatile.Read(ref attemptSequence));
+                Volatile.Write(ref baselineEstablished, 1);
+                // Submit a distinct current-content snapshot to create an
+                // explicit later session invalidation.  Reusing the same
+                // content would be treated as an overlay-only update and
+                // would not advance the session sequence.  The revision is
+                // intentionally not used as a timing oracle; the observer
+                // sequence is.
+                var failedAgain = CreatePixelContent("transfer-failed-again", "#00ff00", "failed-credit-later");
+                model.SetContent(failedAgain.Content);
+                await Eventually(() =>
                 {
-                    using var frame = window.CaptureRenderedFrame();
+                    if (laterFailure.Task.IsCompleted) return true;
+                    using var explicitRetry = window.CaptureRenderedFrame();
+                    return laterFailure.Task.IsCompleted;
+                });
+                var laterObservation = await laterFailure.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(laterObservation.Sequence > baselineSequence);
+
+                TransferFailureObservation[] snapshots;
+                lock (observationGate) snapshots = observations.ToArray();
+                Assert.True(snapshots.Length >= 2);
+                Assert.All(snapshots, observation =>
+                {
+                    Assert.Same(transferFailure, observation.Exception);
+                    Assert.Same(transferFailure, observation.RecordedFault);
+                    Assert.NotNull(observation.CandidateOperation);
+                    Assert.NotNull(observation.CandidateLifetime);
+                    Assert.Equal(1, observation.CandidateDisposeCount);
+                    Assert.Equal(0, observation.CandidateReferenceCount);
+                    Assert.Equal(1, observation.CandidateBaseDisposeCount);
+                    Assert.True(observation.CandidateFrameDisposed);
+                    Assert.Equal(oldIdentity, observation.AcceptedIdentity);
+                    Assert.Same(oldOwner, observation.AcceptedOwner);
+                    Assert.Same(oldLifetime, observation.AcceptedLifetime);
+                    Assert.Equal(0, observation.AcceptedOwnerDisposeCount);
+                    Assert.True(observation.AcceptedLifetimeReferenceCount > 0);
+                    Assert.Equal(0, observation.AcceptedLifetimeBaseDisposeCount);
+                    Assert.False(observation.AcceptedLifetimeDisposed);
+                    Assert.Same(oldAttribution, observation.AcceptedAttribution);
                 });
 
-                Assert.Null(observed);
                 Assert.Same(transferFailure, adapter.FaultForTesting);
-                Assert.Equal(first.Content.Sources[0].ResourceKey.BindingId, control.AdapterFrameIdentityForTesting!.Value.BindingIds[0]);
-                Assert.NotEqual(failedRevision, control.AdapterFrameIdentityForTesting!.Value.SnapshotRevision);
+                Assert.Equal(oldIdentity, control.AdapterFrameIdentityForTesting);
                 Assert.Equal(0, oldOwner.DisposeCountForTesting);
                 Assert.False(oldLifetime.IsFrameDisposedForTesting);
 
-                FrameDrawOperation.TransferBeforeCustomForTesting = previousTransferHook;
-                var replacement = CreatePixelContent("transfer-recovered", "#0000ff", "recovered-credit");
-                var replacementRevision = model.SetContent(replacement.Content);
+                using (var blockedFrame = window.CaptureRenderedFrame())
+                using (var blockedBitmap = Decode(blockedFrame))
+                {
+                    Assert.True(ContainsColor(blockedBitmap, IsRed),
+                        "the old accepted pixel must remain while retry is blocked");
+                }
+
+                secondControl = new MapControl();
+                secondWindow = new Window { Width = 64, Height = 64, Content = secondControl };
+                secondWindow.Show();
+                var secondAdapter = secondControl.CreatePresentationAdapterForTesting();
+                var second = CreatePixelContent("transfer-isolated", "#00ffff", "isolated-credit");
+                secondModel = new MapModel(
+                    secondAdapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(64, 64, 1));
+                secondModel.SetContent(second.Content);
+                await secondModel.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = secondWindow.CaptureRenderedFrame();
+                    return secondControl.AdapterFrameIdentityForTesting is not null;
+                });
+                var secondLifetime = Assert.IsType<AcceptedFrameLifetime>(secondControl.AdapterFrameLifetimeForTesting);
+                using (var secondFrame = secondWindow.CaptureRenderedFrame())
+                using (var secondBitmap = Decode(secondFrame))
+                {
+                    Assert.True(ContainsColor(secondBitmap, color =>
+                        color.Alpha > 0 && color.Blue > color.Red + 20 && color.Green > color.Red + 20),
+                        "the second control must admit and render its own frame while the target is blocked");
+                }
+                lock (observationGate)
+                {
+                    Assert.DoesNotContain(observations,
+                        observation => ReferenceEquals(observation.CandidateLifetime, secondLifetime));
+                }
+
+                Volatile.Write(ref retryReleased, 1);
+                control.TransferPresentationInjectionForTesting = null;
+                var recovered = CreatePixelContent("transfer-recovered", "#00ff00", "recovered-credit");
+                var recoveredRevision = model.SetContent(recovered.Content);
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
-                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == replacementRevision;
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == recoveredRevision;
                 });
 
                 Assert.Equal(1, oldOwner.DisposeCountForTesting);
                 await Eventually(() => oldLifetime.IsFrameDisposedForTesting);
+                Assert.Equal(recoveredRevision, control.AdapterFrameIdentityForTesting!.Value.SnapshotRevision);
+                using (var recoveredFrame = window.CaptureRenderedFrame())
+                {
+                    Assert.NotNull(recoveredFrame);
+                }
+
+                lock (observationGate)
+                {
+                    Assert.True(observations.Count >= 2);
+                }
+
+                var transferObservationCount = observations.Count;
+                var nonTransferFault = new InvalidOperationException("non-transfer stage fault");
+                MapControl.AttributionRenderStageObserverForTesting = stage =>
+                {
+                    if (stage == "map-labels") throw nonTransferFault;
+                };
+                var stageOnly = CreatePixelContent("transfer-stage-only", "#0000ff", "stage-credit");
+                var stageOnlyRevision = model.SetContent(stageOnly.Content);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == stageOnlyRevision;
+                });
+                lock (observationGate)
+                {
+                    Assert.Equal(transferObservationCount, observations.Count);
+                }
+                Assert.Same(transferFailure, adapter.FaultForTesting);
             }
             finally
             {
-                FrameDrawOperation.TransferBeforeCustomForTesting = previousTransferHook;
+                MapControl.AttributionRenderStageObserverForTesting = previousStageObserver;
+                control.TransferPresentationInjectionForTesting = null;
+                control.TransferFailureObserverForTesting = null;
+                if (secondControl is not null)
+                {
+                    secondControl.TransferPresentationInjectionForTesting = null;
+                    secondControl.TransferFailureObserverForTesting = null;
+                }
+                secondWindow?.Close();
+                if (secondModel is not null) await secondModel.DisposeAsync();
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
+                if (secondControl is not null) await secondControl.DisposeAsync();
             }
         });
     }
@@ -2282,6 +2502,30 @@ public sealed class D1PresentationAdapterTests
     }
 
     private sealed record Setup(MapContent Content, Source[] Sources);
+    private sealed record TransferAttempt(
+        long Sequence,
+        FrameDrawOperation Operation,
+        AcceptedFrameLifetime? Lifetime);
+
+    private sealed record TransferFailureObservation(
+        long Sequence,
+        Exception Exception,
+        Exception? RecordedFault,
+        FrameDrawOperation? CandidateOperation,
+        AcceptedFrameLifetime? CandidateLifetime,
+        int CandidateDisposeCount,
+        int CandidateReferenceCount,
+        int CandidateBaseDisposeCount,
+        bool CandidateFrameDisposed,
+        AdapterFrameIdentity? AcceptedIdentity,
+        FrameDrawOperation? AcceptedOwner,
+        AcceptedFrameLifetime? AcceptedLifetime,
+        int AcceptedOwnerDisposeCount,
+        int AcceptedLifetimeReferenceCount,
+        int AcceptedLifetimeBaseDisposeCount,
+        bool AcceptedLifetimeDisposed,
+        AttributionSnapshot? AcceptedAttribution);
+
     private sealed record NormalizedFrame(
         bool IsComplete,
         IReadOnlyList<string> Items,

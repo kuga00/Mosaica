@@ -13,6 +13,8 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/Mosaica.Core/Mosaica.Core.csproj" />
+    <ProjectReference Include="../../src/Mosaica.Control/Mosaica.Control.csproj" />
+    <ProjectReference Include="../../src/Mosaica.Control.PmTiles/Mosaica.Control.PmTiles.csproj" />
     <ProjectReference Include="../../src/Mosaica.PmTiles/Mosaica.PmTiles.csproj" />
     <ProjectReference Include="../../src/Mosaica.PmTiles.Io/Mosaica.PmTiles.Io.csproj" />
     <ProjectReference Include="../../src/Mosaica.Rendering/Mosaica.Rendering.csproj" />

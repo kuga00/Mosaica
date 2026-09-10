@@ -174,11 +174,16 @@ public sealed class AvaloniaOverlayPresentationTests
             var matrices = new List<SKMatrix>();
             var drawMatrices = new List<SKMatrix>();
             var draws = new List<(string Stage, SKColor Color, SKRect Bounds)>();
+            var renderObservation = new TaskCompletionSource<OverlayRenderObservation>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var submissionObservation = new TaskCompletionSource<SubmissionObservation>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var renderObservationCompleted = 0;
+            var submissionObservationCompleted = 0;
             var previousStage = MapControl.AttributionRenderStageObserverForTesting;
             var previousMatrix = OverlayDrawOperation.CanvasMatrixForTesting;
             var previousDraw = OverlayDrawOperation.BeforeDrawForTesting;
             var previousDrawMatrix = OverlayDrawOperation.DrawCanvasMatrixForTesting;
-            var previousOverlayRender = OverlayDrawOperation.RenderStageObserverForTesting;
             window.Show();
             window.SetRenderScaling(2);
             Layout(window, 80, 80);
@@ -187,40 +192,75 @@ public sealed class AvaloniaOverlayPresentationTests
             try
             {
                 model.SetContent(CreateContent("source", new AttributionEntry("provider", "credit", [])));
-                model.ReplaceOverlays([
+                await model.StartAsync();
+                await Eventually(() => adapter.AcceptedRevision == model.Snapshot.Revision);
+                Assert.Null(control.AdapterOverlayOperationForTesting);
+                var retainedMap = EmptyAdapterOperation();
+                Assert.True(control.AdmitAdapterFrameForTesting(
+                    adapter.CreateFrameIdentityForTesting(true, 1, 0, long.MaxValue),
+                    retainedMap,
+                    model.Snapshot.Attribution));
+                Assert.Same(retainedMap, control.AdapterDrawOperationForTesting);
+
+                ulong? targetRevision = null;
+                MapControl.AttributionRenderStageObserverForTesting = stage =>
+                {
+                    if (targetRevision is not { } revision
+                        || control.AdapterOverlayOperationForTesting?.SnapshotRevision != revision)
+                    {
+                        return;
+                    }
+
+                    stages.Add(stage);
+                    if (stage == "attribution"
+                        && Interlocked.CompareExchange(ref submissionObservationCompleted, 1, 0) == 0)
+                    {
+                        submissionObservation.TrySetResult(new SubmissionObservation(
+                            Array.AsReadOnly(stages.ToArray())));
+                    }
+                };
+                OverlayDrawOperation.CanvasMatrixForTesting = (matrix, _) => matrices.Add(matrix);
+                OverlayDrawOperation.BeforeDrawForTesting = (stage, path, paint) =>
+                {
+                    var draw = (stage, paint.Color, path.Bounds);
+                    draws.Add(draw);
+                    if (stage == "MarkerFill"
+                        && paint.Color == new SKColor(255, 0, 0, 255)
+                        && path.Bounds == new SKRect(30, 30, 50, 50)
+                        && Interlocked.CompareExchange(ref renderObservationCompleted, 1, 0) == 0)
+                    {
+                        renderObservation.TrySetResult(new OverlayRenderObservation(
+                            Array.AsReadOnly(matrices.ToArray()),
+                            Array.AsReadOnly(drawMatrices.ToArray()),
+                            Array.AsReadOnly(draws.ToArray())));
+                    }
+                };
+                OverlayDrawOperation.DrawCanvasMatrixForTesting = drawMatrices.Add;
+
+                targetRevision = model.ReplaceOverlays([
                     new MapMarker("extreme", new LngLat(1e100, 0), Red, 20),
                     new MapMarker("normal", default, Red, 20),
                 ]);
-                await model.StartAsync();
-                await Eventually(() => control.AdapterOverlayOperationForTesting is not null);
+                Assert.Equal(model.Snapshot.Revision, targetRevision.Value);
+                await Eventually(() => control.AdapterOverlayOperationForTesting?.SnapshotRevision == targetRevision);
+                Assert.Same(retainedMap, control.AdapterDrawOperationForTesting);
                 Assert.Equal("normal", model.Snapshot.HitTest(new ScreenPoint(40, 40))?.Id);
-                Assert.True(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(true, 1, 0, long.MaxValue),
-                    EmptyAdapterOperation(),
-                    model.Snapshot.Attribution));
-                MapControl.AttributionRenderStageObserverForTesting = stages.Add;
-                OverlayDrawOperation.RenderStageObserverForTesting = stage => stages.Add(stage + "-render");
-                OverlayDrawOperation.CanvasMatrixForTesting = (matrix, _) => matrices.Add(matrix);
-                OverlayDrawOperation.BeforeDrawForTesting = (stage, path, paint) =>
-                    draws.Add((stage, paint.Color, path.Bounds));
-                OverlayDrawOperation.DrawCanvasMatrixForTesting = drawMatrices.Add;
-                var renderPass = control.RenderPassCountForTesting;
-                control.InvalidateVisual();
-                await Eventually(() => control.RenderPassCountForTesting > renderPass);
                 using var frame = Capture(window);
+                var rendered = await renderObservation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var submitted = await submissionObservation.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-                AssertOrdered(stages, "map-labels", "overlay", "attribution");
-                Assert.NotEmpty(matrices);
-                Assert.Contains(draws, draw => draw.Stage == "MarkerFill"
+                AssertOrdered(submitted.Stages, "map-labels", "overlay", "attribution");
+                Assert.NotEmpty(rendered.Matrices);
+                Assert.Contains(rendered.Draws, draw => draw.Stage == "MarkerFill"
                     && draw.Color == new SKColor(255, 0, 0, 255)
                     && draw.Bounds == new SKRect(30, 30, 50, 50));
-                Assert.All(matrices, matrix =>
+                Assert.All(rendered.Matrices, matrix =>
                 {
                     Assert.Equal(2, matrix.ScaleX, precision: 5);
                     Assert.Equal(2, matrix.ScaleY, precision: 5);
                 });
-                Assert.NotEmpty(drawMatrices);
-                Assert.All(drawMatrices, matrix =>
+                Assert.NotEmpty(rendered.DrawMatrices);
+                Assert.All(rendered.DrawMatrices, matrix =>
                 {
                     Assert.Equal(2, matrix.ScaleX, precision: 5);
                     Assert.Equal(2, matrix.ScaleY, precision: 5);
@@ -232,7 +272,6 @@ public sealed class AvaloniaOverlayPresentationTests
                 OverlayDrawOperation.CanvasMatrixForTesting = previousMatrix;
                 OverlayDrawOperation.BeforeDrawForTesting = previousDraw;
                 OverlayDrawOperation.DrawCanvasMatrixForTesting = previousDrawMatrix;
-                OverlayDrawOperation.RenderStageObserverForTesting = previousOverlayRender;
                 window.Close();
                 await control.DisposeAsync();
             }
@@ -289,6 +328,13 @@ public sealed class AvaloniaOverlayPresentationTests
             position = next;
         }
     }
+
+    private sealed record OverlayRenderObservation(
+        IReadOnlyList<SKMatrix> Matrices,
+        IReadOnlyList<SKMatrix> DrawMatrices,
+        IReadOnlyList<(string Stage, SKColor Color, SKRect Bounds)> Draws);
+
+    private sealed record SubmissionObservation(IReadOnlyList<string> Stages);
 
     private static void Layout(Window window, double width, double height)
     {

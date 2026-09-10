@@ -1,20 +1,13 @@
-using Mosaica.Core;
-using Mosaica.Core.Sources;
-using Mosaica.Rendering;
-using Mosaica.Style;
+using Mosaica.Control;
 using Mosaica.UI.Avalonia;
+using Avalonia.Controls;
 
 namespace Mosaica.Demo.Avalonia;
 
 /// <summary>Small internal seam that makes the UI commit ownership explicit.</summary>
 internal interface ISampleMapCommitTarget : IAsyncDisposable
 {
-    void SetAttribution(SampleAttributionSnapshot attribution);
-    void SetCenter(LngLat center);
-    void SetZoom(double zoom);
-    void SetSource(IMvtTileSource? source);
-    void SetRuntimeBinding(StyleRuntimeBinding? binding);
-    void SetTileVisibilityDiagnosticsEnabled(bool enabled);
+    Task CommitAsync(SampleCanonicalCommit commit);
 }
 
 /// <summary>
@@ -26,38 +19,232 @@ internal interface ISampleComposedResources : IAsyncDisposable
 {
     SampleDiagnosticSink DiagnosticSink { get; }
     SampleAttributionSnapshot Attribution { get; }
-    void Commit(ISampleMapCommitTarget target, SampleOptions options);
+    Task CommitAsync(ISampleMapCommitTarget target, SampleOptions options);
+}
+
+internal sealed record SampleCanonicalCommit(
+    MapContent Content,
+    MapCamera Camera,
+    IReadOnlyList<MapOverlay> Overlays);
+
+internal enum MapControlCommitStage
+{
+    AfterSetContent,
+    AfterReplaceOverlays,
+    StartWaiting,
+    StartSucceededBeforePublication,
 }
 
 /// <summary>Production adapter for the caller-owned Avalonia control.</summary>
 internal sealed class MapControlCommitTarget : ISampleMapCommitTarget
 {
+    private static readonly AsyncLocal<Func<MapControlCommitStage, Task>?> CommitHook = new();
+    private readonly object _gate = new();
     private readonly MapControl _mapControl;
-    private readonly Action<SampleAttributionSnapshot> _setAttribution;
+    private MapModel? _model;
+    private MapModel? _pendingModel;
+    private Task? _disposeTask;
+    private bool _disposing;
+    private int _adapterCreationCount;
 
-    internal MapControlCommitTarget(
-        MapControl mapControl,
-        Action<SampleAttributionSnapshot> setAttribution)
+    internal MapControlCommitTarget(MapControl mapControl)
     {
         _mapControl = mapControl ?? throw new ArgumentNullException(nameof(mapControl));
-        _setAttribution = setAttribution ?? throw new ArgumentNullException(nameof(setAttribution));
     }
 
-    public void SetAttribution(SampleAttributionSnapshot attribution) => _setAttribution(attribution);
+    public MapSnapshot? Snapshot => Volatile.Read(ref _model)?.Snapshot;
+    internal bool HasSnapshotForTesting => Volatile.Read(ref _model) is not null;
+    internal bool SnapshotIsRunningForTesting => Volatile.Read(ref _model)?.Snapshot.IsRunning ?? false;
+    internal ulong? SnapshotRevisionForTesting => Volatile.Read(ref _model)?.Snapshot.Revision;
+    internal double? SnapshotViewportWidthForTesting => Volatile.Read(ref _model)?.Snapshot.Viewport.Width;
+    internal double? SnapshotViewportHeightForTesting => Volatile.Read(ref _model)?.Snapshot.Viewport.Height;
+    internal double? SnapshotDeviceScaleForTesting => Volatile.Read(ref _model)?.Snapshot.Viewport.DeviceScale;
+    internal int OverlayCountForTesting => Volatile.Read(ref _model)?.Snapshot.Overlays.Count ?? 0;
+    internal IReadOnlyList<string> OverlayKindsForTesting =>
+        Volatile.Read(ref _model)?.Snapshot.Overlays.Select(static overlay => overlay switch
+        {
+            MapMarker => nameof(MapMarker),
+            MapPolyline => nameof(MapPolyline),
+            MapPolygon => nameof(MapPolygon),
+            _ => nameof(MapOverlay),
+        }).ToArray()
+        ?? Array.Empty<string>();
+    internal IReadOnlyList<string> OverlayOrderForTesting =>
+        Volatile.Read(ref _model)?.Snapshot.Overlays.Select(static overlay => $"{overlay.Id}:{overlay.ZIndex}").ToArray()
+        ?? Array.Empty<string>();
+    internal string? HitTestIdForTesting(double x, double y, double tolerance) =>
+        Volatile.Read(ref _model)?.Snapshot.HitTest(new Mosaica.Rendering.ScreenPoint(x, y), tolerance)?.Id;
+    internal void SetCameraForTesting(Mosaica.Core.LngLat center, double zoom)
+    {
+        var model = Volatile.Read(ref _model)
+            ?? throw new InvalidOperationException("The map model is not published.");
+        model.SetCamera(new MapCamera(center, zoom));
+    }
+    internal void SetPolygonFrontForTesting(bool polygonFront)
+    {
+        var model = Volatile.Read(ref _model)
+            ?? throw new InvalidOperationException("The map model is not published.");
+        var overlays = model.Snapshot.Overlays;
+        var polygon = overlays.OfType<MapPolygon>().Single();
+        var replacement = new MapPolygon(
+            polygon.Id,
+            polygon.Exterior,
+            polygon.Holes,
+            polygon.FillColor,
+            polygon.FillOpacity,
+            polygon.OutlineColor,
+            polygon.OutlineWidth,
+            polygon.OutlineOpacity,
+            polygon.OutlineJoin,
+            polygon.IsVisible,
+            polygonFront ? 40 : 10);
+        var others = overlays.Where(static overlay => overlay is not MapPolygon).ToArray();
+        model.ReplaceOverlays(polygonFront
+            ? [.. others, replacement]
+            : [replacement, .. others]);
+    }
+    internal bool OverlaySnapshotRejectsMutationForTesting()
+    {
+        var overlays = Volatile.Read(ref _model)?.Snapshot.Overlays;
+        if (overlays is null || overlays.Count == 0) return false;
+        try
+        {
+            ((IList<MapOverlay>)overlays)[0] = overlays[0];
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return true;
+        }
+    }
+    public event EventHandler<MapSnapshotChangedEventArgs>? SnapshotChanged;
+    internal int AdapterCreationCountForTesting => Volatile.Read(ref _adapterCreationCount);
+    internal static Func<MapControlCommitStage, Task>? CommitHookForTesting
+    {
+        get => CommitHook.Value;
+        set => CommitHook.Value = value;
+    }
 
-    public void SetCenter(LngLat center) => _mapControl.Center = center;
+    public async Task CommitAsync(SampleCanonicalCommit commit)
+    {
+        ArgumentNullException.ThrowIfNull(commit);
+        lock (_gate)
+        {
+            if (_disposing) throw new ObjectDisposedException(nameof(MapControlCommitTarget));
+            if (_model is not null || _pendingModel is not null)
+                throw new InvalidOperationException("The map content is already committed.");
+        }
+        var width = _mapControl.Bounds.Width;
+        var height = _mapControl.Bounds.Height;
+        if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
+            throw new InvalidOperationException("MapControl must have a positive arranged viewport before commit.");
+        var scale = TopLevel.GetTopLevel(_mapControl)?.RenderScaling ?? 1d;
+        var adapter = _mapControl.CreatePresentationAdapter();
+        Interlocked.Increment(ref _adapterCreationCount);
+        var model = new MapModel(adapter, commit.Camera, new MapViewport(width, height, scale));
+        model.SnapshotChanged += OnSnapshotChanged;
+        var rejected = false;
+        lock (_gate)
+        {
+            if (_disposing)
+            {
+                rejected = true;
+            }
+            else
+            {
+                _pendingModel = model;
+            }
+        }
+        if (rejected)
+        {
+            model.SnapshotChanged -= OnSnapshotChanged;
+            await model.DisposeAsync().ConfigureAwait(true);
+            throw new ObjectDisposedException(nameof(MapControlCommitTarget));
+        }
+        try
+        {
+            try
+            {
+                model.SetContent(commit.Content);
+            }
+            catch (InvalidOperationException exception)
+            {
+                var requirements = commit.Content.Sources
+                    .Select(static binding => new AttributionRequirement(binding.ResourceKey, true))
+                    .Concat([new AttributionRequirement(commit.Content.Style.ResourceKey, true)])
+                    .Concat(commit.Content.Assets.Select(static binding => new AttributionRequirement(binding.ResourceKey, true)))
+                    .ToArray();
+                var contributions = commit.Content.Sources.SelectMany(static binding => binding.Inputs)
+                    .Concat(commit.Content.Style.Inputs)
+                    .Concat(commit.Content.Assets.SelectMany(static binding => binding.Inputs))
+                    .ToArray();
+                var resolution = AttributionAggregator.Resolve(requirements, contributions, commit.Content.AttributionPolicy);
+                var details = string.Join("; ", resolution.Issues.Select(static issue =>
+                    $"{issue.Kind}:{issue.Key.Kind}:{issue.Key.ResourceId}:{issue.Message}"));
+                throw new InvalidOperationException(details.Length == 0 ? exception.Message : details, exception);
+            }
+            await InvokeCommitHookAsync(MapControlCommitStage.AfterSetContent).ConfigureAwait(true);
+            model.ReplaceOverlays(commit.Overlays);
+            await InvokeCommitHookAsync(MapControlCommitStage.AfterReplaceOverlays).ConfigureAwait(true);
+            var start = model.StartAsync();
+            await InvokeCommitHookAsync(MapControlCommitStage.StartWaiting).ConfigureAwait(true);
+            await start.ConfigureAwait(true);
+            await InvokeCommitHookAsync(MapControlCommitStage.StartSucceededBeforePublication).ConfigureAwait(true);
+            lock (_gate)
+            {
+                if (_disposing) throw new ObjectDisposedException(nameof(MapControlCommitTarget));
+                _model = model;
+                _pendingModel = null;
+            }
+        }
+        catch
+        {
+            var disposeHere = false;
+            lock (_gate)
+            {
+                if (ReferenceEquals(_pendingModel, model))
+                {
+                    _pendingModel = null;
+                    disposeHere = true;
+                }
+            }
+            if (disposeHere)
+            {
+                model.SnapshotChanged -= OnSnapshotChanged;
+                await model.DisposeAsync().ConfigureAwait(true);
+            }
+            throw;
+        }
+    }
 
-    public void SetZoom(double zoom) => _mapControl.Zoom = zoom;
+    private void OnSnapshotChanged(object? sender, MapSnapshotChangedEventArgs e) => SnapshotChanged?.Invoke(this, e);
 
-    public void SetSource(IMvtTileSource? source) => _mapControl.Source = source;
+    private static Task InvokeCommitHookAsync(MapControlCommitStage stage) =>
+        CommitHook.Value?.Invoke(stage) ?? Task.CompletedTask;
 
-    public void SetRuntimeBinding(StyleRuntimeBinding? binding) =>
-        _mapControl.StyleRuntimeBinding = binding;
+    public ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            if (_disposeTask is { } existing) return new ValueTask(existing);
+            _disposing = true;
+            var model = _model ?? _pendingModel;
+            _model = null;
+            _pendingModel = null;
+            _disposeTask = DisposeCoreAsync(model);
+            return new ValueTask(_disposeTask);
+        }
+    }
 
-    public void SetTileVisibilityDiagnosticsEnabled(bool enabled) =>
-        _mapControl.IsTileVisibilityDiagnosticsEnabled = enabled;
-
-    public ValueTask DisposeAsync() => _mapControl.DisposeAsync();
+    private async Task DisposeCoreAsync(MapModel? model)
+    {
+        if (model is not null)
+        {
+            model.SnapshotChanged -= OnSnapshotChanged;
+            await model.DisposeAsync().ConfigureAwait(true);
+        }
+        await _mapControl.DisposeAsync().ConfigureAwait(true);
+    }
 }
 
 /// <summary>
@@ -188,4 +375,5 @@ internal sealed class SampleCompositionOwner : IAsyncDisposable
             _firstFault ??= first;
         }
     }
+
 }

@@ -195,8 +195,7 @@ internal sealed class SampleCompositionCoordinator : IAsyncDisposable
             configureResources(composed);
             await owner.CommitAsync(() =>
             {
-                composed.Commit(_target, options);
-                return Task.CompletedTask;
+                return composed.CommitAsync(_target, options);
             }).ConfigureAwait(true);
 
             if (IsStale(generation, cancellationToken))

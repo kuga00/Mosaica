@@ -572,6 +572,8 @@ public sealed partial class MapControl
     private AcceptedFrameLifetime? _adapterFrameOwner;
     private OverlayDrawOperation? _adapterOverlayOperation;
     private AdapterFrameIdentity? _adapterFrameIdentity;
+    private Action<FrameDrawOperation>? _transferPresentationInjectionForTesting;
+    private Action<Exception>? _transferFailureObserverForTesting;
 
     internal MapPresentationMode PresentationModeForTesting => _presentationMode;
     /// <summary>
@@ -584,6 +586,27 @@ public sealed partial class MapControl
     internal AcceptedFrameLifetime? AdapterFrameLifetimeForTesting => _adapterFrameOwner;
     internal OverlayDrawOperation? AdapterOverlayOperationForTesting => _adapterOverlayOperation;
     internal AdapterFrameIdentity? AdapterFrameIdentityForTesting => _adapterFrameIdentity;
+    /// <summary>
+    /// Instance-local failure injection immediately inside this control's
+    /// candidate presentation transfer.  The production path leaves this null
+    /// and therefore does not allocate a transfer wrapper.
+    /// </summary>
+    internal Action<FrameDrawOperation>? TransferPresentationInjectionForTesting
+    {
+        get => _transferPresentationInjectionForTesting;
+        set => _transferPresentationInjectionForTesting = value;
+    }
+
+    /// <summary>
+    /// Instance-local observation of recoverable candidate transfer failures.
+    /// The callback is invoked after candidate cleanup and outside the adapter
+    /// gate; non-fatal callback exceptions are retained as secondary faults.
+    /// </summary>
+    internal Action<Exception>? TransferFailureObserverForTesting
+    {
+        get => _transferFailureObserverForTesting;
+        set => _transferFailureObserverForTesting = value;
+    }
     internal AvaloniaMapPresentationAdapter CreatePresentationAdapterForTesting()
         => CreatePresentationAdapterCore();
 
@@ -666,6 +689,8 @@ public sealed partial class MapControl
         AcceptedFrameLifetime? lifetime = null;
         FrameDrawOperation? owner = null;
         var committed = false;
+        var transferAttempted = false;
+        var transferSucceeded = false;
         try
         {
             lifetime = new AcceptedFrameLifetime(candidate.Frame);
@@ -694,7 +719,9 @@ public sealed partial class MapControl
                 presentationReference.Dispose();
                 throw;
             }
-            TransferPresentation(presentation, CustomSinkForTesting ?? context.Custom);
+            transferAttempted = true;
+            TransferCandidatePresentation(presentation, CustomSinkForTesting ?? context.Custom);
+            transferSucceeded = true;
 
             var previous = _adapterDrawOperation;
             var previousLifetime = _adapterFrameOwner;
@@ -738,6 +765,10 @@ public sealed partial class MapControl
             {
                 try { owner?.Dispose(); }
                 catch { lifetime?.ReleaseOwnerReference(); }
+            }
+            if (transferAttempted && !transferSucceeded && !processFatal)
+            {
+                InvokeTransferFailureObserverNoThrow(exception);
             }
             if (!processFatal) return true;
             throw;
@@ -929,6 +960,24 @@ public sealed partial class MapControl
         Action<FrameDrawOperation> sink) =>
         FrameDrawOwnership.Transfer(operation, sink, operation.Dispose);
 
+    private void TransferCandidatePresentation(
+        FrameDrawOperation operation,
+        Action<FrameDrawOperation> sink)
+    {
+        var injection = TransferPresentationInjectionForTesting;
+        if (injection is null)
+        {
+            TransferPresentation(operation, sink);
+            return;
+        }
+
+        TransferPresentation(operation, transferredOperation =>
+        {
+            injection(transferredOperation);
+            sink(transferredOperation);
+        });
+    }
+
     private static void ReleaseAcceptedFrame(
         FrameDrawOperation? ownerOperation,
         AcceptedFrameLifetime? ownerLifetime)
@@ -951,6 +1000,20 @@ public sealed partial class MapControl
         catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
         {
             _presentationAdapter?.RecordRenderStageFault(exception);
+        }
+    }
+
+    private void InvokeTransferFailureObserverNoThrow(Exception exception)
+    {
+        try
+        {
+            TransferFailureObserverForTesting?.Invoke(exception);
+        }
+        catch (Exception callbackException) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(callbackException))
+        {
+            // The transfer exception has already been recorded.  A diagnostic
+            // callback cannot replace it or escape the render callback.
+            _presentationAdapter?.RecordRenderStageFault(callbackException);
         }
     }
 
@@ -1024,6 +1087,8 @@ public sealed partial class MapControl
 
     private void NotifyPresentationControlDisposed()
     {
+        _transferPresentationInjectionForTesting = null;
+        _transferFailureObserverForTesting = null;
         _presentationMode = MapPresentationMode.Disposed;
         if (_presentationAdapter is { } adapter)
         {

@@ -22,7 +22,6 @@ public sealed class LabelPathDiagnosticTests
         Assert.Equal(
             new[]
             {
-                "Mosaica.Demo.Avalonia",
                 "Mosaica.Hosting.Skia",
                 "Mosaica.Hosting.Skia.Tests",
                 "Mosaica.Rendering.Skia",

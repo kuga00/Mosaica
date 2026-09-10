@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text;
 using Mosaica.Demo.Avalonia;
 
 namespace Mosaica.Demo.Avalonia.Tests;
@@ -36,137 +35,18 @@ public sealed class SampleOptionsTests
         Assert.False(SampleOptions.TryParse(relative, out _, out _));
     }
 
-    [Fact]
-    public void LabelTracePathIsOptionalAndMustBeAbsoluteInExistingDirectory()
+    [Theory]
+    [InlineData("--label-trace")]
+    [InlineData("--label-trace-layer")]
+    public void RemovedLabelTraceOptionsAreRejectedAsUnknown(string name)
     {
         using var files = FixtureFiles.Create();
-        var tracePath = Path.Combine(files.DirectoryPath, "labels.jsonl");
-        var args = files.Args("source", "0", "0", "0")
-            .Concat(["--label-trace", tracePath])
-            .ToArray();
-
-        Assert.True(SampleOptions.TryParse(args, out var options, out var error), error);
-        Assert.Equal(Path.GetFullPath(tracePath), options!.LabelTracePath);
-        Assert.False(SampleOptions.TryParse(
-            files.Args("source", "0", "0", "0")
-                .Concat(["--label-trace", "relative.jsonl"])
-                .ToArray(),
-            out _, out _));
-    }
-
-    [Fact]
-    public void LabelTraceLayersAreRepeatableExactAndSnapshotInInputOrder()
-    {
-        using var files = FixtureFiles.Create();
-        var tracePath = Path.Combine(files.DirectoryPath, "labels.jsonl");
         var args = files.Args("source", "0", "0", "14")
-            .Concat([
-                "--label-trace", tracePath,
-                "--label-trace-layer", "poi_transit",
-                "--label-trace-layer", "POI_TRANSIT",
-                "--label-trace-layer", "poi_transit-ja",
-            ])
+            .Concat([name, "value"])
             .ToArray();
 
-        Assert.True(SampleOptions.TryParse(args, out var options, out var error), error);
-        Assert.NotNull(options?.LabelTraceLayerIds);
-        Assert.Equal(
-            new[] { "poi_transit", "POI_TRANSIT", "poi_transit-ja" },
-            options!.LabelTraceLayerIds!);
-
-        // Parsing owns its immutable snapshot; changing the caller's argv
-        // array cannot change the selected layer ids.
-        args[^1] = "mutated-after-parse";
-        Assert.Equal("poi_transit-ja", options.LabelTraceLayerIds![2]);
-    }
-
-    [Fact]
-    public void LabelTraceLayerValidationRejectsMissingTraceWhitespaceOversizeAndDuplicates()
-    {
-        using var files = FixtureFiles.Create();
-        var tracePath = Path.Combine(files.DirectoryPath, "labels.jsonl");
-        var common = files.Args("source", "0", "0", "14");
-
-        Assert.False(SampleOptions.TryParse(
-            common.Concat(["--label-trace-layer", "poi_transit"]).ToArray(),
-            out _, out _));
-        Assert.False(SampleOptions.TryParse(
-            common.Concat(["--label-trace", tracePath, "--label-trace-layer", " poi_transit"]).ToArray(),
-            out _, out _));
-        Assert.False(SampleOptions.TryParse(
-            common.Concat(["--label-trace", tracePath, "--label-trace-layer", "poi_transit "]).ToArray(),
-            out _, out _));
-        Assert.False(SampleOptions.TryParse(
-            common.Concat(["--label-trace", tracePath, "--label-trace-layer", new string('a', 257)]).ToArray(),
-            out _, out _));
-        Assert.False(SampleOptions.TryParse(
-            common.Concat([
-                "--label-trace", tracePath,
-                "--label-trace-layer", "poi_transit",
-                "--label-trace-layer", "poi_transit",
-            ]).ToArray(),
-            out _, out _));
-
-        var tooMany = common.Concat(["--label-trace", tracePath])
-            .Concat(Enumerable.Range(0, 33).SelectMany(index =>
-                new[] { "--label-trace-layer", $"layer-{index}" }))
-            .ToArray();
-        Assert.False(SampleOptions.TryParse(tooMany, out _, out _));
-
-        var tooManyUtf8Bytes = new string('é', 128) + "a";
-        Assert.True(tooManyUtf8Bytes.Length < 256);
-        Assert.Equal(257, Encoding.UTF8.GetByteCount(tooManyUtf8Bytes));
-        Assert.False(SampleOptions.TryParse(
-            common.Concat([
-                "--label-trace", tracePath,
-                "--label-trace-layer", tooManyUtf8Bytes,
-            ]).ToArray(),
-            out _, out _));
-    }
-
-    [Fact]
-    public void LabelTraceLayerAcceptsExactUtf8ByteLimit()
-    {
-        using var files = FixtureFiles.Create();
-        var tracePath = Path.Combine(files.DirectoryPath, "labels.jsonl");
-        var exact = new string('é', 128);
-        Assert.Equal(256, Encoding.UTF8.GetByteCount(exact));
-
-        Assert.True(SampleOptions.TryParse(
-            files.Args("source", "0", "0", "14")
-                .Concat(["--label-trace", tracePath, "--label-trace-layer", exact])
-                .ToArray(),
-            out var options,
-            out var error), error);
-        Assert.Equal(exact, Assert.Single(options!.LabelTraceLayerIds!));
-    }
-
-    [Fact]
-    public void LabelTraceLayerAcceptsExactCountLimit()
-    {
-        using var files = FixtureFiles.Create();
-        var tracePath = Path.Combine(files.DirectoryPath, "labels.jsonl");
-        var layerIds = Enumerable.Range(0, 32)
-            .Select(index => $"layer-{index}")
-            .ToArray();
-        var args = files.Args("source", "0", "0", "14")
-            .Concat(["--label-trace", tracePath])
-            .Concat(layerIds.SelectMany(layer => new[] { "--label-trace-layer", layer }))
-            .ToArray();
-
-        Assert.True(SampleOptions.TryParse(args, out var options, out var error), error);
-        Assert.Equal(layerIds, options!.LabelTraceLayerIds);
-    }
-
-    [Fact]
-    public void NoLabelTraceLayersPreservesAllLabelCompatibility()
-    {
-        using var files = FixtureFiles.Create();
-        Assert.True(SampleOptions.TryParse(
-            files.Args("source", "0", "0", "14"),
-            out var options,
-            out var error), error);
-        Assert.Null(options!.LabelTraceLayerIds);
+        Assert.False(SampleOptions.TryParse(args, out _, out var error));
+        Assert.Equal($"Unknown or positional argument '{name}'.", error);
     }
 
     [Theory]

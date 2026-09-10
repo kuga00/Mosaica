@@ -2,11 +2,13 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Media.Imaging;
+using Avalonia.Skia;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
 using Mosaica.Demo.Avalonia;
 using Mosaica.Style;
 using Mosaica.Rendering;
+using Mosaica.UI.Avalonia;
 using SkiaSharp;
 
 [assembly: AvaloniaTestApplication(typeof(Mosaica.Demo.Avalonia.Tests.SampleLifecycleTests.TestApplication))]
@@ -16,6 +18,11 @@ namespace Mosaica.Demo.Avalonia.Tests;
 
 public sealed class SampleLifecycleTests
 {
+    // The rendering seam is intentionally static on the production operation.
+    // Keep only the visual capture fixture serialized; the assembly remains
+    // normally parallelizable for all other tests.
+    private static readonly SemaphoreSlim VisualHookGate = new(1, 1);
+
     [Fact]
     public Task HeadlessWindowAttachesTheSampleMapControl() => RunOnUiThread(async () =>
     {
@@ -63,8 +70,14 @@ public sealed class SampleLifecycleTests
             Assert.NotNull(startup);
             await startup!.WaitAsync(TimeSpan.FromSeconds(2));
 
+            for (var attempt = 0;
+                 attempt < 100 && (window.SnapshotZoomForTesting != 16 || window.MapForTesting.Zoom != 16);
+                 attempt++)
+            {
+                await Task.Delay(10);
+            }
+            Assert.Equal(16, window.SnapshotZoomForTesting);
             Assert.Equal(16, window.MapForTesting.Zoom);
-            Assert.Equal(16, ReadViewportZoom(window.MapForTesting));
             Assert.Equal(16, resources.LastCommittedZoomForTesting);
 
             for (var attempt = 0; attempt < 100 && source.FetchCountForTesting == 0; attempt++)
@@ -76,7 +89,6 @@ public sealed class SampleLifecycleTests
             Assert.All(source.FetchesForTesting, tile => Assert.Equal(14, tile.Z));
             Assert.DoesNotContain(source.FetchesForTesting, static tile => tile.Z > 14);
             Assert.Equal(16, window.MapForTesting.Zoom);
-            Assert.Equal(16, ReadViewportZoom(window.MapForTesting));
 
             DrainPendingPosts(pendingPosts);
             Assert.Contains("z=16.00", window.StatusTextForTesting, StringComparison.Ordinal);
@@ -205,7 +217,10 @@ public sealed class SampleLifecycleTests
         Assert.True(owner.CommitStarted);
 
         // Repeated disposal is a no-op and cannot run a second cleanup pass.
-        await owner.DisposeAsync();
+        var firstDispose = owner.DisposeAsync().AsTask();
+        var secondDispose = owner.DisposeAsync().AsTask();
+        Assert.Same(firstDispose, secondDispose);
+        await firstDispose;
         Assert.Equal(1, target.DisposeCount);
         Assert.Equal(1, resources.DisposeCount);
     }
@@ -294,21 +309,354 @@ public sealed class SampleLifecycleTests
     }
 
     [Fact]
-    public Task CommitValidatesAllInputsBeforeChangingTheMap() => RunOnUiThread(async () =>
+    public void CanonicalCommitBoundaryExposesOnlyOneAtomicOperation()
     {
-        var options = new SampleOptions("style", "tiles", "source", 1, 0, double.NaN);
+        var operation = Assert.Single(typeof(ISampleMapCommitTarget).GetMethods());
+        Assert.Equal(nameof(ISampleMapCommitTarget.CommitAsync), operation.Name);
+        Assert.Equal(typeof(Task), operation.ReturnType);
+        Assert.Equal(typeof(SampleCanonicalCommit), Assert.Single(operation.GetParameters()).ParameterType);
+
+        var production = File.ReadAllText(LocateRepositoryFile(
+            "samples/Mosaica.Demo.Avalonia/SampleCompositionOwner.cs"));
+        var window = File.ReadAllText(LocateRepositoryFile(
+            "samples/Mosaica.Demo.Avalonia/MainWindow.axaml.cs"));
+        var clickRouter = File.ReadAllText(LocateRepositoryFile(
+            "samples/Mosaica.Demo.Avalonia/SampleMapClickRouter.cs"));
+        Assert.DoesNotContain("_mapControl.Source =", production, StringComparison.Ordinal);
+        Assert.DoesNotContain("_mapControl.StyleRuntimeBinding =", production, StringComparison.Ordinal);
+        Assert.DoesNotContain("SetRuntimeBinding", production, StringComparison.Ordinal);
+        Assert.Contains("SnapshotZoomForTesting => _commitTarget?.Snapshot?.Camera.Zoom", window, StringComparison.Ordinal);
+        Assert.Contains("var isClick = e.Handled && _maximumDistanceSquared", clickRouter, StringComparison.Ordinal);
+        Assert.Contains("if (!_releaseRouting && ReferenceEquals(_pointer, e.Pointer)) Clear();", clickRouter, StringComparison.Ordinal);
+        Assert.Contains("_disposed = true;\n        Clear();", clickRouter, StringComparison.Ordinal);
+        Assert.Contains("OnSnapshotChanged(object? sender, MapSnapshotChangedEventArgs e) => PostStatusUpdate();", window, StringComparison.Ordinal);
+        Assert.True(
+            production.IndexOf("await model.StartAsync()", StringComparison.Ordinal)
+            < production.IndexOf("_model = model;", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void M8_WheelAcceptanceRequiresSnapshotAndAnchorOracle()
+    {
+        var source = File.ReadAllText(LocateRepositoryFile(
+            "tests/Mosaica.Demo.Avalonia.Tests/SampleLifecycleTests.cs"));
+        var start = source.IndexOf(
+            "\n    public Task MainWindowTreeSupportsDragWheelRenderAndCollectorPostCoalescing",
+            StringComparison.Ordinal);
+        Assert.True(start >= 0, "the wheel acceptance test must remain present");
+        var end = source.IndexOf("\n    [Fact]", start + 1, StringComparison.Ordinal);
+        Assert.True(end > start, "the wheel acceptance test must have a bounded body");
+        var method = source[start..end];
+
+        Assert.Contains("SnapshotZoomForTesting", method, StringComparison.Ordinal);
+        Assert.Contains("SnapshotCenterForTesting", method, StringComparison.Ordinal);
+        Assert.Contains("new ScreenProjector", method, StringComparison.Ordinal);
+        Assert.Contains(".Unproject", method, StringComparison.Ordinal);
+        Assert.Contains("Assert.InRange(Math.Abs(afterWorld.X - beforeWorld.X)", method, StringComparison.Ordinal);
+        Assert.Contains("Assert.InRange(Math.Abs(afterWorld.Y - beforeWorld.Y)", method, StringComparison.Ordinal);
+        Assert.Contains("0.25", method, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void M13d_DemoTestAssemblyRemainsNormallyParallelizable()
+    {
+        var projectPath = LocateRepositoryFile(
+            "tests/Mosaica.Demo.Avalonia.Tests/Mosaica.Demo.Avalonia.Tests.csproj");
+        var projectDirectory = Path.GetDirectoryName(projectPath)!;
+        var sources = Directory.EnumerateFiles(projectDirectory, "*.cs", SearchOption.TopDirectoryOnly)
+            .Append(projectPath)
+            .Select(File.ReadAllText)
+            .ToArray();
+        var text = string.Join("\n", sources);
+        var forbidden = new[]
+        {
+            string.Concat("Disable", "TestParallelization"),
+            string.Concat("Disable", "Parallelization = true"),
+            string.Concat("ParallelizeTestCollections", " = false"),
+            string.Concat("MaxParallelThreads", " = 0"),
+        };
+
+        foreach (var token in forbidden)
+        {
+            Assert.DoesNotContain(token, text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void M10_OverlayMissingFeatureReturnsBeforeLease()
+    {
+        var source = File.ReadAllText(LocateRepositoryFile(
+            "src/Mosaica.UI.Avalonia/OverlayDrawOperation.cs"));
+        Assert.Contains("if (feature is null) return;", source, StringComparison.Ordinal);
+        Assert.Contains("using var lease = feature.Lease();", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void M15a_OverlayFeatureLookupUsesTestHookOnlyWhenProvided()
+    {
+        var source = File.ReadAllText(LocateRepositoryFile(
+            "src/Mosaica.UI.Avalonia/OverlayDrawOperation.cs"));
+        Assert.Contains(
+            "var feature = featureLookup is null\n                ? context.TryGetFeature<ISkiaSharpApiLeaseFeature>()\n                : featureLookup(context);",
+            source,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void M15b_InjectedSurfaceOracleChecksDimensionsMatricesAndReadbackLifetime()
+    {
+        var source = File.ReadAllText(LocateRepositoryFile(
+            "tests/Mosaica.Demo.Avalonia.Tests/SampleLifecycleTests.cs"));
+        var start = source.IndexOf("\n        internal void AssertFidelity()", StringComparison.Ordinal);
+        Assert.True(start >= 0, "the injected surface fidelity oracle must remain present");
+        var end = source.IndexOf("\n        }\n\n        private static", start + 1, StringComparison.Ordinal);
+        Assert.True(end > start, "the injected surface fidelity oracle must have a bounded body");
+        var method = source[start..end];
+        Assert.Contains("Assert.Equal(checked((int)(_logicalWidth * _deviceScale)), Bitmap.Width);", method, StringComparison.Ordinal);
+        Assert.Contains("Assert.NotEmpty(_feature.LeaseSnapshots);", method, StringComparison.Ordinal);
+        Assert.Contains("Assert.True(_overlayMatrices.Count > 0", method, StringComparison.Ordinal);
+        Assert.Contains("Assert.Equal(1, _feature.SurfaceDisposeCount);", method, StringComparison.Ordinal);
+        Assert.Contains("SnapshotAfterLeasesReleased", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void M15c_RetainedReplayOracleRequiresOldFrameAndStaleRejectionCheckpoints()
+    {
+        var source = File.ReadAllText(LocateRepositoryFile(
+            "tests/Mosaica.Demo.Avalonia.Tests/SampleLifecycleTests.cs"));
+        var start = source.IndexOf(
+            "\n    public Task A6_ProductionRefreshRetainsOldAcceptedFrameUntilNewFrameCompletes",
+            StringComparison.Ordinal);
+        Assert.True(start >= 0, "the retained replay acceptance must remain present");
+        var end = source.IndexOf("\n    [Fact]", start + 1, StringComparison.Ordinal);
+        Assert.True(end > start, "the retained replay acceptance must have a bounded body");
+        var method = source[start..end];
+        Assert.Contains("FrameColorSignature.Old", method, StringComparison.Ordinal);
+        Assert.Contains("RejectStaleAdapterFrameForTesting", method, StringComparison.Ordinal);
+        Assert.Contains("requestedRevision", method, StringComparison.Ordinal);
+        Assert.Contains("FrameColorSignature.New", method, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void M12b_CaptureLostAfterTunnelReleaseKeepsCandidateForBubble()
+    {
+        var source = File.ReadAllText(LocateRepositoryFile(
+            "samples/Mosaica.Demo.Avalonia/SampleMapClickRouter.cs"));
+        Assert.Contains(
+            "if (!_releaseRouting && ReferenceEquals(_pointer, e.Pointer)) Clear();",
+            source,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void M12c_DetachAndDisposeClearThePendingCandidate()
+    {
+        var source = File.ReadAllText(LocateRepositoryFile(
+            "samples/Mosaica.Demo.Avalonia/SampleMapClickRouter.cs"));
+        Assert.Contains("private void OnDetached(object? sender, VisualTreeAttachmentEventArgs e) => Clear();", source, StringComparison.Ordinal);
+        Assert.Contains("_disposed = true;\n        Clear();", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void M13abc_RetainedFrameAdmissionGuardsNullIncompleteAndStaleCandidates()
+    {
+        var source = File.ReadAllText(LocateRepositoryFile(
+            "src/Mosaica.UI.Avalonia/AvaloniaMapPresentationAdapter.cs"));
+        Assert.Contains("if (!candidate.IsComplete && candidate.Richness == 0) return false;", source, StringComparison.Ordinal);
+        Assert.Contains("if (current.IsComplete && !candidate.IsComplete", source, StringComparison.Ordinal);
+        Assert.Contains("candidate.Richness <= current.Richness", source, StringComparison.Ordinal);
+        Assert.Contains("if (candidate.SnapshotRevision < current.SnapshotRevision) return false;", source, StringComparison.Ordinal);
+        Assert.Contains("if (!CanAdmitAdapterFrame(identity, allowNewerIncomplete: true))", source, StringComparison.Ordinal);
+        Assert.Contains("_adapterDrawOperation = operation;", source, StringComparison.Ordinal);
+        Assert.Contains("ReleaseAcceptedFrame(previous, previousFrameOwner);", source, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public Task A3_ProductionCommitPublishesOnlyAfterEveryRealModelStage(
+        int blockedStageValue) => RunOnUiThread(async () =>
+    {
+        var blockedStage = (MapControlCommitStage)blockedStageValue;
         var map = new Mosaica.UI.Avalonia.MapControl();
-        var before = map.Center;
-        Assert.Throws<ArgumentException>(() =>
-            SampleMapResources.CommitCore(
-                new MapControlCommitTarget(map, static _ => { }),
-                options,
-                new SampleAttributionSnapshot([], []),
-                null,
-                null));
-        Assert.Equal(before, map.Center);
-        await map.DisposeAsync();
+        var host = new Window { Width = 320, Height = 240, Content = map };
+        var target = new MapControlCommitTarget(map);
+        var resources = new RecordingComposedResources();
+        var commit = SampleMapResources.CreateCanonicalCommitForTesting(
+            resources.Source!, resources.RuntimeBinding!,
+            new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, 4.5));
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        MapControlCommitTarget.CommitHookForTesting = stage =>
+        {
+            if (stage != blockedStage) return Task.CompletedTask;
+            reached.TrySetResult();
+            return release.Task;
+        };
+        try
+        {
+            host.Show();
+            Layout(host, 320, 240);
+            var operation = target.CommitAsync(commit);
+            await reached.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.False(target.HasSnapshotForTesting);
+            release.TrySetResult();
+            await operation.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(target.HasSnapshotForTesting);
+            Assert.True(target.SnapshotIsRunningForTesting);
+            Assert.NotNull(target.SnapshotRevisionForTesting);
+            Assert.Equal(3, target.OverlayCountForTesting);
+        }
+        finally
+        {
+            MapControlCommitTarget.CommitHookForTesting = null;
+            release.TrySetResult();
+            await target.DisposeAsync();
+            host.Close();
+        }
     });
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    public Task A3_ProductionCommitPreservesTheOriginalStageFaultAndNeverPublishes(
+        int failingStageValue) => RunOnUiThread(async () =>
+    {
+        var failingStage = (MapControlCommitStage)failingStageValue;
+        var map = new Mosaica.UI.Avalonia.MapControl();
+        var host = new Window { Width = 320, Height = 240, Content = map };
+        var target = new MapControlCommitTarget(map);
+        var resources = new RecordingComposedResources();
+        var commit = SampleMapResources.CreateCanonicalCommitForTesting(
+            resources.Source!, resources.RuntimeBinding!,
+            new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, 4.5));
+        var original = new InvalidOperationException("original " + failingStage);
+        MapControlCommitTarget.CommitHookForTesting = stage =>
+            stage == failingStage ? Task.FromException(original) : Task.CompletedTask;
+        try
+        {
+            host.Show();
+            Layout(host, 320, 240);
+            var actual = await Assert.ThrowsAsync<InvalidOperationException>(() => target.CommitAsync(commit));
+            Assert.Same(original, actual);
+            Assert.False(target.HasSnapshotForTesting);
+        }
+        finally
+        {
+            MapControlCommitTarget.CommitHookForTesting = null;
+            await target.DisposeAsync();
+            host.Close();
+        }
+    });
+
+    [Fact]
+    public Task A3_CloseDuringProductionStartOwnsPendingModelAndSharesDisposeCompletion() =>
+        RunOnUiThread(async () =>
+        {
+            var map = new Mosaica.UI.Avalonia.MapControl();
+            var host = new Window { Width = 320, Height = 240, Content = map };
+            var target = new MapControlCommitTarget(map);
+            var resources = new RecordingComposedResources();
+            var commit = SampleMapResources.CreateCanonicalCommitForTesting(
+                resources.Source!, resources.RuntimeBinding!,
+                new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, 4.5));
+            var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var controlDisposals = 0;
+            var previousDisposeObserver = SetDisposeObserver(() =>
+            {
+                Interlocked.Increment(ref controlDisposals);
+                return Task.CompletedTask;
+            });
+            MapControlCommitTarget.CommitHookForTesting = stage =>
+            {
+                if (stage != MapControlCommitStage.StartWaiting) return Task.CompletedTask;
+                reached.TrySetResult();
+                return release.Task;
+            };
+            try
+            {
+                host.Show();
+                Layout(host, 320, 240);
+                var commitTask = target.CommitAsync(commit);
+                await reached.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                var firstDispose = target.DisposeAsync().AsTask();
+                var secondDispose = target.DisposeAsync().AsTask();
+                Assert.Same(firstDispose, secondDispose);
+                Assert.False(target.HasSnapshotForTesting);
+                release.TrySetResult();
+                await firstDispose.WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.ThrowsAnyAsync<Exception>(() => commitTask);
+                Assert.False(target.HasSnapshotForTesting);
+                Assert.Equal(1, controlDisposals);
+            }
+            finally
+            {
+                MapControlCommitTarget.CommitHookForTesting = null;
+                SetDisposeObserver(previousDisposeObserver);
+                release.TrySetResult();
+                await target.DisposeAsync();
+                host.Close();
+            }
+        });
+
+    [Fact]
+    public Task A3_CompositionOwnerClosesProductionControlBeforeResourcesDuringStart() =>
+        RunOnUiThread(async () =>
+        {
+            var events = new List<string>();
+            var map = new Mosaica.UI.Avalonia.MapControl();
+            var host = new Window { Width = 320, Height = 240, Content = map };
+            var target = new MapControlCommitTarget(map);
+            var resources = new RecordingComposedResources();
+            var ownedResources = new RecordingDisposable(events, "resources");
+            var owner = new SampleCompositionOwner();
+            owner.Attach(ownedResources, target);
+            var commit = SampleMapResources.CreateCanonicalCommitForTesting(
+                resources.Source!, resources.RuntimeBinding!,
+                new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, 4.5));
+            var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var previousDisposeObserver = SetDisposeObserver(() =>
+            {
+                events.Add("control-dispose");
+                return Task.CompletedTask;
+            });
+            MapControlCommitTarget.CommitHookForTesting = stage =>
+            {
+                if (stage != MapControlCommitStage.StartWaiting) return Task.CompletedTask;
+                reached.TrySetResult();
+                return release.Task;
+            };
+            try
+            {
+                host.Show();
+                Layout(host, 320, 240);
+                var commitTask = owner.CommitAsync(() => target.CommitAsync(commit));
+                await reached.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                var firstDispose = owner.DisposeAsync().AsTask();
+                var secondDispose = owner.DisposeAsync().AsTask();
+                Assert.Same(firstDispose, secondDispose);
+                Assert.Empty(events);
+                release.TrySetResult();
+                await firstDispose.WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.ThrowsAnyAsync<Exception>(() => commitTask);
+                Assert.Equal(new[] { "control-dispose", "resources" }, events);
+                Assert.Equal(1, ownedResources.DisposeCount);
+                Assert.False(target.HasSnapshotForTesting);
+            }
+            finally
+            {
+                MapControlCommitTarget.CommitHookForTesting = null;
+                SetDisposeObserver(previousDisposeObserver);
+                release.TrySetResult();
+                await owner.DisposeAsync();
+                host.Close();
+            }
+        });
 
     [Fact]
     public void SampleProjectDoesNotDirectlyReferenceForbiddenRenderingHosts()
@@ -317,6 +665,18 @@ public sealed class SampleLifecycleTests
         var text = File.ReadAllText(projectPath);
         Assert.DoesNotContain("Mosaica.Hosting.Skia", text, StringComparison.Ordinal);
         Assert.DoesNotContain("Mosaica.Rendering.Skia", text, StringComparison.Ordinal);
+
+        var sampleDirectory = LocateRepositoryDirectory("samples/Mosaica.Demo.Avalonia");
+        foreach (var path in Directory.EnumerateFiles(sampleDirectory, "*.cs", SearchOption.TopDirectoryOnly))
+        {
+            var source = File.ReadAllText(path);
+            Assert.DoesNotContain("LabelTraceWriter", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("LabelPathDiagnostic", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("HostingFrameId", source, StringComparison.Ordinal);
+        }
+        Assert.False(File.Exists(Path.Combine(sampleDirectory, "LabelTraceWriter.cs")));
+        var renderingProject = File.ReadAllText(LocateRepositoryFile("src/Mosaica.Rendering/Mosaica.Rendering.csproj"));
+        Assert.DoesNotContain("Mosaica.Demo.Avalonia", renderingProject, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -528,13 +888,15 @@ public sealed class SampleLifecycleTests
             var backend = new RecordingCompositionBackend();
             var pendingPosts = new List<Action>();
             var postThreads = new List<int>();
+            var hitTests = 0;
             var window = CreateSampleWindow(
                 backend,
                 action =>
                 {
                     postThreads.Add(Environment.CurrentManagedThreadId);
                     pendingPosts.Add(action);
-                });
+                },
+                () => hitTests++);
             try
             {
                 window.Show();
@@ -543,17 +905,77 @@ public sealed class SampleLifecycleTests
                 DrainPendingPosts(pendingPosts);
                 postThreads.Clear();
                 var map = window.MapForTesting;
-                var beforeCenter = map.Center;
-                var beforeZoom = map.Zoom;
+                var beforeCenter = window.SnapshotCenterForTesting;
                 var beforeRenders = GetRenderPassCountForTesting(map);
+
+                var mapCenter = new Point(map.Bounds.Width / 2, map.Bounds.Height / 2);
+                window.MouseDown(mapCenter, global::Avalonia.Input.MouseButton.Left);
+                window.MouseUp(mapCenter, global::Avalonia.Input.MouseButton.Left);
+                Assert.Equal("sample-marker", window.LastHitIdForTesting);
+                Assert.Equal(1, hitTests);
 
                 window.MouseDown(new Point(120, 120), global::Avalonia.Input.MouseButton.Left);
                 window.MouseMove(new Point(160, 145));
                 window.MouseUp(new Point(160, 145), global::Avalonia.Input.MouseButton.Left);
-                Assert.NotEqual(beforeCenter, map.Center);
+                for (var attempt = 0;
+                     attempt < 100 && (window.SnapshotCenterForTesting == beforeCenter
+                         || window.SnapshotCenterForTesting != map.Center);
+                     attempt++)
+                    await Task.Delay(10);
+                Assert.NotEqual(beforeCenter, window.SnapshotCenterForTesting);
+                Assert.Equal(window.SnapshotCenterForTesting, map.Center);
+                Assert.Equal("sample-marker", window.LastHitIdForTesting);
+                Assert.Equal(1, hitTests);
 
-                window.MouseWheel(new Point(160, 145), new Vector(0, 1));
-                Assert.True(map.Zoom > beforeZoom);
+                var wheelPointer = new Point(160, 145);
+                var beforeZoom = Assert.IsType<double>(window.SnapshotZoomForTesting);
+                var beforeCenterForWheel = Assert.IsType<LngLat>(window.SnapshotCenterForTesting);
+                var beforeViewport = new ViewportSnapshot(
+                    new CameraState(
+                        WebMercator.Project(beforeCenterForWheel),
+                        beforeZoom,
+                        bearingDegrees: 0,
+                        paddingLogical: Insets.Zero),
+                    new ViewportMetrics(
+                        new SizeD(
+                            Assert.IsType<double>(window.SnapshotViewportWidthForTesting),
+                            Assert.IsType<double>(window.SnapshotViewportHeightForTesting)),
+                        Assert.IsType<double>(window.SnapshotViewportDeviceScaleForTesting)));
+                var beforeWorld = new ScreenProjector(beforeViewport)
+                    .Unproject(new ScreenPoint(wheelPointer.X, wheelPointer.Y));
+                window.MouseWheel(wheelPointer, new Vector(0, 1));
+                double? afterZoom = null;
+                for (var attempt = 0; attempt < 100; attempt++)
+                {
+                    afterZoom = window.SnapshotZoomForTesting;
+                    if (afterZoom.HasValue && afterZoom.Value > beforeZoom
+                        && Math.Abs(map.Zoom - afterZoom.Value) < 0.000001)
+                    {
+                        break;
+                    }
+                    await Task.Delay(10);
+                }
+                Assert.True(afterZoom.HasValue && afterZoom.Value > beforeZoom,
+                    "MapModel.Snapshot.Camera.Zoom did not update after the wheel input.");
+                Assert.Equal(afterZoom, window.SnapshotZoomForTesting);
+                Assert.Equal(afterZoom.GetValueOrDefault(), map.Zoom);
+                Assert.InRange(afterZoom.GetValueOrDefault() - beforeZoom, 0.25 - 0.000001, 0.25 + 0.000001);
+                var afterCenterForWheel = Assert.IsType<LngLat>(window.SnapshotCenterForTesting);
+                var afterViewport = new ViewportSnapshot(
+                    new CameraState(
+                        WebMercator.Project(afterCenterForWheel),
+                        afterZoom.GetValueOrDefault(),
+                        bearingDegrees: 0,
+                        paddingLogical: Insets.Zero),
+                    new ViewportMetrics(
+                        new SizeD(
+                            Assert.IsType<double>(window.SnapshotViewportWidthForTesting),
+                            Assert.IsType<double>(window.SnapshotViewportHeightForTesting)),
+                        Assert.IsType<double>(window.SnapshotViewportDeviceScaleForTesting)));
+                var afterWorld = new ScreenProjector(afterViewport)
+                    .Unproject(new ScreenPoint(wheelPointer.X, wheelPointer.Y));
+                Assert.InRange(Math.Abs(afterWorld.X - beforeWorld.X), 0, 0.000001);
+                Assert.InRange(Math.Abs(afterWorld.Y - beforeWorld.Y), 0, 0.000001);
                 using var frame = HeadlessWindowExtensions.CaptureRenderedFrame(window);
                 Assert.NotNull(frame);
                 Assert.True(GetRenderPassCountForTesting(map) > beforeRenders);
@@ -592,6 +1014,422 @@ public sealed class SampleLifecycleTests
             }
             finally
             {
+                await CloseSampleWindow(window);
+            }
+        });
+
+    [Fact]
+    public void CanonicalOverlaysPreserveTypeHoleAndFrontToBackOrder()
+    {
+        var center = new LngLat(135, 35);
+
+        Assert.Equal(new[] { "sample-area", "sample-route", "sample-marker" },
+            SampleMapResources.OverlayIdsForTesting(center));
+        Assert.Equal(new[] { 10, 20, 30 }, SampleMapResources.OverlayZIndicesForTesting(center));
+        Assert.Equal(1, SampleMapResources.PolygonHoleCountForTesting(center));
+    }
+
+    [Fact]
+    public Task A5_ProductionSnapshotHitTestAndRoutedClickCoverEveryOverlayAndNegativeCase() =>
+        RunOnUiThread(async () =>
+        {
+            var backend = new RecordingCompositionBackend();
+            var pendingPosts = new List<Action>();
+            var hitTests = 0;
+            var window = CreateSampleWindow(
+                backend,
+                pendingPosts.Add,
+                () => hitTests++,
+                zoom: 12);
+            try
+            {
+                window.Width = 480;
+                window.Height = 320;
+                window.Show();
+                Layout(window, 480, 320);
+                await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+                DrainPendingPosts(pendingPosts);
+
+                var map = window.MapForTesting;
+                var centerX = Assert.IsType<double>(window.SnapshotViewportWidthForTesting) / 2;
+                var centerY = Assert.IsType<double>(window.SnapshotViewportHeightForTesting) / 2;
+                var pixelsPerMeter = RenderMath.ComputeWorldPixelsPerMeter(12);
+                Point Offset(double x, double y) =>
+                    new(centerX + x * pixelsPerMeter, centerY - y * pixelsPerMeter);
+
+                Assert.Equal(new[] { "MapPolygon", "MapPolyline", "MapMarker" }, window.OverlayKindsForTesting);
+                Assert.True(window.OverlaySnapshotRejectsMutationForTesting);
+                Assert.Equal("sample-marker", window.HitTestIdForTesting(centerX, centerY));
+                var line = Offset(-1400, -500);
+                Assert.Equal("sample-route", window.HitTestIdForTesting(line.X, line.Y));
+                var polygon = Offset(-700, 500);
+                Assert.Equal("sample-area", window.HitTestIdForTesting(polygon.X, polygon.Y));
+                var hole = Offset(550, 0);
+                Assert.Null(window.HitTestIdForTesting(hole.X, hole.Y));
+                Assert.Null(window.HitTestIdForTesting(4, 4));
+
+                var segmentStart = Offset(-1400, -500);
+                var segmentEnd = new Point(centerX, centerY);
+                var dx = segmentEnd.X - segmentStart.X;
+                var dy = segmentEnd.Y - segmentStart.Y;
+                var length = Math.Sqrt(dx * dx + dy * dy);
+                var midpoint = new Point(
+                    (segmentStart.X + segmentEnd.X) / 2,
+                    (segmentStart.Y + segmentEnd.Y) / 2);
+                Point Normal(double distance) => new(
+                    midpoint.X - dy / length * distance,
+                    midpoint.Y + dx / length * distance);
+                Assert.Equal("sample-route", window.HitTestIdForTesting(
+                    Normal(3).X, Normal(3).Y, 4));
+                Assert.NotEqual("sample-route", window.HitTestIdForTesting(
+                    Normal(5).X, Normal(5).Y, 4));
+
+                using (var capture = await CaptureInjectedFrameAsync(window, 320, 240, 1))
+                {
+                    capture.AssertFidelity();
+                    Assert.Contains("map-labels", capture.Stages);
+                    Assert.Contains("overlay", capture.Stages);
+                    Assert.True(capture.Stages.IndexOf("map-labels") < capture.Stages.IndexOf("overlay"));
+                    Assert.True(ContainsOpaqueColor(capture.Bitmap, new SKColor(239, 68, 68, 255)));
+                    Assert.True(ContainsOpaqueColor(capture.Bitmap, new SKColor(250, 204, 21, 255)));
+                    Assert.True(ContainsOpaqueColor(capture.Bitmap, new SKColor(37, 99, 235, 255)));
+                    Assert.True(ContainsOpaqueColor(capture.Bitmap, new SKColor(16, 185, 129, 255)));
+                    Assert.True(ContainsOpaqueColor(capture.Bitmap, new SKColor(5, 150, 105, 255)));
+                }
+                using (var negative = InjectedCapture.CreateWithoutRender(320, 240, 1))
+                {
+                    Assert.True(negative.IsOnlySentinel);
+                }
+
+                centerX = Assert.IsType<double>(window.SnapshotViewportWidthForTesting) / 2;
+                centerY = Assert.IsType<double>(window.SnapshotViewportHeightForTesting) / 2;
+                window.SetPolygonFrontForTesting(true);
+                await Task.Yield();
+                Assert.Equal("sample-area", window.HitTestIdForTesting(centerX, centerY));
+                Assert.Equal(
+                    new[] { "sample-route:20", "sample-marker:30", "sample-area:40" },
+                    window.OverlayOrderForTesting);
+                window.SetPolygonFrontForTesting(false);
+                await Task.Yield();
+                Assert.True(
+                    string.Equals("sample-marker", window.HitTestIdForTesting(centerX, centerY), StringComparison.Ordinal),
+                    string.Join(",", window.OverlayOrderForTesting));
+                Assert.Equal(
+                    new[] { "sample-area:10", "sample-route:20", "sample-marker:30" },
+                    window.OverlayOrderForTesting);
+
+                var center = new Point(centerX, centerY);
+                window.MouseDown(center, global::Avalonia.Input.MouseButton.Left);
+                window.MouseUp(center, global::Avalonia.Input.MouseButton.Left);
+                Assert.Equal(1, hitTests);
+                Assert.Equal("sample-marker", window.LastHitIdForTesting);
+                DrainPendingPosts(pendingPosts);
+                Assert.Contains("hit=sample-marker", window.StatusTextForTesting, StringComparison.Ordinal);
+
+                window.MouseDown(center, global::Avalonia.Input.MouseButton.Left);
+                window.MouseUp(new Point(centerX + 3, centerY), global::Avalonia.Input.MouseButton.Left);
+                Assert.Equal(2, hitTests);
+                Assert.NotEqual("none", window.LastHitIdForTesting);
+
+                window.MouseDown(center, global::Avalonia.Input.MouseButton.Left);
+                window.MouseUp(new Point(centerX + 5, centerY), global::Avalonia.Input.MouseButton.Left);
+                Assert.Equal(2, hitTests);
+
+                window.MouseDown(center, global::Avalonia.Input.MouseButton.Left);
+                RaisePointerMove(
+                    window.MapForTesting,
+                    new global::Avalonia.Input.Pointer(918, global::Avalonia.Input.PointerType.Mouse, true),
+                    center);
+                window.MouseUp(center, global::Avalonia.Input.MouseButton.Left);
+                Assert.Equal(2, hitTests);
+
+                global::Avalonia.Input.IPointer? pressedPointer = null;
+                void RememberPointer(object? _, global::Avalonia.Input.PointerPressedEventArgs e) =>
+                    pressedPointer = e.Pointer;
+                window.MapForTesting.AddHandler(
+                    global::Avalonia.Input.InputElement.PointerPressedEvent,
+                    RememberPointer,
+                    global::Avalonia.Interactivity.RoutingStrategies.Tunnel,
+                    true);
+                window.MouseDown(center, global::Avalonia.Input.MouseButton.Left);
+                window.MapForTesting.RemoveHandler(
+                    global::Avalonia.Input.InputElement.PointerPressedEvent,
+                    RememberPointer);
+                window.MapForTesting.RaiseEvent(new global::Avalonia.Input.PointerCaptureLostEventArgs(
+                    window.MapForTesting,
+                    Assert.IsAssignableFrom<global::Avalonia.Input.IPointer>(pressedPointer)));
+                window.MouseUp(center, global::Avalonia.Input.MouseButton.Left);
+                Assert.Equal(2, hitTests);
+
+                window.MouseDown(center, global::Avalonia.Input.MouseButton.Left);
+                window.Content = null;
+                window.MouseUp(center, global::Avalonia.Input.MouseButton.Left);
+                Assert.Equal(2, hitTests);
+
+                var latePointer = new global::Avalonia.Input.Pointer(
+                    919,
+                    global::Avalonia.Input.PointerType.Mouse,
+                    true);
+                RaisePointerPress(window.MapForTesting, latePointer, center);
+                window.Close();
+                await window.CloseTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+                RaisePointerRelease(window.MapForTesting, latePointer, center);
+                Assert.Equal(2, hitTests);
+            }
+            finally
+            {
+                await CloseSampleWindow(window);
+            }
+        });
+
+    [Fact]
+    public Task A5_OverlayWithoutSkiaLeaseIsSkippedWithoutThrowing() =>
+        RunOnUiThread(async () =>
+        {
+            var backend = new RecordingCompositionBackend();
+            var window = CreateSampleWindow(backend);
+            try
+            {
+                window.Width = 320;
+                window.Height = 240;
+                window.Show();
+                Layout(window, 320, 240);
+                await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+
+                using var capture = await CaptureInjectedFrameAsync(
+                    window,
+                    320,
+                    240,
+                    1,
+                    provideOverlayFeature: false);
+                Assert.Equal(0, capture.OverlayMatrixCount);
+            }
+            finally
+            {
+                await CloseSampleWindow(window);
+            }
+        });
+
+    [Fact]
+    public Task A5_AttributionRoutedClickLaunchesOnceWithoutOverlayHitTest() =>
+        RunOnUiThread(async () =>
+        {
+            var context = StyleDocumentContext.Load(
+                "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"url\":\"https://example.test/{z}/{x}/{y}.pbf\",\"attribution\":\"Provider <a href='https://example.test/license'>License</a>\"}},\"layers\":[{\"id\":\"water\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"water\"}]}"u8,
+                new StyleBaseLocation("file:///sample.json"));
+            var resources = new RecordingComposedResources(
+                runtimeBinding: new StyleRuntimeBinding(context, new RecordingAssetResolver()));
+            var backend = new RecordingCompositionBackend(resources: resources);
+            var hitTests = 0;
+            var launches = 0;
+            var window = CreateSampleWindow(backend, hitTestObserver: () => hitTests++);
+            try
+            {
+                window.Width = 480;
+                window.Height = 320;
+                window.Show();
+                Layout(window, 480, 320);
+                await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+
+                var launcherProperty = typeof(Mosaica.UI.Avalonia.MapControl).GetProperty(
+                    "AttributionLauncherForTesting",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                    ?? throw new MissingMemberException("MapControl.AttributionLauncherForTesting");
+                launcherProperty.SetValue(window.MapForTesting, new Func<Uri, Task<bool>>(_ =>
+                {
+                    launches++;
+                    return Task.FromResult(true);
+                }));
+                using var frame = HeadlessWindowExtensions.CaptureRenderedFrame(window);
+                Assert.NotNull(frame);
+
+                var targetsProperty = typeof(Mosaica.UI.Avalonia.MapControl).GetProperty(
+                    "AttributionHitTargetsForTesting",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                    ?? throw new MissingMemberException("MapControl.AttributionHitTargetsForTesting");
+                var targets = Assert.IsAssignableFrom<System.Collections.IEnumerable>(
+                    targetsProperty.GetValue(window.MapForTesting));
+                var target = Assert.Single(targets.Cast<object>());
+                var bounds = Assert.IsType<Rect>(target.GetType().GetProperty("Bounds")!.GetValue(target));
+                var point = bounds.Center;
+
+                window.MouseDown(point, global::Avalonia.Input.MouseButton.Left);
+                window.MouseUp(point, global::Avalonia.Input.MouseButton.Left);
+                await Task.Yield();
+                Assert.Equal(1, launches);
+                Assert.Equal(0, hitTests);
+            }
+            finally
+            {
+                await CloseSampleWindow(window);
+            }
+        });
+
+    [Fact]
+    public Task A6_ProductionSnapshotBurstPostsOnceAndQueuedCallbackIsStaleAfterClose() =>
+        RunOnUiThread(async () =>
+        {
+            var backend = new RecordingCompositionBackend();
+            var posts = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+            var postCount = 0;
+            var window = CreateSampleWindow(backend, action =>
+            {
+                Interlocked.Increment(ref postCount);
+                posts.Enqueue(action);
+            });
+            try
+            {
+                window.Width = 320;
+                window.Height = 240;
+                window.Show();
+                Layout(window, 320, 240);
+                await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+                await Task.Delay(50);
+                while (posts.TryDequeue(out var startupPost)) startupPost();
+                Volatile.Write(ref postCount, 0);
+
+                window.SetSnapshotCameraForTesting(new LngLat(135.001, 35), 2.1);
+                window.SetSnapshotCameraForTesting(new LngLat(135.002, 35), 2.2);
+                window.SetSnapshotCameraForTesting(new LngLat(135.003, 35), 2.3);
+                for (var attempt = 0; attempt < 100 && Volatile.Read(ref postCount) == 0; attempt++)
+                    await Task.Delay(10);
+                await Task.Delay(50);
+                Assert.Equal(1, Volatile.Read(ref postCount));
+                Assert.True(posts.TryDequeue(out var queued));
+
+                window.Close();
+                Assert.Equal("ShuttingDown", window.StatusTextForTesting);
+                queued();
+                Assert.Equal("ShuttingDown", window.StatusTextForTesting);
+                Assert.Equal(1, Volatile.Read(ref postCount));
+                await window.CloseTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            finally
+            {
+                await CloseSampleWindow(window);
+            }
+        });
+
+    [Fact]
+    public Task A6_ProductionRefreshRetainsOldAcceptedFrameUntilNewFrameCompletes() =>
+        RunOnUiThread(async () =>
+        {
+            var source = new RecordingMvtTileSource(maxZoom: 14, payload: CreateFullTileMvt("land"));
+            var context = StyleDocumentContext.Load(
+                "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"https://example.test/{z}/{x}/{y}.pbf\"]}},\"layers\":[{\"id\":\"land\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":{\"stops\":[[2,\"#8132c8\"],[4,\"#f97316\"]]},\"fill-opacity\":1}}]}"u8,
+                new StyleBaseLocation("file:///continuity.json"));
+            var resources = new RecordingComposedResources(
+                source,
+                new StyleRuntimeBinding(context, new RecordingAssetResolver()));
+            var backend = new RecordingCompositionBackend(resources: resources);
+            var window = CreateSampleWindow(backend);
+            var presentations = new List<FrameColorSignature>();
+            try
+            {
+                window.Width = 480;
+                window.Height = 320;
+                window.Show();
+                Layout(window, 480, 320);
+                await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+
+                // (a) Before refresh: the accepted old pixel and the old
+                // public snapshot must be observed together.
+                var oldSeen = false;
+                ulong oldRevision = 0;
+                double oldZoom = 0;
+                LngLat oldCenter = default;
+                for (var attempt = 0; attempt < 100; attempt++)
+                {
+                    using var frame = await CaptureWindowCheckpointAsync(window);
+                    var signature = ClassifyContinuityFrame(frame);
+                    if (signature == FrameColorSignature.Old)
+                    {
+                        presentations.Add(signature);
+                        oldRevision = Assert.IsType<ulong>(window.SnapshotRevisionForTesting);
+                        oldZoom = Assert.IsType<double>(window.SnapshotZoomForTesting);
+                        oldCenter = Assert.IsType<LngLat>(window.SnapshotCenterForTesting);
+                        oldSeen = true;
+                        break;
+                    }
+
+                    await Task.Delay(20);
+                }
+
+                Assert.True(oldSeen, "checkpoint (a) did not present the old basemap pixel");
+                Assert.Equal(oldRevision, Assert.IsType<ulong>(window.SnapshotRevisionForTesting));
+                Assert.Equal(oldZoom, Assert.IsType<double>(window.SnapshotZoomForTesting));
+                Assert.Equal(oldCenter, Assert.IsType<LngLat>(window.SnapshotCenterForTesting));
+
+                source.BlockNextFetch();
+                window.SetSnapshotCameraForTesting(new LngLat(135.5, 35), 4);
+                await source.FetchBlockedForTesting.WaitAsync(TimeSpan.FromSeconds(2));
+                var requestedRevision = Assert.IsType<ulong>(window.SnapshotRevisionForTesting);
+                Assert.True(requestedRevision > oldRevision);
+                Assert.Equal(4, Assert.IsType<double>(window.SnapshotZoomForTesting));
+
+                // (b) The worker is waiting on the source barrier.  Snapshot
+                // is already new, while the compositor framebuffer is old.
+                using (var frame = await CaptureWindowCheckpointAsync(window))
+                {
+                    var signature = ClassifyContinuityFrame(frame);
+                    presentations.Add(signature);
+                    Assert.Equal(FrameColorSignature.Old, signature);
+                }
+                Assert.Equal(requestedRevision, Assert.IsType<ulong>(window.SnapshotRevisionForTesting));
+                Assert.Equal(4, Assert.IsType<double>(window.SnapshotZoomForTesting));
+
+                // (c) Ask the production adapter state machine to evaluate an
+                // old-generation admission.  It must reject it without
+                // replacing the retained compositor frame.
+                Assert.True(window.MapForTesting.RejectStaleAdapterFrameForTesting());
+                using (var frame = await CaptureWindowCheckpointAsync(window))
+                {
+                    var signature = ClassifyContinuityFrame(frame);
+                    presentations.Add(signature);
+                    Assert.Equal(FrameColorSignature.Old, signature);
+                }
+                Assert.Equal(requestedRevision, Assert.IsType<ulong>(window.SnapshotRevisionForTesting));
+                Assert.Equal(4, Assert.IsType<double>(window.SnapshotZoomForTesting));
+
+                // (d) Immediately before admitting the new frame, the same
+                // old framebuffer must still be visible.
+                using (var frame = await CaptureWindowCheckpointAsync(window))
+                {
+                    var signature = ClassifyContinuityFrame(frame);
+                    presentations.Add(signature);
+                    Assert.Equal(FrameColorSignature.Old, signature);
+                }
+                Assert.Equal(requestedRevision, Assert.IsType<ulong>(window.SnapshotRevisionForTesting));
+                Assert.Equal(4, Assert.IsType<double>(window.SnapshotZoomForTesting));
+
+                source.ReleaseFetches();
+                // (e) Once the worker completes and the new frame is admitted,
+                // the requested snapshot remains stable and the new pixel is
+                // visible.  Every intermediate capture is also checked to be
+                // exactly old or new; blank/intermediate images fail here.
+                var acceptedNew = false;
+                for (var attempt = 0; attempt < 100; attempt++)
+                {
+                    using var frame = await CaptureWindowCheckpointAsync(window);
+                    var signature = ClassifyContinuityFrame(frame);
+                    presentations.Add(signature);
+                    if (signature == FrameColorSignature.New)
+                    {
+                        acceptedNew = true;
+                        break;
+                    }
+                    Assert.Equal(FrameColorSignature.Old, signature);
+                    await Task.Delay(10);
+                }
+                Assert.True(acceptedNew);
+                Assert.Equal(requestedRevision, Assert.IsType<ulong>(window.SnapshotRevisionForTesting));
+                Assert.Equal(4, Assert.IsType<double>(window.SnapshotZoomForTesting));
+                Assert.All(presentations, signature =>
+                    Assert.True(signature is FrameColorSignature.Old or FrameColorSignature.New));
+            }
+            finally
+            {
+                source.ReleaseFetches();
                 await CloseSampleWindow(window);
             }
         });
@@ -798,17 +1636,474 @@ public sealed class SampleLifecycleTests
 
     private static MainWindow CreateSampleWindow(
         RecordingCompositionBackend backend,
-        Action<Action>? dispatcherPost = null) =>
+        Action<Action>? dispatcherPost = null,
+        Action? hitTestObserver = null,
+        double zoom = 2) =>
         new(
-            new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, 2),
+            new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, zoom),
             usageError: null,
             compositionBackend: backend,
-            dispatcherPost: dispatcherPost);
+            dispatcherPost: dispatcherPost,
+            hitTestObserver: hitTestObserver);
 
     private static void Layout(Window window, double width, double height)
     {
         window.Measure(new Size(width, height));
         window.Arrange(new Rect(0, 0, width, height));
+    }
+
+    private static void RaisePointerMove(
+        global::Avalonia.Input.IInputElement source,
+        global::Avalonia.Input.IPointer pointer,
+        Point position) =>
+        source.RaiseEvent(new global::Avalonia.Input.PointerEventArgs(
+            global::Avalonia.Input.InputElement.PointerMovedEvent,
+            source,
+            pointer,
+            (Visual)source,
+            position,
+            1,
+            global::Avalonia.Input.PointerPointProperties.None,
+            global::Avalonia.Input.KeyModifiers.None));
+
+    private static void RaisePointerPress(
+        global::Avalonia.Input.IInputElement source,
+        global::Avalonia.Input.IPointer pointer,
+        Point position) =>
+        source.RaiseEvent(new global::Avalonia.Input.PointerPressedEventArgs(
+            source,
+            pointer,
+            (Visual)source,
+            position,
+            1,
+            new global::Avalonia.Input.PointerPointProperties(
+                global::Avalonia.Input.RawInputModifiers.LeftMouseButton,
+                global::Avalonia.Input.PointerUpdateKind.LeftButtonPressed),
+            global::Avalonia.Input.KeyModifiers.None,
+            1));
+
+    private static void RaisePointerRelease(
+        global::Avalonia.Input.IInputElement source,
+        global::Avalonia.Input.IPointer pointer,
+        Point position) =>
+        source.RaiseEvent(new global::Avalonia.Input.PointerReleasedEventArgs(
+            source,
+            pointer,
+            (Visual)source,
+            position,
+            2,
+            global::Avalonia.Input.PointerPointProperties.None,
+            global::Avalonia.Input.KeyModifiers.None,
+            global::Avalonia.Input.MouseButton.Left));
+
+    private static async Task<InjectedCapture> CaptureInjectedFrameAsync(
+        MainWindow window,
+        int windowWidth,
+        int windowHeight,
+        double deviceScale,
+        bool provideOverlayFeature = true)
+    {
+        await VisualHookGate.WaitAsync();
+        try
+        {
+            var viewportWidth = Assert.IsType<double>(window.SnapshotViewportWidthForTesting);
+            var viewportHeight = Assert.IsType<double>(window.SnapshotViewportHeightForTesting);
+            Assert.Equal(deviceScale, Assert.IsType<double>(window.SnapshotDeviceScaleForTesting));
+            var logicalWidth = checked((int)viewportWidth);
+            var logicalHeight = checked((int)viewportHeight);
+            Assert.Equal(viewportWidth, logicalWidth);
+            Assert.Equal(viewportHeight, logicalHeight);
+            var feature = new InjectedSkiaFeature(logicalWidth, logicalHeight, deviceScale);
+            var stages = new List<string>();
+            var frameMatrices = new List<(SKMatrix Matrix, SKRectI Clip, bool AfterBeginFrame)>();
+            var overlayMatrices = new List<(SKMatrix Matrix, SKRectI Clip)>();
+            var previousFrameLookup = FrameDrawOperation.FeatureLookupForTesting;
+            var previousOverlayLookup = OverlayDrawOperation.FeatureLookupForTesting;
+            var previousFrameMatrix = FrameDrawOperation.CanvasMatrixForTesting;
+            var previousOverlayMatrix = OverlayDrawOperation.CanvasMatrixForTesting;
+            var previousFrameStages = FrameDrawOperation.RenderStageObserverForTesting;
+            var previousOverlayStages = OverlayDrawOperation.RenderStageObserverForTesting;
+            var previousPresentationStages = Mosaica.UI.Avalonia.MapControl.AttributionRenderStageObserverForTesting;
+            try
+            {
+                FrameDrawOperation.FeatureLookupForTesting = _ => feature;
+                OverlayDrawOperation.FeatureLookupForTesting = provideOverlayFeature ? _ => feature : _ => null;
+                FrameDrawOperation.CanvasMatrixForTesting = (matrix, clip, after) =>
+                    frameMatrices.Add((matrix, clip, after));
+                OverlayDrawOperation.CanvasMatrixForTesting = (matrix, clip) =>
+                    overlayMatrices.Add((matrix, clip));
+                FrameDrawOperation.RenderStageObserverForTesting = stage => stages.Add("frame:" + stage);
+                OverlayDrawOperation.RenderStageObserverForTesting = stages.Add;
+                Mosaica.UI.Avalonia.MapControl.AttributionRenderStageObserverForTesting = stages.Add;
+
+                window.MapForTesting.InvalidateVisual();
+                ForceHeadlessPaint(window, window.MapForTesting, windowWidth, windowHeight);
+                using var rendered = HeadlessWindowExtensions.CaptureRenderedFrame(window);
+                Assert.NotNull(rendered);
+                for (var attempt = 0; attempt < 20 && feature.LeaseCount == 0; attempt++)
+                    await Task.Delay(10);
+                Assert.Equal(0, feature.ActiveLeases);
+                var bitmap = feature.SnapshotAfterLeasesReleased();
+                feature.Dispose();
+                return new InjectedCapture(
+                    bitmap,
+                    feature,
+                    stages,
+                    frameMatrices,
+                    overlayMatrices,
+                    logicalWidth,
+                    logicalHeight,
+                    deviceScale);
+            }
+            catch
+            {
+                feature.Dispose();
+                throw;
+            }
+            finally
+            {
+                FrameDrawOperation.FeatureLookupForTesting = previousFrameLookup;
+                OverlayDrawOperation.FeatureLookupForTesting = previousOverlayLookup;
+                FrameDrawOperation.CanvasMatrixForTesting = previousFrameMatrix;
+                OverlayDrawOperation.CanvasMatrixForTesting = previousOverlayMatrix;
+                FrameDrawOperation.RenderStageObserverForTesting = previousFrameStages;
+                OverlayDrawOperation.RenderStageObserverForTesting = previousOverlayStages;
+                Mosaica.UI.Avalonia.MapControl.AttributionRenderStageObserverForTesting = previousPresentationStages;
+            }
+        }
+        finally
+        {
+            VisualHookGate.Release();
+        }
+    }
+
+    private static void ForceHeadlessPaint(
+        Window window,
+        Visual dirtyVisual,
+        int logicalWidth,
+        int logicalHeight)
+    {
+        var renderer = typeof(TopLevel).GetProperty(
+                "Renderer",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(window)!;
+        renderer.GetType().GetMethod(
+                "Resized",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+                binder: null,
+                [typeof(Size)],
+                modifiers: null)!
+            .Invoke(renderer, [new Size(logicalWidth, logicalHeight)]);
+        renderer.GetType().GetMethod(
+                "AddDirty",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+                binder: null,
+                [typeof(Visual)],
+                modifiers: null)!
+            .Invoke(renderer, [dirtyVisual]);
+        renderer.GetType().GetMethod(
+                "Paint",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+                binder: null,
+                [typeof(Rect)],
+                modifiers: null)!
+            .Invoke(renderer, [new Rect(0, 0, logicalWidth, logicalHeight)]);
+    }
+
+    private static bool ContainsOpaqueColor(SKBitmap bitmap, SKColor expected)
+    {
+        for (var y = 0; y < bitmap.Height; y++)
+        for (var x = 0; x < bitmap.Width; x++)
+        {
+            if (bitmap.GetPixel(x, y) == expected) return true;
+        }
+
+        return false;
+    }
+
+    private static async Task<SKBitmap> CaptureWindowCheckpointAsync(MainWindow window)
+    {
+        // A dispatcher fence followed by a compositor tick makes the
+        // checkpoint deterministic without dirtying the visual or forcing a
+        // fresh surface/replay of a retained operation.
+        await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { });
+        await Task.Delay(10);
+        using var frame = HeadlessWindowExtensions.CaptureRenderedFrame(window);
+        Assert.NotNull(frame);
+        var scale = Assert.IsType<double>(window.SnapshotDeviceScaleForTesting);
+        Assert.True(double.IsFinite(scale) && scale > 0);
+        var logicalWidth = Assert.IsType<double>(window.SnapshotViewportWidthForTesting);
+        var logicalHeight = Assert.IsType<double>(window.SnapshotViewportHeightForTesting);
+        Assert.Equal(logicalWidth, window.MapForTesting.Bounds.Width);
+        Assert.Equal(logicalHeight, window.MapForTesting.Bounds.Height);
+        Assert.Equal(checked((int)Math.Round(window.ClientSize.Width * scale)), frame!.PixelSize.Width);
+        Assert.Equal(checked((int)Math.Round(window.ClientSize.Height * scale)), frame.PixelSize.Height);
+        return DecodeBitmap(frame);
+    }
+
+    private static SKBitmap DecodeBitmap(WriteableBitmap frame)
+    {
+        using var stream = new MemoryStream();
+        frame.Save(stream, PngBitmapEncoderOptions.Default);
+        stream.Position = 0;
+        return SKBitmap.Decode(stream)
+            ?? throw new InvalidDataException("Headless window frame did not decode as PNG.");
+    }
+
+    private enum FrameColorSignature
+    {
+        Old,
+        New,
+        Invalid,
+    }
+
+    private static FrameColorSignature ClassifyContinuityFrame(SKBitmap bitmap)
+    {
+        var hasOld = ContainsOpaqueColor(bitmap, new SKColor(129, 50, 200, 255));
+        var hasNew = ContainsOpaqueColor(bitmap, new SKColor(249, 115, 22, 255));
+        if (!hasOld && !hasNew)
+        {
+            var nearOld = ContainsOpaqueColor(bitmap, new SKColor(129, 50, 200, 254));
+            var nearNew = ContainsOpaqueColor(bitmap, new SKColor(249, 115, 22, 254));
+            hasOld = nearOld;
+            hasNew = nearNew;
+        }
+        return (hasOld, hasNew) switch
+        {
+            (true, false) => FrameColorSignature.Old,
+            (false, true) => FrameColorSignature.New,
+            _ => FrameColorSignature.Invalid,
+        };
+    }
+
+    private static byte[] CreateFullTileMvt(string layerName)
+    {
+        var geometry = new uint[]
+        {
+            MvtCommand(1, 1), MvtZigZag(1), MvtZigZag(1),
+            MvtCommand(2, 3), MvtZigZag(510), MvtZigZag(0),
+            MvtZigZag(0), MvtZigZag(510), MvtZigZag(-510), MvtZigZag(0),
+            MvtCommand(7, 1),
+        };
+        var packed = new List<byte>();
+        foreach (var value in geometry) WriteMvtVarint(packed, value);
+        var feature = new List<byte>();
+        WriteMvtTag(feature, 3, 0);
+        WriteMvtVarint(feature, 3);
+        WriteMvtTag(feature, 4, 2);
+        WriteMvtBytes(feature, packed.ToArray());
+        var layer = new List<byte>();
+        WriteMvtTag(layer, 1, 2);
+        WriteMvtBytes(layer, System.Text.Encoding.UTF8.GetBytes(layerName));
+        WriteMvtTag(layer, 2, 2);
+        WriteMvtBytes(layer, feature.ToArray());
+        WriteMvtTag(layer, 5, 0);
+        WriteMvtVarint(layer, 512);
+        WriteMvtTag(layer, 15, 0);
+        WriteMvtVarint(layer, 2);
+        var tile = new List<byte>();
+        WriteMvtTag(tile, 3, 2);
+        WriteMvtBytes(tile, layer.ToArray());
+        return tile.ToArray();
+    }
+
+    private static uint MvtCommand(uint id, uint count) => (count << 3) | id;
+    private static uint MvtZigZag(int value) => (uint)((value << 1) ^ (value >> 31));
+    private static void WriteMvtTag(List<byte> output, int field, int wireType) =>
+        WriteMvtVarint(output, (uint)((field << 3) | wireType));
+    private static void WriteMvtBytes(List<byte> output, byte[] value)
+    {
+        WriteMvtVarint(output, (uint)value.Length);
+        output.AddRange(value);
+    }
+    private static void WriteMvtVarint(List<byte> output, uint value)
+    {
+        while (value >= 0x80)
+        {
+            output.Add((byte)(value | 0x80));
+            value >>= 7;
+        }
+        output.Add((byte)value);
+    }
+
+    private sealed class InjectedCapture : IDisposable
+    {
+        private static readonly SKColor Sentinel = new(171, 37, 211, 255);
+        private readonly InjectedSkiaFeature _feature;
+        private readonly IReadOnlyList<(SKMatrix Matrix, SKRectI Clip, bool AfterBeginFrame)> _frameMatrices;
+        private readonly IReadOnlyList<(SKMatrix Matrix, SKRectI Clip)> _overlayMatrices;
+        private readonly int _logicalWidth;
+        private readonly int _logicalHeight;
+        private readonly double _deviceScale;
+
+        internal InjectedCapture(
+            SKBitmap bitmap,
+            InjectedSkiaFeature feature,
+            IReadOnlyList<string> stages,
+            IReadOnlyList<(SKMatrix Matrix, SKRectI Clip, bool AfterBeginFrame)> frameMatrices,
+            IReadOnlyList<(SKMatrix Matrix, SKRectI Clip)> overlayMatrices,
+            int logicalWidth,
+            int logicalHeight,
+            double deviceScale)
+        {
+            Bitmap = bitmap;
+            _feature = feature;
+            Stages = stages.ToList();
+            _frameMatrices = frameMatrices.ToList();
+            _overlayMatrices = overlayMatrices.ToList();
+            _logicalWidth = logicalWidth;
+            _logicalHeight = logicalHeight;
+            _deviceScale = deviceScale;
+        }
+
+        internal SKBitmap Bitmap { get; }
+        internal List<string> Stages { get; }
+        internal int LeaseCount => _feature.LeaseCount;
+        internal int OverlayMatrixCount => _overlayMatrices.Count;
+        internal bool IsOnlySentinel
+        {
+            get
+            {
+                for (var y = 0; y < Bitmap.Height; y++)
+                for (var x = 0; x < Bitmap.Width; x++)
+                {
+                    if (Bitmap.GetPixel(x, y) != Sentinel) return false;
+                }
+
+                return true;
+            }
+        }
+
+        internal static InjectedCapture CreateWithoutRender(
+            int logicalWidth,
+            int logicalHeight,
+            double deviceScale)
+        {
+            var feature = new InjectedSkiaFeature(logicalWidth, logicalHeight, deviceScale);
+            var bitmap = feature.SnapshotAfterLeasesReleased();
+            feature.Dispose();
+            return new InjectedCapture(
+                bitmap,
+                feature,
+                [],
+                [],
+                [],
+                logicalWidth,
+                logicalHeight,
+                deviceScale);
+        }
+
+        internal void AssertFidelity()
+        {
+            Assert.Equal(checked((int)(_logicalWidth * _deviceScale)), Bitmap.Width);
+            Assert.Equal(checked((int)(_logicalHeight * _deviceScale)), Bitmap.Height);
+            Assert.NotEmpty(_feature.LeaseSnapshots);
+            Assert.True(_overlayMatrices.Count > 0,
+                $"overlay matrices missing; stages={string.Join(',', Stages)} leases={_feature.LeaseCount}");
+            foreach (var (matrix, clip) in _feature.LeaseSnapshots)
+                AssertMatrixAndClip(matrix, clip, _deviceScale, Bitmap.Width, Bitmap.Height);
+            foreach (var (matrix, clip, _) in _frameMatrices)
+                AssertMatrixAndClip(matrix, clip, _deviceScale, Bitmap.Width, Bitmap.Height);
+            foreach (var (matrix, clip) in _overlayMatrices)
+                AssertMatrixAndClip(matrix, clip, _deviceScale, Bitmap.Width, Bitmap.Height);
+            Assert.Equal(0, _feature.ActiveLeases);
+            Assert.Equal(_feature.LeaseCount, _feature.LeaseDisposeCount);
+            Assert.True(_feature.LeaseCount >= 2);
+            Assert.Equal(1, _feature.FeatureDisposeCount);
+            Assert.Equal(1, _feature.SurfaceDisposeCount);
+        }
+
+        private static void AssertMatrixAndClip(
+            SKMatrix matrix,
+            SKRectI clip,
+            double deviceScale,
+            int physicalWidth,
+            int physicalHeight)
+        {
+            Assert.Equal((float)deviceScale, matrix.ScaleX, 5);
+            Assert.Equal((float)deviceScale, matrix.ScaleY, 5);
+            Assert.Equal(0, matrix.TransX, 5);
+            Assert.Equal(0, matrix.TransY, 5);
+            Assert.Equal(new SKRectI(0, 0, physicalWidth, physicalHeight), clip);
+        }
+
+        public void Dispose() => Bitmap.Dispose();
+    }
+
+    private sealed class InjectedSkiaFeature : ISkiaSharpApiLeaseFeature, IDisposable
+    {
+        private static readonly SKColor Sentinel = new(171, 37, 211, 255);
+        private readonly SKSurface _surface;
+        private int _disposed;
+
+        internal InjectedSkiaFeature(int logicalWidth, int logicalHeight, double deviceScale)
+        {
+            var physicalWidth = checked((int)(logicalWidth * deviceScale));
+            var physicalHeight = checked((int)(logicalHeight * deviceScale));
+            Assert.Equal(logicalWidth * deviceScale, physicalWidth);
+            Assert.Equal(logicalHeight * deviceScale, physicalHeight);
+            _surface = SKSurface.Create(new SKImageInfo(physicalWidth, physicalHeight))
+                ?? throw new InvalidOperationException("Unable to create injected raster surface.");
+            _surface.Canvas.Clear(Sentinel);
+            _surface.Canvas.Scale((float)deviceScale);
+        }
+
+        internal int ActiveLeases { get; private set; }
+        internal int LeaseCount { get; private set; }
+        internal int LeaseDisposeCount { get; private set; }
+        internal int FeatureDisposeCount { get; private set; }
+        internal int SurfaceDisposeCount { get; private set; }
+        internal List<(SKMatrix Matrix, SKRectI Clip)> LeaseSnapshots { get; } = [];
+
+        public ISkiaSharpApiLease Lease()
+        {
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            LeaseCount++;
+            ActiveLeases++;
+            LeaseSnapshots.Add((_surface.Canvas.TotalMatrix, _surface.Canvas.DeviceClipBounds));
+            return new InjectedSkiaLease(this);
+        }
+
+        internal SKBitmap SnapshotAfterLeasesReleased()
+        {
+            Assert.Equal(0, ActiveLeases);
+            using var image = _surface.Snapshot();
+            return SKBitmap.FromImage(image);
+        }
+
+        private void ReleaseLease()
+        {
+            ActiveLeases--;
+            LeaseDisposeCount++;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Assert.Equal(0, ActiveLeases);
+            FeatureDisposeCount++;
+            _surface.Dispose();
+            SurfaceDisposeCount++;
+        }
+
+        private sealed class InjectedSkiaLease : ISkiaSharpApiLease
+        {
+            private InjectedSkiaFeature? _owner;
+
+            internal InjectedSkiaLease(InjectedSkiaFeature owner) => _owner = owner;
+
+            public SKCanvas SkCanvas => _owner!._surface.Canvas;
+            public GRContext? GrContext => null;
+            public SKSurface SkSurface => _owner!._surface;
+            public double CurrentOpacity => 1;
+            public ISkiaSharpPlatformGraphicsApiLease? TryLeasePlatformGraphicsApi() => null;
+
+            public void Dispose()
+            {
+                var owner = Interlocked.Exchange(ref _owner, null);
+                owner?.ReleaseLease();
+            }
+        }
     }
 
     private static async Task CloseSampleWindow(MainWindow window)
@@ -857,16 +2152,6 @@ public sealed class SampleLifecycleTests
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
             ?? throw new MissingMemberException("MapControl.RenderPassCountForTesting");
         return (int)property.GetValue(map)!;
-    }
-
-    private static double ReadViewportZoom(Mosaica.UI.Avalonia.MapControl map)
-    {
-        var property = typeof(Mosaica.UI.Avalonia.MapControl).GetProperty(
-            "Viewport",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-            ?? throw new MissingMemberException("MapControl.Viewport");
-        var viewport = (ViewportSnapshot)property.GetValue(map)!;
-        return viewport.Camera.Zoom;
     }
 
     private static void RecordOccurrenceForTesting(
@@ -951,15 +2236,12 @@ public sealed class SampleLifecycleTests
             IMvtTileSource? source = null,
             StyleRuntimeBinding? runtimeBinding = null)
         {
-            Style = StyleDocumentContext.Load(
-                "{\"version\":8,\"sources\":{},\"layers\":[]}"u8,
-                new StyleBaseLocation("file:///sample.json")).Style;
-            Source = source;
-            RuntimeBinding = runtimeBinding;
-            if (runtimeBinding is not null)
-            {
-                Style = runtimeBinding.Context.Style;
-            }
+            var context = runtimeBinding?.Context ?? StyleDocumentContext.Load(
+                "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"https://example.test/{z}/{x}/{y}.pbf\"]}},\"layers\":[{\"id\":\"water\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"water\"}]}"u8,
+                new StyleBaseLocation("file:///sample.json"));
+            Style = context.Style;
+            Source = source ?? new RecordingMvtTileSource(maxZoom: 14);
+            RuntimeBinding = runtimeBinding ?? new StyleRuntimeBinding(context, new RecordingAssetResolver());
         }
 
         internal CompiledStyle Style { get; }
@@ -974,11 +2256,12 @@ public sealed class SampleLifecycleTests
         public SampleDiagnosticSink DiagnosticSink { get; } = new();
         public SampleAttributionSnapshot Attribution { get; } = new([], []);
 
-        public void Commit(ISampleMapCommitTarget target, SampleOptions options)
+        public Task CommitAsync(ISampleMapCommitTarget target, SampleOptions options)
         {
             CommitCount++;
             LastCommittedZoomForTesting = options.Zoom;
-            SampleMapResources.CommitCore(target, options, Attribution, Source, RuntimeBinding);
+            return target.CommitAsync(
+                SampleMapResources.CreateCanonicalCommitForTesting(Source!, RuntimeBinding!, options));
         }
 
         public ValueTask DisposeAsync()
@@ -999,9 +2282,13 @@ public sealed class SampleLifecycleTests
     {
         private readonly object _gate = new();
         private readonly List<TileId> _fetches = new();
+        private TaskCompletionSource? _fetchBlocked;
+        private TaskCompletionSource? _fetchRelease;
+        private readonly byte[]? _payload;
 
-        internal RecordingMvtTileSource(int maxZoom)
+        internal RecordingMvtTileSource(int maxZoom, byte[]? payload = null)
         {
+            _payload = payload;
             Descriptor = new MvtTileSourceDescriptor(
                 "source",
                 new TilePyramidSpec(0, maxZoom, wrapX: false));
@@ -1027,14 +2314,56 @@ public sealed class SampleLifecycleTests
             }
         }
 
-        public ValueTask<MvtFetchResult> FetchAsync(
+        internal Task FetchBlockedForTesting
+        {
+            get
+            {
+                lock (_gate) return _fetchBlocked?.Task
+                    ?? throw new InvalidOperationException("No fetch barrier is armed.");
+            }
+        }
+
+        internal void BlockNextFetch()
+        {
+            lock (_gate)
+            {
+                if (_fetchRelease is not null) throw new InvalidOperationException("A fetch barrier is already armed.");
+                _fetchBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _fetchRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+
+        internal void ReleaseFetches()
+        {
+            TaskCompletionSource? release;
+            lock (_gate)
+            {
+                release = _fetchRelease;
+                _fetchRelease = null;
+                _fetchBlocked = null;
+            }
+            release?.TrySetResult();
+        }
+
+        public async ValueTask<MvtFetchResult> FetchAsync(
             TileId tile,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            lock (_gate) _fetches.Add(tile);
-            return new ValueTask<MvtFetchResult>(
-                MvtFetchResult.FromNoData(tile, NoDataReason.Empty));
+            Task? release = null;
+            lock (_gate)
+            {
+                _fetches.Add(tile);
+                if (_fetchRelease is not null)
+                {
+                    _fetchBlocked!.TrySetResult();
+                    release = _fetchRelease.Task;
+                }
+            }
+            if (release is not null) await release.WaitAsync(cancellationToken);
+            return _payload is null
+                ? MvtFetchResult.FromNoData(tile, NoDataReason.Empty)
+                : MvtFetchResult.FromData(tile, _payload);
         }
     }
 
@@ -1172,6 +2501,13 @@ public sealed class SampleLifecycleTests
         internal string? ThrowOn { get; init; }
         internal bool ThrowOnDispose { get; init; }
         internal int DisposeCount { get; private set; }
+
+        public Task CommitAsync(SampleCanonicalCommit commit)
+        {
+            _events.Add("commit");
+            ThrowIf("commit");
+            return Task.CompletedTask;
+        }
 
         public void SetAttribution(SampleAttributionSnapshot attribution)
         {

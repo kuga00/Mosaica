@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -709,7 +710,7 @@ public sealed class SampleAttributionTests
             | System.Reflection.BindingFlags.Public
             | System.Reflection.BindingFlags.DeclaredOnly);
         Assert.DoesNotContain(methods, method => method.GetCustomAttributes(inherit: true)
-            .Any(static attribute => attribute is FixtureFactAttribute));
+            .Any(static attribute => string.Equals(attribute.GetType().Name, "FixtureFactAttribute", StringComparison.Ordinal)));
         var source = File.ReadAllText(Repo("tests/Mosaica.Demo.Avalonia.Tests/SampleAttributionTests.cs"));
         Assert.DoesNotContain("MOSAICA_" + "SAMPLE_", source, StringComparison.Ordinal);
         var trait = Assert.Single(typeof(SampleAttributionTests).CustomAttributes,
@@ -728,7 +729,7 @@ public sealed class SampleAttributionTests
         Assert.DoesNotContain(assembly.GetExportedTypes(), static type => type.Name.Contains("Attribution", StringComparison.Ordinal));
         var constructor = Assert.Single(typeof(MapControlCommitTarget).GetConstructors(
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic));
-        var setter = constructor.GetParameters()[1];
+        var setter = Assert.Single(constructor.GetParameters());
         Assert.False(setter.HasDefaultValue);
         Assert.Equal(
             System.Reflection.NullabilityState.NotNull,
@@ -736,19 +737,125 @@ public sealed class SampleAttributionTests
     }
 
     [Fact]
-    public void A6_CommitIsAttributionFirstAndAttributionFaultPreventsSource()
+    public void A6_CanonicalCommitBuildsCompleteContentBeforeOneTargetCall()
     {
-        var snapshot = SampleAttributionManifest.Parse(Encoding.UTF8.GetBytes(ValidManifest())).Snapshot;
-        var options = new SampleOptions("style", "map", "source", 1, 2, 3,
-            AttributionManifestPath: "manifest");
-        var target = new CommitTarget();
-        SampleMapResources.CommitCore(target, options, snapshot, null, null);
-        Assert.Equal(new[] { "attribution", "center", "zoom", "source", "runtime", "diagnostics" }, target.Events);
+        var resources = File.ReadAllText(Path.Combine(RepoDirectory(), "samples/Mosaica.Demo.Avalonia/SampleMapResources.cs"));
+        var coordinator = File.ReadAllText(Path.Combine(RepoDirectory(), "samples/Mosaica.Demo.Avalonia/SampleCompositionCoordinator.cs"));
+        Assert.Contains("new MapContent(", resources, StringComparison.Ordinal);
+        Assert.Contains("CommitCoreAsync(target, options, _content", resources, StringComparison.Ordinal);
+        Assert.Contains("PmTilesMapSourceBinding.Create(source", resources, StringComparison.Ordinal);
+        Assert.Contains("PmTilesMapSourceBinding.CreateWithVerifiedStyleAttributionReplacement(", resources, StringComparison.Ordinal);
+        Assert.Contains("manifest.Binding.SourceAttribution", resources, StringComparison.Ordinal);
+        Assert.Contains("SampleAttributionResourceKind.Schema", resources, StringComparison.Ordinal);
+        Assert.Contains("SampleAttributionResourceKind.Font", resources, StringComparison.Ordinal);
+        Assert.Contains("SampleAttributionResourceKind.Icon", resources, StringComparison.Ordinal);
+        Assert.Contains("if (context.Style.Glyphs is { } glyphs)", resources, StringComparison.Ordinal);
+        Assert.Contains("if (context.Style.Sprite is { } sprite)", resources, StringComparison.Ordinal);
+        Assert.Contains("glyphs,\n                glyphs,", resources, StringComparison.Ordinal);
+        Assert.Contains("sprite,\n                sprite,", resources, StringComparison.Ordinal);
+        Assert.Contains("entry.ProviderId", resources, StringComparison.Ordinal);
+        Assert.Contains(".Distinct()", resources, StringComparison.Ordinal);
+        Assert.DoesNotContain("AttributionDeclaration.NotRequired", resources, StringComparison.Ordinal);
+        Assert.Contains("AttributionResourceOriginKind.Uri", resources, StringComparison.Ordinal);
+        Assert.Contains("AttributionPolicy.RequireResolved", resources, StringComparison.Ordinal);
+        Assert.Contains("AttributionInputKind.Caller", resources, StringComparison.Ordinal);
+        Assert.Contains("CreateOverlays(new LngLat", resources, StringComparison.Ordinal);
+        Assert.DoesNotContain("LabelTrace", resources, StringComparison.Ordinal);
+        Assert.DoesNotContain("LabelPathDiagnostic", resources, StringComparison.Ordinal);
+        Assert.DoesNotContain("CommitCore(", resources, StringComparison.Ordinal);
+        Assert.Contains("composed.CommitAsync(_target, options)", coordinator, StringComparison.Ordinal);
+    }
 
-        var throwing = new CommitTarget { ThrowAttribution = true };
-        Assert.Throws<InvalidOperationException>(() =>
-            SampleMapResources.CommitCore(throwing, options, snapshot, null, null));
-        Assert.Equal(new[] { "attribution" }, throwing.Events);
+    [Fact]
+    public async Task A2_ProductionCreateContentBuildsExactFourAttributionBuckets()
+    {
+        const string glyphs = "https://assets.test/fonts/{fontstack}/{range}.pbf?raw=opaque";
+        const string sprite = "https://assets.test/sprite-root";
+        var styleJson = "{\"version\":8,\"glyphs\":" + JsonSerializer.Serialize(glyphs)
+            + ",\"sprite\":" + JsonSerializer.Serialize(sprite)
+            + ",\"sources\":{\"source\":{\"type\":\"vector\",\"url\":\"pmtiles://map\",\"attribution\":\"Raw source\"}},"
+            + "\"layers\":[{\"id\":\"water\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"water\"}]}";
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(styleJson),
+            new StyleBaseLocation("file:///style.json"));
+        var runtime = new StyleRuntimeBinding(context, new MissingAssetResolver());
+        await using var source = await OpenSyntheticSource(null);
+        var shared = new SampleAttributionEntry(
+            "custom-style",
+            "Custom style and schema",
+            ["style", "schema"],
+            [new SampleAttributionLink(SampleAttributionLinkKind.License, "Style licence", new Uri("https://example.test/style"))]);
+        var snapshot = new SampleAttributionSnapshot(
+            [
+                new("data", SampleAttributionResourceKind.Data, "Data"),
+                new("style", SampleAttributionResourceKind.Style, "Style"),
+                new("schema", SampleAttributionResourceKind.Schema, "Schema"),
+                new("glyphs", SampleAttributionResourceKind.Glyphs, "Glyphs"),
+                new("font", SampleAttributionResourceKind.Font, "Font"),
+                new("sprite", SampleAttributionResourceKind.Sprite, "Sprite"),
+                new("icon", SampleAttributionResourceKind.Icon, "Icon"),
+            ],
+            [
+                new("gsi-data", "GSI data", ["data"], [new(SampleAttributionLinkKind.Provider, "GSI", new Uri("https://example.test/gsi"))]),
+                new("style-provider", "Style credit", ["style"], [new(SampleAttributionLinkKind.License, "Style", new Uri("https://example.test/style-only"))]),
+                new("schema-provider", "Schema credit", ["schema"], [new(SampleAttributionLinkKind.License, "Schema", new Uri("https://example.test/schema"))]),
+                shared,
+                shared,
+                new("glyph-provider", "Glyph credit", ["glyphs"], [new(SampleAttributionLinkKind.License, "Glyph", new Uri("https://example.test/glyph"))]),
+                new("font-provider", "Font credit", ["font"], [new(SampleAttributionLinkKind.License, "Font", new Uri("https://example.test/font"))]),
+                new("sprite-provider", "Sprite credit", ["sprite"], [new(SampleAttributionLinkKind.License, "Sprite", new Uri("https://example.test/sprite"))]),
+                new("icon-provider", "Icon credit", ["icon"], [new(SampleAttributionLinkKind.License, "Icon", new Uri("https://example.test/icon"))]),
+            ]);
+
+        var content = SampleMapResources.CreateContentObservationForTesting(
+            context, source, runtime, snapshot, "Raw source");
+
+        Assert.Equal("RequireResolved", content.AttributionPolicy, StringComparer.Ordinal);
+        Assert.Equal(4, content.Bindings.Count);
+        var data = Assert.Single(content.Bindings, static binding => binding.Kind == "Data");
+        Assert.Equal(source.Metadata.ContentIdentity, data.ContentIdentity, StringComparer.Ordinal);
+        Assert.Equal("Archive", data.Origin, StringComparer.Ordinal);
+        Assert.Equal(new[] { "gsi-data" }, Assert.Single(data.Inputs).ProviderIds);
+        var style = Assert.Single(content.Bindings, static binding => binding.Kind == "Style");
+        Assert.Equal(new[] { "style-provider", "schema-provider", "custom-style" },
+            Assert.Single(style.Inputs).ProviderIds);
+        var glyph = Assert.Single(content.Bindings, static binding => binding.Kind == "Glyphs");
+        var icon = Assert.Single(content.Bindings, static binding => binding.Kind == "Sprite");
+        Assert.Equal((glyphs, glyphs, "Uri"), (glyph.ResourceId, glyph.ContentIdentity, glyph.Origin));
+        Assert.Equal((sprite, sprite, "Uri"), (icon.ResourceId, icon.ContentIdentity, icon.Origin));
+        Assert.Equal(new[] { "glyph-provider", "font-provider" }, Assert.Single(glyph.Inputs).ProviderIds);
+        Assert.Equal(new[] { "sprite-provider", "icon-provider" }, Assert.Single(icon.Inputs).ProviderIds);
+        Assert.All(content.Bindings.Select(static binding => Assert.Single(binding.Inputs)), input =>
+        {
+            Assert.Equal("Caller", input.Kind, StringComparer.Ordinal);
+            Assert.Equal(0, input.Sequence);
+            Assert.Equal("Declared", input.DeclarationKind, StringComparer.Ordinal);
+        });
+        Assert.DoesNotContain(
+            content.Bindings.SelectMany(static binding => binding.Inputs).SelectMany(static input => input.ProviderIds),
+            static provider => provider.Contains("openstreetmap", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task A2_ProductionCreateContentRejectsAnActiveBucketWithoutDeclaration()
+    {
+        var context = StyleDocumentContext.Load(
+            "{\"version\":8,\"glyphs\":\"https://assets.test/{fontstack}/{range}.pbf\",\"sources\":{\"source\":{\"type\":\"vector\",\"url\":\"pmtiles://map\"}},\"layers\":[{\"id\":\"water\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"water\"}]}"u8,
+            new StyleBaseLocation("file:///style.json"));
+        var runtime = new StyleRuntimeBinding(context, new MissingAssetResolver());
+        await using var source = await OpenSyntheticSource(null);
+        var snapshot = new SampleAttributionSnapshot(
+            [
+                new("data", SampleAttributionResourceKind.Data, "Data"),
+                new("style", SampleAttributionResourceKind.Style, "Style"),
+                new("glyphs", SampleAttributionResourceKind.Glyphs, "Glyphs"),
+            ],
+            [new("base", "Base", ["data", "style"], [new(SampleAttributionLinkKind.License, "Base", new Uri("https://example.test/base"))])]);
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            SampleMapResources.CreateContentObservationForTesting(
+                context, source, runtime, snapshot, expectedStyleAttribution: null));
+        Assert.Contains("Glyphs+Font", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1014,7 +1121,8 @@ public sealed class SampleAttributionTests
 
             var methods = typeof(SampleAttributionTests).GetMethods(
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.DeclaredOnly);
-            Assert.DoesNotContain(methods, method => method.GetCustomAttributes(inherit: true).Any(static a => a is FixtureFactAttribute));
+            Assert.DoesNotContain(methods, method => method.GetCustomAttributes(inherit: true)
+                .Any(static attribute => string.Equals(attribute.GetType().Name, "FixtureFactAttribute", StringComparison.Ordinal)));
         }
         finally
         {
@@ -1663,6 +1771,11 @@ public sealed class SampleAttributionTests
     {
         internal List<string> Events { get; } = [];
         internal bool ThrowAttribution { get; init; }
+        public Task CommitAsync(SampleCanonicalCommit commit)
+        {
+            Events.Add("commit");
+            return Task.CompletedTask;
+        }
         public void SetAttribution(SampleAttributionSnapshot attribution)
         {
             Events.Add("attribution");
@@ -1689,5 +1802,41 @@ public sealed class SampleAttributionTests
         }
         public ValueTask<long?> GetLengthAsync(CancellationToken cancellationToken) =>
             ValueTask.FromResult<long?>(_bytes.Length);
+    }
+
+    private static ValueTask<PmTilesTileSource> OpenSyntheticSource(string? metadata) =>
+        PmTilesTileSource.OpenAsync(new MemoryReader(SyntheticArchive(metadata)), "source", CancellationToken.None);
+
+    private static byte[] SyntheticArchive(string? metadata)
+    {
+        var root = new byte[] { 1, 0, 1, 1, 1 };
+        var json = metadata is null ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(metadata);
+        var rootOffset = PmTilesHeader.SerializedLength;
+        var metadataOffset = rootOffset + root.Length;
+        var tileOffset = metadataOffset + json.Length;
+        var bytes = new byte[tileOffset + 1];
+        "PMTiles"u8.CopyTo(bytes);
+        bytes[7] = 3;
+        WriteUInt64(bytes, 8, rootOffset); WriteUInt64(bytes, 16, root.Length);
+        WriteUInt64(bytes, 24, metadataOffset); WriteUInt64(bytes, 32, json.Length);
+        WriteUInt64(bytes, 40, tileOffset); WriteUInt64(bytes, 48, 0);
+        WriteUInt64(bytes, 56, tileOffset); WriteUInt64(bytes, 64, 1);
+        WriteUInt64(bytes, 72, 1); WriteUInt64(bytes, 80, 1); WriteUInt64(bytes, 88, 1);
+        bytes[96] = 1; bytes[97] = 1; bytes[98] = 1; bytes[99] = 1;
+        bytes[100] = 0; bytes[101] = 0; bytes[118] = 0;
+        root.CopyTo(bytes, rootOffset); json.CopyTo(bytes, metadataOffset); bytes[tileOffset] = 1;
+        return bytes;
+    }
+
+    private static void WriteUInt64(byte[] destination, int offset, long value) =>
+        BinaryPrimitives.WriteUInt64LittleEndian(destination.AsSpan(offset), checked((ulong)value));
+
+    private sealed class MissingAssetResolver : IStyleAssetResolver
+    {
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken) =>
+            new(StyleAssetResult.FromNotFound());
+
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) =>
+            new(StyleAssetResult.FromNotFound());
     }
 }

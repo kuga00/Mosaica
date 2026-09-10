@@ -50,6 +50,13 @@ internal sealed class OverlayDrawOperation : ICustomDrawOperation
     internal static Action<SkiaSharp.SKMatrix, SkiaSharp.SKRectI>? CanvasMatrixForTesting { get; set; }
     internal static Action<string, SkiaSharp.SKPath, SkiaSharp.SKPaint>? BeforeDrawForTesting { get; set; }
     internal static Action<SkiaSharp.SKMatrix>? DrawCanvasMatrixForTesting { get; set; }
+    private static Func<ImmediateDrawingContext, ISkiaSharpApiLeaseFeature?>? FeatureLookupObserver;
+
+    internal static Func<ImmediateDrawingContext, ISkiaSharpApiLeaseFeature?>? FeatureLookupForTesting
+    {
+        get => Volatile.Read(ref FeatureLookupObserver);
+        set => Volatile.Write(ref FeatureLookupObserver, value);
+    }
 
     public bool HitTest(Point p) => Bounds.Contains(p);
 
@@ -61,7 +68,10 @@ internal sealed class OverlayDrawOperation : ICustomDrawOperation
         lock (_gate)
         {
             if (_disposed) return;
-            var feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+            var featureLookup = FeatureLookupForTesting;
+            var feature = featureLookup is null
+                ? context.TryGetFeature<ISkiaSharpApiLeaseFeature>()
+                : featureLookup(context);
             if (feature is null) return;
 
             RenderStageObserverForTesting?.Invoke("overlay");

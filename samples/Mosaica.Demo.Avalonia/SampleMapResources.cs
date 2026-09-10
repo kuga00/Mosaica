@@ -3,6 +3,8 @@ using System.Net.Http;
 using System.Text;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using Mosaica.Control;
+using Mosaica.Control.PmTiles;
 using Mosaica.PmTiles;
 using Mosaica.PmTiles.Io;
 using Mosaica.Rendering;
@@ -13,7 +15,7 @@ namespace Mosaica.Demo.Avalonia;
 
 /// <summary>
 /// Owns the resources composed by the sample worker.  The owner deliberately
-/// does not know about Avalonia; only <see cref="Commit"/> crosses the UI
+/// does not know about Avalonia; only <see cref="CommitAsync"/> crosses the UI
 /// boundary after composition has completed.
 /// </summary>
 internal sealed class SampleMapResources : ISampleComposedResources
@@ -32,18 +34,13 @@ internal sealed class SampleMapResources : ISampleComposedResources
     private readonly FileRandomAccessReader _reader;
     private readonly PmTilesTileSource _source;
     private readonly SampleDiagnosticSink _diagnosticSink;
-    private readonly LabelPathDiagnosticCollector? _labelTraceCollector;
-    private readonly LabelPathDiagnosticRegistrationToken? _labelTraceRegistration;
-    private readonly LabelTraceWriter? _labelTraceWriter;
+    private readonly MapContent _content;
     private Task? _disposeTask;
     private Exception? _cleanupFault;
     private int _disposeCount;
 
     private sealed record DisposeCapture(
         SampleDiagnosticSink DiagnosticSink,
-        LabelPathDiagnosticRegistrationToken? LabelTraceRegistration,
-        LabelPathDiagnosticCollector? LabelTraceCollector,
-        LabelTraceWriter? LabelTraceWriter,
         PmTilesTileSource Source,
         FileRandomAccessReader Reader,
         HttpClient HttpClient);
@@ -55,10 +52,8 @@ internal sealed class SampleMapResources : ISampleComposedResources
         PmTilesTileSource source,
         StyleRuntimeBinding binding,
         SampleDiagnosticSink diagnosticSink,
-        LabelPathDiagnosticCollector? labelTraceCollector,
-        LabelPathDiagnosticRegistrationToken? labelTraceRegistration,
-        LabelTraceWriter? labelTraceWriter,
-        SampleAttributionSnapshot attribution)
+        SampleAttributionSnapshot attribution,
+        string? expectedStyleAttribution)
     {
         Context = context;
         Style = context.Style;
@@ -67,10 +62,8 @@ internal sealed class SampleMapResources : ISampleComposedResources
         _source = source;
         RuntimeBinding = binding;
         _diagnosticSink = diagnosticSink;
-        _labelTraceCollector = labelTraceCollector;
-        _labelTraceRegistration = labelTraceRegistration;
-        _labelTraceWriter = labelTraceWriter;
         Attribution = attribution ?? throw new ArgumentNullException(nameof(attribution));
+        _content = CreateContent(context, source, binding, attribution, expectedStyleAttribution);
         Interlocked.Increment(ref _activeOwnerCount);
     }
 
@@ -82,10 +75,6 @@ internal sealed class SampleMapResources : ISampleComposedResources
     internal SampleAttributionSnapshot Attribution { get; }
     SampleAttributionSnapshot ISampleComposedResources.Attribution => Attribution;
     SampleDiagnosticSink ISampleComposedResources.DiagnosticSink => _diagnosticSink;
-    internal LabelPathDiagnosticCollector? LabelTraceCollectorForTesting => _labelTraceCollector;
-    internal bool LabelTraceFilterActiveForTesting => _labelTraceCollector?.HasLayerFilter == true;
-    internal IReadOnlyList<string> LabelTraceLayerIdsForTesting =>
-        _labelTraceCollector?.LayerFilterIds ?? Array.Empty<string>();
 
     internal bool IsDisposed
     {
@@ -140,9 +129,6 @@ internal sealed class SampleMapResources : ISampleComposedResources
         HttpClient? client = null;
         FileRandomAccessReader? reader = null;
         PmTilesTileSource? source = null;
-        LabelPathDiagnosticCollector? labelTraceCollector = null;
-        LabelPathDiagnosticRegistrationToken? labelTraceRegistration = null;
-        LabelTraceWriter? labelTraceWriter = null;
         SampleDiagnosticSink? diagnosticSink = null;
         try
         {
@@ -185,20 +171,6 @@ internal sealed class SampleMapResources : ISampleComposedResources
 
             client = CreateHttpClient();
             diagnosticSink = new SampleDiagnosticSink();
-            if (options.LabelTracePath is { } tracePath)
-            {
-                labelTraceCollector = new LabelPathDiagnosticCollector(
-                    LabelPathDiagnosticFilter.Create(options.LabelTraceLayerIds));
-                if (!LabelPathDiagnosticRegistry.TryAttach(
-                        diagnosticSink,
-                        labelTraceCollector,
-                        out labelTraceRegistration))
-                {
-                    throw new InvalidOperationException("The label trace sink is already registered.");
-                }
-
-                labelTraceWriter = new LabelTraceWriter(labelTraceCollector, tracePath);
-            }
             var resolver = new HttpStyleAssetResolver(client);
             var binding = new StyleRuntimeBinding(
                 context,
@@ -213,10 +185,8 @@ internal sealed class SampleMapResources : ISampleComposedResources
                 source,
                 binding,
                 diagnosticSink,
-                labelTraceCollector,
-                labelTraceRegistration,
-                labelTraceWriter,
-                manifest.Snapshot);
+                manifest.Snapshot,
+                manifest.Binding.SourceAttribution);
         }
         catch
         {
@@ -225,13 +195,6 @@ internal sealed class SampleMapResources : ISampleComposedResources
             // detaching the collector so no late callback can observe a
             // partially composed owner.
             diagnosticSink?.Retire();
-            LabelPathDiagnosticRegistry.Detach(labelTraceRegistration);
-            labelTraceCollector?.Retire();
-            if (labelTraceWriter is not null)
-            {
-                await labelTraceWriter.DisposeAsync().ConfigureAwait(false);
-            }
-
             await DisposePartialAsync(source, reader, client).ConfigureAwait(false);
             throw;
         }
@@ -315,33 +278,247 @@ internal sealed class SampleMapResources : ISampleComposedResources
         string sourceId) =>
         ValidateStyle(context, sourceId);
 
-    internal void Commit(
+    internal Task CommitAsync(
         ISampleMapCommitTarget target,
         SampleOptions options) =>
-        CommitCore(target, options, Attribution, _source, RuntimeBinding);
+        CommitCoreAsync(target, options, _content, CreateOverlays(new LngLat(options.Longitude, options.Latitude)));
 
     /// <summary>
     /// Applies composed camera and resource state in the one production order
     /// used by both the real owner and hermetic composition tests.
     /// </summary>
-    internal static void CommitCore(
+    internal static Task CommitCoreAsync(
         ISampleMapCommitTarget target,
         SampleOptions options,
-        SampleAttributionSnapshot attribution,
-        IMvtTileSource? source,
-        StyleRuntimeBinding? runtimeBinding)
+        MapContent content,
+        IReadOnlyList<MapOverlay> overlays)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(attribution);
+        ArgumentNullException.ThrowIfNull(content);
+        ArgumentNullException.ThrowIfNull(overlays);
         ValidateCommitOptions(options);
+        return target.CommitAsync(new SampleCanonicalCommit(
+            content,
+            new MapCamera(new LngLat(options.Longitude, options.Latitude), options.Zoom),
+            overlays));
+    }
 
-        target.SetAttribution(attribution);
-        target.SetCenter(new LngLat(options.Longitude, options.Latitude));
-        target.SetZoom(options.Zoom);
-        target.SetSource(source);
-        target.SetRuntimeBinding(runtimeBinding);
-        target.SetTileVisibilityDiagnosticsEnabled(true);
+    internal static SampleCanonicalCommit CreateCanonicalCommitForTesting(
+        IMvtTileSource source,
+        StyleRuntimeBinding runtimeBinding,
+        SampleOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(runtimeBinding);
+        ArgumentNullException.ThrowIfNull(options);
+        ValidateCommitOptions(options);
+        var style = runtimeBinding.Context.Style;
+        var sourceBinding = MapSourceBinding.CreateCaller(
+            source,
+            style,
+            source.Descriptor.Id,
+            "recording-content",
+            AttributionResourceOriginKind.Generated,
+            []);
+        var content = new MapContent(
+            [sourceBinding],
+            MapStyleBinding.Create(style, []),
+            runtimeBinding,
+            [],
+            AttributionPolicy.AllowUnknown);
+        return new SampleCanonicalCommit(
+            content,
+            new MapCamera(new LngLat(options.Longitude, options.Latitude), options.Zoom),
+            CreateOverlays(new LngLat(options.Longitude, options.Latitude)));
+    }
+
+    internal static MapContent CreateContent(
+        StyleDocumentContext context,
+        PmTilesTileSource source,
+        StyleRuntimeBinding runtimeBinding,
+        SampleAttributionSnapshot attribution,
+        string? expectedStyleAttribution)
+    {
+        var dataInputs = CreateAttributionInputs(attribution, SampleAttributionResourceKind.Data);
+        var styleInputs = CreateAttributionInputs(
+            attribution,
+            SampleAttributionResourceKind.Style,
+            SampleAttributionResourceKind.Schema);
+        var sourceBinding = expectedStyleAttribution is null
+            ? PmTilesMapSourceBinding.Create(source, context.Style, source.Descriptor.Id, dataInputs)
+            : PmTilesMapSourceBinding.CreateWithVerifiedStyleAttributionReplacement(
+                source,
+                context.Style,
+                source.Descriptor.Id,
+                dataInputs,
+                expectedStyleAttribution);
+        var sources = new[] { sourceBinding };
+        var assets = new List<MapAssetBinding>(2);
+        var hasGlyphCoverage = attribution.Resources.Any(static resource =>
+            resource.Kind is SampleAttributionResourceKind.Glyphs or SampleAttributionResourceKind.Font);
+        if (context.Style.Glyphs is null && hasGlyphCoverage)
+        {
+            throw new InvalidOperationException(
+                "Glyphs and Font attribution resources require a glyph template.");
+        }
+
+        var hasSpriteCoverage = attribution.Resources.Any(static resource =>
+            resource.Kind is SampleAttributionResourceKind.Sprite or SampleAttributionResourceKind.Icon);
+        if (context.Style.Sprite is null && hasSpriteCoverage)
+        {
+            throw new InvalidOperationException(
+                "Sprite and Icon attribution resources require a sprite template.");
+        }
+
+        if (context.Style.Glyphs is { } glyphs)
+        {
+            ValidateRemoteAsset(glyphs, "glyphs");
+            assets.Add(MapAssetBinding.CreateCaller(
+                AttributionResourceKind.Glyphs,
+                glyphs,
+                glyphs,
+                AttributionResourceOriginKind.Uri,
+                CreateAttributionInputs(
+                    attribution,
+                    SampleAttributionResourceKind.Glyphs,
+                    SampleAttributionResourceKind.Font)));
+        }
+        if (context.Style.Sprite is { } sprite)
+        {
+            ValidateRemoteAsset(sprite, "sprite");
+            assets.Add(MapAssetBinding.CreateCaller(
+                AttributionResourceKind.Sprite,
+                sprite,
+                sprite,
+                AttributionResourceOriginKind.Uri,
+                CreateAttributionInputs(
+                    attribution,
+                    SampleAttributionResourceKind.Sprite,
+                    SampleAttributionResourceKind.Icon)));
+        }
+        return new MapContent(
+            sources,
+            MapStyleBinding.Create(context.Style, styleInputs),
+            runtimeBinding,
+            assets,
+            AttributionPolicy.RequireResolved);
+    }
+
+    internal static SampleMapContentObservation CreateContentObservationForTesting(
+        StyleDocumentContext context,
+        PmTilesTileSource source,
+        StyleRuntimeBinding runtimeBinding,
+        SampleAttributionSnapshot attribution,
+        string? expectedStyleAttribution)
+    {
+        var content = CreateContent(context, source, runtimeBinding, attribution, expectedStyleAttribution);
+        var bindings = content.Sources.Select(static binding => Observe(
+                binding.ResourceKey.Kind,
+                binding.ResourceKey.ResourceId,
+                binding.ResourceKey.ContentIdentity,
+                binding.ResourceKey.OriginKind,
+                binding.Inputs))
+            .Append(Observe(
+                content.Style.ResourceKey.Kind,
+                content.Style.ResourceKey.ResourceId,
+                content.Style.ResourceKey.ContentIdentity,
+                content.Style.ResourceKey.OriginKind,
+                content.Style.Inputs))
+            .Concat(content.Assets.Select(static binding => Observe(
+                binding.ResourceKey.Kind,
+                binding.ResourceKey.ResourceId,
+                binding.ResourceKey.ContentIdentity,
+                binding.ResourceKey.OriginKind,
+                binding.Inputs)))
+            .ToArray();
+        return new SampleMapContentObservation(
+            content.AttributionPolicy.ToString(),
+            Array.AsReadOnly(bindings));
+
+        static SampleMapBindingObservation Observe(
+            AttributionResourceKind kind,
+            string resourceId,
+            string contentIdentity,
+            AttributionResourceOriginKind origin,
+            IReadOnlyList<AttributionContribution> inputs) =>
+            new(
+                kind.ToString(),
+                resourceId,
+                contentIdentity,
+                origin.ToString(),
+                Array.AsReadOnly(inputs.Select(static input => new SampleMapInputObservation(
+                    input.InputKind.ToString(),
+                    input.InputSequence,
+                    input.Declaration.Kind.ToString(),
+                    Array.AsReadOnly(input.Declaration.Entries.Select(static entry => entry.ProviderId).ToArray())))
+                    .ToArray()));
+    }
+
+    private static IReadOnlyList<AttributionDeclarationInput> CreateAttributionInputs(
+        SampleAttributionSnapshot attribution,
+        params SampleAttributionResourceKind[] kinds)
+    {
+        var ids = attribution.Resources
+            .Where(resource => kinds.Contains(resource.Kind))
+            .Select(resource => resource.Id)
+            .ToHashSet(StringComparer.Ordinal);
+        var entries = attribution.Entries
+            .Where(entry => entry.AppliesTo.Any(ids.Contains))
+            .Select(static entry => new AttributionEntry(
+                entry.ProviderId,
+                entry.DisplayText,
+                entry.Links.Select(static link => new AttributionLink(
+                    (AttributionLinkKind)link.Kind,
+                    link.Label,
+                    link.Uri)).ToArray()))
+            .Distinct()
+            .ToArray();
+        if (entries.Length == 0)
+            throw new InvalidOperationException($"Active attribution bucket '{string.Join("+", kinds)}' has no declaration.");
+        return [new AttributionDeclarationInput(
+            AttributionInputKind.Caller,
+            0,
+            AttributionDeclaration.Declared(entries))];
+    }
+
+    internal static IReadOnlyList<string> OverlayIdsForTesting(LngLat center) =>
+        CreateOverlays(center).Select(static overlay => overlay.Id).ToArray();
+
+    internal static IReadOnlyList<int> OverlayZIndicesForTesting(LngLat center) =>
+        CreateOverlays(center).Select(static overlay => overlay.ZIndex).ToArray();
+
+    internal static int PolygonHoleCountForTesting(LngLat center) =>
+        ((MapPolygon)CreateOverlays(center)[0]).Holes.Count;
+
+    private static IReadOnlyList<MapOverlay> CreateOverlays(LngLat center)
+    {
+        var projected = WebMercator.Project(center);
+        LngLat Offset(double x, double y) => WebMercator.Unproject(new WorldXY(projected.X + x, projected.Y + y));
+        var marker = new MapMarker(
+            "sample-marker",
+            center,
+            new MapOverlayColor(239, 68, 68, 255),
+            18,
+            strokeColor: new MapOverlayColor(250, 204, 21, 255),
+            strokeWidth: 2,
+            zIndex: 30);
+        var line = new MapPolyline(
+            "sample-route",
+            [Offset(-1400, -500), center, Offset(1500, -300)],
+            new MapOverlayColor(37, 99, 235, 255),
+            1,
+            zIndex: 20);
+        var polygon = new MapPolygon(
+            "sample-area",
+            [Offset(-1000, -850), Offset(1000, -850), Offset(1000, 850), Offset(-1000, 850)],
+            [[Offset(350, -250), Offset(750, -250), Offset(750, 250), Offset(350, 250)]],
+            new MapOverlayColor(16, 185, 129, 255),
+            1,
+            new MapOverlayColor(5, 150, 105, 255),
+            2,
+            zIndex: 10);
+        return Array.AsReadOnly<MapOverlay>([polygon, line, marker]);
     }
 
     private static void ValidateCommitOptions(SampleOptions options)
@@ -357,9 +534,9 @@ internal sealed class SampleMapResources : ISampleComposedResources
         }
     }
 
-    void ISampleComposedResources.Commit(
+    Task ISampleComposedResources.CommitAsync(
         ISampleMapCommitTarget target,
-        SampleOptions options) => Commit(target, options);
+        SampleOptions options) => CommitAsync(target, options);
 
     public ValueTask DisposeAsync()
     {
@@ -380,9 +557,6 @@ internal sealed class SampleMapResources : ISampleComposedResources
             completion = completionSource.Task;
             capture = new DisposeCapture(
                 _diagnosticSink,
-                _labelTraceRegistration,
-                _labelTraceCollector,
-                _labelTraceWriter,
                 _source,
                 _reader,
                 _httpClient);
@@ -418,15 +592,7 @@ internal sealed class SampleMapResources : ISampleComposedResources
             catch { }
 
             capture.DiagnosticSink.Retire();
-            LabelPathDiagnosticRegistry.Detach(capture.LabelTraceRegistration);
-            capture.LabelTraceCollector?.Retire();
             ObserveDisposeOrder("collector-retire");
-            if (capture.LabelTraceWriter is not null)
-            {
-                await capture.LabelTraceWriter.DisposeAsync().ConfigureAwait(false);
-                ObserveDisposeOrder("writer-dispose");
-            }
-
             Exception? primary = await DisposePartialAsync(
                     capture.Source,
                     capture.Reader,
@@ -592,6 +758,23 @@ internal sealed class SampleMapResources : ISampleComposedResources
         return first;
     }
 }
+
+internal sealed record SampleMapContentObservation(
+    string AttributionPolicy,
+    IReadOnlyList<SampleMapBindingObservation> Bindings);
+
+internal sealed record SampleMapBindingObservation(
+    string Kind,
+    string ResourceId,
+    string ContentIdentity,
+    string Origin,
+    IReadOnlyList<SampleMapInputObservation> Inputs);
+
+internal sealed record SampleMapInputObservation(
+    string Kind,
+    long Sequence,
+    string DeclarationKind,
+    IReadOnlyList<string> ProviderIds);
 
 internal readonly record struct ResourceCleanupCounts(
     int Source,

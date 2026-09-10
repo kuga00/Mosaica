@@ -378,14 +378,19 @@ public sealed class MultiSourceMapSessionTests
         session.Start();
         var registry = session.RuntimeForTesting!.LineRepeatPhaseRegistry;
 
-        using var partial = await AcquireAsync(session, static frame => !frame.IsComplete);
+        using var partial = await AcquireAsync(session, frame =>
+            !frame.IsComplete
+            && frame.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Provisional
+            && frame.LabelPlanForTesting.Placements.Any(static item => item.LineRepeatDisplayIdentity is not null));
         Assert.Equal(0UL, registry.CommitEpoch);
-        Assert.Contains(partial.LabelPlanForTesting.Placements,
-            static item => item.LineRepeatDisplayIdentity is not null);
+        Assert.Equal(LinePhaseAttemptOutcome.Provisional, partial.LabelPlanForTesting.LinePhaseAttempt.Outcome);
         blocked.Release.TrySetResult(true);
 
         var complete = await AcquireAsync(session, frame =>
-            frame.IsComplete && registry.CommitEpoch == 1);
+            frame.IsComplete
+            && frame.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed
+            && registry.CommitEpoch == 1);
+        Assert.Equal(LinePhaseAttemptOutcome.Committed, complete.LabelPlanForTesting.LinePhaseAttempt.Outcome);
         Assert.Equal(1UL, registry.CommitEpoch);
         Assert.Equal(1UL, session.CurrentLinePhaseTokenForTesting!.NextBuildAttemptSequence);
         Assert.True(registry.ContentKeyCount > 0);
@@ -1087,18 +1092,108 @@ public sealed class MultiSourceMapSessionTests
     [Fact]
     public async Task D0b2_A9l_OneBranchProvisionalThenCommittedMatchesMapSession()
     {
-        var single = await CaptureLineProgressionParityAsync(multiSource: false);
-        var multi = await CaptureLineProgressionParityAsync(multiSource: true);
+        var single = await CaptureProgressiveSessionAsync(multiSource: false);
+        var multi = await CaptureProgressiveSessionAsync(multiSource: true);
 
-        Assert.Equal(single.Outcomes, multi.Outcomes);
-        Assert.Equal(single.DescriptorCounts, multi.DescriptorCounts);
-        Assert.Equal(single.ProvisionalPlacements, multi.ProvisionalPlacements);
-        Assert.Equal(single.CommittedPlacements, multi.CommittedPlacements);
-        Assert.Equal(
-            [LinePhaseAttemptOutcome.Provisional, LinePhaseAttemptOutcome.Committed],
-            single.Outcomes);
-        Assert.All(single.DescriptorCounts, static count => Assert.True(count > 0));
-        Assert.Equal(single.ProvisionalPlacements, single.CommittedPlacements);
+        Assert.True(single.ProvisionalNonEmpty);
+        Assert.True(multi.ProvisionalNonEmpty);
+        Assert.Equal(LinePhaseAttemptOutcome.Provisional, single.ProvisionalOutcome);
+        Assert.Equal(LinePhaseAttemptOutcome.Provisional, multi.ProvisionalOutcome);
+        Assert.Equal(LinePhaseAttemptOutcome.Committed, single.FinalOutcome);
+        Assert.Equal(LinePhaseAttemptOutcome.Committed, multi.FinalOutcome);
+        Assert.Equal(single.FinalDescriptorCount, multi.FinalDescriptorCount);
+        Assert.Equal(single.FinalPlacements, multi.FinalPlacements);
+        Assert.Equal(single.FinalPixels, multi.FinalPixels);
+        Assert.Equal(4, single.FinalDescriptorCount);
+        Assert.Equal(4, single.FinalPlacements.Length);
+        Assert.Equal(1UL, single.CommitEpoch);
+        Assert.Equal(1UL, multi.CommitEpoch);
+        Assert.Equal(0, single.ActiveFrameKeyCount);
+        Assert.Equal(0, multi.ActiveFrameKeyCount);
+        Assert.Equal(1, single.ProvisionalDisposeCount);
+        Assert.Equal(1, multi.ProvisionalDisposeCount);
+        Assert.Equal(1, single.FinalDisposeCount);
+        Assert.Equal(1, multi.FinalDisposeCount);
+        Assert.Equal(0, single.ActiveFetchCount);
+        Assert.Equal(0, multi.ActiveFetchCount);
+        Assert.Equal(0, single.UnfinishedReleaseCount);
+        Assert.Equal(0, multi.UnfinishedReleaseCount);
+        Assert.True(single.SessionClean);
+        Assert.True(multi.SessionClean);
+    }
+
+    [Fact]
+    public void P8_3_C1F_A9lProgressionOracleAcceptsIndependentLegalSchedules()
+    {
+        Assert.True(AcceptProgression(
+            [
+                new(LinePhaseAttemptOutcome.Provisional, 3, HasDrawable: true, IsComplete: false),
+                new(LinePhaseAttemptOutcome.Committed, 4, HasDrawable: true, IsComplete: true),
+            ],
+            expectedFinalDescriptorCount: 4));
+        Assert.True(AcceptProgression(
+            [
+                new(LinePhaseAttemptOutcome.Provisional, 4, HasDrawable: true, IsComplete: false),
+                new(LinePhaseAttemptOutcome.Committed, 4, HasDrawable: true, IsComplete: true),
+            ],
+            expectedFinalDescriptorCount: 4));
+        Assert.False(AcceptProgression(
+            [
+                new(LinePhaseAttemptOutcome.Committed, 3, HasDrawable: true, IsComplete: false),
+                new(LinePhaseAttemptOutcome.Committed, 4, HasDrawable: true, IsComplete: true),
+            ],
+            expectedFinalDescriptorCount: 4));
+        Assert.False(AcceptProgression(
+            [
+                new(LinePhaseAttemptOutcome.Provisional, 0, HasDrawable: false, IsComplete: false),
+                new(LinePhaseAttemptOutcome.Committed, 4, HasDrawable: true, IsComplete: true),
+            ],
+            expectedFinalDescriptorCount: 4));
+        Assert.False(AcceptProgression(
+            [
+                new(LinePhaseAttemptOutcome.Committed, 3, HasDrawable: true, IsComplete: false),
+                new(LinePhaseAttemptOutcome.Provisional, 4, HasDrawable: true, IsComplete: false),
+                new(LinePhaseAttemptOutcome.Committed, 4, HasDrawable: true, IsComplete: true),
+            ],
+            expectedFinalDescriptorCount: 4));
+        Assert.False(AcceptProgression(
+            [
+                new(LinePhaseAttemptOutcome.Provisional, 0, HasDrawable: false, IsComplete: false),
+                new(LinePhaseAttemptOutcome.Provisional, 4, HasDrawable: true, IsComplete: false),
+                new(LinePhaseAttemptOutcome.Committed, 4, HasDrawable: true, IsComplete: true),
+            ],
+            expectedFinalDescriptorCount: 4));
+        Assert.False(AcceptProgression(
+            [
+                new(LinePhaseAttemptOutcome.Provisional, 3, HasDrawable: true, IsComplete: false),
+            ],
+            expectedFinalDescriptorCount: 4));
+    }
+
+    [Fact]
+    public async Task P8_3_C1F_A2_TestPresentationOwnerKeepsPresentableFrameAcrossRejectsAndSwapsAtomically()
+    {
+        await ExerciseSinglePresentationOwnerAsync();
+        await ExerciseMultiPresentationOwnerAsync();
+    }
+
+    [Fact]
+    public void P8_3_C1F_A9lSourceShapeDoesNotComparePartialCountSequences()
+    {
+        var source = ReadCurrentTestSource();
+        var start = source.IndexOf(
+            "public async Task D0b2_A9l_OneBranchProvisionalThenCommittedMatchesMapSession()",
+            StringComparison.Ordinal);
+        var end = source.IndexOf(
+            "public async Task D0b2_A9l_LineCapableCompleteEmptyCommitsAndCleansUpWithSessionParity()",
+            start,
+            StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start);
+        var body = source.Substring(start, end - start);
+        Assert.DoesNotContain("DescriptorCounts", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("ProvisionalPlacements", body, StringComparison.Ordinal);
+        Assert.Contains("FinalPlacements", body, StringComparison.Ordinal);
+        Assert.Contains("FinalPixels", body, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -4805,91 +4900,362 @@ public sealed class MultiSourceMapSessionTests
         throw new TimeoutException("The single-source runtime was not created.");
     }
 
-    private static async Task<LineProgressionParitySnapshot> CaptureLineProgressionParityAsync(
+    private static async Task<ProgressiveSessionSnapshot> CaptureProgressiveSessionAsync(
         bool multiSource)
     {
+        return multiSource
+            ? await CaptureProgressiveMultiSourceAsync()
+            : await CaptureProgressiveSingleSourceAsync();
+    }
+
+    private static async Task<ProgressiveSessionSnapshot> CaptureProgressiveSingleSourceAsync()
+    {
         var context = GlobalLineContext(singleSource: true);
+        var source = new ControlledPointLineGeometrySource("a");
         var settled = false;
         var hooks = new PointLabelCandidatePlannerTestHooks
         {
             LinePhaseInputSettledOverride = _ => Volatile.Read(ref settled),
         };
-        if (multiSource)
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.LineCandidateHooksForTesting = hooks;
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new FoundGlyphResolver()));
+        session.SetSource(source);
+        session.Start();
+
+        await source.AllTargetsStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var targets = session.TargetPlacementsForTesting
+            .Select(static placement => placement.Tile)
+            .Distinct()
+            .OrderBy(static tile => tile.Z)
+            .ThenBy(static tile => tile.Y)
+            .ThenBy(static tile => tile.X)
+            .ToArray();
+        Assert.Equal(4, targets.Length);
+        var held = targets[^1];
+        source.ReleaseExcept(held);
+        await WaitUntilAsync(() => source.UnfinishedReleaseCount == 1);
+
+        var provisional = await AcquireAsync(session, frame =>
         {
-            await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
-            session.LineCandidateHooksForTesting = hooks;
-            session.SetContent(
-                context.Style,
-                new StyleRuntimeBinding(context, new FoundGlyphResolver()),
-                [new(new CompositeSourceIdentity(
-                    Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "a"),
-                    new LineGeometrySource("a"))]);
-            session.Start();
-            using var provisional = await AcquireAsync(session, static frame =>
-                frame.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Provisional);
-            var first = Capture(provisional.LabelPlanForTesting);
-            Volatile.Write(ref settled, true);
-            var priorSequence = session.InvalidationSequence;
-            session.QueueInvalidationForTesting(session.Generation);
-            await WaitUntilAsync(() => session.InvalidationSequence > priorSequence);
-            using var committed = await AcquireAsync(session, static frame =>
-                frame.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed);
-            var second = Capture(committed.LabelPlanForTesting);
-            return Snapshot(first, second);
-        }
+            var plan = GetMapFramePlan(frame);
+            return frame.OriginsForTesting.Count < targets.Length
+                && plan.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Provisional
+                && plan.Placements.Count > 0;
+        });
+        var provisionalPlan = GetMapFramePlan(provisional);
+        var provisionalSnapshot = new ProgressionAttempt(
+            provisionalPlan.LinePhaseAttempt.Outcome,
+            provisionalPlan.LinePhaseAttempt.DescriptorCount,
+            HasDrawable: provisionalPlan.Placements.Count > 0,
+            IsComplete: provisional.OriginsForTesting.Count == targets.Length);
+        var provisionalPlacements = NormalizeLinePlacementsForProbe(provisionalPlan);
+        Assert.True(AcceptProgressionPrefix(provisionalSnapshot));
+        provisional.Dispose();
+        Assert.Equal(1, provisional.DisposeCountForTesting);
 
-        await using (var session = new MapSession(HeadlessRenderTests.Viewport()))
+        source.Release(held);
+        await source.WaitForIdleAsync(TimeSpan.FromSeconds(5));
+        Volatile.Write(ref settled, true);
+        session.Refresh();
+        var runtime = await WaitForMapRuntimeAsync(session);
+        var committed = await AcquireAsync(session, frame =>
         {
-            session.LineCandidateHooksForTesting = hooks;
-            session.SetRuntimeBinding(new StyleRuntimeBinding(context, new FoundGlyphResolver()));
-            session.SetSource(new LineGeometrySource("a"));
-            session.Start();
-            var provisional = await AcquireMapPlanAsync(session, LinePhaseAttemptOutcome.Provisional);
-            var first = Capture(provisional.Plan);
-            provisional.Frame.Dispose();
-            Volatile.Write(ref settled, true);
-            var committed = await AcquireMapPlanAsync(session, LinePhaseAttemptOutcome.Committed);
-            var second = Capture(committed.Plan);
-            committed.Frame.Dispose();
-            return Snapshot(first, second);
-        }
+            var plan = GetMapFramePlan(frame);
+            return frame.OriginsForTesting.Count == targets.Length
+                && plan.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed;
+        });
+        var committedPlan = GetMapFramePlan(committed);
+        var committedSnapshot = new ProgressionAttempt(
+            committedPlan.LinePhaseAttempt.Outcome,
+            committedPlan.LinePhaseAttempt.DescriptorCount,
+            HasDrawable: committedPlan.Placements.Count > 0,
+            IsComplete: committed.OriginsForTesting.Count == targets.Length);
+        Assert.True(AcceptProgression([provisionalSnapshot, committedSnapshot], targets.Length));
+        var finalPlacements = NormalizeLinePlacementsForProbe(committedPlan);
+        var finalPixels = RenderSingleFramePixels(committed);
+        var finalPinCount = committedPlan.PinCountForTesting;
+        committed.Dispose();
+        Assert.Equal(1, committed.DisposeCountForTesting);
+        Assert.Equal(finalPinCount, committedPlan.ReleasedPinCountForTesting);
+        Assert.True(committedPlan.IsDisposed);
+        var commitEpoch = runtime.LineRepeatPhaseRegistry.CommitEpoch;
+        var activeFrameKeyCount = runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount;
 
-        static (LinePhaseAttemptResult Attempt, string[] Placements) Capture(
-            ResolvedLabelFramePlan<SkiaPreparedTile> plan) =>
-            (plan.LinePhaseAttempt, plan.Placements.Select(static placement =>
-                $"{placement.LineRepeatDisplayIdentity is not null}/{placement.ScreenPosition.X:R}/" +
-                $"{placement.ScreenPosition.Y:R}/{placement.Glyphs.Count}").ToArray());
+        await session.DisposeAsync();
+        await source.WaitForIdleAsync(TimeSpan.FromSeconds(5));
+        return new ProgressiveSessionSnapshot(
+            ProvisionalNonEmpty: provisionalSnapshot.HasDrawable,
+            ProvisionalOutcome: provisionalSnapshot.Outcome,
+            ProvisionalDescriptorCount: provisionalSnapshot.DescriptorCount,
+            ProvisionalPlacements: provisionalPlacements,
+            FinalOutcome: committedSnapshot.Outcome,
+            FinalDescriptorCount: committedSnapshot.DescriptorCount,
+            FinalPlacements: finalPlacements,
+            FinalPixels: finalPixels,
+            CommitEpoch: commitEpoch,
+            ActiveFrameKeyCount: activeFrameKeyCount,
+            ProvisionalDisposeCount: provisional.DisposeCountForTesting,
+            FinalDisposeCount: committed.DisposeCountForTesting,
+            FinalPinCount: finalPinCount,
+            FinalReleasedPinCount: committedPlan.ReleasedPinCountForTesting,
+            ActiveFetchCount: source.ActiveFetchCount,
+            UnfinishedReleaseCount: source.UnfinishedReleaseCount,
+            SessionClean: session.CurrentHandleForTesting is null
+                && session.CurrentLinePhaseTokenForTesting is null
+                && session.RetainedLinePhaseTokenCountForTesting == 0
+                && runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount == 0);
+    }
 
-        static LineProgressionParitySnapshot Snapshot(
-            (LinePhaseAttemptResult Attempt, string[] Placements) first,
-            (LinePhaseAttemptResult Attempt, string[] Placements) second) =>
-            new(
-                [first.Attempt.Outcome, second.Attempt.Outcome],
-                [first.Attempt.DescriptorCount, second.Attempt.DescriptorCount],
-                first.Placements,
-                second.Placements);
-
-        static async Task<(MapFrame Frame, ResolvedLabelFramePlan<SkiaPreparedTile> Plan)> AcquireMapPlanAsync(
-            MapSession session,
-            LinePhaseAttemptOutcome outcome)
+    private static async Task<ProgressiveSessionSnapshot> CaptureProgressiveMultiSourceAsync()
+    {
+        var context = GlobalLineContext(singleSource: true);
+        var source = new ControlledPointLineGeometrySource("a");
+        var settled = false;
+        var hooks = new PointLabelCandidatePlannerTestHooks
         {
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-            while (DateTime.UtcNow < deadline)
-            {
-                var frame = session.TryAcquireFrame();
-                if (frame is null)
-                {
-                    await Task.Delay(10);
-                    continue;
-                }
-                var plan = (ResolvedLabelFramePlan<SkiaPreparedTile>?)
-                    typeof(MapFrame).GetField("_labelPlan", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                        .GetValue(frame);
-                if (plan?.LinePhaseAttempt.Outcome == outcome) return (frame, plan);
-                frame.Dispose();
-            }
-            throw new TimeoutException($"MapSession did not produce a {outcome} line phase.");
-        }
+            LinePhaseInputSettledOverride = _ => Volatile.Read(ref settled),
+        };
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.LineCandidateHooksForTesting = hooks;
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(
+                Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "a"), source)]);
+        session.Start();
+
+        await source.AllTargetsStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var branch = Assert.Single(session.BranchesForTesting);
+        var targets = branch.Targets
+            .Select(static placement => placement.Tile)
+            .Distinct()
+            .OrderBy(static tile => tile.Z)
+            .ThenBy(static tile => tile.Y)
+            .ThenBy(static tile => tile.X)
+            .ToArray();
+        Assert.Equal(4, targets.Length);
+        var held = targets[^1];
+        source.ReleaseExcept(held);
+        await WaitUntilAsync(() => source.UnfinishedReleaseCount == 1);
+
+        var provisional = await AcquireAsync(session, frame =>
+            !frame.IsComplete
+            && frame.Items.Select(static item => item.Placement.Tile).Distinct().Count() < targets.Length
+            && frame.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Provisional
+            && frame.LabelPlanForTesting.Placements.Count > 0);
+        var provisionalPlan = provisional.LabelPlanForTesting;
+        var provisionalSnapshot = new ProgressionAttempt(
+            provisionalPlan.LinePhaseAttempt.Outcome,
+            provisionalPlan.LinePhaseAttempt.DescriptorCount,
+            HasDrawable: provisionalPlan.Placements.Count > 0,
+            IsComplete: provisional.IsComplete);
+        var provisionalPlacements = NormalizeLinePlacementsForProbe(provisionalPlan);
+        Assert.True(AcceptProgressionPrefix(provisionalSnapshot));
+        provisional.Dispose();
+        Assert.Equal(1, provisional.DisposeCountForTesting);
+
+        source.Release(held);
+        await source.WaitForIdleAsync(TimeSpan.FromSeconds(5));
+        Volatile.Write(ref settled, true);
+        var priorSequence = session.InvalidationSequence;
+        session.QueueInvalidationForTesting(session.Generation);
+        await WaitUntilAsync(() => session.InvalidationSequence > priorSequence);
+        var runtime = Assert.IsType<SymbolPreparationRuntime>(session.RuntimeForTesting);
+        var committed = await AcquireAsync(session, frame =>
+            frame.IsComplete
+            && frame.LabelPlanForTesting.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed);
+        var committedPlan = committed.LabelPlanForTesting;
+        var committedSnapshot = new ProgressionAttempt(
+            committedPlan.LinePhaseAttempt.Outcome,
+            committedPlan.LinePhaseAttempt.DescriptorCount,
+            HasDrawable: committedPlan.Placements.Count > 0,
+            IsComplete: committed.IsComplete);
+        Assert.True(AcceptProgression([provisionalSnapshot, committedSnapshot], targets.Length));
+        var finalPlacements = NormalizeLinePlacementsForProbe(committedPlan);
+        var finalPixels = RenderMultiSourceFramePixels(committed);
+        var finalPinCount = committedPlan.PinCountForTesting;
+        committed.Dispose();
+        Assert.Equal(1, committed.DisposeCountForTesting);
+        Assert.Equal(finalPinCount, committedPlan.ReleasedPinCountForTesting);
+        Assert.True(committedPlan.IsDisposed);
+        var commitEpoch = runtime.LineRepeatPhaseRegistry.CommitEpoch;
+        var activeFrameKeyCount = runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount;
+
+        await session.DisposeAsync();
+        await source.WaitForIdleAsync(TimeSpan.FromSeconds(5));
+        return new ProgressiveSessionSnapshot(
+            ProvisionalNonEmpty: provisionalSnapshot.HasDrawable,
+            ProvisionalOutcome: provisionalSnapshot.Outcome,
+            ProvisionalDescriptorCount: provisionalSnapshot.DescriptorCount,
+            ProvisionalPlacements: provisionalPlacements,
+            FinalOutcome: committedSnapshot.Outcome,
+            FinalDescriptorCount: committedSnapshot.DescriptorCount,
+            FinalPlacements: finalPlacements,
+            FinalPixels: finalPixels,
+            CommitEpoch: commitEpoch,
+            ActiveFrameKeyCount: activeFrameKeyCount,
+            ProvisionalDisposeCount: provisional.DisposeCountForTesting,
+            FinalDisposeCount: committed.DisposeCountForTesting,
+            FinalPinCount: finalPinCount,
+            FinalReleasedPinCount: committedPlan.ReleasedPinCountForTesting,
+            ActiveFetchCount: source.ActiveFetchCount,
+            UnfinishedReleaseCount: source.UnfinishedReleaseCount,
+            SessionClean: session.BranchesForTesting.Count == 0
+                && session.CurrentLinePhaseTokenForTesting is null
+                && session.RetainedLinePhaseTokenCountForTesting == 0
+                && runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount == 0);
+    }
+
+    private static bool AcceptProgressionPrefix(ProgressionAttempt attempt) =>
+        attempt.Outcome == LinePhaseAttemptOutcome.Provisional
+        && attempt.DescriptorCount > 0
+        && attempt.HasDrawable
+        && !attempt.IsComplete;
+
+    private static bool AcceptProgression(
+        IReadOnlyList<ProgressionAttempt> attempts,
+        int expectedFinalDescriptorCount)
+    {
+        if (attempts.Count < 2) return false;
+        var final = attempts[^1];
+        var prefixes = attempts
+            .Take(attempts.Count - 1)
+            .ToArray();
+        return prefixes.Length >= 1
+            && prefixes.All(AcceptProgressionPrefix)
+            && final.Outcome == LinePhaseAttemptOutcome.Committed
+            && final.IsComplete
+            && final.HasDrawable
+            && final.DescriptorCount == expectedFinalDescriptorCount;
+    }
+
+    private static uint[] RenderSingleFramePixels(MapFrame frame)
+    {
+        using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        frame.Render(surface);
+        return Pixels(surface);
+    }
+
+    private static uint[] RenderMultiSourceFramePixels(MultiSourceMapFrame frame)
+    {
+        using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        frame.Render(surface);
+        return Pixels(surface);
+    }
+
+    private static async Task ExerciseSinglePresentationOwnerAsync()
+    {
+        const uint expectedColor = 0xFF336699u;
+        const uint rejectedColor = 0xFFCC5500u;
+        var context = PixelParityContext();
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.SetSource(new RenamedSource("a"));
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));
+        session.Start();
+        var owner = new TestPresentationOwner<MapFrame>(frame =>
+            RenderSingleFramePixels(frame).Contains(expectedColor));
+        var first = await AcquireCompleteSingleSourceParityFrameAsync(session);
+        Assert.True(owner.TryPresent(first));
+        Assert.Same(first, owner.Current);
+        var firstPixels = owner.RenderCurrent(RenderSingleFramePixels);
+        Assert.Contains(expectedColor, firstPixels);
+
+        Assert.False(owner.TryPresent((MapFrame?)null));
+        Assert.Same(first, owner.Current);
+        Assert.Equal(firstPixels, owner.RenderCurrent(RenderSingleFramePixels));
+
+        var rejectedContext = PixelParityContext("#CC5500");
+        await using var rejectedSession = new MapSession(HeadlessRenderTests.Viewport());
+        rejectedSession.SetSource(new RenamedSource("a"));
+        rejectedSession.SetRuntimeBinding(new StyleRuntimeBinding(rejectedContext, new NoopResolver()));
+        rejectedSession.Start();
+        var rejected = await AcquireCompleteSingleSourceParityFrameAsync(rejectedSession);
+        var rejectedPixels = RenderSingleFramePixels(rejected);
+        Assert.Contains(rejectedColor, rejectedPixels);
+        Assert.DoesNotContain(expectedColor, rejectedPixels);
+        Assert.False(owner.TryPresent(rejected));
+        Assert.Equal(1, rejected.DisposeCountForTesting);
+        Assert.Same(first, owner.Current);
+        Assert.Equal(firstPixels, owner.RenderCurrent(RenderSingleFramePixels));
+
+        var currentCamera = HeadlessRenderTests.Viewport().Camera;
+        session.SetCamera(new CameraState(
+            currentCamera.CenterWorld,
+            currentCamera.Zoom + 1,
+            currentCamera.BearingDegrees,
+            currentCamera.PaddingLogical));
+        var replacement = await AcquireCompleteSingleSourceParityFrameAsync(session);
+        Assert.True(owner.TryPresent(replacement));
+        Assert.Same(replacement, owner.Current);
+        Assert.Equal(1, first.DisposeCountForTesting);
+        Assert.Contains(expectedColor, owner.RenderCurrent(RenderSingleFramePixels));
+        owner.Dispose();
+        Assert.Null(owner.Current);
+        Assert.Equal(1, replacement.DisposeCountForTesting);
+        Assert.Equal(1, owner.RejectedCount);
+        Assert.Equal(1, owner.NullCandidateCount);
+    }
+
+    private static async Task ExerciseMultiPresentationOwnerAsync()
+    {
+        const uint expectedColor = 0xFF336699u;
+        const uint rejectedColor = 0xFFCC5500u;
+        var context = PixelParityContext();
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new RenamedSource("a"))]);
+        session.Start();
+        var owner = new TestPresentationOwner<MultiSourceMapFrame>(frame =>
+            RenderMultiSourceFramePixels(frame).Contains(expectedColor));
+        var first = await AcquireAsync(session, static frame => frame.IsComplete);
+        Assert.True(owner.TryPresent(first));
+        Assert.Same(first, owner.Current);
+        var firstPixels = owner.RenderCurrent(RenderMultiSourceFramePixels);
+        Assert.Contains(expectedColor, firstPixels);
+
+        Assert.False(owner.TryPresent((MultiSourceMapFrame?)null));
+        Assert.Same(first, owner.Current);
+        Assert.Equal(firstPixels, owner.RenderCurrent(RenderMultiSourceFramePixels));
+
+        var rejectedContext = PixelParityContext("#CC5500");
+        await using var rejectedSession = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        rejectedSession.SetContent(
+            rejectedContext.Style,
+            new StyleRuntimeBinding(rejectedContext, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new RenamedSource("a"))]);
+        rejectedSession.Start();
+        var rejected = await AcquireAsync(rejectedSession, static frame => frame.IsComplete);
+        var rejectedPixels = RenderMultiSourceFramePixels(rejected);
+        Assert.Contains(rejectedColor, rejectedPixels);
+        Assert.DoesNotContain(expectedColor, rejectedPixels);
+        Assert.False(owner.TryPresent(rejected));
+        Assert.Equal(1, rejected.DisposeCountForTesting);
+        Assert.Same(first, owner.Current);
+        Assert.Equal(firstPixels, owner.RenderCurrent(RenderMultiSourceFramePixels));
+
+        var viewport = HeadlessRenderTests.Viewport();
+        session.SetViewport(new ViewportSnapshot(
+            new CameraState(
+                viewport.Camera.CenterWorld,
+                viewport.Camera.Zoom + 1,
+                viewport.Camera.BearingDegrees,
+                viewport.Camera.PaddingLogical),
+            viewport.Metrics));
+        var replacement = await AcquireAsync(session, static frame => frame.IsComplete);
+        Assert.True(owner.TryPresent(replacement));
+        Assert.Same(replacement, owner.Current);
+        Assert.Equal(1, first.DisposeCountForTesting);
+        Assert.Contains(expectedColor, owner.RenderCurrent(RenderMultiSourceFramePixels));
+        owner.Dispose();
+        Assert.Null(owner.Current);
+        Assert.Equal(1, replacement.DisposeCountForTesting);
+        Assert.Equal(1, owner.RejectedCount);
+        Assert.Equal(1, owner.NullCandidateCount);
     }
 
     private static async Task<PartialParitySnapshot> CaptureSingleSourcePartialParityAsync(bool multiSource)
@@ -5182,11 +5548,30 @@ public sealed class MultiSourceMapSessionTests
         bool Scheduled,
         ulong ActiveTicket);
 
-    private sealed record LineProgressionParitySnapshot(
-        LinePhaseAttemptOutcome[] Outcomes,
-        int[] DescriptorCounts,
+    private readonly record struct ProgressionAttempt(
+        LinePhaseAttemptOutcome Outcome,
+        int DescriptorCount,
+        bool HasDrawable,
+        bool IsComplete);
+
+    private sealed record ProgressiveSessionSnapshot(
+        bool ProvisionalNonEmpty,
+        LinePhaseAttemptOutcome ProvisionalOutcome,
+        int ProvisionalDescriptorCount,
         string[] ProvisionalPlacements,
-        string[] CommittedPlacements);
+        LinePhaseAttemptOutcome FinalOutcome,
+        int FinalDescriptorCount,
+        string[] FinalPlacements,
+        uint[] FinalPixels,
+        ulong CommitEpoch,
+        int ActiveFrameKeyCount,
+        int ProvisionalDisposeCount,
+        int FinalDisposeCount,
+        int FinalPinCount,
+        int FinalReleasedPinCount,
+        int ActiveFetchCount,
+        int UnfinishedReleaseCount,
+        bool SessionClean);
 
     private sealed record CompleteEmptyLineParitySnapshot(
         LinePhaseAttemptOutcome LineOutcome,
@@ -5217,6 +5602,71 @@ public sealed class MultiSourceMapSessionTests
         int PinCount,
         int ReleasedPinCount,
         int FrameDisposeCount);
+
+    private sealed class TestPresentationOwner<TFrame>(Func<TFrame, bool> canPresent)
+        : IDisposable
+        where TFrame : class, IDisposable
+    {
+        private readonly object _gate = new();
+        private TFrame? _current;
+        private int _rejectedCount;
+        private int _nullCandidateCount;
+
+        internal TFrame? Current
+        {
+            get { lock (_gate) return _current; }
+        }
+
+        internal int RejectedCount => Volatile.Read(ref _rejectedCount);
+
+        internal int NullCandidateCount => Volatile.Read(ref _nullCandidateCount);
+
+        internal bool TryPresent(TFrame? candidate)
+        {
+            if (candidate is null)
+            {
+                Interlocked.Increment(ref _nullCandidateCount);
+                return false;
+            }
+
+            if (!canPresent(candidate))
+            {
+                candidate.Dispose();
+                Interlocked.Increment(ref _rejectedCount);
+                return false;
+            }
+
+            TFrame? previous;
+            lock (_gate)
+            {
+                previous = _current;
+                _current = candidate;
+            }
+            previous?.Dispose();
+            return true;
+        }
+
+        internal TResult RenderCurrent<TResult>(Func<TFrame, TResult> render)
+        {
+            TFrame current;
+            lock (_gate)
+            {
+                current = _current ?? throw new InvalidOperationException("No frame is currently presented.");
+            }
+            return render(current);
+        }
+
+        public void Dispose()
+        {
+            TFrame? previous;
+            lock (_gate)
+            {
+                previous = _current;
+                _current = null;
+            }
+            previous?.Dispose();
+        }
+    }
 
     private static async Task<MultiSourceMapFrame> AcquireAsync(
         MultiSourceMapSession session,

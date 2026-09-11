@@ -23,13 +23,12 @@ namespace Mosaica.Demo.Avalonia.Tests;
 public sealed class SampleAttributionTests
 {
     [Fact]
-    public void A7_ReadmeAndProjectStopCanonicalPublication()
+    public void A7_ReadmeAndProjectExposeCanonicalSourceOnlyPublication()
     {
         var readme = File.ReadAllText(Repo("README.md"));
-        Assert.DoesNotContain("正式 Avalonia サンプル", readme, StringComparison.Ordinal);
-        Assert.DoesNotContain("dotnet run --project samples/Mosaica.Demo.Avalonia", readme, StringComparison.Ordinal);
-        Assert.Contains("canonical sampleではありません", readme, StringComparison.Ordinal);
-        Assert.Contains("再配布や利用例へのコピーをしない", readme, StringComparison.Ordinal);
+        PublicationBoundary.AssertRootReadme(readme);
+        var sampleReadme = File.ReadAllText(Repo("samples/Mosaica.Demo.Avalonia/README.md"));
+        PublicationBoundary.AssertSampleReadme(sampleReadme);
         var project = File.ReadAllText(Repo("samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj"));
         Assert.Contains("<IsPackable>false</IsPackable>", project, StringComparison.Ordinal);
         Assert.Contains("<IsPublishable>false</IsPublishable>", project, StringComparison.Ordinal);
@@ -859,6 +858,113 @@ public sealed class SampleAttributionTests
     }
 
     [Fact]
+    public async Task P8B_P1_ActiveGlyphAndSpriteBindingsResolveAndMissingBindingFailsClosed()
+    {
+        const string glyphs = "https://assets.test/fonts/{fontstack}/{range}.pbf?raw=opaque";
+        const string sprite = "https://assets.test/sprite-root";
+        var styleJson = "{\"version\":8,\"glyphs\":" + JsonSerializer.Serialize(glyphs)
+            + ",\"sprite\":" + JsonSerializer.Serialize(sprite)
+            + ",\"sources\":{\"source\":{\"type\":\"vector\",\"url\":\"pmtiles://map\"}},"
+            + "\"layers\":[{\"id\":\"labels\",\"type\":\"symbol\",\"source\":\"source\",\"source-layer\":\"places\","
+            + "\"layout\":{\"text-field\":\"{name}\",\"icon-image\":\"marker\"}}]}";
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(styleJson),
+            new StyleBaseLocation("file:///style.json"));
+        var runtime = new StyleRuntimeBinding(context, new MissingAssetResolver());
+        await using var source = await OpenSyntheticSource(null);
+        var attribution = new SampleAttributionSnapshot(
+            [
+                new("data", SampleAttributionResourceKind.Data, "Data"),
+                new("style", SampleAttributionResourceKind.Style, "Style"),
+                new("glyphs", SampleAttributionResourceKind.Glyphs, glyphs),
+                new("font", SampleAttributionResourceKind.Font, "Font"),
+                new("sprite", SampleAttributionResourceKind.Sprite, sprite),
+                new("icon", SampleAttributionResourceKind.Icon, "Icon"),
+            ],
+            [
+                new("data-provider", "Data credit", ["data"], [new(SampleAttributionLinkKind.Provider, "Data", new Uri("https://example.test/data"))]),
+                new("style-provider", "Style credit", ["style"], [new(SampleAttributionLinkKind.License, "Style", new Uri("https://example.test/style"))]),
+                new("glyph-provider", "Glyph credit", ["glyphs", "font"], [new(SampleAttributionLinkKind.License, "Glyph", new Uri("https://example.test/glyph"))]),
+                new("sprite-provider", "Sprite credit", ["sprite", "icon"], [new(SampleAttributionLinkKind.License, "Sprite", new Uri("https://example.test/sprite"))]),
+            ]);
+
+        var observation = SampleMapResources.CreateContentObservationForTesting(
+            context, source, runtime, attribution, expectedStyleAttribution: null);
+        Assert.Equal("RequireResolved", observation.AttributionPolicy, StringComparer.Ordinal);
+        Assert.Equal(new[] { "Glyphs", "Sprite" },
+            observation.Bindings.Where(static binding => binding.Kind is "Glyphs" or "Sprite")
+                .Select(static binding => binding.Kind));
+        Assert.Contains("glyph-provider", observation.Bindings
+            .Single(static binding => binding.Kind == "Glyphs").Inputs.SelectMany(static input => input.ProviderIds));
+        Assert.Contains("sprite-provider", observation.Bindings
+            .Single(static binding => binding.Kind == "Sprite").Inputs.SelectMany(static input => input.ProviderIds));
+
+        // Resolve the same content through its internal MapContent seam without widening this test project's
+        // project references.  The resulting resolution is the attribution snapshot consumed by MapModel.
+        var createContent = typeof(SampleMapResources).GetMethod(
+            "CreateContent",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(createContent);
+        dynamic content = createContent!.Invoke(null, [context, source, runtime, attribution, null])!;
+        var resolve = content.GetType().GetMethod("Resolve", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(resolve);
+        dynamic resolved = resolve!.Invoke(content, new object?[] { 2d })!;
+        dynamic resolution = resolved.Item2;
+        Assert.Equal("Resolved", resolution.ComplianceState.ToString(), StringComparer.Ordinal);
+        var resolvedEntries = (System.Collections.IEnumerable)resolution.Entries;
+        var linksByProvider = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var item in resolvedEntries)
+        {
+            dynamic entry = item!;
+            var links = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var linkItem in (System.Collections.IEnumerable)entry.Links)
+            {
+                dynamic link = linkItem!;
+                links.Add(link.Uri.OriginalString);
+            }
+            linksByProvider[(string)entry.ProviderId] = links;
+        }
+        Assert.Contains("https://example.test/glyph", linksByProvider["glyph-provider"]);
+        Assert.Contains("https://example.test/sprite", linksByProvider["sprite-provider"]);
+
+        var contentType = ((object)content).GetType();
+        var constructor = contentType.GetConstructors()
+            .Single(static candidate => candidate.GetParameters().Length == 5);
+        var parameters = constructor.GetParameters();
+        var keptAssets = ((System.Collections.IEnumerable)contentType.GetProperty("Assets")!.GetValue(content)!)
+            .Cast<object>()
+            .Where(static asset => !string.Equals(
+                asset.GetType().GetProperty("Kind")!.GetValue(asset)!.ToString(),
+                "Sprite",
+                StringComparison.Ordinal))
+            .ToArray();
+        var assetElementType = parameters[3].ParameterType.GetGenericArguments()[0];
+        var missingBindingAssets = Array.CreateInstance(assetElementType, keptAssets.Length);
+        for (var index = 0; index < keptAssets.Length; index++)
+            missingBindingAssets.SetValue(keptAssets[index], index);
+        var requireResolved = Enum.Parse(parameters[4].ParameterType, "RequireResolved");
+        var missingBinding = Assert.Throws<System.Reflection.TargetInvocationException>(() => constructor.Invoke(
+            new object?[]
+            {
+                contentType.GetProperty("Sources")!.GetValue(content),
+                contentType.GetProperty("Style")!.GetValue(content),
+                contentType.GetProperty("RuntimeBinding")!.GetValue(content),
+                missingBindingAssets,
+                requireResolved,
+            }));
+        Assert.IsType<ArgumentException>(missingBinding.InnerException);
+        Assert.Contains("Asset binding", missingBinding.InnerException!.Message, StringComparison.Ordinal);
+
+        var missingDeclaration = new SampleAttributionSnapshot(
+            attribution.Resources,
+            attribution.Entries.Where(static entry => entry.ProviderId != "sprite-provider").ToArray());
+        var missing = Assert.Throws<InvalidOperationException>(() =>
+            SampleMapResources.CreateContentObservationForTesting(
+                context, source, runtime, missingDeclaration, expectedStyleAttribution: null));
+        Assert.Contains("Sprite+Icon", missing.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public Task A8_LauncherFaultReportsStatusWithoutClearingSnapshot() =>
         SampleLifecycleTests.RunOnUiThread(() =>
     {
@@ -874,23 +980,19 @@ public sealed class SampleAttributionTests
     });
 
     [Fact]
-    public void P8B_A1_ReadmeDescribesOnlyAnInternalProof()
+    public void P8B_A1_ReadmeDescribesOnlyACanonicalSourceExample()
     {
         var readme = File.ReadAllText(Repo("README.md"));
-        Assert.Contains("内部回帰・実機確認", readme, StringComparison.Ordinal);
-        Assert.Contains("canonical sampleではありません", readme, StringComparison.Ordinal);
-        Assert.Contains("再配布や利用例へのコピーをしない", readme, StringComparison.Ordinal);
-        Assert.Contains("manifestなしの起動例は掲載しない", readme, StringComparison.Ordinal);
-        Assert.Contains("利用者コードの実例、正式・supported・copy-ready sample ではない", readme, StringComparison.Ordinal);
-        Assert.DoesNotContain("サンプルは利用者コードの実例", readme, StringComparison.Ordinal);
-        Assert.DoesNotContain("正式 Avalonia sample", readme, StringComparison.Ordinal);
-        Assert.DoesNotContain("dotnet run --project samples/Mosaica.Demo.Avalonia", readme, StringComparison.Ordinal);
+        PublicationBoundary.AssertRootReadme(readme);
+        PublicationBoundary.AssertSampleReadme(File.ReadAllText(Repo("samples/Mosaica.Demo.Avalonia/README.md")));
     }
 
     [Fact]
     public void P8B_A2_TrackedPublicationSurfaceIsClosedAndSyntheticClassifierHasBothSigns()
     {
         var root = RepoDirectory();
+        var sampleReadmePath = Repo("samples/Mosaica.Demo.Avalonia/README.md");
+        var sampleReadme = File.ReadAllText(sampleReadmePath);
         var tracked = GitLines(root, "ls-files");
         foreach (var path in tracked.Where(PublicationBoundary.IsTextSurface))
         {
@@ -899,8 +1001,16 @@ public sealed class SampleAttributionTests
             PublicationBoundary.AssertTextAllowed(path, File.ReadAllText(fullPath));
         }
 
+        PublicationBoundary.AssertTextAllowed(
+            "samples/Mosaica.Demo.Avalonia/README.md", sampleReadme);
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSampleReadme(
+            MutatePowerShellCommand(sampleReadme, static body => body.TrimEnd() + "\ndotnet test\n")));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSampleReadme(
+            MutatePowerShellCommand(sampleReadme, static body => body.Replace("--style ", "--style-extra ", StringComparison.Ordinal))));
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSampleReadme(
+            MutatePowerShellCommand(sampleReadme, static body => body.TrimEnd() + "\ngh release create\n")));
         Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
-            "samples/Mosaica.Demo.Avalonia/README.md", "Mosaica.Demo.Avalonia"));
+            "samples/Mosaica.Demo.Avalonia/README.md", "```powershell\ndotnet pack samples/Mosaica.Demo.Avalonia\n```"));
         Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
             "docs/index.md", "samples/Mosaica.Demo.Avalonia"));
         Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
@@ -1352,6 +1462,185 @@ public sealed class SampleAttributionTests
         private static readonly Regex PromotionAction = new(
             @"(?ix)(?<![\w-])(?:dotnet\s+(?:pack|publish)|(?:dotnet\s+)?nuget\s+push|upload-artifact|Compress-Archive|git\s+archive|tar|zip)(?![\w-])",
             RegexOptions.CultureInvariant);
+        private static readonly string[] CanonicalRunTokens =
+        [
+            "dotnet", "run", "--project", "samples/Mosaica.Demo.Avalonia", "--",
+            "--style", "<absolute-path-to-style.json>",
+            "--pmtiles", "<absolute-path-to-map.pmtiles>",
+            "--attribution-manifest", "<absolute-path-to-attribution.json>",
+            "--source-id", "<style-source-id>",
+            "--longitude", "<longitude>",
+            "--latitude", "<latitude>",
+            "--zoom", "<zoom>",
+        ];
+
+        internal static void AssertRootReadme(string text)
+        {
+            var required = new[]
+            {
+                "canonical source example",
+                "samples/Mosaica.Demo.Avalonia/README.md",
+                "IsPackable=false",
+                "IsPublishable=false",
+                "not packaged",
+                "not release-ready",
+            };
+            foreach (var value in required)
+            {
+                if (!text.Contains(value, StringComparison.Ordinal))
+                    throw new InvalidDataException($"Root README is missing canonical source boundary: {value}");
+            }
+            AssertNoPositivePlatformOrReleaseClaims(text);
+
+            var forbidden = new[]
+            {
+                "canonical sampleではありません",
+                "再配布や利用例へのコピーをしない",
+                "利用者コードの実例、正式・supported・copy-ready sample ではない",
+                "内部回帰・実機確認専用",
+            };
+            foreach (var value in forbidden)
+            {
+                if (text.Contains(value, StringComparison.Ordinal))
+                    throw new InvalidDataException($"Root README retains the old quarantine wording: {value}");
+            }
+
+            if (!Regex.IsMatch(text, @"\[[^\]]+\]\(samples/Mosaica\.Demo\.Avalonia/README\.md\)",
+                RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Root README must link the canonical sample README.");
+        }
+
+        internal static void AssertSampleReadme(string text)
+        {
+            var blocks = Regex.Matches(
+                    text,
+                    @"(?ms)^```(?<info>[^\r\n]*)\r?\n(?<body>.*?)^```[ \t]*$",
+                    RegexOptions.CultureInvariant)
+                .Select(match => (
+                    Info: match.Groups["info"].Value.Trim(),
+                    Body: match.Groups["body"].Value))
+                .ToArray();
+            if (blocks.Length != 3)
+                throw new InvalidDataException($"Sample README must contain exactly three fenced blocks, observed {blocks.Length}.");
+            if (blocks.Count(block => block.Info == "csharp public-composition") != 1)
+                throw new InvalidDataException("Sample README must contain exactly one public-composition block.");
+            if (blocks.Count(block => block.Info == "powershell") != 1
+                || blocks.Count(block => block.Info == "bash") != 1)
+                throw new InvalidDataException("Sample README must contain exactly one PowerShell and one Bash command block.");
+            if (PromotionAction.IsMatch(text))
+                throw new InvalidDataException("Sample README contains an unapproved promotion command.");
+
+            var options = new[]
+            {
+                "--style", "--pmtiles", "--attribution-manifest", "--source-id",
+                "--longitude", "--latitude", "--zoom",
+            };
+            foreach (var block in blocks.Where(block => block.Info is "powershell" or "bash"))
+            {
+                AssertCanonicalShellBlock(block.Info, block.Body, options);
+            }
+
+            var headings = new[]
+            {
+                "# Mosaica Avalonia source example",
+                "## 前提",
+                "## public-only composition",
+                "## attribution manifest",
+                "## 起動例",
+                "## UI で確認できること",
+                "## ownership と終了",
+                "## unsupported / not claimed",
+            };
+            var position = -1;
+            foreach (var heading in headings)
+            {
+                var next = text.IndexOf(heading, StringComparison.Ordinal);
+                if (next <= position)
+                    throw new InvalidDataException($"Sample README headings are out of order: {heading}");
+                position = next;
+            }
+
+            var required = new[]
+            {
+                "canonical source example", "not packaged", "not release-ready", ".NET 10", "Style JSON", "PMTiles",
+                "attribution manifest", "Data", "Style", "Glyphs", "Sprite", "RequireResolved", "MapControl",
+                "pan", "HitTest", "runtime status/diagnostic", "caller-owned", "OpenStreetMap", "GSI", "custom",
+                "WPF", "mobile", "Blazor", "Unity", "Kitty", "3D extrusion", "package release",
+            };
+            foreach (var value in required)
+            {
+                if (!text.Contains(value, StringComparison.Ordinal))
+                    throw new InvalidDataException($"Sample README is missing required contract text: {value}");
+            }
+            AssertNoPositivePlatformOrReleaseClaims(text);
+
+            var normalized = Normalize(text);
+            if (normalized.Contains("japan-20260806", StringComparison.OrdinalIgnoreCase)
+                || normalized.Contains("C:/Users/", StringComparison.OrdinalIgnoreCase)
+                || normalized.Contains("C:\\Users\\", StringComparison.OrdinalIgnoreCase)
+                || Regex.IsMatch(normalized, @"(?i)(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", RegexOptions.CultureInvariant)
+                || normalized.Contains("AttributionDeclaration.NotRequired", StringComparison.Ordinal))
+                throw new InvalidDataException("Sample README contains a fixture, absolute path, digest, or NotRequired example.");
+
+            foreach (Match match in Regex.Matches(text, @"\[[^\]]*\]\((?<target>[^)]+)\)", RegexOptions.CultureInvariant))
+            {
+                var target = Normalize(match.Groups["target"].Value);
+                if (Regex.IsMatch(target, @"(?i)(?:\.nupkg|\.snupkg|\.zip|\.tar|\.gz|\.7z|\.exe|\.dll|\.png|\.jpg|\.jpeg|\.gif|\.webp|\.svg|\.mp4|\.webm|\.mp3|\.wav)$", RegexOptions.CultureInvariant)
+                    || Regex.IsMatch(target, @"(?i)(?:binary|package|media|archive|download|release)", RegexOptions.CultureInvariant))
+                    throw new InvalidDataException($"Sample README links a publication artifact: {target}");
+            }
+        }
+
+        private static void AssertCanonicalShellBlock(string info, string body, IReadOnlyList<string> options)
+        {
+            var lines = body
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Select(static line => line.Trim())
+                .Where(static line => line.Length != 0)
+                .ToArray();
+            if (lines.Length != 1)
+                throw new InvalidDataException($"{info} must contain exactly one non-empty command line.");
+            if (PromotionAction.IsMatch(lines[0]))
+                throw new InvalidDataException($"{info} contains a promotion command.");
+
+            var tokens = Regex.Split(lines[0], @"\s+", RegexOptions.CultureInvariant)
+                .Where(static token => token.Length != 0)
+                .ToArray();
+            if (!tokens.SequenceEqual(CanonicalRunTokens, StringComparer.Ordinal))
+            {
+                throw new InvalidDataException(
+                    $"{info} must contain exactly the canonical dotnet run command and approved placeholder values.");
+            }
+
+            foreach (var option in options)
+            {
+                if (tokens.Count(token => string.Equals(token, option, StringComparison.Ordinal)) != 1)
+                    throw new InvalidDataException($"{info} must contain option exactly once: {option}");
+            }
+        }
+
+        private static void AssertNoPositivePlatformOrReleaseClaims(string text)
+        {
+            var releaseNeutralized = Regex.Replace(
+                text,
+                @"(?i)\bnot\s+release-ready\b",
+                string.Empty,
+                RegexOptions.CultureInvariant);
+            if (Regex.IsMatch(releaseNeutralized, @"(?i)\brelease-ready\b", RegexOptions.CultureInvariant))
+                throw new InvalidDataException("README makes a positive release-ready claim.");
+
+            var platformNeutralized = text.Replace(
+                "WPF、mobile、Blazor、Unity、Kitty 対応済みとも宣言しません",
+                string.Empty,
+                StringComparison.Ordinal);
+            if (Regex.IsMatch(
+                    platformNeutralized,
+                    @"(?is)\b(?:WPF|mobile|Blazor|Unity|Kitty)\b.{0,48}\b(?:supported|support(?:ed)?|対応済み|対応|ready)\b",
+                    RegexOptions.CultureInvariant))
+                throw new InvalidDataException("README makes a positive platform-support claim.");
+            if (Regex.IsMatch(text, @"(?i)\bsupported\s+package\b", RegexOptions.CultureInvariant))
+                throw new InvalidDataException("README makes a supported-package claim.");
+        }
 
         internal static bool IsTextSurface(string input)
         {
@@ -1383,12 +1672,12 @@ public sealed class SampleAttributionTests
             if (!IsTextSurface(path)) return;
             if (path.Equals("README.md", StringComparison.Ordinal))
             {
-                if (!text.Contains("内部回帰・実機確認", StringComparison.Ordinal)
-                    || !text.Contains("canonical sampleではありません", StringComparison.Ordinal)
-                    || !text.Contains("再配布や利用例へのコピーをしない", StringComparison.Ordinal))
-                    throw new InvalidDataException("Root README lost the exact quarantine statement.");
-                if (text.Contains("dotnet run --project samples/Mosaica.Demo.Avalonia", StringComparison.Ordinal))
-                    throw new InvalidDataException("Root README contains a copyable sample command.");
+                AssertRootReadme(text);
+                return;
+            }
+            if (path.Equals("samples/Mosaica.Demo.Avalonia/README.md", StringComparison.Ordinal))
+            {
+                AssertSampleReadme(text);
                 return;
             }
             var extension = Path.GetExtension(path);
@@ -1709,6 +1998,19 @@ public sealed class SampleAttributionTests
             SampleAttributionManifest.Parse(Encoding.UTF8.GetBytes(create(exact + "x"))));
         Assert.Contains($"exceeds {maxBytes} UTF-8 bytes", error.Message, StringComparison.Ordinal);
         Assert.False(string.IsNullOrWhiteSpace(field));
+    }
+
+    private static string MutatePowerShellCommand(string readme, Func<string, string> mutation)
+    {
+        var match = Regex.Match(
+            readme,
+            @"(?ms)^```powershell[^\r\n]*\r?\n(?<body>.*?)^```[ \t]*$",
+            RegexOptions.CultureInvariant);
+        Assert.True(match.Success, "The sample README must contain a PowerShell command block.");
+        var body = mutation(match.Groups["body"].Value);
+        var start = match.Groups["body"].Index;
+        var end = start + match.Groups["body"].Length;
+        return readme[..start] + body + readme[end..];
     }
 
     private static (int ExitCode, string Output) Git(string workingDirectory, params string[] arguments)

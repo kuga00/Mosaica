@@ -4,7 +4,7 @@ MapLibre Style Spec を理解できる、C# ファーストなネイティブ地
 
 ベクタータイル（MVT）と Style JSON のエコシステムを活かしつつ、API は .NET 開発者にとって自然な形にすることを目指す。設計の全体像は EpoxySample リポジトリの `DESIGN.md` にある。
 
-> **重要**: `samples/Mosaica.Demo.Avalonia` は内部回帰・実機確認専用です。公開Controlとdata/asset license契約が未確定のため、P8完了まではcanonical sampleではありません。再配布や利用例へのコピーをしないでください。
+> **canonical source example**: [Avalonia の最小構成例](samples/Mosaica.Demo.Avalonia/README.md) は、公開 API を組み立てるための読み取り・コピー用ソース例です。sample は `IsPackable=false` / `IsPublishable=false` で、not packaged・not release-ready です。NuGet やバイナリの配布を意味しません。
 
 ## ターゲットフレームワーク
 
@@ -37,13 +37,12 @@ Mosaica/
 
 `fill-extrusion` は Skia backend では検証済みの 2D footprint fallback として描画する。3D mesh、pitch/perspective、root `light` による陰影は対応しない。
 
-`samples/` はこの制約の対象外とする。現在の sample は内部回帰・実機確認の proof であり、利用者コードの実例、正式・supported・copy-ready sample ではない。公開 Control/API が確定するまでコピーや再配布をしないこと。
+`samples/` はライブラリの配布対象ではない。Avalonia sample は、公開 API の組み立て方を確認できる canonical source example として案内するが、sample 自体は not packaged・not release-ready である。入力データ、Style、asset、帰属表示は利用者が用意・確認する。
 
-### 内部確認用 Avalonia アプリ
+### Canonical Avalonia source example
 
-`samples/Mosaica.Demo.Avalonia` は、ローカル Style JSON と PMTiles を使う内部回帰・実機確認用アプリである。
-P8の公開契約とlicense/attribution監査が完了するまでは、supported/canonicalな利用例ではなく、配布物でもない。
-実行には入力artifactへbindingされたreview済みattribution manifestが必須であり、manifestなしの起動例は掲載しない。
+[`samples/Mosaica.Demo.Avalonia/README.md`](samples/Mosaica.Demo.Avalonia/README.md) に、利用者所有の Style JSON・PMTiles・必要な asset と、caller が確認した attribution manifest を使う public-only composition を記載している。
+実行例は任意の入力を前提にし、特定の fixture、provider URL、digest、local absolute path を固定しない。
 
 `MapControl.DisposeAsync()` は UI スレッド上で呼び出す公開ライフタイム境界であり、
 呼び出し元が所有する source/style/resolver を破棄しない。
@@ -59,7 +58,7 @@ P8の公開契約とlicense/attribution監査が完了するまでは、supporte
 | `src/Mosaica.Rendering.Skia` | SkiaSharp 実装 | 実装済み |
 | `src/Mosaica.UI.Avalonia` | Avalonia アダプタ | 実装済み |
 | `samples/Mosaica.Demo.Avalonia` | 動作確認アプリ | 実装済み |
-| `src/Mosaica.Control` | 公開 API（Map / Markers / Shapes / Bind） | 将来のステップ |
+| `src/Mosaica.Control` | 公開 API（Map / Markers / Shapes / Bind） | 実装済み |
 | `src/Mosaica.UI.Wpf` | WPF アダプタ（`net10.0-windows`） | Avalonia 版の後 |
 
 ステップ番号は `DESIGN.md` §6.1 の着手順に対応する。

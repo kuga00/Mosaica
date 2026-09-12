@@ -8,7 +8,23 @@ namespace Mosaica.Hosting.Skia;
 
 internal readonly record struct MultiSourceBranchBinding(
     CompositeSourceIdentity Identity,
-    IMvtTileSource Source);
+    IMvtTileSource Source)
+{
+    /// <summary>
+    /// Constructs a hosting binding while keeping the Rendering identity type
+    /// behind the Hosting friend boundary.
+    /// </summary>
+    internal static MultiSourceBranchBinding Create(
+        Guid bindingId,
+        string sourceId,
+        IMvtTileSource source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return new MultiSourceBranchBinding(
+            new CompositeSourceIdentity(bindingId, sourceId),
+            source);
+    }
+}
 
 internal sealed record MultiSourceBranchSnapshot(
     CompositeSourceIdentity Identity,

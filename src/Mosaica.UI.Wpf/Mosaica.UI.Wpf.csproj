@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <IsPackable>false</IsPackable>
+    <IsPublishable>false</IsPublishable>
+    <RootNamespace>Mosaica.UI.Wpf</RootNamespace>
+    <AssemblyName>Mosaica.UI.Wpf</AssemblyName>
+    <NoWarn>$(NoWarn);NETSDK1137</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Mosaica.Control\Mosaica.Control.csproj" />
+    <ProjectReference Include="..\Mosaica.Core\Mosaica.Core.csproj" />
+    <ProjectReference Include="..\Mosaica.Rendering\Mosaica.Rendering.csproj" />
+    <ProjectReference Include="..\Mosaica.Rendering.Skia\Mosaica.Rendering.Skia.csproj" />
+    <ProjectReference Include="..\Mosaica.Hosting.Skia\Mosaica.Hosting.Skia.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="3.119.4" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.UI.Wpf.Tests" />
+    <InternalsVisibleTo Include="Mosaica.UI.Wpf.RuntimeHarness" />
+  </ItemGroup>
+</Project>

@@ -6078,6 +6078,22 @@ public sealed class MultiSourceMapSessionTests
         return result;
     }
 
+    [Fact]
+    public void A1_MultiSourceBranchBindingFactoryBuildsTypedHostingIdentity()
+    {
+        var id = Guid.NewGuid();
+        var source = new RenamedSource("a");
+        var binding = MultiSourceBranchBinding.Create(id, "a", source);
+
+        Assert.Equal(id, binding.Identity.BindingId);
+        Assert.Equal("a", binding.Identity.SourceId);
+        Assert.Same(source, binding.Source);
+        Assert.Throws<ArgumentNullException>(() =>
+            MultiSourceBranchBinding.Create(id, "a", null!));
+        Assert.Throws<ArgumentException>(() =>
+            MultiSourceBranchBinding.Create(Guid.Empty, "a", source));
+    }
+
     private static (CompiledStyle Style, StyleRuntimeBinding Binding) Style()
     {
         const string json = """

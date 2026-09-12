@@ -1,7 +1,69 @@
 {
   "schemaVersion": 1,
-  "baselineCommit": "33b19e415a1070a489b4daa7e42d7bc5d1d736b7",
-  "generatedAtUtc": "2026-09-04T21:46:35.9460647Z",
+  "baselineCommit": "1ed2b3bcd7a3014d3d7caf81d33b69c931a40228",
+  "generatedAtUtc": "2026-09-12T02:28:02.3147764Z",
+  "verification": {
+    "baselineTree": "d451a05e466821a64fe6d8576183171b9169219b",
+    "head": "1ed2b3bcd7a3014d3d7caf81d33b69c931a40228",
+    "hostOs": "Microsoft Windows NT 10.0.26200.0",
+    "dotnetSdk": "10.0.302",
+    "verifiedAtUtc": "2026-09-12T02:28:02.3147764Z",
+    "worktreeSnapshot": {
+      "staged": false,
+      "diffCheck": "passed",
+      "changedPathCount": 28,
+      "changedPaths": [
+        "Mosaica.slnx",
+        "PLATFORM_SUPPORT.md",
+        "platform-support.json",
+        "src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj",
+        "src/Mosaica.Hosting.Skia/SourceTileBranch.cs",
+        "src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj",
+        "src/Mosaica.UI.Wpf/WpfAttributionPresentation.cs",
+        "src/Mosaica.UI.Wpf/WpfInputEventBridge.cs",
+        "src/Mosaica.UI.Wpf/WpfInputReducer.cs",
+        "src/Mosaica.UI.Wpf/WpfMapControl.cs",
+        "src/Mosaica.UI.Wpf/WpfMapPresentationAdapter.cs",
+        "src/Mosaica.UI.Wpf/WpfSkiaBackBuffer.cs",
+        "tests/Mosaica.Control.Tests/ControlBoundaryTests.cs",
+        "tests/Mosaica.Control.Tests/PlatformArchitectureFreezeTests.cs",
+        "tests/Mosaica.Hosting.Skia.Tests/MultiSourceMapSessionTests.cs",
+        "tests/Mosaica.Hosting.Skia.Tests/PublicApiAllowlistTests.cs",
+        "tests/Mosaica.UI.Wpf.Tests/Mosaica.UI.Wpf.Tests.csproj",
+        "tests/Mosaica.UI.Wpf.Tests/WpfInputAndLifetimeTests.cs",
+        "tests/Mosaica.UI.Wpf.Tests/WpfMapPresentationTests.cs",
+        "tests/Mosaica.UI.Wpf.Tests/WpfSkiaBackBufferTests.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/App.xaml.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/SyntheticMapContent.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessRunPolicy.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessSupervisor.cs",
+        "tests/PlatformProbes/probe-results.json"
+      ]
+    },
+    "commands": [
+      "dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-restore --nologo",
+      "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build -- --automated-smoke",
+      "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build --no-restore",
+      "dotnet build Mosaica.slnx --no-restore --nologo -m:1",
+      "dotnet test Mosaica.slnx --no-build --no-restore -m:1 --logger console;verbosity=minimal"
+    ],
+    "interactiveLaunch": {
+      "readySignal": "WPF architecture proof — not a public sample — interactive-ready",
+      "visualElements": [
+        "map",
+        "marker",
+        "polyline",
+        "polygon",
+        "attribution"
+      ],
+      "manualInput": "not exercised",
+      "closeOperation": "CloseMainWindow",
+      "processExitCode": 0
+    }
+  },
   "statuses": {
     "preview": "runtime evidence exists on the named host; public release gates remain",
     "compile-only": "compile/link/publish evidence exists; runtime/rendering support is not claimed",
@@ -50,13 +112,14 @@
     {
       "id": "wpf-windows",
       "platform": "Windows net10.0-windows",
-      "surface": "public Control consumption",
-      "status": "compile-only",
+      "surface": "internal WPF architecture proof",
+      "status": "preview",
       "evidence": [
-        "wpf-control-build"
+        "tests/Mosaica.UI.Wpf.Tests",
+        "wpf-runtime-proof"
       ],
       "limitations": [
-        "no WPF adapter/render/input runtime"
+        "architecture proof only; public WPF API/package/sample is P10-1"
       ]
     },
     {

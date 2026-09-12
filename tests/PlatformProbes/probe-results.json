@@ -1,8 +1,70 @@
 {
   "schemaVersion": 1,
-  "baselineCommit": "33b19e415a1070a489b4daa7e42d7bc5d1d736b7",
+  "baselineCommit": "1ed2b3bcd7a3014d3d7caf81d33b69c931a40228",
   "hostOs": "Microsoft Windows NT 10.0.26200.0",
   "dotnetSdk": "10.0.302",
+  "verification": {
+    "baselineTree": "d451a05e466821a64fe6d8576183171b9169219b",
+    "head": "1ed2b3bcd7a3014d3d7caf81d33b69c931a40228",
+    "hostOs": "Microsoft Windows NT 10.0.26200.0",
+    "dotnetSdk": "10.0.302",
+    "verifiedAtUtc": "2026-09-12T02:28:02.3147764Z",
+    "worktreeSnapshot": {
+      "staged": false,
+      "diffCheck": "passed",
+      "changedPathCount": 28,
+      "changedPaths": [
+        "Mosaica.slnx",
+        "PLATFORM_SUPPORT.md",
+        "platform-support.json",
+        "src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj",
+        "src/Mosaica.Hosting.Skia/SourceTileBranch.cs",
+        "src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj",
+        "src/Mosaica.UI.Wpf/WpfAttributionPresentation.cs",
+        "src/Mosaica.UI.Wpf/WpfInputEventBridge.cs",
+        "src/Mosaica.UI.Wpf/WpfInputReducer.cs",
+        "src/Mosaica.UI.Wpf/WpfMapControl.cs",
+        "src/Mosaica.UI.Wpf/WpfMapPresentationAdapter.cs",
+        "src/Mosaica.UI.Wpf/WpfSkiaBackBuffer.cs",
+        "tests/Mosaica.Control.Tests/ControlBoundaryTests.cs",
+        "tests/Mosaica.Control.Tests/PlatformArchitectureFreezeTests.cs",
+        "tests/Mosaica.Hosting.Skia.Tests/MultiSourceMapSessionTests.cs",
+        "tests/Mosaica.Hosting.Skia.Tests/PublicApiAllowlistTests.cs",
+        "tests/Mosaica.UI.Wpf.Tests/Mosaica.UI.Wpf.Tests.csproj",
+        "tests/Mosaica.UI.Wpf.Tests/WpfInputAndLifetimeTests.cs",
+        "tests/Mosaica.UI.Wpf.Tests/WpfMapPresentationTests.cs",
+        "tests/Mosaica.UI.Wpf.Tests/WpfSkiaBackBufferTests.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/App.xaml.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/SyntheticMapContent.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessRunPolicy.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessSupervisor.cs",
+        "tests/PlatformProbes/probe-results.json"
+      ]
+    },
+    "commands": [
+      "dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-restore --nologo",
+      "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build -- --automated-smoke",
+      "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build --no-restore",
+      "dotnet build Mosaica.slnx --no-restore --nologo -m:1",
+      "dotnet test Mosaica.slnx --no-build --no-restore -m:1 --logger console;verbosity=minimal"
+    ],
+    "interactiveLaunch": {
+      "readySignal": "WPF architecture proof — not a public sample — interactive-ready",
+      "visualElements": [
+        "map",
+        "marker",
+        "polyline",
+        "polygon",
+        "attribution"
+      ],
+      "manualInput": "not exercised",
+      "closeOperation": "CloseMainWindow",
+      "processExitCode": 0
+    }
+  },
   "probes": [
     {
       "id": "public-control-runtime",
@@ -115,6 +177,70 @@
           "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "warnings": [],
           "reason": "passed"
+        }
+      ]
+    },
+    {
+      "id": "wpf-runtime-proof",
+      "kind": "runtime",
+      "availability": "available",
+      "status": "passed",
+      "prerequisite": {
+        "required": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph",
+          "microsoft.windowsdesktop.app.ref-10.0.10"
+        ],
+        "present": [
+          "dotnet-sdk-10.0.302",
+          "microsoft.netcore.app.ref-10.0.10",
+          "google.protobuf-3.35.1",
+          "grpc.tools-2.83.0",
+          "local-project-graph",
+          "microsoft.windowsdesktop.app.ref-10.0.10"
+        ],
+        "missing": [],
+        "summary": "All exact prerequisites are present."
+      },
+      "phases": [
+        {
+          "id": "build",
+          "plannedCommand": "dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-restore --nologo",
+          "command": "dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-restore --nologo",
+          "status": "passed",
+          "processExitCode": 0,
+          "gateCode": 0,
+          "stdoutSha256": "d11721d61b85025ed164201d5f8671769c0f0ef821a2302585f85358599780c4",
+          "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "warnings": [],
+          "reason": "passed"
+        },
+        {
+          "id": "automated-smoke",
+          "plannedCommand": "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build -- --automated-smoke",
+          "command": "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build -- --automated-smoke",
+          "status": "passed",
+          "processExitCode": 0,
+          "gateCode": 0,
+          "stdoutSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "warnings": [],
+          "reason": "passed"
+        },
+        {
+          "id": "interactive-launch",
+          "plannedCommand": "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build --no-restore",
+          "command": "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build --no-restore",
+          "status": "passed",
+          "processExitCode": 0,
+          "gateCode": 0,
+          "stdoutSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "warnings": [],
+          "reason": "interactive-launch; manual input not exercised; explicit CloseMainWindow"
         }
       ]
     },

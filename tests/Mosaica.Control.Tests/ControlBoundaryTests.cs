@@ -172,6 +172,7 @@ public sealed class ControlBoundaryTests
                 "Mosaica.Control.PmTiles.csproj",
                 "Mosaica.Hosting.Skia.csproj",
                 "Mosaica.UI.Avalonia.csproj",
+                "Mosaica.UI.Wpf.csproj",
             },
             reverseReferences);
     }

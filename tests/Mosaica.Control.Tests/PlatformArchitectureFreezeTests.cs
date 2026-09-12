@@ -8,6 +8,38 @@ namespace Mosaica.Control.Tests;
 
 public sealed class PlatformArchitectureFreezeTests
 {
+    private static readonly string[] WpfProofChangedPaths =
+    [
+        "Mosaica.slnx",
+        "PLATFORM_SUPPORT.md",
+        "platform-support.json",
+        "src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj",
+        "src/Mosaica.Hosting.Skia/SourceTileBranch.cs",
+        "src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj",
+        "src/Mosaica.UI.Wpf/WpfAttributionPresentation.cs",
+        "src/Mosaica.UI.Wpf/WpfInputEventBridge.cs",
+        "src/Mosaica.UI.Wpf/WpfInputReducer.cs",
+        "src/Mosaica.UI.Wpf/WpfMapControl.cs",
+        "src/Mosaica.UI.Wpf/WpfMapPresentationAdapter.cs",
+        "src/Mosaica.UI.Wpf/WpfSkiaBackBuffer.cs",
+        "tests/Mosaica.Control.Tests/ControlBoundaryTests.cs",
+        "tests/Mosaica.Control.Tests/PlatformArchitectureFreezeTests.cs",
+        "tests/Mosaica.Hosting.Skia.Tests/MultiSourceMapSessionTests.cs",
+        "tests/Mosaica.Hosting.Skia.Tests/PublicApiAllowlistTests.cs",
+        "tests/Mosaica.UI.Wpf.Tests/Mosaica.UI.Wpf.Tests.csproj",
+        "tests/Mosaica.UI.Wpf.Tests/WpfInputAndLifetimeTests.cs",
+        "tests/Mosaica.UI.Wpf.Tests/WpfMapPresentationTests.cs",
+        "tests/Mosaica.UI.Wpf.Tests/WpfSkiaBackBufferTests.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/App.xaml.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/SyntheticMapContent.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessRunPolicy.cs",
+        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessSupervisor.cs",
+        "tests/PlatformProbes/probe-results.json",
+    ];
+
     private static readonly string[] CapabilityIds =
     [
         "control-dotnet10-windows", "avalonia-windows", "headless-windows", "wpf-windows",
@@ -35,7 +67,14 @@ public sealed class PlatformArchitectureFreezeTests
             .Where(static path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
                 && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
             .ToArray();
-        var source = string.Join('\n', probeFiles.Where(static path => Path.GetExtension(path) is ".cs" or ".csproj")
+        // The WPF runtime harness is the single intentional probe-side friend
+        // exception: the WPF test project consumes its internal run policy
+        // without the harness referencing the test assembly as a project.
+        var runtimeHarnessProject = Path.Combine(root, "tests", "PlatformProbes",
+            "Mosaica.UI.Wpf.RuntimeHarness", "Mosaica.UI.Wpf.RuntimeHarness.csproj");
+        var source = string.Join('\n', probeFiles
+            .Where(path => Path.GetExtension(path) is ".cs" or ".csproj")
+            .Where(path => !string.Equals(path, runtimeHarnessProject, StringComparison.OrdinalIgnoreCase))
             .Select(File.ReadAllText));
         Assert.DoesNotContain("InternalsVisibleTo", source, StringComparison.Ordinal);
         Assert.DoesNotContain("PackageReference", source, StringComparison.Ordinal);
@@ -59,6 +98,10 @@ public sealed class PlatformArchitectureFreezeTests
             < publicProbe.IndexOf("CheckType(type);", StringComparison.Ordinal));
         Assert.Equal(2, Regex.Matches(publicProbe, Regex.Escape("VisitType(argument)"), RegexOptions.CultureInvariant).Count);
         Assert.DoesNotContain("foreach (var argument in type.GetGenericArguments()) CheckType(argument)", publicProbe, StringComparison.Ordinal);
+
+        var runtimeHarness = File.ReadAllText(runtimeHarnessProject);
+        Assert.Single(Regex.Matches(runtimeHarness, "<InternalsVisibleTo Include=\"Mosaica.UI.Wpf.Tests\"", RegexOptions.CultureInvariant));
+        Assert.DoesNotContain("InternalsVisibleTo Include=\"Mosaica.UI.Wpf.RuntimeHarness\"", runtimeHarness, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -67,14 +110,17 @@ public sealed class PlatformArchitectureFreezeTests
         using var probesDocument = JsonDocument.Parse(File.ReadAllText(Path.Combine(Root(), "tests", "PlatformProbes", "probe-results.json")));
         using var manifestDocument = JsonDocument.Parse(File.ReadAllText(Path.Combine(Root(), "platform-support.json")));
         var probes = probesDocument.RootElement.GetProperty("probes").EnumerateArray().ToArray();
-        Assert.Equal(new[] { "public-control-runtime", "wpf-control-build", "browser-control-compile", "browser-control-trimmed-publish" },
+        Assert.Equal(new[] { "public-control-runtime", "wpf-control-build", "wpf-runtime-proof", "browser-control-compile", "browser-control-trimmed-publish" },
             probes.Select(static probe => probe.GetProperty("id").GetString()));
         Assert.Equal(new[] { "restore", "build", "run" }, PhaseIds(probes[0]));
         Assert.Equal(new[] { "restore", "build" }, PhaseIds(probes[1]));
-        Assert.Equal(new[] { "restore", "build" }, PhaseIds(probes[2]));
-        Assert.Equal(new[] { "publish", "cleanup" }, PhaseIds(probes[3]));
+        Assert.Equal(new[] { "build", "automated-smoke", "interactive-launch" }, PhaseIds(probes[2]));
+        Assert.Equal(new[] { "restore", "build" }, PhaseIds(probes[3]));
+        Assert.Equal(new[] { "publish", "cleanup" }, PhaseIds(probes[4]));
         Assert.Equal("passed", probes[0].GetProperty("status").GetString());
         Assert.All(probes[0].GetProperty("phases").EnumerateArray(), AssertPassedPhase);
+        Assert.Equal("passed", probes[2].GetProperty("status").GetString());
+        Assert.All(probes[2].GetProperty("phases").EnumerateArray(), AssertPassedPhase);
         var wpfSource = File.ReadAllText(Path.Combine(Root(), "tests", "PlatformProbes", "Mosaica.Control.WpfProbe", "PublicControlProbe.cs"));
         foreach (var token in new[]
         {
@@ -96,22 +142,22 @@ public sealed class PlatformArchitectureFreezeTests
         });
         Assert.Equal(new[]
         {
-            "preview", "preview", "preview", "compile-only",
+            "preview", "preview", "preview", "preview",
             "not-tested", "not-tested", "not-tested", "not-tested",
             "not-tested", "not-tested", "not-tested", "not-tested",
         }, capabilities.Select(static capability => capability.GetProperty("status").GetString()));
         var wpfStatus = capabilities.Single(static row => row.GetProperty("id").GetString() == "wpf-windows")
             .GetProperty("status").GetString();
-        Assert.Equal(new[] { "wpf-control-build" }, capabilities.Single(static row => row.GetProperty("id").GetString() == "wpf-windows")
+        Assert.Equal(new[] { "tests/Mosaica.UI.Wpf.Tests", "wpf-runtime-proof" }, capabilities.Single(static row => row.GetProperty("id").GetString() == "wpf-windows")
             .GetProperty("evidence").EnumerateArray().Select(static item => item.GetString()));
-        Assert.Equal(probes[1].GetProperty("status").GetString() == "passed" ? "compile-only" : "not-tested", wpfStatus);
+        Assert.Equal("preview", wpfStatus);
         var browserStatus = capabilities.Single(static row => row.GetProperty("id").GetString() == "blazor-wasm-control")
             .GetProperty("status").GetString();
         Assert.Equal(new[] { "browser-control-compile", "browser-control-trimmed-publish" },
             capabilities.Single(static row => row.GetProperty("id").GetString() == "blazor-wasm-control")
                 .GetProperty("evidence").EnumerateArray().Select(static item => item.GetString()));
-        Assert.Equal(probes[2].GetProperty("status").GetString() == "passed"
-            && probes[3].GetProperty("status").GetString() == "passed" ? "compile-only" : "not-tested", browserStatus);
+        Assert.Equal(probes[3].GetProperty("status").GetString() == "passed"
+            && probes[4].GetProperty("status").GetString() == "passed" ? "compile-only" : "not-tested", browserStatus);
         Assert.DoesNotContain(capabilities, static row => row.GetProperty("status").GetString() == "supported");
     }
 
@@ -122,11 +168,40 @@ public sealed class PlatformArchitectureFreezeTests
         using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "tests", "PlatformProbes", "probe-results.json")));
         var value = document.RootElement;
         Assert.Equal(1, value.GetProperty("schemaVersion").GetInt32());
-        Assert.Equal("33b19e415a1070a489b4daa7e42d7bc5d1d736b7", value.GetProperty("baselineCommit").GetString());
+        Assert.Equal("1ed2b3bcd7a3014d3d7caf81d33b69c931a40228", value.GetProperty("baselineCommit").GetString());
         Assert.False(string.IsNullOrWhiteSpace(value.GetProperty("hostOs").GetString()));
         Assert.Matches("^10\\.", value.GetProperty("dotnetSdk").GetString()!);
-        Assert.Equal(new[] { "schemaVersion", "baselineCommit", "hostOs", "dotnetSdk", "probes" },
+        Assert.Equal(new[] { "schemaVersion", "baselineCommit", "hostOs", "dotnetSdk", "verification", "probes" },
             value.EnumerateObject().Select(static property => property.Name));
+        var verification = value.GetProperty("verification");
+        Assert.Equal("1ed2b3bcd7a3014d3d7caf81d33b69c931a40228", verification.GetProperty("head").GetString());
+        Assert.Equal("d451a05e466821a64fe6d8576183171b9169219b", verification.GetProperty("baselineTree").GetString());
+        Assert.Equal(value.GetProperty("hostOs").GetString(), verification.GetProperty("hostOs").GetString());
+        Assert.Equal(value.GetProperty("dotnetSdk").GetString(), verification.GetProperty("dotnetSdk").GetString());
+        Assert.True(DateTimeOffset.TryParseExact(verification.GetProperty("verifiedAtUtc").GetString(), "O",
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out _));
+        var worktree = verification.GetProperty("worktreeSnapshot");
+        Assert.False(worktree.GetProperty("staged").GetBoolean());
+        Assert.Equal("passed", worktree.GetProperty("diffCheck").GetString());
+        Assert.Equal(WpfProofChangedPaths.Length, worktree.GetProperty("changedPathCount").GetInt32());
+        Assert.Equal(WpfProofChangedPaths, worktree.GetProperty("changedPaths").EnumerateArray()
+            .Select(static path => path.GetString()));
+        Assert.Equal(new[]
+        {
+            "dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-restore --nologo",
+            "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build -- --automated-smoke",
+            "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build --no-restore",
+            "dotnet build Mosaica.slnx --no-restore --nologo -m:1",
+            "dotnet test Mosaica.slnx --no-build --no-restore -m:1 --logger console;verbosity=minimal",
+        }, verification.GetProperty("commands").EnumerateArray().Select(static command => command.GetString()));
+        var interactive = verification.GetProperty("interactiveLaunch");
+        Assert.Equal("WPF architecture proof — not a public sample — interactive-ready",
+            interactive.GetProperty("readySignal").GetString());
+        Assert.Equal(new[] { "map", "marker", "polyline", "polygon", "attribution" },
+            interactive.GetProperty("visualElements").EnumerateArray().Select(static element => element.GetString()));
+        Assert.Equal("not exercised", interactive.GetProperty("manualInput").GetString());
+        Assert.Equal("CloseMainWindow", interactive.GetProperty("closeOperation").GetString());
+        Assert.Equal(0, interactive.GetProperty("processExitCode").GetInt32());
         var expectedCommands = new[]
         {
             "dotnet restore tests/PlatformProbes/Mosaica.Control.PublicProbe/Mosaica.Control.PublicProbe.csproj --configfile tests/PlatformProbes/NuGet.offline.config -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo",
@@ -134,6 +209,9 @@ public sealed class PlatformArchitectureFreezeTests
             "dotnet run --project tests/PlatformProbes/Mosaica.Control.PublicProbe/Mosaica.Control.PublicProbe.csproj --no-build --no-restore",
             "dotnet restore tests/PlatformProbes/Mosaica.Control.WpfProbe/Mosaica.Control.WpfProbe.csproj --configfile tests/PlatformProbes/NuGet.offline.config -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo",
             "dotnet build tests/PlatformProbes/Mosaica.Control.WpfProbe/Mosaica.Control.WpfProbe.csproj --no-restore --nologo",
+            "dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-restore --nologo",
+            "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build -- --automated-smoke",
+            "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build --no-restore",
             "dotnet restore tests/PlatformProbes/Mosaica.Control.BrowserProbe/Mosaica.Control.BrowserProbe.csproj --configfile tests/PlatformProbes/NuGet.offline.config -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo",
             "dotnet build tests/PlatformProbes/Mosaica.Control.BrowserProbe/Mosaica.Control.BrowserProbe.csproj --no-restore --nologo -c Release",
             "dotnet publish tests/PlatformProbes/Mosaica.Control.BrowserProbe/Mosaica.Control.BrowserProbe.csproj --no-restore --nologo -c Release -o artifacts/unit-f/browser-publish",
@@ -187,6 +265,8 @@ public sealed class PlatformArchitectureFreezeTests
         Assert.Equal(publicRequirements, probes[0].GetProperty("prerequisite").GetProperty("required").EnumerateArray().Select(static item => item.GetString()));
         Assert.Equal(publicRequirements.Append("microsoft.windowsdesktop.app.ref-10.0.10"),
             probes[1].GetProperty("prerequisite").GetProperty("required").EnumerateArray().Select(static item => item.GetString()));
+        Assert.Equal(publicRequirements.Append("microsoft.windowsdesktop.app.ref-10.0.10"),
+            probes[2].GetProperty("prerequisite").GetProperty("required").EnumerateArray().Select(static item => item.GetString()));
         Assert.Equal(publicRequirements.Concat(new[]
         {
             "workload-install-record-wasm-tools", "workload-manifest-mono-toolchain-10.0.110",
@@ -195,8 +275,8 @@ public sealed class PlatformArchitectureFreezeTests
             "microsoft.netcore.app.runtime.aot.cross.net10.browser-wasm-10.0.10", "microsoft.net.runtime.emscripten.node.net10-10.0.10",
             "microsoft.net.runtime.emscripten.python.net10-10.0.10", "microsoft.net.runtime.emscripten.cache.net10-10.0.10",
             "microsoft.net.runtime.emscripten.sdk.net10-10.0.10",
-        }), probes[2].GetProperty("prerequisite").GetProperty("required").EnumerateArray().Select(static item => item.GetString()));
-        Assert.Equal(probes[2].GetProperty("prerequisite").GetRawText(), probes[3].GetProperty("prerequisite").GetRawText());
+        }), probes[3].GetProperty("prerequisite").GetProperty("required").EnumerateArray().Select(static item => item.GetString()));
+        Assert.Equal(probes[3].GetProperty("prerequisite").GetRawText(), probes[4].GetProperty("prerequisite").GetRawText());
         Assert.Equal("166eaeb08f4938dbcdaf2704c8f1e73a204e4331ad78fde45fa5f4451050bfaa",
             probes[0].GetProperty("phases")[2].GetProperty("stdoutSha256").GetString());
         Assert.Equal("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -337,40 +417,40 @@ public sealed class PlatformArchitectureFreezeTests
 
         var browserCompileFailed = original.DeepClone();
         SetBrowserAvailable(browserCompileFailed);
-        SetFailedChain(Probe(browserCompileFailed, 2), 0);
-        SetBlocked(Probe(browserCompileFailed, 3), "blocked-by:browser-control-compile");
+        SetFailedChain(Probe(browserCompileFailed, 3), 0);
+        SetBlocked(Probe(browserCompileFailed, 4), "blocked-by:browser-control-compile");
         AssertDecision(browserCompileFailed, "compile-only", "not-tested", false);
 
         var browserPublishFailed = original.DeepClone();
         SetBrowserAvailable(browserPublishFailed);
-        SetFailed(Phase(Probe(browserPublishFailed, 3), 0));
-        Probe(browserPublishFailed, 3)["status"] = "failed";
+        SetFailed(Phase(Probe(browserPublishFailed, 4), 0));
+        Probe(browserPublishFailed, 4)["status"] = "failed";
         AssertDecision(browserPublishFailed, "compile-only", "not-tested", false);
 
         var browserCleanupFailed = original.DeepClone();
         SetBrowserAvailable(browserCleanupFailed);
-        SetFailed(Phase(Probe(browserCleanupFailed, 3), 1));
-        Probe(browserCleanupFailed, 3)["status"] = "failed";
+        SetFailed(Phase(Probe(browserCleanupFailed, 4), 1));
+        Probe(browserCleanupFailed, 4)["status"] = "failed";
         AssertDecision(browserCleanupFailed, "compile-only", "not-tested", false);
 
         var partialPrerequisite = original.DeepClone();
-        SetUnavailable(Probe(partialPrerequisite, 2), ["wasm-tools", "browser-wasm-runtime-pack"], ["wasm-tools"], ["browser-wasm-runtime-pack"],
-            "prerequisite-unavailable:browser-wasm-runtime-pack");
         SetUnavailable(Probe(partialPrerequisite, 3), ["wasm-tools", "browser-wasm-runtime-pack"], ["wasm-tools"], ["browser-wasm-runtime-pack"],
+            "prerequisite-unavailable:browser-wasm-runtime-pack");
+        SetUnavailable(Probe(partialPrerequisite, 4), ["wasm-tools", "browser-wasm-runtime-pack"], ["wasm-tools"], ["browser-wasm-runtime-pack"],
             "prerequisite-unavailable:browser-wasm-runtime-pack");
         AssertDecision(partialPrerequisite, "compile-only", "not-tested", true);
 
         var mixed = original.DeepClone();
         SetBrowserAvailable(mixed);
-        Probe(mixed, 3)["availability"] = "unavailable";
+        Probe(mixed, 4)["availability"] = "unavailable";
         AssertInvalidDecision(mixed, "invalid-prerequisite");
 
         var badPartition = partialPrerequisite.DeepClone();
-        Probe(badPartition, 2)["prerequisite"]!["missing"] = new JsonArray("wasm-tools", "browser-wasm-runtime-pack");
+        Probe(badPartition, 3)["prerequisite"]!["missing"] = new JsonArray("wasm-tools", "browser-wasm-runtime-pack");
         AssertInvalidDecision(badPartition, "invalid-prerequisite");
 
         var omittedCleanup = browserPassed.DeepClone();
-        ((JsonArray)Probe(omittedCleanup, 3)["phases"]!).RemoveAt(1);
+        ((JsonArray)Probe(omittedCleanup, 4)["phases"]!).RemoveAt(1);
         AssertInvalidDecision(omittedCleanup, "invalid-browser-combination");
     }
 
@@ -380,10 +460,15 @@ public sealed class PlatformArchitectureFreezeTests
         var root = Root();
         using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "platform-support.json")));
         var rootValue = document.RootElement;
-        Assert.Equal(new[] { "schemaVersion", "baselineCommit", "generatedAtUtc", "statuses", "capabilities", "risks" },
+        Assert.Equal(new[] { "schemaVersion", "baselineCommit", "generatedAtUtc", "verification", "statuses", "capabilities", "risks" },
             rootValue.EnumerateObject().Select(static property => property.Name));
         Assert.True(DateTimeOffset.TryParseExact(rootValue.GetProperty("generatedAtUtc").GetString(), "O",
             CultureInfo.InvariantCulture, DateTimeStyles.None, out _));
+        var verification = rootValue.GetProperty("verification");
+        Assert.Equal(rootValue.GetProperty("baselineCommit").GetString(), verification.GetProperty("head").GetString());
+        Assert.Equal(rootValue.GetProperty("generatedAtUtc").GetString(), verification.GetProperty("verifiedAtUtc").GetString());
+        Assert.Equal(WpfProofChangedPaths, verification.GetProperty("worktreeSnapshot").GetProperty("changedPaths")
+            .EnumerateArray().Select(static path => path.GetString()));
         var expected = Render(rootValue);
         Assert.Equal(expected, File.ReadAllText(Path.Combine(root, "PLATFORM_SUPPORT.md")));
         Assert.Contains("No NuGet/package/general sample release is approved", expected, StringComparison.Ordinal);
@@ -488,10 +573,19 @@ public sealed class PlatformArchitectureFreezeTests
 
     private static (int ExitCode, string Output, string Error) RunDecision(JsonNode fixture)
     {
+        var fixtureCopy = fixture.DeepClone();
+        if (fixtureCopy["probes"] is JsonArray probes)
+        {
+            for (var index = probes.Count - 1; index >= 0; index--)
+            {
+                if (probes[index]?["id"]?.GetValue<string>() == "wpf-runtime-proof")
+                    probes.RemoveAt(index);
+            }
+        }
         var path = Path.Combine(Path.GetTempPath(), $"mosaica-unit-f-{Guid.NewGuid():N}.json");
         try
         {
-            File.WriteAllText(path, fixture.ToJsonString());
+            File.WriteAllText(path, fixtureCopy.ToJsonString());
             var info = NewPowerShellStartInfo();
             info.ArgumentList.Add("-DecisionFixturePath");
             info.ArgumentList.Add(path);
@@ -528,7 +622,7 @@ public sealed class PlatformArchitectureFreezeTests
 
     private static void SetBrowserAvailable(JsonNode root)
     {
-        foreach (var index in new[] { 2, 3 })
+        foreach (var index in new[] { 3, 4 })
         {
             var probe = Probe(root, index);
             probe["availability"] = "available";
@@ -618,6 +712,15 @@ public sealed class PlatformArchitectureFreezeTests
             $"Baseline: `{value.GetProperty("baselineCommit").GetString()}`",
             $"Last verified UTC: `{value.GetProperty("generatedAtUtc").GetString()}`", "",
         };
+        var verification = value.GetProperty("verification");
+        var worktree = verification.GetProperty("worktreeSnapshot");
+        lines.Add("Verification provenance:");
+        lines.Add($"- Baseline tree: `{verification.GetProperty("baselineTree").GetString()}`; HEAD: `{verification.GetProperty("head").GetString()}`; host: `{verification.GetProperty("hostOs").GetString()}`; .NET SDK: `{verification.GetProperty("dotnetSdk").GetString()}`.");
+        lines.Add($"- Worktree snapshot: staged=`{worktree.GetProperty("staged").GetBoolean().ToString().ToLowerInvariant()}`; diff-check=`{worktree.GetProperty("diffCheck").GetString()}`; changed paths ({worktree.GetProperty("changedPathCount").GetInt32()}): {string.Join(", ", worktree.GetProperty("changedPaths").EnumerateArray().Select(static path => path.GetString()))}.");
+        lines.Add($"- Commands: {string.Join("; ", verification.GetProperty("commands").EnumerateArray().Select(static command => $"`{command.GetString()}`"))}.");
+        var interactive = verification.GetProperty("interactiveLaunch");
+        lines.Add($"- WPF no-args interactive: ready signal `{interactive.GetProperty("readySignal").GetString()}`; visual elements {string.Join(", ", interactive.GetProperty("visualElements").EnumerateArray().Select(static element => element.GetString()))}; manual input {interactive.GetProperty("manualInput").GetString()}; close `{interactive.GetProperty("closeOperation").GetString()}`; process exit `{interactive.GetProperty("processExitCode").GetInt32()}`.");
+        lines.Add("");
         foreach (var status in value.GetProperty("statuses").EnumerateObject())
             lines.Add($"- `{status.Name}`: {status.Value.GetString()}.");
         lines.AddRange([

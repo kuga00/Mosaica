@@ -10,6 +10,7 @@
     <Project Path="src/Mosaica.Rendering/Mosaica.Rendering.csproj" />
     <Project Path="src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj" />
     <Project Path="src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj" />
+    <Project Path="src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj" />
     <Project Path="src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj" />
     <Project Path="src/Mosaica.Control/Mosaica.Control.csproj" />
     <Project Path="src/Mosaica.Control.PmTiles/Mosaica.Control.PmTiles.csproj" />
@@ -29,10 +30,14 @@
     <Project Path="tests/Mosaica.Rendering.Tests/Mosaica.Rendering.Tests.csproj" />
     <Project Path="tests/Mosaica.Rendering.Skia.Tests/Mosaica.Rendering.Skia.Tests.csproj" />
     <Project Path="tests/Mosaica.UI.Avalonia.Tests/Mosaica.UI.Avalonia.Tests.csproj" />
+    <Project Path="tests/Mosaica.UI.Wpf.Tests/Mosaica.UI.Wpf.Tests.csproj" />
     <Project Path="tests/Mosaica.Hosting.Skia.Tests/Mosaica.Hosting.Skia.Tests.csproj" />
     <Project Path="tests/Mosaica.Demo.Avalonia.Tests/Mosaica.Demo.Avalonia.Tests.csproj" />
     <Project Path="tests/Mosaica.Control.Tests/Mosaica.Control.Tests.csproj" />
     <Project Path="tests/Mosaica.Control.PmTiles.Tests/Mosaica.Control.PmTiles.Tests.csproj" />
     <Project Path="tests/Mosaica.Control.Http.Tests/Mosaica.Control.Http.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tests/PlatformProbes/">
+    <Project Path="tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj" />
   </Folder>
 </Solution>

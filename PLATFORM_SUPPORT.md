@@ -2,8 +2,14 @@
 
 > **Pre-release evidence only. No NuGet/package/general sample release is approved.**
 
-Baseline: `33b19e415a1070a489b4daa7e42d7bc5d1d736b7`
-Last verified UTC: `2026-09-04T21:46:35.9460647Z`
+Baseline: `1ed2b3bcd7a3014d3d7caf81d33b69c931a40228`
+Last verified UTC: `2026-09-12T02:28:02.3147764Z`
+
+Verification provenance:
+- Baseline tree: `d451a05e466821a64fe6d8576183171b9169219b`; HEAD: `1ed2b3bcd7a3014d3d7caf81d33b69c931a40228`; host: `Microsoft Windows NT 10.0.26200.0`; .NET SDK: `10.0.302`.
+- Worktree snapshot: staged=`false`; diff-check=`passed`; changed paths (28): Mosaica.slnx, PLATFORM_SUPPORT.md, platform-support.json, src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj, src/Mosaica.Hosting.Skia/SourceTileBranch.cs, src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj, src/Mosaica.UI.Wpf/WpfAttributionPresentation.cs, src/Mosaica.UI.Wpf/WpfInputEventBridge.cs, src/Mosaica.UI.Wpf/WpfInputReducer.cs, src/Mosaica.UI.Wpf/WpfMapControl.cs, src/Mosaica.UI.Wpf/WpfMapPresentationAdapter.cs, src/Mosaica.UI.Wpf/WpfSkiaBackBuffer.cs, tests/Mosaica.Control.Tests/ControlBoundaryTests.cs, tests/Mosaica.Control.Tests/PlatformArchitectureFreezeTests.cs, tests/Mosaica.Hosting.Skia.Tests/MultiSourceMapSessionTests.cs, tests/Mosaica.Hosting.Skia.Tests/PublicApiAllowlistTests.cs, tests/Mosaica.UI.Wpf.Tests/Mosaica.UI.Wpf.Tests.csproj, tests/Mosaica.UI.Wpf.Tests/WpfInputAndLifetimeTests.cs, tests/Mosaica.UI.Wpf.Tests/WpfMapPresentationTests.cs, tests/Mosaica.UI.Wpf.Tests/WpfSkiaBackBufferTests.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/App.xaml.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/SyntheticMapContent.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessRunPolicy.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessSupervisor.cs, tests/PlatformProbes/probe-results.json.
+- Commands: `dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-restore --nologo`; `dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build -- --automated-smoke`; `dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build --no-restore`; `dotnet build Mosaica.slnx --no-restore --nologo -m:1`; `dotnet test Mosaica.slnx --no-build --no-restore -m:1 --logger console;verbosity=minimal`.
+- WPF no-args interactive: ready signal `WPF architecture proof — not a public sample — interactive-ready`; visual elements map, marker, polyline, polygon, attribution; manual input not exercised; close `CloseMainWindow`; process exit `0`.
 
 - `preview`: runtime evidence exists on the named host; public release gates remain.
 - `compile-only`: compile/link/publish evidence exists; runtime/rendering support is not claimed.
@@ -16,7 +22,7 @@ Last verified UTC: `2026-09-04T21:46:35.9460647Z`
 | control-dotnet10-windows | Windows .NET 10 | Mosaica.Control model/lifecycle | preview | tests/Mosaica.Control.Tests; public-control-runtime | not packable; release pending P8-2..P8-5 |
 | avalonia-windows | Windows desktop | interactive Avalonia adapter | preview | tests/Mosaica.UI.Avalonia.Tests | only Windows runtime verified; current sample non-canonical |
 | headless-windows | Windows desktop/server process | in-process Skia PNG result | preview | tests/Mosaica.Hosting.Skia.Tests | no CLI/server/Kitty transport |
-| wpf-windows | Windows net10.0-windows | public Control consumption | compile-only | wpf-control-build | no WPF adapter/render/input runtime |
+| wpf-windows | Windows net10.0-windows | internal WPF architecture proof | preview | tests/Mosaica.UI.Wpf.Tests; wpf-runtime-proof | architecture proof only; public WPF API/package/sample is P10-1 |
 | avalonia-macos | macOS | interactive adapter | not-tested | tests/PlatformProbes/probe-results.json | no macOS execution evidence; next owner P10 |
 | avalonia-linux | Linux | interactive adapter | not-tested | tests/PlatformProbes/probe-results.json | no Linux execution evidence; next owner P10 |
 | avalonia-ios | iOS | interactive adapter | not-tested | platform-support.json#risks | Desktop adapter/package is not a mobile proof; next owner P10 |

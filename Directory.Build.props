@@ -12,6 +12,26 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+
+    <!--
+      The library package contract is centralized here so all fourteen
+      release-candidate projects carry exactly the same preview metadata.
+      IsPackable remains a project decision; samples and tests opt out in
+      their own projects.
+    -->
+    <PackageVersion>0.1.0-preview.1</PackageVersion>
+    <Version>$(PackageVersion)</Version>
+    <Authors>kuga00</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/kuga00/Mosaica</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <DebugType>portable</DebugType>
+    <DebugSymbols>true</DebugSymbols>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(ContinuousIntegrationBuild)' == ''">true</ContinuousIntegrationBuild>
   </PropertyGroup>
 
 </Project>

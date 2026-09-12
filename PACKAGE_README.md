@@ -1,0 +1,52 @@
+# Mosaica 0.1.0-preview.1
+
+This archive is a local release candidate for the Mosaica map component. It
+is preview material and is not an external release or a declaration of stable
+support. The package graph is intended for a .NET 10 Avalonia consumer.
+
+## Choosing packages
+
+Most Avalonia applications start with `Mosaica.UI.Avalonia` and add only the
+source/style transport packages they use. The canonical public-only
+composition is in
+[`samples/Mosaica.Demo.Avalonia/README.md`](https://github.com/kuga00/Mosaica/blob/main/samples/Mosaica.Demo.Avalonia/README.md).
+The sample source is a repository guide, not a package payload and not a
+release-ready application.
+
+The local candidate has these package roots: `Mosaica.Core`,
+`Mosaica.Core.Http`, `Mosaica.Style`, `Mosaica.Style.Http`,
+`Mosaica.Rendering`, `Mosaica.Rendering.Skia`, `Mosaica.Hosting.Skia`,
+`Mosaica.Control`, `Mosaica.Control.Http`, `Mosaica.Control.PmTiles`,
+`Mosaica.PmTiles`, `Mosaica.PmTiles.Io`, `Mosaica.PmTiles.Http`, and
+`Mosaica.UI.Avalonia`.
+
+## Application responsibilities
+
+Applications provide their own Style JSON, PMTiles, glyph, and sprite data.
+Mosaica does not guarantee the license of arbitrary data. Applications must
+show the attribution required by the data and style providers without hiding
+it in their UI.
+
+The minimal AI prompt for assembling a consumer is: “Use the Mosaica preview
+packages, the public `MapControl` and `MapModel` APIs, caller-owned style and
+PMTiles inputs, and explicit attribution. Do not use internal types or add a
+repository `ProjectReference`.” Detailed API guidance and migration material
+are planned separately.
+
+WPF, mobile, WASM, Hybrid, Unity, and Kitty are not claimed as supported by
+this preview candidate. Source Link and a public registry release are also
+not claimed here; release provenance and external publication require a later
+explicit review.
+
+## Local-only command
+
+The repository entry point is:
+
+```powershell
+eng/pack-local-release-candidate.ps1 -OutputDirectory C:\absolute\empty\directory
+```
+
+It writes packages and symbols only to the requested empty local directory.
+It does not upload, push, create a tag, or read credentials.
+
+MIT license. See the `LICENSE` entry in the archive.

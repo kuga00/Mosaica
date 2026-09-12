@@ -1,5 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+
   <!--
     Fetch tiles with HttpClient under the contracts defined by Mosaica.Core.
     Only the HTTP implementation depends on the contracts, never the reverse.

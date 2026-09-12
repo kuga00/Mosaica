@@ -1,4 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Mosaica.Rendering\Mosaica.Rendering.csproj" />
     <PackageReference Include="SkiaSharp" Version="3.119.4" />

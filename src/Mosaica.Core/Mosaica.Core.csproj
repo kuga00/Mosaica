@@ -1,5 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+
   <!--
     Projection, tile grids, MVT decoding, tile source abstractions and fetch coordination have no UI dependencies.
     Directory.Build.props defines TargetFramework, Nullable and ImplicitUsings.

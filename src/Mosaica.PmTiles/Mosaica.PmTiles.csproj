@@ -2,7 +2,7 @@
 
   <!-- The transport-free PMTiles container and tile-source layer. -->
   <PropertyGroup>
-    <IsPackable>false</IsPackable>
+    <IsPackable>true</IsPackable>
   </PropertyGroup>
 
   <ItemGroup>

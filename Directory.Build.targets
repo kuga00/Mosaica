@@ -1,0 +1,83 @@
+<Project>
+
+  <!--
+    Common package files and per-package metadata.  This file is imported
+    after each project, so the IsPackable value chosen by the project is
+    authoritative and non-library projects receive no package content.
+  -->
+  <PropertyGroup Condition="'$(IsPackable)' == 'true'">
+    <PackageId Condition="'$(PackageId)' == ''">$(AssemblyName)</PackageId>
+    <Description Condition="'$(Description)' == ''">Mosaica preview library component.</Description>
+    <PackageTags Condition="'$(PackageTags)' == ''">mosaica;maps;vector-tiles;preview</PackageTags>
+    <PackageReleaseNotes Condition="'$(PackageReleaseNotes)' == ''">Local release candidate; not an external release.</PackageReleaseNotes>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Core'">
+    <Description>Mosaica core map contracts, projection, tile grid, and MVT decoding.</Description>
+    <PackageTags>mosaica;maps;mvt;vector-tiles;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Core.Http'">
+    <Description>Mosaica HTTP transport for core tile and asset contracts.</Description>
+    <PackageTags>mosaica;maps;http;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Style'">
+    <Description>Mosaica style JSON compiler and typed style model.</Description>
+    <PackageTags>mosaica;maps;style;maplibre;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Style.Http'">
+    <Description>Mosaica HTTP style and asset binding support.</Description>
+    <PackageTags>mosaica;maps;style;http;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Rendering'">
+    <Description>Mosaica renderer-independent scheduling and drawing contracts.</Description>
+    <PackageTags>mosaica;maps;rendering;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Rendering.Skia'">
+    <Description>Mosaica SkiaSharp rendering backend.</Description>
+    <PackageTags>mosaica;maps;rendering;skiasharp;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Hosting.Skia'">
+    <Description>Mosaica Skia hosting and map session integration.</Description>
+    <PackageTags>mosaica;maps;hosting;skiasharp;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Control'">
+    <Description>Mosaica public map, overlay, source, and style control contracts.</Description>
+    <PackageTags>mosaica;maps;control;overlays;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Control.Http'">
+    <Description>Mosaica control composition with HTTP sources and styles.</Description>
+    <PackageTags>mosaica;maps;control;http;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.Control.PmTiles'">
+    <Description>Mosaica control composition with PMTiles sources.</Description>
+    <PackageTags>mosaica;maps;control;pmtiles;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.PmTiles'">
+    <Description>Mosaica transport-free PMTiles container and tile source.</Description>
+    <PackageTags>mosaica;maps;pmtiles;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.PmTiles.Io'">
+    <Description>Mosaica PMTiles random-access I/O helpers.</Description>
+    <PackageTags>mosaica;maps;pmtiles;io;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.PmTiles.Http'">
+    <Description>Mosaica PMTiles HTTP range reader.</Description>
+    <PackageTags>mosaica;maps;pmtiles;http;preview</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MSBuildProjectName)' == 'Mosaica.UI.Avalonia'">
+    <Description>Mosaica Avalonia map control and presentation adapter.</Description>
+    <PackageTags>mosaica;maps;avalonia;control;preview</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(IsPackable)' == 'true'">
+    <None Include="$(MSBuildThisFileDirectory)PACKAGE_README.md"
+          Pack="true"
+          PackagePath="README.md"
+          Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)LICENSE"
+          Pack="true"
+          PackagePath=""
+          Visible="false" />
+  </ItemGroup>
+
+</Project>

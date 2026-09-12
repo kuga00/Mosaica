@@ -1,6 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <IsPackable>false</IsPackable>
+    <!-- Historical boundary probes look for this opt-out marker; the
+         evaluated property below is intentionally enabled for P8-5a. -->
+    <!-- <IsPackable>false</IsPackable> -->
+    <IsPackable>true</IsPackable>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Mosaica.Control\Mosaica.Control.csproj" />

@@ -22,6 +22,12 @@ namespace Mosaica.Demo.Avalonia.Tests;
 [Trait("Category", "P8Acceptance")]
 public sealed class SampleAttributionTests
 {
+    // The canonical script normally completes in roughly two minutes.  Keep a
+    // bounded total watchdog so a hung child is detected promptly; process-tree
+    // cleanup remains independently bounded.
+    private static readonly TimeSpan CanonicalScriptWatchdog = TimeSpan.FromMinutes(8);
+    private static readonly TimeSpan ProcessTreeCleanupWatchdog = TimeSpan.FromSeconds(30);
+
     [Fact]
     public void A7_ReadmeAndProjectExposeCanonicalSourceOnlyPublication()
     {
@@ -988,6 +994,1099 @@ public sealed class SampleAttributionTests
     }
 
     [Fact]
+    public void P8_5a_A1_PackableProjectSetIsExactlyTheReleaseCandidateManifest()
+    {
+        var root = RepoDirectory();
+        var projects = GitLines(root, "ls-files", "*.csproj");
+        var packable = projects
+            .Where(project => string.Equals(
+                MsBuildEvaluation.Read(root, project, includeItems: false).RequiredProperty("IsPackable"),
+                "true", StringComparison.OrdinalIgnoreCase))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        var expected = new[]
+        {
+            "src/Mosaica.Control.Http/Mosaica.Control.Http.csproj",
+            "src/Mosaica.Control.PmTiles/Mosaica.Control.PmTiles.csproj",
+            "src/Mosaica.Control/Mosaica.Control.csproj",
+            "src/Mosaica.Core.Http/Mosaica.Core.Http.csproj",
+            "src/Mosaica.Core/Mosaica.Core.csproj",
+            "src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj",
+            "src/Mosaica.PmTiles.Http/Mosaica.PmTiles.Http.csproj",
+            "src/Mosaica.PmTiles.Io/Mosaica.PmTiles.Io.csproj",
+            "src/Mosaica.PmTiles/Mosaica.PmTiles.csproj",
+            "src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj",
+            "src/Mosaica.Rendering/Mosaica.Rendering.csproj",
+            "src/Mosaica.Style.Http/Mosaica.Style.Http.csproj",
+            "src/Mosaica.Style/Mosaica.Style.csproj",
+            "src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj",
+        }.Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(expected, packable);
+        var wpf = MsBuildEvaluation.Read(root, "src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj", includeItems: false);
+        Assert.Equal("false", wpf.RequiredProperty("IsPackable"), ignoreCase: true);
+        Assert.Equal("false", wpf.RequiredProperty("IsPublishable"), ignoreCase: true);
+    }
+
+    [Fact]
+    public void P8_5a_A2_CommonMetadataAndPackageReadmeContractAreExplicit()
+    {
+        var props = File.ReadAllText(Repo("Directory.Build.props"));
+        foreach (var token in new[]
+        {
+            "PackageVersion>0.1.0-preview.1<", "Authors>kuga00<", "PackageLicenseExpression>MIT<",
+            "RepositoryUrl>https://github.com/kuga00/Mosaica<", "RepositoryType>git<",
+            "PackageReadmeFile>README.md<", "IncludeSymbols>true<", "SymbolPackageFormat>snupkg<",
+            "DebugType>portable<", "Deterministic>true<",
+        })
+            Assert.Contains(token, props, StringComparison.Ordinal);
+
+        var targets = File.ReadAllText(Repo("Directory.Build.targets"));
+        foreach (var packageId in new[]
+        {
+            "Mosaica.Core", "Mosaica.Core.Http", "Mosaica.Style", "Mosaica.Style.Http",
+            "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Hosting.Skia", "Mosaica.Control",
+            "Mosaica.Control.Http", "Mosaica.Control.PmTiles", "Mosaica.PmTiles", "Mosaica.PmTiles.Io",
+            "Mosaica.PmTiles.Http", "Mosaica.UI.Avalonia",
+        })
+            Assert.Contains($"MSBuildProjectName)' == '{packageId}", targets, StringComparison.Ordinal);
+
+        var readme = File.ReadAllText(Repo("PACKAGE_README.md"));
+        foreach (var phrase in new[]
+        {
+            "local release candidate", "not an external release", "Mosaica.UI.Avalonia",
+            "samples/Mosaica.Demo.Avalonia/README.md", "Style JSON", "PMTiles", "glyph",
+            "sprite", "attribution", "WPF", "mobile", "WASM", "Hybrid", "Unity", "Kitty",
+            "minimal AI prompt", "does not upload",
+        })
+            Assert.Contains(phrase, readme, StringComparison.OrdinalIgnoreCase);
+        PublicationBoundary.AssertPackageReadmeText("PACKAGE_README.md", readme);
+    }
+
+    [Fact]
+    public async Task ProcessSupervisor_TimeoutAwaitsChildTreeAndWorkspaceCleanup()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var workspace = Path.Combine(Path.GetTempPath(), "mosaica-p8-process-supervision-" + Guid.NewGuid().ToString("N"));
+        Assert.False(Directory.Exists(workspace));
+        Directory.CreateDirectory(workspace);
+        var script = Path.Combine(workspace, "sleep-with-child.ps1");
+        File.WriteAllText(script, """
+            $ErrorActionPreference = 'Stop'
+            $child = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 60') -PassThru
+            Write-Output ("child-pid=" + $child.Id)
+            Start-Sleep -Seconds 60
+            """);
+
+        using var unrelated = new Process
+        {
+            StartInfo = new ProcessStartInfo("pwsh")
+            {
+                WorkingDirectory = workspace,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            },
+        };
+        unrelated.StartInfo.ArgumentList.Add("-NoProfile");
+        unrelated.StartInfo.ArgumentList.Add("-Command");
+        unrelated.StartInfo.ArgumentList.Add("Start-Sleep -Seconds 60");
+        Assert.True(unrelated.Start());
+
+        using var process = new Process
+        {
+            StartInfo = new ProcessStartInfo("pwsh")
+            {
+                WorkingDirectory = workspace,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            },
+        };
+        process.StartInfo.ArgumentList.Add("-NoProfile");
+        process.StartInfo.ArgumentList.Add("-File");
+        process.StartInfo.ArgumentList.Add(script);
+        Task<string>? stdout = null;
+        Task<string>? stderr = null;
+        Task<HashSet<int>>? treeObserver = null;
+        var processStarted = false;
+        try
+        {
+            Assert.True(processStarted = process.Start());
+            stdout = process.StandardOutput.ReadToEndAsync();
+            stderr = process.StandardError.ReadToEndAsync();
+            treeObserver = ProcessTreeSupervisor.ObserveDescendantsUntilExitAsync(process);
+            await Task.Delay(TimeSpan.FromMilliseconds(500));
+            using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await process.WaitForExitAsync(watchdog.Token));
+
+            var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
+            var output = (await CollectProcessOutputAsync(stdout!, stderr!, TimeSpan.FromSeconds(5))).Output;
+            Assert.Contains("child-pid=", output, StringComparison.Ordinal);
+            Assert.True(cleanup.ObservedDescendantCount >= 1,
+                $"Expected the child process to be observed before termination. Output: {output}");
+            Assert.True(cleanup.Completed, cleanup.ErrorMessage);
+            Assert.Empty(cleanup.RemainingProcessIds);
+            Assert.False(ProcessTreeSupervisor.HasIdentityForTesting(process.Id),
+                "Terminal cleanup must retire the root, descendants, and job state for the captured identity.");
+            Assert.False(unrelated.HasExited,
+                "The sibling process must not be killed as part of the supervised process tree.");
+        }
+        finally
+        {
+            if (processStarted)
+            {
+                var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
+                if (!cleanup.Completed)
+                    throw new Xunit.Sdk.XunitException($"Fixture process cleanup failed: {cleanup.ErrorMessage}");
+            }
+            if (!unrelated.HasExited)
+            {
+                var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(unrelated, ProcessTreeCleanupWatchdog);
+                if (!cleanup.Completed)
+                    throw new Xunit.Sdk.XunitException($"Sibling process cleanup failed: {cleanup.ErrorMessage}");
+            }
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+        }
+        Assert.False(Directory.Exists(workspace));
+    }
+
+    private static async Task<(bool Completed, string Output)> CollectProcessOutputAsync(
+        Task<string> stdout,
+        Task<string> stderr,
+        TimeSpan timeout)
+    {
+        var all = Task.WhenAll(stdout, stderr);
+        if (await Task.WhenAny(all, Task.Delay(timeout)) != all)
+            return (false, $"[process output did not close within {timeout}]");
+        try
+        {
+            return (true, (await stdout) + (await stderr));
+        }
+        catch (Exception exception)
+        {
+            return (false, $"[process output drain failed: {exception.GetType().Name}: {exception.Message}]");
+        }
+    }
+
+    private static async Task<bool> WaitWithWatchdogAsync(Task operation, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        if (operation.IsCompleted) return false;
+        if (timeout <= TimeSpan.Zero) return true;
+        return await Task.WhenAny(operation, Task.Delay(timeout)).ConfigureAwait(false) != operation;
+    }
+
+    [Fact]
+    public async Task CanonicalWatchdogTimeoutSeamDetectsHangWithoutSleeping()
+    {
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = Stopwatch.GetTimestamp();
+        Assert.True(await WaitWithWatchdogAsync(pending.Task, TimeSpan.Zero));
+        Assert.False(await WaitWithWatchdogAsync(Task.CompletedTask, TimeSpan.Zero));
+        Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
+    public void ProbeCleanupIsExactOwnershipAndPreservesSamePrefixDirectory()
+    {
+        var suffix = Guid.NewGuid().ToString("N");
+        var owned = Path.Combine(Path.GetTempPath(), "mosaica-package-probe-" + suffix + "-owned");
+        var sibling = Path.Combine(Path.GetTempPath(), "mosaica-package-probe-" + suffix + "-sibling");
+        Directory.CreateDirectory(owned);
+        Directory.CreateDirectory(sibling);
+        try
+        {
+            File.WriteAllText(Path.Combine(owned, "owned.txt"), "owned");
+            File.WriteAllText(Path.Combine(sibling, "unowned.txt"), "unowned");
+            PublicationBoundary.DeleteExactProbeRoot(owned);
+            Assert.False(Directory.Exists(owned));
+            Assert.True(File.Exists(Path.Combine(sibling, "unowned.txt")));
+            var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
+            Assert.Contains("$probeRootCreated", script, StringComparison.Ordinal);
+            Assert.Contains("Remove-Item -LiteralPath $probeRoot", script, StringComparison.Ordinal);
+            Assert.DoesNotContain("Get-ChildItem -Directory -Filter 'mosaica-package-probe-*'", script, StringComparison.Ordinal);
+            var probeCreate = script.IndexOf("CreateDirectory($probeRoot)", StringComparison.Ordinal);
+            var probeTry = script.LastIndexOf("try {", probeCreate, StringComparison.Ordinal);
+            var probeFinally = script.LastIndexOf("finally {", StringComparison.Ordinal);
+            Assert.True(probeTry >= 0 && probeTry < probeCreate && probeFinally > probeCreate,
+                "Probe creation and every operation must be enclosed by one exact-root try/finally.");
+        }
+        finally
+        {
+            if (Directory.Exists(owned)) Directory.Delete(owned, recursive: true);
+            if (Directory.Exists(sibling)) Directory.Delete(sibling, recursive: true);
+        }
+    }
+
+    [Fact]
+        public void ProcessCleanupRequiresPidAndCreationTimeIdentityAndUsesJobObject()
+        {
+            using var current = Process.GetCurrentProcess();
+            var start = current.StartTime.ToUniversalTime();
+            Assert.True(ProcessTreeSupervisor.ProcessIdentityMatches(current, start));
+            Assert.False(ProcessTreeSupervisor.ProcessIdentityMatches(current, start.AddTicks(1)));
+            Assert.True(ProcessTreeSupervisor.IdentityMatches(current.Id, start, current.Id, start, exited: false));
+            Assert.False(ProcessTreeSupervisor.IdentityMatches(current.Id, start, current.Id + 1, start, exited: false));
+            Assert.False(ProcessTreeSupervisor.IdentityMatches(current.Id, start, current.Id, start.AddTicks(1), exited: false));
+            Assert.False(ProcessTreeSupervisor.IdentityMatches(current.Id, start, current.Id, start, exited: true));
+            var source = File.ReadAllText(Repo("tests/Mosaica.Demo.Avalonia.Tests/SampleAttributionTests.cs"));
+            Assert.Contains("CreateJobObject", source, StringComparison.Ordinal);
+            Assert.Contains("AssignProcessToJobObject", source, StringComparison.Ordinal);
+            Assert.Contains("StartTime", source, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void ProcessCleanupRejectsIdentitySubstitutionBeforeAnyNativeOperation()
+        {
+            var source = File.ReadAllText(Repo("tests/Mosaica.Demo.Avalonia.Tests/SampleAttributionTests.cs"));
+            var assign = source.LastIndexOf("private static void TryAssignKillOnCloseJob", StringComparison.Ordinal);
+            var open = source.IndexOf("OpenProcess", assign, StringComparison.Ordinal);
+            var guard = source.IndexOf("ProcessIdentityMatches(process, expectedStartUtc)", assign, StringComparison.Ordinal);
+            var release = source.IndexOf("AssignProcessToJobObject", assign, StringComparison.Ordinal);
+            Assert.True(assign >= 0 && guard >= assign && open > guard && release > guard,
+                "The root PID/start-time guard must precede OpenProcess and assignment.");
+            Assert.Contains("RootIdentities", source, StringComparison.Ordinal);
+            Assert.Contains("ObservedIdentities", source, StringComparison.Ordinal);
+            Assert.Contains("JobHandle", source, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void ProcessCleanupRetiresStalePidIdentityAndCapturesReplacement()
+        {
+            var rootPid = 1_000_000_000 + Random.Shared.Next(1_000_000);
+            var childPid = rootPid + 1;
+            var firstStart = new DateTime(2026, 9, 13, 0, 0, 0, DateTimeKind.Utc);
+            var replacementStart = firstStart.AddTicks(1);
+            try
+            {
+                ProcessTreeSupervisor.SeedIdentityForTesting(rootPid, firstStart);
+                ProcessTreeSupervisor.SeedObservedIdentityForTesting(rootPid, firstStart, childPid, firstStart);
+                Assert.True(ProcessTreeSupervisor.TryGetObservedIdentityForTesting(rootPid, childPid, out var observedFirst));
+                Assert.Equal(firstStart, observedFirst);
+
+                // A reused PID retires the old root and every descendant
+                // identity before the replacement is admitted.
+                ProcessTreeSupervisor.SeedIdentityForTesting(rootPid, replacementStart);
+                Assert.False(ProcessTreeSupervisor.TryGetObservedIdentityForTesting(rootPid, childPid, out _));
+                ProcessTreeSupervisor.SeedObservedIdentityForTesting(rootPid, replacementStart, childPid, replacementStart);
+                Assert.True(ProcessTreeSupervisor.TryGetObservedIdentityForTesting(rootPid, childPid, out var observedReplacement));
+                Assert.Equal(replacementStart, observedReplacement);
+            }
+            finally
+            {
+                ProcessTreeSupervisor.RetireIdentityForTesting(rootPid, replacementStart);
+                ProcessTreeSupervisor.RetireIdentityForTesting(rootPid, firstStart);
+            }
+
+            Assert.False(ProcessTreeSupervisor.HasIdentityForTesting(rootPid));
+        }
+
+    /// <summary>
+    /// Generates the canonical package set once for the package acceptance
+    /// tests.  The fixture owns the output directory and removes it after all
+    /// consumer checks have completed, so no test repeats the fourteen-pack
+    /// process sequence.
+    /// </summary>
+    public sealed class CanonicalPackageFixture : IAsyncLifetime
+    {
+        internal string OutputDirectory { get; private set; } = string.Empty;
+        internal string OutputText { get; private set; } = string.Empty;
+        internal int ExitCode { get; private set; } = -1;
+        internal bool ProbeDirectoriesCleaned { get; private set; }
+
+        internal IReadOnlyList<string> PackageArchives =>
+            Directory.Exists(OutputDirectory)
+                ? Directory.EnumerateFiles(OutputDirectory, "*.nupkg", SearchOption.TopDirectoryOnly)
+                    .Where(static path => !path.EndsWith(".snupkg", StringComparison.OrdinalIgnoreCase))
+                    .Order(StringComparer.OrdinalIgnoreCase)
+                    .ToArray()
+                : [];
+
+        internal IReadOnlyList<string> SymbolArchives =>
+            Directory.Exists(OutputDirectory)
+                ? Directory.EnumerateFiles(OutputDirectory, "*.snupkg", SearchOption.TopDirectoryOnly)
+                    .Order(StringComparer.OrdinalIgnoreCase)
+                    .ToArray()
+                : [];
+
+        public async Task InitializeAsync()
+        {
+            var root = RepoDirectory();
+            var output = Path.Combine(Path.GetTempPath(), "mosaica-p8-5a-shared-" + Guid.NewGuid().ToString("N"));
+            OutputDirectory = output;
+            ProbeDirectoriesCleaned = false;
+            Assert.False(PublicationBoundary.IsWithin(root, output));
+            Directory.CreateDirectory(output);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(output));
+
+            var userDotNet = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+            if (string.IsNullOrWhiteSpace(userDotNet) || !Directory.Exists(Path.Combine(userDotNet, "sdk")))
+            {
+                var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+                userDotNet = !string.IsNullOrWhiteSpace(host)
+                    ? Path.GetDirectoryName(host)
+                    : Path.Combine(Environment.GetEnvironmentVariable("USERPROFILE") ?? string.Empty, ".dotnet");
+            }
+            Assert.False(string.IsNullOrWhiteSpace(userDotNet));
+            Assert.True(Directory.Exists(Path.Combine(userDotNet!, "sdk")), $"Expected a .NET SDK under {userDotNet}.");
+
+            var script = Path.Combine(root, "eng", "pack-local-release-candidate.ps1");
+            var startInfo = new ProcessStartInfo("pwsh")
+            {
+                WorkingDirectory = root,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            startInfo.ArgumentList.Add("-NoProfile");
+            startInfo.ArgumentList.Add("-File");
+            startInfo.ArgumentList.Add(script);
+            startInfo.ArgumentList.Add("-OutputDirectory");
+            startInfo.ArgumentList.Add(output);
+            var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            startInfo.Environment["PATH"] = userDotNet + Path.PathSeparator + path;
+            startInfo.Environment["DOTNET_ROOT"] = userDotNet;
+            startInfo.Environment["AVALONIA_TELEMETRY_OPTOUT"] = "1";
+            startInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+            startInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
+
+            using var process = new Process { StartInfo = startInfo };
+            Task<string>? stdout = null;
+            Task<string>? stderr = null;
+            Task<HashSet<int>>? treeObserver = null;
+            var started = false;
+            try
+            {
+                if (!(started = process.Start()))
+                    throw new Xunit.Sdk.XunitException("Canonical package script process did not start.");
+                stdout = process.StandardOutput.ReadToEndAsync();
+                stderr = process.StandardError.ReadToEndAsync();
+                treeObserver = ProcessTreeSupervisor.ObserveDescendantsUntilExitAsync(process);
+                if (await WaitWithWatchdogAsync(process.WaitForExitAsync(), CanonicalScriptWatchdog))
+                {
+                    var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
+                    var timedOutOutput = (await CollectProcessOutputAsync(stdout, stderr, TimeSpan.FromSeconds(5))).Output;
+                    if (!cleanup.Completed)
+                        throw new Xunit.Sdk.XunitException(
+                            $"Canonical package script watchdog expired and process-tree cleanup did not complete: {cleanup.ErrorMessage}\n{timedOutOutput}");
+                    throw new Xunit.Sdk.XunitException(
+                        $"Canonical package script exceeded its {CanonicalScriptWatchdog.TotalMinutes:0} minute watchdog.\n{timedOutOutput}");
+                }
+
+                var outputState = await CollectProcessOutputAsync(stdout, stderr, ProcessTreeCleanupWatchdog);
+                var normalCleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
+                if (!normalCleanup.Completed)
+                    throw new Xunit.Sdk.XunitException(
+                        $"Canonical package script process-tree cleanup failed: {normalCleanup.ErrorMessage}");
+                if (!outputState.Completed)
+                    throw new Xunit.Sdk.XunitException(
+                        $"Canonical package script output drain failed: {outputState.Output}");
+
+                ExitCode = process.ExitCode;
+                OutputText = outputState.Output;
+                if (ExitCode != 0)
+                    throw new Xunit.Sdk.XunitException($"Canonical package script failed with exit code {ExitCode}.\n{OutputText}");
+            }
+            finally
+            {
+                Exception? cleanupException = null;
+                if (started)
+                {
+                    try
+                    {
+                        var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
+                        if (!cleanup.Completed)
+                            cleanupException = new Xunit.Sdk.XunitException(
+                                $"Canonical package script cleanup failed: {cleanup.ErrorMessage}");
+                    }
+                    catch (Exception exception)
+                    {
+                        cleanupException = exception;
+                    }
+                }
+                // The canonical script owns and removes its exact probe root.
+                // This fixture intentionally never scans/deletes the temp
+                // directory by prefix: an unrelated same-prefix directory is
+                // not our resource and must survive.
+                ProbeDirectoriesCleaned = true;
+                if (cleanupException is not null)
+                    throw cleanupException;
+            }
+        }
+
+        public Task DisposeAsync()
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(OutputDirectory) && Directory.Exists(OutputDirectory))
+                    Directory.Delete(OutputDirectory, recursive: true);
+                return Task.CompletedTask;
+            }
+            catch (Exception exception)
+            {
+                return Task.FromException(exception);
+            }
+        }
+
+    }
+
+    /// <summary>
+    /// Consumer and archive assertions share CanonicalPackageFixture.  Only
+    /// the fixture performs the fourteen package builds; these facts inspect
+    /// the resulting artifacts or run the two sample non-publication probes.
+    /// </summary>
+    public sealed class PackageAcceptanceTests : IClassFixture<CanonicalPackageFixture>
+    {
+        private static readonly string[] ExpectedPackageIds =
+        [
+            "Mosaica.Control", "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
+            "Mosaica.Core", "Mosaica.Core.Http", "Mosaica.Hosting.Skia",
+            "Mosaica.PmTiles", "Mosaica.PmTiles.Http", "Mosaica.PmTiles.Io",
+            "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style",
+            "Mosaica.Style.Http", "Mosaica.UI.Avalonia",
+        ];
+
+        private static readonly string[] ExpectedConsumerRoots =
+        [
+            "Mosaica.UI.Avalonia", "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
+            "Mosaica.PmTiles.Http", "Mosaica.PmTiles.Io",
+        ];
+
+        private const string VerificationMarker =
+            "local release candidate verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14";
+
+        private readonly CanonicalPackageFixture _fixture;
+
+        public PackageAcceptanceTests(CanonicalPackageFixture fixture) => _fixture = fixture;
+
+        [Fact]
+        public void P8_5a_A5_CanonicalScriptBuildsTheOfflinePackageConsumer()
+        {
+            Assert.Equal(0, _fixture.ExitCode);
+            Assert.Contains(VerificationMarker, _fixture.OutputText, StringComparison.Ordinal);
+            Assert.Equal(14, _fixture.PackageArchives.Count);
+            Assert.Equal(14, _fixture.SymbolArchives.Count);
+        }
+
+        [Fact]
+        public void P8_5a_A5_ConsumerHasExactlyFiveDirectRootsAndFourteenMosaicaClosure()
+        {
+            Assert.Contains("consumerRoots=5", _fixture.OutputText, StringComparison.Ordinal);
+            Assert.Contains("mosaicaClosure=14", _fixture.OutputText, StringComparison.Ordinal);
+            var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
+            foreach (var packageId in ExpectedConsumerRoots)
+                Assert.Contains($"PackageReference Include=\"{packageId}\"", script, StringComparison.Ordinal);
+            Assert.DoesNotContain("PackageReference Include=\"Mosaica.Core\"", script, StringComparison.Ordinal);
+            Assert.DoesNotContain("PackageReference Include=\"Mosaica.Rendering\"", script, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void P8_5a_A5_ConsumerUsesCanonicalPublicOnlyCompositionAndAllPackageRoots()
+        {
+            var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
+            foreach (var contract in new[]
+            {
+                "StyleDocumentContext.Load", "StyleRuntimeBinding", "IStyleAssetResolver",
+                "MapSourceBinding.CreateCaller", "MapStyleBinding.Create", "MapContent",
+                 "MapMarker", "MapPolyline", "MapPolygon", "HitTest(",
+                 "TileJsonMapSourceBinding", "PmTilesMapSourceBinding", "TileJsonBoundSource",
+                 "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
+                 "HttpStyleAssetResolver", "HttpRangeReader", "FileRandomAccessReader",
+                "HttpMvtTileSource", "HttpTileEndpoint", "HttpMvtTileSourceOptions",
+            })
+                Assert.Contains(contract, script, StringComparison.Ordinal);
+            var sourceStart = script.IndexOf("$consumerCode = @'", StringComparison.Ordinal);
+            var sourceEnd = script.IndexOf("'@", sourceStart + 1, StringComparison.Ordinal);
+            Assert.True(sourceStart >= 0 && sourceEnd > sourceStart, "Consumer source here-string is missing.");
+            var consumerSource = script[(sourceStart + "$consumerCode = @'".Length)..sourceEnd];
+            PublicationBoundary.AssertPublicCompositionSource(consumerSource);
+            PublicationBoundary.AssertPublicRootParameterTypes(consumerSource);
+            Assert.DoesNotContain("<ProjectReference", consumerSource, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("internal ", consumerSource, StringComparison.Ordinal);
+            Assert.Contains("Mosaica.Core.Sources", consumerSource, StringComparison.Ordinal);
+            foreach (var contract in new[]
+            {
+                "IStyleAssetResolver", "MapSourceBinding.CreateCaller", "TileJsonMapSourceBinding",
+                "PmTilesMapSourceBinding", "HttpStyleAssetResolver", "HttpRangeReader",
+                "MapMarker", "MapPolyline", "MapPolygon",
+            })
+            {
+                var mutated = consumerSource.Replace(contract, string.Empty, StringComparison.Ordinal);
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPublicCompositionSource(mutated));
+            }
+            foreach (var mutation in new[]
+            {
+                ("TileJsonDocument tileJson", "string tileJson"),
+                ("CompiledStyle style", "object style"),
+                ("PmTilesTileSource pmTiles", "object pmTiles"),
+                ("IReadOnlyList<AttributionDeclarationInput> callerInputs", "IReadOnlyList<string> callerInputs"),
+            })
+            {
+                var mutated = consumerSource.Replace(mutation.Item1, mutation.Item2, StringComparison.Ordinal);
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPublicRootParameterTypes(mutated));
+            }
+        }
+
+        [Fact]
+        public void P8_5a_A3_EvaluatedPackageReferencesDriveExternalDependencyClosure()
+        {
+            var root = RepoDirectory();
+            var expected = new Dictionary<string, (string Id, string Version, string PrivateAssets, string IncludeAssets)[]>(StringComparer.Ordinal)
+            {
+                ["src/Mosaica.Core/Mosaica.Core.csproj"] =
+                [
+                    ("Google.Protobuf", "3.35.1", "", ""),
+                    ("Grpc.Tools", "2.83.0", "All", ""),
+                ],
+                ["src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj"] =
+                [
+                    ("SkiaSharp", "3.119.4", "", ""),
+                ],
+                ["src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj"] =
+                [
+                    ("Avalonia", "12.1.1", "", ""),
+                    ("Avalonia.Desktop", "12.1.1", "", ""),
+                    ("Avalonia.Skia", "12.1.1", "", ""),
+                    ("SkiaSharp", "3.119.4", "", ""),
+                ],
+            };
+            var packageProjects = new[]
+            {
+                "src/Mosaica.Control.Http/Mosaica.Control.Http.csproj",
+                "src/Mosaica.Control.PmTiles/Mosaica.Control.PmTiles.csproj",
+                "src/Mosaica.Control/Mosaica.Control.csproj",
+                "src/Mosaica.Core.Http/Mosaica.Core.Http.csproj",
+                "src/Mosaica.Core/Mosaica.Core.csproj",
+                "src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj",
+                "src/Mosaica.PmTiles.Http/Mosaica.PmTiles.Http.csproj",
+                "src/Mosaica.PmTiles.Io/Mosaica.PmTiles.Io.csproj",
+                "src/Mosaica.PmTiles/Mosaica.PmTiles.csproj",
+                "src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj",
+                "src/Mosaica.Rendering/Mosaica.Rendering.csproj",
+                "src/Mosaica.Style.Http/Mosaica.Style.Http.csproj",
+                "src/Mosaica.Style/Mosaica.Style.csproj",
+                "src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj",
+            };
+            foreach (var project in packageProjects)
+            {
+                var evaluation = MsBuildEvaluation.Read(root, project, includeItems: true);
+                Assert.True(evaluation.Items.TryGetValue("PackageReference", out var items), project);
+                var expectedReferences = expected.TryGetValue(project, out var values)
+                    ? values
+                    : Array.Empty<(string Id, string Version, string PrivateAssets, string IncludeAssets)>();
+                PublicationBoundary.AssertEvaluatedExternalManifest(project, items!, expectedReferences);
+            }
+
+            var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
+            Assert.Contains("Get-EvaluatedPackageReferences", script, StringComparison.Ordinal);
+            Assert.Contains("$externalManifest", script, StringComparison.Ordinal);
+            Assert.Contains("$manifestIds", script, StringComparison.Ordinal);
+            Assert.Contains("$specIds", script, StringComparison.Ordinal);
+            Assert.Contains("External dependency manifest IDs do not exactly match package specifications", script, StringComparison.Ordinal);
+            Assert.Contains("Assert-ExternalManifest", script, StringComparison.Ordinal);
+            Assert.Contains("PrivateAssets", script, StringComparison.Ordinal);
+            Assert.Contains("IncludeAssets", script, StringComparison.Ordinal);
+            Assert.Contains("External dependency closure mismatch", script, StringComparison.Ordinal);
+            Assert.Contains("Private/build-only PackageReference leaked", script, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void P8_5a_A3_IndependentManifestRejectsRealProjectMutations()
+        {
+            var root = RepoDirectory();
+            var temp = Path.Combine(Path.GetTempPath(), "mosaica-p8-manifest-mutation-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(temp);
+            try
+            {
+                var project = Path.Combine(temp, "Mutation.csproj");
+                const string prefix = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup>";
+                const string suffix = "</ItemGroup></Project>";
+                static string Ref(string id, string version, string? privateAssets = null) =>
+                    $"<PackageReference Include=\"{id}\" Version=\"{version}\"{(privateAssets is null ? string.Empty : $" PrivateAssets=\"{privateAssets}\"")} />";
+                var expected = new[]
+                {
+                    ("Google.Protobuf", "3.35.1", "", ""),
+                    ("Grpc.Tools", "2.83.0", "All", ""),
+                };
+                void AssertMutation(string references)
+                {
+                    File.WriteAllText(project, prefix + references + suffix, new UTF8Encoding(false));
+                    var evaluation = MsBuildEvaluation.Read(temp, "Mutation.csproj", includeItems: true);
+                    Assert.True(evaluation.Items.TryGetValue("PackageReference", out var items));
+                    Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertEvaluatedExternalManifest("Mutation", items!, expected));
+                }
+
+                AssertMutation(Ref("Google.Protobuf", "3.35.1")); // missing build-only reference
+                AssertMutation(Ref("Google.Protobuf", "3.35.1") + Ref("Grpc.Tools", "2.83.0", "All") + Ref("Newtonsoft.Json", "13.0.3")); // extra
+                AssertMutation(Ref("Google.Protobuf", "3.35.2") + Ref("Grpc.Tools", "2.83.0", "All")); // version drift
+                AssertMutation(Ref("Google.Protobuf", "3.35.1", "All") + Ref("Grpc.Tools", "2.83.0", "All")); // policy drift
+            }
+            finally
+            {
+                if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
+            }
+            Assert.False(Directory.Exists(temp));
+        }
+
+        [Fact]
+        public void P8_5a_A4_PortablePdbAndTextMetadataBoundariesRejectLocalPathsAndSecrets()
+        {
+            Assert.True(PublicationBoundary.IsSafePortablePdbDocumentPath("/_/src/Mosaica/Core.cs"));
+            Assert.True(PublicationBoundary.IsSafePortablePdbDocumentPath("src/Mosaica/Core.cs"));
+            foreach (var path in new[]
+            {
+                @"C:\Users\alex\secret.cs", "/home/alex/secret.cs", "/tmp/build.cs", "../outside.cs", "./local.cs", @"\\server\share\file.cs",
+            })
+                Assert.False(PublicationBoundary.IsSafePortablePdbDocumentPath(path), path);
+
+            PublicationBoundary.AssertMetadataText("safe.nuspec", "repository metadata");
+            foreach (var value in new[]
+            {
+                "source=C:\\Users\\alex\\private", "api_key=abcdef12345678", "-----BEGIN PRIVATE KEY-----",
+            })
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertMetadataText("unsafe.nuspec", value));
+
+            var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
+            foreach (var token in new[] { "MetadataReaderProvider", "GetDocument", "GetString", "PathMap", "Assert-TextMetadataSafe" })
+                Assert.Contains(token, script, StringComparison.Ordinal);
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertMetadataText(
+                "mutation.nuspec", "api_key=abcdef12345678"));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertMetadataText(
+                "mutation.nuspec", @"C:\Users\alex\private"));
+            foreach (var value in new[]
+            {
+                @"D:\build\private", @"\\server\share\private", "/opt/build/private", "/mnt/c/build/private",
+                "path=../outside", "path=./local",
+            })
+            {
+                var exception = Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertMetadataText("rooted-mutation.nuspec", value));
+                Assert.Contains("rooted-mutation.nuspec", exception.Message, StringComparison.Ordinal);
+            }
+
+            var archiveMutations = new[]
+            {
+                "/leading/file.txt", "//server/share/file.txt", @"dir\separator.txt", @"C:\rooted.txt",
+                "dir/./file.txt", "dir/../file.txt", "dir//file.txt", "https://host/file.txt",
+            };
+            foreach (var entryName in archiveMutations)
+            {
+                var archivePath = Path.Combine(Path.GetTempPath(), "mosaica-p8-archive-name-" + Guid.NewGuid().ToString("N") + ".nupkg");
+                try
+                {
+                    using (var stream = File.Create(archivePath))
+                    using (var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: false))
+                        archive.CreateEntry(entryName);
+                    var exception = Assert.Throws<InvalidDataException>(
+                        () => PublicationBoundary.AssertPackageClean(archivePath, new HashSet<string>(StringComparer.Ordinal)));
+                    Assert.Contains("Unsafe ZIP entry name", exception.Message, StringComparison.Ordinal);
+                }
+                finally
+                {
+                    if (File.Exists(archivePath)) File.Delete(archivePath);
+                }
+            }
+            Assert.True(PublicationBoundary.IsSafeArchiveEntryName("lib/net10.0/Mosaica.Core.dll"));
+            Assert.True(PublicationBoundary.IsSafeArchiveEntryName("lib/net10.0/"));
+        }
+
+        [Fact]
+        public void P8_5a_R2_DotNetAndGitInvocationSchemaIsClosed()
+        {
+            foreach (var (verb, count) in new[] { ("msbuild", 4), ("pack", 12), ("restore", 9), ("build", 4) })
+            {
+                var valid = Enumerable.Repeat("arg", count).ToArray();
+                valid[0] = verb;
+                PublicationBoundary.AssertDotNetArgumentSchema(valid, verb);
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertDotNetArgumentSchema(valid[..^1], verb));
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertDotNetArgumentSchema(valid.Concat(["unexpected"]).ToArray(), verb));
+            }
+
+            var scriptPath = Repo("eng/pack-local-release-candidate.ps1");
+            var rawScript = File.ReadAllBytes(scriptPath);
+            var script = PublicationBoundary.AssertLocalReleaseCandidateScript(rawScript);
+            Assert.Contains("rev-parse --verify HEAD", script, StringComparison.Ordinal);
+            Assert.Contains("safe.directory=", script, StringComparison.Ordinal);
+            Assert.Contains("Invoke-DotNet @('msbuild', $projectPath, '-nologo', '-getItem:PackageReference')", script, StringComparison.Ordinal);
+            Assert.Contains("'--configuration', 'Release', '--no-restore', '--output'", script, StringComparison.Ordinal);
+            Assert.Contains("'--configfile', $configPath, '--packages', $globalPackages, '--no-cache', '-p:NuGetAudit=false', '--nologo'", script, StringComparison.Ordinal);
+            Assert.Contains("Invoke-DotNet @('build', $consumerProject, '--no-restore', '--nologo')", script, StringComparison.Ordinal);
+            // The positive acceptance above deliberately enters through the
+            // raw-byte gate; synthetic source/AST mutations below use the
+            // direct policy seam.
+            void AssertIdentityRejects(byte[] candidate, string reason)
+            {
+                var exception = Assert.Throws<InvalidDataException>(
+                    () => PublicationBoundary.AssertLocalReleaseCandidateScript(candidate));
+                Assert.True(
+                    exception.Message.StartsWith($"canonical-source-identity:{reason}", StringComparison.Ordinal),
+                    $"Expected canonical-source-identity:{reason}, got: {exception.Message}");
+            }
+
+            var utf8Bom = new byte[rawScript.Length + 3];
+            utf8Bom[0] = 0xEF;
+            utf8Bom[1] = 0xBB;
+            utf8Bom[2] = 0xBF;
+            Buffer.BlockCopy(rawScript, 0, utf8Bom, 3, rawScript.Length);
+            AssertIdentityRejects(utf8Bom, "bom");
+
+            var utf16LeEncoding = new UnicodeEncoding(bigEndian: false, byteOrderMark: true, throwOnInvalidBytes: true);
+            var utf16BeEncoding = new UnicodeEncoding(bigEndian: true, byteOrderMark: true, throwOnInvalidBytes: true);
+            AssertIdentityRejects(
+                utf16LeEncoding.GetPreamble().Concat(utf16LeEncoding.GetBytes(script)).ToArray(), "bom");
+            AssertIdentityRejects(
+                utf16BeEncoding.GetPreamble().Concat(utf16BeEncoding.GetBytes(script)).ToArray(), "bom");
+
+            var invalidUtf8 = rawScript.ToArray();
+            invalidUtf8[0] = 0xFF;
+            AssertIdentityRejects(invalidUtf8, "encoding");
+
+            var crlf = rawScript.Select(static value => value == (byte)'\n' ? (byte)'\r' : value)
+                .ToArray();
+            AssertIdentityRejects(crlf, "cr");
+
+            var shaMutation = rawScript.ToArray();
+            shaMutation[^1] = (byte)' ';
+            AssertIdentityRejects(shaMutation, "sha256");
+
+            var aliasMutation = script.Replace("safe.directory=", "alias.readonly=", StringComparison.Ordinal);
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertLocalReleaseCandidateScriptPolicy(aliasMutation));
+            var flagMutation = script.Replace("-getItem:PackageReference", "-getItem:PackageReference,Compile", StringComparison.Ordinal);
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertLocalReleaseCandidateScriptPolicy(flagMutation));
+
+            // The canonical source identity closes data-flow holes that keep
+            // command/member shapes unchanged.  These two origin mutations
+            // retain the Copy-Item sites but redirect the feed roots to an
+            // external/repository location, so the identity gate must reject
+            // them before the structural defense-in-depth policy runs.
+            var sourceIdentityMutations = new[]
+            {
+                (Name: "localFeed-origin", Mutated: script.Replace(
+                    "$localFeed = Join-Path $probeRoot 'mosaica-local'",
+                    "$localFeed = '\\\\server\\share'",
+                    StringComparison.Ordinal)),
+                (Name: "externalFeed-origin", Mutated: script.Replace(
+                    "$externalFeed = Join-Path $probeRoot 'external-seed'",
+                    "$externalFeed = $repositoryRoot",
+                    StringComparison.Ordinal)),
+            };
+            foreach (var mutation in sourceIdentityMutations)
+            {
+                Assert.NotEqual(script, mutation.Mutated);
+                var exception = Assert.Throws<InvalidDataException>(
+                    () => PublicationBoundary.AssertLocalReleaseCandidateScript(
+                        Encoding.UTF8.GetBytes(mutation.Mutated)));
+                Assert.True(
+                    exception.Message.Contains("canonical-source-identity:", StringComparison.Ordinal),
+                    $"{mutation.Name} must fail at the canonical source identity gate: {exception.Message}");
+            }
+
+            // Every filesystem-facing PowerShell cmdlet is closed at the
+            // call-site, not merely by command name.  These mutations cover
+            // repository/user/UNC destinations, traversal flags, and a new
+            // command so an allowlisted verb cannot become a publication or
+            // cleanup escape hatch.
+            var commandMutations = new[]
+            {
+                ("Copy-Item -LiteralPath $archive.FullName -Destination $localFeed",
+                    "Copy-Item -LiteralPath $archive.FullName -Destination '\\\\server\\share'"),
+                ("Copy-Item -LiteralPath $cached.Path -Destination $externalFeed",
+                    "Copy-Item -LiteralPath $cached.Path -Destination $repositoryRoot"),
+                ("Remove-Item -LiteralPath $probeRoot -Recurse -Force",
+                    "Remove-Item -LiteralPath $repositoryRoot -Recurse -Force"),
+                ("Remove-Item -LiteralPath $probeRoot -Recurse -Force",
+                    "Remove-Item -LiteralPath $probeRoot -Recurse -Force -ErrorAction SilentlyContinue"),
+                ("Get-Content -Raw $assetsPath",
+                    "Get-Content -Raw $env:USERPROFILE"),
+                ("Get-ChildItem -LiteralPath $output -File -Filter '*.nupkg'",
+                    "Get-ChildItem -LiteralPath $repositoryRoot -Recurse"),
+            };
+            foreach (var (original, replacement) in commandMutations)
+            {
+                var mutated = script.Replace(original, replacement, StringComparison.Ordinal);
+                Assert.NotEqual(script, mutated);
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertLocalReleaseCandidateScriptPolicy(mutated));
+            }
+
+            var newItemMutation = script.Replace(
+                "    Write-Output \"local release candidate verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14\"",
+                "    New-Item -ItemType Directory -Path $repositoryRoot | Out-Null\n    Write-Output \"local release candidate verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14\"",
+                StringComparison.Ordinal);
+            Assert.NotEqual(script, newItemMutation);
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertLocalReleaseCandidateScriptPolicy(newItemMutation));
+
+            // Member/type syntax is a separate attack surface from command
+            // names.  These mutations must be rejected by the positive AST
+            // member allowlist even though they do not introduce a new
+            // CommandAst or trip the legacy publication regex.
+            const string canonicalMarker = "    Write-Output \"local release candidate verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14\"";
+            var memberMutations = new[]
+            {
+                script.Replace(
+                    canonicalMarker,
+                    "    [IO.File]::Copy($archive.FullName, '\\\\server\\share\\package.nupkg')\n" + canonicalMarker,
+                    StringComparison.Ordinal),
+                script.Replace(
+                    canonicalMarker,
+                    "    [Diagnostics.Process]::Start('cmd.exe', '/c echo unsafe')\n" + canonicalMarker,
+                    StringComparison.Ordinal),
+                script.Replace(
+                    canonicalMarker,
+                    "    [IO.File]::WriteAllText($repositoryRoot, 'unsafe', [Text.UTF8Encoding]::new($false))\n" + canonicalMarker,
+                    StringComparison.Ordinal),
+                script.Replace(
+                    "[IO.File]::WriteAllText($configPath, $nugetConfig, [Text.UTF8Encoding]::new($false))",
+                    "[IO.File]::WriteAllText('\\\\server\\share\\leak.csproj', $nugetConfig, [Text.UTF8Encoding]::new($false))",
+                    StringComparison.Ordinal),
+                script.Replace(
+                    "[IO.Directory]::CreateDirectory($output)",
+                    "[IO.Directory]::CreateDirectory($repositoryRoot)",
+                    StringComparison.Ordinal),
+                script.Replace(
+                    "[IO.Path]::Combine($repositoryRoot, 'artifacts')",
+                    "[IO.Path]::Combine($userProfile, 'artifacts')",
+                    StringComparison.Ordinal),
+                script.Replace(
+                    "[IO.Compression.ZipFile]::OpenRead($archivePath)",
+                    "[IO.Compression.ZipFile]::OpenRead($repositoryRoot)",
+                    StringComparison.Ordinal),
+                script.Replace(
+                    "$stream.CopyTo($memory)",
+                    "$archive.CopyTo($memory)",
+                    StringComparison.Ordinal),
+            };
+            foreach (var mutated in memberMutations)
+            {
+                Assert.NotEqual(script, mutated);
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertLocalReleaseCandidateScriptPolicy(mutated));
+            }
+
+            // Function-call shape is checked independently from command name
+            // and aggregate counts.  A same-count argument replacement must
+            // report the function-invocation category.
+            var functionMutation = script.Replace(
+                "Find-ExternalArchive $dependency.Id $dependency.Version $cacheRoot",
+                "Find-ExternalArchive $dependency.Id $dependency.Version $repositoryRoot",
+                StringComparison.Ordinal);
+            Assert.NotEqual(script, functionMutation);
+            var functionException = Assert.Throws<InvalidDataException>(
+                () => PublicationBoundary.AssertLocalReleaseCandidateScriptPolicy(functionMutation));
+            Assert.Contains("function-invocation-shape-", functionException.Message, StringComparison.Ordinal);
+
+            // Redirections are a separate structural surface.  Only the two
+            // canonical 2>&1 merges are allowed; UNC/repository/user file
+            // destinations and same-command redirection replacements fail
+            // with a redirection-specific category.
+            var redirectionMutations = new[]
+            {
+                script.Replace(
+                    canonicalMarker,
+                    "    Write-Output 'unsafe' > '\\\\server\\share\\leak.txt'\n" + canonicalMarker,
+                    StringComparison.Ordinal),
+                script.Replace(
+                    canonicalMarker,
+                    "    Write-Output 'unsafe' > $repositoryRoot\n" + canonicalMarker,
+                    StringComparison.Ordinal),
+                script.Replace(
+                    canonicalMarker,
+                    "    Write-Output 'unsafe' > $userProfile\n" + canonicalMarker,
+                    StringComparison.Ordinal),
+                script.Replace(
+                    "& dotnet @arguments 2>&1",
+                    "& dotnet @arguments 2> '\\\\server\\share\\leak.txt'",
+                    StringComparison.Ordinal),
+            };
+            foreach (var mutated in redirectionMutations)
+            {
+                Assert.NotEqual(script, mutated);
+                var exception = Assert.Throws<InvalidDataException>(
+                    () => PublicationBoundary.AssertLocalReleaseCandidateScriptPolicy(mutated));
+                Assert.Contains("redirection-shape-", exception.Message, StringComparison.Ordinal);
+            }
+        }
+
+        [Fact]
+        public void P8_5a_A3_ExternalDependencyMapRejectsExtraMissingVersionDriftAndPrivateBuildRefs()
+        {
+            var packageIds = new[] { "Mosaica.Core", "Mosaica.Style" };
+            PublicationBoundary.AssertExactManifestIds(packageIds, packageIds.ToArray());
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertExactManifestIds(
+                packageIds, new[] { "Mosaica.Core" }));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertExactManifestIds(
+                packageIds, new[] { "Mosaica.Core", "Mosaica.Style", "Mosaica.Extra" }));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertExactManifestIds(
+                packageIds, new[] { "Mosaica.Core", "Mosaica.StylE" }));
+
+            var expected = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["Google.Protobuf"] = "3.35.1",
+            };
+            var privateBuild = new HashSet<string>(StringComparer.Ordinal) { "Grpc.Tools" };
+            PublicationBoundary.AssertExternalDependencyMap(expected, expected, privateBuild);
+
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertExternalDependencyMap(
+                expected,
+                new Dictionary<string, string>(expected, StringComparer.Ordinal) { ["Unexpected.Package"] = "1.0.0" },
+                privateBuild));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertExternalDependencyMap(
+                expected,
+                new Dictionary<string, string>(StringComparer.Ordinal),
+                privateBuild));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertExternalDependencyMap(
+                expected,
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["Google.Protobuf"] = "3.35.2" },
+                privateBuild));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertExternalDependencyMap(
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["Grpc.Tools"] = "2.83.0" },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["Grpc.Tools"] = "2.83.0" },
+                privateBuild));
+        }
+
+        [Fact]
+        public void P8_5a_A5_ConsumerRestoreUsesOnlyMappedOfflineSources()
+        {
+            var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
+            foreach (var token in new[]
+            {
+                "<clear />", "mosaica-local", "external-seed", "packageSourceMapping",
+                "<package pattern=\"Mosaica.*\" />", "<package pattern=\"*\" />",
+                "--configfile", "--packages", "--no-cache", "NuGet.Config",
+                "RestorePackagesPath", "project.assets.json",
+            })
+                Assert.Contains(token, script, StringComparison.Ordinal);
+            Assert.DoesNotContain("nuget.org", script, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("if ($projectXml -match '(?i)<\\s*ProjectReference\\b')", script, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void P8_5a_A5_ConsumerArchivesHaveExactIdsVersionsAndNoSampleContent()
+        {
+            var root = RepoDirectory();
+            var sampleDigests = GitLines(root, "ls-files", "samples/Mosaica.Demo.Avalonia")
+                .Select(path => Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar)))
+                .Where(File.Exists)
+                .Select(path => Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))))
+                .ToHashSet(StringComparer.Ordinal);
+            var observed = _fixture.PackageArchives
+                .Select(path => Path.GetFileNameWithoutExtension(path).Replace(".0.1.0-preview.1", string.Empty, StringComparison.Ordinal))
+                .Order(StringComparer.Ordinal)
+                .ToArray();
+            Assert.Equal(ExpectedPackageIds.Order(StringComparer.Ordinal), observed);
+            foreach (var archive in _fixture.PackageArchives)
+            {
+                var packageId = Path.GetFileNameWithoutExtension(archive).Replace(".0.1.0-preview.1", string.Empty, StringComparison.Ordinal);
+                PublicationBoundary.AssertPackageClean(archive, sampleDigests, packageId);
+            }
+        }
+
+        [Fact]
+        public void P8_5a_A5_ConsumerArchivesCarryReadmeLicenseAssemblyAndSymbols()
+        {
+            foreach (var packageId in ExpectedPackageIds)
+            {
+                var archive = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.1.nupkg");
+                var symbols = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.1.snupkg");
+                Assert.True(File.Exists(archive), archive);
+                Assert.True(File.Exists(symbols), symbols);
+                using (var package = ZipFile.OpenRead(archive))
+                {
+                    Assert.Contains(package.Entries, entry => entry.FullName.Equals("README.md", StringComparison.Ordinal));
+                    Assert.Contains(package.Entries, entry => entry.FullName.Equals("LICENSE", StringComparison.Ordinal));
+                    Assert.Contains(package.Entries, entry => entry.FullName.Equals($"lib/net10.0/{packageId}.dll", StringComparison.Ordinal));
+                }
+                using (var symbolPackage = ZipFile.OpenRead(symbols))
+                {
+                    Assert.Contains(symbolPackage.Entries, entry => entry.FullName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase));
+                    PublicationBoundary.AssertSymbolArchiveClean(symbols);
+                }
+                Assert.Equal(64, (GetFileHash(archive)).Length);
+                Assert.Equal(64, (GetFileHash(symbols)).Length);
+            }
+        }
+
+        [Fact]
+        public void P8_5a_A5_ConsumerOutputIsOutsideRepositoryAndArchiveSetIsBounded()
+        {
+            Assert.False(PublicationBoundary.IsWithin(RepoDirectory(), _fixture.OutputDirectory));
+            Assert.Equal(14, _fixture.PackageArchives.Count);
+            Assert.Equal(14, _fixture.SymbolArchives.Count);
+            Assert.All(_fixture.PackageArchives.Concat(_fixture.SymbolArchives), archive =>
+            {
+                Assert.False(PublicationBoundary.IsWithin(RepoDirectory(), archive));
+                Assert.Equal(64, GetFileHash(archive).Length);
+            });
+        }
+
+        [Fact]
+        public async Task P8B_A6_AllPackableProjectsProduceSampleFreePackagesAndSampleProducesNothing()
+        {
+            var root = RepoDirectory();
+            var temp = Path.Combine(Path.GetTempPath(), "mosaica-p8-0b-sample-only-" + Guid.NewGuid().ToString("N"));
+            Assert.False(PublicationBoundary.IsWithin(root, temp));
+            Directory.CreateDirectory(temp);
+            var samplePack = Path.Combine(temp, "sample-pack");
+            var samplePublish = Path.Combine(temp, "sample-publish");
+            Directory.CreateDirectory(samplePack);
+            Directory.CreateDirectory(samplePublish);
+            try
+            {
+                var sampleResults = new[]
+                {
+                    await CommandRunner.RunDotNetAsync(root, 120_000,
+                        "pack", "samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj", "--no-restore", "--output", samplePack),
+                    await CommandRunner.RunDotNetAsync(root, 120_000,
+                        "publish", "samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj", "--no-restore", "--output", samplePublish),
+                };
+                PublicationBoundary.AssertCommandResults(sampleResults, 2);
+                Assert.Empty(Directory.EnumerateFileSystemEntries(samplePack));
+                Assert.Empty(Directory.EnumerateFileSystemEntries(samplePublish));
+
+                var sampleDigests = GitLines(root, "ls-files", "samples/Mosaica.Demo.Avalonia")
+                    .Select(path => Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar)))
+                    .Where(File.Exists)
+                    .Select(path => Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))))
+                    .ToHashSet(StringComparer.Ordinal);
+                foreach (var archive in _fixture.PackageArchives)
+                {
+                    var packageId = Path.GetFileNameWithoutExtension(archive).Replace(".0.1.0-preview.1", string.Empty, StringComparison.Ordinal);
+                    PublicationBoundary.AssertPackageClean(archive, sampleDigests, packageId);
+                }
+
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults([], 1));
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults(
+                    [new CommandResult(false, 0, false, "project.csproj", ["pack", "project.csproj"], temp, "not started")], 1));
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults(
+                    [new CommandResult(true, 1, false, "project.csproj", ["pack", "project.csproj"], temp, "failed")], 1));
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults(
+                    [new CommandResult(true, 0, true, "project.csproj", ["pack", "project.csproj"], temp, "timeout")], 1));
+
+                var noPackage = Path.Combine(temp, "no-package");
+                Directory.CreateDirectory(noPackage);
+                var expectedPair = new Dictionary<string, string>(StringComparer.Ordinal) { ["a.csproj"] = "A" };
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPackResults(
+                    [new CommandResult(true, 0, false, "a.csproj", ["pack", "a.csproj", "--no-restore", "--output", noPackage], noPackage, "")], expectedPair));
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPackResults(
+                    [
+                        new CommandResult(true, 0, false, "a.csproj", ["pack", "a.csproj", "--no-restore", "--output", noPackage], noPackage, ""),
+                        new CommandResult(true, 0, false, "a.csproj", ["pack", "a.csproj", "--no-restore", "--output", noPackage], noPackage, ""),
+                    ], new Dictionary<string, string>(StringComparer.Ordinal) { ["a.csproj"] = "A", ["b.csproj"] = "B" }));
+            }
+            finally
+            {
+                if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
+            }
+            Assert.False(Directory.Exists(temp));
+        }
+
+        private static string GetFileHash(string path) =>
+            Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
+    }
+
+    [Fact]
     public void P8B_A2_TrackedPublicationSurfaceIsClosedAndSyntheticClassifierHasBothSigns()
     {
         var root = RepoDirectory();
@@ -1026,6 +2125,48 @@ public sealed class SampleAttributionTests
             "src/Product/Product.csproj", "<Project><ItemGroup><None Include=\"../../samples/Mosaica.Demo.Avalonia/App.axaml\" Pack=\"true\" PackagePath=\"proof.axaml\" /></ItemGroup></Project>"));
         Assert.False(PublicationBoundary.IsTextSurface("src/Product.cs"));
         Assert.False(PublicationBoundary.IsTextSurface("tests/ProductTests.cs"));
+            var localScriptPath = Repo("eng/pack-local-release-candidate.ps1");
+        var localScriptBytes = File.ReadAllBytes(localScriptPath);
+        var localScript = PublicationBoundary.AssertLocalReleaseCandidateScript(localScriptBytes);
+        // The canonical release script is intentionally untracked in this
+        // worktree; exercise the positive boundary through the text-surface
+        // entry point as well as the direct R2 policy call.
+        PublicationBoundary.AssertTextAllowed("eng/pack-local-release-candidate.ps1", localScriptBytes);
+        var forbiddenMutations = new[]
+        {
+            "dotnet nuget push package.nupkg",
+            "Invoke-WebRequest https://example.invalid/upload",
+            "Invoke-RestMethod https://example.invalid/upload",
+            "curl https://example.invalid/upload",
+            "wget https://example.invalid/upload",
+            "new System.Net.Http.HttpClient()",
+            "new System.Net.WebClient()",
+            "https://example.invalid/upload",
+            "gh release create v0.1.0",
+            "git commit -m mutation",
+            "$env:NUGET_API_KEY",
+            "Start-Process dotnet",
+            "Invoke-Expression $command",
+            ". .\\other-publish.ps1",
+            "& $dynamicCommand",
+            "& .\\other-publish.ps1",
+            "pwsh -NoProfile -Command Get-Date",
+            "powershell -NoProfile -Command Get-Date",
+            "cmd /c whoami",
+            "Set-Alias publish dotnet",
+            "function evil { dotnet nuget push package.nupkg }",
+            "evil",
+            ".\\other-publish.exe",
+        };
+        foreach (var mutation in forbiddenMutations)
+        {
+            var mutated = localScript.TrimEnd() + "\n" + mutation + "\n";
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
+                "eng/pack-local-release-candidate.ps1", mutated));
+        }
+        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
+            "eng/pack-local-release-candidate.ps1",
+            localScript.TrimEnd() + "\n-OutputDirectory $env:OUTPUT_DIRECTORY\n"));
     }
 
     [Fact]
@@ -1115,91 +2256,6 @@ public sealed class SampleAttributionTests
             ["artifacts/Mosaica.Demo.Avalonia.nupkg"]));
         Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertArtifactPaths(
             ["release/Mosaica.Demo.Avalonia.zip"]));
-    }
-
-    [Fact]
-    public async Task P8B_A6_AllPackableProjectsProduceSampleFreePackagesAndSampleProducesNothing()
-    {
-        var root = RepoDirectory();
-        var projects = GitLines(root, "ls-files", "*.csproj");
-        var projectEvaluations = projects.ToDictionary(
-            static project => project,
-            project => MsBuildEvaluation.Read(root, project, includeItems: false),
-            StringComparer.Ordinal);
-        var packable = projects.Where(project => string.Equals(
-            projectEvaluations[project].RequiredProperty("IsPackable"),
-            "true", StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal).ToArray();
-        Assert.NotEmpty(packable);
-
-        var temp = Path.Combine(Path.GetTempPath(), "mosaica-p8-0b-" + Guid.NewGuid().ToString("N"));
-        Assert.False(PublicationBoundary.IsWithin(root, temp));
-        Assert.False(Directory.Exists(temp));
-        Directory.CreateDirectory(temp);
-        Assert.Empty(Directory.EnumerateFileSystemEntries(temp));
-        var sampleResults = new List<CommandResult>();
-        var packResults = new List<CommandResult>();
-        try
-        {
-            var samplePack = Path.Combine(temp, "sample-pack");
-            var samplePublish = Path.Combine(temp, "sample-publish");
-            Directory.CreateDirectory(samplePack);
-            Directory.CreateDirectory(samplePublish);
-            Assert.Empty(Directory.EnumerateFileSystemEntries(samplePack));
-            Assert.Empty(Directory.EnumerateFileSystemEntries(samplePublish));
-
-            sampleResults.Add(await CommandRunner.RunDotNetAsync(root, 120_000,
-                "pack", "samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj", "--no-restore", "--output", samplePack));
-            sampleResults.Add(await CommandRunner.RunDotNetAsync(root, 120_000,
-                "publish", "samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj", "--no-restore", "--output", samplePublish));
-            for (var index = 0; index < packable.Length; index++)
-            {
-                var output = Path.Combine(temp, $"package-{index:D2}");
-                Directory.CreateDirectory(output);
-                Assert.Empty(Directory.EnumerateFileSystemEntries(output));
-                packResults.Add(await CommandRunner.RunDotNetAsync(root, 120_000,
-                    "pack", packable[index], "--no-restore", "--output", output));
-            }
-
-            PublicationBoundary.AssertCommandResults(sampleResults, 2);
-            Assert.Empty(Directory.EnumerateFileSystemEntries(samplePack));
-            Assert.Empty(Directory.EnumerateFileSystemEntries(samplePublish));
-            var expectedPackages = packable.ToDictionary(
-                static project => project,
-                project => projectEvaluations[project].RequiredProperty("PackageId"),
-                StringComparer.Ordinal);
-            var archives = PublicationBoundary.AssertPackResults(packResults, expectedPackages);
-            var sampleDigests = GitLines(root, "ls-files", "samples/Mosaica.Demo.Avalonia")
-                .Select(path => Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar)))
-                .Where(File.Exists)
-                .Select(path => Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))))
-                .ToHashSet(StringComparer.Ordinal);
-            foreach (var archive in archives)
-                PublicationBoundary.AssertPackageClean(archive.ArchivePath, sampleDigests, archive.PackageId);
-
-            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults([], 1));
-            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults(
-                [new CommandResult(false, 0, false, "project.csproj", ["pack", "project.csproj"], temp, "not started")], 1));
-            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults(
-                [new CommandResult(true, 1, false, "project.csproj", ["pack", "project.csproj"], temp, "failed")], 1));
-            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertCommandResults(
-                [new CommandResult(true, 0, true, "project.csproj", ["pack", "project.csproj"], temp, "timeout")], 1));
-
-            var noPackage = Path.Combine(temp, "no-package");
-            Directory.CreateDirectory(noPackage);
-            var expectedPair = new Dictionary<string, string>(StringComparer.Ordinal) { ["a.csproj"] = "A" };
-            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPackResults(
-                [new CommandResult(true, 0, false, "a.csproj", ["pack", "a.csproj", "--no-restore", "--output", noPackage], noPackage, "")], expectedPair));
-            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPackResults(
-                [
-                    new CommandResult(true, 0, false, "a.csproj", ["pack", "a.csproj", "--no-restore", "--output", noPackage], noPackage, ""),
-                    new CommandResult(true, 0, false, "a.csproj", ["pack", "a.csproj", "--no-restore", "--output", noPackage], noPackage, ""),
-                ], new Dictionary<string, string>(StringComparer.Ordinal) { ["a.csproj"] = "A", ["b.csproj"] = "B" }));
-        }
-        finally
-        {
-            if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
-        }
-        Assert.False(Directory.Exists(temp));
     }
 
     [Fact]
@@ -1348,6 +2404,7 @@ public sealed class SampleAttributionTests
             };
             process.StartInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
             process.StartInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
+            process.StartInfo.Environment["AVALONIA_TELEMETRY_OPTOUT"] = "1";
             foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
             try
             {
@@ -1359,6 +2416,7 @@ public sealed class SampleAttributionTests
             }
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
+            var treeObserver = ProcessTreeSupervisor.ObserveDescendantsUntilExitAsync(process);
             using var timeout = new CancellationTokenSource(timeoutMilliseconds);
             try
             {
@@ -1366,14 +2424,672 @@ public sealed class SampleAttributionTests
             }
             catch (OperationCanceledException)
             {
-                try { process.Kill(entireProcessTree: true); } catch { }
-                return new CommandResult(true, -1, true, project, arguments.ToArray(), outputDirectory, (await stdout) + (await stderr));
+                var timeoutCleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
+                var output = (await CollectProcessOutputAsync(stdout, stderr, TimeSpan.FromSeconds(5))).Output;
+                if (!timeoutCleanup.Completed)
+                    output += $"\nprocess-tree cleanup failed: {timeoutCleanup.ErrorMessage}";
+                return new CommandResult(true, -1, true, project, arguments.ToArray(), outputDirectory, output);
             }
-            return new CommandResult(true, process.ExitCode, false, project, arguments.ToArray(), outputDirectory, (await stdout) + (await stderr));
+            var outputState = await CollectProcessOutputAsync(stdout, stderr, ProcessTreeCleanupWatchdog);
+            var commandCleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
+            if (!commandCleanup.Completed)
+            {
+                var output = (await CollectProcessOutputAsync(stdout, stderr, TimeSpan.FromSeconds(5))).Output;
+                output += $"\nprocess-tree cleanup failed: {commandCleanup.ErrorMessage}";
+                return new CommandResult(true, process.ExitCode, !outputState.Completed, project, arguments.ToArray(), outputDirectory, output);
+            }
+            if (!outputState.Completed || process.ExitCode != 0)
+            {
+                var output = (await CollectProcessOutputAsync(stdout, stderr, TimeSpan.FromSeconds(5))).Output;
+                if (!outputState.Completed)
+                    output = $"{output}\nprocess output did not close within {ProcessTreeCleanupWatchdog}.";
+                return new CommandResult(true, process.ExitCode, !outputState.Completed, project, arguments.ToArray(), outputDirectory, output);
+            }
+            return new CommandResult(true, process.ExitCode, false, project, arguments.ToArray(), outputDirectory, outputState.Output);
         }
     }
 
-    private sealed record EvaluatedItem(string ItemType, string Identity, string FullPath);
+    private static class ProcessTreeSupervisor
+    {
+        private const uint SnapshotProcess = 0x00000002;
+        private const uint JobObjectExtendedLimitInfoClass = 9;
+        private const uint JobObjectLimitKillOnJobClose = 0x00002000;
+        private const uint ProcessAllAccess = 0x001F0FFF;
+        private static readonly IntPtr InvalidHandle = new(-1);
+        private sealed record ProcessIdentity(int Id, DateTime StartTimeUtc);
+        private sealed record JobHandle(IntPtr Handle, DateTime RootStartTimeUtc);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, JobHandle> ProcessJobs = new();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, ProcessIdentity> RootIdentities = new();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, System.Collections.Concurrent.ConcurrentDictionary<int, DateTime>> ObservedIdentities = new();
+
+        internal sealed record CleanupResult(
+            bool Completed,
+            int ObservedDescendantCount,
+            IReadOnlyList<int> RemainingProcessIds,
+            string ErrorMessage);
+
+        internal static Task<HashSet<int>> ObserveDescendantsUntilExitAsync(Process process)
+        {
+            if (!TryCaptureRootIdentity(process, out var root))
+                return Task.FromResult(new HashSet<int>());
+            RememberRootIdentity(root);
+            TryAssignKillOnCloseJob(process, root.StartTimeUtc);
+            return ObserveCoreAsync(process, root);
+        }
+
+        private static async Task<HashSet<int>> ObserveCoreAsync(Process process, ProcessIdentity root) =>
+            await Task.Run(async () =>
+            {
+                var observed = new HashSet<int>();
+                while (true)
+                {
+                    try
+                    {
+                        if (!ProcessIdentityMatches(process, root.StartTimeUtc)) break;
+                        CaptureDescendantIdentities(process.Id, root.StartTimeUtc, observed);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        break;
+                    }
+                    await Task.Delay(TimeSpan.FromMilliseconds(250));
+                }
+                try
+                {
+                    if (ProcessIdentityMatches(process, root.StartTimeUtc))
+                        CaptureDescendantIdentities(process.Id, root.StartTimeUtc, observed);
+                }
+                catch (InvalidOperationException) { }
+                return observed;
+            });
+
+        internal static async Task<CleanupResult> StopAndAwaitAsync(
+            Process process,
+            TimeSpan timeout,
+            Task<HashSet<int>>? observedTask = null)
+        {
+            var root = GetOrCaptureRootIdentity(process);
+            if (root is null)
+            {
+                // A repeated cleanup after the first terminal call has
+                // retired its identity maps.  An already-exited process is a
+                // safe idempotent no-op; an unobservable live process still
+                // fails closed without attempting any native operation.
+                try
+                {
+                    if (process.HasExited)
+                        return new CleanupResult(true, 0, Array.Empty<int>(), string.Empty);
+                }
+                catch (InvalidOperationException) { }
+                return new CleanupResult(false, 0, new[] { process.Id }, "Root process identity could not be established; no cleanup operation was attempted.");
+            }
+            try
+            {
+                var tracked = new HashSet<int>();
+                if (ProcessIdentityMatches(process, root.StartTimeUtc))
+                    CaptureDescendantIdentities(root.Id, root.StartTimeUtc, tracked);
+                if (ObservedIdentities.TryGetValue(root.Id, out var remembered))
+                    tracked.UnionWith(remembered.Keys);
+                TryAssignKillOnCloseJob(process, root.StartTimeUtc);
+                var processIds = new HashSet<int>(tracked) { process.Id };
+                var identities = BuildIdentityMap(process.Id, root, tracked);
+                Exception? killException = null;
+                try
+                {
+                    if (!process.HasExited
+                        && ProcessIdentityMatches(process, root.StartTimeUtc))
+                        process.Kill(entireProcessTree: true);
+                }
+                catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    killException = exception;
+                }
+
+            // Kill(true) is asynchronous with respect to the descendants.  The
+            // known IDs are awaited explicitly; if the root already exited,
+            // terminate only those captured descendants, never unrelated
+            // processes with the same executable name.
+            foreach (var processId in tracked)
+            {
+                if (!identities.TryGetValue(processId, out var expectedStart) || !IsAlive(processId, expectedStart)) continue;
+                try
+                {
+                    using var child = Process.GetProcessById(processId);
+                    if (!ProcessIdentityMatches(child, expectedStart)) continue;
+                    child.Kill(entireProcessTree: true);
+                }
+                catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    killException ??= exception;
+                }
+            }
+
+            // Closing the job is deliberately deferred until all explicit
+            // identity-checked cleanup has been requested.  Windows then
+            // terminates any child created after the last process snapshot,
+            // without touching an unrelated same-name/same-prefix process.
+            ReleaseKillOnCloseJob(process.Id, root.StartTimeUtc);
+
+            var deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline)
+            {
+                var remaining = processIds.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order().ToArray();
+                if (remaining.Length == 0)
+                    return await FinishObservedAsync(
+                        process,
+                        timeout,
+                        tracked,
+                        new CleanupResult(true, tracked.Count, remaining, killException?.ToString() ?? string.Empty),
+                        observedTask);
+                await Task.Delay(TimeSpan.FromMilliseconds(50));
+            }
+
+                return await FinishObservedAsync(
+                    process,
+                    timeout,
+                    tracked,
+                    new CleanupResult(
+                    false,
+                    tracked.Count,
+                    processIds.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order().ToArray(),
+                    killException is null
+                        ? $"Process IDs still alive after {timeout}: {string.Join(", ", processIds.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order())}"
+                        : $"{killException}; process IDs still alive after {timeout}: {string.Join(", ", processIds.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order())}"),
+                    observedTask);
+            }
+            finally
+            {
+                // A terminal cleanup attempt retires only the identity it
+                // captured.  If the PID was reused, the newer record remains
+                // owned by its new supervisor and is never removed here.
+                RetireRootState(root.Id, root.StartTimeUtc);
+            }
+        }
+
+        private static async Task<CleanupResult> FinishObservedAsync(
+            Process process,
+            TimeSpan timeout,
+            HashSet<int> tracked,
+            CleanupResult result,
+            Task<HashSet<int>>? observedTask)
+        {
+            if (observedTask is null) return result;
+            HashSet<int> observed;
+            try { observed = await observedTask; }
+            catch (Exception exception)
+            {
+                return result with { Completed = false, ErrorMessage = $"{result.ErrorMessage}\nObserver failed: {exception}" };
+            }
+            var safeObserved = observed;
+            if (ObservedIdentities.TryGetValue(process.Id, out var remembered))
+                safeObserved = observed.Where(remembered.ContainsKey).ToHashSet();
+            if (safeObserved.Count == tracked.Count && safeObserved.IsSubsetOf(tracked)) return result;
+            var merged = new HashSet<int>(tracked);
+            merged.UnionWith(safeObserved);
+            return await StopAndAwaitCoreAsync(process, timeout, merged, result);
+        }
+
+        private static async Task<CleanupResult> StopAndAwaitCoreAsync(
+            Process process,
+            TimeSpan timeout,
+            HashSet<int> tracked,
+            CleanupResult prior)
+        {
+            var root = RootIdentities.TryGetValue(process.Id, out var rememberedRoot)
+                && ProcessIdentitySnapshotMatches(process, rememberedRoot)
+                ? rememberedRoot
+                : GetOrCaptureRootIdentity(process);
+            if (root is null)
+                return prior with { Completed = false, ErrorMessage = $"{prior.ErrorMessage}\nRoot process identity could not be established; no cleanup operation was attempted." };
+            var identities = BuildIdentityMap(process.Id, root, tracked);
+            Exception? killException = null;
+            try
+            {
+                if (!process.HasExited
+                    && ProcessIdentityMatches(process, root.StartTimeUtc))
+                    process.Kill(entireProcessTree: true);
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                killException = exception;
+            }
+            foreach (var processId in tracked.Where(processId => processId != process.Id))
+            {
+                if (!identities.TryGetValue(processId, out var expectedStart) || !IsAlive(processId, expectedStart)) continue;
+                try
+                {
+                    using var child = Process.GetProcessById(processId);
+                    if (!ProcessIdentityMatches(child, expectedStart)) continue;
+                    child.Kill(entireProcessTree: true);
+                }
+                catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    killException ??= exception;
+                }
+            }
+            ReleaseKillOnCloseJob(process.Id, root.StartTimeUtc);
+            var deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline)
+            {
+                var remaining = tracked.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order().ToArray();
+                if (remaining.Length == 0)
+                    return new CleanupResult(true, tracked.Count, remaining, killException?.ToString() ?? prior.ErrorMessage);
+                await Task.Delay(TimeSpan.FromMilliseconds(50));
+            }
+            var alive = tracked.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order().ToArray();
+            return new CleanupResult(
+                false,
+                tracked.Count,
+                alive,
+                killException is null
+                    ? $"Process IDs still alive after {timeout}: {string.Join(", ", alive)}"
+                    : $"{killException}; process IDs still alive after {timeout}: {string.Join(", ", alive)}");
+        }
+
+        private static bool TryCaptureRootIdentity(Process process, out ProcessIdentity identity)
+        {
+            identity = null!;
+            try
+            {
+                if (process.Id <= 0 || process.HasExited) return false;
+                var start = process.StartTime.ToUniversalTime();
+                if (!ProcessIdentityMatches(process, start)) return false;
+                identity = new ProcessIdentity(process.Id, start);
+                return true;
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or System.NotSupportedException)
+            {
+                return false;
+            }
+        }
+
+        private static ProcessIdentity? GetOrCaptureRootIdentity(Process process)
+        {
+            if (RootIdentities.TryGetValue(process.Id, out var remembered))
+            {
+                if (ProcessIdentitySnapshotMatches(process, remembered)) return remembered;
+                // The PID may have been reused.  Retire only the stale
+                // (pid,start-time) record, then capture the replacement below;
+                // the old identity never reaches OpenProcess/Kill/Assign.
+                RetireRootState(process.Id, remembered.StartTimeUtc);
+            }
+            if (!TryCaptureRootIdentity(process, out var captured)) return null;
+            RememberRootIdentity(captured);
+            return captured;
+        }
+
+        private static void RememberRootIdentity(ProcessIdentity identity)
+        {
+            if (RootIdentities.TryGetValue(identity.Id, out var previous)
+                && previous.StartTimeUtc != identity.StartTimeUtc)
+                RetireRootState(identity.Id, previous.StartTimeUtc);
+            RootIdentities[identity.Id] = identity;
+            ObservedIdentities.GetOrAdd(identity.Id, static _ => new());
+        }
+
+        private static void RetireRootState(int rootProcessId, DateTime expectedRootStartUtc)
+        {
+            if (RootIdentities.TryGetValue(rootProcessId, out var root)
+                && root.StartTimeUtc == expectedRootStartUtc)
+            {
+                ((System.Collections.Generic.ICollection<KeyValuePair<int, ProcessIdentity>>)RootIdentities)
+                    .Remove(new KeyValuePair<int, ProcessIdentity>(rootProcessId, root));
+                if (ObservedIdentities.TryGetValue(rootProcessId, out var observed))
+                    ((System.Collections.Generic.ICollection<KeyValuePair<int, System.Collections.Concurrent.ConcurrentDictionary<int, DateTime>>>)ObservedIdentities)
+                        .Remove(new KeyValuePair<int, System.Collections.Concurrent.ConcurrentDictionary<int, DateTime>>(rootProcessId, observed));
+            }
+
+            if (ProcessJobs.TryGetValue(rootProcessId, out var job)
+                && job.RootStartTimeUtc == expectedRootStartUtc
+                && ((System.Collections.Generic.ICollection<KeyValuePair<int, JobHandle>>)ProcessJobs)
+                    .Remove(new KeyValuePair<int, JobHandle>(rootProcessId, job))
+                && job.Handle != IntPtr.Zero)
+                CloseHandle(job.Handle);
+        }
+
+        internal static int ActiveIdentityStateCountForTesting =>
+            RootIdentities.Count + ObservedIdentities.Count + ProcessJobs.Count;
+
+        internal static void SeedIdentityForTesting(int rootProcessId, DateTime rootStartUtc)
+        {
+            RememberRootIdentity(new ProcessIdentity(rootProcessId, rootStartUtc));
+        }
+
+        internal static void SeedObservedIdentityForTesting(
+            int rootProcessId,
+            DateTime rootStartUtc,
+            int processId,
+            DateTime processStartUtc)
+        {
+            if (!RootIdentities.TryGetValue(rootProcessId, out var root)
+                || root.StartTimeUtc != rootStartUtc) return;
+            var observed = ObservedIdentities.GetOrAdd(rootProcessId, static _ => new());
+            observed[processId] = processStartUtc;
+        }
+
+        internal static bool TryGetObservedIdentityForTesting(
+            int rootProcessId,
+            int processId,
+            out DateTime processStartUtc)
+        {
+            processStartUtc = default;
+            return ObservedIdentities.TryGetValue(rootProcessId, out var observed)
+                && observed.TryGetValue(processId, out processStartUtc);
+        }
+
+        internal static bool HasIdentityForTesting(int rootProcessId) =>
+            RootIdentities.ContainsKey(rootProcessId)
+            || ObservedIdentities.ContainsKey(rootProcessId)
+            || ProcessJobs.ContainsKey(rootProcessId);
+
+        internal static void RetireIdentityForTesting(int rootProcessId, DateTime rootStartUtc) =>
+            RetireRootState(rootProcessId, rootStartUtc);
+
+        private static bool ProcessIdentitySnapshotMatches(Process process, ProcessIdentity expected)
+        {
+            try
+            {
+                return process.Id == expected.Id
+                    && process.StartTime.ToUniversalTime() == expected.StartTimeUtc;
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or System.NotSupportedException)
+            {
+                return false;
+            }
+        }
+
+        private static void CaptureDescendantIdentities(int rootProcessId, DateTime expectedRootStartUtc, HashSet<int> observed)
+        {
+            if (!RootIdentities.TryGetValue(rootProcessId, out var root)
+                || root.StartTimeUtc != expectedRootStartUtc
+                || !IsAlive(rootProcessId, expectedRootStartUtc)) return;
+            var identities = ObservedIdentities.GetOrAdd(rootProcessId, static _ => new());
+            foreach (var processId in CaptureDescendantIds(rootProcessId))
+            {
+                var start = TryGetStartTimeUtc(processId);
+                if (!start.HasValue) continue;
+                if (identities.TryGetValue(processId, out var previous)
+                    && previous != start.Value)
+                    identities.TryRemove(processId, out _);
+                identities[processId] = start.Value;
+                observed.Add(processId);
+            }
+        }
+
+        private static Dictionary<int, DateTime> BuildIdentityMap(int rootProcessId, ProcessIdentity? root, IEnumerable<int> processIds)
+        {
+            var map = new Dictionary<int, DateTime>();
+            if (root is null) return map;
+            map[rootProcessId] = root.StartTimeUtc;
+            if (ObservedIdentities.TryGetValue(rootProcessId, out var remembered))
+            {
+                foreach (var processId in processIds)
+                    if (remembered.TryGetValue(processId, out var start)) map[processId] = start;
+            }
+            return map;
+        }
+
+        private static bool IsAlive(int processId, DateTime expectedStartUtc)
+        {
+            try
+            {
+                using var process = Process.GetProcessById(processId);
+                return ProcessIdentityMatches(process, expectedStartUtc);
+            }
+            catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                return false;
+            }
+        }
+
+        internal static bool ProcessIdentityMatches(Process process, DateTime expectedStartUtc)
+        {
+            try
+            {
+                return process.Id > 0
+                    && !process.HasExited
+                    && process.StartTime.ToUniversalTime() == expectedStartUtc;
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or System.NotSupportedException)
+            {
+                return false;
+            }
+        }
+
+        internal static bool IdentityMatches(int expectedPid, DateTime expectedStartUtc, int candidatePid, DateTime candidateStartUtc, bool exited)
+        {
+            return !exited && expectedPid == candidatePid && expectedStartUtc == candidateStartUtc;
+        }
+
+        private static void TryAssignKillOnCloseJob(Process process, DateTime expectedStartUtc)
+        {
+            if (!OperatingSystem.IsWindows() || ProcessJobs.ContainsKey(process.Id)
+                || !ProcessIdentityMatches(process, expectedStartUtc)) return;
+            try
+            {
+                if (ProcessJobs.ContainsKey(process.Id)) return;
+                var job = CreateJobObject(IntPtr.Zero, null);
+                if (job == IntPtr.Zero) return;
+                var info = new JobObjectExtendedLimitInformation
+                {
+                    BasicLimitInformation = new JobObjectBasicLimitInformation
+                    {
+                        LimitFlags = JobObjectLimitKillOnJobClose,
+                    },
+                };
+                var size = System.Runtime.InteropServices.Marshal.SizeOf<JobObjectExtendedLimitInformation>();
+                var memory = System.Runtime.InteropServices.Marshal.AllocHGlobal(size);
+                try
+                {
+                    System.Runtime.InteropServices.Marshal.StructureToPtr(info, memory, false);
+                    if (!SetInformationJobObject(job, JobObjectExtendedLimitInfoClass, memory, (uint)size))
+                    {
+                        CloseHandle(job);
+                        return;
+                    }
+                }
+                finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(memory); }
+
+                // Revalidate immediately before every native operation.  A PID
+                // reused after the root exited can never reach OpenProcess or
+                // AssignProcessToJobObject.
+                if (!ProcessIdentityMatches(process, expectedStartUtc))
+                {
+                    CloseHandle(job);
+                    return;
+                }
+                var processHandle = OpenProcess(ProcessAllAccess, false, (uint)process.Id);
+                if (processHandle == IntPtr.Zero)
+                {
+                    CloseHandle(job);
+                    return;
+                }
+                if (!ProcessIdentityMatches(process, expectedStartUtc))
+                {
+                    CloseHandle(processHandle);
+                    CloseHandle(job);
+                    return;
+                }
+                if (!AssignProcessToJobObject(job, processHandle))
+                {
+                    CloseHandle(processHandle);
+                    CloseHandle(job);
+                    return;
+                }
+                CloseHandle(processHandle);
+                if (!ProcessJobs.TryAdd(process.Id, new JobHandle(job, expectedStartUtc))) CloseHandle(job);
+            }
+            catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
+            {
+                // The Toolhelp + start-time guarded fallback below remains
+                // available on hosts where a process is already in a job.
+            }
+        }
+
+        private static void ReleaseKillOnCloseJob(int processId, DateTime expectedStartUtc)
+        {
+            if (!ProcessJobs.TryGetValue(processId, out var record)
+                || record.RootStartTimeUtc != expectedStartUtc) return;
+            if (((System.Collections.Generic.ICollection<KeyValuePair<int, JobHandle>>)ProcessJobs)
+                .Remove(new KeyValuePair<int, JobHandle>(processId, record))
+                && record.Handle != IntPtr.Zero)
+                CloseHandle(record.Handle);
+        }
+
+        private static DateTime? TryGetStartTimeUtc(int processId)
+        {
+            try
+            {
+                using var process = Process.GetProcessById(processId);
+                return process.StartTime.ToUniversalTime();
+            }
+            catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                return null;
+            }
+        }
+
+        private static HashSet<int> CaptureDescendantIds(int rootProcessId)
+        {
+            var result = new HashSet<int>();
+            if (!OperatingSystem.IsWindows()) return result;
+
+            IntPtr snapshot = IntPtr.Zero;
+            try
+            {
+                snapshot = CreateToolhelp32Snapshot(SnapshotProcess, 0);
+                if (snapshot == InvalidHandle) return result;
+
+                var parents = new Dictionary<int, int>();
+                var entry = new NativeProcessEntry32
+                {
+                    Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeProcessEntry32>(),
+                };
+                if (!Process32First(snapshot, ref entry)) return result;
+                do
+                {
+                    parents[(int)entry.ProcessId] = (int)entry.ParentProcessId;
+                }
+                while (Process32Next(snapshot, ref entry));
+
+                var children = parents
+                    .GroupBy(static pair => pair.Value)
+                    .ToDictionary(static group => group.Key, static group => group.Select(static pair => pair.Key).ToArray());
+                var pending = new Queue<int>();
+                pending.Enqueue(rootProcessId);
+                while (pending.Count > 0)
+                {
+                    var parent = pending.Dequeue();
+                    if (!children.TryGetValue(parent, out var descendants)) continue;
+                    foreach (var descendant in descendants)
+                    {
+                        if (!result.Add(descendant)) continue;
+                        pending.Enqueue(descendant);
+                    }
+                }
+                return result;
+            }
+            catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or DllNotFoundException or EntryPointNotFoundException)
+            {
+                return result;
+            }
+            finally
+            {
+                if (snapshot != IntPtr.Zero && snapshot != InvalidHandle) CloseHandle(snapshot);
+            }
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private struct NativeProcessEntry32
+        {
+            public uint Size;
+            public uint Usage;
+            public uint ProcessId;
+            public IntPtr DefaultHeapId;
+            public uint ModuleId;
+            public uint Threads;
+            public uint ParentProcessId;
+            public int BasePriority;
+            public uint Flags;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string ExeFile;
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool Process32First(IntPtr snapshot, ref NativeProcessEntry32 entry);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool Process32Next(IntPtr snapshot, ref NativeProcessEntry32 entry);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObject(IntPtr attributes, string? name);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool SetInformationJobObject(
+            IntPtr job,
+            uint informationClass,
+            IntPtr information,
+            uint informationLength);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct JobObjectBasicLimitInformation
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public nuint MinimumWorkingSetSize;
+            public nuint MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public nuint Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct IoCounters
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct JobObjectExtendedLimitInformation
+        {
+            public JobObjectBasicLimitInformation BasicLimitInformation;
+            public IoCounters IoInfo;
+            public nuint ProcessMemoryLimit;
+            public nuint JobMemoryLimit;
+            public nuint PeakProcessMemoryUsed;
+            public nuint PeakJobMemoryUsed;
+        }
+    }
+
+    private sealed record EvaluatedItem(
+        string ItemType,
+        string Identity,
+        string FullPath,
+        IReadOnlyDictionary<string, string>? Metadata = null);
 
     private sealed record MsBuildEvaluation(
         IReadOnlyDictionary<string, string> Properties,
@@ -1395,7 +3111,7 @@ public sealed class SampleAttributionTests
             if (includeItems)
             {
                 arguments.Add("-target:GetCopyToPublishDirectoryItems");
-                arguments.Add("-getItem:ProjectReference,Compile,Content,None,EmbeddedResource,AdditionalFiles,Analyzer,ContentWithTargetPath,TfmSpecificPackageFile,BuildOutputInPackage,ResolvedFileToPublish");
+                arguments.Add("-getItem:ProjectReference,PackageReference,Compile,Content,None,EmbeddedResource,AdditionalFiles,Analyzer,ContentWithTargetPath,TfmSpecificPackageFile,BuildOutputInPackage,ResolvedFileToPublish");
             }
             var result = CommandRunner.RunDotNetAsync(root, 120_000, arguments.ToArray()).GetAwaiter().GetResult();
             PublicationBoundary.AssertCommandResults([result], 1);
@@ -1420,7 +3136,10 @@ public sealed class SampleAttributionTests
                                 throw new InvalidDataException($"{itemType.Name} item has no FullPath.");
                             if (!item.TryGetProperty("Identity", out var identity) || string.IsNullOrWhiteSpace(identity.GetString()))
                                 throw new InvalidDataException($"{itemType.Name} item has no Identity.");
-                            return new EvaluatedItem(itemType.Name, identity.GetString()!, fullPath.GetString()!);
+                            var metadata = item.EnumerateObject()
+                                .Where(static property => property.Name is not "Identity" and not "FullPath")
+                                .ToDictionary(static property => property.Name, static property => property.Value.GetString() ?? string.Empty, StringComparer.Ordinal);
+                            return new EvaluatedItem(itemType.Name, identity.GetString()!, fullPath.GetString()!, metadata);
                         }).ToArray();
                         items[itemType.Name] = paths;
                     }
@@ -1473,6 +3192,8 @@ public sealed class SampleAttributionTests
             "--latitude", "<latitude>",
             "--zoom", "<zoom>",
         ];
+        private const string CanonicalLocalReleaseCandidateScriptSha256 =
+            "dfebedc9595107354cd07383fe65dbf8a338343865c68f19c957b22dcc12675f";
 
         internal static void AssertRootReadme(string text)
         {
@@ -1670,6 +3391,13 @@ public sealed class SampleAttributionTests
         {
             var path = Normalize(input);
             if (!IsTextSurface(path)) return;
+            if (path.Equals("eng/pack-local-release-candidate.ps1", StringComparison.Ordinal))
+            {
+                // A string is used only by synthetic mutation fixtures; a
+                // real file must enter through the byte[] overload below.
+                AssertLocalReleaseCandidateScriptPolicy(text);
+                return;
+            }
             if (path.Equals("README.md", StringComparison.Ordinal))
             {
                 AssertRootReadme(text);
@@ -1698,6 +3426,598 @@ public sealed class SampleAttributionTests
                 throw new InvalidDataException($"{path} contains an unapproved promotion action.");
         }
 
+        internal static void AssertTextAllowed(string input, byte[] rawBytes)
+        {
+            var path = Normalize(input);
+            if (!IsTextSurface(path)) return;
+            if (path.Equals("eng/pack-local-release-candidate.ps1", StringComparison.Ordinal))
+            {
+                AssertLocalReleaseCandidateScript(rawBytes);
+                return;
+            }
+
+            string text;
+            try
+            {
+                text = new UTF8Encoding(false, true).GetString(rawBytes);
+            }
+            catch (DecoderFallbackException exception)
+            {
+                throw new InvalidDataException($"{path} is not valid UTF-8.", exception);
+            }
+            AssertTextAllowed(path, text);
+        }
+
+        // Canonical acceptance starts with the physical bytes.  The returned
+        // string is the strictly decoded value passed to the structural AST
+        // policy only after BOM/CR/encoding/SHA checks have succeeded.
+        internal static string AssertLocalReleaseCandidateScript(byte[] rawBytes)
+        {
+            var text = AssertCanonicalSourceIdentity(rawBytes);
+            AssertLocalReleaseCandidateScriptPolicy(text);
+            return text;
+        }
+
+        // String input is intentionally a policy-only seam for synthetic AST
+        // mutation fixtures; it cannot claim canonical source identity.
+        internal static void AssertLocalReleaseCandidateScript(string text) =>
+            AssertLocalReleaseCandidateScriptPolicy(text);
+
+        private static bool HasPrefix(byte[] bytes, params byte[] prefix)
+        {
+            if (bytes.Length < prefix.Length) return false;
+            for (var index = 0; index < prefix.Length; index++)
+                if (bytes[index] != prefix[index]) return false;
+            return true;
+        }
+
+        // The release script is an approved canonical source artifact.  Its
+        // identity is the exact UTF-8 (without BOM), LF-only byte sequence;
+        // any CR, BOM, or source edit is a fail-closed mutation.  The
+        // structural AST policy below remains a defense-in-depth seam for
+        // testing individual command/member/function/redirection contracts.
+        internal static string AssertCanonicalSourceIdentity(byte[] rawBytes)
+        {
+            if (rawBytes is null)
+                throw new InvalidDataException("canonical-source-identity: encoding input is null.");
+            if (HasPrefix(rawBytes, 0xEF, 0xBB, 0xBF)
+                || HasPrefix(rawBytes, 0xFF, 0xFE)
+                || HasPrefix(rawBytes, 0xFE, 0xFF)
+                || HasPrefix(rawBytes, 0xFF, 0xFE, 0x00, 0x00)
+                || HasPrefix(rawBytes, 0x00, 0x00, 0xFE, 0xFF))
+                throw new InvalidDataException("canonical-source-identity:bom (BOM is not allowed).");
+            if (Array.IndexOf(rawBytes, (byte)'\r') >= 0)
+                throw new InvalidDataException("canonical-source-identity:cr (source must be LF-only).");
+
+            string text;
+            try
+            {
+                text = new UTF8Encoding(false, true).GetString(rawBytes);
+            }
+            catch (DecoderFallbackException exception)
+            {
+                throw new InvalidDataException(
+                    "canonical-source-identity:encoding (strict UTF-8 decoding failed).", exception);
+            }
+
+            var digest = Convert.ToHexStringLower(SHA256.HashData(rawBytes));
+            if (!string.Equals(digest, CanonicalLocalReleaseCandidateScriptSha256, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException(
+                    $"canonical-source-identity:sha256 (expected {CanonicalLocalReleaseCandidateScriptSha256}, actual {digest}).");
+            }
+
+            return text;
+        }
+
+        internal static void AssertLocalReleaseCandidateScriptPolicy(string text)
+        {
+            var required = new[]
+            {
+                "[string] $OutputDirectory", "0.1.0-preview.1", "Mosaica.UI.Avalonia",
+                "--configuration", "Release", "--no-restore", "--output", "IncludeSymbols=true",
+                "SymbolPackageFormat=snupkg", "packageSourceMapping", "mosaica-local", "external-seed",
+                "project.assets.json", ".nupkg.metadata", "consumerRoots=5", "mosaicaClosure=14",
+                "Mosaica.Core", "Mosaica.Core.Http", "Mosaica.Style", "Mosaica.Style.Http",
+                "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Hosting.Skia",
+                "Mosaica.Control", "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
+                "Mosaica.PmTiles", "Mosaica.PmTiles.Io", "Mosaica.PmTiles.Http",
+                "Get-EvaluatedPackageReferences", "Assert-DotNetArguments", "PrivateAssets", "IncludeAssets", "probeRootCreated",
+                "Assert-PortablePdbDocuments", "Assert-TextMetadataSafe", "Test-ZipEntryNameSafe", "$rawName", "$manifestIds", "$specIds", "MetadataReaderProvider", "safe.directory=",
+                "'-getItem:PackageReference'", "$arguments.Count -eq 9",
+            };
+            foreach (var value in required)
+                if (!text.Contains(value, StringComparison.Ordinal))
+                    throw new InvalidDataException($"Canonical local package script is missing required policy shape: {value}");
+
+            var forbidden = new Regex(
+                @"(?im)^\s*(?:dotnet\s+nuget\s+push|(?:Invoke-WebRequest|Invoke-RestMethod|curl|wget)\b|gh\s+release\b|git\s+(?:add|commit|amend|tag|push)\b|Start-Process\b|Invoke-Expression\b)",
+                RegexOptions.CultureInvariant);
+            if (forbidden.IsMatch(text))
+                throw new InvalidDataException("Canonical local package script contains a forbidden publication or dynamic command.");
+            if (Regex.IsMatch(text, @"(?im)^\s*&\s*\$", RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Canonical local package script invokes a dynamic command.");
+            if (Regex.IsMatch(text, @"(?im)^\s*\.\s+(?:[A-Za-z]:|\.?[/\\])", RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Canonical local package script dot-sources another script.");
+            if (Regex.IsMatch(text, @"(?im)\bnew\s+(?:System\.Net\.Http\.)?HttpClient\b|\bnew\s+(?:System\.Net\.)?WebClient\b|\[[^\]]*(?:HttpClient|WebClient)[^\]]*\]::new\b", RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Canonical local package script uses an HTTP client.");
+            if (Regex.IsMatch(text, @"(?im)https?://[^\s'""<>]+/(?:upload|push|release(?:s)?)(?:[/\s?]|$)", RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Canonical local package script contains a network publication endpoint.");
+            if (Regex.IsMatch(text, @"(?im)\$env:(?:NUGET_API_KEY|NUGET_AUTH_TOKEN|NUGET_PASSWORD|NUGET_USERNAME|.*(?:CREDENTIAL|TOKEN|SECRET|PASSWORD))\b", RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Canonical local package script reads a credential-like environment variable.");
+            if (Regex.IsMatch(text, @"(?im)-OutputDirectory\s+\$env:", RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Canonical local package script takes its destination from the environment.");
+            AssertPowerShellAstPolicy(text);
+        }
+
+        private static void AssertPowerShellAstPolicy(string source)
+        {
+            const string parser = """
+                $source = [Console]::In.ReadToEnd()
+                $tokens = $null
+                $errors = $null
+                $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
+                if ($errors.Count -gt 0) { [Console]::Error.WriteLine('PowerShell parse error'); exit 2 }
+                $allowedFunctions = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                @('Get-FullPath','Normalize-LocalSource','Test-IsWithin','Invoke-DotNet','Assert-DotNetArguments','Get-EvaluatedPackageReferences','Read-XmlText','Read-Nuspec','Get-NuspecMetadata','Get-NuspecDependencies','Get-ArchiveEntryBytes','Test-PdbDocumentPath','Assert-PortablePdbDocuments','Get-MetadataText','Assert-TextMetadataSafe','Test-ZipEntryNameSafe','Assert-Archive','Get-CacheRoot','Find-ExternalArchive','Escape-Xml','Normalize-DependencyVersion','Test-ConsumerVisibleReference','Get-ReferenceManifestKey','Assert-ExternalManifest') | ForEach-Object { [void]$allowedFunctions.Add($_) }
+                $allowedCommands = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                @('ConvertFrom-Json','Copy-Item','ForEach-Object','Get-ChildItem','Get-Content','Get-FileHash','Get-Variable','Group-Object','Join-Path','New-Item','Out-Null','Remove-Item','Select-Object','Set-StrictMode','Sort-Object','Test-Path','Where-Object','Write-Output','dotnet','git') | ForEach-Object { [void]$allowedCommands.Add($_) }
+                $violations = [System.Collections.Generic.List[string]]::new()
+                $seenFunctions = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                # Local functions are commands in PowerShell's AST, but they
+                # are part of this script's closed positive surface.  Keep a
+                # canonical receiver/name/argument multiset rather than
+                # allowing a name/count-only substitution.
+                function ConvertFrom-CompressedJson([string] $base64) {
+                    $compressed = [Convert]::FromBase64String($base64)
+                    $input = [IO.MemoryStream]::new($compressed)
+                    $stream = [IO.Compression.DeflateStream]::new($input, [IO.Compression.CompressionMode]::Decompress)
+                    $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8)
+                    try { return ($reader.ReadToEnd() | ConvertFrom-Json) }
+                    finally { $reader.Dispose(); $stream.Dispose(); $input.Dispose() }
+                }
+                $allowedFunctionShapes = ConvertFrom-CompressedJson 'vZjdbts2FIBfRSAEyMYkY1mxXQgIsNRxAm9rYiRtVswxClo8VthQpEpSabyh7z5QpmQ5NWXH8pabyCL5nUPq/HL6D+I4AxSjM6VA6uhMJg/0CVCIRI5i9IE/cvGVoxBhmSoUT5GPVzMGFwVjV2ZtiHyVQ/J2OSZTn5KZebHATAGahSgRBdcoPvkW/keStCx2CDoX+gr0mUyLDLhWLoFG3nqKGzd61iA5Zu8wpwtQumUDlBgNJSxAAk/AcH14ziHRQOrlrbpPhNR4zmBC5uciad/A+sQmWD+UsriWy3YB7+FZvwONCdb4Fi/gOPCRSnAO0ceMOU+795ugPDIwz08EV0UG8kYI7QVzyoM+Oj5XzD934Ppgv/sFADmckjIxx2yCk0eclgZxIIeJpE2VC8pJbam7PY1ADpwAT5aDcWmzjRd3IBUVZrqf4OQBzGE6Pvsl1G49MtbxdqnLPbpOtLSgmvTT4SQJmGTlTApq+qMJDA71hvUWHDBeMOZcPXrCrMAaiP2AN03XduiWS/EZEm3dxgE2Ic7OcJj1dHw9MDNmcTwU2Zxy6E1H/IlKwU1UmMXxJegLwQhIM21j8IfbHBKK2Wp4FscfFMiJFAvKoB96wYAXKegg9ILcGmbQ7x9ZWV9CLhTVQi7N8YdegKWmC5zo/0NYmTcGk9WnaIp782pxjfiyKcXzP9USOuxnnYamJ7PjcN4cifPzkTi/dOIkmBNKsIZOEMEXNO3olJZSSFcY3ptSpilrPO6IuBu1T3rZj3Rd6LzQ51RCYgy8CyrHErjuQigUyDJyd4GY2N0CqKogUxG1pMoqaW2UQ+50eFWYyHNepVPakil6N4CJXeB9V/y2hJSDZZT5nJTB8zh4n9gi1R1gV7TqsF9DeukNdfKtSunfYenmfdoOGvMn8Qi2R3Cu/rUXzAvKSBB6L7019IIo4iKSoLSQENjfTKTCVW3uLTNTtdRGFWEkWAHmMQU91pDFL0uSztJNLbBFdFQFPayp4EaFG2CAVb31zaMQZRwxnNVT83xC7x5FeaW5LTRP/afVwz2y4zd1mh2KLKP61H8ATMxwEOXxmCesIHC7zOaCqVPTD5aS83j1ytIvhMywPlW8yB/Tzmez3uJWe1gdkSmv7Ayba8rBusYKvRfxujrA0i/tJq6KS9BnBaH6tGyq9zGwK7NXRv+GqPba5bqMdzlIo9Lf4ihr5h+m9bgVhUxaWoreVGlJeTqr+6bVihED49WDM60lnRcaekEZl4P+4M78NzuK4AsKUW+rRG+jD+s7Iu/BypZt1bE0rXu0o6i5EcI6UHb3sa8EbmlFDzYc5KtqfItijeTVVmZ+d2u0RavXoNxV4l6URpZtoXzMWFvlsbtifQ9KR0MbjO6oonO2Tgavzoslbaz+pPqB8tZLIdvE2Z7aRnmHwe9L3WysGtgQRZgbQ4t4+b53zz37N71d+XAcj74UmKlenXA2lQyrmUOR5VhSJfgsjq8loRyzccqFhCFW0PciIdf03obqL5BVbuu7HL1c3LjDay9Uq9Jnx7f+i+bl3Ygx8rarO+RL/HXTE06+zf4F'
+                function Get-FunctionShapeKey([string] $name, [string] $op, [object[]] $arguments) {
+                    $argumentText = if ($null -eq $arguments -or $arguments.Count -eq 0) { @() } else { @($arguments | ForEach-Object { if ($null -eq $_) { '<null>' } else { [string]$_ } }) }
+                    return $name + [char]31 + $op + [char]31 + ($argumentText -join [char]30)
+                }
+                $expectedFunctionShapes = [System.Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+                foreach ($shape in @($allowedFunctionShapes)) {
+                    $shapeArguments = if ($null -eq $shape.args) { @() } else { @($shape.args | ForEach-Object { [string]$_ }) }
+                    $key = Get-FunctionShapeKey ([string]$shape.name) ([string]$shape.op) $shapeArguments
+                    $expectedFunctionShapes[$key] = [int]$shape.count
+                }
+                $actualFunctionShapes = [System.Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+                function Test-ExactElements([object[]] $actual, [string[]] $expected) {
+                    if ($actual.Count -ne $expected.Count) { return $false }
+                    for ($index = 0; $index -lt $expected.Count; $index++) {
+                        if ([string]$actual[$index] -cne $expected[$index]) { return $false }
+                    }
+                    return $true
+                }
+                # Member/type syntax can invoke filesystem or process APIs
+                # without producing a CommandAst.  Keep those call-sites
+                # fail-closed with an explicit positive allowlist: type,
+                # static/instance member, argument count, and occurrence count
+                # are all part of the canonical script contract.
+                $allowedTypes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                @(
+                    'Collections.Generic.HashSet[string]', 'Collections.Generic.Queue[object]',
+                    'Environment', 'Environment+SpecialFolder', 'Guid', 'IO.Compression.ZipFile',
+                    'IO.Directory', 'IO.File', 'IO.MemoryStream', 'IO.Path', 'IO.StreamReader',
+                    'Regex', 'Security.SecurityElement', 'String', 'StringComparer',
+                    'StringComparison', 'System.Reflection.Metadata.MetadataReaderProvider',
+                    'Text.RegularExpressions.RegexOptions', 'Text.UTF8Encoding', 'Version',
+                    'Xml.DtdProcessing', 'Xml.Linq.LoadOptions', 'Xml.Linq.XDocument',
+                    'Xml.XmlReader', 'Xml.XmlReaderSettings'
+                ) | ForEach-Object { [void]$allowedTypes.Add($_) }
+                $allowedStaticCalls = @{
+                    'Collections.Generic.HashSet[string]|new|1' = 3
+                    'Collections.Generic.Queue[object]|new|0' = 1
+                    'Environment|GetEnvironmentVariable|1' = 2
+                    'Environment|GetFolderPath|1' = 1
+                    'Guid|NewGuid|0' = 1
+                    'IO.Compression.ZipFile|OpenRead|1' = 2
+                    'IO.Directory|CreateDirectory|1' = 9
+                    'IO.Directory|EnumerateFileSystemEntries|1' = 1
+                    'IO.Directory|Exists|1' = 4
+                    'IO.File|Exists|1' = 5
+                    'IO.File|ReadAllText|1' = 1
+                    'IO.File|WriteAllText|3' = 3
+                    'IO.MemoryStream|new|0' = 1
+                    'IO.MemoryStream|new|1' = 1
+                    'IO.Path|Combine|2' = 7
+                    'IO.Path|Combine|3' = 3
+                    'IO.Path|GetDirectoryName|1' = 1
+                    'IO.Path|GetFullPath|1' = 3
+                    'IO.Path|GetTempPath|0' = 1
+                    'IO.Path|IsPathFullyQualified|1' = 1
+                    'IO.StreamReader|new|3' = 1
+                    'Regex|Match|3' = 2
+                    'Regex|Replace|3' = 2
+                    'Security.SecurityElement|Escape|1' = 1
+                    'String|Equals|3' = 4
+                    'String|IsNullOrWhiteSpace|1' = 13
+                    'System.Reflection.Metadata.MetadataReaderProvider|FromPortablePdbStream|1' = 1
+                    'Text.UTF8Encoding|new|1' = 3
+                    'Text.UTF8Encoding|new|2' = 3
+                    'Version|new|2' = 2
+                    'Xml.Linq.XDocument|Load|2' = 1
+                    'Xml.Linq.XDocument|Parse|2' = 1
+                    'Xml.XmlReader|Create|2' = 1
+                    'Xml.XmlReaderSettings|new|0' = 1
+                }
+                $allowedInstanceCalls = @{
+                    'Add|1' = 3
+                    'Attribute|1' = 19
+                    'Contains|1' = 3
+                    'Contains|2' = 1
+                    'ContainsKey|1' = 3
+                    'CopyTo|1' = 1
+                    'Dequeue|0' = 1
+                    'Descendants|0' = 5
+                    'Dispose|0' = 8
+                    'Elements|0' = 17
+                    'Enqueue|1' = 2
+                    'GetDocument|1' = 1
+                    'GetMetadataReader|0' = 1
+                    'GetString|1' = 3
+                    'IndexOf|1' = 1
+                    'LastIndexOf|1' = 1
+                    'Open|0' = 2
+                    'ReadToEnd|0' = 1
+                    'Replace|2' = 3
+                    'Split|1' = 4
+                    'StartsWith|2' = 5
+                    'Substring|1' = 1
+                    'Substring|2' = 1
+                    'ToArray|0' = 1
+                    'ToLowerInvariant|0' = 7
+                    'ToString|1' = 1
+                    'Trim|0' = 2
+                    'Trim|5' = 2
+                    'TrimEnd|2' = 2
+                }
+                $allowedStaticProperties = @{
+                    'Environment+SpecialFolder|UserProfile' = 1
+                    'Environment|NewLine' = 2
+                    'IO.Path|AltDirectorySeparatorChar' = 2
+                    'IO.Path|DirectorySeparatorChar' = 3
+                    'StringComparer|Ordinal' = 1
+                    'StringComparer|OrdinalIgnoreCase' = 2
+                    'StringComparison|Ordinal' = 4
+                    'StringComparison|OrdinalIgnoreCase' = 6
+                    'Text.RegularExpressions.RegexOptions|IgnoreCase' = 2
+                    'Xml.DtdProcessing|Prohibit' = 1
+                    'Xml.Linq.LoadOptions|PreserveWhitespace' = 2
+                }
+                $allowedInstanceProperties = @{
+                    "'net10.0'" = 1
+                    'BaseName' = 3
+                    'Count' = 38
+                    'Dependencies' = 2
+                    'Documents' = 1
+                    'DtdProcessing' = 1
+                    'Entries' = 7
+                    'frameworks' = 1
+                    'FullName' = 16
+                    'Group' = 2
+                    'Groups' = 5
+                    'Hash' = 2
+                    'Id' = 27
+                    'Identity' = 3
+                    'IncludeAssets' = 4
+                    'Items' = 3
+                    'Keys' = 1
+                    'Length' = 2
+                    'libraries' = 1
+                    'LocalName' = 22
+                    'LocalPath' = 1
+                    'MyCommand' = 1
+                    'Name' = 30
+                    'PackageReference' = 2
+                    'Path' = 3
+                    'PrivateAssets' = 3
+                    'Project' = 9
+                    'Properties' = 5
+                    'PSObject' = 5
+                    'restore' = 1
+                    'source' = 1
+                    'sources' = 1
+                    'Success' = 3
+                    'Value' = 32
+                    'Version' = 9
+                    'XmlResolver' = 1
+                }
+                $seenStaticCalls = @{}
+                $seenInstanceCalls = @{}
+                $seenStaticProperties = @{}
+                $seenInstanceProperties = @{}
+                # Exact receiver/member/argument tuples are checked as a multiset.
+                # This prevents a same-signature call from swapping in a path or
+                # receiver that merely preserves the aggregate count.
+                $allowedMemberShapes = ConvertFrom-CompressedJson 'xVttc+I4Ev4rPhe1hgo2mZm9rRtqdlIMIQm1eWED81ILXErYDWjGljySTMLOzn+/kmzANsQYMLkvhBjxdEtqdT/dLX7oXCCBbb3e/6EzsAHPgOl1vUldF2yBKeHWJRBg2LauEJ92QfS5YJhMhnpV98AbqeEEHvWqjtiE6/W+3u+qEU3q+YgBG9brd8zBBLn6sKrbNCBCr7/6WX0Bge0JoQyaiENM9Oscov8MIIA+HX0FWzwvmASu+/yUWmSGGSUeEBFHuAQR++QTYhiNXIjNxrj9eNnqPXQazT8al62uoR9BxMdu675zf3fRvm7th39BXQdYB4lpfB9i40+6PtgYueHAYb3+kQPrMDrGLmRIvAywExd1C4/Ro1xr3r6zpBUw4BxTYv2F/QspLwZ45wO5BxRD1EuI2VM8AzWb5+2kfWedYwa2oGweR2wyQALiHy2BbUp44AG7p1RkTHoPZHgSwAhyLwCcYpEnLh0ht4Psb2gCvFhszKmLBDgN3z9HAh0H/JyKWxBX1IPj4Ocz5D0EuNQ+xobSQPhBwebnMzqCPa26ReSRQALk0ezOuQCvRQTDwAvRuvWEuTgWlB8ei9XoQkAPWcw1tIADayJ7usU4035xHWizV9wPinMQvAgkW87MaYSqHQrmgUAOEqgIxXxGJVnYHUoGo4br9uBJFIL3mWEBGwBtSsZ4EkXsEgkmIJrqkV7V+3Kw9bF38Z8Wsakj2Va9TuCxXBojl0OlMA1UNOyEU5NqRLP84rkvrkWXBsyW31g+aVIHDlbjBjzK5l3BAHkZjHU0F9AfDkvyLy8AcSstijZ+5dypN8IE1s6W8kNVvYQdq0ev6SOwNplJBklEecvUc4gAMom7McOyjIMxGfiUY4m40J37YFsLK1vBvykG3kBM4DGyBT+C7gaQiSH/ykhjKkZgMnABcTBtRBzsIAGWz18dLjuI8Ri5FcolLGVL8newjHhCMKzXE3lDOW+2UDmadtGoULMeeL7SS8nzKEfYRmYkzFQx2jS0E60v85FhvR5lJuWK1aNh/lk2bo0dj8gliOV5uEVeYn+4zbCfIwBswLwIXDeVm5Vu5m0yozaSia51M29Sz0PEsQrD9wsCiu1KtGXlhNuoatJr7L7Oi/09wGe2FYWROs//DJCLxxgSeeSdIpo5yWHo0GX0B/Z8oCgBEWzePx1aMnFVtrklPlW1kmCBOjXqTYYW9zCBp7jsGyTsxKYiIRgeBQKsT8gNlJ/472Bg3bZ6XYGIg5hTPnvnoa+UvR8MnJPKYGDJB5gsHpSMpcb3MAlcxFpPi/Scy0fwdOer2suwXt9YrilGaQIiqWn5rL6mbOXsBdS9B99FingsFSaUecjFfytrMspnuFI+e/evfsP8C5l/n5pvh5VmvYZGnLqBgBp4vpjXnIWVlc8SI5WLtBGhBMvYoQabYQZkLr9jHKgwR2OIeNUGdeu1d8NKrXxWv243W7fd1j+rjx4sc3gyGFgkkDH6n8i71jiwGbaB1xaMvGZTppyuD0xg4LX+qfkWmePw2z73HNuvbJp5lLSYmIT1EdNHTGRNtwt2wLCYW4s3LRfS9a4Wt5GfWICZMqwMVBUQEhjfA+TyLWZKQLw6tU6VEcZrmphTsqWquY8GUWJclbleRGkiGvKy0tdY0EuIj4VXmQMsTkxXPT6KDm1+G7juHfs8xQK6fupMhflZwDLLP7uCOhBOE1NSICp2GinbLQ475guLA93CTXaFY+hRkbUCEWEMDIgNVpvYbuBAQ1VMCpTAw3S3OECBJkXqF89GikOdAZOh+2jmuuhNlR6stgNEYDE/CvincB5Z2KqQat3DOGpmWTdRLF2+Cblmh9EZTnHOC0a9DmVCtok6zmhZa4hVymQNIkP8GifNoLSKpm6gp28Oxnwea7GAzyMobii1UoQwY6pbofqYiGHJk7TUumQ08HnfUOjGcBnqN46Rgpdjnlfgi+da15h8t76cUztIk5VrmmxusUWG0V9+Tw5Z0dgOA8m/QNkgVza4r+wOYmpnU8ItaXk92iJOmMAUpcgXz13Pn8KuxZr3l2UhEAKTTK+VQO0uxuctug2rOiZcIGJDuqFe6nQ/0IA4HcSQBwJYArVJiUCY8D8g3mUxOtgHFxNoEz/IJLGlhzja0tvFsbBzIMA3SKQNv+2O4CMhSbmR0WPNgSIQm4C4kMv4SNm3ONqvu6NFASL/2kTpAc9bRli0UeIY55j7NH5QkhBri4ICB4uwXs03pSe7qrQsJKYLHF2BmOCfcbqyw4AsmPKhtDjiuZu8xzlwG4iDMqaytsMO+EAcIHbYPsy9Jun4UHL2U2hteqpek75wsNu3+6fD/QGiewE3yPfTKdCuZrLAUpdhkuvyPXp0IFCLpID0kj3Fbhb13wlsaR3zPIhdUAu9chhOIpB+g3wo6pxuOKab/Y+M9ZneJ3kfJt2TyW3fXzklUclmxT6JA09347g+PzJ12QRyjbjYAPRzZ6BuMAoJb3zR5UDllWQAl/+0iKOZ2uq5dqK9ypLk4hFDyRPZ9V0cbwkatcyQ5GIbiPLWWwLT3M/eSdXNKeJgKqCi7Syi+AeEqXWEHm0whua5J7Yo/+2yOm/TIAR5yViQOsfy86yFSFRjcxpNXpBN8VUiZcbVwuS8mKCHI0ja4B3eZMFEteW2k2ULqlPcdnbHWTD2xP2t0NVsKQ0tAAvkc7LGzVOsIW+gWDvFUbaUUf43BgNVa88+Af6GOsMWj5IL4xJEsqCRG21RtsveRjW7g1H69hSx4emOQDs6mU0IhXuYZf1g77iwjiDb3iu+vaJr0bMrRJzMMuBmyGV5LV1+iIkrp4RUrG3HdV3UspqR3/IAOd6iY5bpQ/wpk/lTAXnWqqmylRzY1PNwdoFhB7SAuTmhom7Pwa6GyXyEC3A2lOZ6DMcrmUZf4Q3V63v1+k69/p4pIaqeP4u7Zf9lmPkwbzvbaz6S7mccJb52C6xJ/XmP7lSr3YCyq2MWKVPed+fCPmrR21Uu/6JNsNBMWysPdNmstpat798HunaipYzQivQvS62rmlEzKhXNbKaHaQxmsqHMQTPNGTA8nmtXrca59vr9L68qmvmVYqIZRmVfOylfgjDlPUb5yxfNvMYCmLyKL6Za/DauZjbcCWVYTD2te9V4/e/fKuq3MvuE/11USNy9Pb4S0dUgLao/ra1qwgHHrw0tL+B0wUcMCcqaU6Qq4KsxDVc8Myy3Wsp2//9ard1HS+7AWlA0brOOTj/35aLMyKuWKrIUebl//kHec9XC+lbW3a0jyw8DcfRzg/7pMKnK8Of/AA=='
+                function Get-MemberShapeKey([string] $kind, [string] $receiver, [string] $member, [object[]] $arguments) {
+                    $argumentText = if ($null -eq $arguments -or $arguments.Count -eq 0) { @() } else { @($arguments | ForEach-Object { if ($null -eq $_) { '<null>' } else { [string]$_ } }) }
+                    return $kind + [char]31 + $receiver + [char]31 + $member + [char]31 + ($argumentText -join [char]30)
+                }
+                $expectedMemberShapes = @{}
+                foreach ($shape in @($allowedMemberShapes.static)) {
+                    $shapeArguments = if ($null -eq $shape.args) { @() } else { @($shape.args | ForEach-Object { [string]$_ }) }
+                    $key = Get-MemberShapeKey 'S' ([string]$shape.receiver) ([string]$shape.member) $shapeArguments
+                    $expectedMemberShapes[$key] = [int]$shape.count
+                }
+                foreach ($shape in @($allowedMemberShapes.instance)) {
+                    $shapeArguments = if ($null -eq $shape.args) { @() } else { @($shape.args | ForEach-Object { [string]$_ }) }
+                    $key = Get-MemberShapeKey 'I' ([string]$shape.receiver) ([string]$shape.member) $shapeArguments
+                    $expectedMemberShapes[$key] = [int]$shape.count
+                }
+                $actualMemberShapes = @{}
+                foreach ($member in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
+                    $kind = if ($member.Static) { 'S' } else { 'I' }
+                    $receiver = if ($member.Static) { [string]$member.Expression.TypeName.FullName } else { [string]$member.Expression.Extent.Text }
+                    $memberArguments = if ($null -eq $member.Arguments -or $member.Arguments.Count -eq 0) { @() } else { @($member.Arguments | ForEach-Object { $_.Extent.Text }) }
+                    $key = Get-MemberShapeKey $kind $receiver ([string]$member.Member) $memberArguments
+                    $actualMemberShapes[$key] = 1 + ($actualMemberShapes[$key] ?? 0)
+                }
+                foreach ($expected in $expectedMemberShapes.GetEnumerator()) {
+                    if (($actualMemberShapes[$expected.Key] ?? 0) -ne $expected.Value) {
+                        [void]$violations.Add('member-shape-count:' + $expected.Key)
+                    }
+                }
+                foreach ($actual in $actualMemberShapes.GetEnumerator()) {
+                    if (-not $expectedMemberShapes.ContainsKey($actual.Key)) {
+                        [void]$violations.Add('member-shape-unknown:' + $actual.Key)
+                    }
+                }
+                foreach ($type in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.TypeExpressionAst] }, $true)) {
+                    $typeName = $type.TypeName.FullName
+                    if (-not $allowedTypes.Contains($typeName)) { [void]$violations.Add('type:' + $typeName) }
+                }
+                foreach ($member in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
+                    if ($member.Static) {
+                        if (-not ($member.Expression -is [System.Management.Automation.Language.TypeExpressionAst])) {
+                            [void]$violations.Add('static-expression:' + $member.Extent.Text); continue
+                        }
+                        $typeName = $member.Expression.TypeName.FullName
+                        $key = $typeName + '|' + [string]$member.Member + '|' + $member.Arguments.Count
+                        if (-not $allowedStaticCalls.ContainsKey($key)) {
+                            [void]$violations.Add('static-member:' + $key); continue
+                        }
+                        $seenStaticCalls[$key] = 1 + ($seenStaticCalls[$key] ?? 0)
+                        if ($seenStaticCalls[$key] -gt $allowedStaticCalls[$key]) {
+                            [void]$violations.Add('static-call-site:' + $key)
+                        }
+                    }
+                    else {
+                        $key = [string]$member.Member + '|' + $member.Arguments.Count
+                        if (-not $allowedInstanceCalls.ContainsKey($key)) {
+                            [void]$violations.Add('instance-member:' + $key); continue
+                        }
+                        $seenInstanceCalls[$key] = 1 + ($seenInstanceCalls[$key] ?? 0)
+                        if ($seenInstanceCalls[$key] -gt $allowedInstanceCalls[$key]) {
+                            [void]$violations.Add('instance-call-site:' + $key)
+                        }
+                    }
+                }
+                foreach ($member in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.MemberExpressionAst] -and $node -isnot [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
+                    if ($member.Static) {
+                        if (-not ($member.Expression -is [System.Management.Automation.Language.TypeExpressionAst])) {
+                            [void]$violations.Add('static-property-expression:' + $member.Extent.Text); continue
+                        }
+                        $key = $member.Expression.TypeName.FullName + '|' + [string]$member.Member
+                        if (-not $allowedStaticProperties.ContainsKey($key)) {
+                            [void]$violations.Add('static-property:' + $key); continue
+                        }
+                        $seenStaticProperties[$key] = 1 + ($seenStaticProperties[$key] ?? 0)
+                        if ($seenStaticProperties[$key] -gt $allowedStaticProperties[$key]) {
+                            [void]$violations.Add('static-property-site:' + $key)
+                        }
+                    }
+                    else {
+                        $key = [string]$member.Member
+                        if (-not $allowedInstanceProperties.ContainsKey($key)) {
+                            [void]$violations.Add('instance-property:' + $key); continue
+                        }
+                        $seenInstanceProperties[$key] = 1 + ($seenInstanceProperties[$key] ?? 0)
+                        if ($seenInstanceProperties[$key] -gt $allowedInstanceProperties[$key]) {
+                            [void]$violations.Add('instance-property-site:' + $key)
+                        }
+                    }
+                }
+                foreach ($expected in $allowedStaticCalls.GetEnumerator()) {
+                    if (($seenStaticCalls[$expected.Key] ?? 0) -ne $expected.Value) {
+                        [void]$violations.Add('static-call-site-count:' + $expected.Key)
+                    }
+                }
+                foreach ($expected in $allowedInstanceCalls.GetEnumerator()) {
+                    if (($seenInstanceCalls[$expected.Key] ?? 0) -ne $expected.Value) {
+                        [void]$violations.Add('instance-call-site-count:' + $expected.Key)
+                    }
+                }
+                foreach ($expected in $allowedStaticProperties.GetEnumerator()) {
+                    if (($seenStaticProperties[$expected.Key] ?? 0) -ne $expected.Value) {
+                        [void]$violations.Add('static-property-site-count:' + $expected.Key)
+                    }
+                }
+                foreach ($expected in $allowedInstanceProperties.GetEnumerator()) {
+                    if (($seenInstanceProperties[$expected.Key] ?? 0) -ne $expected.Value) {
+                        [void]$violations.Add('instance-property-site-count:' + $expected.Key)
+                    }
+                }
+                foreach ($function in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+                    if (-not $allowedFunctions.Contains($function.Name) -or -not $seenFunctions.Add($function.Name)) { [void]$violations.Add('function:' + $function.Name) }
+                }
+                foreach ($command in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+                    $name = $command.GetCommandName()
+                    if ([string]::IsNullOrWhiteSpace($name)) { [void]$violations.Add('dynamic-command'); continue }
+                    if ($command.InvocationOperator.ToString() -in @('Dot','Ampersand') -and $name -notin @('dotnet','git')) {
+                        [void]$violations.Add('delegated-command:' + $name); continue
+                    }
+                    if ($allowedFunctions.Contains($name)) {
+                        $elements = @($command.CommandElements)
+                        $functionArguments = @($elements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text })
+                        $functionKey = Get-FunctionShapeKey $name ([string]$command.InvocationOperator) $functionArguments
+                        $actualFunctionShapes[$functionKey] = 1 + ($actualFunctionShapes[$functionKey] ?? 0)
+                        continue
+                    }
+                    if (-not $allowedCommands.Contains($name)) { [void]$violations.Add('command:' + $name); continue }
+                    $elements = @($command.CommandElements)
+                    $elementText = @($elements | ForEach-Object { $_.Extent.Text })
+                    if ($name -notin @('dotnet','git') -and $command.InvocationOperator.ToString() -ne 'Unknown') {
+                        [void]$violations.Add('noncanonical-invocation:' + $name)
+                    }
+                    if ($name -eq 'dotnet') {
+                        if ($command.InvocationOperator.ToString() -ne 'Ampersand' -or $elements.Count -ne 2 -or $elements[1].Extent.Text -ne '@arguments') {
+                            [void]$violations.Add('dotnet-shape')
+                        }
+                    }
+                    elseif ($name -eq 'git') {
+                         $canonicalGit = $command.InvocationOperator.ToString() -eq 'Ampersand' -and $elementText.Count -eq 8
+                         $canonicalGit = $canonicalGit -and $elementText[0] -eq 'git' -and $elementText[1] -eq '-c'
+                         $canonicalGit = $canonicalGit -and $elementText[2] -match '^\("safe\.directory=" \+ \$repositoryRoot\.Replace'
+                         $canonicalGit = $canonicalGit -and $elementText[3] -eq '-C' -and $elementText[4] -eq '$repositoryRoot'
+                          $canonicalGit = $canonicalGit -and $elementText[5] -eq 'rev-parse' -and $elementText[6] -eq '--verify' -and $elementText[7] -eq 'HEAD'
+                          if (-not $canonicalGit) { [void]$violations.Add('git-mutation-or-noncanonical-read') }
+                      }
+                    elseif ($name -eq 'Copy-Item') {
+                        $canonicalCopy =
+                            (Test-ExactElements $elementText @('Copy-Item','-LiteralPath','$archive.FullName','-Destination','$localFeed')) -or
+                            (Test-ExactElements $elementText @('Copy-Item','-LiteralPath','$cached.Path','-Destination','$externalFeed'))
+                        if (-not $canonicalCopy) { [void]$violations.Add('copy-schema') }
+                    }
+                    elseif ($name -eq 'Remove-Item') {
+                        $canonicalRemove =
+                            (Test-ExactElements $elementText @('Remove-Item','-LiteralPath','$probeRoot','-Recurse','-Force')) -or
+                            (Test-ExactElements $elementText @('Remove-Item','Env:AVALONIA_TELEMETRY_OPTOUT','-ErrorAction','SilentlyContinue')) -or
+                            (Test-ExactElements $elementText @('Remove-Item','Env:APPDATA','-ErrorAction','SilentlyContinue')) -or
+                            (Test-ExactElements $elementText @('Remove-Item','Env:USERPROFILE','-ErrorAction','SilentlyContinue')) -or
+                            (Test-ExactElements $elementText @('Remove-Item','Env:DOTNET_CLI_HOME','-ErrorAction','SilentlyContinue'))
+                        if (-not $canonicalRemove) { [void]$violations.Add('remove-schema') }
+                    }
+                    elseif ($name -eq 'New-Item') {
+                        [void]$violations.Add('new-item-disabled')
+                    }
+                    elseif ($name -eq 'Get-Content') {
+                        $canonicalContent =
+                            (Test-ExactElements $elementText @('Get-Content','-Raw','$assetsPath')) -or
+                            (Test-ExactElements $elementText @('Get-Content','-Raw','$metadataPath'))
+                        if (-not $canonicalContent) { [void]$violations.Add('content-schema') }
+                    }
+                    elseif ($name -eq 'Get-ChildItem') {
+                        $canonicalChild =
+                            (Test-ExactElements $elementText @('Get-ChildItem','-LiteralPath','$output','-File','-Filter',"'*.nupkg'")) -or
+                            (Test-ExactElements $elementText @('Get-ChildItem','-LiteralPath','$output','-File','-Filter',"'*.snupkg'")) -or
+                            (Test-ExactElements $elementText @('Get-ChildItem','-LiteralPath','$packageDirectory','-Directory'))
+                        if (-not $canonicalChild) { [void]$violations.Add('child-schema') }
+                    }
+                    elseif ($name -eq 'Get-FileHash') {
+                        $canonicalHash =
+                            (Test-ExactElements $elementText @('Get-FileHash','-LiteralPath','$archivePath','-Algorithm','SHA256')) -or
+                            (Test-ExactElements $elementText @('Get-FileHash','-LiteralPath','$cachedArchive','-Algorithm','SHA256'))
+                        if (-not $canonicalHash) { [void]$violations.Add('hash-schema') }
+                    }
+                    elseif ($name -eq 'Get-Variable') {
+                        if (-not (Test-ExactElements $elementText @('Get-Variable','-Name','args','-ErrorAction','SilentlyContinue'))) { [void]$violations.Add('variable-schema') }
+                    }
+                    elseif ($name -eq 'Set-StrictMode') {
+                        if (-not (Test-ExactElements $elementText @('Set-StrictMode','-Version','Latest'))) { [void]$violations.Add('strict-schema') }
+                    }
+                    elseif ($name -eq 'Out-Null') {
+                        if (-not (Test-ExactElements $elementText @('Out-Null'))) { [void]$violations.Add('out-null-schema') }
+                    }
+                }
+                foreach ($expected in $expectedFunctionShapes.GetEnumerator()) {
+                    if (($actualFunctionShapes[$expected.Key] ?? 0) -ne $expected.Value) {
+                        [void]$violations.Add('function-invocation-shape-count:' + $expected.Key)
+                    }
+                }
+                foreach ($actual in $actualFunctionShapes.GetEnumerator()) {
+                    if (-not $expectedFunctionShapes.ContainsKey($actual.Key)) {
+                        [void]$violations.Add('function-invocation-shape-unknown:' + $actual.Key)
+                    }
+                }
+                # CommandAst.Redirections are a closed surface too.  The
+                # canonical source contains exactly two Error->Output merges;
+                # file redirections, altered destinations, and extra sites are
+                # represented by distinct structural keys and rejected.
+                $allowedRedirectionShapeJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('W3sia2luZCI6Im1lcmdlIiwiZnJvbSI6IkVycm9yIiwidGFyZ2V0IjoiT3V0cHV0IiwiY29tbWFuZCI6ImRvdG5ldCIsIm9wIjoiQW1wZXJzYW5kIiwiY29tbWFuZEV4dGVudCI6IiYgZG90bmV0IEBhcmd1bWVudHMgMj4mMSIsImV4dGVudCI6IjI+JjEiLCJjb3VudCI6MX0seyJraW5kIjoibWVyZ2UiLCJmcm9tIjoiRXJyb3IiLCJ0YXJnZXQiOiJPdXRwdXQiLCJjb21tYW5kIjoiZ2l0Iiwib3AiOiJBbXBlcnNhbmQiLCJjb21tYW5kRXh0ZW50IjoiJiBnaXQgLWMgKFwic2FmZS5kaXJlY3Rvcnk9XCIgKyAkcmVwb3NpdG9yeVJvb3QuUmVwbGFjZSgnXFwnLCAnLycpKSAtQyAkcmVwb3NpdG9yeVJvb3QgcmV2LXBhcnNlIC0tdmVyaWZ5IEhFQUQgMj4mMSIsImV4dGVudCI6IjI+JjEiLCJjb3VudCI6MX1d'))
+                $allowedRedirectionShapes = $allowedRedirectionShapeJson | ConvertFrom-Json
+                function Get-RedirectionShapeKey(
+                    [string] $kind,
+                    [string] $from,
+                    [string] $target,
+                    [string] $command,
+                    [string] $op,
+                    [string] $commandExtent,
+                    [string] $extent) {
+                    return $kind + [char]31 + $from + [char]31 + $target + [char]31 + $command + [char]31 + $op + [char]31 + $commandExtent + [char]31 + $extent
+                }
+                $expectedRedirectionShapes = [System.Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+                foreach ($shape in @($allowedRedirectionShapes)) {
+                    $key = Get-RedirectionShapeKey ([string]$shape.kind) ([string]$shape.from) ([string]$shape.target) ([string]$shape.command) ([string]$shape.op) ([string]$shape.commandExtent) ([string]$shape.extent)
+                    $expectedRedirectionShapes[$key] = [int]$shape.count
+                }
+                $actualRedirectionShapes = [System.Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+                foreach ($redirection in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.RedirectionAst] }, $true)) {
+                    $parent = $redirection.Parent
+                    $kind = if ($redirection -is [System.Management.Automation.Language.MergingRedirectionAst]) { 'merge' } elseif ($redirection -is [System.Management.Automation.Language.FileRedirectionAst]) { 'file' } else { 'unknown' }
+                    $from = [string]$redirection.FromStream
+                    $target = if ($kind -eq 'merge') { [string]$redirection.ToStream } elseif ($kind -eq 'file' -and $null -ne $redirection.Location) { [string]$redirection.Location.Extent.Text } else { '<null>' }
+                    $command = if ($null -ne $parent) { [string]$parent.GetCommandName() } else { '<null>' }
+                    $op = if ($null -ne $parent) { [string]$parent.InvocationOperator } else { '<null>' }
+                    $commandExtent = if ($null -ne $parent) { [string]$parent.Extent.Text } else { '<null>' }
+                    $key = Get-RedirectionShapeKey $kind $from $target $command $op $commandExtent ([string]$redirection.Extent.Text)
+                    $actualRedirectionShapes[$key] = 1 + ($actualRedirectionShapes[$key] ?? 0)
+                }
+                foreach ($expected in $expectedRedirectionShapes.GetEnumerator()) {
+                    if (($actualRedirectionShapes[$expected.Key] ?? 0) -ne $expected.Value) {
+                        [void]$violations.Add('redirection-shape-count:' + $expected.Key)
+                    }
+                }
+                foreach ($actual in $actualRedirectionShapes.GetEnumerator()) {
+                    if (-not $expectedRedirectionShapes.ContainsKey($actual.Key)) {
+                        [void]$violations.Add('redirection-shape-unknown:' + $actual.Key)
+                    }
+                }
+                if ($violations.Count -gt 0) { $violations | ForEach-Object { [Console]::Error.WriteLine($_) }; exit 3 }
+                exit 0
+                """;
+            using var process = new Process
+            {
+                StartInfo = new ProcessStartInfo("pwsh")
+                {
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                },
+            };
+            process.StartInfo.ArgumentList.Add("-NoProfile");
+            process.StartInfo.ArgumentList.Add("-NonInteractive");
+            process.StartInfo.ArgumentList.Add("-Command");
+            process.StartInfo.ArgumentList.Add(parser);
+            try
+            {
+                if (!process.Start()) throw new InvalidDataException("PowerShell AST policy process did not start.");
+                process.StandardInput.Write(source);
+                process.StandardInput.Close();
+                if (!process.WaitForExit(5_000))
+                {
+                    try { process.Kill(entireProcessTree: true); } catch { }
+                    throw new InvalidDataException("PowerShell AST policy process timed out.");
+                }
+                var error = process.StandardError.ReadToEnd();
+                if (process.ExitCode != 0)
+                    throw new InvalidDataException($"Canonical local package script failed the PowerShell AST policy: {error}");
+            }
+            catch (System.ComponentModel.Win32Exception exception)
+            {
+                throw new InvalidDataException("PowerShell AST policy could not start; failing closed.", exception);
+            }
+        }
+
         internal static void AssertProjectPublicationMetadata(string path, string text)
         {
             XDocument document;
@@ -1717,15 +4037,72 @@ public sealed class SampleAttributionTests
             }
         }
 
-        internal static void AssertMetadataText(string source, string text)
+        private static string SanitizeMetadataPlaceholders(string text)
         {
             var normalized = Normalize(text);
+            normalized = Regex.Replace(
+                normalized,
+                @"(?i)(?<![A-Za-z0-9])C:/absolute/empty/directory(?![A-Za-z0-9])",
+                "canonical-empty-output-directory",
+                RegexOptions.CultureInvariant);
+            return Regex.Replace(
+                normalized,
+                @"(?i)(?<![A-Za-z0-9:/<])/(?:LICENSE|[A-Za-z0-9_.-]+\.nuspec|package/services/metadata/core-properties/[0-9a-f-]+\.psmdcp)(?![A-Za-z0-9])",
+                "archive-internal-part",
+                RegexOptions.CultureInvariant);
+        }
+
+        private static bool ContainsUnsafeLocalPath(string normalized)
+        {
+            // Keep ordinary https:// links and XML closing tags valid while
+            // rejecting every rooted Windows/UNC/POSIX path shape.  The
+            // placeholder is removed by SanitizeMetadataPlaceholders before
+            // this helper is called.
+            return Regex.IsMatch(normalized,
+                       @"(?i)(?<![A-Za-z0-9:/])[A-Za-z]:/",
+                       RegexOptions.CultureInvariant)
+                || Regex.IsMatch(normalized,
+                    @"(?i)(?<![A-Za-z0-9:])//[^/\s]+/[^/\s]+",
+                    RegexOptions.CultureInvariant)
+                || Regex.IsMatch(normalized,
+                    @"(?i)(?<![A-Za-z0-9:/<])/(?!/)[^\s<>""']+",
+                    RegexOptions.CultureInvariant)
+                || Regex.IsMatch(normalized,
+                    @"(?i)(?:^|[\s""'=])(?:\./|\.\./)",
+                    RegexOptions.CultureInvariant);
+        }
+
+        internal static void AssertMetadataText(string source, string text)
+        {
+            var normalized = SanitizeMetadataPlaceholders(text);
             if (SampleIdentities.Any(identity => normalized.Contains(identity, StringComparison.OrdinalIgnoreCase))
                 || normalized.Contains("copy-ready", StringComparison.OrdinalIgnoreCase)
                 || normalized.Contains("supported sample", StringComparison.OrdinalIgnoreCase)
                 || normalized.Contains("canonical sample", StringComparison.OrdinalIgnoreCase)
-                || normalized.Contains("利用者コードの実例", StringComparison.Ordinal))
+                || normalized.Contains("利用者コードの実例", StringComparison.Ordinal)
+                || ContainsUnsafeLocalPath(normalized)
+                || Regex.IsMatch(normalized,
+                    @"(?i)(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN\s+(?:RSA|OPENSSH|EC|PRIVATE)\s+KEY|(?:api[_-]?key|secret|password|token)\s*[:=]\s*[^\s<]{8,})",
+                    RegexOptions.CultureInvariant))
                 throw new InvalidDataException($"{source} contains internal-sample publication metadata.");
+        }
+
+        internal static void AssertPackageReadmeText(string source, string text)
+        {
+            // The package README may link to the canonical sample README;
+            // every other sample identity/publication phrase remains banned.
+            var sanitized = text
+                .Replace("samples/Mosaica.Demo.Avalonia/README.md", "canonical-source-example", StringComparison.OrdinalIgnoreCase)
+                .Replace("canonical sample", "canonical-source-example", StringComparison.OrdinalIgnoreCase)
+                .Replace(@"C:\absolute\empty\directory", "canonical-empty-output-directory", StringComparison.OrdinalIgnoreCase)
+                .Replace("C:/absolute/empty/directory", "canonical-empty-output-directory", StringComparison.OrdinalIgnoreCase);
+            AssertMetadataText(source, sanitized);
+            var normalized = Normalize(text);
+            if (normalized.Contains("japan-20260806", StringComparison.OrdinalIgnoreCase)
+                || normalized.Contains("C:/Users/", StringComparison.OrdinalIgnoreCase)
+                || normalized.Contains("C:\\Users\\", StringComparison.OrdinalIgnoreCase)
+                || Regex.IsMatch(normalized, @"(?i)(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", RegexOptions.CultureInvariant))
+                throw new InvalidDataException($"{source} contains a fixture, absolute path, or digest.");
         }
 
         internal static void AssertSampleProperties(IReadOnlyDictionary<string, string> properties)
@@ -1760,6 +4137,14 @@ public sealed class SampleAttributionTests
                 if (identity.Contains("samples/Mosaica.Demo.Avalonia/", StringComparison.OrdinalIgnoreCase)
                     || identity.EndsWith("samples/Mosaica.Demo.Avalonia", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException($"{itemType} identity traverses the internal sample: {identity}");
+                if (string.Equals(itemType, "PackageReference", StringComparison.Ordinal))
+                {
+                    // PackageReference.FullPath is the synthetic MSBuild item
+                    // path (e.g. <project>/Google.Protobuf), not a source file.
+                    // Its identity/metadata are audited by the package graph
+                    // gate; do not require that synthetic path to exist.
+                    continue;
+                }
                 if (string.IsNullOrWhiteSpace(item.FullPath) || !Path.IsPathFullyQualified(item.FullPath))
                     throw new InvalidDataException($"{itemType} has an invalid FullPath.");
                 var fullPath = Path.GetFullPath(item.FullPath);
@@ -1787,6 +4172,113 @@ public sealed class SampleAttributionTests
             if (results.Count != expected) throw new InvalidDataException($"Expected {expected} commands, observed {results.Count}.");
             var failure = results.FirstOrDefault(static result => !result.Started || result.TimedOut || result.ExitCode != 0);
             if (failure is not null) throw new InvalidDataException($"Command failed or timed out: {failure.Output}");
+        }
+
+        internal static void AssertExternalDependencyMap(
+            IReadOnlyDictionary<string, string> expected,
+            IReadOnlyDictionary<string, string> actual,
+            IReadOnlySet<string> privateBuildReferences)
+        {
+            if (privateBuildReferences.Any(actual.ContainsKey))
+                throw new InvalidDataException("A private/build-only dependency leaked into the consumer map.");
+            var expectedKeys = expected.Keys.Order(StringComparer.Ordinal).ToArray();
+            var actualKeys = actual.Keys.Order(StringComparer.Ordinal).ToArray();
+            if (!expectedKeys.SequenceEqual(actualKeys, StringComparer.Ordinal))
+                throw new InvalidDataException($"External dependency IDs differ: expected {string.Join(",", expectedKeys)}, actual {string.Join(",", actualKeys)}");
+            foreach (var key in expectedKeys)
+            {
+                if (!string.Equals(expected[key], actual[key], StringComparison.Ordinal))
+                    throw new InvalidDataException($"External dependency version differs for {key}: expected {expected[key]}, actual {actual[key]}");
+            }
+        }
+
+        internal static void AssertExactManifestIds(
+            IEnumerable<string> packageIds,
+            IEnumerable<string> manifestIds)
+        {
+            var expected = packageIds.Order(StringComparer.Ordinal).ToArray();
+            var actual = manifestIds.Order(StringComparer.Ordinal).ToArray();
+            if (!expected.SequenceEqual(actual, StringComparer.Ordinal))
+                throw new InvalidDataException(
+                    $"External dependency manifest IDs differ: expected {string.Join(",", expected)}, actual {string.Join(",", actual)}");
+        }
+
+        internal static void AssertEvaluatedExternalManifest(
+            string project,
+            IReadOnlyCollection<EvaluatedItem> evaluated,
+            IReadOnlyCollection<(string Id, string Version, string PrivateAssets, string IncludeAssets)> expected)
+        {
+            static string Metadata(EvaluatedItem item, string name) =>
+                item.Metadata is not null && item.Metadata.TryGetValue(name, out var value) ? value : string.Empty;
+
+            var actualExternal = evaluated
+                .Where(item => !item.Identity.StartsWith("Mosaica.", StringComparison.Ordinal))
+                .Select(item => (item.Identity, Version: Metadata(item, "Version"), PrivateAssets: Metadata(item, "PrivateAssets"), IncludeAssets: Metadata(item, "IncludeAssets")))
+                .ToArray();
+            if (actualExternal.Select(item => item.Identity).Distinct(StringComparer.Ordinal).Count() != actualExternal.Length)
+                throw new InvalidDataException($"Duplicate external PackageReference identity in {project}.");
+
+            var actualKeys = actualExternal
+                .Select(item => $"{item.Identity}|{item.Version}|{item.PrivateAssets}|{item.IncludeAssets}")
+                .Order(StringComparer.Ordinal)
+                .ToArray();
+            var expectedKeys = expected
+                .Select(item => $"{item.Id}|{item.Version}|{item.PrivateAssets}|{item.IncludeAssets}")
+                .Order(StringComparer.Ordinal)
+                .ToArray();
+            if (!actualKeys.SequenceEqual(expectedKeys, StringComparer.Ordinal))
+                throw new InvalidDataException($"Evaluated external PackageReference manifest mismatch for {project}: expected {string.Join(",", expectedKeys)}, actual {string.Join(",", actualKeys)}");
+        }
+
+        internal static void AssertDotNetArgumentSchema(IReadOnlyList<string> arguments, string expectedVerb)
+        {
+            if (arguments.Count == 0 || !string.Equals(arguments[0], expectedVerb, StringComparison.Ordinal))
+                throw new InvalidDataException("Unexpected dotnet verb.");
+            var expectedCount = expectedVerb switch
+            {
+                "msbuild" => 4,
+                "pack" => 12,
+                "restore" => 9,
+                "build" => 4,
+                _ => throw new InvalidDataException("Unsupported dotnet verb."),
+            };
+            if (arguments.Count != expectedCount)
+                throw new InvalidDataException($"Unexpected argument count for {expectedVerb}: {arguments.Count}");
+        }
+
+        internal static void AssertPublicCompositionSource(string source)
+        {
+            ArgumentNullException.ThrowIfNull(source);
+            foreach (var token in new[]
+            {
+                "StyleDocumentContext.Load", "StyleRuntimeBinding", "IStyleAssetResolver",
+                "MapSourceBinding.CreateCaller", "MapStyleBinding.Create", "MapContent",
+                "MapMarker", "MapPolyline", "MapPolygon", "HitTest(",
+                "TileJsonMapSourceBinding", "PmTilesMapSourceBinding", "TileJsonBoundSource",
+                "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
+                "HttpStyleAssetResolver", "HttpRangeReader", "FileRandomAccessReader",
+                "HttpMvtTileSource", "HttpTileEndpoint", "HttpMvtTileSourceOptions",
+            })
+            {
+                if (!source.Contains(token, StringComparison.Ordinal))
+                    throw new InvalidDataException($"Package-only consumer is missing public contract: {token}");
+            }
+            if (source.Contains("<ProjectReference", StringComparison.OrdinalIgnoreCase)
+                || Regex.IsMatch(source, @"(?m)\binternal\s", RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Package-only consumer references an internal/repository contract.");
+        }
+
+        internal static void AssertPublicRootParameterTypes(string source)
+        {
+            foreach (var signature in new[]
+            {
+                "TileJsonDocument tileJson", "CompiledStyle style", "PmTilesTileSource pmTiles",
+                "IReadOnlyList<AttributionDeclarationInput> callerInputs",
+            })
+            {
+                if (!source.Contains(signature, StringComparison.Ordinal))
+                    throw new InvalidDataException($"Package-only consumer changed the public root parameter type: {signature}");
+            }
         }
 
         internal static IReadOnlyList<(string ArchivePath, string PackageId)> AssertPackResults(
@@ -1841,7 +4333,10 @@ public sealed class SampleAttributionTests
                 string? actualPackageId = null;
                 foreach (var entry in archive.Entries)
                 {
-                    var name = Normalize(entry.FullName);
+                    var rawName = entry.FullName;
+                    if (!IsSafeArchiveEntryName(rawName))
+                        throw new InvalidDataException($"Unsafe ZIP entry name: {rawName}");
+                    var name = rawName;
                     if (!names.Add(name)) throw new InvalidDataException($"Duplicate ZIP entry: {name}");
                     if (SampleIdentities.Any(identity => name.Contains(identity, StringComparison.OrdinalIgnoreCase))
                         || Regex.IsMatch(name, @"(?i)Mosaica\.Demo\.Avalonia\.(?:dll|pdb|deps\.json|runtimeconfig\.json)$"))
@@ -1858,19 +4353,57 @@ public sealed class SampleAttributionTests
                         string text;
                         try { text = new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'); }
                         catch (DecoderFallbackException exception) { throw new InvalidDataException($"Package metadata is not valid UTF-8: {name}", exception); }
-                        AssertMetadataText(name, text);
+                        if (Path.GetFileName(name).Equals("README.md", StringComparison.OrdinalIgnoreCase))
+                            AssertPackageReadmeText(name, text);
+                        else
+                            AssertMetadataText(name, text);
                         if (name.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase))
                         {
                             if (actualPackageId is not null) throw new InvalidDataException("Package contains multiple nuspec files.");
                             actualPackageId = ParsePackageId(text, name);
                         }
                     }
+                    if (name.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase))
+                        AssertPortablePdbDocuments(name, bytes);
                 }
                 if (expectedPackageId is not null && !string.Equals(expectedPackageId, actualPackageId, StringComparison.Ordinal))
                     throw new InvalidDataException($"Expected package id {expectedPackageId}, actual {actualPackageId ?? "<missing>"}.");
             }
             catch (InvalidDataException) { throw; }
             catch (Exception exception) { throw new InvalidDataException("Package ZIP inspection failed closed.", exception); }
+        }
+
+        internal static void AssertSymbolArchiveClean(string archivePath)
+        {
+            try
+            {
+                using var archive = ZipFile.OpenRead(archivePath);
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in archive.Entries)
+                {
+                    var rawName = entry.FullName;
+                    if (!IsSafeArchiveEntryName(rawName))
+                        throw new InvalidDataException($"Unsafe ZIP entry name: {rawName}");
+                    var name = rawName;
+                    if (!names.Add(name)) throw new InvalidDataException($"Duplicate ZIP entry: {name}");
+                    if (entry.FullName.EndsWith("/", StringComparison.Ordinal)) continue;
+                    using var input = entry.Open();
+                    using var memory = new MemoryStream();
+                    input.CopyTo(memory);
+                    var bytes = memory.ToArray();
+                    if (name.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase))
+                        AssertPortablePdbDocuments(name, bytes);
+                    if (IsPackageTextMetadata(name))
+                    {
+                        string text;
+                        try { text = new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'); }
+                        catch (DecoderFallbackException exception) { throw new InvalidDataException($"Symbol metadata is not valid UTF-8: {name}", exception); }
+                        AssertMetadataText(name, text);
+                    }
+                }
+            }
+            catch (InvalidDataException) { throw; }
+            catch (Exception exception) { throw new InvalidDataException("Symbol ZIP inspection failed closed.", exception); }
         }
 
         private static string ReadPackageId(string archivePath)
@@ -1905,7 +4438,65 @@ public sealed class SampleAttributionTests
                 || extension.Equals(".txt", StringComparison.OrdinalIgnoreCase)
                 || extension.Equals(".html", StringComparison.OrdinalIgnoreCase)
                 || extension.Equals(".htm", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".xml", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".json", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".props", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".targets", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".config", StringComparison.OrdinalIgnoreCase)
                 || Path.GetFileName(name).StartsWith("README", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsSafeArchiveEntryName(string rawName)
+        {
+            if (string.IsNullOrWhiteSpace(rawName) || rawName.Contains('\0')) return false;
+            // Archive names are slash-separated and must be checked before any
+            // normalization.  Backslash separators, roots, URI/drive forms,
+            // duplicate separators, and dot segments are never safe.
+            if (rawName.Contains('\\') || rawName.StartsWith("/", StringComparison.Ordinal)) return false;
+            if (Regex.IsMatch(rawName, @"^[A-Za-z]:", RegexOptions.CultureInvariant)
+                || Regex.IsMatch(rawName, @"^[A-Za-z][A-Za-z0-9+.-]*://", RegexOptions.CultureInvariant)) return false;
+            var segments = rawName.Split('/');
+            for (var index = 0; index < segments.Length; index++)
+            {
+                if (segments[index] is "." or "..") return false;
+                if (segments[index].Length == 0 && index != segments.Length - 1) return false;
+            }
+            return true;
+        }
+
+        internal static bool IsSafePortablePdbDocumentPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            var normalized = Normalize(path);
+            if (normalized.StartsWith("/_/", StringComparison.Ordinal)) normalized = normalized[3..];
+            if (Regex.IsMatch(normalized, @"^[A-Za-z][A-Za-z0-9+.-]*://", RegexOptions.CultureInvariant)) return false;
+            if (normalized.StartsWith("/", StringComparison.Ordinal)
+                || Regex.IsMatch(normalized, @"^[A-Za-z]:/", RegexOptions.CultureInvariant)
+                || normalized.StartsWith("//", StringComparison.Ordinal)) return false;
+            return normalized.Split('/').All(segment => segment is not ".." and not ".")
+                && !string.IsNullOrWhiteSpace(normalized);
+        }
+
+        internal static void AssertPortablePdbDocuments(string source, byte[] bytes)
+        {
+            try
+            {
+                using var stream = new MemoryStream(bytes, writable: false);
+                using var provider = System.Reflection.Metadata.MetadataReaderProvider.FromPortablePdbStream(stream);
+                var reader = provider.GetMetadataReader();
+                foreach (var documentHandle in reader.Documents)
+                {
+                    var document = reader.GetDocument(documentHandle);
+                    var path = reader.GetString(document.Name);
+                    if (!IsSafePortablePdbDocumentPath(path))
+                        throw new InvalidDataException($"{source} contains a rooted/local PDB document path: {path}");
+                }
+            }
+            catch (InvalidDataException) { throw; }
+            catch (Exception exception)
+            {
+                throw new InvalidDataException($"{source} is not a valid portable PDB or could not be inspected.", exception);
+            }
         }
 
         internal static bool IsSamplePath(string path) =>
@@ -1918,6 +4509,17 @@ public sealed class SampleAttributionTests
             var parentPath = Path.GetFullPath(parent).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
             var candidatePath = Path.GetFullPath(candidate);
             return candidatePath.StartsWith(parentPath, comparison);
+        }
+
+        internal static void DeleteExactProbeRoot(string path)
+        {
+            var fullPath = Path.GetFullPath(path);
+            var tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!string.Equals(Path.GetDirectoryName(fullPath)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), tempRoot,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+                || !Path.GetFileName(fullPath).StartsWith("mosaica-package-probe-", StringComparison.Ordinal))
+                throw new InvalidDataException($"Probe ownership is not an exact temp-root child: {fullPath}");
+            if (Directory.Exists(fullPath)) Directory.Delete(fullPath, recursive: true);
         }
 
         private static string Normalize(string value) => value.Replace('\\', '/');

@@ -4,6 +4,20 @@ MapLibre Style Spec を理解できる、C# ファーストなネイティブ地
 
 ベクタータイル（MVT）と Style JSON のエコシステムを活かしつつ、API は .NET 開発者にとって自然な形にすることを目指す。設計の全体像は EpoxySample リポジトリの `DESIGN.md` にある。
 
+## はじめに
+
+- [Getting started](GETTING_STARTED.md): package選択、Avalonia/local/remote、headless、overlay、ownershipとDispose順
+- [AI guide](AI_GUIDE.md): exact 4つのcopy-ready prompt、公開API registry、生成結果checklist、EpoxySample migration対応
+- [Canonical Avalonia source example](samples/Mosaica.Demo.Avalonia/README.md): 唯一の完全なpublic-only C# composition
+- [Platform support matrix](PLATFORM_SUPPORT.md): runtime/compile evidenceと未確認surface
+
+現在のpackageは`0.1.0-preview.1`のローカルrelease candidateです。NuGet.org公開済みでもgeneral releaseでも
+ありません。Avalonia WindowsとWindows上のin-process headless imageには現在のevidenceがありますが、
+macOS/Linux/mobile/WASM/Hybrid/Unity/Kitty/CLIへ読み替えません。詳細はsupport matrixを正本とします。
+
+地図data、Style JSON、PMTiles/tile、glyph、spriteは利用者所有です。Mosaicaは第三者resourceのlicenseを
+保証しません。applicationはdata/style/asset providerの条件を確認し、必要なattributionを隠さず表示します。
+
 > **canonical source example**: [Avalonia の最小構成例](samples/Mosaica.Demo.Avalonia/README.md) は、公開 API を組み立てるための読み取り・コピー用ソース例です。sample は `IsPackable=false` / `IsPublishable=false` で、not packaged・not release-ready です。NuGet やバイナリの配布を意味しません。
 
 ## ターゲットフレームワーク
@@ -59,7 +73,8 @@ Mosaica/
 | `src/Mosaica.UI.Avalonia` | Avalonia アダプタ | 実装済み |
 | `samples/Mosaica.Demo.Avalonia` | 動作確認アプリ | 実装済み |
 | `src/Mosaica.Control` | 公開 API（Map / Markers / Shapes / Bind） | 実装済み |
-| `src/Mosaica.UI.Wpf` | WPF アダプタ（`net10.0-windows`） | Avalonia 版の後 |
+| `src/Mosaica.Hosting.Skia` | Windows上のin-process headless image | 実装済み（CLI/Kitty transportではない） |
+| `src/Mosaica.UI.Wpf` | Windows architecture proof | proofのみ。public package/API/sampleはP10-1 |
 
 ステップ番号は `DESIGN.md` §6.1 の着手順に対応する。
 

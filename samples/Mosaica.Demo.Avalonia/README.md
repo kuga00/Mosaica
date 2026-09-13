@@ -4,30 +4,44 @@
 アプリへコピーできます。sample executable は not packaged であり、not release-ready です。
 NuGet、バイナリ、地図データ、Style、glyph、sprite の配布を宣言するものではありません。
 
+目的別の導入は[Getting started](../../GETTING_STARTED.md)、AIへ依頼する場合は
+[AI guide](../../AI_GUIDE.md)、確認済み範囲は[platform support matrix](../../PLATFORM_SUPPORT.md)へ戻ってください。
+
 ## 前提
 
 - .NET 10 SDK（`net10.0`）
 - caller が所有する Style JSON と PMTiles
 - Style が参照する glyph/sprite などの必要な asset
-- 入力 artifact の利用条件を確認して作成した attribution manifest
+- caller が利用条件を確認して準備した attribution declarations
 
 Style、PMTiles、asset、resolver の所有権は caller にあります。README は特定の fixture、provider
 URL、digest、local absolute path を固定しません。
 
 ## public-only composition
 
-次の例は、UI スレッド上で作成した `MapControl`、caller が用意した tile source・asset resolver・
-Glyphs/Sprite の `MapAssetBinding` collection・Style JSON・帰属リンクを受け取り、公開 API だけで
-地図を構成します。`sourceId` は Style の source identifier と一致させてください。active な text/icon
-layer に必要な binding を caller が渡さない場合、`RequireResolved` が fail closed になります。
+次の例は、UI スレッド上で作成した `MapControl`、caller が用意した PMTiles tile source・asset resolver・
+準備済み `MapAssetBinding` collection・準備済み `AttributionDeclarationInput` collection・Style JSON・
+StyleBaseLocation value・styleSourceId・initial MapCamera/MapViewport・CancellationTokenを受け取り、公開 API だけで
+地図を構成します。`styleSourceId` は Style の source identifier と一致させてください。active な text/icon
+layer に必要な asset bindingの欠落またはresource identity不一致は、`MapContent` constructorの構造検証で
+`ArgumentException`として先に拒否されます。source/style/asset bindingが構造的に揃っていても、attribution
+declaration/contributionがmissing/unknown/mismatch等でResolvedにならない場合は、`AttributionPolicy.RequireResolved`
+により`model.SetContent(content)`でfail closed（`InvalidOperationException`）になります。
+prepared `MapOverlay` collectionとhit-test `ScreenPoint`/toleranceは、attributionとは無関係な独立caller inputです。
+`source`はcallerがarchive idとCancellationTokenを指定して開いたPMTiles sourceです。
+Style JSONのcompile経路は`StyleDocumentContext.Load`の一度だけとし、以後は同じ`context.Style`を
+PMTiles source binding、style binding、その他のstyle入力へ渡します。source bindingは
+`PmTilesMapSourceBinding.Create`だけを使います。
 
 ```csharp public-composition
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Mosaica.Control;
+using Mosaica.Control.PmTiles;
 using Mosaica.Core;
-using Mosaica.Core.Sources;
+using Mosaica.PmTiles;
 using Mosaica.Rendering;
 using Mosaica.Style;
 using Mosaica.UI.Avalonia;
@@ -36,43 +50,32 @@ public static class PublicComposition
 {
     public static async Task RunAsync(
         MapControl control,
-        IMvtTileSource source,
+        PmTilesTileSource source,
         IStyleAssetResolver assetResolver,
         IReadOnlyList<MapAssetBinding> assetBindings,
+        IReadOnlyList<MapOverlay> overlays,
         byte[] styleJson,
-        string sourceId,
-        Uri attributionUri)
+        string styleSourceId,
+        string styleBaseLocationValue,
+        MapCamera initialCamera,
+        MapViewport initialViewport,
+        IReadOnlyList<AttributionDeclarationInput> attributionInputs,
+        CancellationToken cancellationToken,
+        ScreenPoint hitTestPoint,
+        double hitTestTolerance)
     {
         var context = StyleDocumentContext.Load(
             styleJson,
-            new StyleBaseLocation("caller-style"));
+            new StyleBaseLocation(styleBaseLocationValue));
         var runtime = new StyleRuntimeBinding(context, assetResolver);
-        var attribution = new AttributionDeclarationInput(
-            AttributionInputKind.Caller,
-            0,
-            AttributionDeclaration.Declared(new[]
-            {
-                new AttributionEntry(
-                    "caller-declared",
-                    "Caller-declared data and style",
-                    new[]
-                    {
-                        new AttributionLink(
-                            AttributionLinkKind.License,
-                            "Caller license",
-                            attributionUri),
-                    }),
-            }));
-        var sourceBinding = MapSourceBinding.CreateCaller(
+        var sourceBinding = PmTilesMapSourceBinding.Create(
             source,
             context.Style,
-            sourceId,
-            "caller-data",
-            AttributionResourceOriginKind.Caller,
-            new[] { attribution });
+            styleSourceId,
+            attributionInputs);
         var styleBinding = MapStyleBinding.Create(
             context.Style,
-            new[] { attribution });
+            attributionInputs);
         var content = new MapContent(
             new[] { sourceBinding },
             styleBinding,
@@ -83,35 +86,14 @@ public static class PublicComposition
         var adapter = control.CreatePresentationAdapter();
         var model = new MapModel(
             adapter,
-            new MapCamera(new LngLat(0, 0), 2),
-            new MapViewport(800, 600, 1));
+            initialCamera,
+            initialViewport);
         try
         {
             model.SetContent(content);
-            model.ReplaceOverlays(new MapOverlay[]
-            {
-                new MapMarker(
-                    "marker",
-                    new LngLat(0, 0),
-                    new MapOverlayColor(220, 50, 50, 255)),
-                new MapPolyline(
-                    "route",
-                    new[] { new LngLat(-1, 0), new LngLat(1, 0) },
-                    new MapOverlayColor(40, 90, 220, 255),
-                    4),
-                new MapPolygon(
-                    "area",
-                    new[]
-                    {
-                        new LngLat(-1, -1),
-                        new LngLat(1, -1),
-                        new LngLat(0, 1),
-                    },
-                    Array.Empty<IReadOnlyList<LngLat>>(),
-                    new MapOverlayColor(40, 180, 100, 180)),
-            });
-            await model.StartAsync();
-            _ = model.Snapshot.HitTest(new ScreenPoint(400, 300));
+            model.ReplaceOverlays(overlays);
+            await model.StartAsync(cancellationToken);
+            _ = model.Snapshot.HitTest(hitTestPoint, hitTestTolerance);
         }
         finally
         {
@@ -128,8 +110,10 @@ Manifest は caller が resource bucket と entry を明示して作成します
 などの各 bucket は、実際に使う artifact の identity と適用範囲を持ち、entry の credit と HTTPS
 license/terms link はその bucket へ結び付けます。Style が text/icon を使う場合は、対応する
 Glyphs/Sprite `MapAssetBinding` とその caller declaration も同じ composition に渡します。
-`AttributionPolicy.RequireResolved` により、active resource の宣言または binding が欠けた場合は fail
-closed になります。`MapControl` の既定 attribution presentation
+必要な bindingの構造とresource identityは`MapContent` constructorで先に検証され、欠落または不一致なら
+`ArgumentException`になります。構造的bindingが存在するactive resourceでも、attribution declaration/contributionが
+missing/unknown/mismatch等でResolvedにならない場合は、`AttributionPolicy.RequireResolved`が
+`MapModel.SetContent`を拒否します。`MapControl` の既定 attribution presentation
 を常設し、sample 側で二重表示を作りません。
 
 OSM を使う場合だけ caller が `© OpenStreetMap contributors` と適用される copyright/license link
@@ -166,7 +150,9 @@ dotnet run --project samples/Mosaica.Demo.Avalonia -- --style <absolute-path-to-
 caller が source、Style JSON、PMTiles reader、必要 asset、resolver、attribution manifest を所有します。
 `MapContent` と `StyleRuntimeBinding` はそれらを参照する構成です。作成した `MapModel` を先に
 `DisposeAsync` し、続けて `MapControl.DisposeAsync` を UI スレッド上で呼び出してください。library は
-caller-owned input resource を破棄しません。
+caller-owned input resource を破棄しません。local PMTilesをこのcompositionへ渡した場合は、その後に
+`PmTilesTileSource.DisposeAsync()`、最後に`FileRandomAccessReader.Dispose()`を呼びます。sourceがreaderを
+所有すると仮定しません。
 
 ## unsupported / not claimed
 

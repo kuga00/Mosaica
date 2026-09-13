@@ -2,8 +2,8 @@
 
 > **Pre-release evidence only. No NuGet/package/general sample release is approved.**
 
-Baseline: `1ed2b3bcd7a3014d3d7caf81d33b69c931a40228`
-Last verified UTC: `2026-09-12T02:28:02.3147764Z`
+Baseline: `db4b580e5268505df79a9650b219de63706cc93a`
+Last documentation review: `2026-09-13`
 
 Verification provenance:
 - Baseline tree: `d451a05e466821a64fe6d8576183171b9169219b`; HEAD: `1ed2b3bcd7a3014d3d7caf81d33b69c931a40228`; host: `Microsoft Windows NT 10.0.26200.0`; .NET SDK: `10.0.302`.
@@ -19,15 +19,16 @@ Verification provenance:
 
 | Id | Platform | Surface | Status | Evidence | Limitations / next owner |
 |---|---|---|---|---|---|
-| control-dotnet10-windows | Windows .NET 10 | Mosaica.Control model/lifecycle | preview | tests/Mosaica.Control.Tests; public-control-runtime | not packable; release pending P8-2..P8-5 |
-| avalonia-windows | Windows desktop | interactive Avalonia adapter | preview | tests/Mosaica.UI.Avalonia.Tests | only Windows runtime verified; current sample non-canonical |
-| headless-windows | Windows desktop/server process | in-process Skia PNG result | preview | tests/Mosaica.Hosting.Skia.Tests | no CLI/server/Kitty transport |
+| control-dotnet10-windows | Windows .NET 10 | Mosaica.Control model/lifecycle | preview | tests/Mosaica.Control.Tests; public-control-runtime | local RC only; general release pending P8-5c |
+| avalonia-windows | Windows desktop | interactive Avalonia adapter | preview | canonical source example; package-only compile evidence; tests/Mosaica.UI.Avalonia.Tests | Windows runtime only; general release pending P8-5c |
+| headless-windows | Windows desktop/server process | in-process Skia PNG result | preview | tests/Mosaica.Hosting.Skia.Tests | managed in-process API only; no CLI/server/Kitty transport |
 | wpf-windows | Windows net10.0-windows | internal WPF architecture proof | preview | tests/Mosaica.UI.Wpf.Tests; wpf-runtime-proof | architecture proof only; public WPF API/package/sample is P10-1 |
 | avalonia-macos | macOS | interactive adapter | not-tested | tests/PlatformProbes/probe-results.json | no macOS execution evidence; next owner P10 |
 | avalonia-linux | Linux | interactive adapter | not-tested | tests/PlatformProbes/probe-results.json | no Linux execution evidence; next owner P10 |
 | avalonia-ios | iOS | interactive adapter | not-tested | platform-support.json#risks | Desktop adapter/package is not a mobile proof; next owner P10 |
 | avalonia-android | Android | interactive adapter | not-tested | platform-support.json#risks | Desktop adapter/package is not a mobile proof; next owner P10 |
 | blazor-wasm-control | browser WebAssembly | public Control only | not-tested | browser-control-compile; browser-control-trimmed-publish | does not include Skia rendering or DOM/canvas adapter; wasm prerequisites unavailable; next owner P10 |
+| blazor-hybrid | native host + web UI | hybrid adapter/rendering | not-tested | no Hybrid runtime evidence | Control compile evidence is not Hybrid support; next owner P10 |
 | unity-managed | Unity desktop/mobile | public Control graph | not-tested | platform-support.json#risks | current net10.0 assembly is not claimed consumable by Unity/IL2CPP; next owner P10 |
 | kitty-terminal | Kitty-capable terminal | headless image transport | not-tested | src/Mosaica.Hosting.Skia/Headless | protocol transport, placement/update and throughput unimplemented; later Kitty plan |
 | cli-static-image | command line | file-producing map image command | not-tested | src/Mosaica.Hosting.Skia/Headless | executable/options/path/exit-code contract unimplemented; later CLI plan |
@@ -45,4 +46,5 @@ Verification provenance:
 | R-trimming-aot | Linker/AOT | reflection/dynamic/public graph scan alone does not prove linker/AOT behavior | browser probe when available, then P10 |
 | R-no-cli-kitty | Transport | reusable image API exists but process/terminal transports do not | later CLI/P10 Kitty plan |
 
-Package release and general sample publication remain blocked through P8-5.
+The `0.1.0-preview.1` package set is a local release candidate only. NuGet publication and general sample release
+remain blocked until P8-5c review and an explicit user decision.

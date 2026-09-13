@@ -13,6 +13,14 @@ composition is in
 The sample source is a repository guide, not a package payload and not a
 release-ready application.
 
+Repository guidance (linked content is not claimed to be embedded in every
+package archive):
+
+- [Getting started](https://github.com/kuga00/Mosaica/blob/main/GETTING_STARTED.md)
+- [AI guide](https://github.com/kuga00/Mosaica/blob/main/AI_GUIDE.md)
+- [Canonical Avalonia source example](https://github.com/kuga00/Mosaica/blob/main/samples/Mosaica.Demo.Avalonia/README.md)
+- [Platform support matrix](https://github.com/kuga00/Mosaica/blob/main/PLATFORM_SUPPORT.md)
+
 The local candidate has these package roots: `Mosaica.Core`,
 `Mosaica.Core.Http`, `Mosaica.Style`, `Mosaica.Style.Http`,
 `Mosaica.Rendering`, `Mosaica.Rendering.Skia`, `Mosaica.Hosting.Skia`,
@@ -31,7 +39,7 @@ The minimal AI prompt for assembling a consumer is: “Use the Mosaica preview
 packages, the public `MapControl` and `MapModel` APIs, caller-owned style and
 PMTiles inputs, and explicit attribution. Do not use internal types or add a
 repository `ProjectReference`.” Detailed API guidance and migration material
-are planned separately.
+are in the linked AI guide and public API member registry.
 
 WPF, mobile, WASM, Hybrid, Unity, and Kitty are not claimed as supported by
 this preview candidate. Source Link and a public registry release are also

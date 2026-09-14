@@ -47,10 +47,13 @@ file never authorizes an upload, tag, push, or publication.
 - [ ] **Support matrix** — `platform-support.json` is the source of truth and
   uses only `preview`, `compile-only`, or `not-tested`; generated
   `PLATFORM_SUPPORT.md` matches it (**evidence: platform matrix tests**).
-- [ ] **Desktop runtime** — Windows/macOS/Linux package-only runtime probes are
-  recorded separately as raw results. This checkpoint has not run the
-  P8-5c-2 matrix (**evidence: `release-manifest.json`; probe result is
-  **manual/user decision** until P8-5c-2**).
+- [ ] **Desktop runtime** — raw results are recorded separately in the ignored
+  P8-5c-3 hold manifest: run `34858001857` failed on Windows at the exact
+  two-feed restore gate; run `34833692960` failed on Windows/macOS and passed
+  Linux, with macOS overlay evidence deferred. The current Windows-only run
+  left macOS/Linux `not-run`; none of these results is promoted to support
+  (**evidence: `platform-support.json#verification.desktopEvidence`; ignored
+  hold manifest; manual/user decision**).
 - [ ] **Native assets** — framework-dependent RID/native asset inspection is
   **not-tested** here and must not be described as passed (**evidence:
   `release-manifest.json`; P8-5c-2 owner**).
@@ -77,10 +80,11 @@ file never authorizes an upload, tag, push, or publication.
   `eng/pack-local-release-candidate.ps1`; source-shape test**).
 - [ ] **Package IDs, owner, prefix, NuGet account, 2FA, and API key** — verify
   outside the repository (**manual/user decision**).
-- [ ] **Final decision** — because P8-5c-2 evidence is not complete, this
-  checkpoint records `hold` with no candidate digest or publish option
-  (**evidence: `release-manifest.json`; changing it to `publish` is a
-  **manual/user decision** after all-pass evidence**).
+- [ ] **Final decision** — P8-5c-3 is a candidate-free `hold`: no candidate digest
+  or publish option, package archive, or registry action is present. A
+  future reopen requires safe handling of the hosted SDK library-packs source,
+  successful Windows runtime evidence, and a separate macOS decision
+  (**evidence: ignored P8-5c-3 hold manifest; manual/user decision**).
 
 ## Follow-up ownership
 

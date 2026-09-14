@@ -23,8 +23,11 @@ platform.
 
 ### Known limitations
 
-- The candidate has Windows desktop runtime evidence only. macOS and Linux
-  runtime probes are not tested by this checkpoint.
+- The P8-5c-2 package-only desktop evidence is not a release claim: the
+  Windows-only run `34858001857` failed at the exact two-feed restore gate,
+  macOS was deferred after an overlay-presentation failure, and Linux evidence
+  belongs to an earlier run `34833692960`. This checkpoint therefore remains a
+  candidate-free hold.
 - WPF is an internal architecture proof, not a public WPF package or sample.
 - Mobile, browser rendering, Hybrid, Unity, Kitty, and CLI transports are not
   claimed as supported.

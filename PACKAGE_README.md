@@ -43,11 +43,13 @@ PMTiles inputs, and explicit attribution. Do not use internal types or add a
 repository `ProjectReference`.” Detailed API guidance and migration material
 are in the linked AI guide and public API member registry.
 
-WPF, mobile, WASM, Hybrid, Unity, and Kitty are not claimed as supported by
-this preview candidate. Candidate symbol archives carry commit-addressed
-Source Link metadata, but a public registry release and signing are not claimed
-here; release provenance and external publication require a later explicit
-review.
+WPF, mobile, WASM, Hybrid, Unity, Kitty, and general desktop release support
+are not claimed by this preview. The P8-5c-2 Windows package-only probe failed
+at the exact two-feed restore gate; macOS overlay evidence is deferred and the
+Linux result is retained only as earlier raw evidence. Candidate symbol
+archives carry commit-addressed Source Link metadata, but no public registry
+release, candidate digest, or signing is claimed here. P8-5c-3 is a
+candidate-free hold for run `34858001857`.
 
 ## Local-only command
 

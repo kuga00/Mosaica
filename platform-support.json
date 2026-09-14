@@ -1,14 +1,15 @@
 {
   "schemaVersion": 1,
-  "baselineCommit": "1ed2b3bcd7a3014d3d7caf81d33b69c931a40228",
-  "generatedAtUtc": "2026-09-12T02:28:02.3147764Z",
+  "baselineCommit": "234d0b7f21285145325a16f31d0d70c3d19b4ca4",
+  "generatedAtUtc": "2026-09-14T14:56:26Z",
   "verification": {
-    "baselineTree": "d451a05e466821a64fe6d8576183171b9169219b",
-    "head": "1ed2b3bcd7a3014d3d7caf81d33b69c931a40228",
+    "baselineTree": "7e40f6215303d397a64a8295966486a67d044ec7",
+    "head": "234d0b7f21285145325a16f31d0d70c3d19b4ca4",
     "hostOs": "Microsoft Windows NT 10.0.26200.0",
     "dotnetSdk": "10.0.302",
-    "verifiedAtUtc": "2026-09-12T02:28:02.3147764Z",
+    "verifiedAtUtc": "2026-09-14T14:56:26Z",
     "worktreeSnapshot": {
+      "snapshotCommit": "1ed2b3bcd7a3014d3d7caf81d33b69c931a40228",
       "staged": false,
       "diffCheck": "passed",
       "changedPathCount": 28,
@@ -73,12 +74,39 @@
       "trimming": "not-tested",
       "nativeAot": "not-tested",
       "externalPublication": "blocked"
+    },
+    "desktopEvidence": {
+      "probeRun": {
+        "runId": "34833692960",
+        "commit": "7a12cf4217632fb0799257a8caf0e13a7b2639fd",
+        "windows": "failed",
+        "macos": "failed",
+        "linux": "passed",
+        "collector": "failed",
+        "macosLimitation": "overlay presentation failure; deferred to P10"
+      },
+      "windowsOnlyRun": {
+        "runId": "34858001857",
+        "commit": "234d0b7f21285145325a16f31d0d70c3d19b4ca4",
+        "windows": "failed",
+        "macos": "not-run",
+        "linux": "not-run",
+        "collector": "failed",
+        "failure": "GitHub-hosted SDK library-packs was observed as an implicit restore source; exact two-feed contract failed"
+      },
+      "supportDecision": "hold",
+      "candidateGenerated": false,
+      "reopenConditions": [
+        "Define and verify a safe handling policy for the hosted SDK library-packs source without weakening the exact-feed boundary",
+        "Obtain a successful Windows package-only runtime probe",
+        "Make a separate macOS rerun decision and obtain successful macOS runtime evidence"
+      ]
     }
   },
   "statuses": {
     "preview": "runtime evidence exists on the named host; P8-5c release audit and public release gates remain",
     "compile-only": "compile/link/publish evidence exists; runtime/rendering support is not claimed",
-    "not-tested": "no compatibility claim; the named runtime/toolchain was not executed"
+    "not-tested": "no current supportable compatibility or release evidence; execution may be untested, failed, deferred, or from a non-current run"
   },
   "capabilities": [
     {
@@ -93,9 +121,9 @@
       "id": "avalonia-windows",
       "platform": "Windows desktop",
       "surface": "interactive Avalonia adapter",
-      "status": "preview",
-      "evidence": ["canonical source example", "package-only compile evidence", "tests/Mosaica.UI.Avalonia.Tests"],
-      "limitations": ["Windows runtime only; general release pending P8-5c"]
+      "status": "not-tested",
+      "evidence": ["platform-support.json#verification.desktopEvidence"],
+      "limitations": ["P8-5c-2 Windows-only run 34858001857 failed at the exact two-feed restore gate; no general desktop release claim; next owner P10"]
     },
     {
       "id": "headless-windows",
@@ -118,16 +146,16 @@
       "platform": "macOS",
       "surface": "interactive adapter",
       "status": "not-tested",
-      "evidence": ["tests/PlatformProbes/probe-results.json"],
-      "limitations": ["no macOS execution evidence; next owner P10"]
+      "evidence": ["tests/PlatformProbes/probe-results.json", "platform-support.json#verification.desktopEvidence"],
+      "limitations": ["run 34833692960 executed but macOS overlay presentation failed; deferred, so no support claim; next owner P10"]
     },
     {
       "id": "avalonia-linux",
       "platform": "Linux",
       "surface": "interactive adapter",
       "status": "not-tested",
-      "evidence": ["tests/PlatformProbes/probe-results.json"],
-      "limitations": ["no Linux execution evidence; next owner P10"]
+      "evidence": ["tests/PlatformProbes/probe-results.json", "platform-support.json#verification.desktopEvidence"],
+      "limitations": ["run 34833692960 passed, but current run 34858001857 was not-run; not current all-pass evidence; next owner P10"]
     },
     {
       "id": "avalonia-ios",
@@ -214,7 +242,7 @@
     {
       "id": "R-avalonia-desktop",
       "scope": "Avalonia",
-      "fact": "Desktop/Skia adapter has only Windows runtime evidence",
+      "fact": "Desktop/Skia evidence is split: run 34833692960 had Windows/macOS failure and Linux success; current run 34858001857 had Windows failure and macOS/Linux not-run",
       "handoff": "P10 Avalonia macOS/Linux/mobile"
     },
     {
@@ -234,6 +262,24 @@
       "scope": "Transport",
       "fact": "reusable image API exists but process/terminal transports do not",
       "handoff": "later CLI/P10 Kitty plan"
+    },
+    {
+      "id": "R-p8-5c-windows-restore",
+      "scope": "P8-5c-2 Windows package-only probe",
+      "fact": "run 34858001857 failed because the hosted SDK library-packs source appeared in addition to the two generated feeds",
+      "handoff": "P8-5c-3 hold; define safe source handling and rerun under P10 ownership"
+    },
+    {
+      "id": "R-p8-5c-macos-overlay",
+      "scope": "P8-5c-2 macOS runtime probe",
+      "fact": "run 34833692960 did not observe the required overlay presentation; macOS remains deferred",
+      "handoff": "P10 separate macOS rerun decision"
+    },
+    {
+      "id": "R-p8-5c-hold",
+      "scope": "Release closure",
+      "fact": "P8-5c-3 is a candidate-free hold; the failed/not-run evidence is not a support claim",
+      "handoff": "No publication, candidate digest, or publish option"
     }
   ]
 }

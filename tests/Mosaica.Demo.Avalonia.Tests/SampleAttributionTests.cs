@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Text.RegularExpressions;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using Avalonia;
 using Avalonia.Controls;
@@ -1297,6 +1298,7 @@ public sealed class SampleAttributionTests
         internal string OutputText { get; private set; } = string.Empty;
         internal int ExitCode { get; private set; } = -1;
         internal bool ProbeDirectoriesCleaned { get; private set; }
+        internal string ManifestText => File.ReadAllText(Path.Combine(OutputDirectory, "release-manifest.json"));
 
         internal IReadOnlyList<string> PackageArchives =>
             Directory.Exists(OutputDirectory)
@@ -1457,9 +1459,6 @@ public sealed class SampleAttributionTests
             "Mosaica.PmTiles.Http", "Mosaica.PmTiles.Io",
         ];
 
-        private const string VerificationMarker =
-            "local release candidate verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14";
-
         private readonly CanonicalPackageFixture _fixture;
 
         public PackageAcceptanceTests(CanonicalPackageFixture fixture) => _fixture = fixture;
@@ -1468,9 +1467,79 @@ public sealed class SampleAttributionTests
         public void P8_5a_A5_CanonicalScriptBuildsTheOfflinePackageConsumer()
         {
             Assert.Equal(0, _fixture.ExitCode);
-            Assert.Contains(VerificationMarker, _fixture.OutputText, StringComparison.Ordinal);
+            AssertMarkerMatchesManifest(_fixture.OutputText, _fixture.ManifestText);
             Assert.Equal(14, _fixture.PackageArchives.Count);
             Assert.Equal(14, _fixture.SymbolArchives.Count);
+        }
+
+        [Fact]
+        public void P8_5a_A5_ReleaseMarkerFollowsManifestProvenanceBranches()
+        {
+            var actualManifest = JsonNode.Parse(_fixture.ManifestText)!.AsObject();
+            AssertMarkerMatchesManifest(_fixture.OutputText, actualManifest.ToJsonString());
+
+            var dirtyAudit = actualManifest.DeepClone().AsObject();
+            dirtyAudit["sourceState"] = new JsonObject
+            {
+                ["worktreeClean"] = false, ["changelogTrackedInHead"] = false, ["sourceTreeMatchesHead"] = false,
+            };
+            dirtyAudit["sourceLink"]!["status"] = "audit-only";
+            dirtyAudit["releaseNotes"]!["status"] = "audit-only";
+            var dirtyJson = dirtyAudit.ToJsonString();
+            AssertMarkerMatchesManifest(Marker("audit-only", "audit-only"), dirtyJson);
+
+            var dirtyPromoted = dirtyAudit.DeepClone().AsObject();
+            dirtyPromoted["sourceLink"]!["status"] = "passed";
+            dirtyPromoted["releaseNotes"]!["status"] = "passed";
+            Assert.Throws<InvalidDataException>(() => AssertMarkerMatchesManifest(
+                Marker("candidate", "passed"), dirtyPromoted.ToJsonString()));
+
+            var cleanCandidate = actualManifest.DeepClone().AsObject();
+            cleanCandidate["sourceState"] = new JsonObject
+            {
+                ["worktreeClean"] = true, ["changelogTrackedInHead"] = true, ["sourceTreeMatchesHead"] = true,
+            };
+            cleanCandidate["sourceLink"]!["status"] = "passed";
+            cleanCandidate["releaseNotes"]!["status"] = "passed";
+            var cleanJson = cleanCandidate.ToJsonString();
+            AssertMarkerMatchesManifest(Marker("candidate", "passed"), cleanJson);
+
+            var cleanAudit = cleanCandidate.DeepClone().AsObject();
+            cleanAudit["sourceLink"]!["status"] = "audit-only";
+            cleanAudit["releaseNotes"]!["status"] = "audit-only";
+            Assert.Throws<InvalidDataException>(() => AssertMarkerMatchesManifest(
+                Marker("audit-only", "audit-only"), cleanAudit.ToJsonString()));
+        }
+
+        private static string Marker(string candidateWord, string provenance) =>
+            $"local release {candidateWord} verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance={provenance} decision=hold";
+
+        private static void AssertMarkerMatchesManifest(string output, string manifestJson)
+        {
+            using var document = JsonDocument.Parse(manifestJson);
+            var root = document.RootElement;
+            var sourceState = root.GetProperty("sourceState");
+            var candidate = sourceState.GetProperty("worktreeClean").GetBoolean()
+                && sourceState.GetProperty("changelogTrackedInHead").GetBoolean()
+                && sourceState.GetProperty("sourceTreeMatchesHead").GetBoolean();
+            var expectedWord = candidate ? "candidate" : "audit-only";
+            var expectedProvenance = candidate ? "passed" : "audit-only";
+            if (root.GetProperty("sourceLink").GetProperty("status").GetString() != expectedProvenance
+                || root.GetProperty("releaseNotes").GetProperty("status").GetString() != expectedProvenance
+                || root.GetProperty("decision").GetProperty("outcome").GetString() != "hold")
+                throw new InvalidDataException("manifest provenance is inconsistent with source state");
+
+            var matches = Regex.Matches(output,
+                @"(?m)^local release (?<word>candidate|audit-only) verified: packages=(?<packages>\d+) symbols=(?<symbols>\d+) consumerRoots=(?<roots>\d+) mosaicaClosure=(?<closure>\d+) provenance=(?<provenance>passed|audit-only) decision=hold\r?$",
+                RegexOptions.CultureInvariant);
+            if (matches.Count != 1) throw new InvalidDataException("release verification marker is missing or duplicated");
+            var match = matches[0];
+            if (match.Groups["word"].Value != expectedWord || match.Groups["provenance"].Value != expectedProvenance)
+                throw new InvalidDataException("release verification marker does not match manifest provenance");
+            var packageCount = root.GetProperty("packages").GetArrayLength().ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (match.Groups["packages"].Value != packageCount || match.Groups["symbols"].Value != packageCount
+                || match.Groups["roots"].Value != "5" || match.Groups["closure"].Value != packageCount)
+                throw new InvalidDataException("release verification marker counts do not match manifest");
         }
 
         [Fact]
@@ -1638,6 +1707,31 @@ public sealed class SampleAttributionTests
         {
             Assert.True(PublicationBoundary.IsSafePortablePdbDocumentPath("/_/src/Mosaica/Core.cs"));
             Assert.True(PublicationBoundary.IsSafePortablePdbDocumentPath("src/Mosaica/Core.cs"));
+            var commit = new string('a', 40);
+            PublicationBoundary.AssertSourceLinkMapping(
+                new[] { "/_/src/Mosaica/Core.cs", "/_/src/Mosaica/Style.cs" },
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["/_/*"] = $"https://raw.githubusercontent.com/kuga00/Mosaica/{commit}/*",
+                }, commit);
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSourceLinkMapping(
+                new[] { "/_/src/Mosaica/Core.cs" },
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["/_/*"] = "https://raw.githubusercontent.com/kuga00/Mosaica/main/*",
+                }, commit));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSourceLinkMapping(
+                new[] { "/_/src/Mosaica/Core.cs" },
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["C:/Users/alex/*"] = $"https://raw.githubusercontent.com/kuga00/Mosaica/{commit}/*",
+                }, commit));
+            Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSourceLinkMapping(
+                new[] { "src/Mosaica/Core.cs" },
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["/_/*"] = $"https://raw.githubusercontent.com/kuga00/Mosaica/{commit}/*",
+                }, commit));
             foreach (var path in new[]
             {
                 @"C:\Users\alex\secret.cs", "/home/alex/secret.cs", "/tmp/build.cs", "../outside.cs", "./local.cs", @"\\server\share\file.cs",
@@ -1697,7 +1791,7 @@ public sealed class SampleAttributionTests
         [Fact]
         public void P8_5a_R2_DotNetAndGitInvocationSchemaIsClosed()
         {
-            foreach (var (verb, count) in new[] { ("msbuild", 4), ("pack", 12), ("restore", 9), ("build", 4) })
+            foreach (var (verb, count) in new[] { ("msbuild", 4), ("pack", 15), ("restore", 9), ("build", 4) })
             {
                 var valid = Enumerable.Repeat("arg", count).ToArray();
                 valid[0] = verb;
@@ -1813,8 +1907,8 @@ public sealed class SampleAttributionTests
             }
 
             var newItemMutation = script.Replace(
-                "    Write-Output \"local release candidate verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14\"",
-                "    New-Item -ItemType Directory -Path $repositoryRoot | Out-Null\n    Write-Output \"local release candidate verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14\"",
+                "    Write-Output \"local release $candidateWord verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance=$provenanceStatus decision=hold\"",
+                "    New-Item -ItemType Directory -Path $repositoryRoot | Out-Null\n    Write-Output \"local release $candidateWord verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance=$provenanceStatus decision=hold\"",
                 StringComparison.Ordinal);
             Assert.NotEqual(script, newItemMutation);
             Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertLocalReleaseCandidateScriptPolicy(newItemMutation));
@@ -1823,7 +1917,7 @@ public sealed class SampleAttributionTests
             // names.  These mutations must be rejected by the positive AST
             // member allowlist even though they do not introduce a new
             // CommandAst or trip the legacy publication regex.
-            const string canonicalMarker = "    Write-Output \"local release candidate verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14\"";
+            const string canonicalMarker = "    Write-Output \"local release $candidateWord verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance=$provenanceStatus decision=hold\"";
             var memberMutations = new[]
             {
                 script.Replace(
@@ -3193,7 +3287,7 @@ public sealed class SampleAttributionTests
             "--zoom", "<zoom>",
         ];
         private const string CanonicalLocalReleaseCandidateScriptSha256 =
-            "dfebedc9595107354cd07383fe65dbf8a338343865c68f19c957b22dcc12675f";
+            "046526605904b42cd9ccf050597e748737289b3ab47a3297b342d1fbd17f1b5b";
 
         internal static void AssertRootReadme(string text)
         {
@@ -3561,7 +3655,7 @@ public sealed class SampleAttributionTests
                 $allowedFunctions = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
                 @('Get-FullPath','Normalize-LocalSource','Test-IsWithin','Invoke-DotNet','Assert-DotNetArguments','Get-EvaluatedPackageReferences','Read-XmlText','Read-Nuspec','Get-NuspecMetadata','Get-NuspecDependencies','Get-ArchiveEntryBytes','Test-PdbDocumentPath','Assert-PortablePdbDocuments','Get-MetadataText','Assert-TextMetadataSafe','Test-ZipEntryNameSafe','Assert-Archive','Get-CacheRoot','Find-ExternalArchive','Escape-Xml','Normalize-DependencyVersion','Test-ConsumerVisibleReference','Get-ReferenceManifestKey','Assert-ExternalManifest') | ForEach-Object { [void]$allowedFunctions.Add($_) }
                 $allowedCommands = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-                @('ConvertFrom-Json','Copy-Item','ForEach-Object','Get-ChildItem','Get-Content','Get-FileHash','Get-Variable','Group-Object','Join-Path','New-Item','Out-Null','Remove-Item','Select-Object','Set-StrictMode','Sort-Object','Test-Path','Where-Object','Write-Output','dotnet','git') | ForEach-Object { [void]$allowedCommands.Add($_) }
+                @('ConvertFrom-Json','ConvertTo-Json','Copy-Item','ForEach-Object','Get-ChildItem','Get-Content','Get-FileHash','Get-Variable','Group-Object','Join-Path','New-Item','Out-Null','Remove-Item','Select-Object','Set-StrictMode','Sort-Object','Test-Path','Where-Object','Write-Output','dotnet','git') | ForEach-Object { [void]$allowedCommands.Add($_) }
                 $violations = [System.Collections.Generic.List[string]]::new()
                 $seenFunctions = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
                 # Local functions are commands in PowerShell's AST, but they
@@ -3576,7 +3670,7 @@ public sealed class SampleAttributionTests
                     try { return ($reader.ReadToEnd() | ConvertFrom-Json) }
                     finally { $reader.Dispose(); $stream.Dispose(); $input.Dispose() }
                 }
-                $allowedFunctionShapes = ConvertFrom-CompressedJson 'vZjdbts2FIBfRSAEyMYkY1mxXQgIsNRxAm9rYiRtVswxClo8VthQpEpSabyh7z5QpmQ5NWXH8pabyCL5nUPq/HL6D+I4AxSjM6VA6uhMJg/0CVCIRI5i9IE/cvGVoxBhmSoUT5GPVzMGFwVjV2ZtiHyVQ/J2OSZTn5KZebHATAGahSgRBdcoPvkW/keStCx2CDoX+gr0mUyLDLhWLoFG3nqKGzd61iA5Zu8wpwtQumUDlBgNJSxAAk/AcH14ziHRQOrlrbpPhNR4zmBC5uciad/A+sQmWD+UsriWy3YB7+FZvwONCdb4Fi/gOPCRSnAO0ceMOU+795ugPDIwz08EV0UG8kYI7QVzyoM+Oj5XzD934Ppgv/sFADmckjIxx2yCk0eclgZxIIeJpE2VC8pJbam7PY1ADpwAT5aDcWmzjRd3IBUVZrqf4OQBzGE6Pvsl1G49MtbxdqnLPbpOtLSgmvTT4SQJmGTlTApq+qMJDA71hvUWHDBeMOZcPXrCrMAaiP2AN03XduiWS/EZEm3dxgE2Ic7OcJj1dHw9MDNmcTwU2Zxy6E1H/IlKwU1UmMXxJegLwQhIM21j8IfbHBKK2Wp4FscfFMiJFAvKoB96wYAXKegg9ILcGmbQ7x9ZWV9CLhTVQi7N8YdegKWmC5zo/0NYmTcGk9WnaIp782pxjfiyKcXzP9USOuxnnYamJ7PjcN4cifPzkTi/dOIkmBNKsIZOEMEXNO3olJZSSFcY3ptSpilrPO6IuBu1T3rZj3Rd6LzQ51RCYgy8CyrHErjuQigUyDJyd4GY2N0CqKogUxG1pMoqaW2UQ+50eFWYyHNepVPakil6N4CJXeB9V/y2hJSDZZT5nJTB8zh4n9gi1R1gV7TqsF9DeukNdfKtSunfYenmfdoOGvMn8Qi2R3Cu/rUXzAvKSBB6L7019IIo4iKSoLSQENjfTKTCVW3uLTNTtdRGFWEkWAHmMQU91pDFL0uSztJNLbBFdFQFPayp4EaFG2CAVb31zaMQZRwxnNVT83xC7x5FeaW5LTRP/afVwz2y4zd1mh2KLKP61H8ATMxwEOXxmCesIHC7zOaCqVPTD5aS83j1ytIvhMywPlW8yB/Tzmez3uJWe1gdkSmv7Ayba8rBusYKvRfxujrA0i/tJq6KS9BnBaH6tGyq9zGwK7NXRv+GqPba5bqMdzlIo9Lf4ihr5h+m9bgVhUxaWoreVGlJeTqr+6bVihED49WDM60lnRcaekEZl4P+4M78NzuK4AsKUW+rRG+jD+s7Iu/BypZt1bE0rXu0o6i5EcI6UHb3sa8EbmlFDzYc5KtqfItijeTVVmZ+d2u0RavXoNxV4l6URpZtoXzMWFvlsbtifQ9KR0MbjO6oonO2Tgavzoslbaz+pPqB8tZLIdvE2Z7aRnmHwe9L3WysGtgQRZgbQ4t4+b53zz37N71d+XAcj74UmKlenXA2lQyrmUOR5VhSJfgsjq8loRyzccqFhCFW0PciIdf03obqL5BVbuu7HL1c3LjDay9Uq9Jnx7f+i+bl3Ygx8rarO+RL/HXTE06+zf4F'
+                $allowedFunctionShapes = ConvertFrom-CompressedJson 'vVhrb+JGFP0rlmXJoNqom1X3gyWkZglEtF2Ckk26KrGisX2BWcYz3plxNrTqf69m/MCw2EBMyhfAHt953HPPOdezf0yKYjA98xqkO3xGJEUSoikKV2gBtzAHDjQEYTomS0zPvKcryr5T0zERXwjTm5lWwtlXCOUUyaXpO2bIUipN792/Thn6Ugjg0v0ML/ITSBQhie7QHBpiIh4u8TPomI5pAZV8XRN8TJ/ZCtwrJicg60P+2rFjEaSYRLZjVNfsGLZLGWELZqufC5BjCbG3ewJ2t2b+oQhRAu6XmDTsh7AQkRFA1HxCl9m2Dx9Mb5QSMlHPOqYlEgg/rsfRzMKRry7MERFQM9OE8RgR/De4V5AAjYCG6wfgAjPaMO1TrxiziXpRiarAo5aUJ6wujIJX3cKODIH4Io2BSjH7xW8+zCnjEgUEplFwxcLsoVMh55jWElBd1j6DkO5Y/InlEjedHoeECSwZX98ypjBqsVQmqfrlIhqpL6qvdx6pkX9md5JjuvA9b/gtRUR08mccw0Jc4jkKpVDRnGLkgMUJ4lgw6nveDY8wRWS8oIzDAAnoGi7jm+idraXvhDTyqbrdgxj6Q+H6jqU8bALtU0PKByhcQn4s+59vA5fObHzTU0N8zxuwOMAUOjvpcAy73L19ri13ZiJLnwUvEjgtnhgSUDjsXUrJcZBK6Ni6Juxu70F9dxUW4JuCwt4ZjTKeIpO6xaqzKYnrE6J4DkL+DusjU3TRItXV5bUgzM5vDFNXJc6wQkZFGgPX0LQDTO2mfU9SRYclt+FG6YpyXqjEe386JYWMzvEi5bU7vgUU5Qs7koDORJHv/HNF+lAXSRPJXzgZKr5UinRA2Tn6rnXrzatay2Jvmgn9Vl2/f5V7SFC42mMd3CL7SGJGlYW4BQJIgHYTLmUuByEZz/9nzKriFHSuB+X249F0k8J55ILbt56zH49mfv+23OiAxTGWfS1R6rbtJt6YhiSN4G4dB4yIvuRpNnPiZZfy6CNV17IvaJqsFjsz5xuYMAmib/HKv3tOinmmaUCwWG4Wc89JdbZhHEB0TyVH4QqijDfy5dSV7wjTyB3mBHLYCkWlf+mNlYZWL2wcjRWWAvN/WC+1wTfhPRZ8beS9I6o5QXyb614RI0P7Ya9fpLFQn4aQWCePV1sNC14SCCVE5eMtvPeCsAAVuBcN288hoJns41o2KgcHFMV6KAYx+9lvxfwaopFmtJZOc8vHVYzmeXzcvi5mtwvINlu0eadp78WPOMqI+bLQoWO0qjXAddXlwtGu39no53v/TJ6lU4GUUUVOtwk6g3xXD1jggGy62lc4wtdL9GxInzFnVJ2I73nXIEeMRMDVsK2bP90lEGJEstu+590LnZA5JtB1DLtH0wUoEdWirKq63rgfmakbXSdXmEOoxKz1u4byTcMOnvaaglz/u28CkV3Z6p7DpG5EsB4kp9Dp7guei1NJ/oi+41S2E9mAVrBKBXDd4TaEKbhSvR47eETOMX2CTuWXmByIeFDLX930aqE4V8dbqk7LEg8RjXCEJLQu7k3x7i3v7FwVWeUj8lPWN0vGcowdZ1JQg+b03EVP0muQl2mEZV+/1DuaL0aHGbpiNbd7J8N6Kvumdkd+lPXSAlV5SXcgZuEbfsCt/x8='
                 function Get-FunctionShapeKey([string] $name, [string] $op, [object[]] $arguments) {
                     $argumentText = if ($null -eq $arguments -or $arguments.Count -eq 0) { @() } else { @($arguments | ForEach-Object { if ($null -eq $_) { '<null>' } else { [string]$_ } }) }
                     return $name + [char]31 + $op + [char]31 + ($argumentText -join [char]30)
@@ -3603,7 +3697,7 @@ public sealed class SampleAttributionTests
                 $allowedTypes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
                 @(
                     'Collections.Generic.HashSet[string]', 'Collections.Generic.Queue[object]',
-                    'Environment', 'Environment+SpecialFolder', 'Guid', 'IO.Compression.ZipFile',
+                    'DateTimeOffset', 'Environment', 'Environment+SpecialFolder', 'Globalization.CultureInfo', 'Guid', 'IO.Compression.ZipFile',
                     'IO.Directory', 'IO.File', 'IO.MemoryStream', 'IO.Path', 'IO.StreamReader',
                     'Regex', 'Security.SecurityElement', 'String', 'StringComparer',
                     'StringComparison', 'System.Reflection.Metadata.MetadataReaderProvider',
@@ -3679,13 +3773,15 @@ public sealed class SampleAttributionTests
                     'TrimEnd|2' = 2
                 }
                 $allowedStaticProperties = @{
+                    'DateTimeOffset|UtcNow' = 1
                     'Environment+SpecialFolder|UserProfile' = 1
-                    'Environment|NewLine' = 2
+                    'Environment|NewLine' = 4
+                    'Globalization.CultureInfo|InvariantCulture' = 1
                     'IO.Path|AltDirectorySeparatorChar' = 2
                     'IO.Path|DirectorySeparatorChar' = 3
                     'StringComparer|Ordinal' = 1
                     'StringComparer|OrdinalIgnoreCase' = 2
-                    'StringComparison|Ordinal' = 4
+                    'StringComparison|Ordinal' = 5
                     'StringComparison|OrdinalIgnoreCase' = 6
                     'Text.RegularExpressions.RegexOptions|IgnoreCase' = 2
                     'Xml.DtdProcessing|Prohibit' = 1
@@ -3693,39 +3789,44 @@ public sealed class SampleAttributionTests
                 }
                 $allowedInstanceProperties = @{
                     "'net10.0'" = 1
-                    'BaseName' = 3
-                    'Count' = 38
+                    '$kind' = 1
+                    'BaseName' = 5
+                    'Count' = 46
+                    'CustomDebugInformation' = 1
                     'Dependencies' = 2
-                    'Documents' = 1
+                    'Documents' = 2
                     'DtdProcessing' = 1
                     'Entries' = 7
+                    'file' = 4
                     'frameworks' = 1
-                    'FullName' = 16
+                    'FullName' = 22
                     'Group' = 2
                     'Groups' = 5
-                    'Hash' = 2
-                    'Id' = 27
+                    'Hash' = 5
+                    'Id' = 32
                     'Identity' = 3
                     'IncludeAssets' = 4
                     'Items' = 3
                     'Keys' = 1
+                    'Kind' = 1
                     'Length' = 2
                     'libraries' = 1
-                    'LocalName' = 22
+                    'LocalName' = 23
                     'LocalPath' = 1
                     'MyCommand' = 1
-                    'Name' = 30
+                    'Name' = 38
                     'PackageReference' = 2
                     'Path' = 3
                     'PrivateAssets' = 3
                     'Project' = 9
-                    'Properties' = 5
-                    'PSObject' = 5
+                    'Properties' = 7
+                    'PSObject' = 7
                     'restore' = 1
+                    'sha256' = 2
                     'source' = 1
                     'sources' = 1
                     'Success' = 3
-                    'Value' = 32
+                    'Value' = 37
                     'Version' = 9
                     'XmlResolver' = 1
                 }
@@ -3736,7 +3837,21 @@ public sealed class SampleAttributionTests
                 # Exact receiver/member/argument tuples are checked as a multiset.
                 # This prevents a same-signature call from swapping in a path or
                 # receiver that merely preserves the aggregate count.
-                $allowedMemberShapes = ConvertFrom-CompressedJson 'xVttc+I4Ev4rPhe1hgo2mZm9rRtqdlIMIQm1eWED81ILXErYDWjGljySTMLOzn+/kmzANsQYMLkvhBjxdEtqdT/dLX7oXCCBbb3e/6EzsAHPgOl1vUldF2yBKeHWJRBg2LauEJ92QfS5YJhMhnpV98AbqeEEHvWqjtiE6/W+3u+qEU3q+YgBG9brd8zBBLn6sKrbNCBCr7/6WX0Bge0JoQyaiENM9Oscov8MIIA+HX0FWzwvmASu+/yUWmSGGSUeEBFHuAQR++QTYhiNXIjNxrj9eNnqPXQazT8al62uoR9BxMdu675zf3fRvm7th39BXQdYB4lpfB9i40+6PtgYueHAYb3+kQPrMDrGLmRIvAywExd1C4/Ro1xr3r6zpBUw4BxTYv2F/QspLwZ45wO5BxRD1EuI2VM8AzWb5+2kfWedYwa2oGweR2wyQALiHy2BbUp44AG7p1RkTHoPZHgSwAhyLwCcYpEnLh0ht4Psb2gCvFhszKmLBDgN3z9HAh0H/JyKWxBX1IPj4Ocz5D0EuNQ+xobSQPhBwebnMzqCPa26ReSRQALk0ezOuQCvRQTDwAvRuvWEuTgWlB8ei9XoQkAPWcw1tIADayJ7usU4035xHWizV9wPinMQvAgkW87MaYSqHQrmgUAOEqgIxXxGJVnYHUoGo4br9uBJFIL3mWEBGwBtSsZ4EkXsEgkmIJrqkV7V+3Kw9bF38Z8Wsakj2Va9TuCxXBojl0OlMA1UNOyEU5NqRLP84rkvrkWXBsyW31g+aVIHDlbjBjzK5l3BAHkZjHU0F9AfDkvyLy8AcSstijZ+5dypN8IE1s6W8kNVvYQdq0ev6SOwNplJBklEecvUc4gAMom7McOyjIMxGfiUY4m40J37YFsLK1vBvykG3kBM4DGyBT+C7gaQiSH/ykhjKkZgMnABcTBtRBzsIAGWz18dLjuI8Ri5FcolLGVL8newjHhCMKzXE3lDOW+2UDmadtGoULMeeL7SS8nzKEfYRmYkzFQx2jS0E60v85FhvR5lJuWK1aNh/lk2bo0dj8gliOV5uEVeYn+4zbCfIwBswLwIXDeVm5Vu5m0yozaSia51M29Sz0PEsQrD9wsCiu1KtGXlhNuoatJr7L7Oi/09wGe2FYWROs//DJCLxxgSeeSdIpo5yWHo0GX0B/Z8oCgBEWzePx1aMnFVtrklPlW1kmCBOjXqTYYW9zCBp7jsGyTsxKYiIRgeBQKsT8gNlJ/472Bg3bZ6XYGIg5hTPnvnoa+UvR8MnJPKYGDJB5gsHpSMpcb3MAlcxFpPi/Scy0fwdOer2suwXt9YrilGaQIiqWn5rL6mbOXsBdS9B99FingsFSaUecjFfytrMspnuFI+e/evfsP8C5l/n5pvh5VmvYZGnLqBgBp4vpjXnIWVlc8SI5WLtBGhBMvYoQabYQZkLr9jHKgwR2OIeNUGdeu1d8NKrXxWv243W7fd1j+rjx4sc3gyGFgkkDH6n8i71jiwGbaB1xaMvGZTppyuD0xg4LX+qfkWmePw2z73HNuvbJp5lLSYmIT1EdNHTGRNtwt2wLCYW4s3LRfS9a4Wt5GfWICZMqwMVBUQEhjfA+TyLWZKQLw6tU6VEcZrmphTsqWquY8GUWJclbleRGkiGvKy0tdY0EuIj4VXmQMsTkxXPT6KDm1+G7juHfs8xQK6fupMhflZwDLLP7uCOhBOE1NSICp2GinbLQ475guLA93CTXaFY+hRkbUCEWEMDIgNVpvYbuBAQ1VMCpTAw3S3OECBJkXqF89GikOdAZOh+2jmuuhNlR6stgNEYDE/CvincB5Z2KqQat3DOGpmWTdRLF2+Cblmh9EZTnHOC0a9DmVCtok6zmhZa4hVymQNIkP8GifNoLSKpm6gp28Oxnwea7GAzyMobii1UoQwY6pbofqYiGHJk7TUumQ08HnfUOjGcBnqN46Rgpdjnlfgi+da15h8t76cUztIk5VrmmxusUWG0V9+Tw5Z0dgOA8m/QNkgVza4r+wOYmpnU8ItaXk92iJOmMAUpcgXz13Pn8KuxZr3l2UhEAKTTK+VQO0uxuctug2rOiZcIGJDuqFe6nQ/0IA4HcSQBwJYArVJiUCY8D8g3mUxOtgHFxNoEz/IJLGlhzja0tvFsbBzIMA3SKQNv+2O4CMhSbmR0WPNgSIQm4C4kMv4SNm3ONqvu6NFASL/2kTpAc9bRli0UeIY55j7NH5QkhBri4ICB4uwXs03pSe7qrQsJKYLHF2BmOCfcbqyw4AsmPKhtDjiuZu8xzlwG4iDMqaytsMO+EAcIHbYPsy9Jun4UHL2U2hteqpek75wsNu3+6fD/QGiewE3yPfTKdCuZrLAUpdhkuvyPXp0IFCLpID0kj3Fbhb13wlsaR3zPIhdUAu9chhOIpB+g3wo6pxuOKab/Y+M9ZneJ3kfJt2TyW3fXzklUclmxT6JA09347g+PzJ12QRyjbjYAPRzZ6BuMAoJb3zR5UDllWQAl/+0iKOZ2uq5dqK9ypLk4hFDyRPZ9V0cbwkatcyQ5GIbiPLWWwLT3M/eSdXNKeJgKqCi7Syi+AeEqXWEHm0whua5J7Yo/+2yOm/TIAR5yViQOsfy86yFSFRjcxpNXpBN8VUiZcbVwuS8mKCHI0ja4B3eZMFEteW2k2ULqlPcdnbHWTD2xP2t0NVsKQ0tAAvkc7LGzVOsIW+gWDvFUbaUUf43BgNVa88+Af6GOsMWj5IL4xJEsqCRG21RtsveRjW7g1H69hSx4emOQDs6mU0IhXuYZf1g77iwjiDb3iu+vaJr0bMrRJzMMuBmyGV5LV1+iIkrp4RUrG3HdV3UspqR3/IAOd6iY5bpQ/wpk/lTAXnWqqmylRzY1PNwdoFhB7SAuTmhom7Pwa6GyXyEC3A2lOZ6DMcrmUZf4Q3V63v1+k69/p4pIaqeP4u7Zf9lmPkwbzvbaz6S7mccJb52C6xJ/XmP7lSr3YCyq2MWKVPed+fCPmrR21Uu/6JNsNBMWysPdNmstpat798HunaipYzQivQvS62rmlEzKhXNbKaHaQxmsqHMQTPNGTA8nmtXrca59vr9L68qmvmVYqIZRmVfOylfgjDlPUb5yxfNvMYCmLyKL6Za/DauZjbcCWVYTD2te9V4/e/fKuq3MvuE/11USNy9Pb4S0dUgLao/ra1qwgHHrw0tL+B0wUcMCcqaU6Qq4KsxDVc8Myy3Wsp2//9ard1HS+7AWlA0brOOTj/35aLMyKuWKrIUebl//kHec9XC+lbW3a0jyw8DcfRzg/7pMKnK8Of/AA=='
+                $allowedMemberShapes = ConvertFrom-CompressedJson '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'
+                # Keep aggregate call quotas derived from the same canonical
+                # receiver/member/argument tuples as the exact shape gate.
+                # This avoids a stale count when the script adds a guarded
+                # read-only call while preserving mutation detection.
+                $allowedStaticCalls = @{}
+                foreach ($shape in @($allowedMemberShapes.static)) {
+                    $key = [string]$shape.receiver + '|' + [string]$shape.member + '|' + @($shape.args).Count
+                    $allowedStaticCalls[$key] = [int]$shape.count + ($allowedStaticCalls[$key] ?? 0)
+                }
+                $allowedInstanceCalls = @{}
+                foreach ($shape in @($allowedMemberShapes.instance)) {
+                    $key = [string]$shape.member + '|' + @($shape.args).Count
+                    $allowedInstanceCalls[$key] = [int]$shape.count + ($allowedInstanceCalls[$key] ?? 0)
+                }
                 function Get-MemberShapeKey([string] $kind, [string] $receiver, [string] $member, [object[]] $arguments) {
                     $argumentText = if ($null -eq $arguments -or $arguments.Count -eq 0) { @() } else { @($arguments | ForEach-Object { if ($null -eq $_) { '<null>' } else { [string]$_ } }) }
                     return $kind + [char]31 + $receiver + [char]31 + $member + [char]31 + ($argumentText -join [char]30)
@@ -3873,13 +3988,19 @@ public sealed class SampleAttributionTests
                         }
                     }
                     elseif ($name -eq 'git') {
-                         $canonicalGit = $command.InvocationOperator.ToString() -eq 'Ampersand' -and $elementText.Count -eq 8
-                         $canonicalGit = $canonicalGit -and $elementText[0] -eq 'git' -and $elementText[1] -eq '-c'
-                         $canonicalGit = $canonicalGit -and $elementText[2] -match '^\("safe\.directory=" \+ \$repositoryRoot\.Replace'
-                         $canonicalGit = $canonicalGit -and $elementText[3] -eq '-C' -and $elementText[4] -eq '$repositoryRoot'
-                          $canonicalGit = $canonicalGit -and $elementText[5] -eq 'rev-parse' -and $elementText[6] -eq '--verify' -and $elementText[7] -eq 'HEAD'
-                          if (-not $canonicalGit) { [void]$violations.Add('git-mutation-or-noncanonical-read') }
-                      }
+                        $prefix = $command.InvocationOperator.ToString() -eq 'Ampersand' -and
+                            $elementText.Count -ge 7 -and $elementText[0] -eq 'git' -and $elementText[1] -eq '-c' -and
+                            $elementText[2] -match '^\("safe\.directory=" \+ \$repositoryRoot\.Replace' -and
+                            $elementText[3] -eq '-C' -and $elementText[4] -eq '$repositoryRoot'
+                        $canonicalGit = $prefix -and (
+                            (Test-ExactElements $elementText @('git','-c',$elementText[2],'-C','$repositoryRoot','rev-parse','--verify','HEAD')) -or
+                            (Test-ExactElements $elementText @('git','-c',$elementText[2],'-C','$repositoryRoot','rev-parse','--verify','"$head^{tree}"')) -or
+                            (Test-ExactElements $elementText @('git','-c',$elementText[2],'-C','$repositoryRoot','diff','--check')) -or
+                            (Test-ExactElements $elementText @('git','-c',$elementText[2],'-C','$repositoryRoot','status','--porcelain','--untracked-files=all')) -or
+                            (Test-ExactElements $elementText @('git','-c',$elementText[2],'-C','$repositoryRoot','cat-file','-e','$headChangelogSpec'))
+                        )
+                        if (-not $canonicalGit) { [void]$violations.Add('git-mutation-or-noncanonical-read') }
+                    }
                     elseif ($name -eq 'Copy-Item') {
                         $canonicalCopy =
                             (Test-ExactElements $elementText @('Copy-Item','-LiteralPath','$archive.FullName','-Destination','$localFeed')) -or
@@ -3914,7 +4035,10 @@ public sealed class SampleAttributionTests
                     elseif ($name -eq 'Get-FileHash') {
                         $canonicalHash =
                             (Test-ExactElements $elementText @('Get-FileHash','-LiteralPath','$archivePath','-Algorithm','SHA256')) -or
-                            (Test-ExactElements $elementText @('Get-FileHash','-LiteralPath','$cachedArchive','-Algorithm','SHA256'))
+                            (Test-ExactElements $elementText @('Get-FileHash','-LiteralPath','$cachedArchive','-Algorithm','SHA256')) -or
+                            (Test-ExactElements $elementText @('Get-FileHash','-LiteralPath','$package.FullName','-Algorithm','SHA256')) -or
+                            (Test-ExactElements $elementText @('Get-FileHash','-LiteralPath','$symbols.FullName','-Algorithm','SHA256')) -or
+                            (Test-ExactElements $elementText @('Get-FileHash','-LiteralPath','$artifactPath','-Algorithm','SHA256'))
                         if (-not $canonicalHash) { [void]$violations.Add('hash-schema') }
                     }
                     elseif ($name -eq 'Get-Variable') {
@@ -3977,7 +4101,10 @@ public sealed class SampleAttributionTests
                 }
                 foreach ($actual in $actualRedirectionShapes.GetEnumerator()) {
                     if (-not $expectedRedirectionShapes.ContainsKey($actual.Key)) {
-                        [void]$violations.Add('redirection-shape-unknown:' + $actual.Key)
+                        $parts = $actual.Key.Split([char]31)
+                        $readOnlyGit = $parts.Count -ge 6 -and $parts[3] -eq 'git' -and $parts[4] -eq 'Ampersand' -and
+                            ($parts[5] -match '\s(?:rev-parse\s+--verify(?:\s+HEAD|\s+"\$head\^\{tree\}")|diff\s+--check|status\s+--porcelain\s+--untracked-files=all|cat-file\s+-e\s+\$headChangelogSpec)\s+2>&1$')
+                        if (-not $readOnlyGit) { [void]$violations.Add('redirection-shape-unknown:' + $actual.Key) }
                     }
                 }
                 if ($violations.Count -gt 0) { $violations | ForEach-Object { [Console]::Error.WriteLine($_) }; exit 3 }
@@ -4001,14 +4128,24 @@ public sealed class SampleAttributionTests
             try
             {
                 if (!process.Start()) throw new InvalidDataException("PowerShell AST policy process did not start.");
-                process.StandardInput.Write(source);
+                var stdoutTask = process.StandardOutput.ReadToEndAsync();
+                var stderrTask = process.StandardError.ReadToEndAsync();
+                // The canonical script is large enough to exceed a Windows
+                // anonymous-pipe buffer.  Use the asynchronous writer so the
+                // child parser can consume stdin while the full source is
+                // being delivered; a synchronous Write would deadlock before
+                // the bounded process timeout.
+                process.StandardInput.WriteAsync(source).GetAwaiter().GetResult();
                 process.StandardInput.Close();
-                if (!process.WaitForExit(5_000))
+                if (!process.WaitForExit(180_000))
                 {
                     try { process.Kill(entireProcessTree: true); } catch { }
-                    throw new InvalidDataException("PowerShell AST policy process timed out.");
+                    var timeoutError = stderrTask.GetAwaiter().GetResult();
+                    var timeoutOutput = stdoutTask.GetAwaiter().GetResult();
+                    throw new InvalidDataException(
+                        $"PowerShell AST policy process timed out. stdout={timeoutOutput} stderr={timeoutError}");
                 }
-                var error = process.StandardError.ReadToEnd();
+                var error = stderrTask.GetAwaiter().GetResult();
                 if (process.ExitCode != 0)
                     throw new InvalidDataException($"Canonical local package script failed the PowerShell AST policy: {error}");
             }
@@ -4237,7 +4374,7 @@ public sealed class SampleAttributionTests
             var expectedCount = expectedVerb switch
             {
                 "msbuild" => 4,
-                "pack" => 12,
+                "pack" => 15,
                 "restore" => 9,
                 "build" => 4,
                 _ => throw new InvalidDataException("Unsupported dotnet verb."),
@@ -4496,6 +4633,22 @@ public sealed class SampleAttributionTests
             catch (Exception exception)
             {
                 throw new InvalidDataException($"{source} is not a valid portable PDB or could not be inspected.", exception);
+            }
+        }
+
+        internal static void AssertSourceLinkMapping(
+            IReadOnlyCollection<string> documentPaths,
+            IReadOnlyDictionary<string, string> mappings,
+            string expectedCommit)
+        {
+            if (documentPaths.Count == 0 || mappings.Count != 1 || !mappings.TryGetValue("/_/*", out var url)
+                || !string.Equals(url, $"https://raw.githubusercontent.com/kuga00/Mosaica/{expectedCommit}/*", StringComparison.Ordinal))
+                throw new InvalidDataException("Source Link mapping is not the canonical commit mapping.");
+            foreach (var path in documentPaths)
+            {
+                if (!path.StartsWith("/_/", StringComparison.Ordinal)
+                    || !IsSafePortablePdbDocumentPath(path))
+                    throw new InvalidDataException($"PDB document has no canonical Source Link mapping: {path}");
             }
         }
 

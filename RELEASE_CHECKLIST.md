@@ -1,0 +1,91 @@
+# Mosaica 0.1.0-preview.1 release-readiness checklist
+
+This checklist closes the local release audit. It is evidence-oriented: a
+machine-checkable item names its artifact, while a decision that cannot be
+verified in the repository is explicitly marked for a user. Completing this
+file never authorizes an upload, tag, push, or publication.
+
+## Candidate identity and package topology
+
+- [ ] **Source commit/tree** — `eng/pack-local-release-candidate.ps1` records
+  `HEAD` and `HEAD^{tree}` in `release-manifest.json`; a clean worktree must be
+  confirmed before a candidate is selected (**manual/user decision**).
+- [ ] **Version** — all fourteen package entries in `release-manifest.json`
+  are `0.1.0-preview.1` (**evidence: `release-manifest.json`**).
+- [ ] **Package set** — exactly these fourteen IDs are present, with one
+  `.nupkg` and one `.snupkg` pair each: `Mosaica.Core`, `Mosaica.Core.Http`,
+  `Mosaica.Style`, `Mosaica.Style.Http`, `Mosaica.Rendering`,
+  `Mosaica.Rendering.Skia`, `Mosaica.Hosting.Skia`, `Mosaica.Control`,
+  `Mosaica.Control.Http`, `Mosaica.Control.PmTiles`, `Mosaica.PmTiles`,
+  `Mosaica.PmTiles.Io`, `Mosaica.PmTiles.Http`, `Mosaica.UI.Avalonia`
+  (**evidence: `release-manifest.json`; `eng/pack-local-release-candidate.ps1`**).
+- [ ] **Dependency closure** — internal edges are fixed to the fourteen-package
+  graph and build-only dependencies do not leak (**evidence: pack script
+  archive audit and package-only consumer**).
+- [ ] **Digest manifest** — every pair has an ordinally sorted SHA-256 entry;
+  the manifest contains no absolute path, fixture, provider URL, or secret
+  (**evidence: `release-manifest.json`**).
+
+## Metadata, symbols, and source provenance
+
+- [ ] **License and README** — MIT license, package README, and preview wording
+  are present in every package (**evidence: pack script archive audit**).
+- [ ] **Release notes** — every nuspec points to
+  `https://github.com/kuga00/Mosaica/blob/<HEAD>/CHANGELOG.md#010-preview1`
+  (**evidence: pack script nuspec audit; source: `CHANGELOG.md`**).
+- [ ] **Symbols** — each package has exactly one portable PDB in its `.snupkg`
+  (**evidence: pack script symbol audit**).
+- [ ] **Source Link** — each portable PDB has a Source Link document map whose
+  URLs are commit-addressed to the same `HEAD` (**evidence: pack script PDB
+  custom-debug-information audit**).
+- [ ] **Signing** — this is an `unsigned-preview` candidate; no certificate is
+  generated or used (**evidence: `release-manifest.json`; signing decision is
+  **manual/user decision**).
+
+## Runtime and support evidence
+
+- [ ] **Support matrix** — `platform-support.json` is the source of truth and
+  uses only `preview`, `compile-only`, or `not-tested`; generated
+  `PLATFORM_SUPPORT.md` matches it (**evidence: platform matrix tests**).
+- [ ] **Desktop runtime** — Windows/macOS/Linux package-only runtime probes are
+  recorded separately as raw results. This checkpoint has not run the
+  P8-5c-2 matrix (**evidence: `release-manifest.json`; probe result is
+  **manual/user decision** until P8-5c-2**).
+- [ ] **Native assets** — framework-dependent RID/native asset inspection is
+  **not-tested** here and must not be described as passed (**evidence:
+  `release-manifest.json`; P8-5c-2 owner**).
+- [ ] **Trimming and NativeAOT** — both remain `not-tested` and unsupported
+  claims (**evidence: `release-manifest.json`, `README.md`, `PACKAGE_README.md`,
+  `PLATFORM_SUPPORT.md`**).
+- [ ] **WPF/mobile/browser/Hybrid/Unity/Kitty/CLI** — no broader support is
+  inferred from the Windows proof (**evidence: `platform-support.json`; P10
+  handoff**).
+
+## Consumer and publication boundaries
+
+- [ ] **Package-only consumer** — restore/build uses only the generated local
+  feed plus the evaluated external seed, with no repository `ProjectReference`
+  or internal API (**evidence: pack script isolated consumer audit**).
+- [ ] **Sample boundary** — sample and test/runtime harnesses remain
+  `IsPackable=false` and `IsPublishable=false` (**evidence: project files and
+  pack script archive audit**).
+- [ ] **Data and attribution ownership** — applications supply style, tile,
+  glyph, sprite, and attribution inputs; packages do not embed provider data
+  (**evidence: `README.md`, `PACKAGE_README.md`, canonical sample**).
+- [ ] **Non-publication** — the audit script performs no NuGet push, GitHub
+  release/tag, upload, credential read, or signing operation (**evidence:
+  `eng/pack-local-release-candidate.ps1`; source-shape test**).
+- [ ] **Package IDs, owner, prefix, NuGet account, 2FA, and API key** — verify
+  outside the repository (**manual/user decision**).
+- [ ] **Final decision** — because P8-5c-2 evidence is not complete, this
+  checkpoint records `hold` with no candidate digest or publish option
+  (**evidence: `release-manifest.json`; changing it to `publish` is a
+  **manual/user decision** after all-pass evidence**).
+
+## Follow-up ownership
+
+- P8-5c-2 owns the three-OS package-only harness, native runtime probe, and
+  matrix workflow.
+- P8-5c-3 owns candidate freeze and any digest-based publish/hold decision.
+- P10 owns mobile, browser rendering, Unity, WPF productization, Kitty, CLI,
+  and trimming/NativeAOT compatibility work.

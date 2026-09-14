@@ -62,10 +62,21 @@
       "manualInput": "not exercised",
       "closeOperation": "CloseMainWindow",
       "processExitCode": 0
+    },
+    "releaseAudit": {
+      "version": "0.1.0-preview.1",
+      "candidateDecision": "hold",
+      "signature": "unsigned-preview",
+      "sourceLink": "audit-only",
+      "releaseNotes": "audit-only",
+      "nativeRuntime": "not-tested",
+      "trimming": "not-tested",
+      "nativeAot": "not-tested",
+      "externalPublication": "blocked"
     }
   },
   "statuses": {
-    "preview": "runtime evidence exists on the named host; public release gates remain",
+    "preview": "runtime evidence exists on the named host; P8-5c release audit and public release gates remain",
     "compile-only": "compile/link/publish evidence exists; runtime/rendering support is not claimed",
     "not-tested": "no compatibility claim; the named runtime/toolchain was not executed"
   },
@@ -75,157 +86,104 @@
       "platform": "Windows .NET 10",
       "surface": "Mosaica.Control model/lifecycle",
       "status": "preview",
-      "evidence": [
-        "tests/Mosaica.Control.Tests",
-        "public-control-runtime"
-      ],
-      "limitations": [
-        "not packable",
-        "release pending P8-2..P8-5"
-      ]
+      "evidence": ["tests/Mosaica.Control.Tests", "public-control-runtime"],
+      "limitations": ["local RC only; general release pending P8-5c"]
     },
     {
       "id": "avalonia-windows",
       "platform": "Windows desktop",
       "surface": "interactive Avalonia adapter",
       "status": "preview",
-      "evidence": [
-        "tests/Mosaica.UI.Avalonia.Tests"
-      ],
-      "limitations": [
-        "only Windows runtime verified",
-        "current sample non-canonical"
-      ]
+      "evidence": ["canonical source example", "package-only compile evidence", "tests/Mosaica.UI.Avalonia.Tests"],
+      "limitations": ["Windows runtime only; general release pending P8-5c"]
     },
     {
       "id": "headless-windows",
       "platform": "Windows desktop/server process",
       "surface": "in-process Skia PNG result",
       "status": "preview",
-      "evidence": [
-        "tests/Mosaica.Hosting.Skia.Tests"
-      ],
-      "limitations": [
-        "no CLI/server/Kitty transport"
-      ]
+      "evidence": ["tests/Mosaica.Hosting.Skia.Tests"],
+      "limitations": ["managed in-process API only; no CLI/server/Kitty transport"]
     },
     {
       "id": "wpf-windows",
       "platform": "Windows net10.0-windows",
       "surface": "internal WPF architecture proof",
       "status": "preview",
-      "evidence": [
-        "tests/Mosaica.UI.Wpf.Tests",
-        "wpf-runtime-proof"
-      ],
-      "limitations": [
-        "architecture proof only; public WPF API/package/sample is P10-1"
-      ]
+      "evidence": ["tests/Mosaica.UI.Wpf.Tests", "wpf-runtime-proof"],
+      "limitations": ["architecture proof only; public WPF API/package/sample is P10-1"]
     },
     {
       "id": "avalonia-macos",
       "platform": "macOS",
       "surface": "interactive adapter",
       "status": "not-tested",
-      "evidence": [
-        "tests/PlatformProbes/probe-results.json"
-      ],
-      "limitations": [
-        "no macOS execution evidence",
-        "next owner P10"
-      ]
+      "evidence": ["tests/PlatformProbes/probe-results.json"],
+      "limitations": ["no macOS execution evidence; next owner P10"]
     },
     {
       "id": "avalonia-linux",
       "platform": "Linux",
       "surface": "interactive adapter",
       "status": "not-tested",
-      "evidence": [
-        "tests/PlatformProbes/probe-results.json"
-      ],
-      "limitations": [
-        "no Linux execution evidence",
-        "next owner P10"
-      ]
+      "evidence": ["tests/PlatformProbes/probe-results.json"],
+      "limitations": ["no Linux execution evidence; next owner P10"]
     },
     {
       "id": "avalonia-ios",
       "platform": "iOS",
       "surface": "interactive adapter",
       "status": "not-tested",
-      "evidence": [
-        "platform-support.json#risks"
-      ],
-      "limitations": [
-        "Desktop adapter/package is not a mobile proof",
-        "next owner P10"
-      ]
+      "evidence": ["platform-support.json#risks"],
+      "limitations": ["Desktop adapter/package is not a mobile proof; next owner P10"]
     },
     {
       "id": "avalonia-android",
       "platform": "Android",
       "surface": "interactive adapter",
       "status": "not-tested",
-      "evidence": [
-        "platform-support.json#risks"
-      ],
-      "limitations": [
-        "Desktop adapter/package is not a mobile proof",
-        "next owner P10"
-      ]
+      "evidence": ["platform-support.json#risks"],
+      "limitations": ["Desktop adapter/package is not a mobile proof; next owner P10"]
     },
     {
       "id": "blazor-wasm-control",
       "platform": "browser WebAssembly",
       "surface": "public Control only",
       "status": "not-tested",
-      "evidence": [
-        "browser-control-compile",
-        "browser-control-trimmed-publish"
-      ],
-      "limitations": [
-        "does not include Skia rendering or DOM/canvas adapter",
-        "wasm prerequisites unavailable; next owner P10"
-      ]
+      "evidence": ["browser-control-compile", "browser-control-trimmed-publish"],
+      "limitations": ["does not include Skia rendering or DOM/canvas adapter; wasm prerequisites unavailable; next owner P10"]
+    },
+    {
+      "id": "blazor-hybrid",
+      "platform": "native host + web UI",
+      "surface": "hybrid adapter/rendering",
+      "status": "not-tested",
+      "evidence": ["no Hybrid runtime evidence"],
+      "limitations": ["Control compile evidence is not Hybrid support; next owner P10"]
     },
     {
       "id": "unity-managed",
       "platform": "Unity desktop/mobile",
       "surface": "public Control graph",
       "status": "not-tested",
-      "evidence": [
-        "platform-support.json#risks"
-      ],
-      "limitations": [
-        "current net10.0 assembly is not claimed consumable by Unity/IL2CPP",
-        "next owner P10"
-      ]
+      "evidence": ["platform-support.json#risks"],
+      "limitations": ["current net10.0 assembly is not claimed consumable by Unity/IL2CPP; next owner P10"]
     },
     {
       "id": "kitty-terminal",
       "platform": "Kitty-capable terminal",
       "surface": "headless image transport",
       "status": "not-tested",
-      "evidence": [
-        "src/Mosaica.Hosting.Skia/Headless"
-      ],
-      "limitations": [
-        "protocol transport, placement/update and throughput unimplemented",
-        "later Kitty plan"
-      ]
+      "evidence": ["src/Mosaica.Hosting.Skia/Headless"],
+      "limitations": ["protocol transport, placement/update and throughput unimplemented; later Kitty plan"]
     },
     {
       "id": "cli-static-image",
       "platform": "command line",
       "surface": "file-producing map image command",
       "status": "not-tested",
-      "evidence": [
-        "src/Mosaica.Hosting.Skia/Headless"
-      ],
-      "limitations": [
-        "executable/options/path/exit-code contract unimplemented",
-        "later CLI plan"
-      ]
+      "evidence": ["src/Mosaica.Hosting.Skia/Headless"],
+      "limitations": ["executable/options/path/exit-code contract unimplemented; later CLI plan"]
     }
   ],
   "risks": [

@@ -6,16 +6,10 @@ Baseline: `db4b580e5268505df79a9650b219de63706cc93a`
 Last documentation review: `2026-09-13`
 
 Verification provenance:
-- Baseline tree: `d451a05e466821a64fe6d8576183171b9169219b`; HEAD: `1ed2b3bcd7a3014d3d7caf81d33b69c931a40228`; host: `Microsoft Windows NT 10.0.26200.0`; .NET SDK: `10.0.302`.
-- Worktree snapshot: staged=`false`; diff-check=`passed`; changed paths (28): Mosaica.slnx, PLATFORM_SUPPORT.md, platform-support.json, src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj, src/Mosaica.Hosting.Skia/SourceTileBranch.cs, src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj, src/Mosaica.UI.Wpf/WpfAttributionPresentation.cs, src/Mosaica.UI.Wpf/WpfInputEventBridge.cs, src/Mosaica.UI.Wpf/WpfInputReducer.cs, src/Mosaica.UI.Wpf/WpfMapControl.cs, src/Mosaica.UI.Wpf/WpfMapPresentationAdapter.cs, src/Mosaica.UI.Wpf/WpfSkiaBackBuffer.cs, tests/Mosaica.Control.Tests/ControlBoundaryTests.cs, tests/Mosaica.Control.Tests/PlatformArchitectureFreezeTests.cs, tests/Mosaica.Hosting.Skia.Tests/MultiSourceMapSessionTests.cs, tests/Mosaica.Hosting.Skia.Tests/PublicApiAllowlistTests.cs, tests/Mosaica.UI.Wpf.Tests/Mosaica.UI.Wpf.Tests.csproj, tests/Mosaica.UI.Wpf.Tests/WpfInputAndLifetimeTests.cs, tests/Mosaica.UI.Wpf.Tests/WpfMapPresentationTests.cs, tests/Mosaica.UI.Wpf.Tests/WpfSkiaBackBufferTests.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/App.xaml.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/SyntheticMapContent.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessRunPolicy.cs, tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessSupervisor.cs, tests/PlatformProbes/probe-results.json.
-- Commands: `dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-restore --nologo`; `dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build -- --automated-smoke`; `dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build --no-restore`; `dotnet build Mosaica.slnx --no-restore --nologo -m:1`; `dotnet test Mosaica.slnx --no-build --no-restore -m:1 --logger console;verbosity=minimal`.
-- WPF no-args interactive: ready signal `WPF architecture proof — not a public sample — interactive-ready`; visual elements map, marker, polyline, polygon, attribution; manual input not exercised; close `CloseMainWindow`; process exit `0`.
-
-- `preview`: runtime evidence exists on the named host; public release gates remain.
-- `compile-only`: compile/link/publish evidence exists; runtime/rendering support is not claimed.
-- `not-tested`: no compatibility claim; the named runtime/toolchain was not executed.
-- Status applies only to the named surface, not the whole platform.
-- ProGPU is intentionally out of scope.
+- Baseline tree and host evidence are retained in `platform-support.json`; this document is rendered from that canonical source.
+- P8-5c release audit is local and audit-only while the worktree is dirty; Source Link/release-notes provenance is not promoted to a candidate.
+- `preview` means runtime evidence exists on the named host; `compile-only` means compile/link evidence only; `not-tested` makes no compatibility claim.
+- Status applies only to the named surface, not the whole platform. ProGPU is intentionally out of scope.
 
 | Id | Platform | Surface | Status | Evidence | Limitations / next owner |
 |---|---|---|---|---|---|
@@ -46,5 +40,4 @@ Verification provenance:
 | R-trimming-aot | Linker/AOT | reflection/dynamic/public graph scan alone does not prove linker/AOT behavior | browser probe when available, then P10 |
 | R-no-cli-kitty | Transport | reusable image API exists but process/terminal transports do not | later CLI/P10 Kitty plan |
 
-The `0.1.0-preview.1` package set is a local release candidate only. NuGet publication and general sample release
-remain blocked until P8-5c review and an explicit user decision.
+The `0.1.0-preview.1` package set is a local release candidate only. NuGet publication and general sample release remain blocked until P8-5c review and an explicit user decision.

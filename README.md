@@ -14,6 +14,9 @@ MapLibre Style Spec を理解できる、C# ファーストなネイティブ地
 現在のpackageは`0.1.0-preview.1`のローカルrelease candidateです。NuGet.org公開済みでもgeneral releaseでも
 ありません。Avalonia WindowsとWindows上のin-process headless imageには現在のevidenceがありますが、
 macOS/Linux/mobile/WASM/Hybrid/Unity/Kitty/CLIへ読み替えません。詳細はsupport matrixを正本とします。
+リリース監査の正本は [`CHANGELOG.md`](CHANGELOG.md) と
+[`RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md) です。P8-5c-1では候補を保留し、外部公開・署名・registry操作を
+行いません。候補archiveのSource LinkはHEADへcommit-addressedで検査されますが、公開承認とは別です。
 
 地図data、Style JSON、PMTiles/tile、glyph、spriteは利用者所有です。Mosaicaは第三者resourceのlicenseを
 保証しません。applicationはdata/style/asset providerの条件を確認し、必要なattributionを隠さず表示します。

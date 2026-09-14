@@ -20,6 +20,8 @@ package archive):
 - [AI guide](https://github.com/kuga00/Mosaica/blob/main/AI_GUIDE.md)
 - [Canonical Avalonia source example](https://github.com/kuga00/Mosaica/blob/main/samples/Mosaica.Demo.Avalonia/README.md)
 - [Platform support matrix](https://github.com/kuga00/Mosaica/blob/main/PLATFORM_SUPPORT.md)
+- [Preview changelog](https://github.com/kuga00/Mosaica/blob/main/CHANGELOG.md)
+- [Release-readiness checklist](https://github.com/kuga00/Mosaica/blob/main/RELEASE_CHECKLIST.md)
 
 The local candidate has these package roots: `Mosaica.Core`,
 `Mosaica.Core.Http`, `Mosaica.Style`, `Mosaica.Style.Http`,
@@ -42,9 +44,10 @@ repository `ProjectReference`.” Detailed API guidance and migration material
 are in the linked AI guide and public API member registry.
 
 WPF, mobile, WASM, Hybrid, Unity, and Kitty are not claimed as supported by
-this preview candidate. Source Link and a public registry release are also
-not claimed here; release provenance and external publication require a later
-explicit review.
+this preview candidate. Candidate symbol archives carry commit-addressed
+Source Link metadata, but a public registry release and signing are not claimed
+here; release provenance and external publication require a later explicit
+review.
 
 ## Local-only command
 

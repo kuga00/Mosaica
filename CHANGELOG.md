@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to the Mosaica preview are documented here. This file is
+the release-notes source for the local candidate and does not mean that a
+package has been published.
+
+## 0.1.0-preview.1
+
+This preview is a local release candidate for review. It is not a NuGet.org
+release, a general-availability release, or a promise of support for every
+platform.
+
+### Added
+
+- Public `MapControl` and `MapModel` composition for Avalonia desktop hosts.
+- Local, HTTP, and PMTiles source/style binding contracts.
+- Fill, line, symbol, and building fallback rendering, including label, sprite,
+  and glyph asset contracts.
+- Attribution aggregation and presentation, overlay models, and in-process
+  headless image output.
+- Portable PDBs and commit-addressed Source Link metadata in the release
+  candidate archives.
+
+### Known limitations
+
+- The candidate has Windows desktop runtime evidence only. macOS and Linux
+  runtime probes are not tested by this checkpoint.
+- WPF is an internal architecture proof, not a public WPF package or sample.
+- Mobile, browser rendering, Hybrid, Unity, Kitty, and CLI transports are not
+  claimed as supported.
+- Trimming and NativeAOT compatibility are not tested or claimed.
+- Skia/Avalonia native assets remain OS/RID-dependent and are handled by the
+  host application.
+- Package publication, signing, and registry/account checks require a separate
+  explicit user decision.
+
+### Preview policy
+
+The preview API and package graph may change before a stable release. Breaking
+changes are possible while the preview contract is being evaluated.

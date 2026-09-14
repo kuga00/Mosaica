@@ -8,6 +8,8 @@ namespace Mosaica.Control.Tests;
 
 public sealed class PlatformArchitectureFreezeTests
 {
+    private const string DocumentationBaselineCommit = "db4b580e5268505df79a9650b219de63706cc93a";
+
     private static readonly string[] WpfProofChangedPaths =
     [
         "Mosaica.slnx",
@@ -44,7 +46,7 @@ public sealed class PlatformArchitectureFreezeTests
     [
         "control-dotnet10-windows", "avalonia-windows", "headless-windows", "wpf-windows",
         "avalonia-macos", "avalonia-linux", "avalonia-ios", "avalonia-android",
-        "blazor-wasm-control", "unity-managed", "kitty-terminal", "cli-static-image",
+        "blazor-wasm-control", "blazor-hybrid", "unity-managed", "kitty-terminal", "cli-static-image",
     ];
 
     private static readonly string[] RiskIds =
@@ -144,7 +146,7 @@ public sealed class PlatformArchitectureFreezeTests
         {
             "preview", "preview", "preview", "preview",
             "not-tested", "not-tested", "not-tested", "not-tested",
-            "not-tested", "not-tested", "not-tested", "not-tested",
+            "not-tested", "not-tested", "not-tested", "not-tested", "not-tested",
         }, capabilities.Select(static capability => capability.GetProperty("status").GetString()));
         var wpfStatus = capabilities.Single(static row => row.GetProperty("id").GetString() == "wpf-windows")
             .GetProperty("status").GetString();
@@ -158,6 +160,12 @@ public sealed class PlatformArchitectureFreezeTests
                 .GetProperty("evidence").EnumerateArray().Select(static item => item.GetString()));
         Assert.Equal(probes[3].GetProperty("status").GetString() == "passed"
             && probes[4].GetProperty("status").GetString() == "passed" ? "compile-only" : "not-tested", browserStatus);
+        var hybrid = capabilities.Single(static row => row.GetProperty("id").GetString() == "blazor-hybrid");
+        Assert.Equal("not-tested", hybrid.GetProperty("status").GetString());
+        Assert.Equal(new[] { "no Hybrid runtime evidence" },
+            hybrid.GetProperty("evidence").EnumerateArray().Select(static item => item.GetString()));
+        Assert.Equal(new[] { "Control compile evidence is not Hybrid support; next owner P10" },
+            hybrid.GetProperty("limitations").EnumerateArray().Select(static item => item.GetString()));
         Assert.DoesNotContain(capabilities, static row => row.GetProperty("status").GetString() == "supported");
     }
 
@@ -472,7 +480,8 @@ public sealed class PlatformArchitectureFreezeTests
         var expected = Render(rootValue);
         Assert.Equal(expected, File.ReadAllText(Path.Combine(root, "PLATFORM_SUPPORT.md")));
         Assert.Contains("No NuGet/package/general sample release is approved", expected, StringComparison.Ordinal);
-        Assert.Contains("`not-tested`: no compatibility claim; the named runtime/toolchain was not executed.", expected, StringComparison.Ordinal);
+        Assert.Contains("- `preview` means runtime evidence exists on the named host; `compile-only` means compile/link evidence only; `not-tested` makes no compatibility claim.", expected, StringComparison.Ordinal);
+        Assert.Contains("| blazor-hybrid | native host + web UI | hybrid adapter/rendering | not-tested | no Hybrid runtime evidence | Control compile evidence is not Hybrid support; next owner P10 |", expected, StringComparison.Ordinal);
         Assert.Contains("ProGPU is intentionally out of scope", expected, StringComparison.Ordinal);
     }
 
@@ -709,23 +718,15 @@ public sealed class PlatformArchitectureFreezeTests
         {
             "# Platform support (pre-release)", "",
             "> **Pre-release evidence only. No NuGet/package/general sample release is approved.**", "",
-            $"Baseline: `{value.GetProperty("baselineCommit").GetString()}`",
-            $"Last verified UTC: `{value.GetProperty("generatedAtUtc").GetString()}`", "",
+            $"Baseline: `{DocumentationBaselineCommit}`",
+            "Last documentation review: `2026-09-13`", "",
         };
-        var verification = value.GetProperty("verification");
-        var worktree = verification.GetProperty("worktreeSnapshot");
         lines.Add("Verification provenance:");
-        lines.Add($"- Baseline tree: `{verification.GetProperty("baselineTree").GetString()}`; HEAD: `{verification.GetProperty("head").GetString()}`; host: `{verification.GetProperty("hostOs").GetString()}`; .NET SDK: `{verification.GetProperty("dotnetSdk").GetString()}`.");
-        lines.Add($"- Worktree snapshot: staged=`{worktree.GetProperty("staged").GetBoolean().ToString().ToLowerInvariant()}`; diff-check=`{worktree.GetProperty("diffCheck").GetString()}`; changed paths ({worktree.GetProperty("changedPathCount").GetInt32()}): {string.Join(", ", worktree.GetProperty("changedPaths").EnumerateArray().Select(static path => path.GetString()))}.");
-        lines.Add($"- Commands: {string.Join("; ", verification.GetProperty("commands").EnumerateArray().Select(static command => $"`{command.GetString()}`"))}.");
-        var interactive = verification.GetProperty("interactiveLaunch");
-        lines.Add($"- WPF no-args interactive: ready signal `{interactive.GetProperty("readySignal").GetString()}`; visual elements {string.Join(", ", interactive.GetProperty("visualElements").EnumerateArray().Select(static element => element.GetString()))}; manual input {interactive.GetProperty("manualInput").GetString()}; close `{interactive.GetProperty("closeOperation").GetString()}`; process exit `{interactive.GetProperty("processExitCode").GetInt32()}`.");
-        lines.Add("");
-        foreach (var status in value.GetProperty("statuses").EnumerateObject())
-            lines.Add($"- `{status.Name}`: {status.Value.GetString()}.");
         lines.AddRange([
-            "- Status applies only to the named surface, not the whole platform.",
-            "- ProGPU is intentionally out of scope.", "",
+            "- Baseline tree and host evidence are retained in `platform-support.json`; this document is rendered from that canonical source.",
+            "- P8-5c release audit is local and audit-only while the worktree is dirty; Source Link/release-notes provenance is not promoted to a candidate.",
+            "- `preview` means runtime evidence exists on the named host; `compile-only` means compile/link evidence only; `not-tested` makes no compatibility claim.",
+            "- Status applies only to the named surface, not the whole platform. ProGPU is intentionally out of scope.", "",
             "| Id | Platform | Surface | Status | Evidence | Limitations / next owner |",
             "|---|---|---|---|---|---|",
         ]);
@@ -735,7 +736,8 @@ public sealed class PlatformArchitectureFreezeTests
         lines.Add("| Id | Scope | Current fact | Handoff |"); lines.Add("|---|---|---|---|");
         foreach (var row in value.GetProperty("risks").EnumerateArray())
             lines.Add($"| {S(row,"id")} | {S(row,"scope")} | {S(row,"fact")} | {S(row,"handoff")} |");
-        lines.Add(""); lines.Add("Package release and general sample publication remain blocked through P8-5.");
+        lines.Add("");
+        lines.Add("The `0.1.0-preview.1` package set is a local release candidate only. NuGet publication and general sample release remain blocked until P8-5c review and an explicit user decision.");
         return string.Join('\n', lines) + "\n";
     }
 

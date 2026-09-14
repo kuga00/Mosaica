@@ -157,7 +157,7 @@ function Assert-DotNetArguments([string[]] $arguments) {
             }
         }
         'pack' {
-            $ok = $arguments.Count -eq 12
+            $ok = $arguments.Count -eq 15
             $ok = $ok -and ($packageProjects -contains $project)
             $ok = $ok -and $arguments[2] -ceq '--configuration'
             $ok = $ok -and $arguments[3] -ceq 'Release'
@@ -169,6 +169,9 @@ function Assert-DotNetArguments([string[]] $arguments) {
             $ok = $ok -and $arguments[9] -ceq "-p:RepositoryCommit=$head"
             $ok = $ok -and $arguments[10] -ceq '-p:IncludeSymbols=true'
             $ok = $ok -and $arguments[11] -ceq '-p:SymbolPackageFormat=snupkg'
+            $ok = $ok -and $arguments[12] -ceq "-p:PackageReleaseNotes=$releaseNotesUrl"
+            $ok = $ok -and $arguments[13] -ceq '-p:PublishRepositoryUrl=true'
+            $ok = $ok -and $arguments[14] -ceq '-p:EmbedUntrackedSources=true'
             if (-not $ok) {
                 throw 'dotnet pack arguments are not canonical.'
             }
@@ -358,7 +361,7 @@ function Test-PdbDocumentPath([string] $path) {
     return $true
 }
 
-function Assert-PortablePdbDocuments([string] $archivePath, [IO.Compression.ZipArchiveEntry] $entry) {
+function Assert-PortablePdbDocuments([string] $archivePath, [IO.Compression.ZipArchiveEntry] $entry, [string] $expectedCommit) {
     $bytes = Get-ArchiveEntryBytes $entry
     $memory = [IO.MemoryStream]::new([byte[]]$bytes)
     $provider = $null
@@ -370,6 +373,47 @@ function Assert-PortablePdbDocuments([string] $archivePath, [IO.Compression.ZipA
             $documentPath = $reader.GetString($reader.GetDocument($documentHandle).Name)
             if (-not (Test-PdbDocumentPath $documentPath)) {
                 throw "Portable PDB contains a local/rooted document path in ${archivePath}: $documentPath"
+            }
+        }
+
+        # Source Link is a portable-PDB custom debug record.  Inspect the
+        # record itself instead of trusting a sidecar file so every symbol
+        # archive is tied to the exact commit used by pack.  The SDK emits
+        # raw.githubusercontent.com URLs; branch-only and machine-local URLs
+        # are rejected by the commit-prefix check below.
+        $sourceLinkKind = [Guid]::Parse('cc110556-a091-4d38-9fec-25ab9a351a6a')
+        $sourceLinkRecords = @($reader.CustomDebugInformation | ForEach-Object {
+            $custom = $reader.GetCustomDebugInformation($_)
+            if ($reader.GetGuid($custom.Kind) -eq $sourceLinkKind) { $custom }
+        })
+        if ($sourceLinkRecords.Count -ne 1) {
+            throw "Portable PDB must contain exactly one Source Link record in ${archivePath}: $($entry.FullName)"
+        }
+        $sourceLinkText = [Text.UTF8Encoding]::new($false, $true).GetString(
+            $reader.GetBlobBytes($sourceLinkRecords[0].Value))
+        try { $sourceLink = $sourceLinkText | ConvertFrom-Json }
+        catch { throw "Source Link record is not valid JSON in ${archivePath}: $($entry.FullName)" }
+        $documentsProperty = $sourceLink.PSObject.Properties['documents']
+        if ($null -eq $documentsProperty -or $null -eq $documentsProperty.Value) {
+            throw "Source Link documents map is missing in ${archivePath}: $($entry.FullName)"
+        }
+        $sourceDocuments = @($documentsProperty.Value.PSObject.Properties)
+        if ($sourceDocuments.Count -ne 1) {
+            throw "Source Link documents map must contain exactly one canonical mapping in ${archivePath}: $($entry.FullName)"
+        }
+        $sourceDocument = $sourceDocuments[0]
+        $expectedSourceLinkKey = '/_/*'
+        $expectedSourceLinkValue = "https://raw.githubusercontent.com/kuga00/Mosaica/$expectedCommit/*"
+        if ([string]$sourceDocument.Name -cne $expectedSourceLinkKey -or
+            [string]$sourceDocument.Value -cne $expectedSourceLinkValue -or
+            ([string]$sourceDocument.Name -match '(?i)(?:^[A-Za-z]:|^\\|//|/Users/|/home/|/tmp/|(?:user|machine|credential|secret|token))')) {
+            throw "Source Link documents map is not the canonical commit mapping in ${archivePath}: $($sourceDocument.Name)"
+        }
+        if ([string]$sourceDocument.Name -cne $expectedSourceLinkKey) { throw 'Source Link key does not match the canonical PathMap root.' }
+        foreach ($documentHandle in $reader.Documents) {
+            $documentPath = $reader.GetString($reader.GetDocument($documentHandle).Name)
+            if (-not $documentPath.StartsWith('/_/', [StringComparison]::Ordinal)) {
+                throw "Portable PDB document does not resolve through the canonical Source Link key in ${archivePath}: $documentPath"
             }
         }
     }
@@ -437,7 +481,7 @@ function Assert-Archive([string] $archivePath, [pscustomobject] $spec, [bool] $s
                 Assert-TextMetadataSafe $archivePath $entry
             }
             if ($name -match '(?i)\.pdb$') {
-                Assert-PortablePdbDocuments $archivePath $entry
+                Assert-PortablePdbDocuments $archivePath $entry $head
             }
         }
         $nuspec = @($archive.Entries | Where-Object { $_.FullName -match '(?i)\.nuspec$' })
@@ -453,8 +497,9 @@ function Assert-Archive([string] $archivePath, [pscustomobject] $spec, [bool] $s
             $tags = [string](($metadata.Elements() | Where-Object { $_.Name.LocalName -eq 'tags' } | Select-Object -First 1).Value)
             $license = $metadata.Elements() | Where-Object { $_.Name.LocalName -eq 'license' } | Select-Object -First 1
             $readme = [string](($metadata.Elements() | Where-Object { $_.Name.LocalName -eq 'readme' } | Select-Object -First 1).Value)
+            $releaseNotes = [string](($metadata.Elements() | Where-Object { $_.Name.LocalName -eq 'releaseNotes' } | Select-Object -First 1).Value)
             $repository = $metadata.Elements() | Where-Object { $_.Name.LocalName -eq 'repository' } | Select-Object -First 1
-            if ($authors -ne 'kuga00' -or [String]::IsNullOrWhiteSpace($description) -or [String]::IsNullOrWhiteSpace($tags) -or $null -eq $license -or [string]$license.Attribute('type').Value -ne 'expression' -or [string]$license.Value -ne 'MIT' -or $readme -ne 'README.md' -or $null -eq $repository -or [string]$repository.Attribute('url').Value -ne 'https://github.com/kuga00/Mosaica' -or [string]$repository.Attribute('commit').Value -ne $head) {
+            if ($authors -ne 'kuga00' -or [String]::IsNullOrWhiteSpace($description) -or [String]::IsNullOrWhiteSpace($tags) -or $null -eq $license -or [string]$license.Attribute('type').Value -ne 'expression' -or [string]$license.Value -ne 'MIT' -or $readme -ne 'README.md' -or $releaseNotes -ne $releaseNotesUrl -or $null -eq $repository -or [string]$repository.Attribute('url').Value -ne 'https://github.com/kuga00/Mosaica' -or [string]$repository.Attribute('commit').Value -ne $head) {
                 throw "Common metadata mismatch in $archivePath"
             }
             $readmeEntries = @($archive.Entries | Where-Object { $_.FullName -eq 'README.md' })
@@ -479,7 +524,8 @@ function Assert-Archive([string] $archivePath, [pscustomobject] $spec, [bool] $s
             }
         }
         else {
-            if ($null -eq ($archive.Entries | Where-Object { $_.FullName -match '(?i)\.pdb$' })) { throw "Symbol PDB is missing in $archivePath" }
+            $symbolPdbEntries = @($archive.Entries | Where-Object { $_.FullName -match '(?i)\.pdb$' })
+            if ($symbolPdbEntries.Count -ne 1) { throw "Symbol archive must contain exactly one portable PDB in $archivePath" }
         }
     }
     finally { $archive.Dispose() }
@@ -504,6 +550,30 @@ foreach ($spec in $packageSpecs) {
 
 $head = ((& git -c ("safe.directory=" + $repositoryRoot.Replace('\', '/')) -C $repositoryRoot rev-parse --verify HEAD 2>&1) -join '').Trim()
 if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') { throw 'Unable to read the repository commit for deterministic package metadata.' }
+$tree = ((& git -c ("safe.directory=" + $repositoryRoot.Replace('\', '/')) -C $repositoryRoot rev-parse --verify "$head^{tree}" 2>&1) -join '').Trim()
+if ($LASTEXITCODE -ne 0 -or $tree -notmatch '^[0-9a-f]{40}$') { throw 'Unable to read the repository tree for deterministic package metadata.' }
+$diffCheck = ((& git -c ("safe.directory=" + $repositoryRoot.Replace('\', '/')) -C $repositoryRoot diff --check 2>&1) -join [Environment]::NewLine)
+if ($LASTEXITCODE -ne 0) { throw "git diff --check failed before packaging.`n$diffCheck" }
+$worktreeStatus = ((& git -c ("safe.directory=" + $repositoryRoot.Replace('\', '/')) -C $repositoryRoot status --porcelain --untracked-files=all 2>&1) -join [Environment]::NewLine).Trim()
+$worktreeClean = [String]::IsNullOrWhiteSpace($worktreeStatus)
+$changelogPath = Join-Path $repositoryRoot 'CHANGELOG.md'
+if (-not [IO.File]::Exists($changelogPath)) { throw 'CHANGELOG.md is required for commit-addressed release notes.' }
+$headChangelogSpec = $head + ':CHANGELOG.md'
+$headChangelogProbe = @(& git -c ("safe.directory=" + $repositoryRoot.Replace('\', '/')) -C $repositoryRoot cat-file -e $headChangelogSpec 2>&1)
+$changelogTrackedInHead = $LASTEXITCODE -eq 0
+$changelogText = [IO.File]::ReadAllText($changelogPath)
+if ($changelogText -notmatch '(?m)^##\s+0\.1\.0-preview\.1\s*$') {
+    throw 'CHANGELOG.md is missing the 0.1.0-preview.1 version anchor.'
+}
+if ($changelogText -match '(?i)japan-20260806|C:\\Users\\|C:/Users/|(?:api[_-]?key|secret|password|token)\s*[:=]') {
+    throw 'CHANGELOG.md contains a fixture, machine path, or secret-like value.'
+}
+$releaseNotesUrl = "https://github.com/kuga00/Mosaica/blob/$head/CHANGELOG.md#010-preview1"
+$sourceTreeMatchesHead = $worktreeClean
+$candidateEligible = $worktreeClean -and $changelogTrackedInHead -and $sourceTreeMatchesHead
+$provenanceStatus = if ($candidateEligible) { 'passed' } else { 'audit-only' }
+$candidateWord = if ($candidateEligible) { 'candidate' } else { 'audit-only' }
+$generatedAtUtc = [DateTimeOffset]::UtcNow.ToString('O', [Globalization.CultureInfo]::InvariantCulture)
 
 # Avalonia's build-service telemetry is not part of a package artifact.  The
 # local candidate must be reproducible in a locked-down host, so opt it out
@@ -516,7 +586,7 @@ $env:AVALONIA_TELEMETRY_OPTOUT = '1'
 
 foreach ($spec in $packageSpecs) {
     $projectPath = Get-FullPath ([IO.Path]::Combine($repositoryRoot, $spec.Project))
-    Invoke-DotNet @('pack', $projectPath, '--configuration', 'Release', '--no-restore', '--output', $output, '--nologo', "-p:PackageVersion=$version", "-p:RepositoryCommit=$head", '-p:IncludeSymbols=true', '-p:SymbolPackageFormat=snupkg') | Out-Null
+    Invoke-DotNet @('pack', $projectPath, '--configuration', 'Release', '--no-restore', '--output', $output, '--nologo', "-p:PackageVersion=$version", "-p:RepositoryCommit=$head", '-p:IncludeSymbols=true', '-p:SymbolPackageFormat=snupkg', "-p:PackageReleaseNotes=$releaseNotesUrl", '-p:PublishRepositoryUrl=true', '-p:EmbedUntrackedSources=true') | Out-Null
 }
 
 $nupkgs = @(Get-ChildItem -LiteralPath $output -File -Filter '*.nupkg' | Where-Object { $_.Name -notlike '*.snupkg' })
@@ -872,7 +942,80 @@ if ($mappingElements.Count -ne 2 -or -not $mappingIsExact) {
         elseif ($archiveHash.Length -ne 64) { throw "Unable to establish archive hash for $library" }
         else { throw "Generated archive is missing from the dedicated global packages folder for $library" }
     }
-    Write-Output "local release candidate verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14"
+
+    # Keep the provenance record beside the candidate archives, never inside
+    # the repository or in package metadata.  Only stable identifiers and
+    # digests are recorded; machine paths, fixtures, providers, and secrets
+    # are deliberately excluded.  Runtime/native/trimming/AOT fields remain
+    # not-tested until the P8-5c-2 desktop evidence checkpoint.
+    $manifestPackages = @($packageSpecs | Sort-Object Id | ForEach-Object {
+        $packageId = $_.Id
+        $package = $nupkgs | Where-Object { $_.BaseName -eq "$packageId.$version" } | Select-Object -First 1
+        $symbols = $snupkgs | Where-Object { $_.BaseName -eq "$packageId.$version" } | Select-Object -First 1
+        if ($null -eq $package -or $null -eq $symbols) { throw "Manifest package pair is missing for $packageId." }
+        [ordered]@{
+            id = $packageId
+            version = $version
+            nupkg = [ordered]@{
+                file = $package.Name
+                sha256 = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            snupkg = [ordered]@{
+                file = $symbols.Name
+                sha256 = (Get-FileHash -LiteralPath $symbols.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+        }
+    })
+    if ($manifestPackages.Count -ne $packageSpecs.Count) { throw 'Release manifest package count is not canonical.' }
+    $manifestIds = @($manifestPackages | ForEach-Object { $_.id })
+    if (($manifestIds | Select-Object -Unique).Count -ne $manifestIds.Count -or
+        ($manifestIds -join "`n") -cne (($packageSpecs | Sort-Object Id | ForEach-Object { $_.Id }) -join "`n")) {
+        throw 'Release manifest package identity/order is not canonical.'
+    }
+    foreach ($manifestPackage in $manifestPackages) {
+        foreach ($kind in @('nupkg', 'snupkg')) {
+            $artifact = $manifestPackage.$kind
+            $expectedFile = "$($manifestPackage.id).$version.$kind"
+            if ([string]$artifact.file -cne $expectedFile -or
+                [string]$artifact.sha256 -notmatch '^[0-9a-f]{64}$') {
+                throw "Release manifest artifact identity is invalid for $($manifestPackage.id)."
+            }
+            $artifactPath = Join-Path $output $artifact.file
+            if (-not [IO.File]::Exists($artifactPath)) { throw "Release manifest artifact is missing: $($artifact.file)" }
+            $actualDigest = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualDigest -cne [string]$artifact.sha256) { throw "Release manifest digest mismatch: $($artifact.file)" }
+        }
+    }
+    $sourceLinkManifestStatus = $provenanceStatus
+    $releaseNotesManifestStatus = $provenanceStatus
+    $decisionReason = if ($candidateEligible) {
+        'Desktop evidence is not yet complete; no publish candidate is produced by P8-5c-1.'
+    }
+    else {
+        'Worktree is dirty or CHANGELOG.md is not tracked in HEAD; audit-only noncandidate. Desktop evidence is not yet complete.'
+    }
+    $releaseManifest = [ordered]@{
+        schemaVersion = 1
+        version = $version
+        repository = 'https://github.com/kuga00/Mosaica'
+        head = $head
+        tree = $tree
+        generatedAtUtc = $generatedAtUtc
+        sourceState = [ordered]@{ head = $head; tree = $tree; worktreeClean = $worktreeClean; changelogTrackedInHead = $changelogTrackedInHead; sourceTreeMatchesHead = $sourceTreeMatchesHead }
+        signature = [ordered]@{ status = 'unsigned-preview'; certificate = 'not-used' }
+        sourceLink = [ordered]@{ status = $sourceLinkManifestStatus; repository = 'https://github.com/kuga00/Mosaica'; commit = $head; symbolPdbCount = $snupkgs.Count }
+        releaseNotes = [ordered]@{ status = $releaseNotesManifestStatus; url = $releaseNotesUrl }
+        nativeRuntime = [ordered]@{ status = 'not-tested'; limitation = 'P8-5c-2 desktop runtime evidence is pending.' }
+        trimming = [ordered]@{ status = 'not-tested'; limitation = 'Trimmed publish compatibility is not claimed.' }
+        nativeAot = [ordered]@{ status = 'not-tested'; limitation = 'NativeAOT compatibility is not claimed.' }
+        packages = $manifestPackages
+        decision = [ordered]@{ outcome = 'hold'; reason = $decisionReason }
+    }
+    $manifestPath = Join-Path $output 'release-manifest.json'
+    $manifestJson = ($releaseManifest | ConvertTo-Json -Depth 10) -replace "`r`n", "`n" -replace "`r", "`n"
+    [IO.File]::WriteAllText($manifestPath, $manifestJson + "`n", [Text.UTF8Encoding]::new($false))
+    Write-Output "local release $candidateWord verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance=$provenanceStatus decision=hold"
+    Write-Output "release manifest generated: release-manifest.json sourceLink=$sourceLinkManifestStatus releaseNotes=$releaseNotesManifestStatus decision=hold"
 }
 finally {
     try {

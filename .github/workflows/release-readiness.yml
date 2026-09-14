@@ -1,0 +1,124 @@
+name: release-readiness
+
+on:
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    name: desktop-${{ matrix.os }}
+    outputs:
+      windows: ${{ steps.capture-conclusion.outputs.windows }}
+      macos: ${{ steps.capture-conclusion.outputs.macos }}
+      ubuntu: ${{ steps.capture-conclusion.outputs.ubuntu }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: macos-latest
+            rid: osx-arm64
+          - os: ubuntu-latest
+            rid: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore source tests
+        shell: pwsh
+        run: dotnet restore Mosaica.slnx --nologo
+
+      - name: Run focused desktop contract tests
+        shell: pwsh
+        run: dotnet test tests/Mosaica.Control.Tests/Mosaica.Control.Tests.csproj --no-restore --nologo --filter FullyQualifiedName~DesktopProbeContractTests
+
+      - name: Run package-only desktop probe (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP ('mosaica-desktop-probe-' + $env:GITHUB_RUN_ID + '-' + '${{ strategy.job-index }}')
+          pwsh -NoProfile -File eng/prepare-desktop-probe.ps1 -OutputDirectory $output -RuntimeIdentifier '${{ matrix.rid }}'
+
+      - name: Run package-only desktop probe (macOS)
+        if: matrix.os == 'macos-latest'
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP ('mosaica-desktop-probe-' + $env:GITHUB_RUN_ID + '-' + '${{ strategy.job-index }}')
+          pwsh -NoProfile -File eng/prepare-desktop-probe.ps1 -OutputDirectory $output -RuntimeIdentifier '${{ matrix.rid }}'
+
+      - name: Run package-only desktop probe (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP ('mosaica-desktop-probe-' + $env:GITHUB_RUN_ID + '-' + '${{ strategy.job-index }}')
+          pwsh -NoProfile -File eng/prepare-desktop-probe.ps1 -OutputDirectory $output -RuntimeIdentifier '${{ matrix.rid }}' -UseXvfb
+
+      - name: Capture raw OS conclusion
+        id: capture-conclusion
+        if: always()
+        shell: pwsh
+        run: |
+          $allowed = @('success', 'failure', 'cancelled', 'skipped')
+          $conclusion = '${{ job.status }}'
+          if ([string]::IsNullOrWhiteSpace($conclusion) -or $allowed -notcontains $conclusion) { $conclusion = 'skipped' }
+          $outputName = switch ('${{ matrix.os }}') {
+            'windows-latest' { 'windows' }
+            'macos-latest' { 'macos' }
+            'ubuntu-latest' { 'ubuntu' }
+            default { $null }
+          }
+          if ($null -ne $outputName) {
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ($outputName + '=' + $conclusion)
+          }
+
+  desktop-conclusions:
+    name: desktop-conclusions
+    if: always()
+    needs: desktop
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Collect and normalize all OS conclusions
+        shell: pwsh
+        run: |
+          function Normalize-Conclusion([string] $value) {
+            switch ($value) {
+              'success' { return 'success' }
+              'failure' { return 'failure' }
+              'cancelled' { return 'cancelled' }
+              'skipped' { return 'not-run' }
+              default { return 'not-run' }
+            }
+          }
+
+          # Matrix child outputs retain one raw conclusion for each OS.  Empty
+          # output (for a skipped/cancelled child) is normalized to not-run;
+          # the aggregate fallback keeps a failed matrix from being hidden if
+          # GitHub omits outputs from a failed child.
+          $aggregateRaw = '${{ needs.desktop.result }}'
+          function Resolve-Raw([string] $value) {
+            if ([string]::IsNullOrWhiteSpace($value)) { return $aggregateRaw }
+            return $value
+          }
+          $windowsRaw = Resolve-Raw '${{ needs.desktop.outputs.windows }}'
+          $macosRaw = Resolve-Raw '${{ needs.desktop.outputs.macos }}'
+          $ubuntuRaw = Resolve-Raw '${{ needs.desktop.outputs.ubuntu }}'
+          $records = @(
+            [pscustomobject]@{ os = 'windows-latest'; raw = $windowsRaw; conclusion = Normalize-Conclusion $windowsRaw }
+            [pscustomobject]@{ os = 'macos-latest'; raw = $macosRaw; conclusion = Normalize-Conclusion $macosRaw }
+            [pscustomobject]@{ os = 'ubuntu-latest'; raw = $ubuntuRaw; conclusion = Normalize-Conclusion $ubuntuRaw }
+          )
+          $failed = $false
+          foreach ($record in $records) {
+            "desktop-os=$($record.os) raw=$($record.raw) conclusion=$($record.conclusion)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            if ($record.conclusion -eq 'failure') { $failed = $true }
+          }
+          if ((Normalize-Conclusion $aggregateRaw) -eq 'failure') { $failed = $true }
+          if ($failed) { throw 'At least one desktop OS conclusion was failure.' }

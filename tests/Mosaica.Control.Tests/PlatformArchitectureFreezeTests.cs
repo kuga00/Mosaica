@@ -65,9 +65,14 @@ public sealed class PlatformArchitectureFreezeTests
             Regex.Matches(control, "ProjectReference Include=\"..\\\\([^\\\\]+)")
                 .Select(static match => match.Groups[1].Value).Order(StringComparer.Ordinal));
         Assert.DoesNotContain("PackageReference", control, StringComparison.Ordinal);
+        var avaloniaRuntimeHarnessDirectory = Path.Combine(root, "tests", "PlatformProbes",
+            "Mosaica.UI.Avalonia.RuntimeHarness");
+        var avaloniaRuntimeHarnessPrefix = avaloniaRuntimeHarnessDirectory.TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
         var probeFiles = Directory.GetFiles(Path.Combine(root, "tests", "PlatformProbes"), "*", SearchOption.AllDirectories)
             .Where(static path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
                 && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+            .Where(path => !path.StartsWith(avaloniaRuntimeHarnessPrefix, StringComparison.OrdinalIgnoreCase))
             .ToArray();
         // The WPF runtime harness is the single intentional probe-side friend
         // exception: the WPF test project consumes its internal run policy

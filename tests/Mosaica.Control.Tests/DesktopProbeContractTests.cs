@@ -73,8 +73,9 @@ public sealed class DesktopProbeContractTests
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("Get-FileHash -LiteralPath $cachedArchive", "Get-FileHash -LiteralPath $archivePath", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("<package pattern=\"Mosaica.*\" />", "<package pattern=\"*\" />", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("-p:RepositoryCommit=$head", "-p:RepositoryCommit=unknown", StringComparison.Ordinal)));
-        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("$cacheRoot = $sourceCache", "$cacheRoot = Get-CacheRoot", StringComparison.Ordinal)));
-        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("'--source', $preseedSource", "'--source', $null", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("cacheRoot = $sourceCache", "cacheRoot = Get-CacheRoot", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("nuget.org-preseed", "mosaica-only", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("expectedPackageFiles", "seedPackageFilesOmitted", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -167,15 +168,24 @@ public sealed class DesktopProbeContractTests
         {
             ["Avalonia/12.1.1"] = "preseed",
             ["SkiaSharp/3.119.4"] = "preseed",
-            ["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.5"] = "preseed",
+            ["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.12"] = "preseed",
         };
         var externalSeed = new Dictionary<string, string>(sourceCache, StringComparer.OrdinalIgnoreCase);
-        ValidatePreseedClosureFixture(sourceCache, externalSeed, "osx-arm64", ["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.5"]);
+        var seedLibraries = new[]
+        {
+            "Avalonia/12.1.1",
+            "SkiaSharp/3.119.4",
+            "Microsoft.NETCore.App.Runtime.osx-arm64/10.0.12",
+        };
+        ValidatePreseedClosureFixture(sourceCache, externalSeed, seedLibraries, "osx-arm64", ["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.12"]);
 
-        sourceCache.Remove("Microsoft.NETCore.App.Runtime.osx-arm64/10.0.5");
-        Assert.Throws<InvalidDataException>(() => ValidatePreseedClosureFixture(sourceCache, externalSeed, "osx-arm64", ["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.5"]));
-        sourceCache["Microsoft.NETCore.App.Runtime.win-x64/10.0.5"] = "preseed";
-        Assert.Throws<InvalidDataException>(() => ValidatePreseedClosureFixture(sourceCache, externalSeed, "osx-arm64", ["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.5"]));
+        sourceCache.Remove("Microsoft.NETCore.App.Runtime.osx-arm64/10.0.12");
+        Assert.Throws<InvalidDataException>(() => ValidatePreseedClosureFixture(sourceCache, externalSeed, seedLibraries, "osx-arm64", ["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.12"]));
+        sourceCache["Microsoft.NETCore.App.Runtime.win-x64/10.0.12"] = "preseed";
+        Assert.Throws<InvalidDataException>(() => ValidatePreseedClosureFixture(sourceCache, externalSeed, seedLibraries, "osx-arm64", ["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.12"]));
+        sourceCache["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.12"] = "preseed";
+        var installedVersionMutation = seedLibraries.Select(static value => value.Replace("10.0.12", "10.0.8", StringComparison.Ordinal)).ToArray();
+        Assert.Throws<InvalidDataException>(() => ValidatePreseedClosureFixture(sourceCache, externalSeed, installedVersionMutation, "osx-arm64", ["Microsoft.NETCore.App.Runtime.osx-arm64/10.0.12"]));
     }
 
     [Fact]
@@ -280,21 +290,24 @@ public sealed class DesktopProbeContractTests
         Require(value, "source-cache");
         Require(value, "external-preseed");
         Require(value, "preseedSource = 'https://api.nuget.org/v3/index.json'");
-        Require(value, "<RestoreSources>$preseedSource</RestoreSources>");
-        Require(value, "<PackageDownload Include=\"{0}\">");
-        Require(value, "runtimeDownloadLines");
-        Require(value, "Microsoft.AspNetCore.App.Runtime.$RuntimeIdentifier");
-        Require(value, "Microsoft.WindowsDesktop.App.Runtime.$RuntimeIdentifier");
-        Require(value, "<Version>[{1}]</Version>");
-        Require(value, "runtimeVersion");
-        Require(value, "'--source', $preseedSource");
+        Require(value, "$seedConfigPath");
+        Require(value, "nuget.org-preseed");
+        Require(value, "preseedConfig");
+        Require(value, "seedProjectFile");
+        Require(value, "Copy-Item -LiteralPath (Join-Path $harnessSource $harnessProjectName)");
+        Require(value, "'--configfile', $seedConfigPath");
+        Require(value, "'--packages', $sourceCache");
         Require(value, "seedAssetsPath");
         Require(value, "seedLibraries");
+        Require(value, "seedNuGetCachePath");
+        Require(value, "expectedPackageFiles");
+        Require(value, "runtimePackLibraries");
         Require(value, "runtimePackSpecs");
         Require(value, "preseedRuntimePackCount");
+        Require(value, "preseedRuntimePacks");
         Require(value, "offlineRestore = 'exact-two-feeds-no-cache'");
         Require(value, "fresh-job-owned-source-cache");
-        Require(value, "required runtime pack");
+        Require(value, "evaluated runtime pack");
         Require(value, "cacheRoot = $sourceCache");
         Require(value, "$env:USERPROFILE = $isolatedProfile");
         Require(value, "$env:DOTNET_CLI_HOME = $isolatedDotNetHome");
@@ -318,8 +331,10 @@ public sealed class DesktopProbeContractTests
         if (Regex.IsMatch(value, "(?i)RestoreFallbackFolders|/bin/|\\\\bin\\\\"))
             throw new InvalidDataException("package-only phase has an uncontrolled fallback");
         Require(value, "https://api.nuget.org/v3/index.json");
-        if (value.Split("$preseedSource", StringSplitOptions.None).Length - 1 < 4)
+        if (value.Split("$preseedSource", StringSplitOptions.None).Length - 1 < 3)
             throw new InvalidDataException("network preseed source is not used by the dedicated seed phase");
+        if (Regex.IsMatch(value, "(?i)--list-runtimes|runtimeVersion|runtimePackIds|PackageDownload"))
+            throw new InvalidDataException("runtime pack versions were inferred or manually enumerated");
         if (value.Contains("$cacheRoot = Get-CacheRoot", StringComparison.Ordinal))
             throw new InvalidDataException("package-only phase fell back to the user cache");
     }
@@ -504,18 +519,26 @@ public sealed class DesktopProbeContractTests
     private static void ValidatePreseedClosureFixture(
         IReadOnlyDictionary<string, string> sourceCache,
         IReadOnlyDictionary<string, string> externalSeed,
+        IReadOnlyCollection<string> seedLibraries,
         string runtimeIdentifier,
         IReadOnlyCollection<string> requiredRuntimeArchives)
     {
         if (sourceCache.Count == 0) throw new InvalidDataException("the source cache must be populated by preseed");
+        if (seedLibraries.Count == 0) throw new InvalidDataException("the seed assets closure is empty");
+        foreach (var library in seedLibraries)
+        {
+            if (!sourceCache.ContainsKey(library)) throw new InvalidDataException($"seed archive is missing: {library}");
+        }
         foreach (var required in requiredRuntimeArchives)
         {
             if (!sourceCache.ContainsKey(required)) throw new InvalidDataException($"required runtime pack is missing: {required}");
             var separator = required.IndexOf('/');
             if (separator <= 0 || !required.StartsWith("Microsoft.NETCore.App.Runtime." + runtimeIdentifier + "/", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("runtime pack identity is not exact for the requested RID");
+            if (!seedLibraries.Contains(required, StringComparer.OrdinalIgnoreCase))
+                throw new InvalidDataException("runtime pack is not present in the evaluated seed closure");
         }
-        if (externalSeed.Count != sourceCache.Count || externalSeed.Keys.Any(key => !sourceCache.ContainsKey(key)))
+        if (externalSeed.Count != seedLibraries.Count || externalSeed.Keys.Any(key => !seedLibraries.Contains(key, StringComparer.OrdinalIgnoreCase)))
             throw new InvalidDataException("external-seed is not the evaluated source-cache closure");
         if (sourceCache.Keys.Any(key => key.Contains("user-cache", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("the preseed fixture used a user cache fallback");

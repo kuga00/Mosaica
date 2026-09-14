@@ -218,80 +218,38 @@ try {
         Copy-Item -LiteralPath $archive.FullName -Destination (Join-Path $localFeed $archive.Name)
     }
 
+    # This network-allowed preseed uses the exact package-only harness project
+    # and RID restore graph.  The SDK, rather than an installed shared-runtime
+    # list, chooses the runtime-pack versions for this consumer.
     $preseedSource = 'https://api.nuget.org/v3/index.json'
-    $seedDependencyById = @{}
-    foreach ($archive in $archives) {
-        foreach ($dependency in (Read-NuspecDependencies $archive.FullName | Where-Object { $_.Id -notlike 'Mosaica.*' })) {
-            $exact = Get-ExactVersion $dependency.Version
-            if ($seedDependencyById.ContainsKey($dependency.Id) -and $seedDependencyById[$dependency.Id].Version -ne $exact) {
-                throw "External dependency has conflicting exact versions: $($dependency.Id)"
-            }
-            $seedDependencyById[$dependency.Id] = [pscustomobject]@{ Id = $dependency.Id; Version = $exact }
-        }
-    }
-
-    # The network-allowed preseed is deliberately separate from the package-only
-    # phase below.  It fills a fresh source cache and records the evaluated
-    # dependency closure, including the runtime pack needed by this RID.
-    $runtimeVersion = $null
-    $runtimeLines = @(& $dotnetCommand --list-runtimes 2>&1)
-    foreach ($runtimeLine in $runtimeLines) {
-        if ($runtimeLine -match '^Microsoft\.(?:NETCore|AspNetCore|WindowsDesktop)\.App\s+(10\.\d+\.\d+)\s') {
-            $runtimeVersion = $Matches[1]
-            break
-        }
-    }
-    if ([String]::IsNullOrWhiteSpace($runtimeVersion)) {
-        throw 'The source SDK has no installed net10 runtime version for preseed.'
-    }
-
-    $runtimePackIds = @(
-        "Microsoft.NETCore.App.Runtime.$RuntimeIdentifier",
-        "Microsoft.AspNetCore.App.Runtime.$RuntimeIdentifier"
-    )
-    if ($RuntimeIdentifier -match '^win-') {
-        $runtimePackIds += "Microsoft.WindowsDesktop.App.Runtime.$RuntimeIdentifier"
-    }
-    $runtimePackSpecs = @($runtimePackIds | ForEach-Object {
-        [pscustomobject]@{ Id = $_; Version = $runtimeVersion }
-    })
-    if ($seedDependencyById.Count -eq 0) { throw 'The external preseed dependency set is empty.' }
-
-    $seedReferenceLines = @($seedDependencyById.Values | Sort-Object Id | ForEach-Object {
-        $idXml = [Security.SecurityElement]::Escape([string]$_.Id)
-        $versionXml = [Security.SecurityElement]::Escape([string]$_.Version)
-        '    <PackageReference Include="{0}" Version="{1}" />' -f $idXml, $versionXml
-    })
-    $runtimeDownloadLines = @($runtimePackSpecs | ForEach-Object {
-        '    <PackageDownload Include="{0}">{2}      <Version>[{1}]</Version>{2}    </PackageDownload>' -f $_.Id, $_.Version, [Environment]::NewLine
-    })
-    $seedProjectFile = Join-Path $seedProject 'external-preseed.csproj'
-    $seedProjectText = @"
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
-    <RuntimeIdentifier>$RuntimeIdentifier</RuntimeIdentifier>
-    <SelfContained>true</SelfContained>
-    <RuntimeFrameworkVersion>$runtimeVersion</RuntimeFrameworkVersion>
-    <RestoreSources>$preseedSource</RestoreSources>
-    <RestoreIgnoreFailedSources>false</RestoreIgnoreFailedSources>
-  </PropertyGroup>
-  <ItemGroup>
-$($seedReferenceLines -join [Environment]::NewLine)
-  </ItemGroup>
-  <ItemGroup>
-$($runtimeDownloadLines -join [Environment]::NewLine)
-  </ItemGroup>
-</Project>
+    $seedConfigPath = Join-Path $seedProject 'NuGet.Config'
+    $localXml = [Security.SecurityElement]::Escape($localFeed)
+    $preseedXml = [Security.SecurityElement]::Escape($preseedSource)
+    $preseedConfig = @"
+<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="mosaica-local" value="$localXml" />
+    <add key="nuget.org-preseed" value="$preseedXml" protocolVersion="3" />
+  </packageSources>
+  <packageSourceMapping>
+    <packageSource key="mosaica-local"><package pattern="Mosaica.*" /></packageSource>
+    <packageSource key="nuget.org-preseed"><package pattern="*" /></packageSource>
+  </packageSourceMapping>
+  <auditSources><clear /></auditSources>
+</configuration>
 "@
-    [IO.File]::WriteAllText($seedProjectFile, $seedProjectText, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($seedConfigPath, $preseedConfig, [Text.UTF8Encoding]::new($false))
+    $seedProjectFile = Join-Path $seedProject $harnessProjectName
+    Copy-Item -LiteralPath (Join-Path $harnessSource $harnessProjectName) -Destination $seedProjectFile
     $env:USERPROFILE = $seedProfile
     $env:DOTNET_CLI_HOME = $seedDotNetHome
     $env:NUGET_PACKAGES = $sourceCache
     $env:APPDATA = $seedAppData
     $env:LOCALAPPDATA = $seedAppData
     try {
-        Invoke-DotNet @('restore', $seedProjectFile, '--runtime', $RuntimeIdentifier, '--force', '--no-cache', '--source', $preseedSource, '-p:NuGetAudit=false', '--nologo') | Out-Null
+        Invoke-DotNet @('restore', $seedProjectFile, '--configfile', $seedConfigPath, '--packages', $sourceCache, '--runtime', $RuntimeIdentifier, '--force', '--no-cache', '-p:NuGetAudit=false', '--nologo') | Out-Null
     }
     finally {
         $env:USERPROFILE = $originalUserProfile
@@ -304,8 +262,33 @@ $($runtimeDownloadLines -join [Environment]::NewLine)
     $seedAssetsPath = Join-Path (Join-Path $seedProject 'obj') 'project.assets.json'
     if (-not (Test-Path -LiteralPath $seedAssetsPath -PathType Leaf)) { throw 'The external preseed did not produce project.assets.json.' }
     $seedAssets = Get-Content -Raw -LiteralPath $seedAssetsPath | ConvertFrom-Json
-    $seedLibraries = @($seedAssets.libraries.PSObject.Properties | ForEach-Object { [string]$_.Name } | Where-Object { $_ -notmatch '^Mosaica\.' })
+    $seedLibraries = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($library in @($seedAssets.libraries.PSObject.Properties | ForEach-Object { [string]$_.Name } | Where-Object { $_ -notmatch '^Mosaica\.' })) {
+        if (-not $seedLibraries.Add($library)) { continue }
+    }
+    # Runtime packs are evaluated by the SDK but are not emitted as ordinary
+    # libraries in project.assets.json.  project.nuget.cache records their
+    # exact archive paths; merge that evaluated list into the same closure.
+    $seedNuGetCachePath = Join-Path (Join-Path $seedProject 'obj') 'project.nuget.cache'
+    if (-not (Test-Path -LiteralPath $seedNuGetCachePath -PathType Leaf)) { throw 'The external preseed did not produce project.nuget.cache.' }
+    $seedNuGetCache = Get-Content -Raw -LiteralPath $seedNuGetCachePath | ConvertFrom-Json
+    foreach ($archivePath in @($seedNuGetCache.expectedPackageFiles)) {
+        $archiveText = ([string]$archivePath).Replace('\', '/')
+        if ($archiveText -match '(?i)/(?<id>[^/]+)/(?<version>[^/]+)/[^/]+\.nupkg\.sha512$' -and $Matches['id'] -notmatch '^Mosaica\.') {
+            $null = $seedLibraries.Add("$($Matches['id'])/$($Matches['version'])")
+        }
+    }
     if ($seedLibraries.Count -eq 0) { throw 'The external preseed closure is empty.' }
+    $runtimePackLibraries = @($seedLibraries | Where-Object { $_ -match '(?i)^Microsoft\.(?:NETCore|AspNetCore|WindowsDesktop)\.App\.Runtime\.[^/]+/\d' })
+    if ($runtimePackLibraries.Count -eq 0) { throw 'The preseed restore evaluated no runtime pack for the requested RID.' }
+    if ($runtimePackLibraries | Where-Object { $_ -notmatch ('(?i)^Microsoft\.(?:NETCore|AspNetCore|WindowsDesktop)\.App\.Runtime\.' + [regex]::Escape($RuntimeIdentifier) + '/') }) {
+        throw "The preseed closure contains a runtime pack for a different RID than $RuntimeIdentifier."
+    }
+    $runtimePackSpecs = @($runtimePackLibraries | ForEach-Object {
+        $separator = $_.LastIndexOf('/')
+        if ($separator -le 0 -or $separator -ge ($_.Length - 1)) { throw "Invalid runtime pack identity: $_" }
+        [pscustomobject]@{ Id = $_.Substring(0, $separator); Version = $_.Substring($separator + 1) }
+    })
     $externalQueue = [Collections.Generic.Queue[object]]::new()
     foreach ($library in $seedLibraries) {
         $separator = $library.LastIndexOf('/')
@@ -316,11 +299,10 @@ $($runtimeDownloadLines -join [Environment]::NewLine)
         $runtimePackageRoot = Join-Path (Join-Path $sourceCache $runtimePack.Id.ToLowerInvariant()) $runtimePack.Version
         $runtimeArchivePath = Join-Path $runtimePackageRoot "$($runtimePack.Id.ToLowerInvariant()).$($runtimePack.Version).nupkg"
         if (-not (Test-Path -LiteralPath $runtimeArchivePath -PathType Leaf)) {
-            throw "The preseed restore omitted required runtime pack: $($runtimePack.Id) $($runtimePack.Version)"
+            throw "The preseed restore omitted evaluated runtime pack: $($runtimePack.Id) $($runtimePack.Version)"
         }
         $runtimePackArchive = Resolve-CachedArchive $runtimePack.Id "[$($runtimePack.Version)]" $sourceCache
         if ($null -eq $runtimePackArchive) { throw "The preseed runtime pack archive is missing: $($runtimePack.Id)" }
-        $externalQueue.Enqueue($runtimePack)
     }
     $cacheRoot = $sourceCache
     $externalSeen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -499,6 +481,7 @@ $($runtimeDownloadLines -join [Environment]::NewLine)
         preseedSource = $preseedSource
         preseedSourceCache = 'fresh-job-owned-source-cache'
         preseedRuntimePackCount = $runtimePackSpecs.Count
+        preseedRuntimePacks = @($runtimePackSpecs | ForEach-Object { "$($_.Id)/$($_.Version)" })
         offlineRestore = 'exact-two-feeds-no-cache'
         nativeAssetsResolved = $nativeAssetsResolved
         nativeAssetFiles = $nativeAssetFiles.Count

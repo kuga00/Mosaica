@@ -2,6 +2,15 @@ name: release-readiness
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Desktop jobs to run
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - windows
 
 jobs:
   desktop:
@@ -13,13 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            rid: win-x64
-          - os: macos-latest
-            rid: osx-arm64
-          - os: ubuntu-latest
-            rid: linux-x64
+        include: ${{ fromJSON(inputs.target == 'windows' && '[{"os":"windows-latest","rid":"win-x64"}]' || '[{"os":"windows-latest","rid":"win-x64"},{"os":"macos-latest","rid":"osx-arm64"},{"os":"ubuntu-latest","rid":"linux-x64"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -82,7 +85,7 @@ jobs:
     name: desktop-conclusions
     if: always()
     needs: desktop
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.target == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 2
     steps:
       - name: Collect and normalize all OS conclusions
@@ -103,13 +106,16 @@ jobs:
           # the aggregate fallback keeps a failed matrix from being hidden if
           # GitHub omits outputs from a failed child.
           $aggregateRaw = '${{ needs.desktop.result }}'
-          function Resolve-Raw([string] $value) {
+          $target = '${{ inputs.target }}'
+          if ([string]::IsNullOrWhiteSpace($target)) { $target = 'all' }
+          function Resolve-Raw([string] $value, [string] $os) {
+            if ($target -eq 'windows' -and $os -ne 'windows-latest') { return 'skipped' }
             if ([string]::IsNullOrWhiteSpace($value)) { return $aggregateRaw }
             return $value
           }
-          $windowsRaw = Resolve-Raw '${{ needs.desktop.outputs.windows }}'
-          $macosRaw = Resolve-Raw '${{ needs.desktop.outputs.macos }}'
-          $ubuntuRaw = Resolve-Raw '${{ needs.desktop.outputs.ubuntu }}'
+          $windowsRaw = Resolve-Raw '${{ needs.desktop.outputs.windows }}' 'windows-latest'
+          $macosRaw = Resolve-Raw '${{ needs.desktop.outputs.macos }}' 'macos-latest'
+          $ubuntuRaw = Resolve-Raw '${{ needs.desktop.outputs.ubuntu }}' 'ubuntu-latest'
           $records = @(
             [pscustomobject]@{ os = 'windows-latest'; raw = $windowsRaw; conclusion = Normalize-Conclusion $windowsRaw }
             [pscustomobject]@{ os = 'macos-latest'; raw = $macosRaw; conclusion = Normalize-Conclusion $macosRaw }

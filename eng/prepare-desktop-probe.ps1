@@ -67,6 +67,128 @@ function Test-RuntimeIdentifierCompatible([string] $requested, [string] $observe
         $expectedParts.Architecture -eq $observedParts.Architecture
 }
 
+function Get-RestoreSourceComparer() {
+    if ([Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([Runtime.InteropServices.OSPlatform]::Windows)) {
+        return [StringComparer]::OrdinalIgnoreCase
+    }
+    return [StringComparer]::Ordinal
+}
+
+function Test-RestoreSourceCredential([string] $source) {
+    if ([String]::IsNullOrWhiteSpace($source)) { return $false }
+    $candidate = $source.Trim()
+    $uri = $null
+    if ([Uri]::TryCreate($candidate, [UriKind]::Absolute, [ref]$uri)) {
+        if (-not [String]::IsNullOrEmpty($uri.UserInfo)) { return $true }
+        if (-not $uri.IsFile -and $candidate -match '(?i)^[a-z][a-z0-9+.-]*:[^/?#]*@') { return $true }
+        return $false
+    }
+    return $candidate -match '(?i)^[a-z][a-z0-9+.-]*:(?:\/\/)?[^/?#]*@'
+}
+
+function Format-RestoreSourceForDiagnostic([string] $source) {
+    if ([String]::IsNullOrWhiteSpace($source)) { return '<empty>' }
+    $candidate = $source.Trim() -replace '[\r\n\t]', ' '
+    $uri = $null
+    if ([Uri]::TryCreate($candidate, [UriKind]::Absolute, [ref]$uri)) {
+        if ($uri.IsFile -or $candidate -match '(?i)^[A-Za-z]:[\\/]') {
+            if ($candidate -match '(?i)^(?<scheme>[a-z][a-z0-9+.-]*):\/\/') {
+                $userinfo = if ([String]::IsNullOrWhiteSpace($uri.UserInfo)) { '' } else { '<redacted>@' }
+                $host = if ([String]::IsNullOrWhiteSpace($uri.Host)) { '<invalid-host>' } else { $uri.Host }
+                return "$($uri.Scheme)://$userinfo$host$($uri.AbsolutePath)"
+            }
+            return $candidate
+        }
+        return "$($uri.Scheme):<redacted>"
+    }
+    if ($candidate -match '(?i)^(?<scheme>[a-z][a-z0-9+.-]*):\/\/') {
+        # Do not echo a malformed authority: it may contain a credential or secret.
+        return "$($Matches['scheme'])://<redacted-authority>"
+    }
+    if ($candidate -match '(?i)^(?<scheme>[a-z][a-z0-9+.-]*):') {
+        if ($candidate -match '(?i)^[A-Za-z]:[\\/]') { return $candidate }
+        # Opaque absolute URI fallback: do not echo its scheme-specific part.
+        return "$($Matches['scheme']):<redacted>"
+    }
+    return $candidate
+}
+
+function Join-RestoreSourceDiagnostics($sources) {
+    return (@($sources | ForEach-Object { Format-RestoreSourceForDiagnostic ([string]$_) }) -join ' | ')
+}
+
+function Test-RestoreSourceNetwork([string] $source) {
+    if ([String]::IsNullOrWhiteSpace($source)) { return $false }
+    $candidate = $source.Trim()
+    if ($candidate -match '(?i)nuget\.org') { return $true }
+    $uri = $null
+    if ([Uri]::TryCreate($candidate, [UriKind]::Absolute, [ref]$uri)) {
+        if ($uri.IsFile -or $candidate -match '(?i)^[A-Za-z]:[\\/]') { return $false }
+        return $true
+    }
+    if ($candidate -match '(?i)^[a-z][a-z0-9+.-]*:\/\/') { return $true }
+    if ($candidate -match '(?i)^[a-z][a-z0-9+.-]*:') {
+        return $candidate -notmatch '(?i)^[A-Za-z]:[\\/]'
+    }
+    return $false
+}
+
+function Normalize-RestoreSource([string] $source) {
+    if ([String]::IsNullOrWhiteSpace($source)) { throw 'Restore source is empty.' }
+    $candidate = $source.Trim()
+    if ($candidate -match '(?i)(?:^|[\\/])\.\.(?:[\\/]|$)') {
+        throw "Restore source contains path traversal: $(Format-RestoreSourceForDiagnostic $source)"
+    }
+    if ($candidate -match '(?i)^file://') {
+        try {
+            $uri = [Uri]$candidate
+            if (-not $uri.IsFile) { throw 'The restore source file URI is not a file URI.' }
+            $candidate = $uri.LocalPath
+        }
+        catch {
+            if ($candidate -match '(?i)^file:///[A-Za-z]:[\\/]') {
+                $candidate = $candidate.Substring(8)
+            }
+            elseif ($candidate -match '(?i)^file://') {
+                $candidate = $candidate.Substring(7).TrimStart('/')
+            }
+            else {
+                throw "Invalid restore source URI: $(Format-RestoreSourceForDiagnostic $source)"
+            }
+        }
+    }
+    if ($candidate -match '(?i)(?:^|[\\/])\.\.(?:[\\/]|$)') {
+        throw "Restore source contains path traversal: $(Format-RestoreSourceForDiagnostic $source)"
+    }
+    if ($candidate -match '(?i)^/[A-Za-z]:[\\/]') { $candidate = $candidate.Substring(1) }
+    return (Normalize-Path $candidate)
+}
+
+function Get-RestoreSourceValues($sourceObject) {
+    $values = [Collections.Generic.List[string]]::new()
+    if ($null -eq $sourceObject) { return @() }
+    if ($sourceObject -is [Collections.IEnumerable] -and
+        -not ($sourceObject -is [string]) -and
+        -not ($sourceObject -is [Collections.IDictionary])) {
+        foreach ($item in @($sourceObject)) {
+            $text = [string]$item
+            if (-not [String]::IsNullOrWhiteSpace($text)) { $values.Add($text) }
+        }
+        return @($values)
+    }
+    foreach ($property in @($sourceObject.PSObject.Properties)) {
+        $name = [string]$property.Name
+        $value = [string]$property.Value
+        if ($name -match '^\d+$' -and -not [String]::IsNullOrWhiteSpace($value)) {
+            $values.Add($value)
+        }
+        elseif (-not [String]::IsNullOrWhiteSpace($name)) {
+            $values.Add($name)
+        }
+    }
+    return @($values)
+}
+
 function Invoke-DotNet([string[]] $arguments) {
     $output = @(& $dotnetCommand @arguments 2>&1)
     if ($LASTEXITCODE -ne 0) {
@@ -364,6 +486,7 @@ try {
     $libraries = @($assets.libraries.PSObject.Properties.Name)
     $mosaicaLibraries = @($libraries | Where-Object { $_ -like 'Mosaica.*/*' })
     if ($mosaicaLibraries.Count -ne 14) { throw "The package restore graph contains $($mosaicaLibraries.Count) Mosaica libraries, expected 14." }
+    $restoreSourceComparer = Get-RestoreSourceComparer
     foreach ($library in $mosaicaLibraries) {
         if ($library -notmatch '/0\.1\.0-preview\.1$') { throw "Mosaica package version drift: $library" }
         $parts = $library.Split('/')
@@ -374,16 +497,35 @@ try {
         $cachedArchive = Join-Path $cacheDirectory "$($id.ToLowerInvariant()).$($parts[1]).nupkg"
         if (-not (Test-Path -LiteralPath $metadataPath -PathType Leaf) -or -not (Test-Path -LiteralPath $cachedArchive -PathType Leaf)) { throw "Isolated cache is missing $library." }
         $metadata = Get-Content -Raw -LiteralPath $metadataPath | ConvertFrom-Json
-        if ((Normalize-Path ([string]$metadata.source)) -ne (Normalize-Path $localFeed)) { throw "Restore source drift for $library." }
+        $metadataSource = [string]$metadata.source
+        if (Test-RestoreSourceCredential $metadataSource -or Test-RestoreSourceNetwork $metadataSource) { throw "Restore source drift for $library." }
+        if (-not $restoreSourceComparer.Equals((Normalize-RestoreSource $metadataSource), (Normalize-RestoreSource $localFeed))) { throw "Restore source drift for $library." }
         $generatedHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
         $restoredHash = (Get-FileHash -LiteralPath $cachedArchive -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($generatedHash -ne $restoredHash) { throw "Archive hash drift for $library." }
     }
-    $restoreSources = @($assets.project.restore.sources.PSObject.Properties.Name)
-    if ($restoreSources.Count -ne 2 -or -not ($restoreSources | Where-Object { (Normalize-Path $_) -eq (Normalize-Path $localFeed) }) -or -not ($restoreSources | Where-Object { (Normalize-Path $_) -eq (Normalize-Path $externalFeed) })) {
-        throw 'The isolated restore did not use the exact two generated sources.'
+    $restoreSources = @(Get-RestoreSourceValues $assets.project.restore.sources)
+    $credentialSources = @($restoreSources | Where-Object { Test-RestoreSourceCredential $_ })
+    if ($credentialSources.Count -gt 0) {
+        throw "The desktop probe restore source contains credentials. actual=$(Join-RestoreSourceDiagnostics $restoreSources)"
     }
-    if ($restoreSources | Where-Object { $_ -match '(?i)https?://|nuget\.org' }) { throw 'The desktop probe restore used a network source.' }
+    $unexpectedNetworkSources = @($restoreSources | Where-Object { Test-RestoreSourceNetwork $_ })
+    if ($unexpectedNetworkSources.Count -gt 0) {
+        throw "The desktop probe restore used a network source. actual=$(Join-RestoreSourceDiagnostics $restoreSources)"
+    }
+    $normalizedRestoreSources = @($restoreSources | ForEach-Object { Normalize-RestoreSource $_ })
+    $expectedRestoreSources = @((Normalize-RestoreSource $localFeed), (Normalize-RestoreSource $externalFeed))
+    $normalizedSourceSet = [Collections.Generic.HashSet[string]]::new($restoreSourceComparer)
+    foreach ($normalizedSource in $normalizedRestoreSources) { $null = $normalizedSourceSet.Add($normalizedSource) }
+    $expectedSourceSet = [Collections.Generic.HashSet[string]]::new($restoreSourceComparer)
+    foreach ($expectedSource in $expectedRestoreSources) { $null = $expectedSourceSet.Add($expectedSource) }
+    $missingSources = @($expectedRestoreSources | Where-Object { -not $normalizedSourceSet.Contains($_) })
+    $extraSources = @($normalizedRestoreSources | Where-Object { -not $expectedSourceSet.Contains($_) })
+    $duplicateSources = $normalizedSourceSet.Count -ne $normalizedRestoreSources.Count
+    if ($normalizedRestoreSources.Count -ne 2 -or $duplicateSources -or $missingSources.Count -gt 0 -or $extraSources.Count -gt 0) {
+        throw "The isolated restore did not use the exact two generated sources. actual=$(Join-RestoreSourceDiagnostics $restoreSources) normalized=$($normalizedRestoreSources -join ' | ') expected=$($expectedRestoreSources -join ' | ')"
+    }
+    $restoreSourcesObserved = $normalizedRestoreSources
 
     $publish = Join-Path $consumer 'publish'
     Invoke-DotNet @('publish', $consumerProject, '--configuration', 'Release', '--runtime', $RuntimeIdentifier, '--self-contained', 'false', '--no-restore', '-p:IsPublishable=true', '--output', $publish, '--nologo') | Out-Null
@@ -483,6 +625,7 @@ try {
         preseedRuntimePackCount = $runtimePackSpecs.Count
         preseedRuntimePacks = @($runtimePackSpecs | ForEach-Object { "$($_.Id)/$($_.Version)" })
         offlineRestore = 'exact-two-feeds-no-cache'
+        restoreSourcesObserved = $restoreSourcesObserved
         nativeAssetsResolved = $nativeAssetsResolved
         nativeAssetFiles = $nativeAssetFiles.Count
         overlayPresentationSamples = $overlaySamples.Count

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Runtime.InteropServices;
 
 namespace Mosaica.Control.Tests;
 
@@ -32,9 +33,28 @@ public sealed class DesktopProbeContractTests
         var workflow = Read(".github/workflows/release-readiness.yml");
         ValidateMatrixPairs(workflow);
 
-        Assert.Throws<InvalidDataException>(() => ValidateMatrixPairs(workflow.Replace("rid: osx-arm64", "rid: osx-x64", StringComparison.Ordinal)));
-        Assert.Throws<InvalidDataException>(() => ValidateMatrixPairs(workflow.Replace("rid: linux-x64", "rid: win-x64", StringComparison.Ordinal)));
-        Assert.Throws<InvalidDataException>(() => ValidateMatrixPairs(workflow.Replace("- os: ubuntu-latest", "- os: windows-latest", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidateMatrixPairs(workflow.Replace("\"rid\":\"osx-arm64\"", "\"rid\":\"osx-x64\"", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidateMatrixPairs(workflow.Replace("\"rid\":\"linux-x64\"", "\"rid\":\"win-x64\"", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidateMatrixPairs(workflow.Replace("\"os\":\"ubuntu-latest\"", "\"os\":\"windows-latest\"", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void A4_WorkflowDispatchTargetSelectsExactMatrixAndPreservesNotRunRecords()
+    {
+        var workflow = Read(".github/workflows/release-readiness.yml");
+        ValidateDispatchSelection(workflow, "all");
+        ValidateDispatchSelection(workflow, "windows");
+
+        const string allMatrix = "[{\"os\":\"windows-latest\",\"rid\":\"win-x64\"},{\"os\":\"macos-latest\",\"rid\":\"osx-arm64\"},{\"os\":\"ubuntu-latest\",\"rid\":\"linux-x64\"}]";
+        Assert.Throws<InvalidDataException>(() => ValidateDispatchSelection(
+            workflow.Replace("inputs.target == 'windows' && '[{\"os\":\"windows-latest\",\"rid\":\"win-x64\"}]'", $"inputs.target == 'windows' && '{allMatrix}'", StringComparison.Ordinal),
+            "windows"));
+        Assert.Throws<InvalidDataException>(() => ValidateDispatchSelection(
+            workflow.Replace("if ($target -eq 'windows' -and $os -ne 'windows-latest') { return 'skipped' }", "if ($false) { return 'skipped' }", StringComparison.Ordinal),
+            "windows"));
+        Assert.Throws<InvalidDataException>(() => ValidateDispatchSelection(
+            workflow.Replace("runs-on: ${{ inputs.target == 'windows' && 'windows-latest' || 'ubuntu-latest' }}", "runs-on: ubuntu-latest", StringComparison.Ordinal),
+            "windows"));
     }
 
     [Fact]
@@ -76,6 +96,100 @@ public sealed class DesktopProbeContractTests
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("cacheRoot = $sourceCache", "cacheRoot = Get-CacheRoot", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("nuget.org-preseed", "mosaica-only", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("expectedPackageFiles", "seedPackageFilesOmitted", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("Get-RestoreSourceValues", "Get-RestoreSourceValuesMissing", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("$expectedRestoreSources", "$expectedRestoreSourcesMissing", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("if ($unexpectedNetworkSources.Count -gt 0)", "if ($false)", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("Get-RestoreSourceComparer", "Get-RestoreSourceComparerMissing", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("Test-RestoreSourceNetwork", "Test-RestoreSourceNetworkMissing", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("if (-not [String]::IsNullOrEmpty($uri.UserInfo)) { return $true }", "if ($false) { return $true }", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void A4_RestoreSourceFixtureNormalizesWindowsFormsAndRejectsUnsafeSources()
+    {
+        const string local = @"C:\agent\_work\mosaica-local";
+        const string external = @"C:\agent\_work\external-seed";
+
+        ValidateRestoreSourcesFixture(
+            ["c:/agent/_work/mosaica-local/", "file:///C:/agent/_work/external-seed/"],
+            local,
+            external,
+            windowsPathComparison: true);
+
+        Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [local, external, @"C:\agent\_work\third-feed"],
+            local,
+            external));
+        Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [local, external, "https://api.nuget.org/v3/index.json"],
+            local,
+            external));
+        Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [local, external, "file:///C:/agent/_work/external-seed/"],
+            local,
+            external));
+        Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [@"C:\agent\_work\mosaica-local\..\mosaica-local", external],
+            local,
+            external));
+        Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [local, external, "https://user:secret@example.invalid/feed"],
+            local,
+            external));
+
+        var sftpCredential = Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [local, external, "sftp://user:secret@example.invalid/feed"],
+            local,
+            external));
+        Assert.DoesNotContain("secret", sftpCredential.Message, StringComparison.Ordinal);
+
+        var malformedCredential = Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [local, external, "sftp://user:secret@["],
+            local,
+            external));
+        Assert.DoesNotContain("secret", malformedCredential.Message, StringComparison.Ordinal);
+
+        var opaqueCredential = Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [local, external, "sftp:user:secret@example.invalid/feed"],
+            local,
+            external));
+        Assert.DoesNotContain("secret", opaqueCredential.Message, StringComparison.Ordinal);
+
+        var opaqueCredentialless = Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [local, external, "sftp:opaque@example.invalid/feed"],
+            local,
+            external));
+        Assert.DoesNotContain("opaque@example.invalid", opaqueCredentialless.Message, StringComparison.Ordinal);
+
+        Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            [local, external, "sftp://example.invalid/feed"],
+            local,
+            external));
+    }
+
+    [Fact]
+    public void A4_RestoreSourceFixtureUsesOsAwareCaseComparers()
+    {
+        const string local = "/tmp/mosaica-local";
+        const string external = "/tmp/external-seed";
+        var caseVariant = new[] { "/tmp/Mosaica-Local", external };
+
+        ValidateRestoreSourcesFixture(caseVariant, local, external, windowsPathComparison: true);
+        Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(
+            caseVariant,
+            local,
+            external,
+            windowsPathComparison: false));
+
+        var hostUsesWindowsComparison = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        if (hostUsesWindowsComparison)
+        {
+            ValidateRestoreSourcesFixture(caseVariant, local, external);
+        }
+        else
+        {
+            Assert.Throws<InvalidDataException>(() => ValidateRestoreSourcesFixture(caseVariant, local, external));
+        }
     }
 
     [Fact]
@@ -251,15 +365,13 @@ public sealed class DesktopProbeContractTests
             throw new InvalidDataException("macOS must use the arm64 matrix RID");
         if (Regex.IsMatch(value, "(?i)(nuget\\s+push|upload-artifact|git\\s+(?:commit|push|tag)|secret|credential)"))
             throw new InvalidDataException("workflow has an external publication boundary");
+        ValidateDispatchSelection(value, "all");
     }
 
     private static void ValidateMatrixPairs(string value)
     {
-        var matches = Regex.Matches(
-            value,
-            @"-\s+os:\s*(?<os>[^\r\n]+)\r?\n\s+rid:\s*(?<rid>[^\r\n]+)",
-            RegexOptions.CultureInvariant);
-        if (matches.Count != 3) throw new InvalidDataException("desktop matrix must contain exactly three OS/RID pairs");
+        var allPairs = ParseDispatchMatrix(value, "all");
+        if (allPairs.Count != 3) throw new InvalidDataException("desktop matrix must contain exactly three OS/RID pairs");
         var expected = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["windows-latest"] = "win-x64",
@@ -267,14 +379,110 @@ public sealed class DesktopProbeContractTests
             ["ubuntu-latest"] = "linux-x64",
         };
         var actual = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (Match match in matches)
+        foreach (var pair in allPairs)
         {
-            var os = match.Groups["os"].Value.Trim();
-            var rid = match.Groups["rid"].Value.Trim();
-            if (!actual.TryAdd(os, rid)) throw new InvalidDataException("desktop matrix contains a duplicate OS");
+            if (!actual.TryAdd(pair.Os, pair.Rid)) throw new InvalidDataException("desktop matrix contains a duplicate OS");
         }
         if (actual.Count != expected.Count || expected.Any(pair => !actual.TryGetValue(pair.Key, out var rid) || !string.Equals(rid, pair.Value, StringComparison.Ordinal)))
             throw new InvalidDataException("desktop matrix OS/RID pairs do not match the canonical host mapping");
+    }
+
+    private static void ValidateDispatchSelection(string value, string target)
+    {
+        const string expressionPrefix = "$" + "{{";
+        const string expressionSuffix = "}}";
+        if (target is not ("all" or "windows"))
+            throw new InvalidDataException("unsupported workflow dispatch target fixture");
+        Require(value, "workflow_dispatch:");
+        Require(value, "target:");
+        Require(value, "default: all");
+        Require(value, "type: choice");
+        Require(value, "- all");
+        Require(value, "- windows");
+        Require(value, "runs-on: " + expressionPrefix + " matrix.os " + expressionSuffix);
+        Require(value, "runs-on: " + expressionPrefix + " inputs.target == 'windows' && 'windows-latest' || 'ubuntu-latest' " + expressionSuffix);
+        if (Regex.IsMatch(value, @"(?m)^\s*runs-on:\s*ubuntu-latest\s*$"))
+            throw new InvalidDataException("Windows-only dispatch still starts an unconditional Ubuntu runner");
+
+        var windowsPairs = ParseDispatchMatrix(value, "windows");
+        var allPairs = ParseDispatchMatrix(value, "all");
+        ValidateExactDispatchPairs(windowsPairs, [("windows-latest", "win-x64")], "Windows-only");
+        ValidateExactDispatchPairs(
+            allPairs,
+            [("windows-latest", "win-x64"), ("macos-latest", "osx-arm64"), ("ubuntu-latest", "linux-x64")],
+            "all");
+
+        Require(value, "$target = '" + expressionPrefix + " inputs.target " + expressionSuffix + "'");
+        Require(value, "if ([string]::IsNullOrWhiteSpace($target)) { $target = 'all' }");
+        Require(value, "function Resolve-Raw([string] $value, [string] $os)");
+        Require(value, "if ($target -eq 'windows' -and $os -ne 'windows-latest') { return 'skipped' }");
+        Require(value, "$windowsRaw = Resolve-Raw '" + expressionPrefix + " needs.desktop.outputs.windows " + expressionSuffix + "' 'windows-latest'");
+        Require(value, "$macosRaw = Resolve-Raw '" + expressionPrefix + " needs.desktop.outputs.macos " + expressionSuffix + "' 'macos-latest'");
+        Require(value, "$ubuntuRaw = Resolve-Raw '" + expressionPrefix + " needs.desktop.outputs.ubuntu " + expressionSuffix + "' 'ubuntu-latest'");
+        var targetIndex = value.IndexOf("if ($target -eq 'windows' -and $os -ne 'windows-latest')", StringComparison.Ordinal);
+        var emptyIndex = value.IndexOf("if ([string]::IsNullOrWhiteSpace($value)) { return $aggregateRaw }", StringComparison.Ordinal);
+        if (targetIndex < 0 || emptyIndex < 0 || targetIndex > emptyIndex)
+            throw new InvalidDataException("Windows-only not-run normalization occurs after aggregate fallback");
+
+        var raw = target == "windows"
+            ? new Dictionary<string, string>(StringComparer.Ordinal) { ["windows-latest"] = "success" }
+            : new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["windows-latest"] = "success",
+                ["macos-latest"] = "success",
+                ["ubuntu-latest"] = "success",
+            };
+        var records = NormalizeSyntheticConclusions(raw);
+        if (target == "windows")
+        {
+            if (records["windows-latest"] != "success"
+                || records["macos-latest"] != "not-run"
+                || records["ubuntu-latest"] != "not-run")
+                throw new InvalidDataException("Windows-only collector fixture did not preserve unselected OSes as not-run");
+        }
+        else if (records.Values.Any(item => item != "success"))
+        {
+            throw new InvalidDataException("all collector fixture did not preserve three success records");
+        }
+    }
+
+    private static List<(string Os, string Rid)> ParseDispatchMatrix(string value, string target)
+    {
+        var match = Regex.Match(
+            value,
+            @"include:\s*\$\{\{\s*fromJSON\(inputs\.target\s*==\s*'windows'\s*&&\s*'(?<windows>\[[^']*\])'\s*\|\|\s*'(?<all>\[[^']*\])'\)\s*\}\}",
+            RegexOptions.CultureInvariant);
+        if (!match.Success) throw new InvalidDataException("workflow dispatch matrix expression is missing");
+        var json = target == "windows" ? match.Groups["windows"].Value : match.Groups["all"].Value;
+        using var document = JsonDocument.Parse(json);
+        if (document.RootElement.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("workflow dispatch matrix is not an array");
+        var pairs = new List<(string Os, string Rid)>();
+        foreach (var item in document.RootElement.EnumerateArray())
+        {
+            if (!item.TryGetProperty("os", out var osElement)
+                || !item.TryGetProperty("rid", out var ridElement)
+                || osElement.ValueKind != JsonValueKind.String
+                || ridElement.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("workflow dispatch matrix pair is malformed");
+            pairs.Add((osElement.GetString()!, ridElement.GetString()!));
+        }
+        return pairs;
+    }
+
+    private static void ValidateExactDispatchPairs(
+        IReadOnlyList<(string Os, string Rid)> actual,
+        IReadOnlyList<(string Os, string Rid)> expected,
+        string label)
+    {
+        if (actual.Count != expected.Count)
+            throw new InvalidDataException($"{label} dispatch matrix has an unexpected pair count");
+        for (var index = 0; index < expected.Count; index++)
+        {
+            if (!string.Equals(actual[index].Os, expected[index].Os, StringComparison.Ordinal)
+                || !string.Equals(actual[index].Rid, expected[index].Rid, StringComparison.Ordinal))
+                throw new InvalidDataException($"{label} dispatch matrix is not the canonical OS/RID set");
+        }
     }
 
     private static void ValidatePrepareIsolation(string value)
@@ -306,6 +514,42 @@ public sealed class DesktopProbeContractTests
         Require(value, "preseedRuntimePackCount");
         Require(value, "preseedRuntimePacks");
         Require(value, "offlineRestore = 'exact-two-feeds-no-cache'");
+        Require(value, "Normalize-RestoreSource");
+        Require(value, "Get-RestoreSourceValues");
+        Require(value, "Get-RestoreSourceComparer");
+        Require(value, "Test-RestoreSourceCredential");
+        Require(value, "Test-RestoreSourceNetwork");
+        Require(value, "Format-RestoreSourceForDiagnostic");
+        Require(value, "Join-RestoreSourceDiagnostics");
+        Require(value, "Runtime.InteropServices.RuntimeInformation");
+        Require(value, "Runtime.InteropServices.OSPlatform");
+        Require(value, "StringComparer]::OrdinalIgnoreCase");
+        Require(value, "StringComparer]::Ordinal");
+        Require(value, "UriKind]::Absolute");
+        Require(value, "if (-not [String]::IsNullOrEmpty($uri.UserInfo)) { return $true }");
+        Require(value, "if (-not $uri.IsFile -and $candidate -match");
+        Require(value, "if ($uri.IsFile -or $candidate -match");
+        Require(value, "return \"$($uri.Scheme):<redacted>\"");
+        Require(value, "<redacted-authority>");
+        Require(value, "$normalizedRestoreSources");
+        Require(value, "$expectedRestoreSources");
+        Require(value, "$credentialSources");
+        Require(value, "$unexpectedNetworkSources");
+        Require(value, "$missingSources");
+        Require(value, "$extraSources");
+        Require(value, "$restoreSourcesObserved");
+        Require(value, "actual=$(Join-RestoreSourceDiagnostics $restoreSources)");
+        Require(value, "normalized=$($normalizedRestoreSources -join ' | ')");
+        Require(value, "expected=$($expectedRestoreSources -join ' | ')");
+        Require(value, "if ($unexpectedNetworkSources.Count -gt 0)");
+        Require(value, "if ($normalizedRestoreSources.Count -ne 2");
+        if (value.Contains("Get-RestoreSourceValuesMissing", StringComparison.Ordinal)
+            || value.Contains("$expectedRestoreSourcesMissing", StringComparison.Ordinal)
+            || value.Contains("Get-RestoreSourceComparerMissing", StringComparison.Ordinal)
+            || value.Contains("Test-RestoreSourceNetworkMissing", StringComparison.Ordinal))
+        {
+            throw new InvalidDataException("restore source identity helper was mutated");
+        }
         Require(value, "fresh-job-owned-source-cache");
         Require(value, "evaluated runtime pack");
         Require(value, "cacheRoot = $sourceCache");
@@ -337,6 +581,121 @@ public sealed class DesktopProbeContractTests
             throw new InvalidDataException("runtime pack versions were inferred or manually enumerated");
         if (value.Contains("$cacheRoot = Get-CacheRoot", StringComparison.Ordinal))
             throw new InvalidDataException("package-only phase fell back to the user cache");
+    }
+
+    private static void ValidateRestoreSourcesFixture(
+        IReadOnlyCollection<string> actual,
+        string local,
+        string external,
+        bool? windowsPathComparison = null)
+    {
+        var expected = new[]
+        {
+            NormalizeRestoreSourceFixture(local),
+            NormalizeRestoreSourceFixture(external),
+        };
+        if (actual.Any(IsRestoreSourceCredential))
+        {
+            throw new InvalidDataException(
+                "restore source credentials must be rejected. actual="
+                + string.Join(" | ", actual.Select(FormatRestoreSourceFixtureForDiagnostic)));
+        }
+        if (actual.Any(IsRestoreNetworkSource))
+        {
+            throw new InvalidDataException(
+                "restore network sources must be rejected. actual="
+                + string.Join(" | ", actual.Select(FormatRestoreSourceFixtureForDiagnostic)));
+        }
+
+        var normalized = actual.Select(NormalizeRestoreSourceFixture).ToArray();
+        var useWindowsComparison = windowsPathComparison
+            ?? RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        var comparer = useWindowsComparison
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var normalizedSet = new HashSet<string>(normalized, comparer);
+        var expectedSet = new HashSet<string>(expected, comparer);
+        if (normalized.Length != 2
+            || normalizedSet.Count != normalized.Length
+            || expected.Any(value => !normalizedSet.Contains(value))
+            || normalized.Any(value => !expectedSet.Contains(value)))
+        {
+            throw new InvalidDataException("restore sources do not equal the exact local and external feeds");
+        }
+    }
+
+    private static bool IsRestoreSourceCredential(string source)
+    {
+        if (string.IsNullOrWhiteSpace(source)) return false;
+        var candidate = source.Trim();
+        if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri))
+        {
+            if (!string.IsNullOrEmpty(uri.UserInfo)) return true;
+            return !uri.IsFile && Regex.IsMatch(candidate, @"(?i)^[a-z][a-z0-9+.-]*:[^/?#]*@");
+        }
+        return Regex.IsMatch(candidate, @"(?i)^[a-z][a-z0-9+.-]*:(?:\/\/)?[^/?#]*@");
+    }
+
+    private static bool IsRestoreNetworkSource(string source)
+    {
+        if (string.IsNullOrWhiteSpace(source)) return false;
+        var candidate = source.Trim();
+        if (Regex.IsMatch(candidate, @"(?i)nuget\.org")) return true;
+        if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri))
+            return !uri.IsFile && !Regex.IsMatch(candidate, @"(?i)^[A-Za-z]:[\\/]");
+        if (Regex.IsMatch(candidate, @"(?i)^[a-z][a-z0-9+.-]*:\/\/")) return true;
+        if (Regex.IsMatch(candidate, @"(?i)^[a-z][a-z0-9+.-]*:"))
+            return !Regex.IsMatch(candidate, @"(?i)^[A-Za-z]:[\\/]");
+        return false;
+    }
+
+    private static string FormatRestoreSourceFixtureForDiagnostic(string source)
+    {
+        if (string.IsNullOrWhiteSpace(source)) return "<empty>";
+        var candidate = Regex.Replace(source.Trim(), @"[\r\n\t]", " ");
+        if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri))
+        {
+            if (uri.IsFile || Regex.IsMatch(candidate, @"(?i)^[A-Za-z]:[\\/]" ))
+            {
+                if (Regex.IsMatch(candidate, @"(?i)^[a-z][a-z0-9+.-]*:\/\/"))
+                {
+                    var userInfo = string.IsNullOrWhiteSpace(uri.UserInfo) ? "" : "<redacted>@";
+                    var host = string.IsNullOrWhiteSpace(uri.Host) ? "<invalid-host>" : uri.Host;
+                    return $"{uri.Scheme}://{userInfo}{host}{uri.AbsolutePath}";
+                }
+                return candidate;
+            }
+            return $"{uri.Scheme}:<redacted>";
+        }
+        var schemeMatch = Regex.Match(candidate, @"(?i)^(?<scheme>[a-z][a-z0-9+.-]*):\/\/");
+        if (schemeMatch.Success)
+            return $"{schemeMatch.Groups["scheme"].Value}://<redacted-authority>";
+        schemeMatch = Regex.Match(candidate, @"(?i)^(?<scheme>[a-z][a-z0-9+.-]*):");
+        if (schemeMatch.Success && !Regex.IsMatch(candidate, @"(?i)^[A-Za-z]:[\\/]" ))
+            return $"{schemeMatch.Groups["scheme"].Value}:<redacted>";
+        return candidate;
+    }
+
+    private static string NormalizeRestoreSourceFixture(string source)
+    {
+        if (string.IsNullOrWhiteSpace(source)) throw new InvalidDataException("restore source is empty");
+        var candidate = source.Trim();
+        if (IsRestoreSourceCredential(candidate) || IsRestoreNetworkSource(candidate))
+            throw new InvalidDataException("restore source is not a local feed");
+        if (Regex.IsMatch(candidate, @"(?i)(?:^|[\\/])\.\.(?:[\\/]|$)"))
+            throw new InvalidDataException("restore source contains path traversal");
+        if (candidate.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri) || !uri.IsFile)
+                throw new InvalidDataException("restore file URI is invalid");
+            candidate = uri.LocalPath;
+        }
+        if (Regex.IsMatch(candidate, @"(?i)(?:^|[\\/])\.\.(?:[\\/]|$)"))
+            throw new InvalidDataException("restore source contains path traversal");
+        if (Regex.IsMatch(candidate, @"(?i)^/[A-Za-z]:[\\/]")) candidate = candidate[1..];
+        candidate = candidate.Replace('\\', '/').TrimEnd('/');
+        if (candidate.Length == 0) throw new InvalidDataException("restore source is empty");
+        return candidate;
     }
 
     private static void ValidatePackageOnlyProject(string project, string sources)

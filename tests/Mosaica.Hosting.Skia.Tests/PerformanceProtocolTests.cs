@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
 using Mosaica.Core.Sources;
@@ -20,19 +23,104 @@ namespace Mosaica.Hosting.Skia.Tests;
 /// </summary>
 public sealed class PerformanceProtocolTests(ITestOutputHelper output)
 {
-    private const int IterationsPerBatch = 300;
-    private const int BatchesPerSide = 40;
+    private const int DefaultIterationsPerBatch = 300;
+    private const int DefaultBatchesPerSide = 40;
+    private const int MaxIterationsPerBatch = 1_200;
+    private const int MaxBatchesPerSide = 40;
+    // The cap is the historical two-run ABAB/BABA measurement size.  An
+    // explicit setting can therefore shorten the run, but can never make a
+    // configuration mistake run longer than the established 48,000 frames.
+    private const long MaxMeasuredFramesAcrossRuns = 48_000;
+    private const int WarmupIterations = 100;
+    private const string IterationsEnvironmentVariable = "MOSAICA_PERF_ITERATIONS_PER_BATCH";
+    private const string BatchesEnvironmentVariable = "MOSAICA_PERF_BATCHES_PER_SIDE";
+    private static readonly IReadOnlyList<bool> AbabOrder = [true, false];
+    private static readonly IReadOnlyList<bool> BabaOrder = [false, true];
 
     [Fact(Skip = "Manual performance protocol; run explicitly when a fresh measurement is requested.")]
     public async Task ReleaseCommonCoreProtocol_ABABThenBABA_TwoIndependentRuns()
     {
+        var options = ManualProtocolOptions.FromEnvironment();
         using var affinity = ProcessorAffinityScope.TryPinSingleCpu();
-        var run1 = await RunAsync(new[] { true, false });
-        var run2 = await RunAsync(new[] { false, true });
+        var runs = CreateMeasurementRuns();
+        var summaries = new List<(MeasurementRunSpec Run, SampleSummary[] Summary)>();
+        foreach (var run in runs)
+            summaries.Add((run, await RunAsync(run, options)));
 
-        WriteEnvironment();
-        Write("run1 ABAB", run1[0], run1[1]);
-        Write("run2 BABA", run2[0], run2[1]);
+        WriteEnvironment(options);
+        foreach (var (run, summary) in summaries)
+            Write(run.Name, summary[0], summary[1], options);
+    }
+
+    [Fact]
+    public void A2_ManualBenchmarkIsOptInAndSkippedByDefault()
+    {
+        var method = typeof(PerformanceProtocolTests).GetMethod(
+            nameof(ReleaseCommonCoreProtocol_ABABThenBABA_TwoIndependentRuns),
+            BindingFlags.Instance | BindingFlags.Public);
+        var fact = method?.GetCustomAttribute<FactAttribute>();
+        Assert.NotNull(fact);
+        Assert.False(string.IsNullOrWhiteSpace(fact!.Skip));
+    }
+
+    [Fact]
+    public void A3_ManualConfigurationUsesStableDefaults()
+    {
+        var options = ManualProtocolOptions.Parse(null, null);
+
+        Assert.Equal(DefaultIterationsPerBatch, options.IterationsPerBatch);
+        Assert.Equal(DefaultBatchesPerSide, options.BatchesPerSide);
+        Assert.Equal(4L * DefaultIterationsPerBatch * DefaultBatchesPerSide, options.TotalMeasuredFramesAcrossRuns);
+        Assert.Equal("default", options.Source);
+    }
+
+    [Fact]
+    public void A3_ManualConfigurationSupportsPartialEnvironmentOverrides()
+    {
+        var iterationsOnly = ManualProtocolOptions.Parse("1", null);
+        Assert.Equal(1, iterationsOnly.IterationsPerBatch);
+        Assert.Equal(DefaultBatchesPerSide, iterationsOnly.BatchesPerSide);
+        Assert.Equal(4L * 1 * DefaultBatchesPerSide, iterationsOnly.TotalMeasuredFramesAcrossRuns);
+        Assert.Equal("environment", iterationsOnly.Source);
+
+        var batchesOnly = ManualProtocolOptions.Parse(null, "1");
+        Assert.Equal(DefaultIterationsPerBatch, batchesOnly.IterationsPerBatch);
+        Assert.Equal(1, batchesOnly.BatchesPerSide);
+        Assert.Equal(4L * DefaultIterationsPerBatch, batchesOnly.TotalMeasuredFramesAcrossRuns);
+        Assert.Equal("environment", batchesOnly.Source);
+    }
+
+    [Theory]
+    [InlineData("1", "1", 1, 1)]
+    [InlineData("300", "40", 300, 40)]
+    [InlineData("1200", "10", 1200, 10)]
+    public void A3_ManualConfigurationAcceptsValidExplicitValues(
+        string iterations,
+        string batches,
+        int expectedIterations,
+        int expectedBatches)
+    {
+        var options = ManualProtocolOptions.Parse(iterations, batches);
+
+        Assert.Equal(expectedIterations, options.IterationsPerBatch);
+        Assert.Equal(expectedBatches, options.BatchesPerSide);
+        Assert.Equal(4L * expectedIterations * expectedBatches, options.TotalMeasuredFramesAcrossRuns);
+        Assert.Equal("environment", options.Source);
+    }
+
+    [Theory]
+    [InlineData("0", "40")]
+    [InlineData("-1", "40")]
+    [InlineData("1201", "10")]
+    [InlineData("300", "0")]
+    [InlineData("300", "-1")]
+    [InlineData("300", "41")]
+    [InlineData("1200", "40")]
+    [InlineData("not-a-number", "40")]
+    [InlineData("300", " ")]
+    public void A3_ManualConfigurationRejectsInvalidValues(string iterations, string batches)
+    {
+        Assert.ThrowsAny<ArgumentException>(() => ManualProtocolOptions.Parse(iterations, batches));
     }
 
     [Fact]
@@ -49,6 +137,10 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
 
         Assert.NotNull(frame);
         Assert.True(frame!.HasResolvedLabelPlanForTesting);
+        var prepared = AssertPreparedTextAndIconFixture(session);
+        Assert.Equal("benchmark", prepared.ResolvedText);
+        Assert.Equal(PreparedIconValue.ValueKind.Resolved, prepared.IconKind);
+        Assert.Equal("marker", prepared.IconImage);
         using var surface = SkiaRenderSurface.CreateOwned(session.Viewport.Metrics);
         var stages = new List<string>();
         var previous = MapFrame.RenderStageObserverForTesting;
@@ -67,7 +159,245 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         Assert.Contains("DrawLabels", stages);
     }
 
-    private async Task<SampleSummary[]> RunAsync(IReadOnlyList<bool> order)
+    [Fact]
+    public async Task A7_ManualIterationConfigurationDoesNotChangeFrameSemantics()
+    {
+        var lower = await CaptureSemanticSnapshotAsync(ManualProtocolOptions.Parse("1", "1"));
+        var representative = await CaptureSemanticSnapshotAsync(ManualProtocolOptions.Parse("2", "2"));
+
+        Assert.Equal(lower.Prepared, representative.Prepared);
+        Assert.True(lower.Stages.SequenceEqual(representative.Stages));
+    }
+
+    [Fact]
+    public async Task A4_ShortProbeObservesAbabBabaAndSymmetricFrameContract()
+    {
+        var options = ManualProtocolOptions.Parse("1", "1");
+        var runs = CreateMeasurementRuns();
+        Assert.Equal(2, runs.Count);
+        Assert.NotEqual(runs[0].NewFirst, runs[1].NewFirst);
+
+        PreparedSemanticSnapshot? firstFixture = null;
+        foreach (var run in runs)
+        {
+            await using var session = CreateSession();
+            session.Start();
+            MapFrame? warm = null;
+            for (var attempt = 0; attempt < 400 && warm is null; attempt++)
+            {
+                warm = session.TryAcquireFrame();
+                if (warm is null) await Task.Delay(5);
+            }
+
+            Assert.NotNull(warm);
+            warm!.Dispose();
+            var fixture = AssertPreparedTextAndIconFixture(session);
+            if (firstFixture is null) firstFixture = fixture;
+            else Assert.Equal(firstFixture.Value, fixture);
+
+            using (var identityFrame = session.TryAcquireFrame())
+            {
+                Assert.NotNull(identityFrame);
+                AssertPreparedTileIdentityMatchesCurrentHandle(session, identityFrame!);
+            }
+
+            using var surface = SkiaRenderSurface.CreateOwned(session.Viewport.Metrics);
+            var paths = new List<bool>();
+            var surfaces = new List<SkiaRenderSurface>();
+            var pixelSnapshots = new List<FramePixelObservation>();
+            var stageTraces = new List<List<string>>();
+            List<string>? currentTrace = null;
+            var previousObserver = MapFrame.RenderStageObserverForTesting;
+            MapFrame.RenderStageObserverForTesting = stage => currentTrace?.Add(stage);
+            try
+            {
+                MeasureBatchPair(
+                    session,
+                    surface,
+                    run.NewFirst,
+                    options.IterationsPerBatch,
+                    frameStartObserver: (newPath, observedSurface) =>
+                    {
+                        paths.Add(newPath);
+                        surfaces.Add(observedSurface);
+                        currentTrace = [];
+                        stageTraces.Add(currentTrace);
+                    },
+                    frameCompletedObserver: (newPath, observedSurface, pixels) =>
+                    {
+                        pixelSnapshots.Add(new FramePixelObservation(newPath, observedSurface, pixels));
+                    });
+            }
+            finally
+            {
+                MapFrame.RenderStageObserverForTesting = previousObserver;
+            }
+
+            Assert.Equal(run.Order, paths);
+            Assert.Equal(1, paths.Count(static path => path));
+            Assert.Equal(1, paths.Count(static path => !path));
+            Assert.All(surfaces, observedSurface => Assert.Same(surface, observedSurface));
+            var newPixels = Assert.Single(pixelSnapshots, static observation => observation.NewPath);
+            var baselinePixels = Assert.Single(pixelSnapshots, static observation => !observation.NewPath);
+            Assert.Same(surface, newPixels.Surface);
+            Assert.Same(surface, baselinePixels.Surface);
+            Assert.Equal(newPixels.Pixels, baselinePixels.Pixels);
+            Assert.True(newPixels.Pixels.NonTransparentPixels > 0);
+            Assert.Equal(2, stageTraces.Count);
+            Assert.All(stageTraces, trace =>
+            {
+                Assert.NotEmpty(trace);
+                Assert.Equal("BeginFrame", trace[0]);
+                Assert.Equal("DrawLabels", trace[^1]);
+                Assert.All(trace.Skip(1).SkipLast(1), stage => Assert.Equal("DrawTile", stage));
+            });
+            Assert.True(stageTraces[0].SequenceEqual(stageTraces[1]));
+        }
+    }
+
+    [Fact]
+    public void A5_ManualReportFormatterRetainsConfigurationEnvironmentAndRawMetrics()
+    {
+        var options = ManualProtocolOptions.Parse("1", "1");
+        var newSide = new SampleSummary()
+            .Add(new SideSampleBatch(1.25, 64, 1, 2, 3))
+            .Add(new SideSampleBatch(2.75, 128, 4, 5, 6))
+            .Complete();
+        var baselineSide = new SampleSummary()
+            .Add(new SideSampleBatch(11.5, 196, 7, 8, 9))
+            .Add(new SideSampleBatch(13.5, 256, 10, 11, 12))
+            .Complete();
+        var environment = new EnvironmentMetadata(
+            Os: "synthetic-os",
+            Architecture: "synthetic-arch",
+            Processors: 7,
+            ServerGc: false,
+            StopwatchFrequency: 123456789,
+            ProcessPriority: "synthetic-priority",
+            Affinity: "synthetic-affinity",
+            Power: "synthetic-power",
+            RuntimeFrameworkDescription: "synthetic-runtime",
+            TargetFramework: "synthetic-target",
+            ConfiguredSdkVersion: "synthetic-sdk");
+        var report = string.Join(
+            "\n",
+            FormatEnvironment(options, environment)
+                .Concat(FormatSummary("synthetic ABAB", newSide, baselineSide, options)));
+
+        foreach (var field in new[]
+                 {
+                     "iterationsPerBatch=1",
+                     "batchesPerSide=1",
+                     "maxMeasuredFramesAcrossRuns=48000",
+                     "measuredFramesAcrossRuns=4",
+                     "configurationSource=environment",
+                     "order=ABAB/BABA",
+                     "samePreparedTile=true",
+                     "sameResolvedTextIcon=true",
+                     "sameSurface=true",
+                     "sameDrawOrder=true",
+                     "environment:",
+                     "os=synthetic-os",
+                     "arch=synthetic-arch",
+                     "processors=7",
+                     "serverGC=False",
+                     "stopwatchFrequency=123456789",
+                     "processPriority=synthetic-priority",
+                     "affinity=synthetic-affinity",
+                     "power=synthetic-power",
+                     "runtimeFrameworkDescription=synthetic-runtime",
+                     "targetFramework=synthetic-target",
+                     "configuredSdkVersion=synthetic-sdk",
+                     "median=",
+                     "p95=",
+                     "alloc/frame=",
+                     "gc0=",
+                     "gc1=",
+                     "gc2=",
+                     "rawSampleCount=2/2",
+                     "new median=2.7500ms p95=2.7500ms",
+                     "baseline median=13.5000ms p95=13.5000ms",
+                     "new median=2.7500ms p95=2.7500ms alloc/frame=96.0 gc0=5 gc1=7 gc2=9",
+                     "baseline median=13.5000ms p95=13.5000ms alloc/frame=226.0 gc0=17 gc1=19 gc2=21",
+                     "rawNewMs=1.2500,2.7500",
+                     "rawBaselineMs=11.5000,13.5000",
+                     "rawNewAlloc=64.0,128.0",
+                     "rawBaselineAlloc=196.0,256.0",
+                 })
+        {
+            Assert.Contains(field, report, StringComparison.Ordinal);
+        }
+    }
+
+    private static IReadOnlyList<MeasurementRunSpec> CreateMeasurementRuns() =>
+    [
+        new("run1 ABAB", true),
+        new("run2 BABA", false),
+    ];
+
+    [Fact]
+    public void A6_MeasurementContractIsTestOnlyAndAddsNoProductionHotPathSymbols()
+    {
+        var root = Root();
+        var productionFiles = Directory.EnumerateFiles(
+                Path.Combine(root, "src"),
+                "*.cs",
+                SearchOption.AllDirectories)
+            .ToArray();
+        var forbidden = new[]
+        {
+            IterationsEnvironmentVariable,
+            BatchesEnvironmentVariable,
+            nameof(ManualProtocolOptions),
+            nameof(SampleSummary),
+        };
+
+        foreach (var file in productionFiles)
+        {
+            var source = File.ReadAllText(file);
+            foreach (var symbol in forbidden)
+                Assert.DoesNotContain(symbol, source, StringComparison.Ordinal);
+        }
+    }
+
+    private async Task<RenderSemanticSnapshot> CaptureSemanticSnapshotAsync(ManualProtocolOptions options)
+    {
+        await using var session = CreateSession();
+        session.Start();
+
+        MapFrame? frame = null;
+        for (var attempt = 0; attempt < 400 && frame is null; attempt++)
+        {
+            frame = session.TryAcquireFrame();
+            if (frame is null) await Task.Delay(5);
+        }
+
+        Assert.NotNull(frame);
+        var prepared = AssertPreparedTextAndIconFixture(session);
+        using var surface = SkiaRenderSurface.CreateOwned(session.Viewport.Metrics);
+        var stages = new List<string>();
+        var previous = MapFrame.RenderStageObserverForTesting;
+        MapFrame.RenderStageObserverForTesting = stages.Add;
+        try
+        {
+            var renderCount = checked(options.IterationsPerBatch * options.BatchesPerSide);
+            for (var iteration = 0; iteration < renderCount; iteration++)
+                frame!.Render(surface);
+        }
+        finally
+        {
+            MapFrame.RenderStageObserverForTesting = previous;
+            frame!.Dispose();
+        }
+
+        return new RenderSemanticSnapshot(
+            prepared,
+            stages.Distinct(StringComparer.Ordinal).ToArray());
+    }
+
+    private async Task<SampleSummary[]> RunAsync(
+        MeasurementRunSpec run,
+        ManualProtocolOptions options)
     {
         await using var session = CreateSession();
         session.Start();
@@ -87,10 +417,10 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         using var surface = SkiaRenderSurface.CreateOwned(session.Viewport.Metrics);
         // Both sides receive the same warmup before either measured side
         // begins. Each measured batch then alternates the two paths per frame.
-        for (var iteration = 0; iteration < 100; iteration++)
+        for (var iteration = 0; iteration < WarmupIterations; iteration++)
         {
-            RenderOne(session, surface, order[iteration & 1]);
-            RenderOne(session, surface, !order[iteration & 1]);
+            RenderOne(session, surface, run.Order[iteration & 1]);
+            RenderOne(session, surface, !run.Order[iteration & 1]);
         }
 
         GC.Collect();
@@ -98,9 +428,9 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         GC.Collect();
 
         var summaries = new[] { new SampleSummary(), new SampleSummary() };
-        for (var batch = 0; batch < BatchesPerSide; batch++)
+        for (var batch = 0; batch < options.BatchesPerSide; batch++)
         {
-            var pair = MeasureBatchPair(session, surface, order[0]);
+            var pair = MeasureBatchPair(session, surface, run.NewFirst, options.IterationsPerBatch);
             summaries[0] = summaries[0].Add(pair.New);
             summaries[1] = summaries[1].Add(pair.Baseline);
         }
@@ -133,7 +463,7 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
                     TryGetGlyph = static (_, codePoint) =>
                         new GlyphRecord(
                             (uint)codePoint,
-                            new byte[64],
+                            OpaqueAlphaBytes(64),
                             8,
                             8,
                             8,
@@ -156,7 +486,7 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
                                     1,
                                     4,
                                     4,
-                                    new byte[64],
+                                    OpaqueRgbaBytes(16),
                                     false)
                                 : new SpriteImageSlice(
                                     "marker",
@@ -164,7 +494,7 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
                                     2,
                                     8,
                                     8,
-                                    new byte[256],
+                                    OpaqueRgbaBytes(64),
                                     false)
                             : null,
                 }));
@@ -173,7 +503,29 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         return session;
     }
 
-    private static void AssertPreparedTextAndIconFixture(MapSession session)
+    private static byte[] OpaqueAlphaBytes(int count)
+    {
+        var bytes = new byte[count];
+        Array.Fill(bytes, byte.MaxValue);
+        return bytes;
+    }
+
+    private static byte[] OpaqueRgbaBytes(int pixelCount)
+    {
+        var bytes = new byte[checked(pixelCount * 4)];
+        for (var pixel = 0; pixel < pixelCount; pixel++)
+        {
+            var offset = pixel * 4;
+            bytes[offset] = 0x20;
+            bytes[offset + 1] = 0xA0;
+            bytes[offset + 2] = 0xE0;
+            bytes[offset + 3] = byte.MaxValue;
+        }
+
+        return bytes;
+    }
+
+    private static PreparedSemanticSnapshot AssertPreparedTextAndIconFixture(MapSession session)
     {
         var bridge = (IMapSessionDiagnosticsBridge)session;
         var runtime = Assert.IsType<SymbolPreparationRuntime>(bridge.RuntimeObject);
@@ -186,6 +538,7 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         var acquired = handle!.TryAcquire(placement.Tile);
         Assert.True(acquired.IsReady);
         Assert.NotNull(acquired.Lease);
+        PreparedSemanticSnapshot? semantic = null;
         using (acquired.Lease)
         {
             PreparedSymbolTileData prepared;
@@ -196,6 +549,12 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
                 Assert.NotEmpty(prepared.Labels);
                 Assert.NotNull(prepared.Labels[0].Text);
                 Assert.True(prepared.Labels[0].IconRequested);
+                semantic = new PreparedSemanticSnapshot(
+                    prepared.Labels[0].Text!.ResolvedText,
+                    prepared.Labels[0].Icon.Kind,
+                    prepared.Labels[0].Icon.Image,
+                    prepared.Labels.Count,
+                    true);
             }
             var labelItems = placements
                 .Where(item => item.Tile == placement.Tile)
@@ -228,19 +587,24 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
                 Assert.NotNull(result.Icon);
             }
         }
+
+        return Assert.IsType<PreparedSemanticSnapshot>(semantic);
     }
 
     private static PairSample MeasureBatchPair(
         MapSession session,
         SkiaRenderSurface surface,
-        bool newFirst)
+        bool newFirst,
+        int iterationsPerBatch,
+        Action<bool, SkiaRenderSurface>? frameStartObserver = null,
+        Action<bool, SkiaRenderSurface, SurfacePixelSnapshot>? frameCompletedObserver = null)
     {
         var first = new SideAccumulator();
         var second = new SideAccumulator();
-        for (var iteration = 0; iteration < IterationsPerBatch; iteration++)
+        for (var iteration = 0; iteration < iterationsPerBatch; iteration++)
         {
-            first.Add(MeasureOne(session, surface, newFirst));
-            second.Add(MeasureOne(session, surface, !newFirst));
+            first.Add(MeasureOne(session, surface, newFirst, frameStartObserver, frameCompletedObserver));
+            second.Add(MeasureOne(session, surface, !newFirst, frameStartObserver, frameCompletedObserver));
         }
 
         var firstSample = first.ToSample();
@@ -253,8 +617,11 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
     private static SideSample MeasureOne(
         MapSession session,
         SkiaRenderSurface surface,
-        bool newPath)
+        bool newPath,
+        Action<bool, SkiaRenderSurface>? frameStartObserver = null,
+        Action<bool, SkiaRenderSurface, SurfacePixelSnapshot>? frameCompletedObserver = null)
     {
+        frameStartObserver?.Invoke(newPath, surface);
         var beforeAllocated = GC.GetAllocatedBytesForCurrentThread();
         var before0 = GC.CollectionCount(0);
         var before1 = GC.CollectionCount(1);
@@ -262,6 +629,11 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         var stopwatch = Stopwatch.StartNew();
         RenderOne(session, surface, newPath);
         stopwatch.Stop();
+        if (frameCompletedObserver is not null)
+        {
+            frameCompletedObserver(newPath, surface, CaptureSurfacePixels(surface));
+        }
+
         return new SideSample(
             stopwatch.Elapsed.TotalMilliseconds,
             GC.GetAllocatedBytesForCurrentThread() - beforeAllocated,
@@ -318,6 +690,7 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
                     session.Viewport,
                     permit!,
                     CancellationToken.None);
+                MapFrame.RenderStageObserverForTesting?.Invoke("BeginFrame");
                 using var renderFrame = session.Renderer.BeginFrame(surface, session.Viewport);
                 if (!renderFrame.IsNoOp)
                 {
@@ -326,10 +699,12 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
                         if (!leases.TryGetValue(group.Key, out var lease)) continue;
                         foreach (var placement in group)
                         {
+                            MapFrame.RenderStageObserverForTesting?.Invoke("DrawTile");
                             session.Renderer.DrawTile(renderFrame, lease, placement);
                         }
                     }
 
+                    MapFrame.RenderStageObserverForTesting?.Invoke("DrawLabels");
                     pass.Renderer.DrawLabels(renderFrame, plan);
                 }
             }
@@ -340,36 +715,148 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         }
     }
 
-    private void WriteEnvironment()
+    private static SurfacePixelSnapshot CaptureSurfacePixels(SkiaRenderSurface surface)
     {
-        output.WriteLine(
-            $"environment: os={RuntimeInformation.OSDescription}; arch={RuntimeInformation.ProcessArchitecture}; " +
-            $"processors={Environment.ProcessorCount}; serverGC={System.Runtime.GCSettings.IsServerGC}; " +
-            $"stopwatchFrequency={Stopwatch.Frequency}; processPriority={Process.GetCurrentProcess().PriorityClass}; " +
-            $"affinity={CurrentAffinity()}; power={PowerCondition()}");
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var pixels = image.PeekPixels();
+        Assert.NotNull(pixels);
+
+        const ulong offset = 14_695_981_039_346_656_037UL;
+        const ulong prime = 1_099_511_628_211UL;
+        var digest = offset;
+        var nonTransparent = 0;
+        var minX = image.Width;
+        var minY = image.Height;
+        var maxX = -1;
+        var maxY = -1;
+        for (var y = 0; y < image.Height; y++)
+        {
+            for (var x = 0; x < image.Width; x++)
+            {
+                var color = pixels!.GetPixelColor(x, y);
+                var packed = unchecked((uint)color);
+                digest ^= packed;
+                digest *= prime;
+                if (color.Alpha == 0) continue;
+                nonTransparent++;
+                minX = Math.Min(minX, x);
+                minY = Math.Min(minY, y);
+                maxX = Math.Max(maxX, x);
+                maxY = Math.Max(maxY, y);
+            }
+        }
+
+        return new(
+            image.Width,
+            image.Height,
+            digest,
+            nonTransparent,
+            minX,
+            minY,
+            maxX,
+            maxY);
     }
 
-    private void Write(string name, SampleSummary newSide, SampleSummary baselineSide)
+    private static void AssertPreparedTileIdentityMatchesCurrentHandle(
+        MapSession session,
+        MapFrame frame)
+    {
+        var leasesField = typeof(MapFrame).GetField(
+            "_leases",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(leasesField);
+        var frameLeases = Assert.IsType<PreparedTileLease<SkiaPreparedTile>[]>(
+            leasesField!.GetValue(frame));
+        Assert.NotEmpty(frameLeases);
+
+        var frameRawByTile = new Dictionary<TileId, SkiaPreparedTile>();
+        foreach (var lease in frameLeases)
+        {
+            using var pin = lease.AcquireDrawPin();
+            Assert.True(frameRawByTile.TryAdd(lease.Key.Tile, pin.Raw));
+        }
+
+        var handle = session.CurrentHandleForTesting;
+        Assert.NotNull(handle);
+        foreach (var tile in frameRawByTile.Keys)
+        {
+            var acquired = handle!.TryAcquire(tile);
+            Assert.True(acquired.IsReady);
+            Assert.NotNull(acquired.Lease);
+            using (acquired.Lease)
+            using (var pin = acquired.Lease!.AcquireDrawPin())
+            {
+                Assert.Same(frameRawByTile[tile], pin.Raw);
+            }
+        }
+    }
+
+    private void WriteEnvironment(ManualProtocolOptions options)
+    {
+        foreach (var line in FormatEnvironment(options, EnvironmentMetadata.Capture()))
+            output.WriteLine(line);
+    }
+
+    private void Write(
+        string name,
+        SampleSummary newSide,
+        SampleSummary baselineSide,
+        ManualProtocolOptions options)
+    {
+        foreach (var line in FormatSummary(name, newSide, baselineSide, options))
+            output.WriteLine(line);
+    }
+
+    private static IReadOnlyList<string> FormatEnvironment(
+        ManualProtocolOptions options,
+        EnvironmentMetadata environment) =>
+    [
+        $"protocol: iterationsPerBatch={options.IterationsPerBatch}; " +
+        $"batchesPerSide={options.BatchesPerSide}; " +
+        $"maxMeasuredFramesAcrossRuns={MaxMeasuredFramesAcrossRuns}; " +
+        $"measuredFramesAcrossRuns={options.TotalMeasuredFramesAcrossRuns}; " +
+        $"configurationSource={options.Source}; order=ABAB/BABA; " +
+        "samePreparedTile=true; sameResolvedTextIcon=true; sameSurface=true; sameDrawOrder=true",
+        $"environment: os={environment.Os}; arch={environment.Architecture}; " +
+        $"processors={environment.Processors}; serverGC={environment.ServerGc}; " +
+        $"stopwatchFrequency={environment.StopwatchFrequency}; processPriority={environment.ProcessPriority}; " +
+        $"affinity={environment.Affinity}; power={environment.Power}; " +
+        $"runtimeFrameworkDescription={environment.RuntimeFrameworkDescription}; " +
+        $"targetFramework={environment.TargetFramework}; " +
+        $"configuredSdkVersion={environment.ConfiguredSdkVersion}",
+    ];
+
+    private static IReadOnlyList<string> FormatSummary(
+        string name,
+        SampleSummary newSide,
+        SampleSummary baselineSide,
+        ManualProtocolOptions options)
     {
         var allocationDelta = newSide.AllocatedBytesPerFrame - baselineSide.AllocatedBytesPerFrame;
         var allocationRatio = baselineSide.AllocatedBytesPerFrame == 0
             ? 0
             : allocationDelta / baselineSide.AllocatedBytesPerFrame;
-        output.WriteLine(
-            $"{name}: new median={newSide.MedianMs:F4}ms p95={newSide.P95Ms:F4}ms " +
-            $"alloc/frame={newSide.AllocatedBytesPerFrame:F1} " +
+        return
+        [
+            $"{name}: config iterationsPerBatch={options.IterationsPerBatch} " +
+            $"batchesPerSide={options.BatchesPerSide} " +
+            $"rawSampleCount={newSide.RawMs.Count}/{baselineSide.RawMs.Count}; " +
+            $"new median={newSide.MedianMs.ToString("F4", CultureInfo.InvariantCulture)}ms " +
+            $"p95={newSide.P95Ms.ToString("F4", CultureInfo.InvariantCulture)}ms " +
+            $"alloc/frame={newSide.AllocatedBytesPerFrame.ToString("F1", CultureInfo.InvariantCulture)} " +
             $"gc0={newSide.Gen0Collections} gc1={newSide.Gen1Collections} gc2={newSide.Gen2Collections}; " +
-            $"baseline median={baselineSide.MedianMs:F4}ms p95={baselineSide.P95Ms:F4}ms " +
-            $"alloc/frame={baselineSide.AllocatedBytesPerFrame:F1} " +
-            $"gc0={baselineSide.Gen0Collections} gc1={baselineSide.Gen1Collections} gc2={baselineSide.Gen2Collections}");
-        output.WriteLine(
-            $"{name} allocationDeltaBytesPerFrame={allocationDelta:F1} " +
-            $"allocationDeltaRatio={allocationRatio:P2} " +
-            "profile=GC.GetAllocatedBytesForCurrentThread around symmetric frame path");
-        output.WriteLine($"{name} rawNewMs={string.Join(',', newSide.RawMs.Select(static value => value.ToString("F4")))}");
-        output.WriteLine($"{name} rawBaselineMs={string.Join(',', baselineSide.RawMs.Select(static value => value.ToString("F4")))}");
-        output.WriteLine($"{name} rawNewAlloc={string.Join(',', newSide.RawAlloc.Select(static value => value.ToString("F1")))}");
-        output.WriteLine($"{name} rawBaselineAlloc={string.Join(',', baselineSide.RawAlloc.Select(static value => value.ToString("F1")))}");
+            $"baseline median={baselineSide.MedianMs.ToString("F4", CultureInfo.InvariantCulture)}ms " +
+            $"p95={baselineSide.P95Ms.ToString("F4", CultureInfo.InvariantCulture)}ms " +
+            $"alloc/frame={baselineSide.AllocatedBytesPerFrame.ToString("F1", CultureInfo.InvariantCulture)} " +
+            $"gc0={baselineSide.Gen0Collections} gc1={baselineSide.Gen1Collections} gc2={baselineSide.Gen2Collections}",
+            $"{name} allocationDeltaBytesPerFrame={allocationDelta.ToString("F1", CultureInfo.InvariantCulture)} " +
+            $"allocationDeltaRatio={allocationRatio.ToString("P2", CultureInfo.InvariantCulture)} " +
+            "profile=GC.GetAllocatedBytesForCurrentThread around symmetric frame path",
+            $"{name} rawNewMs={string.Join(',', newSide.RawMs.Select(static value => value.ToString("F4", CultureInfo.InvariantCulture)))}",
+            $"{name} rawBaselineMs={string.Join(',', baselineSide.RawMs.Select(static value => value.ToString("F4", CultureInfo.InvariantCulture)))}",
+            $"{name} rawNewAlloc={string.Join(',', newSide.RawAlloc.Select(static value => value.ToString("F1", CultureInfo.InvariantCulture)))}",
+            $"{name} rawBaselineAlloc={string.Join(',', baselineSide.RawAlloc.Select(static value => value.ToString("F1", CultureInfo.InvariantCulture)))}",
+        ];
     }
 
     private static string PowerCondition()
@@ -450,6 +937,168 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
     }
 
     private readonly record struct PairSample(SideSampleBatch New, SideSampleBatch Baseline);
+
+    private readonly record struct MeasurementRunSpec(
+        string Name,
+        bool NewFirst)
+    {
+        internal IReadOnlyList<bool> Order => NewFirst ? AbabOrder : BabaOrder;
+    }
+
+    private readonly record struct FramePixelObservation(
+        bool NewPath,
+        SkiaRenderSurface Surface,
+        SurfacePixelSnapshot Pixels);
+
+    private readonly record struct SurfacePixelSnapshot(
+        int Width,
+        int Height,
+        ulong Digest,
+        int NonTransparentPixels,
+        int MinX,
+        int MinY,
+        int MaxX,
+        int MaxY);
+
+    private readonly record struct PreparedSemanticSnapshot(
+        string ResolvedText,
+        PreparedIconValue.ValueKind IconKind,
+        string? IconImage,
+        int LabelCount,
+        bool HasResolvedPlan);
+
+    private readonly record struct RenderSemanticSnapshot(
+        PreparedSemanticSnapshot Prepared,
+        IReadOnlyList<string> Stages);
+
+    private readonly record struct EnvironmentMetadata(
+        string Os,
+        string Architecture,
+        int Processors,
+        bool ServerGc,
+        long StopwatchFrequency,
+        string ProcessPriority,
+        string Affinity,
+        string Power,
+        string RuntimeFrameworkDescription,
+        string TargetFramework,
+        string ConfiguredSdkVersion)
+    {
+        internal static EnvironmentMetadata Capture() => new(
+            RuntimeInformation.OSDescription,
+            RuntimeInformation.ProcessArchitecture.ToString(),
+            Environment.ProcessorCount,
+            System.Runtime.GCSettings.IsServerGC,
+            Stopwatch.Frequency,
+            Process.GetCurrentProcess().PriorityClass.ToString(),
+            CurrentAffinity(),
+            PowerCondition(),
+            RuntimeInformation.FrameworkDescription,
+            typeof(PerformanceProtocolTests).Assembly
+                .GetCustomAttribute<System.Runtime.Versioning.TargetFrameworkAttribute>()?.FrameworkName
+                ?? "unavailable",
+            ReadConfiguredSdkVersion(Root()));
+    }
+
+    private readonly record struct ManualProtocolOptions(
+        int IterationsPerBatch,
+        int BatchesPerSide,
+        string Source)
+    {
+        internal long TotalMeasuredFramesAcrossRuns =>
+            checked(4L * IterationsPerBatch * BatchesPerSide);
+
+        internal static ManualProtocolOptions FromEnvironment() => Parse(
+            Environment.GetEnvironmentVariable(IterationsEnvironmentVariable),
+            Environment.GetEnvironmentVariable(BatchesEnvironmentVariable));
+
+        internal static ManualProtocolOptions Parse(
+            string? iterationsValue,
+            string? batchesValue)
+        {
+            var iterations = ParseValue(
+                iterationsValue,
+                DefaultIterationsPerBatch,
+                MaxIterationsPerBatch,
+                IterationsEnvironmentVariable);
+            var batches = ParseValue(
+                batchesValue,
+                DefaultBatchesPerSide,
+                MaxBatchesPerSide,
+                BatchesEnvironmentVariable);
+            var total = checked(4L * iterations * batches);
+            if (total > MaxMeasuredFramesAcrossRuns)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(iterationsValue),
+                    $"The requested measurement has {total} frames; the maximum is {MaxMeasuredFramesAcrossRuns}.");
+            }
+
+            return new(
+                iterations,
+                batches,
+                iterationsValue is null && batchesValue is null ? "default" : "environment");
+        }
+
+        private static int ParseValue(
+            string? raw,
+            int fallback,
+            int maximum,
+            string name)
+        {
+            if (raw is null) return fallback;
+            if (string.IsNullOrWhiteSpace(raw) ||
+                !int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
+            {
+                throw new ArgumentException($"{name} must be an integer in the range 1..{maximum}.", name);
+            }
+
+            if (value < 1 || value > maximum)
+            {
+                throw new ArgumentOutOfRangeException(
+                    name,
+                    value,
+                    $"{name} must be in the range 1..{maximum}.");
+            }
+
+            return value;
+        }
+    }
+
+    private static string Root()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Mosaica.slnx")))
+                return directory.FullName;
+            directory = directory.Parent;
+        }
+
+        throw new DirectoryNotFoundException("Mosaica solution root was not found.");
+    }
+
+    private static string ReadConfiguredSdkVersion(string root)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(
+                File.ReadAllText(Path.Combine(root, "global.json")));
+            if (document.RootElement.TryGetProperty("sdk", out var sdk) &&
+                sdk.TryGetProperty("version", out var version) &&
+                version.ValueKind == JsonValueKind.String)
+            {
+                return version.GetString() ?? "unavailable";
+            }
+        }
+        catch (Exception)
+        {
+            // Metadata capture is diagnostic-only; an unavailable configured
+            // SDK must not make the benchmark itself fail.
+        }
+
+        return "unavailable";
+    }
 
     private readonly record struct SideSample(
         double ElapsedMs,

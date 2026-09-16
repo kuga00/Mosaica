@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Collections.ObjectModel;
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
 using Mosaica.Core.Sources;
@@ -37,6 +38,14 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
     private long _latestGeneration;
     private long _targetVersion;
     private long _contentRevision;
+    private long _fetchStartCount;
+    private long _decodeStartCount;
+    private long _prepareStartCount;
+    private long _inputDuplicateCollapseCount;
+    private long _queuedJoinCount;
+    private long _inFlightJoinCount;
+    private long _decodedReuseCount;
+    private long _readyCurrentReuseCount;
     private Exception? _faultCause;
     private int _shutdownCoreStarts;
 
@@ -89,12 +98,21 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         // Enumerate caller code before entering the gate.
         var materialized = items.ToArray();
         var priorities = new Dictionary<CoordKey, int>();
+        long inputDuplicateCollapseCount = 0;
         foreach (var item in materialized)
         {
             var key = new CoordKey(_sourceId, item.Tile);
-            if (!priorities.TryGetValue(key, out var current) || item.Priority < current)
+            if (!priorities.TryGetValue(key, out var current))
             {
                 priorities[key] = item.Priority;
+            }
+            else
+            {
+                inputDuplicateCollapseCount = SaturatingIncrement(inputDuplicateCollapseCount);
+                if (item.Priority < current)
+                {
+                    priorities[key] = item.Priority;
+                }
             }
         }
 
@@ -111,6 +129,32 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
 
             var generation = checked(++_latestGeneration);
             var targetVersion = checked(++_targetVersion);
+
+            _inputDuplicateCollapseCount = SaturatingAdd(
+                _inputDuplicateCollapseCount,
+                inputDuplicateCollapseCount);
+            foreach (var key in priorities.Keys)
+            {
+                if (!_sourceWork.TryGetValue(key, out var existing))
+                {
+                    continue;
+                }
+
+                switch (existing.State)
+                {
+                    case WorkState.FetchQueued:
+                    case WorkState.CpuQueued:
+                        _queuedJoinCount = SaturatingIncrement(_queuedJoinCount);
+                        break;
+                    case WorkState.WaitingFetchPermit:
+                    case WorkState.Fetching:
+                    case WorkState.WaitingCpuPermit:
+                    case WorkState.Decoding:
+                    case WorkState.Preparing:
+                        _inFlightJoinCount = SaturatingIncrement(_inFlightJoinCount);
+                        break;
+                }
+            }
 
             if (_currentHandle is { } previous)
             {
@@ -153,6 +197,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                     && MatchesTarget(preparedKey, _snapshotTarget[key]))
                 {
                     state.Outcomes[key.Tile] = TileLoadOutcome.Ready;
+                    _readyCurrentReuseCount = SaturatingIncrement(_readyCurrentReuseCount);
                 }
             }
 
@@ -267,6 +312,16 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         get { lock (_gate) return _prepareWork.Count; }
     }
 
+    internal int ReadyCount
+    {
+        get { lock (_gate) return _ready.Count; }
+    }
+
+    internal int ReadyCurrentCount
+    {
+        get { lock (_gate) return _readyCurrent.Count; }
+    }
+
     /// <summary>
     /// Copies the outcome and pending scheduler phase for every desired tile at
     /// one coordinator gate boundary. A handle from a superseded snapshot is
@@ -291,7 +346,19 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
             {
                 if (handle.State.Outcomes.TryGetValue(tile, out var outcome))
                 {
-                    items[tile] = new TileWorkDiagnosticItem(outcome, PendingPhase: null);
+                    PreparedTileKey? preparedKey = null;
+                    if (outcome.Kind == TileLoadOutcomeKind.Ready
+                        && _readyCurrent.TryGetValue(new CoordKey(_sourceId, tile), out var currentKey)
+                        && _ready.TryGetValue(currentKey, out var currentEntry)
+                        && !currentEntry.Retired)
+                    {
+                        preparedKey = currentKey;
+                    }
+
+                    items[tile] = new TileWorkDiagnosticItem(outcome, PendingPhase: null)
+                    {
+                        PreparedKey = preparedKey,
+                    };
                     continue;
                 }
 
@@ -310,7 +377,34 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 }
             }
 
-            return new TileWorkDiagnosticSnapshot(handle.Generation, items);
+            var immutableItems = new ReadOnlyDictionary<TileId, TileWorkDiagnosticItem>(items);
+            var retiredProtectedCount = 0;
+            foreach (var entry in _ready.Values)
+            {
+                if (entry.Retired && (entry.LeaseCount != 0 || entry.PinCount != 0))
+                {
+                    retiredProtectedCount++;
+                }
+            }
+
+            return new TileWorkDiagnosticSnapshot(handle.Generation, immutableItems)
+            {
+                FetchStartCount = _fetchStartCount,
+                DecodeStartCount = _decodeStartCount,
+                PrepareStartCount = _prepareStartCount,
+                InputDuplicateCollapseCount = _inputDuplicateCollapseCount,
+                QueuedJoinCount = _queuedJoinCount,
+                InFlightJoinCount = _inFlightJoinCount,
+                DecodedReuseCount = _decodedReuseCount,
+                ReadyCurrentReuseCount = _readyCurrentReuseCount,
+                RetiredProtectedCount = retiredProtectedCount,
+                SourceWorkCount = _sourceWork.Count,
+                PrepareWorkCount = _prepareWork.Count,
+                ReadyCount = _ready.Count,
+                ReadyCurrentCount = _readyCurrent.Count,
+                LatestGeneration = _latestGeneration,
+                CoordinatorState = ToDiagnosticState(_state),
+            };
         }
     }
 
@@ -396,6 +490,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 }
 
                 work.State = WorkState.Fetching;
+                _fetchStartCount = SaturatingIncrement(_fetchStartCount);
             }
 
             MvtFetchResult? result;
@@ -465,6 +560,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                                 checked(++_contentRevision));
                             work.Payload = data.Payload;
                             work.Decoded = null;
+                            work.LastPreparedKey = null;
                             work.State = WorkState.CpuQueued;
                             actions.SignalCount++;
                             actions.Merge(ReconcileLocked());
@@ -537,6 +633,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 if (decoded is null)
                 {
                     work.State = WorkState.Decoding;
+                    _decodeStartCount = SaturatingIncrement(_decodeStartCount);
                 }
             }
 
@@ -585,7 +682,6 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
 
             CompiledStyle capturedStyle;
             PreparedTileKey capturedKey;
-            long capturedTargetVersion;
             lock (_gate)
             {
                 if (!_snapshotTarget.ContainsKey(key)
@@ -616,12 +712,13 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 }
 
                 var target = _snapshotTarget[key];
-                capturedTargetVersion = target.TargetVersion;
                 capturedStyle = target.Style;
                 capturedKey = expected.Value;
                 _prepareWork[key] = capturedKey;
                 work.ActivePrepare = capturedKey;
                 work.State = WorkState.Preparing;
+                _prepareStartCount = SaturatingIncrement(_prepareStartCount);
+                work.LastPreparedKey = capturedKey;
             }
 
             TPrepared prepared;
@@ -638,8 +735,9 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
             {
                 lock (_gate)
                 {
-                    if (_snapshotTarget.TryGetValue(key, out var current)
-                        && current.TargetVersion == capturedTargetVersion)
+                    if (_snapshotTarget.ContainsKey(key)
+                        && ExpectedKeyLocked(key) is { } expected
+                        && expected == capturedKey)
                     {
                         actions.Merge(FinishItemLocked(
                             key,
@@ -680,11 +778,9 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
 
             lock (_gate)
             {
-                var current = _snapshotTarget.TryGetValue(key, out var target)
-                    ? target
-                    : default;
                 if (!_snapshotTarget.ContainsKey(key)
-                    || current.TargetVersion != capturedTargetVersion)
+                    || ExpectedKeyLocked(key) is not { } expected
+                    || expected != capturedKey)
                 {
                     actions.Raws.Add(prepared);
                     ClearPrepareClaimLocked(key);
@@ -784,6 +880,15 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
 
                 if (work.Payload is not null || work.Decoded is not null)
                 {
+                    if (work.State == WorkState.Decoded
+                        && work.Decoded is not null
+                        && work.LastPreparedKey is { } previousPrepared
+                        && ExpectedKeyLocked(key) is { } expectedReuse
+                        && previousPrepared != expectedReuse)
+                    {
+                        _decodedReuseCount = SaturatingIncrement(_decodedReuseCount);
+                    }
+
                     work.State = WorkState.CpuQueued;
                     actions.SignalCount++;
                     continue;
@@ -1352,6 +1457,30 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         _ => throw new ArgumentOutOfRangeException(nameof(state), state, "Unknown coordinator work state."),
     };
 
+    private static TileWorkCoordinatorState ToDiagnosticState(CoordinatorState state) => state switch
+    {
+        CoordinatorState.Running => TileWorkCoordinatorState.Running,
+        CoordinatorState.Faulted => TileWorkCoordinatorState.Faulted,
+        CoordinatorState.Disposing => TileWorkCoordinatorState.Disposing,
+        CoordinatorState.Disposed => TileWorkCoordinatorState.Disposed,
+        _ => throw new ArgumentOutOfRangeException(nameof(state), state, "Unknown coordinator lifecycle state."),
+    };
+
+    private static long SaturatingIncrement(long value) =>
+        value == long.MaxValue ? value : value + 1;
+
+    private static long SaturatingAdd(long value, long increment)
+    {
+        if (increment <= 0 || value == long.MaxValue)
+        {
+            return value;
+        }
+
+        return value > long.MaxValue - increment
+            ? long.MaxValue
+            : value + increment;
+    }
+
     private readonly record struct CoordKey(string SourceId, TileId Tile);
 
     private readonly record struct SnapshotTarget(
@@ -1370,6 +1499,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         internal ReadOnlyMemory<byte>? Payload;
         internal DecodedVectorTile? Decoded;
         internal PreparedTileKey? ActivePrepare;
+        internal PreparedTileKey? LastPreparedKey;
     }
 
     private sealed class ReadyEntry

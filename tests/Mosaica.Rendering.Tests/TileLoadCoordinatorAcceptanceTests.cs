@@ -831,6 +831,38 @@ public sealed class TileLoadCoordinatorAcceptanceTests
     }
 
     [Fact]
+    public async Task A8_DiagnosticSurfaceRemainsInternalAndSnapshotItemsAreReadOnly()
+    {
+        Assert.False(typeof(TileWorkDiagnosticSnapshot).IsPublic);
+        Assert.False(typeof(TileWorkDiagnosticItem).IsPublic);
+        Assert.False(typeof(TileWorkPhase).IsPublic);
+        Assert.False(typeof(TileWorkCoordinatorState).IsPublic);
+
+        var publicMembers = typeof(TileLoadCoordinator<CoordinatorFakePreparedTile>)
+            .GetMembers(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+            .Select(static member => member.Name)
+            .ToArray();
+        Assert.DoesNotContain("CaptureWorkDiagnostics", publicMembers);
+        Assert.DoesNotContain(publicMembers, static name => name.Contains("Diagnostic", StringComparison.Ordinal));
+        Assert.NotNull(typeof(TileWorkDiagnosticSnapshot).GetProperty(nameof(TileWorkDiagnosticSnapshot.Items)));
+
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(
+            new CoordinatorFakeSource(),
+            new CoordinatorFakePreparer(),
+            CoordinatorTestSupport.DecoderOptions());
+        var handle = coordinator.SubmitSnapshot(
+            Array.Empty<TileSnapshotItem>(),
+            CoordinatorTestSupport.Style());
+        var snapshot = coordinator.CaptureWorkDiagnostics(handle);
+        Assert.NotNull(snapshot);
+        var dictionary = Assert.IsAssignableFrom<
+            System.Collections.Generic.IDictionary<TileId, TileWorkDiagnosticItem>>(snapshot!.Items);
+        Assert.Throws<NotSupportedException>(() => dictionary.Add(
+            new TileId(1, 0, 0),
+            new TileWorkDiagnosticItem(null, null)));
+    }
+
+    [Fact]
     public async Task ReadyLeaseCanBeAcquiredTwiceAndDisposedIndependently()
     {
         var source = new CoordinatorFakeSource();

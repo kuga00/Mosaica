@@ -323,8 +323,21 @@ public sealed class D1PresentationAdapterTests
                 var setup = CreateContent("s");
                 await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 1), new MapViewport(64, 64, 1));
                 model.SetContent(setup.Content);
+                var initialInvalidation = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                EventHandler<Mosaica.Control.MapFrameInvalidatedEventArgs> initialHandler = (_, _) =>
+                    initialInvalidation.TrySetResult(true);
+                adapter.FrameInvalidated += initialHandler;
                 await model.StartAsync();
                 await Eventually(() => adapter.IsInputEnabled);
+                // Drain the session's initial invalidation before installing
+                // the listener for this fixture's injected sequence.  The
+                // adapter posts session notifications to the UI dispatcher;
+                // observing the first notification and then one UI turn makes
+                // the boundary deterministic without sleeps/retries.
+                await initialInvalidation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { });
+                adapter.FrameInvalidated -= initialHandler;
                 Assert.Contains(
                     typeof(FrameDrawOperation).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic),
                     constructor => constructor.GetParameters().Length == 1
@@ -1620,6 +1633,452 @@ public sealed class D1PresentationAdapterTests
             finally
             {
                 MapControl.AttributionRenderStageObserverForTesting = previousStageObserver;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A4_P9_2_SinkReentryKeepsAcceptedTupleAndDefersNextCandidate()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var bObserved = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var bHandoffObserved = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var previousStageObserver = MapControl.AttributionRenderStageObserverForTesting;
+            var enteredB = 0;
+            var bSinkInvocationCount = 0;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(64, 64, 1));
+
+                var initial = CreatePixelContent("reentry-a", "#ff0000", "credit-a");
+                model.SetContent(initial.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is not null;
+                });
+                var acceptedALifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+
+                var replacement = CreatePixelContent("reentry-b", "#0000ff", "credit-b");
+                ulong? replacementRevision = null;
+                MapControl.AttributionRenderStageObserverForTesting = stage =>
+                {
+                    if (stage == "map-labels"
+                        && replacementRevision is { } expected
+                        && control.AdapterFrameIdentityForTesting?.SnapshotRevision == expected
+                        && control.CurrentAttribution?.Entries.SingleOrDefault()?.DisplayText == "credit-b")
+                    {
+                        bHandoffObserved.TrySetResult(true);
+                    }
+                };
+                replacementRevision = model.SetContent(replacement.Content);
+                var deferred = CreatePixelContent("reentry-c", "#00ff00", "credit-c");
+
+                control.CustomSinkForTesting = operation =>
+                {
+                    if (adapter.SnapshotForTesting?.Revision != replacementRevision
+                        || control.AdapterFrameIdentityForTesting?.SnapshotRevision != replacementRevision
+                        || ReferenceEquals(operation.AcceptedFrameLifetimeForTesting, acceptedALifetime))
+                    {
+                        return;
+                    }
+                    if (Interlocked.Increment(ref bSinkInvocationCount) != 1
+                        || Interlocked.CompareExchange(ref enteredB, 1, 0) != 0)
+                    {
+                        bHandoffObserved.TrySetException(
+                            new Xunit.Sdk.XunitException("accepted B was transferred more than once while its sink was active"));
+                        return;
+                    }
+
+                    try
+                    {
+                        Assert.Equal(replacementRevision, control.AdapterFrameIdentityForTesting?.SnapshotRevision);
+                        Assert.Same(replacement.Content, control.AdapterAcceptedSnapshotForTesting?.Content);
+                        Assert.Same(replacement.Content, adapter.SnapshotForTesting?.Content);
+                        Assert.Equal("credit-b", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
+                        Assert.Same(operation.AcceptedFrameLifetimeForTesting, control.AdapterFrameLifetimeForTesting);
+
+                        // Apply C synchronously while B is already linearized.  A
+                        // nested render request must not admit C or recurse into
+                        // the custom sink; the pending flag schedules C after B.
+                        var deferredRevision = model.SetContent(deferred.Content);
+                        Assert.Equal(deferredRevision, model.Snapshot.Revision);
+                        adapter.ApplyAsync(model.Snapshot, CancellationToken.None)
+                            .AsTask().GetAwaiter().GetResult();
+                        using var nested = window.CaptureRenderedFrame();
+                        using var nestedTarget = new RenderTargetBitmap(
+                            new PixelSize(64, 64),
+                            new Vector(96, 96));
+                        using (var nestedContext = nestedTarget.CreateDrawingContext())
+                        {
+                            control.Render(nestedContext);
+                        }
+                        Assert.Equal(replacementRevision, control.AdapterFrameIdentityForTesting?.SnapshotRevision);
+                        Assert.Same(replacement.Content, control.AdapterAcceptedSnapshotForTesting?.Content);
+                        bObserved.TrySetResult(true);
+                    }
+                    catch (Exception exception)
+                    {
+                        bObserved.TrySetException(exception);
+                    }
+                };
+
+                await bObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await bHandoffObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == model.Snapshot.Revision
+                        && control.CurrentAttribution?.Entries.SingleOrDefault()?.DisplayText == "credit-c";
+                });
+
+                Assert.Equal(model.Snapshot.Revision, control.AdapterFrameIdentityForTesting?.SnapshotRevision);
+                Assert.Same(deferred.Content, control.AdapterAcceptedSnapshotForTesting?.Content);
+                Assert.Equal("credit-c", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
+            }
+            finally
+            {
+                MapControl.AttributionRenderStageObserverForTesting = previousStageObserver;
+                control.CustomSinkForTesting = null;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A4_P9_2_SinkTerminalContentNullWinsRegardlessOfOuterOutcome(bool throwAfterTerminal)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var terminalObserved = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var postTerminalStateObserved = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var bEntered = 0;
+            FrameDrawOperation? initialOwner = null;
+            AcceptedFrameLifetime? initialLifetime = null;
+            FrameDrawOperation? candidateOwner = null;
+            var previousOverlayObserver = OverlayDrawOperation.RenderStageObserverForTesting;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(64, 64, 1));
+                var initial = CreatePixelContent("terminal-a", "#ff0000", "credit-a");
+                model.SetContent(initial.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is not null;
+                });
+                initialOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                initialLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+
+                var replacement = CreatePixelContent("terminal-b", "#0000ff", "credit-b");
+                var replacementRevision = model.SetContent(replacement.Content);
+                model.ReplaceOverlays([
+                    new MapMarker(
+                        "terminal-b-overlay",
+                        new LngLat(1, 1),
+                        new MapOverlayColor(40, 40, 220, 255),
+                        diameter: 8),
+                ]);
+                replacementRevision = model.Snapshot.Revision;
+                OverlayDrawOperation.RenderStageObserverForTesting = _ =>
+                    terminalObserved.TrySetException(
+                        new Xunit.Sdk.XunitException("terminal content rendered a stale adapter overlay"));
+                control.CustomSinkForTesting = operation =>
+                {
+                    if (adapter.SnapshotForTesting?.Revision != replacementRevision
+                        || Interlocked.CompareExchange(ref bEntered, 1, 0) != 0)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        candidateOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                        var terminalRevision = model.SetContent(null);
+                        adapter.ApplyAsync(model.Snapshot, CancellationToken.None)
+                            .AsTask().GetAwaiter().GetResult();
+                        Assert.Equal(terminalRevision, model.Snapshot.Revision);
+                        Assert.Null(control.AdapterDrawOperationForTesting);
+                        Assert.Null(control.AdapterOverlayOperationForTesting);
+                        Assert.Empty(control.CurrentAttribution?.Entries ?? Array.Empty<AttributionEntry>());
+                        global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                        {
+                            try
+                            {
+                                Assert.Null(control.AdapterDrawOperationForTesting);
+                                Assert.Null(control.AdapterOverlayOperationForTesting);
+                                Assert.Null(control.AdapterAcceptedSnapshotForTesting);
+                                Assert.Null(control.AdapterFrameIdentityForTesting);
+                                Assert.Empty(control.CurrentAttribution?.Entries ?? Array.Empty<AttributionEntry>());
+                                postTerminalStateObserved.TrySetResult(true);
+                            }
+                            catch (Exception exception)
+                            {
+                                postTerminalStateObserved.TrySetException(exception);
+                            }
+                        });
+                        if (throwAfterTerminal)
+                        {
+                            terminalObserved.TrySetResult(true);
+                            throw new InvalidOperationException("outer terminal transfer fault");
+                        }
+                        terminalObserved.TrySetResult(true);
+                    }
+                    catch (Exception exception) when (!throwAfterTerminal
+                        || !string.Equals(exception.Message, "outer terminal transfer fault", StringComparison.Ordinal))
+                    {
+                        terminalObserved.TrySetException(exception);
+                    }
+                };
+
+                await terminalObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Null(control.AdapterDrawOperationForTesting);
+                Assert.Null(control.AdapterOverlayOperationForTesting);
+                Assert.Null(control.AdapterAcceptedSnapshotForTesting);
+                Assert.Null(control.AdapterFrameIdentityForTesting);
+                Assert.Equal(1, initialOwner!.DisposeCountForTesting);
+                Assert.True(initialLifetime!.IsRetiredForTesting);
+                Assert.Equal(1, candidateOwner!.DisposeCountForTesting);
+                await postTerminalStateObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Eventually(() => control.AdapterDrawOperationForTesting is null
+                    && control.AdapterOverlayOperationForTesting is null
+                    && control.CurrentAttribution is { Entries.Count: 0 });
+                Assert.Null(control.AdapterAcceptedSnapshotForTesting);
+                Assert.Null(control.AdapterFrameIdentityForTesting);
+            }
+            finally
+            {
+                OverlayDrawOperation.RenderStageObserverForTesting = previousOverlayObserver;
+                control.CustomSinkForTesting = null;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A4_P9_2_TransferHookDesiredUpdateRejectsStaleCandidateAndRetriesLatest()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var observed = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var hookEntered = 0;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(64, 64, 1));
+                var initial = CreatePixelContent("hook-a", "#ff0000", "credit-a");
+                model.SetContent(initial.Content);
+                model.AddOverlay(new MapMarker(
+                    "hook-a-overlay",
+                    new LngLat(0, 0),
+                    new MapOverlayColor(220, 40, 40, 255),
+                    diameter: 8));
+                await model.StartAsync();
+                var initialRevision = model.Snapshot.Revision;
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == initialRevision
+                        && control.AdapterOverlayOperationForTesting is not null;
+                });
+
+                var replacement = CreatePixelContent("hook-b", "#0000ff", "credit-b");
+                var replacementRevision = checked(model.Snapshot.Revision + 2);
+                var deferred = CreatePixelContent("hook-c", "#00ff00", "credit-c");
+                adapter.SetAttached(false);
+                var contentRevision = model.SetContent(replacement.Content);
+                Assert.Equal(replacementRevision - 1, contentRevision);
+                var finalReplacementRevision = model.ReplaceOverlays([
+                    new MapMarker(
+                        "hook-b-overlay",
+                        new LngLat(1, 1),
+                        new MapOverlayColor(40, 40, 220, 255),
+                        diameter: 8),
+                ]);
+                Assert.Equal(replacementRevision, finalReplacementRevision);
+                await Eventually(() => adapter.SnapshotForTesting?.Revision == replacementRevision);
+                control.TransferPresentationInjectionForTesting = operation =>
+                {
+                    if (adapter.SnapshotForTesting?.Revision != replacementRevision
+                        || Interlocked.CompareExchange(ref hookEntered, 1, 0) != 0)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        var deferredRevision = model.SetContent(deferred.Content);
+                        model.ReplaceOverlays([
+                            new MapMarker(
+                                "hook-c-overlay",
+                                new LngLat(2, 2),
+                                new MapOverlayColor(40, 220, 40, 255),
+                                diameter: 8),
+                        ]);
+                        deferredRevision = model.Snapshot.Revision;
+                        adapter.ApplyAsync(model.Snapshot, CancellationToken.None)
+                            .AsTask().GetAwaiter().GetResult();
+                        Assert.Equal(initialRevision, control.AdapterFrameIdentityForTesting?.SnapshotRevision);
+                        Assert.Equal("credit-a", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
+                        control.TransferPresentationInjectionForTesting = null;
+                        observed.TrySetResult(true);
+                        Assert.Equal(deferredRevision, model.Snapshot.Revision);
+                    }
+                    catch (Exception exception)
+                    {
+                        observed.TrySetException(exception);
+                    }
+                };
+                adapter.SetAttached(true);
+                // Reattach itself only restores the accepted overlay; force a
+                // compositor pass so the transfer seam is exercised even
+                // when this test runs after a busy headless test.
+                using (var renderTarget = new RenderTargetBitmap(
+                           new PixelSize(64, 64),
+                           new Vector(96, 96)))
+                {
+                    using var renderContext = renderTarget.CreateDrawingContext();
+                    control.Render(renderContext);
+                }
+
+                await observed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == model.Snapshot.Revision
+                        && control.CurrentAttribution?.Entries.SingleOrDefault()?.DisplayText == "credit-c";
+                });
+                Assert.Equal(model.Snapshot.Revision, control.AdapterFrameIdentityForTesting?.SnapshotRevision);
+                Assert.Same(deferred.Content, control.AdapterAcceptedSnapshotForTesting?.Content);
+                Assert.Equal("credit-c", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
+            }
+            finally
+            {
+                control.TransferPresentationInjectionForTesting = null;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A4_P9_2_SinkFailureRollsBackEveryAcceptedColumnAndAttributionQueue()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var failed = new TaskCompletionSource<FrameDrawOperation>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var enteredB = 0;
+            var transferFailure = new InvalidOperationException("atomic sink failure");
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 1),
+                    new MapViewport(64, 64, 1));
+                var initial = CreatePixelContent("rollback-a", "#ff0000", "credit-a");
+                var initialRevision = model.SetContent(initial.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == initialRevision;
+                });
+                var oldOperation = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                var oldLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                var oldAttribution = control.CurrentAttribution;
+                var oldQueue = control.AttributionNotificationCountForTesting;
+                var oldDepth = control.AttributionCommitDepthForTesting;
+
+                var replacement = CreatePixelContent("rollback-b", "#0000ff", "credit-b");
+                var replacementRevision = model.SetContent(replacement.Content);
+                control.CustomSinkForTesting = operation =>
+                {
+                    if (adapter.SnapshotForTesting?.Revision != replacementRevision
+                        || control.AdapterFrameIdentityForTesting?.SnapshotRevision != replacementRevision
+                        || Interlocked.CompareExchange(ref enteredB, 1, 0) != 0)
+                    {
+                        return;
+                    }
+
+                    Assert.Equal(replacementRevision, control.AdapterFrameIdentityForTesting?.SnapshotRevision);
+                    Assert.Same(replacement.Content, control.AdapterAcceptedSnapshotForTesting?.Content);
+                    failed.TrySetResult(operation);
+                    throw transferFailure;
+                };
+
+                var candidateOperation = await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Eventually(() => control.AdapterFrameIdentityForTesting?.SnapshotRevision == initialRevision);
+                Assert.Same(oldOperation, control.AdapterDrawOperationForTesting);
+                Assert.Same(oldLifetime, control.AdapterFrameLifetimeForTesting);
+                Assert.Same(oldAttribution, control.CurrentAttribution);
+                // Rollback restores the visible accepted tuple only; desired
+                // adapter state remains on the failed B snapshot.
+                Assert.Same(replacement.Content, adapter.SnapshotForTesting?.Content);
+                Assert.Equal(oldQueue, control.AttributionNotificationCountForTesting);
+                Assert.Equal(oldDepth, control.AttributionCommitDepthForTesting);
+                Assert.Equal(1, candidateOperation.DisposeCountForTesting);
+
+                control.CustomSinkForTesting = null;
+                var recovered = CreatePixelContent("rollback-c", "#00ff00", "credit-c");
+                var recoveredRevision = model.SetContent(recovered.Content);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == recoveredRevision
+                        && control.CurrentAttribution?.Entries.SingleOrDefault()?.DisplayText == "credit-c";
+                });
+                Assert.Same(recovered.Content, control.AdapterAcceptedSnapshotForTesting?.Content);
+            }
+            finally
+            {
+                control.CustomSinkForTesting = null;
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();

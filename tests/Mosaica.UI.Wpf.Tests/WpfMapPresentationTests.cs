@@ -515,6 +515,104 @@ public sealed class WpfMapPresentationTests
     }
 
     [Fact]
+    public void A6_P9_2_PendingContentRetainsAcceptedAtomicTupleUntilReplacement()
+    {
+        Exception? failure = null;
+        using var completed = new ManualResetEventSlim();
+        var blocking = new BlockingSource("b");
+        var thread = new Thread(() =>
+        {
+            WpfMapControl? control = null;
+            try
+            {
+                control = new WpfMapControl();
+                control.SetContentForTesting(CreateContent("a", "credit-a"));
+                var model = control.ModelForTesting;
+                model.SetViewport(new MapViewport(320, 200, 1));
+                model.AddOverlay(new MapMarker(
+                    "a-overlay",
+                    new LngLat(0, 0),
+                    new MapOverlayColor(220, 40, 40, 255),
+                    diameter: 8));
+                ApplyUntilAccepted(control, AsRunning(model.Snapshot));
+
+                var old = Assert.IsType<WpfAcceptedPresentation>(control.AdapterForTesting.AcceptedForTesting);
+                var oldBase = old.BaseMap;
+                var oldPresentation = old.Presentation;
+                var oldIdentity = old.Identity;
+                var oldSnapshot = old.Snapshot;
+                var oldAttribution = old.Attribution;
+                var oldLayout = old.AttributionLayout;
+                Assert.Equal("a-overlay", Assert.Single(oldSnapshot.Overlays).Id);
+                Assert.Equal("credit-a", Assert.Single(oldAttribution.Entries).DisplayText);
+
+                model.SetContent(CreateContent("b", "credit-b", blocking));
+                model.ReplaceOverlays([
+                    new MapMarker(
+                        "b-overlay",
+                        new LngLat(1, 1),
+                        new MapOverlayColor(40, 40, 220, 255),
+                        diameter: 8),
+                ]);
+                var pending = model.Snapshot;
+                control.AdapterForTesting.ApplyAsync(AsRunning(pending), CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                Assert.True(blocking.Started.Task.Wait(TimeSpan.FromSeconds(5)));
+
+                // B is configured and fetching, but no B candidate exists.
+                // The accepted A base, presentation, content identity,
+                // attribution and overlay must remain one atomic tuple.
+                var retained = Assert.IsType<WpfAcceptedPresentation>(control.AdapterForTesting.AcceptedForTesting);
+                Assert.Same(old, retained);
+                Assert.Same(oldBase, retained.BaseMap);
+                Assert.Same(oldPresentation, retained.Presentation);
+                Assert.Same(oldIdentity, retained.Identity);
+                Assert.Same(oldSnapshot, retained.Snapshot);
+                Assert.Same(oldAttribution, retained.Attribution);
+                Assert.Same(oldLayout, retained.AttributionLayout);
+                Assert.Equal("a-overlay", Assert.Single(retained.Snapshot.Overlays).Id);
+                Assert.Equal("credit-a", Assert.Single(retained.Attribution.Entries).DisplayText);
+                Assert.DoesNotContain(retained.Snapshot.Overlays, static overlay => overlay.Id == "b-overlay");
+
+                blocking.Release();
+                ApplyUntilAcceptedRevision(control, AsRunning(model.Snapshot), pending.Revision, 320, 200);
+
+                var replacement = Assert.IsType<WpfAcceptedPresentation>(control.AdapterForTesting.AcceptedForTesting);
+                Assert.NotSame(old, replacement);
+                Assert.NotSame(oldBase, replacement.BaseMap);
+                Assert.NotSame(oldPresentation, replacement.Presentation);
+                Assert.NotSame(oldIdentity, replacement.Identity);
+                Assert.NotSame(oldSnapshot, replacement.Snapshot);
+                Assert.NotSame(oldAttribution, replacement.Attribution);
+                Assert.NotSame(oldLayout, replacement.AttributionLayout);
+                Assert.Equal(pending.Revision, replacement.Revision);
+                Assert.Equal("b-overlay", Assert.Single(replacement.Snapshot.Overlays).Id);
+                Assert.Equal("credit-b", Assert.Single(replacement.Attribution.Entries).DisplayText);
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
+            finally
+            {
+                blocking.Release();
+                try { control?.AdapterForTesting.DisposeAsync().GetAwaiter().GetResult(); }
+                catch (Exception exception) { failure ??= exception; }
+                completed.Set();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Mosaica WPF pending atomic tuple test",
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(completed.Wait(TimeSpan.FromSeconds(15)), "STA WPF pending tuple test did not complete.");
+        if (failure is not null)
+            ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    [Fact]
     public void A4_OverlayOnlySnapshotReusesMapIdentityWithoutFrameAcquire()
     {
         Exception? failure = null;
@@ -716,17 +814,24 @@ public sealed class WpfMapPresentationTests
             ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
-    private static MapContent CreateContent()
+    private static MapContent CreateContent(
+        string id = "s",
+        string? attributionText = null,
+        IMvtTileSource? sourceOverride = null)
     {
         var context = StyleDocumentContext.Load(
-            Encoding.UTF8.GetBytes("{\"version\":8,\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"memory://s\"]}},\"layers\":[{\"id\":\"test-fill\",\"type\":\"fill\",\"source\":\"s\",\"source-layer\":\"s\"}]}"),
+            Encoding.UTF8.GetBytes($"{{\"version\":8,\"sources\":{{\"{id}\":{{\"type\":\"vector\",\"tiles\":[\"memory://{id}\"]}}}},\"layers\":[{{\"id\":\"test-fill\",\"type\":\"fill\",\"source\":\"{id}\",\"source-layer\":\"{id}\"}}]}}"),
             new StyleBaseLocation("wpf-test"));
         var input = new AttributionDeclarationInput(
             AttributionInputKind.Caller,
             0,
-            AttributionDeclaration.NotRequired("wpf test"));
+            attributionText is null
+                ? AttributionDeclaration.NotRequired("wpf test")
+                : AttributionDeclaration.Declared([
+                    new AttributionEntry("provider-" + id, attributionText, Array.Empty<AttributionLink>()),
+                ]));
         var source = MapSourceBinding.CreateCaller(
-            new Source(), context.Style, "s", "wpf-test", AttributionResourceOriginKind.Generated, [input]);
+            sourceOverride ?? new Source(id), context.Style, id, "wpf-test", AttributionResourceOriginKind.Generated, [input]);
         return new MapContent(
             [source], MapStyleBinding.Create(context.Style, [input]),
              new StyleRuntimeBinding(context, new Resolver()), Array.Empty<MapAssetBinding>(), AttributionPolicy.RequireResolved);
@@ -863,6 +968,29 @@ public sealed class WpfMapPresentationTests
             while (value >= 0x80) { output.Add((byte)(value | 0x80)); value >>= 7; }
             output.Add((byte)value);
         }
+    }
+
+    private sealed class BlockingSource(string id) : IMvtTileSource
+    {
+        private readonly TaskCompletionSource _release =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal TaskCompletionSource Started { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public MvtTileSourceDescriptor Descriptor { get; } =
+            new(id, new TilePyramidSpec(0, 4, true));
+
+        public async ValueTask<MvtFetchResult> FetchAsync(
+            TileId tile,
+            CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await _release.Task.WaitAsync(cancellationToken);
+            return MvtFetchResult.FromNoData(tile, NoDataReason.NotFound);
+        }
+
+        internal void Release() => _release.TrySetResult();
     }
 
     private sealed class Resolver : IStyleAssetResolver

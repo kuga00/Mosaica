@@ -25,7 +25,22 @@ internal readonly record struct AttributionHitTarget(Rect Bounds, Uri Uri, int E
 
 internal readonly record struct AttributionPresentationCommit(
     AttributionSnapshot? Previous,
-    AttributionSnapshot Current);
+    AttributionSnapshot Current,
+    AttributionPresentationState PreviousState);
+
+/// <summary>
+/// Internal value capture used by the adapter's accepted-presentation
+/// transaction.  It includes the pending notification state so a recoverable
+/// transfer fault cannot leak a speculative attribution or disturb an older
+/// queued notification.
+/// </summary>
+internal readonly record struct AttributionPresentationState(
+    AttributionSnapshot? Current,
+    AttributionSnapshot[] Notifications,
+    int CommitDepth,
+    bool CommitRequestsDeferredDrain,
+    bool NotificationDrainScheduled,
+    bool NotificationDraining);
 
 public sealed partial class MapControl
 {
@@ -50,6 +65,8 @@ public sealed partial class MapControl
     internal Func<Uri, Task<bool>>? AttributionLauncherForTesting { get; set; }
     internal IReadOnlyList<AttributionHitTarget> AttributionHitTargetsForTesting => _attributionHitTargets;
     internal Exception? AttributionFaultForTesting => _attributionFault;
+    internal int AttributionNotificationCountForTesting => _attributionNotifications.Count;
+    internal int AttributionCommitDepthForTesting => _attributionCommitDepth;
     internal static Action<string>? AttributionRenderStageObserverForTesting { get; set; }
     internal void SetCurrentAttributionForTesting(AttributionSnapshot attribution, bool deferNotification) =>
         SetCurrentAttribution(attribution, deferNotification);
@@ -67,7 +84,14 @@ public sealed partial class MapControl
         ArgumentNullException.ThrowIfNull(attribution);
         if (_currentAttribution?.Revision == attribution.Revision) return null;
 
-        var commit = new AttributionPresentationCommit(_currentAttribution, attribution);
+        var previousState = new AttributionPresentationState(
+            _currentAttribution,
+            _attributionNotifications.ToArray(),
+            _attributionCommitDepth,
+            _attributionCommitRequestsDeferredDrain,
+            _attributionNotificationDrainScheduled,
+            _attributionNotificationDraining);
+        var commit = new AttributionPresentationCommit(_currentAttribution, attribution, previousState);
         _attributionCommitDepth++;
         _attributionCommitRequestsDeferredDrain |= deferNotification;
         _currentAttribution = attribution;
@@ -103,6 +127,25 @@ public sealed partial class MapControl
         }
     }
 
+    /// <summary>
+    /// Restores the exact internal attribution backing and pending queue from
+    /// before a speculative accepted-frame transaction.  No property or
+    /// user-event callback is raised because the speculative value was never
+    /// published.
+    /// </summary>
+    internal void RollbackAttributionPresentation(AttributionPresentationCommit commit)
+    {
+        var state = commit.PreviousState;
+        _currentAttribution = state.Current;
+        _attributionNotifications.Clear();
+        foreach (var attribution in state.Notifications)
+            _attributionNotifications.Enqueue(attribution);
+        _attributionCommitDepth = state.CommitDepth;
+        _attributionCommitRequestsDeferredDrain = state.CommitRequestsDeferredDrain;
+        _attributionNotificationDrainScheduled = state.NotificationDrainScheduled;
+        _attributionNotificationDraining = state.NotificationDraining;
+    }
+
     internal void CommitAdapterBlankPresentation(AttributionSnapshot attribution)
     {
         RetireAdapterFrame();
@@ -111,7 +154,11 @@ public sealed partial class MapControl
 
     internal void CommitAdapterLoadingPresentation(AttributionSnapshot attribution)
     {
-        if (_adapterDrawOperation is null) SetCurrentAttribution(attribution);
+        // Loading attribution is only visible before the first accepted
+        // frame.  A detached control may have no compositor operation while
+        // still retaining an accepted capture, so checking the operation
+        // alone would incorrectly publish desired B attribution over A.
+        if (_adapterAcceptedSnapshot is null) SetCurrentAttribution(attribution);
     }
 
     private void SetCurrentAttribution(AttributionSnapshot attribution, bool deferNotification = false)
@@ -119,7 +166,7 @@ public sealed partial class MapControl
         var commit = BeginAttributionPresentation(attribution, deferNotification);
         if (commit is not { } value) return;
         PublishAttributionPresentation(value);
-        if (!deferNotification) RequestInvalidate();
+        if (!deferNotification) RequestAdapterInvalidateSafe();
     }
 
     private void StartAttributionNotificationDrain(bool deferDrain)
@@ -168,7 +215,7 @@ public sealed partial class MapControl
     private void OnAttributionDisplayModeChanged()
     {
         HideAttributionOverlay();
-        RequestInvalidate();
+        RequestAdapterInvalidateSafe();
     }
 
     private void RenderAttributionOverlay(DrawingContext context)

@@ -35,7 +35,8 @@ internal readonly record struct AdapterFrameIdentity(
 internal sealed record AdapterFrameCandidate(
     MultiSourceMapFrame Frame,
     AdapterFrameIdentity Identity,
-    AttributionSnapshot Attribution);
+    AttributionSnapshot Attribution,
+    MapSnapshot Snapshot);
 
 internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
 {
@@ -74,6 +75,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
 
     internal ulong? AcceptedRevision { get { lock (_gate) return _acceptedRevision; } }
     internal bool IsInputEnabled { get { lock (_gate) return !_disposed && !_unavailable && _attached && !_stopped && _snapshot?.IsRunning == true; } }
+    internal bool IsAttachedForTesting { get { lock (_gate) return _attached; } }
     internal int BranchCount => _session.BranchCount;
     internal MultiSourceMapSession SessionForTesting => _session;
     internal AcceptedFrameLifetime? TryCreateFrameLifetimeForTesting()
@@ -143,16 +145,40 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
 
     internal void SetAttached(bool attached)
     {
-        MapSnapshot? snapshot = null;
+        if (!attached && _control.TryAbortAdapterTransactionForDetach())
+        {
+            // The detach abort restores the last accepted frame/capture and
+            // retires only the compositor operation.  Do not expose the
+            // desired snapshot while the control is detached.
+        }
+
+        MapSnapshot? acceptedSnapshot = null;
         lock (_gate)
         {
             if (_disposed || _unavailable) return;
             _attached = attached;
-            if (attached && !_stopped && _snapshot is { IsRunning: true, Content: not null } current)
-                snapshot = current;
+            if (attached && !_stopped)
+                acceptedSnapshot = _control.AdapterAcceptedSnapshotForTesting;
         }
-        if (snapshot is null) _control.RetireAdapterOverlay();
-        else _control.CommitAdapterOverlay(snapshot);
+        if (!attached)
+        {
+            _control.RetireAdapterOverlay();
+        }
+        else if (acceptedSnapshot is not null)
+        {
+            _control.RestoreAcceptedAdapterOverlay(acceptedSnapshot);
+        }
+        else if (!_control.IsAttachedToVisualTreeForTesting)
+        {
+            _control.RestorePendingAdapterOverlayForTesting();
+        }
+        else
+        {
+            // A first candidate has not been accepted yet.  Loading
+            // attribution is allowed, but an overlay has no base frame to
+            // belong to and therefore stays hidden.
+            _control.RetireAdapterOverlay();
+        }
     }
 
     internal bool RequestCamera(MapCamera camera) =>
@@ -193,6 +219,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
         }
         AdapterFrameIdentity identity = default;
         AttributionSnapshot? attribution = null;
+        MapSnapshot? snapshot = null;
         var rejected = false;
         lock (_gate)
         {
@@ -211,7 +238,8 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
                     frame.Items.Count,
                     frame.LabelPlanForTesting.Placements.Count,
                     _content.Sources.Select(static source => source.ResourceKey.BindingId).ToArray());
-                attribution = _snapshot!.Attribution;
+                snapshot = _snapshot;
+                attribution = snapshot?.Attribution;
             }
         }
         if (rejected)
@@ -221,7 +249,12 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
             LastRejectedFrameDisposeCountForTesting = frame.DisposeCountForTesting;
             return null;
         }
-        return new AdapterFrameCandidate(frame, identity, attribution!);
+        if (snapshot is null)
+        {
+            frame.Dispose();
+            return null;
+        }
+        return new AdapterFrameCandidate(frame, identity, attribution!, snapshot);
     }
 
     internal AdapterFrameIdentity CreateFrameIdentityForTesting(
@@ -354,6 +387,12 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfUnavailable();
 
+        // A sink/property callback may synchronously apply a newer desired
+        // snapshot while an accepted candidate is being handed off.  Keep
+        // that update on the pending-render side of the transaction so the
+        // candidate that follows the handoff cannot be lost.
+        _control.MarkAdapterPresentationPendingRender();
+
         lock (_gate)
         {
             if (_acceptedRevision is { } revision && snapshot.Revision < revision) return;
@@ -361,13 +400,11 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
 
         var equal = false;
         MapContent? previousContent;
-        MapSnapshot? previousSnapshot;
         bool sessionContentRetired;
         bool attached;
         lock (_gate)
         {
             equal = _acceptedRevision == snapshot.Revision;
-            previousSnapshot = _snapshot;
             previousContent = _content;
             sessionContentRetired = _sessionContentRetired;
             _acceptedRevision = snapshot.Revision;
@@ -390,12 +427,18 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
             return;
         }
 
-        var overlayOnly = previousSnapshot is not null
-            && ReferenceEquals(previousSnapshot.Content, snapshot.Content)
-            && previousSnapshot.Camera == snapshot.Camera
-            && previousSnapshot.Viewport == snapshot.Viewport
-            && SourceIdsEqual(previousSnapshot.VisibleSourceIds, snapshot.VisibleSourceIds)
-            && ReferenceEquals(previousSnapshot.Attribution, snapshot.Attribution);
+        // Overlay-only is defined against the currently visible accepted
+        // capture, not merely against the previous desired snapshot.  A
+        // content update followed immediately by an overlay update can be
+        // coalesced into two ApplyOnUi calls; treating the second one as
+        // overlay-only would otherwise publish B's overlay over A's frame.
+        var acceptedSnapshot = _control.AdapterAcceptedSnapshotForTesting;
+        var overlayOnly = acceptedSnapshot is not null
+            && ReferenceEquals(acceptedSnapshot.Content, snapshot.Content)
+            && acceptedSnapshot.Camera == snapshot.Camera
+            && acceptedSnapshot.Viewport == snapshot.Viewport
+            && SourceIdsEqual(acceptedSnapshot.VisibleSourceIds, snapshot.VisibleSourceIds)
+            && ReferenceEquals(acceptedSnapshot.Attribution, snapshot.Attribution);
         if (sessionContentRetired || (!equal && !overlayOnly) || !ReferenceEquals(previousContent, snapshot.Content))
         {
             var bindings = snapshot.Content.Sources
@@ -419,8 +462,25 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
                 _stopped = false;
                 _sessionGeneration = _session.Generation;
             }
-            if (attached) _control.CommitAdapterOverlay(snapshot);
-            else _control.RetireAdapterOverlay();
+            if (overlayOnly)
+            {
+                // Overlay-only changes are the one exception to the
+                // accepted-candidate rule: the existing frame may be reused,
+                // but the frame and the new overlay capture are still swapped
+                // as one accepted presentation.
+                _control.CommitAdapterOverlay(snapshot);
+            }
+            else if (_control.AdapterAcceptedSnapshotForTesting is null)
+            {
+                if (!attached) _control.RetireAdapterOverlay();
+                else _control.CommitAdapterOverlay(snapshot);
+            }
+            else if (!attached)
+            {
+                // An accepted capture survives detachment, while its
+                // compositor operation is retired by SetAttached(false).
+                _control.RetireAdapterOverlay();
+            }
             _control.CommitAdapterLoadingPresentation(snapshot.Attribution);
         }
         else
@@ -565,6 +625,60 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
 
 public sealed partial class MapControl
 {
+    private enum AdapterTransactionOutcome
+    {
+        Active,
+        Committed,
+        RolledBack,
+        TerminalAborted,
+        Detached,
+    }
+
+    private sealed class AdapterPresentationTransaction
+    {
+        internal AdapterPresentationTransaction(
+            FrameDrawOperation candidateOwner,
+            AcceptedFrameLifetime candidateLifetime,
+            OverlayDrawOperation? candidateOverlay,
+            AdapterFrameIdentity candidateIdentity,
+            MapSnapshot candidateSnapshot,
+            FrameDrawOperation? previousOwner,
+            AcceptedFrameLifetime? previousLifetime,
+            OverlayDrawOperation? previousOverlay,
+            AdapterFrameIdentity? previousIdentity,
+            MapSnapshot? previousSnapshot,
+            MapSnapshot? previousFrameSnapshot,
+            AttributionPresentationCommit? attributionCommit)
+        {
+            CandidateOwner = candidateOwner;
+            CandidateLifetime = candidateLifetime;
+            CandidateOverlay = candidateOverlay;
+            CandidateIdentity = candidateIdentity;
+            CandidateSnapshot = candidateSnapshot;
+            PreviousOwner = previousOwner;
+            PreviousLifetime = previousLifetime;
+            PreviousOverlay = previousOverlay;
+            PreviousIdentity = previousIdentity;
+            PreviousSnapshot = previousSnapshot;
+            PreviousFrameSnapshot = previousFrameSnapshot;
+            AttributionCommit = attributionCommit;
+        }
+
+        internal FrameDrawOperation CandidateOwner { get; }
+        internal AcceptedFrameLifetime CandidateLifetime { get; }
+        internal OverlayDrawOperation? CandidateOverlay { get; }
+        internal AdapterFrameIdentity CandidateIdentity { get; }
+        internal MapSnapshot CandidateSnapshot { get; }
+        internal FrameDrawOperation? PreviousOwner { get; set; }
+        internal AcceptedFrameLifetime? PreviousLifetime { get; set; }
+        internal OverlayDrawOperation? PreviousOverlay { get; set; }
+        internal AdapterFrameIdentity? PreviousIdentity { get; }
+        internal MapSnapshot? PreviousSnapshot { get; }
+        internal MapSnapshot? PreviousFrameSnapshot { get; }
+        internal AttributionPresentationCommit? AttributionCommit { get; }
+        internal AdapterTransactionOutcome Outcome { get; set; }
+    }
+
     private MapPresentationMode _presentationMode;
     private AvaloniaMapPresentationAdapter? _presentationAdapter;
     private bool _adapterApply;
@@ -572,6 +686,15 @@ public sealed partial class MapControl
     private AcceptedFrameLifetime? _adapterFrameOwner;
     private OverlayDrawOperation? _adapterOverlayOperation;
     private AdapterFrameIdentity? _adapterFrameIdentity;
+    private MapSnapshot? _adapterAcceptedSnapshot;
+    // The immutable snapshot that produced the currently retained base frame.
+    // Overlay-only commits advance _adapterAcceptedSnapshot without replacing
+    // this capture, so a visual render cannot churn an identical session frame.
+    private MapSnapshot? _adapterFrameSnapshot;
+    private MapSnapshot? _adapterPendingOverlaySnapshot;
+    private AdapterPresentationTransaction? _adapterPresentationTransaction;
+    private bool _adapterPendingRender;
+    private bool _adapterTransferInProgress;
     private Action<FrameDrawOperation>? _transferPresentationInjectionForTesting;
     private Action<Exception>? _transferFailureObserverForTesting;
 
@@ -586,6 +709,16 @@ public sealed partial class MapControl
     internal AcceptedFrameLifetime? AdapterFrameLifetimeForTesting => _adapterFrameOwner;
     internal OverlayDrawOperation? AdapterOverlayOperationForTesting => _adapterOverlayOperation;
     internal AdapterFrameIdentity? AdapterFrameIdentityForTesting => _adapterFrameIdentity;
+    internal MapSnapshot? AdapterAcceptedSnapshotForTesting => _adapterAcceptedSnapshot;
+    internal bool IsAttachedToVisualTreeForTesting => this.IsAttachedToVisualTree();
+
+    internal void MarkAdapterPresentationPendingRender()
+    {
+        EnsureUiThread();
+        if (_adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active })
+            _adapterPendingRender = true;
+    }
+
     /// <summary>
     /// Instance-local failure injection immediately inside this control's
     /// candidate presentation transfer.  The production path leaves this null
@@ -679,6 +812,20 @@ public sealed partial class MapControl
     private bool TryRenderPresentationAdapter(DrawingContext context)
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
+
+        // A compositor/sink callback may synchronously request another render.
+        // While an accepted transaction is in flight the candidate admission
+        // point is deliberately closed; the already-linearized tuple is the
+        // only tuple that may be drawn and the next desired generation is
+        // retried by the invalidation issued when the transaction ends.
+        if (_adapterTransferInProgress
+            || _adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active })
+        {
+            _adapterPendingRender = true;
+            RenderRetainedAdapterFrame(context);
+            return true;
+        }
+
         var candidate = _presentationAdapter!.TryAcquireFrameCandidate();
         if (candidate is null)
         {
@@ -688,6 +835,8 @@ public sealed partial class MapControl
 
         AcceptedFrameLifetime? lifetime = null;
         FrameDrawOperation? owner = null;
+        FrameDrawOperation? presentation = null;
+        AdapterPresentationTransaction? transaction = null;
         var committed = false;
         var transferAttempted = false;
         var transferSucceeded = false;
@@ -695,7 +844,7 @@ public sealed partial class MapControl
         {
             lifetime = new AcceptedFrameLifetime(candidate.Frame);
             owner = new FrameDrawOperation(lifetime.AcquireOwnerReference());
-            if (!CanAdmitAdapterFrame(candidate.Identity))
+            if (!CanAdmitAdapterFrame(candidate))
             {
                 owner.Dispose();
                 owner = null;
@@ -709,7 +858,6 @@ public sealed partial class MapControl
             // owner ref in the retained marker until it is retired.
             var presentationReference = lifetime.TryAcquirePresentationReference()
                 ?? throw new InvalidOperationException("The accepted frame was retired before transfer.");
-            FrameDrawOperation presentation;
             try
             {
                 presentation = new FrameDrawOperation(presentationReference);
@@ -720,33 +868,86 @@ public sealed partial class MapControl
                 throw;
             }
             transferAttempted = true;
-            TransferCandidatePresentation(presentation, CustomSinkForTesting ?? context.Custom);
-            transferSucceeded = true;
-
-            var previous = _adapterDrawOperation;
-            var previousLifetime = _adapterFrameOwner;
-            _adapterDrawOperation = owner;
-            _adapterFrameOwner = lifetime;
-            _adapterFrameIdentity = candidate.Identity;
-            committed = true;
-            owner = null;
-
-            // Release the previous owner before any external callback can
-            // observe the new accepted identity.  Presentation refs already
-            // transferred from that owner remain valid in their holder.
-            AttributionPresentationCommit? attributionCommit = null;
+            // The test injection is the pre-handoff external boundary.  It
+            // may change the desired state or throw; the accepted tuple is
+            // not changed until the final current check below succeeds.
+            var presentationOperation = presentation!;
+            var priorTransferState = _adapterTransferInProgress;
+            _adapterTransferInProgress = true;
             try
             {
-                attributionCommit = BeginAttributionPresentation(candidate.Attribution);
+                InvokeTransferPresentationInjection(presentationOperation);
             }
             finally
             {
-                ReleaseAcceptedFrame(previous, previousLifetime);
+                _adapterTransferInProgress = priorTransferState;
+            }
+            if (!CanAdmitAdapterFrame(candidate))
+            {
+                presentationOperation.Dispose();
+                owner.Dispose();
+                owner = null;
+                lifetime = null;
+                var retry = _adapterPendingRender;
+                _adapterPendingRender = false;
+                if (retry) RequestAdapterInvalidateAfterRender();
+                RenderRetainedAdapterFrame(context);
+                return true;
             }
 
-            InvokeRenderStageObserverNoThrow("map-labels");
-            if (attributionCommit is { } commit)
-                PublishAttributionPresentation(commit);
+            var candidateOverlay = CreateAdapterOverlay(candidate.Snapshot);
+            var previous = _adapterDrawOperation;
+            var previousLifetime = _adapterFrameOwner;
+            var previousOverlay = _adapterOverlayOperation;
+            var previousIdentity = _adapterFrameIdentity;
+            var previousSnapshot = _adapterAcceptedSnapshot;
+            var previousFrameSnapshot = _adapterFrameSnapshot;
+            var attributionCommit = BeginAttributionPresentation(candidate.Attribution);
+            transaction = new AdapterPresentationTransaction(
+                owner,
+                lifetime,
+                candidateOverlay,
+                candidate.Identity,
+                candidate.Snapshot,
+                previous,
+                previousLifetime,
+                previousOverlay,
+                previousIdentity,
+                previousSnapshot,
+                previousFrameSnapshot,
+                attributionCommit);
+            _adapterPresentationTransaction = transaction;
+
+            // This is the accepted linearization point.  No external
+            // callback is placed between these assignments and the sink
+            // handoff, so a sink observes one coherent B tuple.
+            _adapterDrawOperation = owner;
+            _adapterFrameOwner = lifetime;
+            _adapterFrameIdentity = candidate.Identity;
+            _adapterAcceptedSnapshot = candidate.Snapshot;
+            _adapterFrameSnapshot = candidate.Snapshot;
+            _adapterPendingOverlaySnapshot = null;
+            _adapterOverlayOperation = candidateOverlay;
+
+            TransferAdapterPresentation(presentationOperation, CustomSinkForTesting ?? context.Custom);
+            transferSucceeded = true;
+
+            if (!ReferenceEquals(_adapterPresentationTransaction, transaction)
+                || transaction.Outcome != AdapterTransactionOutcome.Active)
+            {
+                // A sink-side terminal/detach callback already resolved the
+                // transaction and its resources.  The outer handoff cannot
+                // resurrect them.
+                owner = null;
+                lifetime = null;
+                committed = true;
+                return true;
+            }
+
+            CommitAdapterPresentationTransaction(transaction);
+            committed = true;
+            owner = null;
+            lifetime = null;
         }
         catch (Exception exception)
         {
@@ -761,10 +962,24 @@ public sealed partial class MapControl
                 _presentationAdapter?.RecordRenderStageFault(exception);
             }
 
-            if (!committed)
+            if (transaction is { Outcome: AdapterTransactionOutcome.Active } active)
             {
+                RollbackAdapterPresentationTransaction(active);
+                owner = null;
+                lifetime = null;
+                committed = true;
+            }
+            else if (!committed && transaction is null)
+            {
+                try { presentation?.Dispose(); }
+                catch { }
                 try { owner?.Dispose(); }
                 catch { lifetime?.ReleaseOwnerReference(); }
+            }
+            if (transaction is null && _adapterPendingRender)
+            {
+                _adapterPendingRender = false;
+                RequestAdapterInvalidateAfterRender();
             }
             if (transferAttempted && !transferSucceeded && !processFatal)
             {
@@ -778,6 +993,17 @@ public sealed partial class MapControl
 
     private void RenderRetainedAdapterFrame(DrawingContext context)
     {
+        // A custom sink can synchronously re-enter Render.  The outer sink is
+        // already presenting the accepted tuple, so submitting it again
+        // would recurse indefinitely (and could admit a newer candidate).
+        // Record the retry and let the outer transaction schedule the next
+        // pass instead.
+        if (_adapterTransferInProgress)
+        {
+            _adapterPendingRender = true;
+            return;
+        }
+
         if (_adapterFrameOwner is { } lifetime)
         {
             var presentationReference = lifetime.TryAcquirePresentationReference();
@@ -794,7 +1020,7 @@ public sealed partial class MapControl
             }
             try
             {
-                TransferPresentation(presentation, CustomSinkForTesting ?? context.Custom);
+                TransferAdapterPresentation(presentation, CustomSinkForTesting ?? context.Custom);
             }
             catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
             {
@@ -823,19 +1049,253 @@ public sealed partial class MapControl
         }
     }
 
+    private void CommitAdapterPresentationTransaction(AdapterPresentationTransaction transaction)
+    {
+        if (transaction.Outcome != AdapterTransactionOutcome.Active
+            || !ReferenceEquals(_adapterPresentationTransaction, transaction))
+        {
+            return;
+        }
+
+        var priorTransferState = _adapterTransferInProgress;
+        _adapterTransferInProgress = true;
+        try
+        {
+            InvokeRenderStageObserverNoThrow("map-labels");
+            if (transaction.Outcome == AdapterTransactionOutcome.Active
+                && ReferenceEquals(_adapterPresentationTransaction, transaction))
+            {
+                // Keep the token active across the observer boundary.  A
+                // render-stage observer may synchronously terminal-abort the
+                // candidate; in that case it rolls back the un-published
+                // attribution commit and owns all candidate cleanup.
+                var previousOwner = transaction.PreviousOwner;
+                var previousLifetime = transaction.PreviousLifetime;
+                var previousOverlay = transaction.PreviousOverlay;
+                transaction.PreviousOwner = null;
+                transaction.PreviousLifetime = null;
+                transaction.PreviousOverlay = null;
+
+                // Keep A rollback-capable across the observer boundary.  Once
+                // the observer returns with the token still current, B is
+                // committed and the retained A owner/overlay is retired once.
+                ReleaseAcceptedFrame(previousOwner, previousLifetime);
+                previousOverlay?.Dispose();
+                transaction.Outcome = AdapterTransactionOutcome.Committed;
+                _adapterPresentationTransaction = null;
+                if (transaction.AttributionCommit is { } commit
+                    && ReferenceEquals(_adapterAcceptedSnapshot, transaction.CandidateSnapshot)
+                    && ReferenceEquals(_adapterFrameOwner, transaction.CandidateLifetime)
+                    && ReferenceEquals(_currentAttribution, commit.Current))
+                {
+                    PublishAttributionPresentation(commit);
+                }
+            }
+        }
+        finally
+        {
+            _adapterTransferInProgress = priorTransferState;
+        }
+
+        var candidateStillAccepted = ReferenceEquals(_adapterAcceptedSnapshot, transaction.CandidateSnapshot)
+            && ReferenceEquals(_adapterFrameOwner, transaction.CandidateLifetime)
+            && _adapterFrameIdentity == transaction.CandidateIdentity;
+        if (_adapterPendingRender)
+        {
+            _adapterPendingRender = false;
+            if (candidateStillAccepted)
+                RequestAdapterInvalidateAfterRender();
+        }
+    }
+
+    private void RollbackAdapterPresentationTransaction(AdapterPresentationTransaction transaction)
+    {
+        if (transaction.Outcome != AdapterTransactionOutcome.Active
+            || !ReferenceEquals(_adapterPresentationTransaction, transaction))
+        {
+            return;
+        }
+
+        _adapterPresentationTransaction = null;
+        if (transaction.AttributionCommit is { } commit)
+            RollbackAttributionPresentation(commit);
+
+        _adapterDrawOperation = transaction.PreviousOwner;
+        _adapterFrameOwner = transaction.PreviousLifetime;
+        _adapterFrameIdentity = transaction.PreviousIdentity;
+        _adapterAcceptedSnapshot = transaction.PreviousSnapshot;
+        _adapterFrameSnapshot = transaction.PreviousFrameSnapshot;
+        _adapterOverlayOperation = transaction.PreviousOverlay;
+
+        transaction.Outcome = AdapterTransactionOutcome.RolledBack;
+        transaction.CandidateOverlay?.Dispose();
+        transaction.CandidateOwner.Dispose();
+
+        if (_adapterPendingRender)
+        {
+            _adapterPendingRender = false;
+            RequestAdapterInvalidateAfterRender();
+        }
+    }
+
+    private void DetachAdapterPresentationTransaction(AdapterPresentationTransaction transaction)
+    {
+        if (transaction.Outcome != AdapterTransactionOutcome.Active
+            || !ReferenceEquals(_adapterPresentationTransaction, transaction))
+        {
+            return;
+        }
+
+        _adapterPresentationTransaction = null;
+        if (transaction.AttributionCommit is { } commit)
+            RollbackAttributionPresentation(commit);
+
+        // Keep the accepted A frame/capture, but detach retires every
+        // compositor overlay operation.  Reattach creates a fresh operation
+        // from the restored immutable capture.
+        _adapterDrawOperation = transaction.PreviousOwner;
+        _adapterFrameOwner = transaction.PreviousLifetime;
+        _adapterFrameIdentity = transaction.PreviousIdentity;
+        _adapterAcceptedSnapshot = transaction.PreviousSnapshot;
+        _adapterFrameSnapshot = transaction.PreviousFrameSnapshot;
+        _adapterOverlayOperation = null;
+
+        transaction.Outcome = AdapterTransactionOutcome.Detached;
+        _adapterPendingRender = false;
+        transaction.CandidateOwner.Dispose();
+        transaction.CandidateOverlay?.Dispose();
+        transaction.PreviousOverlay?.Dispose();
+    }
+
+    private void AbortAdapterPresentationTransaction(AdapterPresentationTransaction transaction)
+    {
+        if (transaction.Outcome != AdapterTransactionOutcome.Active
+            || !ReferenceEquals(_adapterPresentationTransaction, transaction))
+        {
+            return;
+        }
+
+        _adapterPresentationTransaction = null;
+        if (transaction.AttributionCommit is { } commit)
+            RollbackAttributionPresentation(commit);
+
+        var currentOwner = _adapterDrawOperation;
+        var currentLifetime = _adapterFrameOwner;
+        var currentOverlay = _adapterOverlayOperation;
+        _adapterDrawOperation = null;
+        _adapterFrameOwner = null;
+        _adapterOverlayOperation = null;
+        _adapterFrameIdentity = null;
+        _adapterAcceptedSnapshot = null;
+        _adapterFrameSnapshot = null;
+        _adapterPendingRender = false;
+        transaction.Outcome = AdapterTransactionOutcome.TerminalAborted;
+
+        // Both the old accepted tuple and the candidate tuple are
+        // invalidated by a terminal transition.  Operations are idempotent,
+        // which also covers a sink that is concurrently disposing its
+        // transferred presentation reference.
+        ReleaseAcceptedFrame(currentOwner, currentLifetime);
+        var previousOwner = transaction.PreviousOwner;
+        var previousLifetime = transaction.PreviousLifetime;
+        transaction.PreviousOwner = null;
+        transaction.PreviousLifetime = null;
+        ReleaseAcceptedFrame(previousOwner, previousLifetime);
+        currentOverlay?.Dispose();
+        transaction.PreviousOverlay?.Dispose();
+    }
+
     internal void CommitAdapterOverlay(MapSnapshot snapshot)
     {
         EnsureUiThread();
         ArgumentNullException.ThrowIfNull(snapshot);
-        if (_adapterOverlayOperation is { } current
-            && current.SnapshotRevision == snapshot.Revision
-            && ReferenceEquals(current.CapturedOverlays, snapshot.Overlays))
+        if (_adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active })
+        {
+            // A nested desired update must not mutate the tuple currently
+            // being handed to the compositor.  Its candidate is admitted by
+            // the invalidation scheduled when the outer transaction ends.
+            _adapterPendingRender = true;
             return;
-        var operation = snapshot.Overlays.Count == 0 ? null : new OverlayDrawOperation(snapshot);
+        }
+
+        // There is no accepted frame to which an overlay can belong yet.  In
+        // particular, an initial loading snapshot attached to a visual must
+        // not publish markers ahead of its first frame candidate.  A control
+        // that has not entered a visual tree can still use this method as a
+        // deterministic, non-visible overlay bookkeeping seam; that pending
+        // operation is retired when a visual is attached or a frame is
+        // retired, and it never becomes part of the accepted capture.
+        var hasAcceptedSnapshot = _adapterAcceptedSnapshot is not null;
+        if (!hasAcceptedSnapshot && this.IsAttachedToVisualTree()) return;
+
+        var operation = _presentationAdapter?.IsAttachedForTesting == true
+            ? CreateAdapterOverlay(snapshot)
+            : null;
+        var previous = _adapterOverlayOperation;
+        if (hasAcceptedSnapshot)
+        {
+            _adapterAcceptedSnapshot = snapshot;
+            _adapterPendingOverlaySnapshot = null;
+        }
+        else
+            _adapterPendingOverlaySnapshot = snapshot;
+        if (ReferenceEquals(previous?.CapturedOverlays, snapshot.Overlays)
+            && previous?.SnapshotRevision == snapshot.Revision)
+        {
+            operation?.Dispose();
+            return;
+        }
+        _adapterOverlayOperation = operation;
+        previous?.Dispose();
+        RequestAdapterInvalidateSafe();
+    }
+
+    private static OverlayDrawOperation? CreateAdapterOverlay(MapSnapshot snapshot) =>
+        snapshot.Overlays.Count == 0 ? null : new OverlayDrawOperation(snapshot);
+
+    /// <summary>
+    /// Recreates only the compositor operation from the last accepted
+    /// immutable capture.  The desired adapter snapshot is intentionally not
+    /// consulted, so a detached adapter cannot display pending B overlays on
+    /// an accepted A frame after reattach.
+    /// </summary>
+    internal void RestoreAcceptedAdapterOverlay(MapSnapshot acceptedSnapshot)
+    {
+        EnsureUiThread();
+        ArgumentNullException.ThrowIfNull(acceptedSnapshot);
+        if (!ReferenceEquals(_adapterAcceptedSnapshot, acceptedSnapshot)) return;
+        var operation = CreateAdapterOverlay(acceptedSnapshot);
+        var previous = _adapterOverlayOperation;
+        _adapterPendingOverlaySnapshot = null;
+        _adapterOverlayOperation = operation;
+        previous?.Dispose();
+        RequestAdapterInvalidateSafe();
+    }
+
+    internal void RestorePendingAdapterOverlayForTesting()
+    {
+        EnsureUiThread();
+        if (_adapterAcceptedSnapshot is not null
+            || this.IsAttachedToVisualTree()
+            || _adapterPendingOverlaySnapshot is not { } pending)
+        {
+            return;
+        }
+
+        var operation = CreateAdapterOverlay(pending);
         var previous = _adapterOverlayOperation;
         _adapterOverlayOperation = operation;
         previous?.Dispose();
-        RequestInvalidate();
+        RequestAdapterInvalidateSafe();
+    }
+
+    internal bool TryAbortAdapterTransactionForDetach()
+    {
+        EnsureUiThread();
+        if (_adapterPresentationTransaction is not { Outcome: AdapterTransactionOutcome.Active } transaction)
+            return false;
+        DetachAdapterPresentationTransaction(transaction);
+        return true;
     }
 
     internal void RetireAdapterOverlay()
@@ -843,8 +1303,10 @@ public sealed partial class MapControl
         EnsureUiThread();
         var operation = _adapterOverlayOperation;
         _adapterOverlayOperation = null;
+        if (this.IsAttachedToVisualTree())
+            _adapterPendingOverlaySnapshot = null;
         operation?.Dispose();
-        RequestInvalidate();
+        RequestAdapterInvalidateSafe();
     }
 
     internal void RenderAdapterOverlay(DrawingContext context)
@@ -869,12 +1331,19 @@ public sealed partial class MapControl
             _cameraBatch = false;
             _adapterApply = false;
         }
-        RequestInvalidate();
+        RequestAdapterInvalidateSafe();
     }
 
     internal void RetireAdapterFrame()
     {
         EnsureUiThread();
+        if (_adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active } transaction)
+        {
+            HideAttributionOverlay();
+            AbortAdapterPresentationTransaction(transaction);
+            return;
+        }
+
         HideAttributionOverlay();
         var operation = _adapterDrawOperation;
         var frameOwner = _adapterFrameOwner;
@@ -883,15 +1352,44 @@ public sealed partial class MapControl
         _adapterFrameOwner = null;
         _adapterOverlayOperation = null;
         _adapterFrameIdentity = null;
+        _adapterAcceptedSnapshot = null;
+        _adapterFrameSnapshot = null;
+        _adapterPendingRender = false;
+        _adapterPendingOverlaySnapshot = null;
         ReleaseAcceptedFrame(operation, frameOwner);
         overlay?.Dispose();
-        RequestInvalidate();
+        RequestAdapterInvalidateSafe();
     }
 
     internal void RequestAdapterInvalidate()
     {
         if (_disposed || _presentationMode != MapPresentationMode.AdapterLive) return;
+        if (_adapterTransferInProgress)
+        {
+            _adapterPendingRender = true;
+            return;
+        }
         RequestInvalidate();
+    }
+
+    private void RequestAdapterInvalidateSafe()
+    {
+        if (_adapterTransferInProgress)
+        {
+            _adapterPendingRender = true;
+            return;
+        }
+
+        RequestInvalidate();
+    }
+
+    private void RequestAdapterInvalidateAfterRender()
+    {
+        // Avalonia rejects InvalidateVisual while a visual is in its render
+        // callback.  Candidate completion/rollback can discover a pending
+        // desired generation from the compositor sink, so defer exactly one
+        // retry to the dispatcher rather than invalidating recursively.
+        Dispatcher.UIThread.Post(RequestAdapterInvalidate);
     }
 
     internal void ReleasePresentationAdapter(AvaloniaMapPresentationAdapter adapter)
@@ -946,19 +1444,73 @@ public sealed partial class MapControl
         var previous = _adapterDrawOperation;
         var previousFrameOwner = _adapterFrameOwner;
         var attributionCommit = attribution is null ? null : BeginAttributionPresentation(attribution);
+        var acceptedSnapshot = _presentationAdapter?.SnapshotForTesting;
         _adapterDrawOperation = operation;
         _adapterFrameOwner = null;
         _adapterFrameIdentity = identity;
+        if (acceptedSnapshot?.Revision == identity.SnapshotRevision)
+        {
+            _adapterAcceptedSnapshot = acceptedSnapshot;
+            _adapterFrameSnapshot = acceptedSnapshot;
+            _adapterPendingOverlaySnapshot = null;
+        }
         ReleaseAcceptedFrame(previous, previousFrameOwner);
         if (attributionCommit is { } commit)
             PublishAttributionPresentation(commit);
         return true;
     }
 
+    internal bool CanAdmitAdapterFrameForTesting(
+        AdapterFrameIdentity identity,
+        MapSnapshot snapshot)
+    {
+        EnsureUiThread();
+        ArgumentNullException.ThrowIfNull(snapshot);
+        return CanAdmitAdapterFrame(identity, snapshot);
+    }
+
     private static void TransferPresentation(
         FrameDrawOperation operation,
         Action<FrameDrawOperation> sink) =>
         FrameDrawOwnership.Transfer(operation, sink, operation.Dispose);
+
+    private void TransferAdapterPresentation(
+        FrameDrawOperation operation,
+        Action<FrameDrawOperation> sink)
+    {
+        if (_adapterTransferInProgress)
+        {
+            // This path is normally prevented by RenderRetainedAdapterFrame;
+            // keep ownership deterministic if a future caller reaches it.
+            operation.Dispose();
+            return;
+        }
+
+        _adapterTransferInProgress = true;
+        try
+        {
+            TransferPresentation(operation, sink);
+        }
+        finally
+        {
+            _adapterTransferInProgress = false;
+        }
+    }
+
+    private void InvokeTransferPresentationInjection(FrameDrawOperation operation)
+    {
+        try
+        {
+            TransferPresentationInjectionForTesting?.Invoke(operation);
+        }
+        catch
+        {
+            // The enclosing transfer boundary owns cleanup and diagnostics;
+            // this method deliberately keeps the injection itself outside the
+            // accepted tuple transaction.
+            throw;
+        }
+    }
 
     private void TransferCandidatePresentation(
         FrameDrawOperation operation,
@@ -1040,6 +1592,51 @@ public sealed partial class MapControl
                 : current.SessionGeneration - 1,
         };
         return !CanAdmitAdapterFrame(stale);
+    }
+
+    private bool CanAdmitAdapterFrame(AdapterFrameCandidate candidate) =>
+        CanAdmitAdapterFrame(candidate.Identity, candidate.Snapshot);
+
+    private bool CanAdmitAdapterFrame(
+        AdapterFrameIdentity candidateIdentity,
+        MapSnapshot candidateSnapshot) =>
+        !IsOverlayOnlyFrameCandidate(candidateIdentity, candidateSnapshot)
+        && CanAdmitAdapterFrame(candidateIdentity);
+
+    private bool IsOverlayOnlyFrameCandidate(
+        AdapterFrameIdentity identity,
+        MapSnapshot candidateSnapshot)
+    {
+        if (_adapterFrameIdentity is not { } acceptedIdentity
+            || _adapterFrameSnapshot is not { } acceptedFrameSnapshot)
+        {
+            return false;
+        }
+
+        if (identity.SnapshotRevision <= acceptedIdentity.SnapshotRevision
+            || identity.SessionGeneration != acceptedIdentity.SessionGeneration
+            || identity.SubmissionRevision != acceptedIdentity.SubmissionRevision
+            || identity.InvalidationSequence != acceptedIdentity.InvalidationSequence
+            || identity.IsComplete != acceptedIdentity.IsComplete
+            || identity.ItemCount != acceptedIdentity.ItemCount
+            || identity.LabelPlacementCount != acceptedIdentity.LabelPlacementCount
+            || !BindingIdsEqual(identity.BindingIds, acceptedIdentity.BindingIds))
+        {
+            return false;
+        }
+
+        // The frame is reusable only when every map/session input is the same
+        // and the snapshot's sole changed column is the overlay collection.
+        // Camera/content/source/attribution changes must continue through the
+        // normal candidate admission path and obtain a fresh frame.
+        return acceptedFrameSnapshot.IsRunning == candidateSnapshot.IsRunning
+            && ReferenceEquals(acceptedFrameSnapshot.Content, candidateSnapshot.Content)
+            && acceptedFrameSnapshot.Camera == candidateSnapshot.Camera
+            && acceptedFrameSnapshot.Viewport == candidateSnapshot.Viewport
+            && acceptedFrameSnapshot.VisibleSourceIds.SequenceEqual(
+                candidateSnapshot.VisibleSourceIds,
+                StringComparer.Ordinal)
+            && ReferenceEquals(acceptedFrameSnapshot.Attribution, candidateSnapshot.Attribution);
     }
 
     private bool CanAdmitAdapterFrame(

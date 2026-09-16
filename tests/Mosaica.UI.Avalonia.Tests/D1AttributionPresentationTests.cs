@@ -317,6 +317,515 @@ public sealed class D1AttributionPresentationTests
     }
 
     [Fact]
+    public async Task A15_P9_2_PendingContentRetainsAcceptedAtomicTupleUntilReplacement()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 120, Height = 80, Content = control };
+            window.Show();
+            var blocking = new BlockingSource("b");
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 2),
+                    new MapViewport(120, 80, 1));
+                model.SetContent(CreateContent("a", Entry("a", "credit-a")));
+                await model.StartAsync();
+                await Eventually(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                    && control.AdapterDrawOperationForTesting is not null);
+
+                model.AddOverlay(new MapMarker(
+                    "a-overlay",
+                    new LngLat(0, 0),
+                    new MapOverlayColor(220, 40, 40, 255),
+                    diameter: 8));
+                var acceptedA = model.Snapshot;
+                await Eventually(() => adapter.AcceptedRevision == acceptedA.Revision
+                    && control.AdapterDrawOperationForTesting is not null
+                    && control.AdapterOverlayOperationForTesting is not null);
+
+                var oldOperation = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                var oldLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                var oldIdentityNullable = control.AdapterFrameIdentityForTesting;
+                Assert.True(oldIdentityNullable.HasValue);
+                var oldIdentity = oldIdentityNullable.Value;
+                var oldAttribution = Assert.IsType<AttributionSnapshot>(control.CurrentAttribution);
+                var oldOverlay = Assert.IsType<OverlayDrawOperation>(control.AdapterOverlayOperationForTesting);
+                var oldContent = adapter.SnapshotForTesting!.Content;
+                Assert.NotNull(oldContent);
+                var oldBindingId = Assert.Single(oldIdentity.BindingIds);
+                Assert.Equal("a-overlay", Assert.Single(oldOverlay.CapturedOverlays).Id);
+                Assert.Equal("credit-a", Assert.Single(oldAttribution.Entries).DisplayText);
+
+                model.SetContent(CreateContent("b", Entry("b", "credit-b"), blocking));
+                model.ReplaceOverlays([
+                    new MapMarker(
+                        "b-overlay",
+                        new LngLat(1, 1),
+                        new MapOverlayColor(40, 40, 220, 255),
+                        diameter: 8),
+                ]);
+                var pending = model.Snapshot;
+                await blocking.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Eventually(() => adapter.SnapshotForTesting?.Revision == pending.Revision);
+
+                // The session has rebound to B, but its candidate is blocked.
+                // Every column of the accepted A tuple must remain together;
+                // in particular B's attribution/overlay must not be mixed into
+                // A's visible base/presentation.
+                Assert.Same(oldOperation, control.AdapterDrawOperationForTesting);
+                Assert.Same(oldLifetime, control.AdapterFrameLifetimeForTesting);
+                Assert.Equal(oldIdentity, control.AdapterFrameIdentityForTesting);
+                Assert.Same(oldAttribution, control.CurrentAttribution);
+                Assert.Same(oldOverlay, control.AdapterOverlayOperationForTesting);
+                Assert.Same(oldContent, acceptedA.Content);
+                Assert.Equal(oldBindingId, Assert.Single(oldIdentity.BindingIds));
+                Assert.Equal("a-overlay", Assert.Single(oldOverlay.CapturedOverlays).Id);
+                Assert.Equal("credit-a", Assert.Single(oldAttribution.Entries).DisplayText);
+
+                // Detach while B is still pending.  The operation is retired,
+                // but reattach must rebuild from accepted A, never desired B.
+                adapter.SetAttached(false);
+                Assert.Null(control.AdapterOverlayOperationForTesting);
+                adapter.SetAttached(true);
+                Assert.Equal(
+                    "a-overlay",
+                    control.AdapterOverlayOperationForTesting?.CapturedOverlays.SingleOrDefault()?.Id);
+
+                blocking.Release();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is { } identity
+                        && identity.SnapshotRevision == pending.Revision
+                        && control.AdapterOverlayOperationForTesting?.CapturedOverlays.SingleOrDefault()?.Id == "b-overlay"
+                        && ReferenceEquals(control.CurrentAttribution, pending.Attribution)
+                        && control.CurrentAttribution?.Entries.SingleOrDefault()?.DisplayText == "credit-b";
+                });
+
+                var replacement = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                var replacementIdentityNullable = control.AdapterFrameIdentityForTesting;
+                Assert.True(replacementIdentityNullable.HasValue);
+                var replacementIdentity = replacementIdentityNullable.Value;
+                var replacementOverlay = Assert.IsType<OverlayDrawOperation>(control.AdapterOverlayOperationForTesting);
+                Assert.NotSame(oldOperation, replacement);
+                Assert.NotSame(oldLifetime, control.AdapterFrameLifetimeForTesting);
+                Assert.NotEqual(oldBindingId, Assert.Single(replacementIdentity.BindingIds));
+                Assert.NotSame(oldAttribution, control.CurrentAttribution);
+                Assert.NotSame(oldOverlay, replacementOverlay);
+                Assert.Equal("b-overlay", Assert.Single(replacementOverlay.CapturedOverlays).Id);
+                Assert.Equal("credit-b", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
+            }
+            finally
+            {
+                blocking.Release();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A2_P9_2_InitialPendingContentHidesOverlayUntilCandidateAccepted()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 120, Height = 80, Content = control };
+            window.Show();
+            var blocking = new BlockingSource("initial");
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 2),
+                    new MapViewport(120, 80, 1));
+                model.SetContent(CreateContent("initial", Entry("initial", "credit-initial"), blocking));
+                model.AddOverlay(new MapMarker(
+                    "initial-overlay",
+                    new LngLat(0, 0),
+                    new MapOverlayColor(220, 40, 40, 255),
+                    diameter: 8));
+                await model.StartAsync();
+                await blocking.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.Null(control.AdapterFrameIdentityForTesting);
+                Assert.Null(control.AdapterOverlayOperationForTesting);
+                Assert.Equal("credit-initial", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
+
+                blocking.Release();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is not null
+                        && control.AdapterOverlayOperationForTesting?.CapturedOverlays.SingleOrDefault()?.Id == "initial-overlay";
+                });
+            }
+            finally
+            {
+                blocking.Release();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A3_P9_2_OverlayOnlyRenderRetainsFrameOwnerLifetimeIdentityAndSession()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 120, Height = 80, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 2),
+                    new MapViewport(120, 80, 1));
+                model.SetContent(CreateContent("overlay-frame", Entry("overlay-frame", "credit")));
+                model.AddOverlay(new MapMarker(
+                    "overlay-a",
+                    new LngLat(0, 0),
+                    new MapOverlayColor(220, 40, 40, 255),
+                    diameter: 8));
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is not null
+                        && control.AdapterFrameLifetimeForTesting is not null
+                        && control.AdapterOverlayOperationForTesting?.CapturedOverlays.SingleOrDefault()?.Id == "overlay-a";
+                });
+
+                var oldOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                var oldLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                var oldIdentity = Assert.IsType<AdapterFrameIdentity>(control.AdapterFrameIdentityForTesting);
+                var oldSnapshot = Assert.IsType<MapSnapshot>(control.AdapterAcceptedSnapshotForTesting);
+                var oldOverlay = Assert.IsType<OverlayDrawOperation>(control.AdapterOverlayOperationForTesting);
+                var oldGeneration = adapter.SessionGenerationForTesting;
+                var oldSubmission = adapter.SessionSubmissionRevisionForTesting;
+
+                var replacementRevision = model.ReplaceOverlays([
+                    new MapMarker(
+                        "overlay-b",
+                        new LngLat(1, 1),
+                        new MapOverlayColor(40, 40, 220, 255),
+                        diameter: 8),
+                ]);
+                await Eventually(() => adapter.SnapshotForTesting?.Revision == replacementRevision
+                    && control.AdapterOverlayOperationForTesting?.SnapshotRevision == replacementRevision);
+
+                var replacementOverlay = Assert.IsType<OverlayDrawOperation>(control.AdapterOverlayOperationForTesting);
+                Assert.NotSame(oldOverlay, replacementOverlay);
+                Assert.Equal(1, oldOverlay.DisposeCountForTesting);
+                Assert.Same(oldOwner, control.AdapterDrawOperationForTesting);
+                Assert.Same(oldLifetime, control.AdapterFrameLifetimeForTesting);
+                Assert.Equal(oldIdentity, control.AdapterFrameIdentityForTesting);
+                Assert.NotSame(oldSnapshot, control.AdapterAcceptedSnapshotForTesting);
+                Assert.Equal("overlay-b", Assert.Single(replacementOverlay.CapturedOverlays).Id);
+                Assert.Equal(oldGeneration, adapter.SessionGenerationForTesting);
+                Assert.Equal(oldSubmission, adapter.SessionSubmissionRevisionForTesting);
+
+                // Exercise the real visual-tree render after the overlay-only
+                // invalidation.  The same retained tuple must remain visible.
+                control.InvalidateVisual();
+                using (var rendered = window.CaptureRenderedFrame()) Assert.NotNull(rendered);
+
+                // Probe the exact candidate shape that can be produced when a
+                // frame was acquired before an overlay-only snapshot update:
+                // newer SnapshotRevision, but the same session/submission/
+                // invalidation/binding identity and unchanged map inputs.
+                var churnRevision = model.ReplaceOverlays([
+                    new MapMarker(
+                        "overlay-c",
+                        new LngLat(2, 2),
+                        new MapOverlayColor(20, 180, 80, 255),
+                        diameter: 8),
+                ]);
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                var overlayCandidateIdentity = oldIdentity with
+                {
+                    SnapshotRevision = churnRevision,
+                };
+                Assert.False(control.CanAdmitAdapterFrameForTesting(
+                    overlayCandidateIdentity,
+                    model.Snapshot));
+
+                Assert.Same(oldOwner, control.AdapterDrawOperationForTesting);
+                Assert.Same(oldLifetime, control.AdapterFrameLifetimeForTesting);
+                Assert.Equal(oldIdentity, control.AdapterFrameIdentityForTesting);
+                Assert.Equal(oldGeneration, adapter.SessionGenerationForTesting);
+                Assert.Equal(oldSubmission, adapter.SessionSubmissionRevisionForTesting);
+                var churnOverlay = Assert.IsType<OverlayDrawOperation>(control.AdapterOverlayOperationForTesting);
+                Assert.NotSame(replacementOverlay, churnOverlay);
+                Assert.Equal(1, replacementOverlay.DisposeCountForTesting);
+                Assert.Equal("overlay-c", Assert.Single(churnOverlay.CapturedOverlays).Id);
+                Assert.Equal(churnRevision, churnOverlay.SnapshotRevision);
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A4_P9_2_RenderStageObserverTerminalReentryBalancesAttributionAndAllowsLaterCandidate()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 120, Height = 80, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var previousObserver = MapControl.AttributionRenderStageObserverForTesting;
+            var events = new List<ulong>();
+            var observerEntered = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var observerCalls = 0;
+            ulong replacementRevision = 0;
+            ulong terminalRevision = 0;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 2),
+                    new MapViewport(120, 80, 1));
+                control.AttributionSnapshotChanged += (_, args) => events.Add(args.Current.Revision);
+                model.SetContent(CreateContent("observer-a", Entry("observer-a", "credit-a")));
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is not null
+                        && control.CurrentAttribution?.Entries.SingleOrDefault()?.DisplayText == "credit-a";
+                });
+
+                var replacement = CreateContent("observer-b", Entry("observer-b", "credit-b"));
+                MapControl.AttributionRenderStageObserverForTesting = stage =>
+                {
+                    if (stage != "map-labels"
+                        || replacementRevision == 0
+                        || control.AdapterFrameIdentityForTesting?.SnapshotRevision != replacementRevision
+                        || Interlocked.CompareExchange(ref observerCalls, 1, 0) != 0)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        terminalRevision = model.SetContent(null);
+                        var terminal = model.Snapshot;
+                        adapter.ApplyAsync(terminal, CancellationToken.None)
+                            .AsTask().GetAwaiter().GetResult();
+                        Assert.Null(control.AdapterDrawOperationForTesting);
+                        Assert.Null(control.AdapterOverlayOperationForTesting);
+                        Assert.Null(control.AdapterFrameIdentityForTesting);
+                        Assert.Empty(control.CurrentAttribution?.Entries ?? Array.Empty<AttributionEntry>());
+                        Assert.Equal(0, control.AttributionNotificationCountForTesting);
+                        Assert.Equal(0, control.AttributionCommitDepthForTesting);
+                        observerEntered.TrySetResult(true);
+                    }
+                    catch (Exception exception)
+                    {
+                        observerEntered.TrySetException(exception);
+                    }
+                };
+                replacementRevision = model.SetContent(replacement);
+
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return observerEntered.Task.IsCompleted;
+                });
+                await observerEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(1, observerCalls);
+                Assert.DoesNotContain(replacementRevision, events);
+                Assert.Contains(terminalRevision, events);
+                Assert.Null(control.AdapterDrawOperationForTesting);
+                Assert.Null(control.AdapterOverlayOperationForTesting);
+                Assert.Null(control.AdapterFrameIdentityForTesting);
+                Assert.Equal(0, control.AttributionNotificationCountForTesting);
+                Assert.Equal(0, control.AttributionCommitDepthForTesting);
+
+                var followup = CreateContent("observer-c", Entry("observer-c", "credit-c"));
+                var followupRevision = model.SetContent(followup);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == followupRevision
+                        && control.CurrentAttribution?.Entries.SingleOrDefault()?.DisplayText == "credit-c";
+                });
+                Assert.Equal(1, events.Count(revision => revision == followupRevision));
+                Assert.Equal(0, control.AttributionNotificationCountForTesting);
+                Assert.Equal(0, control.AttributionCommitDepthForTesting);
+            }
+            finally
+            {
+                MapControl.AttributionRenderStageObserverForTesting = previousObserver;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A5_P9_2_RenderStageObserverDetachRestoresAcceptedTupleAndReattachesOverlay()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 120, Height = 80, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var blocking = new BlockingSource("detach-b");
+            var previousObserver = MapControl.AttributionRenderStageObserverForTesting;
+            var observerEntered = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var observerCalls = 0;
+            FrameDrawOperation? acceptedAOwner = null;
+            AcceptedFrameLifetime? acceptedALifetime = null;
+            AdapterFrameIdentity acceptedAIdentity = default;
+            MapSnapshot? acceptedASnapshot = null;
+            AttributionSnapshot? acceptedAAttribution = null;
+            OverlayDrawOperation? acceptedAOverlay = null;
+            FrameDrawOperation? candidateBOwner = null;
+            AcceptedFrameLifetime? candidateBLifetime = null;
+            OverlayDrawOperation? candidateBOverlay = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 2),
+                    new MapViewport(120, 80, 1));
+                model.SetContent(CreateContent("detach-a", Entry("detach-a", "credit-a")));
+                model.AddOverlay(new MapMarker(
+                    "detach-a-overlay",
+                    new LngLat(0, 0),
+                    new MapOverlayColor(220, 40, 40, 255),
+                    diameter: 8));
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is not null
+                        && control.AdapterOverlayOperationForTesting?.CapturedOverlays
+                            .SingleOrDefault()?.Id == "detach-a-overlay";
+                });
+
+                acceptedAOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                acceptedALifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                acceptedAIdentity = Assert.IsType<AdapterFrameIdentity>(control.AdapterFrameIdentityForTesting);
+                acceptedASnapshot = Assert.IsType<MapSnapshot>(control.AdapterAcceptedSnapshotForTesting);
+                acceptedAAttribution = Assert.IsType<AttributionSnapshot>(control.CurrentAttribution);
+                acceptedAOverlay = Assert.IsType<OverlayDrawOperation>(control.AdapterOverlayOperationForTesting);
+
+                var replacement = CreateContent("detach-b", Entry("detach-b", "credit-b"), blocking);
+                model.SetContent(replacement);
+                model.ReplaceOverlays([
+                    new MapMarker(
+                        "detach-b-overlay",
+                        new LngLat(1, 1),
+                        new MapOverlayColor(40, 40, 220, 255),
+                        diameter: 8),
+                ]);
+                await blocking.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                MapControl.AttributionRenderStageObserverForTesting = stage =>
+                {
+                    if (stage != "map-labels"
+                        || control.AdapterFrameIdentityForTesting is null
+                        || control.AdapterFrameIdentityForTesting == acceptedAIdentity
+                        || control.AdapterOverlayOperationForTesting?.CapturedOverlays
+                            .SingleOrDefault()?.Id != "detach-b-overlay"
+                        || Interlocked.CompareExchange(ref observerCalls, 1, 0) != 0)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        candidateBOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
+                        candidateBLifetime = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+                        candidateBOverlay = Assert.IsType<OverlayDrawOperation>(control.AdapterOverlayOperationForTesting);
+
+                        adapter.SetAttached(false);
+
+                        Assert.Same(acceptedAOwner, control.AdapterDrawOperationForTesting);
+                        Assert.Same(acceptedALifetime, control.AdapterFrameLifetimeForTesting);
+                        Assert.Equal(acceptedAIdentity, control.AdapterFrameIdentityForTesting);
+                        Assert.Same(acceptedASnapshot, control.AdapterAcceptedSnapshotForTesting);
+                        Assert.Same(acceptedAAttribution, control.CurrentAttribution);
+                        Assert.Null(control.AdapterOverlayOperationForTesting);
+                        observerEntered.TrySetResult(true);
+                    }
+                    catch (Exception exception)
+                    {
+                        observerEntered.TrySetException(exception);
+                    }
+                };
+                blocking.Release();
+
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return observerEntered.Task.IsCompleted;
+                });
+                await observerEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.Equal(1, observerCalls);
+                Assert.Equal(1, candidateBOwner!.DisposeCountForTesting);
+                Assert.True(candidateBLifetime!.IsRetiredForTesting);
+                Assert.Equal(1, candidateBOverlay!.DisposeCountForTesting);
+                Assert.Equal(1, acceptedAOverlay!.DisposeCountForTesting);
+                Assert.Equal(0, acceptedAOwner!.DisposeCountForTesting);
+                Assert.False(acceptedALifetime!.IsRetiredForTesting);
+
+                adapter.SetAttached(true);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterOverlayOperationForTesting?.SnapshotRevision == acceptedASnapshot!.Revision
+                        && control.AdapterOverlayOperationForTesting?.CapturedOverlays
+                            .SingleOrDefault()?.Id == "detach-a-overlay";
+                });
+                var reattachedOverlay = Assert.IsType<OverlayDrawOperation>(control.AdapterOverlayOperationForTesting);
+                Assert.NotSame(acceptedAOverlay, reattachedOverlay);
+                Assert.Equal(acceptedASnapshot!.Revision, reattachedOverlay.SnapshotRevision);
+                Assert.Equal("detach-a-overlay", Assert.Single(reattachedOverlay.CapturedOverlays).Id);
+                Assert.Same(acceptedAOwner, control.AdapterDrawOperationForTesting);
+                Assert.Same(acceptedALifetime, control.AdapterFrameLifetimeForTesting);
+                Assert.Equal(acceptedAIdentity, control.AdapterFrameIdentityForTesting);
+                Assert.Same(acceptedASnapshot, control.AdapterAcceptedSnapshotForTesting);
+            }
+            finally
+            {
+                blocking.Release();
+                MapControl.AttributionRenderStageObserverForTesting = previousObserver;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
     public async Task A12_OverlayUsesPlainTextOrderedLinksAndContainsLauncherOutcomes()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -736,6 +1245,8 @@ public sealed class D1AttributionPresentationTests
 
     private sealed class BlockingSource(string id) : IMvtTileSource
     {
+        internal TaskCompletionSource Started { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _fetchCount;
@@ -744,6 +1255,7 @@ public sealed class D1AttributionPresentationTests
         public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _fetchCount);
+            Started.TrySetResult();
             await _release.Task.WaitAsync(cancellationToken);
             return MvtFetchResult.FromNoData(tile, NoDataReason.NotFound);
         }

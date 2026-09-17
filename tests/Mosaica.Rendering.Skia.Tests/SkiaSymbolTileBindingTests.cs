@@ -1,5 +1,6 @@
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
 using Mosaica.Rendering;
 using Mosaica.Style;
 using SkiaSharp;
@@ -8,6 +9,136 @@ namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed class SkiaSymbolTileBindingTests
 {
+    [Fact]
+    public async Task A2_CoordinatorReadyInheritancePreservesRealSkiaPayloadAndPreparedSymbols()
+    {
+        var context = StyleDocumentContext.Load(
+            "{\"version\":8,\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[]}"u8,
+            new StyleBaseLocation("base"));
+        await using var runtime = new SymbolPreparationRuntime(
+            context,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { });
+        var source = new CoordinatorSymbolSource();
+        var renderer = new SkiaTileRenderer();
+        var preparer = new SkiaSymbolTilePreparer(renderer, runtime);
+        await using var coordinator = new TileLoadCoordinator<SkiaPreparedTile>(
+            source,
+            preparer,
+            new TileLoadCoordinatorOptions(1, 1, 2)
+            {
+                Decoder = static _ => new DecodedVectorTile([]),
+            });
+        var tile = new TileId(0, 0, 0);
+
+        var first = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], context.Style);
+        Assert.Equal(TileLoadOutcomeKind.Ready, (await first.WaitForOutcomeAsync(tile)).Kind);
+        var firstWork = coordinator.CaptureWorkDiagnostics(first);
+        Assert.NotNull(firstWork);
+        var firstAcquire = first.TryAcquire(tile);
+        Assert.True(firstAcquire.IsReady);
+        Assert.NotNull(firstAcquire.Lease);
+        using var firstLease = firstAcquire.Lease!;
+        using var firstPin = firstLease.AcquireDrawPin();
+        var firstRaw = firstPin.Raw;
+
+        // Keep the first generation pinned while the second SubmitSnapshot
+        // performs ready-current inheritance; this is the real coordinator
+        // generation boundary, not two manually fabricated leases.
+        var second = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], context.Style);
+        Assert.Equal(TileLoadOutcomeKind.Ready, (await second.WaitForOutcomeAsync(tile)).Kind);
+        var secondWork = coordinator.CaptureWorkDiagnostics(second);
+        Assert.NotNull(secondWork);
+        var secondAcquire = second.TryAcquire(tile);
+        Assert.True(secondAcquire.IsReady);
+        Assert.NotNull(secondAcquire.Lease);
+        using var secondLease = secondAcquire.Lease!;
+        using var secondPin = secondLease.AcquireDrawPin();
+
+        Assert.Same(firstRaw, secondPin.Raw);
+        Assert.Same(firstRaw.PreparedSymbols, secondPin.Raw.PreparedSymbols);
+        Assert.Equal(firstLease.Key, secondLease.Key);
+        Assert.Equal(firstWork!.FetchStartCount, secondWork!.FetchStartCount);
+        Assert.Equal(firstWork.DecodeStartCount, secondWork.DecodeStartCount);
+        Assert.Equal(firstWork.PrepareStartCount, secondWork.PrepareStartCount);
+        Assert.Equal(firstWork.ReadyCurrentReuseCount + 1, secondWork.ReadyCurrentReuseCount);
+        Assert.Equal(1, source.FetchCount);
+    }
+
+    [Fact]
+    public async Task A6_ContentRevisionChangeCreatesDistinctSkiaPayloadAndIdentity()
+    {
+        var context = StyleDocumentContext.Load(
+            "{\"version\":8,\"sources\":{},\"layers\":[]}"u8,
+            new StyleBaseLocation("base"));
+        await using var runtime = new SymbolPreparationRuntime(
+            context,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { });
+        var preparer = new SkiaSymbolTilePreparer(new SkiaTileRenderer(), runtime);
+        using var first = preparer.PrepareTile(
+            "s",
+            new TileId(0, 0, 0),
+            new DecodedVectorTile([]),
+            context.Style,
+            new TileContentRevision(1));
+        using var second = preparer.PrepareTile(
+            "s",
+            new TileId(0, 0, 0),
+            new DecodedVectorTile([]),
+            context.Style,
+            new TileContentRevision(2));
+
+        Assert.NotEqual(first.Key, second.Key);
+        Assert.NotEqual(first.Key.ContentRevision, second.Key.ContentRevision);
+        Assert.NotSame(first, second);
+        Assert.NotSame(first.PreparedSymbols, second.PreparedSymbols);
+        Assert.Equal(first.Key.ContentRevision, first.PreparedSymbols!.ContentRevision);
+        Assert.Equal(second.Key.ContentRevision, second.PreparedSymbols!.ContentRevision);
+    }
+
+    [Fact]
+    public async Task A6_StyleRevisionChangeDoesNotReuseBoundRuntimePayload()
+    {
+        var firstContext = StyleDocumentContext.Load(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"label\",\"type\":\"symbol\",\"source\":\"s\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"A\"]}}]}"u8,
+            new StyleBaseLocation("style-a"));
+        var secondContext = StyleDocumentContext.Load(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"label\",\"type\":\"symbol\",\"source\":\"s\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"B\",\"text-font\":[\"A\"]}}]}"u8,
+            new StyleBaseLocation("style-b"));
+        await using var firstRuntime = new SymbolPreparationRuntime(
+            firstContext,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { });
+        await using var secondRuntime = new SymbolPreparationRuntime(
+            secondContext,
+            new NoopResolver(),
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { });
+        var renderer = new SkiaTileRenderer();
+        var firstPreparer = new SkiaSymbolTilePreparer(renderer, firstRuntime);
+        var secondPreparer = new SkiaSymbolTilePreparer(renderer, secondRuntime);
+        var tile = new TileId(3, 2, 3);
+        var content = new TileContentRevision(17);
+        using var first = firstPreparer.PrepareTile(
+            "s", tile, new DecodedVectorTile([]), firstContext.Style, content);
+        using var second = secondPreparer.PrepareTile(
+            "s", tile, new DecodedVectorTile([]), secondContext.Style, content);
+
+        Assert.NotEqual(firstContext.Style.Revision, secondContext.Style.Revision);
+        Assert.NotEqual(first.Key.StyleRevision, second.Key.StyleRevision);
+        Assert.Equal(first.Key.SourceId, second.Key.SourceId);
+        Assert.Equal(first.Key.Tile, second.Key.Tile);
+        Assert.Equal(first.Key.ContentRevision, second.Key.ContentRevision);
+        Assert.NotSame(first, second);
+        Assert.NotSame(first.PreparedSymbols, second.PreparedSymbols);
+        Assert.Equal(first.Key.StyleRevision, first.PreparedSymbols!.StyleRevision);
+        Assert.Equal(second.Key.StyleRevision, second.PreparedSymbols!.StyleRevision);
+    }
+
     [Fact]
     public async Task BoundPreparerTransfersExactPayloadAndSkipsNativeSymbolPaths()
     {
@@ -504,6 +635,22 @@ public sealed class SkiaSymbolTileBindingTests
                     new Dictionary<string, MvtValue>()),
             ]),
     ]);
+
+    private sealed class CoordinatorSymbolSource : IMvtTileSource
+    {
+        public MvtTileSourceDescriptor Descriptor { get; } =
+            new("s", new TilePyramidSpec(0, 14, wrapX: true));
+
+        internal int FetchCount;
+
+        public ValueTask<MvtFetchResult> FetchAsync(
+            TileId tile,
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref FetchCount);
+            return new(MvtFetchResult.FromData(tile, [1]));
+        }
+    }
 
     private sealed class NoopResolver : IStyleAssetResolver
     {

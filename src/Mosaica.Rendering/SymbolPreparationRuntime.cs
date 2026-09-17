@@ -25,6 +25,7 @@ internal sealed class SymbolPreparationRuntimeTestHooks
     internal Func<SpritePixelRatio, string, SpriteImageSlice?>? TryGetSprite { get; init; }
     internal Func<SpritePixelRatio, SpriteFailureSnapshot?>? TryGetSpriteFailure { get; init; }
     internal AssetDemandDiagnostics? DemandDiagnostics { get; init; }
+    internal SymbolPreparationDiagnostics? PreparationDiagnostics { get; init; }
 }
 
 /// <summary>
@@ -89,6 +90,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private readonly LineRepeatPhaseRegistry _lineRepeatPhaseRegistry;
     private readonly SpriteAssetManager? _spriteManager;
     private readonly AssetDemandDiagnostics? _demandDiagnostics;
+    private readonly SymbolPreparationDiagnostics? _preparationDiagnostics;
     private readonly SymbolPreparationRuntimeTestHooks? _testHooks;
     private readonly Func<IReadOnlyList<string>, int, GlyphEnsureResult> _ensureRangeRequested;
     private readonly Func<IReadOnlyList<string>, int, GlyphRecord?> _tryGetGlyph;
@@ -143,6 +145,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             ? labelCollector
             : null;
         _demandDiagnostics = testHooks?.DemandDiagnostics;
+        _preparationDiagnostics = testHooks?.PreparationDiagnostics;
         var runtimeGeneration = testHooks?.RuntimeGeneration
             ?? Interlocked.Increment(ref s_nextLineRepeatRuntimeGeneration);
         if (runtimeGeneration <= 0)
@@ -264,6 +267,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal LabelPathDiagnosticCollector? LabelPathCollector => _labelPathCollector;
     internal SpriteAssetManager? SpriteManager => _spriteManager;
     internal AssetDemandDiagnostics? DemandDiagnostics => _demandDiagnostics;
+    internal SymbolPreparationDiagnostics? PreparationDiagnostics => _preparationDiagnostics;
     internal int GlyphReadyCapacity => _glyphReadyCapacity;
     internal bool HasAssetWorkInFlight =>
         _glyphManager.HasPendingWork || (_spriteManager?.HasPendingWork ?? false);
@@ -467,6 +471,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
         ArgumentNullException.ThrowIfNull(decoded);
+        _preparationDiagnostics?.RecordPrepareTileBuildStart();
 
         // Keep the diagnostics-off path byte-for-byte equivalent in behavior
         // to the established preparation pipeline.  In particular, do not
@@ -521,6 +526,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     // therefore this registration is completed even when disposal
                     // is now waiting for this operation to leave.
                     _live.Add(prepared);
+                    _preparationDiagnostics?.RecordPreparedDataPublish();
                     registered = true;
                 }
 
@@ -585,6 +591,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             lock (_gate)
             {
                 _live.Add(prepared);
+                _preparationDiagnostics?.RecordPreparedDataPublish();
                 registered = true;
             }
 
@@ -1463,6 +1470,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
         if (forceRelease is not null)
         {
+            _preparationDiagnostics?.RecordPreparedDataRetirement(forceRelease.Length);
             foreach (var prepared in forceRelease)
             {
                 try { prepared.Dispose(); }
@@ -1831,6 +1839,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         DecodedLayerTraceId decodedTrace,
         FeatureTraceId featureTrace)
     {
+        _preparationDiagnostics?.RecordPointPreparationInvocation();
         var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
         var context = new StyleEvaluationContext(0, feature);
         var failures = new List<RuntimeDiagnosticOccurrence>();
@@ -2035,6 +2044,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         DecodedLayerTraceId? decodedTrace,
         FeatureTraceId? featureTrace)
     {
+        _preparationDiagnostics?.RecordLinePreparationInvocation();
         var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
         var context = new StyleEvaluationContext(0, feature);
         var failures = new List<RuntimeDiagnosticOccurrence>();
@@ -2303,6 +2313,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         Dictionary<PreparedGlyphRequest, int> requestIndex,
         List<PreparedGlyphRequest> requests)
     {
+        _preparationDiagnostics?.RecordPointPreparationInvocation();
         var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
         var context = new StyleEvaluationContext(0, feature);
         var failures = new List<RuntimeDiagnosticOccurrence>();
@@ -2574,6 +2585,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 _state = RuntimeState.Disposed;
             }
 
+            _preparationDiagnostics?.RecordPreparedDataRetirement(retired.Length);
+
             _lineRepeatPhaseRegistry.Dispose();
 
             foreach (var prepared in retired)
@@ -2624,6 +2637,11 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 _state = RuntimeState.Disposed;
             }
 
+            if (retired is not null)
+            {
+                _preparationDiagnostics?.RecordPreparedDataRetirement(retired.Length);
+            }
+
             _lineRepeatPhaseRegistry.Dispose();
 
             if (retired is not null)
@@ -2664,9 +2682,10 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         var start = false;
         var external = false;
+        var removed = false;
         lock (_gate)
         {
-            _live.Remove(prepared);
+            removed = _live.Remove(prepared);
             if (_state == RuntimeState.Disposing && _activeOperations == 0
                 && _live.Count == 0 && !_managerDisposeStarted)
             {
@@ -2681,6 +2700,11 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 external = true;
             }
 
+        }
+
+        if (removed)
+        {
+            _preparationDiagnostics?.RecordPreparedDataRetirement();
         }
 
         _testHooks?.AfterPreparedDisposed?.Invoke(prepared);

@@ -11,6 +11,314 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class MapSessionTests
 {
     [Fact]
+    public async Task A3_CameraAndViewportChangeRetainPreparedResidentAndPublishNewFrame()
+    {
+        const string json =
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"labels\",\"type\":\"symbol\",\"source\":\"source\",\"source-layer\":\"land\",\"layout\":{\"text-field\":\"{name}\",\"text-font\":[\"A\"],\"text-size\":12}}]}";
+        var context = StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("p9-4b"));
+        var preparationDiagnostics = new SymbolPreparationDiagnostics();
+        await using var session = new MapSession(Viewport());
+        var bridge = (IMapSessionDiagnosticsBridge)session;
+        bridge.SetRuntimeFactory((runtimeBinding, invalidate) =>
+            new SymbolPreparationRuntime(
+                runtimeBinding.Context,
+                runtimeBinding.AssetResolver,
+                GlyphBitmapLayout.Create(runtimeBinding.GlyphPaddingX, runtimeBinding.GlyphPaddingY),
+                invalidate,
+                testHooks: new SymbolPreparationRuntimeTestHooks
+                {
+                    PreparationDiagnostics = preparationDiagnostics,
+                }));
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));
+        session.SetSource(new HeadlessRenderTests.DataSource());
+        session.Start();
+
+        var firstHandle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+        foreach (var tile in session.TargetPlacementsForTesting.Select(static item => item.Tile).Distinct())
+        {
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await firstHandle.WaitForOutcomeAsync(tile)).Kind);
+        }
+
+        var coordinator = Assert.IsType<TileLoadCoordinator<SkiaPreparedTile>>(bridge.CoordinatorObject);
+        var observedTile = session.TargetPlacementsForTesting
+            .Select(static item => item.Tile)
+            .Distinct()
+            .First();
+        var firstAcquire = firstHandle.TryAcquire(observedTile);
+        Assert.True(firstAcquire.IsReady);
+        Assert.NotNull(firstAcquire.Lease);
+        using var firstLease = firstAcquire.Lease!;
+        using var firstPin = firstLease.AcquireDrawPin();
+        var firstRaw = firstPin.Raw;
+        var beforeCoordinator = coordinator.CaptureWorkDiagnostics(firstHandle);
+        Assert.NotNull(beforeCoordinator);
+        var beforePreparation = preparationDiagnostics.GetSnapshot();
+        Assert.True(beforePreparation.BuildStarts > 0);
+        Assert.True(beforePreparation.LinePrepares > 0);
+        var beforeSubmission = session.SubmissionRevision;
+        var beforeTarget = session.TargetPlacementsForTesting.ToArray();
+        var nextCamera = new CameraState(
+            session.Viewport.Camera.CenterWorld,
+            session.Viewport.Camera.Zoom,
+            session.Viewport.Camera.BearingDegrees + 15,
+            session.Viewport.Camera.PaddingLogical);
+
+        session.SetCamera(nextCamera);
+        var secondHandle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+        foreach (var tile in session.TargetPlacementsForTesting.Select(static item => item.Tile).Distinct())
+        {
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await secondHandle.WaitForOutcomeAsync(tile)).Kind);
+        }
+
+        var secondAcquire = secondHandle.TryAcquire(observedTile);
+        Assert.True(secondAcquire.IsReady);
+        Assert.NotNull(secondAcquire.Lease);
+        using var secondLease = secondAcquire.Lease!;
+        using var secondPin = secondLease.AcquireDrawPin();
+        Assert.Same(firstRaw, secondPin.Raw);
+        Assert.Same(firstRaw.PreparedSymbols, secondPin.Raw.PreparedSymbols);
+
+        var afterCoordinator = coordinator.CaptureWorkDiagnostics(secondHandle);
+        Assert.NotNull(afterCoordinator);
+        var afterPreparation = preparationDiagnostics.GetSnapshot();
+        Assert.Equal(beforeTarget, session.TargetPlacementsForTesting);
+        Assert.Equal(nextCamera, session.Viewport.Camera);
+        Assert.Equal(beforePreparation.BuildStarts, afterPreparation.BuildStarts);
+        Assert.Equal(beforePreparation.PointPrepares, afterPreparation.PointPrepares);
+        Assert.Equal(beforePreparation.LinePrepares, afterPreparation.LinePrepares);
+        Assert.Equal(beforePreparation.Publishes, afterPreparation.Publishes);
+        Assert.Equal(beforeCoordinator.FetchStartCount, afterCoordinator.FetchStartCount);
+        Assert.Equal(beforeCoordinator.DecodeStartCount, afterCoordinator.DecodeStartCount);
+        Assert.Equal(beforeCoordinator.PrepareStartCount, afterCoordinator.PrepareStartCount);
+        Assert.True(afterCoordinator.ReadyCurrentReuseCount >= beforeCoordinator.ReadyCurrentReuseCount + 1);
+        Assert.True(session.SubmissionRevision > beforeSubmission);
+
+        using var frame = session.TryAcquireFrame();
+        Assert.NotNull(frame);
+        Assert.Equal(nextCamera, frame!.Viewport.Camera);
+
+        var nextMetrics = new ViewportMetrics(session.Viewport.Metrics.LogicalSize, 2);
+        var beforeMetricPreparation = preparationDiagnostics.GetSnapshot();
+        var beforeMetricCoordinator = coordinator.CaptureWorkDiagnostics(secondHandle);
+        session.SetViewportMetrics(nextMetrics);
+        var thirdHandle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+        foreach (var tile in session.TargetPlacementsForTesting.Select(static item => item.Tile).Distinct())
+        {
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await thirdHandle.WaitForOutcomeAsync(tile)).Kind);
+        }
+
+        var thirdAcquire = thirdHandle.TryAcquire(observedTile);
+        Assert.True(thirdAcquire.IsReady);
+        Assert.NotNull(thirdAcquire.Lease);
+        using var thirdLease = thirdAcquire.Lease!;
+        using var thirdPin = thirdLease.AcquireDrawPin();
+        Assert.Same(firstRaw, thirdPin.Raw);
+        Assert.Same(firstRaw.PreparedSymbols, thirdPin.Raw.PreparedSymbols);
+
+        var afterMetricCoordinator = coordinator.CaptureWorkDiagnostics(thirdHandle);
+        Assert.NotNull(afterMetricCoordinator);
+        var afterMetricPreparation = preparationDiagnostics.GetSnapshot();
+        Assert.Equal(beforeMetricPreparation.BuildStarts, afterMetricPreparation.BuildStarts);
+        Assert.Equal(beforeMetricPreparation.PointPrepares, afterMetricPreparation.PointPrepares);
+        Assert.Equal(beforeMetricPreparation.LinePrepares, afterMetricPreparation.LinePrepares);
+        Assert.Equal(beforeMetricPreparation.Publishes, afterMetricPreparation.Publishes);
+        Assert.Equal(beforeMetricCoordinator!.FetchStartCount, afterMetricCoordinator.FetchStartCount);
+        Assert.Equal(beforeMetricCoordinator.DecodeStartCount, afterMetricCoordinator.DecodeStartCount);
+        Assert.Equal(beforeMetricCoordinator.PrepareStartCount, afterMetricCoordinator.PrepareStartCount);
+        Assert.True(afterMetricCoordinator.ReadyCurrentReuseCount >= beforeMetricCoordinator.ReadyCurrentReuseCount + 1);
+        using var metricFrame = session.TryAcquireFrame();
+        Assert.NotNull(metricFrame);
+        Assert.Equal(nextMetrics, metricFrame!.Viewport.Metrics);
+    }
+
+    [Fact]
+    public async Task A5_GlyphAndSpriteAssetInvalidationNotifiesFrameWithoutResubmittingCoverage()
+    {
+        const string json =
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sprite\":\"sprite\",\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"labels\",\"type\":\"symbol\",\"source\":\"source\",\"source-layer\":\"land\",\"layout\":{\"text-field\":\"{name}\",\"text-font\":[\"A\"],\"text-size\":12,\"icon-image\":\"marker\",\"icon-optional\":true}}]}";
+        var context = StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("p9-4b"));
+        var preparationDiagnostics = new SymbolPreparationDiagnostics();
+        Action? invalidate = null;
+        await using var session = new MapSession(Viewport());
+        var bridge = (IMapSessionDiagnosticsBridge)session;
+        bridge.SetRuntimeFactory((runtimeBinding, callback) =>
+        {
+            invalidate = callback;
+            return new SymbolPreparationRuntime(
+                runtimeBinding.Context,
+                runtimeBinding.AssetResolver,
+                GlyphBitmapLayout.Create(runtimeBinding.GlyphPaddingX, runtimeBinding.GlyphPaddingY),
+                callback,
+                testHooks: new SymbolPreparationRuntimeTestHooks
+                {
+                    PreparationDiagnostics = preparationDiagnostics,
+                    EnsureRangeRequested = static (_, _) => GlyphEnsureResult.AlreadyTracked,
+                    TryGetGlyph = static (_, codePoint) => new GlyphRecord(
+                        (uint)codePoint,
+                        new byte[64],
+                        8,
+                        8,
+                        8,
+                        8,
+                        0,
+                        8,
+                        8),
+                    EnsureAtlasRequested = ratio => SpriteEnsureResult.AlreadyTracked(new SpriteAtlasIdentity(
+                        runtimeBinding.AssetResolver,
+                        runtimeBinding.Context.Base,
+                        runtimeBinding.Context.Style.Sprite!,
+                        ratio)),
+                    TryGetSprite = (ratio, name) => ratio == SpritePixelRatio.OneX
+                        ? new SpriteImageSlice(name, ratio, 1, 1, 1, new byte[] { 255, 255, 255, 255 }, false)
+                        : new SpriteImageSlice(name, ratio, 2, 2, 2, new byte[16], false),
+                });
+        });
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));
+        session.SetSource(new HeadlessRenderTests.DataSource());
+        session.Start();
+
+        var handle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+        foreach (var tile in session.TargetPlacementsForTesting.Select(static item => item.Tile).Distinct())
+        {
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(tile)).Kind);
+        }
+
+        var coordinator = Assert.IsType<TileLoadCoordinator<SkiaPreparedTile>>(bridge.CoordinatorObject);
+        var before = coordinator.CaptureWorkDiagnostics(handle);
+        Assert.NotNull(before);
+        var beforePreparation = preparationDiagnostics.GetSnapshot();
+        Assert.True(beforePreparation.BuildStarts > 0);
+        Assert.True(beforePreparation.LinePrepares > 0);
+        Assert.True(beforePreparation.Publishes > 0);
+        var beforeGeneration = session.Generation;
+        var beforeSubmission = session.SubmissionRevision;
+        var beforeHandle = session.CurrentHandleForTesting;
+        var observedTile = session.TargetPlacementsForTesting
+            .Select(static item => item.Tile)
+            .Distinct()
+            .First();
+        var beforeAcquire = handle.TryAcquire(observedTile);
+        Assert.True(beforeAcquire.IsReady);
+        Assert.NotNull(beforeAcquire.Lease);
+        using var beforeLease = beforeAcquire.Lease!;
+        using var beforePin = beforeLease.AcquireDrawPin();
+        var beforeRaw = beforePin.Raw;
+        Assert.NotNull(beforeRaw.PreparedSymbols);
+        var invalidations = 0;
+        var invalidationFrames = new System.Collections.Concurrent.ConcurrentQueue<
+            (MapFrame Frame, MapFrameInvalidatedEventArgs Args)>();
+        var invalidationError = new TaskCompletionSource<Exception?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        EventHandler<MapFrameInvalidatedEventArgs>? invalidationHandler = null;
+        invalidationHandler = (_, args) =>
+        {
+            try
+            {
+                var frame = session.TryAcquireFrame();
+                if (frame is null)
+                {
+                    throw new InvalidOperationException("Frame invalidation did not yield a frame.");
+                }
+
+                invalidationFrames.Enqueue((frame, args));
+            }
+            catch (Exception exception)
+            {
+                invalidationError.TrySetResult(exception);
+            }
+
+            var count = Interlocked.Increment(ref invalidations);
+            if (count >= 2) session.FrameInvalidated -= invalidationHandler;
+        };
+        session.FrameInvalidated += invalidationHandler;
+
+        // GlyphAssetManager and SpriteAssetManager are both wired to this one
+        // runtime invalidate entry. Two callbacks model glyph and sprite
+        // readiness independently while exercising the same coverage owner.
+        Assert.NotNull(invalidate);
+        invalidate!();
+        await WaitForAsync(
+            () => invalidationFrames.Count >= 1 || invalidationError.Task.IsCompleted,
+            "first invalidated frame");
+        Assert.False(invalidationError.Task.IsCompleted);
+        Assert.True(invalidationFrames.TryDequeue(out var firstInvalidation));
+        using (firstInvalidation.Frame)
+        {
+            Assert.Equal(beforeGeneration, firstInvalidation.Frame.Generation);
+            Assert.Equal(beforeSubmission, firstInvalidation.Frame.SubmissionRevision);
+            Assert.Equal(beforeGeneration, firstInvalidation.Args.Generation);
+            Assert.Equal(beforeSubmission, firstInvalidation.Args.SubmissionRevision);
+            Assert.True(firstInvalidation.Frame.HasResolvedLabelPlanForTesting);
+        }
+        Assert.Same(beforeHandle, session.CurrentHandleForTesting);
+        var firstReacquire = handle.TryAcquire(observedTile);
+        Assert.True(firstReacquire.IsReady);
+        Assert.NotNull(firstReacquire.Lease);
+        using (firstReacquire.Lease!)
+        using (var firstReacquirePin = firstReacquire.Lease!.AcquireDrawPin())
+        {
+            Assert.Same(beforeRaw, firstReacquirePin.Raw);
+            Assert.Same(beforeRaw.PreparedSymbols, firstReacquirePin.Raw.PreparedSymbols);
+        }
+
+        invalidate!();
+        await WaitForAsync(
+            () => invalidationFrames.Count >= 1 || invalidationError.Task.IsCompleted,
+            "second invalidated frame");
+        Assert.False(invalidationError.Task.IsCompleted);
+        Assert.True(invalidationFrames.TryDequeue(out var secondInvalidation));
+        using (secondInvalidation.Frame)
+        {
+            Assert.Equal(beforeGeneration, secondInvalidation.Frame.Generation);
+            Assert.Equal(beforeSubmission, secondInvalidation.Frame.SubmissionRevision);
+            Assert.Equal(beforeGeneration, secondInvalidation.Args.Generation);
+            Assert.Equal(beforeSubmission, secondInvalidation.Args.SubmissionRevision);
+            Assert.True(secondInvalidation.Frame.HasResolvedLabelPlanForTesting);
+        }
+        Assert.Same(beforeHandle, session.CurrentHandleForTesting);
+        var secondReacquire = handle.TryAcquire(observedTile);
+        Assert.True(secondReacquire.IsReady);
+        Assert.NotNull(secondReacquire.Lease);
+        using (secondReacquire.Lease!)
+        using (var secondReacquirePin = secondReacquire.Lease!.AcquireDrawPin())
+        {
+            Assert.Same(beforeRaw, secondReacquirePin.Raw);
+            Assert.Same(beforeRaw.PreparedSymbols, secondReacquirePin.Raw.PreparedSymbols);
+        }
+
+        var after = coordinator.CaptureWorkDiagnostics(handle);
+        Assert.NotNull(after);
+        var afterPreparation = preparationDiagnostics.GetSnapshot();
+        Assert.Same(beforeHandle, session.CurrentHandleForTesting);
+        Assert.Equal(beforeGeneration, session.Generation);
+        Assert.Equal(beforeSubmission, session.SubmissionRevision);
+        Assert.Equal(before!.FetchStartCount, after!.FetchStartCount);
+        Assert.Equal(before.DecodeStartCount, after.DecodeStartCount);
+        Assert.Equal(before.PrepareStartCount, after.PrepareStartCount);
+        Assert.Equal(before.ReadyCurrentReuseCount, after.ReadyCurrentReuseCount);
+        Assert.Equal(before.InputDuplicateCollapseCount, after.InputDuplicateCollapseCount);
+        Assert.Equal(before.QueuedJoinCount, after.QueuedJoinCount);
+        Assert.Equal(before.InFlightJoinCount, after.InFlightJoinCount);
+        Assert.Equal(before.DecodedReuseCount, after.DecodedReuseCount);
+        Assert.Equal(before.RetiredProtectedCount, after.RetiredProtectedCount);
+        Assert.Equal(before.SourceWorkCount, after.SourceWorkCount);
+        Assert.Equal(before.PrepareWorkCount, after.PrepareWorkCount);
+        Assert.Equal(before.ReadyCount, after.ReadyCount);
+        Assert.Equal(before.ReadyCurrentCount, after.ReadyCurrentCount);
+        Assert.Equal(before.LatestGeneration, after.LatestGeneration);
+        Assert.Equal(before.CoordinatorState, after.CoordinatorState);
+        Assert.Equal(beforePreparation.BuildStarts, afterPreparation.BuildStarts);
+        Assert.Equal(beforePreparation.PointPrepares, afterPreparation.PointPrepares);
+        Assert.Equal(beforePreparation.LinePrepares, afterPreparation.LinePrepares);
+        Assert.Equal(beforePreparation.Publishes, afterPreparation.Publishes);
+        Assert.Equal(2, Volatile.Read(ref invalidations));
+    }
+
+    [Fact]
     public async Task StartBeforeInputsIsRunningButHasNoFrame()
     {
         await using var session = new MapSession(Viewport());

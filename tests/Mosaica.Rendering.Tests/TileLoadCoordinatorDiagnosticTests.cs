@@ -265,6 +265,10 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         var style = CoordinatorTestSupport.Style();
         var first = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], style);
         await CoordinatorTestSupport.AwaitReadyAsync(first, tile);
+        var firstLease = first.TryAcquire(tile).Lease;
+        Assert.NotNull(firstLease);
+        var firstPin = firstLease!.AcquireDrawPin();
+        var firstPrepared = firstPin.Raw;
         var before = coordinator.CaptureWorkDiagnostics(first);
         Assert.NotNull(before);
         var second = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], style);
@@ -275,6 +279,15 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(before.DecodeStartCount, inherited.DecodeStartCount);
         Assert.Equal(before.PrepareStartCount, inherited.PrepareStartCount);
         Assert.Equal(TileLoadOutcomeKind.Ready, (await second.WaitForOutcomeAsync(tile)).Kind);
+        var secondLease = second.TryAcquire(tile).Lease;
+        Assert.NotNull(secondLease);
+        var secondPin = secondLease!.AcquireDrawPin();
+        Assert.Same(firstPrepared, secondPin.Raw);
+        Assert.Equal(firstLease.Key, secondLease.Key);
+        secondPin.Dispose();
+        secondLease.Dispose();
+        firstPin.Dispose();
+        firstLease.Dispose();
     }
 
     [Fact]
@@ -335,10 +348,20 @@ public sealed class TileLoadCoordinatorDiagnosticTests
             [new TileSnapshotItem(tile)],
             CoordinatorTestSupport.Style());
         await CoordinatorTestSupport.AwaitReadyAsync(first, tile);
+        var oldLease = first.TryAcquire(tile).Lease;
+        Assert.NotNull(oldLease);
+        var oldPin = oldLease!.AcquireDrawPin();
+        var oldKey = oldLease.Key;
         var second = coordinator.SubmitSnapshot(
             [new TileSnapshotItem(tile)],
             CoordinatorTestSupport.Style());
         await CoordinatorTestSupport.AwaitReadyAsync(second, tile);
+        var newLease = second.TryAcquire(tile).Lease;
+        Assert.NotNull(newLease);
+        var newPin = newLease!.AcquireDrawPin();
+        Assert.NotSame(oldPin.Raw, newPin.Raw);
+        Assert.NotEqual(oldKey, newLease.Key);
+        Assert.NotEqual(oldKey.StyleRevision, newLease.Key.StyleRevision);
         var diagnostic = coordinator.CaptureWorkDiagnostics(second);
         Assert.NotNull(diagnostic);
         Assert.Equal(2, diagnostic!.FetchStartCount);
@@ -346,6 +369,48 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(2, diagnostic.PrepareStartCount);
         Assert.Equal(0, diagnostic.DecodedReuseCount);
         Assert.Equal(2, source.FetchCount);
+        newPin.Dispose();
+        newLease.Dispose();
+        oldPin.Dispose();
+        oldLease.Dispose();
+    }
+
+    [Fact]
+    public async Task A6_ContentRevisionChangeRetainsProtectedOldResidentUntilFinalPinRelease()
+    {
+        var tile = new TileId(5, 2, 3);
+        var source = new CoordinatorFakeSource();
+        var preparer = new CoordinatorFakePreparer();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(
+            source, preparer, CoordinatorTestSupport.DecoderOptions());
+        var style = CoordinatorTestSupport.Style();
+
+        var first = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], style);
+        await CoordinatorTestSupport.AwaitReadyAsync(first, tile);
+        var oldLease = first.TryAcquire(tile).Lease;
+        Assert.NotNull(oldLease);
+        var oldPin = oldLease!.AcquireDrawPin();
+        var oldKey = oldLease.Key;
+        var oldPrepared = oldPin.Raw;
+
+        _ = coordinator.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
+        var replacement = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], style);
+        await CoordinatorTestSupport.AwaitReadyAsync(replacement, tile);
+        var newLease = replacement.TryAcquire(tile).Lease;
+        Assert.NotNull(newLease);
+        var newPin = newLease!.AcquireDrawPin();
+
+        Assert.NotEqual(oldKey.ContentRevision, newLease.Key.ContentRevision);
+        Assert.NotSame(oldPrepared, newPin.Raw);
+        Assert.Equal(2, preparer.PrepareCount);
+        Assert.Equal(0, oldPrepared.DisposeCount);
+
+        newPin.Dispose();
+        newLease.Dispose();
+        Assert.Equal(0, oldPrepared.DisposeCount);
+        oldPin.Dispose();
+        oldLease.Dispose();
+        Assert.Equal(1, oldPrepared.DisposeCount);
     }
 
     [Fact]

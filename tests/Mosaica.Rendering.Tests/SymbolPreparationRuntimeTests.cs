@@ -2,6 +2,8 @@ using Mosaica.Core;
 using Mosaica.Core.Mvt;
 using Mosaica.Core.Sources;
 using Mosaica.Style;
+using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Reflection;
 
 namespace Mosaica.Rendering.Tests;
@@ -117,6 +119,163 @@ public sealed class SymbolPreparationRuntimeTests
                     new ViewportMetrics(new SizeD(128, 128), 1)));
             return probe.Candidates.Count == 1;
         });
+    }
+
+    [Fact]
+    public async Task P94a_A1_A7_A8_RepeatedRuntimeDemandsAggregateByIdentityWithoutDuplicateWork()
+    {
+        var diagnostics = new AssetDemandDiagnostics();
+        var resolver = new FakeResolver
+        {
+            Result = StyleAssetResult.FromFound(Pbf("A", 65, [1, 2, 3, 4])),
+        };
+        var hooks = new SymbolPreparationRuntimeTestHooks { DemandDiagnostics = diagnostics };
+        await using var runtime = new SymbolPreparationRuntime(
+            Style("A", ""), resolver, GlyphBitmapLayout.Create(0, 0), static () => { }, testHooks: hooks);
+        using var prepared = runtime.PrepareTile(
+            "src", new TileId(0, 0, 0), Tile(FeatureAt("name", "value", 0, 0)), new TileContentRevision(1));
+        using var preparedSecond = runtime.PrepareTile(
+            "src", new TileId(0, 0, 0), Tile(FeatureAt("name", "value", 2048, 2048)), new TileContentRevision(2));
+
+        var preparedTiles = new[] { prepared, preparedSecond };
+        var firstReadiness = runtime.EnsureFrameAssetDemands(preparedTiles, 1);
+        Assert.False(firstReadiness.IsResolved);
+        var firstSnapshot = diagnostics.GetSnapshot();
+        Assert.Equal(1, firstSnapshot.GlyphDemandPassCount);
+        Assert.Equal(2, firstSnapshot.GlyphInputDemandCount);
+        Assert.Equal(1, firstSnapshot.GlyphDistinctIdentityCount);
+        Assert.Equal(1, firstSnapshot.GlyphManagerAdmissionCount);
+        Assert.Equal(1, firstSnapshot.GlyphAcceptedCount);
+        await WaitUntilAsync(() => resolver.GlyphCalls == 1
+            && runtime.TryGetGlyph(prepared, ["A"], 65, out _)
+            && runtime.TryGetGlyph(preparedSecond, ["A"], 65, out _));
+
+        var visible = new[]
+        {
+            new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)),
+            new VisiblePreparedSymbolTile(preparedSecond, new TilePlacement(preparedSecond.Tile, 0)),
+        };
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var frameAtZero = planner.PrepareFrame(
+            visible,
+            new ViewportSnapshot(
+                new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(128, 128), 1)));
+        var zeroCandidates = frameAtZero.Candidates.ToArray();
+        Assert.Equal(2, zeroCandidates.Length);
+        Assert.All(zeroCandidates, candidate =>
+        {
+            Assert.Equal("A", candidate.Layout.Text);
+            Assert.Equal(new[] { "A" }, candidate.Layout.FontStack);
+            Assert.Contains(candidate.Layout.LabelIdentity, preparedTiles.SelectMany(tile => tile.Labels.Select(label => label.Identity)));
+        });
+        Assert.Equal(
+            preparedTiles.SelectMany(tile => tile.Labels).Select(label => label.Text!.ResolvedText).OrderBy(value => value),
+            zeroCandidates.Select(candidate => candidate.Layout.Text).OrderBy(value => value));
+
+        var frameAtChangedCamera = planner.PrepareFrame(
+            visible,
+            new ViewportSnapshot(
+                new CameraState(new WorldXY(0, 0), 4, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(128, 128), 1)));
+        var changedCandidates = frameAtChangedCamera.Candidates.ToArray();
+        Assert.Equal(zeroCandidates.Length, changedCandidates.Length);
+        Assert.Equal(
+            zeroCandidates.Select(candidate => (candidate.Layout.LabelIdentity, candidate.Layout.Text, candidate.Layout.FontStack.ToArray())),
+            changedCandidates.Select(candidate => (candidate.Layout.LabelIdentity, candidate.Layout.Text, candidate.Layout.FontStack.ToArray())));
+        Assert.True(runtime.EnsureFrameAssetDemands(preparedTiles, 1).IsResolved);
+
+        var snapshot = diagnostics.GetSnapshot();
+        Assert.Equal(4, snapshot.GlyphDemandPassCount);
+        Assert.Equal(8, snapshot.GlyphInputDemandCount);
+        Assert.Equal(4, snapshot.GlyphDistinctIdentityCount);
+        Assert.Equal(4, snapshot.GlyphManagerAdmissionCount);
+        Assert.Equal(1, snapshot.GlyphAcceptedCount);
+        Assert.Equal(3, snapshot.GlyphAlreadyTrackedCount);
+        Assert.Equal(1, snapshot.GlyphResolverFlightStartCount);
+        Assert.Equal(1, snapshot.GlyphPbfDecodeStartCount);
+        Assert.Equal(1, snapshot.GlyphReadyPublishCount);
+    }
+
+    [Fact]
+    public async Task P94a_A6_GlyphAndSpriteFailuresRemainIndependentInBothDirections()
+    {
+        await VerifyDirectionAsync(spriteFailure: true);
+        await VerifyDirectionAsync(spriteFailure: false);
+
+        static async Task VerifyDirectionAsync(bool spriteFailure)
+        {
+            var resolver = new MixedAssetResolver(spriteFailure);
+            var diagnostics = new AssetDemandDiagnostics();
+            var hooks = new SymbolPreparationRuntimeTestHooks { DemandDiagnostics = diagnostics };
+            await using var runtime = new SymbolPreparationRuntime(
+                StyleWithSprite(), resolver, GlyphBitmapLayout.Create(0, 0), static () => { }, testHooks: hooks);
+            using var prepared = runtime.PrepareTile(
+                "src", new TileId(0, 0, 0), Tile(Feature("name", "value")), new TileContentRevision(1));
+
+            _ = runtime.EnsureFrameAssetDemands([prepared], 1);
+            if (spriteFailure)
+            {
+                await WaitUntilAsync(() => runtime.TryGetGlyph(prepared, ["A"], 65, out _)
+                    && runtime.TryGetSpriteFailure(SpritePixelRatio.OneX, out _));
+                var readiness = runtime.EnsureFrameAssetDemands([prepared], 1);
+                Assert.True(readiness.GlyphsResolved);
+                Assert.True(readiness.SpritesResolved);
+                Assert.False(runtime.IsSpriteAtlasReady(SpritePixelRatio.OneX));
+                Assert.False(runtime.TryGetGlyphFailure(prepared.GetRequest(0), out _));
+                Assert.Equal(1, resolver.GlyphCalls);
+                Assert.Equal(2, resolver.SpriteCalls);
+                var snapshot = diagnostics.GetSnapshot();
+                Assert.Equal(1, snapshot.SpriteAtlasBuildStartCount);
+                Assert.Equal(0, snapshot.SpriteAtlasReadyPublishCount);
+                Assert.Equal(1, snapshot.SpriteFailurePublishCount);
+
+                Assert.True(runtime.TryGetSpriteFailure(SpritePixelRatio.OneX, out var firstSpriteFailure));
+                var glyphCallsBeforeInvalidate = resolver.GlyphCalls;
+                var glyphDecodeBeforeInvalidate = snapshot.GlyphPbfDecodeStartCount;
+                var glyphPublishBeforeInvalidate = snapshot.GlyphReadyPublishCount;
+                runtime.InvalidateSpriteDemandForTesting(SpritePixelRatio.OneX);
+                _ = runtime.EnsureFrameAssetDemands([prepared], 1);
+                await WaitUntilAsync(() => runtime.TryGetSpriteFailure(SpritePixelRatio.OneX, out var secondSpriteFailure)
+                    && secondSpriteFailure.FailureEpoch > firstSpriteFailure.FailureEpoch);
+                Assert.Equal(glyphCallsBeforeInvalidate, resolver.GlyphCalls);
+                Assert.True(runtime.TryGetGlyph(prepared, ["A"], 65, out _));
+                Assert.False(runtime.TryGetGlyphFailure(prepared.GetRequest(0), out _));
+                var afterInvalidate = diagnostics.GetSnapshot();
+                Assert.Equal(glyphDecodeBeforeInvalidate, afterInvalidate.GlyphPbfDecodeStartCount);
+                Assert.Equal(glyphPublishBeforeInvalidate, afterInvalidate.GlyphReadyPublishCount);
+            }
+            else
+            {
+                await WaitUntilAsync(() => runtime.TryGetGlyphFailure(prepared.GetRequest(0), out _)
+                    && runtime.IsSpriteAtlasReady(SpritePixelRatio.OneX));
+                var readiness = runtime.EnsureFrameAssetDemands([prepared], 1);
+                Assert.False(readiness.GlyphsResolved);
+                Assert.True(readiness.SpritesResolved);
+                Assert.False(runtime.TryGetGlyph(prepared, ["A"], 65, out _));
+                Assert.Equal(1, resolver.GlyphCalls);
+                Assert.Equal(2, resolver.SpriteCalls);
+                var snapshot = diagnostics.GetSnapshot();
+                Assert.Equal(1, snapshot.SpriteAtlasBuildStartCount);
+                Assert.Equal(1, snapshot.SpriteAtlasReadyPublishCount);
+                Assert.Equal(0, snapshot.SpriteFailurePublishCount);
+
+                Assert.True(runtime.TryGetGlyphFailure(prepared.GetRequest(0), out var firstGlyphFailure));
+                var spriteCallsBeforeInvalidate = resolver.SpriteCalls;
+                var spriteBuildBeforeInvalidate = snapshot.SpriteAtlasBuildStartCount;
+                var spriteReadyBeforeInvalidate = snapshot.SpriteAtlasReadyPublishCount;
+                runtime.InvalidateGlyphDemandForTesting(["A"], 65);
+                _ = runtime.EnsureFrameAssetDemands([prepared], 1);
+                await WaitUntilAsync(() => runtime.TryGetGlyphFailure(prepared.GetRequest(0), out var secondGlyphFailure)
+                    && secondGlyphFailure.FailureEpoch > firstGlyphFailure.FailureEpoch);
+                Assert.Equal(spriteCallsBeforeInvalidate, resolver.SpriteCalls);
+                Assert.True(runtime.IsSpriteAtlasReady(SpritePixelRatio.OneX));
+                Assert.False(runtime.TryGetSpriteFailure(SpritePixelRatio.OneX, out _));
+                var afterInvalidate = diagnostics.GetSnapshot();
+                Assert.Equal(spriteBuildBeforeInvalidate, afterInvalidate.SpriteAtlasBuildStartCount);
+                Assert.Equal(spriteReadyBeforeInvalidate, afterInvalidate.SpriteAtlasReadyPublishCount);
+            }
+        }
     }
 
     [Fact]
@@ -1244,6 +1403,11 @@ public sealed class SymbolPreparationRuntimeTests
         return StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
     }
 
+    private static StyleDocumentContext StyleWithSprite() => StyleDocumentContext.Load(
+        System.Text.Encoding.UTF8.GetBytes(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sprite\":\"sprite\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"label\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"A\"],\"icon-image\":\"marker\"}}]}"),
+        new StyleBaseLocation("base"));
+
     private static string JsonString(string value) => System.Text.Json.JsonSerializer.Serialize(value);
 
     private static int RetryFlagCount(PreparedSymbolTileData tile)
@@ -1273,6 +1437,11 @@ public sealed class SymbolPreparationRuntimeTests
         new MvtPointGeometry(new[] { new TileLocalPoint(0, 0) }),
         new Dictionary<string, MvtValue> { [key] = MvtValue.FromString(value) });
 
+    private static DecodedFeature FeatureAt(string key, string value, int x, int y) => new(
+        null,
+        new MvtPointGeometry(new[] { new TileLocalPoint(x, y) }),
+        new Dictionary<string, MvtValue> { [key] = MvtValue.FromString(value) });
+
     private static DecodedVectorTile Tile(params DecodedFeature[] features) => new(new[]
     {
         new DecodedLayer("roads", 2, 4096, features),
@@ -1291,6 +1460,32 @@ public sealed class SymbolPreparationRuntimeTests
 
         public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) =>
             ValueTask.FromResult(Result);
+    }
+
+    private sealed class MixedAssetResolver(bool spriteFailure) : IStyleAssetResolver
+    {
+        internal int GlyphCalls;
+        internal int SpriteCalls;
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            GlyphAssetBindingRequest request,
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref GlyphCalls);
+            return ValueTask.FromResult<StyleAssetResult>(spriteFailure
+                ? StyleAssetResult.FromFound(Pbf("A", 65, [1, 2, 3, 4]))
+                : StyleAssetResult.FromFailure(new FailureInfo("glyph transient"), StyleAssetRetryDisposition.Transient));
+        }
+
+        public ValueTask<StyleAssetResult> ResolveAsync(
+            SpriteAssetBindingRequest request,
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref SpriteCalls);
+            return ValueTask.FromResult<StyleAssetResult>(request.ArtifactKind == SpriteArtifactKind.Json
+                ? StyleAssetResult.FromFound(SpriteJson(spriteFailure))
+                : StyleAssetResult.FromFound(SpritePng()));
+        }
     }
 
     private sealed class BlockingResolver : IStyleAssetResolver
@@ -1395,6 +1590,58 @@ public sealed class SymbolPreparationRuntimeTests
         var root = new List<byte>();
         Field(root, 1, stack.ToArray());
         return root.ToArray();
+    }
+
+    private static byte[] SpriteJson(bool invalid = false) => System.Text.Encoding.UTF8.GetBytes(
+        invalid
+            ? "{\"marker\":{\"x\":0,\"y\":0,\"width\":2,\"height\":1,\"pixelRatio\":1}}"
+            : "{\"marker\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1}}");
+
+    private static byte[] SpritePng()
+    {
+        using var output = new MemoryStream();
+        output.Write([137, 80, 78, 71, 13, 10, 26, 10]);
+        var ihdr = new byte[13];
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(0, 4), 1);
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(4, 4), 1);
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        WritePngChunk(output, "IHDR", ihdr);
+        using var raw = new MemoryStream();
+        raw.Write([0, 1, 2, 3, 255]);
+        using var compressed = new MemoryStream();
+        using (var zlib = new ZLibStream(compressed, CompressionLevel.Fastest, true)) zlib.Write(raw.ToArray());
+        WritePngChunk(output, "IDAT", compressed.ToArray());
+        WritePngChunk(output, "IEND", []);
+        return output.ToArray();
+    }
+
+    private static void WritePngChunk(Stream output, string type, byte[] data)
+    {
+        var typeBytes = System.Text.Encoding.ASCII.GetBytes(type);
+        Span<byte> length = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(length, (uint)data.Length);
+        output.Write(length);
+        output.Write(typeBytes);
+        output.Write(data);
+        Span<byte> crc = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(crc, PngCrc(typeBytes, data));
+        output.Write(crc);
+    }
+
+    private static uint PngCrc(byte[] type, byte[] data)
+    {
+        uint crc = 0xFFFFFFFF;
+        foreach (var value in type) crc = PngCrcUpdate(crc, value);
+        foreach (var value in data) crc = PngCrcUpdate(crc, value);
+        return ~crc;
+    }
+
+    private static uint PngCrcUpdate(uint crc, byte value)
+    {
+        crc ^= value;
+        for (var bit = 0; bit < 8; bit++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
+        return crc;
     }
 
     private static async Task WaitUntilAsync(Func<bool> predicate)

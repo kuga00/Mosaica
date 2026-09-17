@@ -18,6 +18,7 @@ internal sealed class GlyphAssetManagerOptions
     internal ulong InitialFailureGeneration { get; init; }
     internal GlyphPbfDecoderOptions DecoderOptions { get; init; } = GlyphPbfDecoderOptions.Default;
     internal Action? BeforeFlightStart { get; init; }
+    internal AssetDemandDiagnostics? DemandDiagnostics { get; init; }
 
     internal static GlyphAssetManagerOptions Create(
         ulong initialFailureGeneration = 0,
@@ -26,7 +27,8 @@ internal sealed class GlyphAssetManagerOptions
         int maxFailureStates = DefaultMaxFailureStates,
         int maxSuppressedKeys = DefaultMaxSuppressedKeys,
         GlyphPbfDecoderOptions? decoderOptions = null,
-        Action? beforeFlightStart = null)
+        Action? beforeFlightStart = null,
+        AssetDemandDiagnostics? demandDiagnostics = null)
     {
         if (initialFailureGeneration == ulong.MaxValue)
         {
@@ -46,6 +48,7 @@ internal sealed class GlyphAssetManagerOptions
             MaxSuppressedKeys = maxSuppressedKeys,
             DecoderOptions = decoderOptions ?? GlyphPbfDecoderOptions.Default,
             BeforeFlightStart = beforeFlightStart,
+            DemandDiagnostics = demandDiagnostics,
         };
     }
 
@@ -81,6 +84,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
     private readonly Action<GlyphAssetManagerControlEventEnvelope> _controlSink;
     private readonly GlyphAssetManagerOptions _options;
     private readonly GlyphPbfDecoder _decoder = new();
+    private readonly AssetDemandDiagnostics? _demandDiagnostics;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Dictionary<GlyphKey, Entry> _entries = new();
     private readonly LinkedList<GlyphKey> _readyLru = new();
@@ -105,7 +109,8 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         Action invalidate,
         IGlyphAssetDiagnosticSink diagnosticSink,
         Action<GlyphAssetManagerControlEventEnvelope> controlSink,
-        GlyphAssetManagerOptions? options = null)
+        GlyphAssetManagerOptions? options = null,
+        AssetDemandDiagnostics? demandDiagnostics = null)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
@@ -114,6 +119,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         _diagnosticSink = diagnosticSink ?? throw new ArgumentNullException(nameof(diagnosticSink));
         _controlSink = controlSink ?? throw new ArgumentNullException(nameof(controlSink));
         _options = options ?? GlyphAssetManagerOptions.Create();
+        _demandDiagnostics = demandDiagnostics ?? _options.DemandDiagnostics;
         _nextFailureEpoch = _options.InitialFailureGeneration;
     }
 
@@ -297,6 +303,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
     {
         if (!TryCreateKey(fontStack, codePoint, out var key, out _))
             throw new ArgumentOutOfRangeException(nameof(codePoint));
+        _demandDiagnostics?.RecordGlyphExplicitInvalidate();
         lock (_gate)
         {
             if (_controlState == GlyphAssetManagerControlState.Disposed) return;
@@ -421,6 +428,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         try
         {
             var request = _context.CreateGlyphAssetBindingRequest(flight.Identity.FontStack, flight.Identity.Range);
+            _demandDiagnostics?.RecordGlyphResolverFlightStart();
             result = await _resolver.ResolveAsync(request, _lifetime.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception)
@@ -481,6 +489,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
             case StyleAssetResult.Found found:
                 try
                 {
+                    _demandDiagnostics?.RecordGlyphPbfDecodeStart();
                     var range = _decoder.Decode(found.Bytes, flight.Identity.FontStack[0], flight.Identity.Range, _layout, _options.DecoderOptions);
                     return GlyphLoadResult.Ready(flight.Identity, range);
                 }
@@ -570,6 +579,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
             entry.ReadyNode = _readyLru.AddLast(key);
             entry.ReadyReservation = false;
             entry.FailureReservation = false;
+            _demandDiagnostics?.RecordGlyphReadyPublish();
             actions.Add(_invalidate);
         }
         else if (result.Kind is GlyphLoadResultKind.NotFound or GlyphLoadResultKind.Failure)
@@ -585,6 +595,9 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
             entry.Flight = null;
             entry.ReadyReservation = false;
             entry.FailureReservation = false;
+            _demandDiagnostics?.RecordGlyphFailurePublish(
+                result.RetryDisposition ?? diagnostic?.RetryDisposition ?? StyleAssetRetryDisposition.Terminal,
+                result.Kind == GlyphLoadResultKind.NotFound);
             if (diagnostic is not null)
             {
                 var failureEpoch = result.FailureEpoch;
@@ -648,7 +661,11 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
             && _readyLru.First is not null)
         {
             var oldest = _readyLru.First.Value;
-            if (_entries.TryGetValue(oldest, out var entry)) RemoveEntry(oldest, entry);
+            if (_entries.TryGetValue(oldest, out var entry))
+            {
+                _demandDiagnostics?.RecordGlyphReadyEviction();
+                RemoveEntry(oldest, entry);
+            }
             else _readyLru.RemoveFirst();
         }
 

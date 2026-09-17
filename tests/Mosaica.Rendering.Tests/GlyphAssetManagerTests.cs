@@ -912,6 +912,109 @@ public sealed class GlyphAssetManagerTests
     }
 
     [Fact]
+    public async Task P94a_A1_A3_A8_GlyphReuseEvictionAndInvalidateAreMeasuredWithoutChangingState()
+    {
+        static async Task<(
+            int Calls,
+            bool EvictedAfterThird,
+            bool FirstRetained,
+            bool ThirdRetained,
+            bool EvictedAfterRerequest,
+            bool FirstStillRetained,
+            GlyphLoadResultKind InvalidatedResultKind,
+            ulong InvalidatedFailureEpoch,
+            ulong SnapshotFailureEpoch,
+            int InvalidateCallbackCount,
+            int DisposeCallbackCount)> RunAsync(
+            AssetDemandDiagnostics? diagnostics)
+        {
+            var resolver = new QueueResolver(
+                StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4])),
+                StyleAssetResult.FromFound(Pbf("Noto Sans", 300, [5, 6, 7, 8])),
+                StyleAssetResult.FromFound(Pbf("Noto Sans", 600, [9, 10, 11, 12])),
+                StyleAssetResult.FromFound(Pbf("Noto Sans", 300, [13, 14, 15, 16])),
+                StyleAssetResult.FromNotFound());
+            var options = GlyphAssetManagerOptions.Create(
+                maxReadyEntries: 2,
+                demandDiagnostics: diagnostics);
+            var invalidateCallbackCount = 0;
+            var controlEvents = new List<GlyphAssetManagerControlEventEnvelope>();
+            await using var manager = Create(
+                resolver,
+                new DiagnosticSink(),
+                invalidate: () => Interlocked.Increment(ref invalidateCallbackCount),
+                control: envelope =>
+                {
+                    lock (controlEvents) controlEvents.Add(envelope);
+                },
+                options: options);
+
+            Assert.Equal(GlyphLoadResultKind.Ready,
+                (await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None)).Kind);
+            Assert.Equal(GlyphLoadResultKind.Ready,
+                (await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None)).Kind);
+            Assert.Equal(GlyphLoadResultKind.Ready,
+                (await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None)).Kind);
+            Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+            Assert.Equal(GlyphLoadResultKind.Ready,
+                (await manager.LoadRangeAsync(["Noto Sans"], 600, CancellationToken.None)).Kind);
+            var evictedAfterThird = !manager.TryGetGlyph(["Noto Sans"], 300, out _);
+            var thirdRetained = manager.TryGetGlyph(["Noto Sans"], 600, out _);
+            var firstRetained = manager.TryGetGlyph(["Noto Sans"], 65, out _);
+            var reRequest = await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None);
+            Assert.Equal(GlyphLoadResultKind.Ready, reRequest.Kind);
+            var evictedAfterRerequest = !manager.TryGetGlyph(["Noto Sans"], 600, out _);
+            var firstStillRetained = manager.TryGetGlyph(["Noto Sans"], 65, out _);
+            manager.Invalidate(["Noto Sans"], 300);
+            var invalidated = await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None);
+            Assert.Equal(GlyphLoadResultKind.NotFound, invalidated.Kind);
+            Assert.NotNull(invalidated.FailureEpoch);
+            Assert.True(manager.TryGetFailure(["Noto Sans"], 300, out var failureSnapshot));
+            Assert.Equal(invalidated.FailureEpoch, failureSnapshot.FailureEpoch);
+
+            await manager.DisposeAsync();
+            Assert.True(manager.LifetimeDisposed);
+            Assert.True(manager.DisposeCompletion.IsCompletedSuccessfully);
+            var disposeCallbackCount = controlEvents.Count(item => item.Kind == GlyphAssetManagerControlEventKind.Disposed);
+
+            return (
+                resolver.Calls,
+                evictedAfterThird,
+                firstRetained,
+                thirdRetained,
+                evictedAfterRerequest,
+                firstStillRetained,
+                invalidated.Kind,
+                invalidated.FailureEpoch!.Value,
+                failureSnapshot.FailureEpoch,
+                invalidateCallbackCount,
+                disposeCallbackCount);
+        }
+
+        var off = await RunAsync(null);
+        var enabledDiagnostics = new AssetDemandDiagnostics();
+        var on = await RunAsync(enabledDiagnostics);
+
+        var snapshot = enabledDiagnostics.GetSnapshot();
+        Assert.Equal(off, on);
+        Assert.True(on.EvictedAfterThird);
+        Assert.True(on.FirstRetained);
+        Assert.True(on.ThirdRetained);
+        Assert.True(on.EvictedAfterRerequest);
+        Assert.True(on.FirstStillRetained);
+        Assert.Equal(GlyphLoadResultKind.NotFound, on.InvalidatedResultKind);
+        Assert.Equal(on.InvalidatedFailureEpoch, on.SnapshotFailureEpoch);
+        Assert.Equal(1, on.DisposeCallbackCount);
+        Assert.Equal(5, on.Calls);
+        Assert.Equal(5, snapshot.GlyphResolverFlightStartCount);
+        Assert.Equal(4, snapshot.GlyphPbfDecodeStartCount);
+        Assert.Equal(4, snapshot.GlyphReadyPublishCount);
+        Assert.Equal(1, snapshot.GlyphNotFoundPublishCount);
+        Assert.Equal(2, snapshot.GlyphReadyEvictionCount);
+        Assert.Equal(1, snapshot.GlyphExplicitInvalidateCount);
+    }
+
+    [Fact]
     public void A7_M18_InitialMaxFailureGenerationIsRejected()
         => Assert.Throws<ArgumentOutOfRangeException>(() => GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue));
 

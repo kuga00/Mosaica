@@ -24,6 +24,7 @@ internal sealed class SymbolPreparationRuntimeTestHooks
     internal Func<SpritePixelRatio, SpriteEnsureResult>? EnsureAtlasRequested { get; init; }
     internal Func<SpritePixelRatio, string, SpriteImageSlice?>? TryGetSprite { get; init; }
     internal Func<SpritePixelRatio, SpriteFailureSnapshot?>? TryGetSpriteFailure { get; init; }
+    internal AssetDemandDiagnostics? DemandDiagnostics { get; init; }
 }
 
 /// <summary>
@@ -87,6 +88,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private readonly GlyphAssetManager _glyphManager;
     private readonly LineRepeatPhaseRegistry _lineRepeatPhaseRegistry;
     private readonly SpriteAssetManager? _spriteManager;
+    private readonly AssetDemandDiagnostics? _demandDiagnostics;
     private readonly SymbolPreparationRuntimeTestHooks? _testHooks;
     private readonly Func<IReadOnlyList<string>, int, GlyphEnsureResult> _ensureRangeRequested;
     private readonly Func<IReadOnlyList<string>, int, GlyphRecord?> _tryGetGlyph;
@@ -140,6 +142,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         _labelPathCollector = LabelPathDiagnosticRegistry.TryGet(sink, out var labelCollector)
             ? labelCollector
             : null;
+        _demandDiagnostics = testHooks?.DemandDiagnostics;
         var runtimeGeneration = testHooks?.RuntimeGeneration
             ?? Interlocked.Increment(ref s_nextLineRepeatRuntimeGeneration);
         if (runtimeGeneration <= 0)
@@ -158,7 +161,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             InvalidateLineLabelPrerequisites,
             new RuntimeGlyphAssetDiagnosticSink(_labelPathCollector),
             OnControlEvent,
-            options);
+            options,
+            _demandDiagnostics);
         if (context.Style.Sprite is not null)
         {
             _spriteManager = new SpriteAssetManager(
@@ -167,7 +171,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 InvalidateLineLabelPrerequisites,
                 NullSpriteAssetDiagnosticSink.Instance,
                 OnSpriteControlEvent,
-                spriteOptions);
+                spriteOptions,
+                _demandDiagnostics);
         }
         _testHooks = testHooks;
         _ensureRangeRequested = testHooks?.EnsureRangeRequested
@@ -258,6 +263,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal RuntimeDiagnosticCollector Collector => _collector;
     internal LabelPathDiagnosticCollector? LabelPathCollector => _labelPathCollector;
     internal SpriteAssetManager? SpriteManager => _spriteManager;
+    internal AssetDemandDiagnostics? DemandDiagnostics => _demandDiagnostics;
     internal int GlyphReadyCapacity => _glyphReadyCapacity;
     internal bool HasAssetWorkInFlight =>
         _glyphManager.HasPendingWork || (_spriteManager?.HasPendingWork ?? false);
@@ -709,7 +715,10 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         {
             if (!IsActive()) return SpriteEnsureResult.Disposed(
                 new SpriteAtlasIdentity(_resolver, _context.Base, _context.Style.Sprite!, ratio));
-            return _ensureAtlasRequested!(ratio);
+            _demandDiagnostics?.RecordSpriteDemandPass();
+            var result = _ensureAtlasRequested!(ratio);
+            _demandDiagnostics?.RecordSpriteAdmission(result.Kind);
+            return result;
         }
         finally
         {
@@ -1036,6 +1045,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
         try
         {
+            _demandDiagnostics?.RecordGlyphDemand(demands.Count, 0);
             var groups = new Dictionary<PreparedGlyphRequest, VisibleDemandGroup>();
             foreach (var demand in demands)
             {
@@ -1064,6 +1074,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 group.Add(demand.Prepared, capturedIndex, retryState);
             }
 
+            _demandDiagnostics?.RecordGlyphDistinctIdentities(groups.Count);
             if (groups.Count == 0) return 0;
 
             var ordered = groups.Values
@@ -1124,6 +1135,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                         var result = _ensureRangeRequested(
                             group.Request.FontStack,
                             group.Request.RepresentativeCodePoint);
+                        _demandDiagnostics?.RecordGlyphAdmission(result);
                         if (group.HasRetryOwner) retryAttempts++;
                         RecordVisibleEnsureState(group.Request, result);
 
@@ -1384,6 +1396,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     var result = _ensureRangeRequested(
                         request.FontStack,
                         request.RepresentativeCodePoint);
+                    _demandDiagnostics?.RecordGlyphAdmission(result);
                     selected.Permit.Complete(result);
                     if (result is GlyphEnsureResult.EpochExhausted or GlyphEnsureResult.Disposed)
                     {

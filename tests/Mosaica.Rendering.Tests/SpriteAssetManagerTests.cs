@@ -1026,6 +1026,91 @@ public sealed class SpriteAssetManagerTests
         Assert.Equal(SpritePixelRatio.TwoX, two.RequestedRatio);
     }
 
+    [Fact]
+    public async Task P94a_A4_A5_A8_SpriteReuseRatioSwitchAndInvalidateAreMeasuredWithDiagnosticsOffAndOn()
+    {
+        static async Task<(
+            int Calls,
+            SpriteLoadResultKind InvalidatedResultKind,
+            ulong InvalidatedFailureEpoch,
+            ulong SnapshotFailureEpoch,
+            int InvalidateCallbackCount,
+            int DisposeCallbackCount)> RunAsync(AssetDemandDiagnostics? diagnostics)
+        {
+            var resolver = new RecordingResolver(
+                StyleAssetResult.FromFound(Json(1)),
+                StyleAssetResult.FromFound(Png(1, 1, [1, 2, 3, 255])),
+                StyleAssetResult.FromFound(Json(2)),
+                StyleAssetResult.FromFound(Png(1, 1, [4, 5, 6, 255])),
+                StyleAssetResult.FromFound(Json(1)),
+                StyleAssetResult.FromFound(Png(1, 1, [7, 8, 9, 255])),
+                StyleAssetResult.FromNotFound());
+            var invalidateCallbackCount = 0;
+            var controlEvents = new List<SpriteAssetManagerControlEventEnvelope>();
+            var options = SpriteAssetManagerOptions.Create(
+                invalidate: () => Interlocked.Increment(ref invalidateCallbackCount),
+                control: envelope =>
+                {
+                    lock (controlEvents) controlEvents.Add(envelope);
+                });
+            await using var manager = diagnostics is null
+                ? new SpriteAssetManager(Context(), resolver, options)
+                : new SpriteAssetManager(Context(), resolver, options, diagnostics);
+
+            var firstOne = await manager.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None);
+            Assert.Equal(SpriteLoadResultKind.Ready, firstOne.Kind);
+            Assert.Equal(SpritePixelRatio.OneX, firstOne.AtlasIdentity.PixelRatio);
+            Assert.Equal(SpriteLoadResultKind.Ready,
+                (await manager.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None)).Kind);
+            var firstTwo = await manager.LoadAtlasAsync(SpritePixelRatio.TwoX, CancellationToken.None);
+            Assert.Equal(SpriteLoadResultKind.Ready, firstTwo.Kind);
+            Assert.Equal(SpritePixelRatio.TwoX, firstTwo.AtlasIdentity.PixelRatio);
+            Assert.Equal(SpriteLoadResultKind.Ready,
+                (await manager.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None)).Kind);
+            manager.Invalidate(SpritePixelRatio.OneX);
+            Assert.Equal(SpriteLoadResultKind.Ready,
+                (await manager.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None)).Kind);
+            Assert.True(manager.TryGetSprite(SpritePixelRatio.TwoX, "icon", out _));
+            manager.Invalidate(SpritePixelRatio.TwoX);
+            var invalidated = await manager.LoadAtlasAsync(SpritePixelRatio.TwoX, CancellationToken.None);
+            Assert.Equal(SpriteLoadResultKind.NotFound, invalidated.Kind);
+            Assert.NotNull(invalidated.FailureEpoch);
+            Assert.True(manager.TryGetFailure(SpritePixelRatio.TwoX, out var failureSnapshot));
+            Assert.Equal(invalidated.FailureEpoch, failureSnapshot.FailureEpoch);
+
+            await manager.DisposeAsync();
+            Assert.True(manager.LifetimeDisposed);
+            Assert.True(manager.DisposeCompletion.IsCompletedSuccessfully);
+            var disposeCallbackCount = controlEvents.Count(item => item.Kind == SpriteAssetManagerControlEventKind.Disposed);
+            return (
+                resolver.Requests.Count,
+                invalidated.Kind,
+                invalidated.FailureEpoch!.Value,
+                failureSnapshot.FailureEpoch,
+                invalidateCallbackCount,
+                disposeCallbackCount);
+        }
+
+        var off = await RunAsync(null);
+        var enabledDiagnostics = new AssetDemandDiagnostics();
+        var on = await RunAsync(enabledDiagnostics);
+        var snapshot = enabledDiagnostics.GetSnapshot();
+
+        Assert.Equal(off, on);
+        Assert.Equal(SpriteLoadResultKind.NotFound, on.InvalidatedResultKind);
+        Assert.Equal(on.InvalidatedFailureEpoch, on.SnapshotFailureEpoch);
+        Assert.Equal(1, on.DisposeCallbackCount);
+        Assert.Equal(7, on.Calls);
+        Assert.Equal(4, snapshot.SpriteJsonResolverStartCount);
+        Assert.Equal(3, snapshot.SpriteJsonParseStartCount);
+        Assert.Equal(3, snapshot.SpritePngResolverStartCount);
+        Assert.Equal(3, snapshot.SpritePngDecodeStartCount);
+        Assert.Equal(3, snapshot.SpriteAtlasBuildStartCount);
+        Assert.Equal(3, snapshot.SpriteAtlasReadyPublishCount);
+        Assert.Equal(2, snapshot.SpriteRatioSpecificInvalidateCount);
+        Assert.Equal(1, snapshot.SpriteFailurePublishCount);
+    }
+
     private static StyleDocumentContext Context() => StyleDocumentContext.Load(
         "{\"version\":8,\"sources\":{},\"layers\":[],\"sprite\":\"opaque-sprite\"}"u8,
         new StyleBaseLocation("base"));

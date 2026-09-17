@@ -14,6 +14,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
     private readonly SpriteAssetManagerOptions _options;
     private readonly SpriteIndexDecoder _indexDecoder = new();
     private readonly SpritePngDecoder _pngDecoder = new();
+    private readonly AssetDemandDiagnostics? _demandDiagnostics;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Queue<Flight> _buildQueue = new();
     private readonly Dictionary<SpritePixelRatio, Entry> _entries = new();
@@ -48,10 +49,20 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
     internal SpriteAssetManager(
         StyleDocumentContext context,
         IStyleAssetResolver resolver,
+        SpriteAssetManagerOptions options,
+        AssetDemandDiagnostics demandDiagnostics)
+        : this(context, resolver, null, null, null, options, demandDiagnostics)
+    {
+    }
+
+    internal SpriteAssetManager(
+        StyleDocumentContext context,
+        IStyleAssetResolver resolver,
         Action? invalidate,
         ISpriteAssetDiagnosticSink? diagnosticSink,
         Action<SpriteAssetManagerControlEventEnvelope>? controlSink = null,
-        SpriteAssetManagerOptions? options = null)
+        SpriteAssetManagerOptions? options = null,
+        AssetDemandDiagnostics? demandDiagnostics = null)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
@@ -63,6 +74,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         _options.InvalidateCallback ??= invalidate;
         _options.DiagnosticSink ??= diagnosticSink;
         _options.ControlCallback ??= controlSink;
+        _demandDiagnostics = demandDiagnostics;
         _nextFailureEpoch = _options.InitialFailureGeneration;
     }
 
@@ -258,6 +270,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
             if (entry.State == EntryState.Pending) return;
             ReleaseRetainedLocked(ratio, entry);
             _entries.Remove(ratio);
+            _demandDiagnostics?.RecordSpriteRatioSpecificInvalidate();
             invalidate = _options.InvalidateCallback;
             ReportMemoryLocked(SpriteAssetBuildPhase.Cleanup, ratio, false, nextWaiterStarted: false);
         }
@@ -483,6 +496,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 return;
             }
             var request = _context.CreateSpriteAssetBindingRequest(SpriteArtifactKind.Json, flight.Ratio);
+            _demandDiagnostics?.RecordSpriteJsonResolverStart();
             jsonResult = await _resolver.ResolveAsync(request, _lifetime.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
@@ -569,6 +583,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 return;
             }
             InvokeTestHook(_options.JsonDecodeStarted);
+            _demandDiagnostics?.RecordSpriteJsonParseStart();
             index = _indexDecoder.Decode(jsonBytes, flight.Ratio, _options.IndexOptions);
             if (!TryReservePhase(flight, jsonFound: 0, metadata: index.MetadataChargeBytes, pngFound: 0, working: 0,
                     SpriteAssetBuildPhase.JsonParse) || !EnsureFlightCanContinue(flight))
@@ -598,6 +613,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 return;
             }
             var request = _context.CreateSpriteAssetBindingRequest(SpriteArtifactKind.Png, flight.Ratio);
+            _demandDiagnostics?.RecordSpritePngResolverStart();
             pngResult = await _resolver.ResolveAsync(request, _lifetime.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
@@ -681,6 +697,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 return;
             }
             InvokeTestHook(_options.PngDecodeStarted);
+            _demandDiagnostics?.RecordSpritePngDecodeStart();
             decoded = _pngDecoder.Decode(pngBytes, _options.PngOptions);
             if (!EnsureFlightCanContinue(flight))
             {
@@ -688,6 +705,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 pngBytes = ReadOnlyMemory<byte>.Empty;
                 return;
             }
+            _demandDiagnostics?.RecordSpriteAtlasBuildStart();
             atlas = BuildAtlas(index, decoded, flight.Ratio, _options.PngOptions.MaxSliceBytes);
         }
         catch (Exception exception) when (exception is SpritePngDecodeException or OverflowException or ArgumentException)
@@ -744,6 +762,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 entry.Atlas = atlas;
                 entry.Flight = null;
                 result = SpriteLoadResult.Ready(flight.Identity, atlas);
+                _demandDiagnostics?.RecordSpriteAtlasReadyPublish();
                 tcs = entry.FlightTcs;
                 entry.FlightTcs = null;
                 invalidate = _options.InvalidateCallback;
@@ -828,6 +847,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 diagnostic = new SpriteAssetDiagnostic(
                     new StyleDiagnostic(StyleErrorCode.InvalidValue, "sprite", failure.Message, RecoveryScope.Feature, DiagnosticDisposition.SkipLabel),
                     assetIdentity, failure, disposition, epoch, notFound);
+                _demandDiagnostics?.RecordSpriteFailurePublish();
                 invalidate = _options.InvalidateCallback;
                 entry.CallbackCaptured = invalidate is not null;
                 if (epoch == ulong.MaxValue)

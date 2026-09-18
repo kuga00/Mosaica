@@ -717,6 +717,109 @@ public sealed class LabelFramePlanningTests
     }
 
     [Fact]
+    public async Task P94c_A8_ResolverThrowReleasesFrameDrawAndLinePhasePermits()
+    {
+        await using var runtime = CreateRuntime();
+        using var prepared = Prepare(runtime, "A");
+        var tile = prepared.Tile;
+        var placement = new TilePlacement(tile, 0);
+        var labelIdentity = new PreparedLabelIdentity(
+            "src",
+            tile,
+            new TileContentRevision(1),
+            1,
+            "label",
+            0,
+            "roads",
+            1,
+            0);
+        var stableOrder = new StableGroupOrderKey("src", "label", placement, 1, 0);
+        var stableContent = new LineRepeatStableContentKey(
+            "src",
+            "roads",
+            "label",
+            0,
+            LineSymbolRoleSet.Text,
+            "A",
+            new[] { "A" },
+            string.Empty,
+            LineRepeatFeatureDiscriminator.FromFeatureId(1));
+        var presentation = new LineRepeatPresentationKey(
+            24,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            allowOverlap: true,
+            ignorePlacement: false,
+            optional: false,
+            sortKey: null,
+            spacing: 20);
+        var support = new LineSupportFingerprint(
+            new WorldXY(0, 0),
+            new WorldXY(-1, 0),
+            new WorldXY(1, 0),
+            new ScreenPoint(0, 0),
+            new ScreenPoint(-1, 0),
+            new ScreenPoint(1, 0),
+            0,
+            0);
+        var descriptor = new LineRepeatPhaseDescriptor(
+            0,
+            labelIdentity,
+            placement,
+            MapPresentationOrigin.Target,
+            stableContent,
+            presentation,
+            support,
+            InteriorDepth: 0,
+            SourcePartOrdinal: 0,
+            RawRepeatOrdinal: 0,
+            stableOrder,
+            PrerequisiteSnapshotDigest: 1);
+        var phaseKey = new LineRepeatPhaseFrameKey(
+            runtime.RuntimeGeneration,
+            1,
+            1,
+            1,
+            1,
+            LineRepeatPhaseInputState.Committed,
+            1);
+        using var resolvedPhase = runtime.LineRepeatPhaseRegistry.Resolve(phaseKey, new[] { descriptor });
+        var linePermit = resolvedPhase.DetachPermit();
+        Assert.NotNull(linePermit);
+
+        var primary = new InvalidOperationException("resolver primary");
+        var candidate = ManualCandidate("line-throw", PointLabelOrderMode.Source, null, null, 1);
+        var hooks = new LabelFramePlannerTestHooks
+        {
+            CandidateFrameFactory = (_, _) => new PointLabelFrameResult(
+                new[] { candidate },
+                retryAttempts: 0,
+                lineRepeatPhasePermit: linePermit,
+                linePhaseAttempt: new LinePhaseAttemptResult(1, LinePhaseAttemptOutcome.Committed)),
+            Resolver = (_, _) => throw primary,
+        };
+        var lease = CreateLease(tile);
+        var planner = CreatePlanner(runtime, _ => prepared, hooks);
+
+        var actual = Assert.Throws<InvalidOperationException>(() => planner.PrepareFrame(
+            new[] { new LabelFrameItem<FakePreparedTile>(placement, lease.Lease) },
+            Viewport(0),
+            CancellationToken.None));
+
+        Assert.Same(primary, actual);
+        Assert.Equal(1, lease.ReleaseCount);
+        Assert.Equal(1, runtime.FramePermitGateAcquireCount);
+        Assert.Equal(1, runtime.FramePermitGateReleaseCount);
+        Assert.Equal(0, runtime.ActiveFramePermitCount);
+        Assert.Equal(0, runtime.LineRepeatPhaseRegistry.ActiveFrameKeyCount);
+        Assert.Equal(1, runtime.LineRepeatPhaseRegistry.InactiveReplayCount);
+    }
+
+    [Fact]
     public async Task PrepareFrame_DisposeIsIdempotentAndContinuesAfterReleaseFailure()
     {
         await using var runtime = CreateRuntime();

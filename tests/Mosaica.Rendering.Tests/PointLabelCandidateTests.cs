@@ -14,6 +14,493 @@ namespace Mosaica.Rendering.Tests;
 public sealed class PointLabelCandidateTests
 {
     [Fact]
+    public async Task P94c_A1_FrameDiagnosticsSeparateCandidateAndCollisionStagesAndDiagnosticsOffIsEquivalent()
+    {
+        var style = string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sprite\":\"sprites\",",
+            "\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            "{\"id\":\"point\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"layout\":{\"symbol-placement\":\"point\",\"text-field\":\"A\",\"text-font\":[\"A\"],",
+            "\"text-size\":16,\"text-line-height\":1,\"text-max-width\":0,\"icon-image\":\"marker\",",
+            "\"icon-size\":1,\"text-allow-overlap\":true,\"icon-allow-overlap\":true}},",
+            "{\"id\":\"line\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"layout\":{\"symbol-placement\":\"line-center\",\"symbol-spacing\":100,\"text-field\":\"B\",",
+            "\"text-font\":[\"A\"],\"text-size\":16,\"text-line-height\":1,\"text-max-width\":0,",
+            "\"icon-image\":\"\",\"text-allow-overlap\":true,\"text-ignore-placement\":true}}]}");
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(style),
+            new StyleBaseLocation("base"));
+
+        async Task<(
+            LabelSemanticProjection[] Candidates,
+            WinnerSemanticProjection[] Winners,
+            LinePhaseAttemptResult LinePhase,
+            LabelFrameDiagnosticsSnapshot Snapshot)> RunAsync(
+            bool diagnosticsEnabled)
+        {
+            var resolver = new NoopResolver();
+            var diagnostics = diagnosticsEnabled ? new LabelFrameDiagnostics() : null;
+            var slice = new SpriteImageSlice(
+                "marker",
+                SpritePixelRatio.OneX,
+                1,
+                1,
+                1,
+                new byte[] { 255, 255, 255, 255 },
+                isSdf: false);
+            var hooks = new SymbolPreparationRuntimeTestHooks
+            {
+                RuntimeGeneration = 700,
+                FrameDiagnostics = diagnostics,
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                    (uint)codePoint,
+                    ReadOnlyMemory<byte>.Empty,
+                    8,
+                    12,
+                    8,
+                    12,
+                    0,
+                    10,
+                    8),
+                EnsureAtlasRequested = ratio => SpriteEnsureResult.Accepted(
+                    new SpriteAtlasIdentity(resolver, context.Base, context.Style.Sprite!, ratio)),
+                TryGetSprite = (_, name) => name == "marker" ? slice : null,
+            };
+            await using var runtime = new SymbolPreparationRuntime(
+                context,
+                resolver,
+                GlyphBitmapLayout.Create(0, 0),
+                static () => { },
+                testHooks: hooks);
+            var point = new DecodedFeature(
+                null,
+                new MvtPointGeometry([new TileLocalPoint(2048, 2048)]),
+                new Dictionary<string, MvtValue>());
+            var line = new DecodedFeature(
+                null,
+                new MvtLineGeometry([
+                    (IReadOnlyList<TileLocalPoint>)[
+                        new TileLocalPoint(0, 3500),
+                        new TileLocalPoint(4096, 3500),
+                    ],
+                ]),
+                new Dictionary<string, MvtValue>());
+            using var prepared = runtime.PrepareTile(
+                "src",
+                new TileId(0, 0, 0),
+                new DecodedVectorTile([
+                    new DecodedLayer("roads", 2, 4096, [point, line]),
+                ]),
+                new TileContentRevision(1));
+            var visible = new[]
+            {
+                new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)),
+            };
+            var frame = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                visible,
+                Viewport(0, new WorldXY(0, 0)));
+            var winners = LabelCandidateResolver.Resolve(
+                frame.AllCandidates,
+                new LabelCollisionIndex(),
+                diagnostics: diagnostics);
+            return (
+                frame.AllCandidates.Select(ProjectCandidate).ToArray(),
+                winners.Select(ProjectWinner).ToArray(),
+                frame.LinePhaseAttempt,
+                diagnostics?.GetSnapshot()
+                    ?? new LabelFrameDiagnosticsSnapshot(0, 0, 0, 0, 0, 0, 0, 0));
+        }
+
+        var enabled = await RunAsync(diagnosticsEnabled: true);
+        var disabled = await RunAsync(diagnosticsEnabled: false);
+        Assert.Equal(enabled.Candidates, disabled.Candidates);
+        Assert.Equal(enabled.Winners, disabled.Winners);
+        Assert.Equal(enabled.LinePhase, disabled.LinePhase);
+        Assert.Equal(1, enabled.Snapshot.CandidatePasses);
+        Assert.Equal(2, enabled.Snapshot.PointCandidates);
+        Assert.Equal(1, enabled.Snapshot.LineCandidates);
+        Assert.Equal(1, enabled.Snapshot.LinePhaseAttempts);
+        Assert.Equal(0, enabled.Snapshot.LinePhaseReplays);
+        Assert.Equal(1, enabled.Snapshot.CollisionPasses);
+        Assert.Equal(3, enabled.Snapshot.CollisionEvaluations);
+        Assert.Equal(3, enabled.Snapshot.CollisionWinners);
+    }
+
+    [Fact]
+    public async Task P94c_A5_CrossTileRepeatedLineAndPointCandidatesAreInputOrderInvariant()
+    {
+        var style = string.Concat(
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
+            "{\"id\":\"point\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"layout\":{\"symbol-placement\":\"point\",\"text-field\":\"P\",\"text-font\":[\"A\"],",
+            "\"text-size\":16,\"text-line-height\":1,\"text-max-width\":0,\"icon-image\":\"\"}},",
+            "{\"id\":\"line\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
+            "\"layout\":{\"symbol-placement\":\"line-center\",\"symbol-spacing\":100,\"text-field\":\"L\",",
+            "\"text-font\":[\"A\"],\"text-size\":16,\"text-line-height\":1,\"text-max-width\":0,",
+            "\"icon-image\":\"\"}}]}");
+        await using var runtime = CreateRuntimeWithHooks(
+            style,
+            new SymbolPreparationRuntimeTestHooks
+            {
+                RuntimeGeneration = 800,
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                    (uint)codePoint,
+                    ReadOnlyMemory<byte>.Empty,
+                    8,
+                    12,
+                    8,
+                    12,
+                    0,
+                    10,
+                    8),
+            });
+        var competingPoint = new DecodedFeature(
+            null,
+            new MvtPointGeometry([new TileLocalPoint(2048, 2048)]),
+            new Dictionary<string, MvtValue>());
+        var nonCompetingPoint = new DecodedFeature(
+            null,
+            new MvtPointGeometry([new TileLocalPoint(2048, 256)]),
+            new Dictionary<string, MvtValue>());
+        var leftLine = new DecodedFeature(
+            null,
+            new MvtLineGeometry([
+                (IReadOnlyList<TileLocalPoint>)[
+                    new TileLocalPoint(3800, 2048),
+                    new TileLocalPoint(4300, 2048),
+                ],
+            ]),
+            new Dictionary<string, MvtValue>());
+        var rightLine = new DecodedFeature(
+            null,
+            new MvtLineGeometry([
+                (IReadOnlyList<TileLocalPoint>)[
+                    new TileLocalPoint(-296, 2048),
+                    new TileLocalPoint(204, 2048),
+                ],
+            ]),
+            new Dictionary<string, MvtValue>());
+        using var left = runtime.PrepareTile(
+            "src",
+            new TileId(1, 0, 0),
+            new DecodedVectorTile([
+                new DecodedLayer("roads", 2, 4096, [leftLine, competingPoint]),
+            ]),
+            new TileContentRevision(1));
+        using var right = runtime.PrepareTile(
+            "src",
+            new TileId(1, 1, 0),
+            new DecodedVectorTile([
+                new DecodedLayer("roads", 2, 4096, [rightLine, nonCompetingPoint]),
+            ]),
+            new TileContentRevision(1));
+        var viewport = Viewport(1, new WorldXY(0, 0));
+        var hosting = HostingFrameId.Create(1, 1, 1, viewport);
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var leftVisible = new VisiblePreparedSymbolTile(left, new TilePlacement(left.Tile, 0));
+        var rightVisible = new VisiblePreparedSymbolTile(right, new TilePlacement(right.Tile, 0));
+
+        (LabelSemanticProjection[] Candidates, WinnerSemanticProjection[] Winners) Run(
+            bool reverseResolverInput,
+            params VisiblePreparedSymbolTile[] visible)
+        {
+            var frame = planner.PrepareFrame(visible, viewport, hosting);
+            try
+            {
+                var resolverInput = reverseResolverInput
+                    ? frame.AllCandidates.Reverse().ToArray()
+                    : frame.AllCandidates;
+                var winners = LabelCandidateResolver.Resolve(resolverInput, new LabelCollisionIndex());
+                return (
+                    frame.AllCandidates.Select(ProjectCandidate).ToArray(),
+                    winners.Select(ProjectWinner).ToArray());
+            }
+            finally
+            {
+                frame.ReleaseLineRepeatPhasePermit();
+            }
+        }
+
+        var forward = Run(false, leftVisible, rightVisible);
+        var reverse = Run(true, rightVisible, leftVisible);
+        Assert.Equal(forward.Candidates, reverse.Candidates);
+        Assert.Equal(forward.Winners, reverse.Winners);
+        Assert.Contains(forward.Candidates, static candidate => candidate.LineRepeatDisplayIdentity is not null);
+        var points = forward.Candidates
+            .Where(static candidate => candidate.LineRepeatDisplayIdentity is null)
+            .ToArray();
+        Assert.Equal(2, points.Length);
+        Assert.NotEqual(points[0].ScreenAnchor, points[1].ScreenAnchor);
+        Assert.Contains(forward.Candidates, static candidate => candidate.LineRepeatDisplayIdentity is null);
+        Assert.Equal(
+            forward.Candidates
+                .Where(static candidate => candidate.LineRepeatDisplayIdentity is not null)
+                .Select(static candidate => (candidate.LineRepeatDisplayIdentity, candidate.ScreenAnchor, candidate.StableGroupOrderKey)),
+            reverse.Candidates
+                .Where(static candidate => candidate.LineRepeatDisplayIdentity is not null)
+                .Select(static candidate => (candidate.LineRepeatDisplayIdentity, candidate.ScreenAnchor, candidate.StableGroupOrderKey)));
+        Assert.Contains(forward.Winners, static winner => winner.Candidate.LineRepeatDisplayIdentity is null);
+        Assert.Contains(forward.Winners, static winner => winner.Candidate.LineRepeatDisplayIdentity is not null);
+    }
+
+    [Fact]
+    public async Task P94c_A4_LinePhaseDiagnosticsRecordResolveReplayAndRevisionChange()
+    {
+        var diagnostics = new LabelFrameDiagnostics();
+        await using var runtime = CreateRuntimeWithHooks(
+            StyleJson(
+                "A",
+                "",
+                extraLayout: "\"symbol-placement\":\"line-center\""),
+            new SymbolPreparationRuntimeTestHooks
+            {
+                FrameDiagnostics = diagnostics,
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                    (uint)codePoint,
+                    ReadOnlyMemory<byte>.Empty,
+                    8,
+                    12,
+                    8,
+                    12,
+                    0,
+                    10,
+                    8),
+            });
+        using var prepared = Prepare(runtime, "A", geometry: new MvtLineGeometry([
+            (IReadOnlyList<TileLocalPoint>)[
+                new TileLocalPoint(0, 2048),
+                new TileLocalPoint(4096, 2048),
+            ],
+        ]));
+        var visible = new[]
+        {
+            new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)),
+        };
+        var viewport = Viewport(0, new WorldXY(0, 0));
+        var hosting = HostingFrameId.Create(1, 1, 1, viewport);
+        var planner = new PointLabelCandidatePlanner(runtime);
+        PointLabelFrameResult PrepareCommitted(ulong tokenIdentity)
+        {
+            var token = new LinePhasePresentationToken(
+                tokenIdentity,
+                runtime.RuntimeGeneration,
+                promotionGeneration: 1);
+            Assert.True(token.TryAcquireBuildAttempt(out var owner, out var attempt));
+            var context = new LineRepeatPhaseBuildContext(
+                token,
+                Assert.IsType<LinePhaseBuildPermitOwner>(owner),
+                attempt,
+                runtime.LineLabelPrerequisiteRevision);
+            using var scope = runtime.EnterLineRepeatPhaseBuildContext(context);
+            var result = planner.PrepareFrame(visible, viewport, hosting);
+            context.ReleaseUnconsumed();
+            return result;
+        }
+
+        var first = PrepareCommitted(1);
+        var second = PrepareCommitted(2);
+        Assert.NotEmpty(first.Candidates);
+        Assert.NotEmpty(second.Candidates);
+        Assert.Equal(2, diagnostics.GetSnapshot().LinePhaseAttempts);
+        Assert.Equal(1, diagnostics.GetSnapshot().LinePhaseReplays);
+        first.ReleaseLineRepeatPhasePermit();
+        second.ReleaseLineRepeatPhasePermit();
+
+        runtime.AdvanceLineLabelPrerequisiteRevisionForTesting();
+        var changed = PrepareCommitted(3);
+        Assert.NotEmpty(changed.Candidates);
+        Assert.Equal(3, diagnostics.GetSnapshot().LinePhaseAttempts);
+        Assert.Equal(1, diagnostics.GetSnapshot().LinePhaseReplays);
+        changed.ReleaseLineRepeatPhasePermit();
+    }
+
+    [Fact]
+    public async Task P94c_A3_PointAndLineDiagnosticsRemainGeometryExclusive()
+    {
+        static async Task<LabelFrameDiagnosticsSnapshot> RunAsync(
+            string placement,
+            MvtGeometry geometry)
+        {
+            var diagnostics = new LabelFrameDiagnostics();
+            await using var runtime = CreateRuntimeWithHooks(
+                StyleJson(
+                    "A",
+                    "",
+                    extraLayout: $"\"symbol-placement\":\"{placement}\""),
+                new SymbolPreparationRuntimeTestHooks
+                {
+                    FrameDiagnostics = diagnostics,
+                    EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                    TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                        (uint)codePoint,
+                        ReadOnlyMemory<byte>.Empty,
+                        8,
+                        12,
+                        8,
+                        12,
+                        0,
+                        10,
+                        8),
+                });
+            using var prepared = Prepare(runtime, "A", geometry: geometry);
+            _ = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(0, new WorldXY(0, 0)));
+            return diagnostics.GetSnapshot();
+        }
+
+        var point = await RunAsync(
+            "point",
+            new MvtPointGeometry([new TileLocalPoint(2048, 2048)]));
+        Assert.Equal(1, point.PointCandidates);
+        Assert.Equal(0, point.LineCandidates);
+
+        var line = await RunAsync(
+            "line-center",
+            new MvtLineGeometry([
+                (IReadOnlyList<TileLocalPoint>)[
+                    new TileLocalPoint(0, 2048),
+                    new TileLocalPoint(4096, 2048),
+                ],
+            ]));
+        Assert.Equal(0, line.PointCandidates);
+        Assert.Equal(1, line.LineCandidates);
+
+        var polygon = await RunAsync(
+            "line-center",
+            new MvtPolygonGeometry([
+                new MvtPolygon(
+                    [
+                        new TileLocalPoint(512, 512),
+                        new TileLocalPoint(3584, 512),
+                        new TileLocalPoint(3584, 3584),
+                        new TileLocalPoint(512, 3584),
+                    ],
+                    []),
+            ]));
+        Assert.Equal(0, polygon.PointCandidates);
+        Assert.True(polygon.LineCandidates > 0);
+    }
+
+    [Fact]
+    public async Task P94c_A7_ViewportChangeRebuildsCandidatesWithNewScreenAnchor()
+    {
+        var diagnostics = new LabelFrameDiagnostics();
+        await using var runtime = CreateRuntimeWithHooks(
+            StyleJson("A", ""),
+            new SymbolPreparationRuntimeTestHooks
+            {
+                FrameDiagnostics = diagnostics,
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                TryGetGlyph = (_, codePoint) => new GlyphRecord(
+                    (uint)codePoint,
+                    ReadOnlyMemory<byte>.Empty,
+                    8,
+                    12,
+                    8,
+                    12,
+                    0,
+                    10,
+                    8),
+            });
+        using var prepared = Prepare(runtime, "A", anchor: new TileLocalPoint(1024, 2048));
+        var visible = new[]
+        {
+            new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)),
+        };
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var first = planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0)));
+        var firstWinner = Assert.Single(LabelCandidateResolver.Resolve(
+            first.AllCandidates,
+            new LabelCollisionIndex(),
+            diagnostics: diagnostics));
+        var second = planner.PrepareFrame(visible, Viewport(1, new WorldXY(0, 0)));
+        var secondWinner = Assert.Single(LabelCandidateResolver.Resolve(
+            second.AllCandidates,
+            new LabelCollisionIndex(),
+            diagnostics: diagnostics));
+
+        Assert.NotEqual(firstWinner.ScreenPosition, secondWinner.ScreenPosition);
+        var snapshot = diagnostics.GetSnapshot();
+        Assert.Equal(2, snapshot.CandidatePasses);
+        Assert.Equal(2, snapshot.PointCandidates);
+        Assert.Equal(0, snapshot.LineCandidates);
+        Assert.Equal(2, snapshot.CollisionPasses);
+        Assert.Equal(2, snapshot.CollisionEvaluations);
+        Assert.Equal(2, snapshot.CollisionWinners);
+    }
+
+    [Fact]
+    public async Task P94c_A2_ReadinessReusesPreparedLabelsAndOnlyChangesFrameCandidates()
+    {
+        var glyphReady = false;
+        var preparation = new SymbolPreparationDiagnostics();
+        var diagnostics = new LabelFrameDiagnostics();
+        await using var runtime = CreateRuntimeWithHooks(
+            StyleJson("A", ""),
+            new SymbolPreparationRuntimeTestHooks
+            {
+                PreparationDiagnostics = preparation,
+                FrameDiagnostics = diagnostics,
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.AlreadyTracked,
+                TryGetGlyph = (_, codePoint) => glyphReady && codePoint == 65
+                    ? new GlyphRecord(
+                        65,
+                        ReadOnlyMemory<byte>.Empty,
+                        8,
+                        12,
+                        8,
+                        12,
+                        0,
+                        10,
+                        8)
+                    : null,
+            });
+        using var prepared = Prepare(runtime, "A");
+        var visible = new[]
+        {
+            new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)),
+        };
+        var viewport = Viewport(0, new WorldXY(0, 0));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var pending = planner.PrepareFrame(visible, viewport);
+        _ = LabelCandidateResolver.Resolve(
+            pending.AllCandidates,
+            new LabelCollisionIndex(),
+            diagnostics: diagnostics);
+        Assert.Empty(pending.Candidates);
+        var before = preparation.GetSnapshot();
+        var identity = Assert.Single(prepared.Labels).Identity;
+
+        glyphReady = true;
+        var ready = planner.PrepareFrame(visible, viewport);
+        var winners = LabelCandidateResolver.Resolve(
+            ready.AllCandidates,
+            new LabelCollisionIndex(),
+            diagnostics: diagnostics);
+
+        Assert.Single(ready.Candidates);
+        Assert.Single(winners);
+        Assert.Equal(identity, Assert.Single(ready.Candidates).Layout.LabelIdentity);
+        var after = preparation.GetSnapshot();
+        Assert.Equal(before.BuildStarts, after.BuildStarts);
+        Assert.Equal(before.PointPrepares, after.PointPrepares);
+        Assert.Equal(before.LinePrepares, after.LinePrepares);
+        Assert.Equal(before.Publishes, after.Publishes);
+
+        var snapshot = diagnostics.GetSnapshot();
+        Assert.Equal(2, snapshot.CandidatePasses);
+        Assert.Equal(1, snapshot.PointCandidates);
+        Assert.Equal(0, snapshot.LineCandidates);
+        Assert.Equal(2, snapshot.CollisionPasses);
+        Assert.Equal(1, snapshot.CollisionEvaluations);
+        Assert.Equal(1, snapshot.CollisionWinners);
+    }
+
+    [Fact]
     public async Task PrepareFrame_CollectsVisibleGlyphDemandOnlyAndIsOrderIndependent()
     {
         var hiddenText = string.Concat(Enumerable.Range(0, 80)
@@ -5020,7 +5507,47 @@ public sealed class PointLabelCandidateTests
         return root.ToArray();
     }
 
+    private readonly record struct LabelSemanticProjection(
+        string GroupId,
+        LabelRole Role,
+        int VariantId,
+        StableGroupOrderKey StableGroupOrderKey,
+        ScreenPoint ScreenAnchor,
+        CollisionBounds CollisionBounds,
+        string Footprint,
+        LineRepeatDisplayIdentity? LineRepeatDisplayIdentity);
+
+    private readonly record struct WinnerSemanticProjection(
+        LabelSemanticProjection Candidate,
+        ScreenPoint ScreenPosition);
+
+    private static LabelSemanticProjection ProjectCandidate(FrameLabelCandidate candidate) =>
+        new(
+            candidate.GroupId,
+            candidate.Role,
+            candidate.VariantId,
+            candidate.StableGroupOrderKey,
+            candidate.ScreenAnchor,
+            candidate.CollisionBounds,
+            ProjectFootprint(candidate),
+            candidate.LineRepeatDisplayIdentity);
+
+    private static WinnerSemanticProjection ProjectWinner(ResolvedLabelPlacement winner) =>
+        new(ProjectCandidate(winner.Candidate), winner.ScreenPosition);
+
+    private static string ProjectFootprint(FrameLabelCandidate candidate)
+    {
+        var components = candidate.CollisionFootprint?.Components ?? new[] { candidate.CollisionBounds };
+        return string.Join(
+            "|",
+            components.Select(static bounds =>
+                string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{bounds.Left:G17},{bounds.Top:G17},{bounds.Right:G17},{bounds.Bottom:G17}")));
+    }
+
     private sealed class Sink : IRuntimeDiagnosticSink
+
     {
         public void Report(RuntimeDiagnosticEvent @event)
         {

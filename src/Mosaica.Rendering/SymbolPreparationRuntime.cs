@@ -26,6 +26,7 @@ internal sealed class SymbolPreparationRuntimeTestHooks
     internal Func<SpritePixelRatio, SpriteFailureSnapshot?>? TryGetSpriteFailure { get; init; }
     internal AssetDemandDiagnostics? DemandDiagnostics { get; init; }
     internal SymbolPreparationDiagnostics? PreparationDiagnostics { get; init; }
+    internal LabelFrameDiagnostics? FrameDiagnostics { get; init; }
 }
 
 /// <summary>
@@ -91,6 +92,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private readonly SpriteAssetManager? _spriteManager;
     private readonly AssetDemandDiagnostics? _demandDiagnostics;
     private readonly SymbolPreparationDiagnostics? _preparationDiagnostics;
+    private readonly LabelFrameDiagnostics? _frameDiagnostics;
     private readonly SymbolPreparationRuntimeTestHooks? _testHooks;
     private readonly Func<IReadOnlyList<string>, int, GlyphEnsureResult> _ensureRangeRequested;
     private readonly Func<IReadOnlyList<string>, int, GlyphRecord?> _tryGetGlyph;
@@ -146,6 +148,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             : null;
         _demandDiagnostics = testHooks?.DemandDiagnostics;
         _preparationDiagnostics = testHooks?.PreparationDiagnostics;
+        _frameDiagnostics = testHooks?.FrameDiagnostics;
         var runtimeGeneration = testHooks?.RuntimeGeneration
             ?? Interlocked.Increment(ref s_nextLineRepeatRuntimeGeneration);
         if (runtimeGeneration <= 0)
@@ -268,6 +271,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal SpriteAssetManager? SpriteManager => _spriteManager;
     internal AssetDemandDiagnostics? DemandDiagnostics => _demandDiagnostics;
     internal SymbolPreparationDiagnostics? PreparationDiagnostics => _preparationDiagnostics;
+    internal LabelFrameDiagnostics? FrameDiagnostics => _frameDiagnostics;
     internal int GlyphReadyCapacity => _glyphReadyCapacity;
     internal bool HasAssetWorkInFlight =>
         _glyphManager.HasPendingWork || (_spriteManager?.HasPendingWork ?? false);

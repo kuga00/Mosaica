@@ -251,11 +251,13 @@ internal static class LabelCandidateResolver
     internal static IReadOnlyList<ResolvedLabelPlacement> Resolve(
         IReadOnlyList<FrameLabelCandidate> candidates,
         LabelCollisionIndex collisionIndex,
-        Action<LabelCollisionObservation>? observer = null)
+        Action<LabelCollisionObservation>? observer = null,
+        LabelFrameDiagnostics? diagnostics = null)
     {
         ArgumentNullException.ThrowIfNull(candidates);
         ArgumentNullException.ThrowIfNull(collisionIndex);
 
+        diagnostics?.RecordCollisionResolvePass();
         Validate(candidates);
         var groups = Group(candidates)
             .OrderBy(group => group, CandidateGroupComparer.Instance)
@@ -264,7 +266,7 @@ internal static class LabelCandidateResolver
 
         foreach (var group in groups)
         {
-            var selected = SelectVariant(group, collisionIndex, observer);
+            var selected = SelectVariant(group, collisionIndex, observer, diagnostics);
             if (selected is null)
             {
                 continue;
@@ -280,6 +282,7 @@ internal static class LabelCandidateResolver
             }
         }
 
+        diagnostics?.RecordCollisionWinners(resolved.Count);
         return resolved.AsReadOnly();
     }
 
@@ -403,10 +406,11 @@ internal static class LabelCandidateResolver
     private static CandidateVariantSelection? SelectVariant(
         CandidateGroup group,
         LabelCollisionIndex collisionIndex,
-        Action<LabelCollisionObservation>? observer)
+        Action<LabelCollisionObservation>? observer,
+        LabelFrameDiagnostics? diagnostics)
     {
         var evaluations = group.Variants
-            .Select(variant => EvaluateVariant(variant, collisionIndex, observer))
+            .Select(variant => EvaluateVariant(variant, collisionIndex, observer, diagnostics))
             .ToArray();
 
         var complete = evaluations.FirstOrDefault(evaluation => evaluation.IsComplete);
@@ -435,12 +439,14 @@ internal static class LabelCandidateResolver
     private static CandidateVariantSelection EvaluateVariant(
         CandidateVariant variant,
         LabelCollisionIndex collisionIndex,
-        Action<LabelCollisionObservation>? observer)
+        Action<LabelCollisionObservation>? observer,
+        LabelFrameDiagnostics? diagnostics)
     {
         var survivors = new List<FrameLabelCandidate>(variant.Candidates.Count);
         var requiredFailure = false;
         foreach (var candidate in variant.Candidates)
         {
+            diagnostics?.RecordCollisionCandidateEvaluation();
             var footprint = candidate.CollisionFootprint is { } curved
                 && curved.UnionBounds == candidate.CollisionBounds
                     ? curved

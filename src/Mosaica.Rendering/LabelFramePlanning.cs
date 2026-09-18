@@ -747,7 +747,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                                 ? blockingTrace
                                 : null,
                             detail: $"variant={observation.VariantId};role={observation.Role};optional={observation.Optional};allow={observation.AllowOverlap};ignore={observation.IgnorePlacement}")
-                        : null);
+                        : null,
+                    _candidatePlanner.Runtime.FrameDiagnostics);
 
             if (diagnosticsEnabled)
             {

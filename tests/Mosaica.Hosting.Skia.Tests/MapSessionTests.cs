@@ -134,6 +134,66 @@ public sealed class MapSessionTests
     }
 
     [Fact]
+    public async Task P94c_A9_MapSessionRuntimeFactoryInjectsFrameDiagnosticsForOneAcquire()
+    {
+        const string json =
+            "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"labels\",\"type\":\"symbol\",\"source\":\"source\",\"source-layer\":\"land\",\"layout\":{\"text-field\":\"{name}\",\"text-font\":[\"A\"],\"text-size\":12}}]}";
+        var context = StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("p9-4c"));
+        var diagnostics = new LabelFrameDiagnostics();
+        await using var session = new MapSession(Viewport());
+        var bridge = (IMapSessionDiagnosticsBridge)session;
+        bridge.SetRuntimeFactory((runtimeBinding, invalidate) =>
+            new SymbolPreparationRuntime(
+                runtimeBinding.Context,
+                runtimeBinding.AssetResolver,
+                GlyphBitmapLayout.Create(runtimeBinding.GlyphPaddingX, runtimeBinding.GlyphPaddingY),
+                invalidate,
+                testHooks: new SymbolPreparationRuntimeTestHooks
+                {
+                    FrameDiagnostics = diagnostics,
+                    EnsureRangeRequested = static (_, _) => GlyphEnsureResult.Accepted,
+                    TryGetGlyph = static (_, codePoint) => new GlyphRecord(
+                        (uint)codePoint,
+                        new byte[64],
+                        8,
+                        8,
+                        8,
+                        8,
+                        0,
+                        8,
+                        8),
+                }));
+        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));
+        session.SetSource(new HeadlessRenderTests.DataSource());
+        session.Start();
+
+        var handle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+        foreach (var tile in session.TargetPlacementsForTesting.Select(static item => item.Tile).Distinct())
+        {
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(tile)).Kind);
+        }
+
+        using var frame = session.TryAcquireFrame();
+        Assert.NotNull(frame);
+        Assert.Same(handle, session.CurrentHandleForTesting);
+        var plan = Assert.IsType<ResolvedLabelFramePlan<SkiaPreparedTile>>(
+            typeof(MapFrame).GetField(
+                "_labelPlan",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(frame));
+        var snapshot = diagnostics.GetSnapshot();
+        Assert.Equal(1, snapshot.CandidatePasses);
+        Assert.Equal(1, snapshot.CollisionPasses);
+        Assert.Equal(plan.Placements.Count, snapshot.CollisionWinners);
+        Assert.Equal(
+            snapshot.PointCandidates + snapshot.LineCandidates,
+            snapshot.CollisionEvaluations);
+        Assert.True(snapshot.CollisionEvaluations >= snapshot.CollisionWinners);
+    }
+
+    [Fact]
     public async Task A5_GlyphAndSpriteAssetInvalidationNotifiesFrameWithoutResubmittingCoverage()
     {
         const string json =

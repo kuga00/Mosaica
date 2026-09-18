@@ -6,6 +6,45 @@ namespace Mosaica.Rendering.Tests;
 public sealed class LabelCandidateResolverTests
 {
     [Fact]
+    public void P94c_A6_CollisionDiagnosticsPreserveWinnerOrderAndDropLoserPayload()
+    {
+        var diagnostics = new LabelFrameDiagnostics();
+        var required = Candidate("required", stable: 1, screenX: 0, left: 0, right: 2);
+        var optional = Candidate("optional", stable: 2, optional: true, screenX: 0.5, left: 0.5, right: 1.5);
+        var allowOverlap = Candidate("allow", stable: 3, allowOverlap: true, screenX: 0.5, left: 0.5, right: 1.5);
+        var ignorePlacement = Candidate(
+            "ignore",
+            stable: 4,
+            ignorePlacement: true,
+            screenX: 3,
+            left: 3,
+            right: 4);
+        var later = Candidate("later", stable: 5, screenX: 3.2, left: 3.2, right: 4.2);
+        var result = LabelCandidateResolver.Resolve(
+            new[] { required, optional, allowOverlap, ignorePlacement, later },
+            new LabelCollisionIndex(),
+            diagnostics: diagnostics);
+
+        Assert.Equal(
+            new[] { "required", "allow", "ignore", "later" },
+            result.Select(static placement => placement.Candidate.GroupId));
+        Assert.Equal(
+            new[]
+            {
+                required.ScreenAnchor,
+                allowOverlap.ScreenAnchor,
+                ignorePlacement.ScreenAnchor,
+                later.ScreenAnchor,
+            },
+            result.Select(static placement => placement.ScreenPosition));
+        Assert.DoesNotContain(result, static placement => placement.Candidate.GroupId == "optional");
+        var snapshot = diagnostics.GetSnapshot();
+        Assert.Equal(1, snapshot.CollisionPasses);
+        Assert.Equal(5, snapshot.CollisionEvaluations);
+        Assert.Equal(4, snapshot.CollisionWinners);
+    }
+
+    [Fact]
     public void A1_OverlappingCandidatesKeepTheEarlierGroup()
     {
         var index = new LabelCollisionIndex();

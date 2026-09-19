@@ -8,6 +8,8 @@ using SkiaSharp;
 namespace Mosaica.Rendering.Skia;
 
 internal readonly record struct SkiaPaintSnapshot(
+    SKColor Color,
+    float StrokeWidth,
     SKStrokeCap StrokeCap,
     SKStrokeJoin StrokeJoin,
     float StrokeMiter,
@@ -20,6 +22,18 @@ public sealed partial class SkiaTileRenderer :
     ITileRenderer<SkiaPreparedTile, SkiaRenderSurface, SkiaRenderFrame>,
     ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame>
 {
+    private readonly SkiaGeometryDrawResourceDiagnostics? _geometryDiagnostics;
+
+    public SkiaTileRenderer()
+        : this(null)
+    {
+    }
+
+    internal SkiaTileRenderer(SkiaGeometryDrawResourceDiagnostics? geometryDiagnostics)
+    {
+        _geometryDiagnostics = geometryDiagnostics;
+    }
+
     private static readonly AsyncLocal<Action<string>?> LayerDrawObserver = new();
     internal static Action<string>? LayerDrawObserverForTesting
     {
@@ -30,6 +44,8 @@ public sealed partial class SkiaTileRenderer :
     private static readonly AsyncLocal<Action<SKPaint>?> PaintDisposedObserver = new();
     private static readonly AsyncLocal<Action<SKPathEffect>?> PathEffectDisposedObserver = new();
     private static readonly AsyncLocal<Action<SKPath>?> PathDisposedObserver = new();
+    private static readonly AsyncLocal<Func<SkiaGeometryDrawResourceFaultPoint, Exception?>?>
+        GeometryResourceFaultObserver = new();
 
     public RenderBackendKind BackendKind => RenderBackendKind.Skia;
 
@@ -55,6 +71,23 @@ public sealed partial class SkiaTileRenderer :
     {
         get => PathDisposedObserver.Value;
         set => PathDisposedObserver.Value = value;
+    }
+
+    internal static Func<SkiaGeometryDrawResourceFaultPoint, Exception?>?
+        GeometryResourceFaultForTesting
+    {
+        get => GeometryResourceFaultObserver.Value;
+        set => GeometryResourceFaultObserver.Value = value;
+    }
+
+    internal static void ThrowGeometryResourceFaultForTesting(
+        SkiaGeometryDrawResourceFaultPoint point)
+    {
+        var exception = GeometryResourceFaultObserver.Value?.Invoke(point);
+        if (exception is not null)
+        {
+            ExceptionDispatchInfo.Capture(exception).Throw();
+        }
     }
 
     public SkiaPreparedTile PrepareTile(
@@ -343,136 +376,156 @@ public sealed partial class SkiaTileRenderer :
             throw new ArgumentException("The placement tile does not match the prepared tile key.", nameof(placement));
         }
 
-        var viewport = frame.Viewport;
-        var evaluationContext = new StyleEvaluationContext(viewport.Camera.Zoom, null);
-        var visibleBatches = new List<PreparedBatchTransform>();
-        foreach (var drawable in prepared.TypedDrawables)
+        var resources = new SkiaGeometryDrawResourceScope(_geometryDiagnostics);
+        ExceptionDispatchInfo? primaryFailure = null;
+        try
         {
-            if (documentLayerIndex is { } requiredIndex
-                && drawable.Layer.DocumentLayerIndex != requiredIndex)
+            var viewport = frame.Viewport;
+            var evaluationContext = new StyleEvaluationContext(viewport.Camera.Zoom, null);
+            var visibleBatches = new List<PreparedBatchTransform>();
+            foreach (var drawable in prepared.TypedDrawables)
             {
-                continue;
-            }
-
-            if (!drawable.Layer.IsVisibleAt(viewport.Camera.Zoom))
-            {
-                continue;
-            }
-
-            LayerDrawObserverForTesting?.Invoke(drawable.Layer.Id);
-
-            var evaluatedPaint = ResolveLayerPaint(drawable.Layer, evaluationContext, out var evaluatedOutline);
-            if (evaluatedPaint is null)
-            {
-                // Camera-only style values are valid for every frame zoom.  A
-                // failure here is reserved for a future data-dependent value;
-                // such a drawable has no paint to submit for this frame.
-                continue;
-            }
-
-            foreach (var batch in drawable.Batches)
-            {
-                var cameraDependent = drawable.Layer.PaintDependencies.HasFlag(StyleDependencies.Zoom);
-                var resolvedFeatures = ResolveFeatures(
-                    batch.Features,
-                    evaluatedPaint.Value,
-                    evaluatedOutline,
-                    cameraDependent);
-                var localScale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, viewport.Camera.Zoom);
-                var localScaleFloat = RenderMath.RequirePositiveFiniteFloat(localScale, nameof(batch));
-                var useDeviceSpaceGeometry = NeedsDeviceSpaceGeometry(resolvedFeatures, localScaleFloat);
-                if (useDeviceSpaceGeometry)
+                if (documentLayerIndex is { } requiredIndex
+                    && drawable.Layer.DocumentLayerIndex != requiredIndex)
                 {
-                    ValidateDeviceSpaceStrokeWidths(resolvedFeatures);
+                    continue;
                 }
 
-                // Build every native paint interval before touching the canvas. The
-                // selected scale is part of the batch transform, so CreatePaint only
-                // consumes these verified draw-ready values and never recomputes them
-                // after Save/Concat/ClipRect.
-                var paintScale = useDeviceSpaceGeometry ? 1.0f : localScaleFloat;
-                var drawReadyFeatures = PrepareDrawReadyFeatures(resolvedFeatures, paintScale);
-
-                var worldPixelsPerMeter = RenderMath.ComputeWorldPixelsPerMeter(viewport.Camera.Zoom);
-                var span = 2.0 * WebMercator.WorldExtentMeters / TileId.TileCount(placement.Tile.Z);
-                var tileWest = -WebMercator.WorldExtentMeters + placement.UnwrappedX * span;
-                var tileNorth = WebMercator.WorldExtentMeters - placement.Tile.Y * span;
-                var originX = (tileWest - viewport.Camera.CenterWorld.X) * worldPixelsPerMeter;
-                var originY = (viewport.Camera.CenterWorld.Y - tileNorth) * worldPixelsPerMeter;
-                var anchorX = (viewport.Metrics.LogicalSize.Width
-                    + viewport.Camera.PaddingLogical.Left
-                    - viewport.Camera.PaddingLogical.Right) / 2.0;
-                var anchorY = (viewport.Metrics.LogicalSize.Height
-                    + viewport.Camera.PaddingLogical.Top
-                    - viewport.Camera.PaddingLogical.Bottom) / 2.0;
-                var bearingRadians = viewport.Camera.BearingDegrees * Math.PI / 180.0;
-                var cos = Math.Cos(bearingRadians);
-                var sin = Math.Sin(bearingRadians);
-                var matrixScale = useDeviceSpaceGeometry ? 1.0f : localScaleFloat;
-                var clipExtent = useDeviceSpaceGeometry
-                    ? RenderMath.RequirePositiveFiniteFloat(batch.Extent * (double)localScaleFloat, nameof(batch))
-                    : RenderMath.RequirePositiveFiniteFloat(batch.Extent, nameof(batch));
-                var matrix = new SKMatrix
+                if (!drawable.Layer.IsVisibleAt(viewport.Camera.Zoom))
                 {
-                    ScaleX = ToFiniteFloat(cos * matrixScale, nameof(placement)),
-                    SkewX = ToFiniteFloat(sin * matrixScale, nameof(placement)),
-                    TransX = ToFiniteFloat(anchorX + cos * originX + sin * originY, nameof(placement)),
-                    SkewY = ToFiniteFloat(-sin * matrixScale, nameof(placement)),
-                    ScaleY = ToFiniteFloat(cos * matrixScale, nameof(placement)),
-                    TransY = ToFiniteFloat(anchorY - sin * originX + cos * originY, nameof(placement)),
-                    Persp0 = 0,
-                    Persp1 = 0,
-                    Persp2 = 1,
-                };
-                visibleBatches.Add(new PreparedBatchTransform(
-                    drawable,
-                    batch,
-                    drawReadyFeatures,
-                    localScaleFloat,
-                    matrix,
-                    clipExtent,
-                    useDeviceSpaceGeometry));
+                    continue;
+                }
+
+                LayerDrawObserverForTesting?.Invoke(drawable.Layer.Id);
+
+                var evaluatedPaint = ResolveLayerPaint(drawable.Layer, evaluationContext, out var evaluatedOutline);
+                if (evaluatedPaint is null)
+                {
+                    // Camera-only style values are valid for every frame zoom.  A
+                    // failure here is reserved for a future data-dependent value;
+                    // such a drawable has no paint to submit for this frame.
+                    continue;
+                }
+
+                foreach (var batch in drawable.Batches)
+                {
+                    var cameraDependent = drawable.Layer.PaintDependencies.HasFlag(StyleDependencies.Zoom);
+                    var resolvedFeatures = ResolveFeatures(
+                        batch.Features,
+                        evaluatedPaint.Value,
+                        evaluatedOutline,
+                        cameraDependent);
+                    var localScale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, viewport.Camera.Zoom);
+                    var localScaleFloat = RenderMath.RequirePositiveFiniteFloat(localScale, nameof(batch));
+                    var useDeviceSpaceGeometry = NeedsDeviceSpaceGeometry(resolvedFeatures, localScaleFloat);
+                    if (useDeviceSpaceGeometry)
+                    {
+                        ValidateDeviceSpaceStrokeWidths(resolvedFeatures);
+                    }
+
+                    // All dash conversion and value validation remains managed-only
+                    // until every visible batch has passed preflight.
+                    var paintScale = useDeviceSpaceGeometry ? 1.0f : localScaleFloat;
+                    var drawReadyFeatures = PrepareDrawReadyFeatures(resolvedFeatures, paintScale, resources);
+
+                    var worldPixelsPerMeter = RenderMath.ComputeWorldPixelsPerMeter(viewport.Camera.Zoom);
+                    var span = 2.0 * WebMercator.WorldExtentMeters / TileId.TileCount(placement.Tile.Z);
+                    var tileWest = -WebMercator.WorldExtentMeters + placement.UnwrappedX * span;
+                    var tileNorth = WebMercator.WorldExtentMeters - placement.Tile.Y * span;
+                    var originX = (tileWest - viewport.Camera.CenterWorld.X) * worldPixelsPerMeter;
+                    var originY = (viewport.Camera.CenterWorld.Y - tileNorth) * worldPixelsPerMeter;
+                    var anchorX = (viewport.Metrics.LogicalSize.Width
+                        + viewport.Camera.PaddingLogical.Left
+                        - viewport.Camera.PaddingLogical.Right) / 2.0;
+                    var anchorY = (viewport.Metrics.LogicalSize.Height
+                        + viewport.Camera.PaddingLogical.Top
+                        - viewport.Camera.PaddingLogical.Bottom) / 2.0;
+                    var bearingRadians = viewport.Camera.BearingDegrees * Math.PI / 180.0;
+                    var cos = Math.Cos(bearingRadians);
+                    var sin = Math.Sin(bearingRadians);
+                    var matrixScale = useDeviceSpaceGeometry ? 1.0f : localScaleFloat;
+                    var clipExtent = useDeviceSpaceGeometry
+                        ? RenderMath.RequirePositiveFiniteFloat(batch.Extent * (double)localScaleFloat, nameof(batch))
+                        : RenderMath.RequirePositiveFiniteFloat(batch.Extent, nameof(batch));
+                    var matrix = new SKMatrix
+                    {
+                        ScaleX = ToFiniteFloat(cos * matrixScale, nameof(placement)),
+                        SkewX = ToFiniteFloat(sin * matrixScale, nameof(placement)),
+                        TransX = ToFiniteFloat(anchorX + cos * originX + sin * originY, nameof(placement)),
+                        SkewY = ToFiniteFloat(-sin * matrixScale, nameof(placement)),
+                        ScaleY = ToFiniteFloat(cos * matrixScale, nameof(placement)),
+                        TransY = ToFiniteFloat(anchorY - sin * originX + cos * originY, nameof(placement)),
+                        Persp0 = 0,
+                        Persp1 = 0,
+                        Persp2 = 1,
+                    };
+                    visibleBatches.Add(new PreparedBatchTransform(
+                        drawable,
+                        batch,
+                        drawReadyFeatures,
+                        localScaleFloat,
+                        matrix,
+                        clipExtent,
+                        useDeviceSpaceGeometry));
+                }
+            }
+
+            resources.BeginNativePhase();
+
+            // Drawing starts only after every batch has passed both double and float checks.
+            foreach (var transform in visibleBatches)
+            {
+                var tileCheckpoint = frame.Surface.Adapter.Save();
+                ExceptionDispatchInfo? drawFailure = null;
+                try
+                {
+                    frame.Surface.Adapter.Concat(transform.Matrix);
+                    frame.Surface.Adapter.ClipRect(0, 0, transform.ClipExtent, transform.ClipExtent);
+                    DrawBatch(transform, frame.Surface.Adapter, resources);
+                }
+                catch (Exception exception)
+                {
+                    drawFailure = ExceptionDispatchInfo.Capture(exception);
+                }
+
+                ExceptionDispatchInfo? restoreFailure = null;
+                try
+                {
+                    frame.Surface.Adapter.RestoreToCount(tileCheckpoint);
+                }
+                catch (Exception exception)
+                {
+                    restoreFailure = ExceptionDispatchInfo.Capture(exception);
+                    frame.Surface.MarkFaulted(exception);
+                    frame.MarkFaulted();
+                }
+
+                if (drawFailure is not null)
+                {
+                    drawFailure.Throw();
+                }
+
+                if (restoreFailure is not null)
+                {
+                    restoreFailure.Throw();
+                }
             }
         }
-
-        // Drawing starts only after every batch has passed both double and float checks.
-        foreach (var transform in visibleBatches)
+        catch (Exception exception)
         {
-            var tileCheckpoint = frame.Surface.Adapter.Save();
-            ExceptionDispatchInfo? drawFailure = null;
-            try
-            {
-                frame.Surface.Adapter.Concat(transform.Matrix);
-                frame.Surface.Adapter.ClipRect(0, 0, transform.ClipExtent, transform.ClipExtent);
-                DrawBatch(transform, frame.Surface.Adapter);
-            }
-            catch (Exception exception)
-            {
-                drawFailure = ExceptionDispatchInfo.Capture(exception);
-            }
-
-            ExceptionDispatchInfo? restoreFailure = null;
-            try
-            {
-                frame.Surface.Adapter.RestoreToCount(tileCheckpoint);
-            }
-            catch (Exception exception)
-            {
-                restoreFailure = ExceptionDispatchInfo.Capture(exception);
-                frame.Surface.MarkFaulted(exception);
-                frame.MarkFaulted();
-            }
-
-            if (drawFailure is not null)
-            {
-                drawFailure.Throw();
-            }
-
-            if (restoreFailure is not null)
-            {
-                restoreFailure.Throw();
-            }
+            primaryFailure = ExceptionDispatchInfo.Capture(exception);
         }
+
+        try
+        {
+            resources.Dispose();
+        }
+        catch (Exception cleanupException)
+        {
+            primaryFailure ??= ExceptionDispatchInfo.Capture(cleanupException);
+        }
+
+        primaryFailure?.Throw();
     }
 
     public void DrawTile(
@@ -557,7 +610,10 @@ public sealed partial class SkiaTileRenderer :
         return resolved;
     }
 
-    private static void DrawBatch(PreparedBatchTransform transform, ICanvasAdapter canvas)
+    private static void DrawBatch(
+        PreparedBatchTransform transform,
+        ICanvasAdapter canvas,
+        SkiaGeometryDrawResourceScope resources)
     {
         var paintScale = transform.UseDeviceSpaceGeometry ? 1.0f : transform.LocalScale;
         foreach (var resolved in transform.Features)
@@ -566,20 +622,30 @@ public sealed partial class SkiaTileRenderer :
             var featureStyle = feature.Kind == MvtGeometryKind.LineString
                 ? SKPaintStyle.Stroke
                 : SKPaintStyle.Fill;
-            using var paint = CreatePaint(resolved.Paint, paintScale, featureStyle, resolved.DashIntervals);
+            var paint = resources.GetPaint(
+                resolved.Paint,
+                paintScale,
+                featureStyle,
+                resolved.DashIntervals);
             PaintSnapshotForTesting?.Invoke(paint.Snapshot);
+
+            SkiaTileRenderer.PaintLease? outlinePaint = null;
+            if (featureStyle == SKPaintStyle.Fill && resolved.Outline is { } outline)
+            {
+                outlinePaint = resources.GetPaint(
+                    outline,
+                    paintScale,
+                    SKPaintStyle.Stroke,
+                    resolved.OutlineDashIntervals);
+                PaintSnapshotForTesting?.Invoke(outlinePaint.Snapshot);
+            }
+
             foreach (var path in feature.Paths)
             {
-                DrawPath(path, paint.Paint, transform, canvas);
-                if (featureStyle == SKPaintStyle.Fill && resolved.Outline is { } outline)
+                DrawPath(path, paint.Paint, transform, canvas, resources);
+                if (outlinePaint is not null)
                 {
-                    using var outlinePaint = CreatePaint(
-                        outline,
-                        paintScale,
-                        SKPaintStyle.Stroke,
-                        resolved.OutlineDashIntervals);
-                    PaintSnapshotForTesting?.Invoke(outlinePaint.Snapshot);
-                    DrawPath(path, outlinePaint.Paint, transform, canvas);
+                    DrawPath(path, outlinePaint.Paint, transform, canvas, resources);
                 }
             }
         }
@@ -589,22 +655,18 @@ public sealed partial class SkiaTileRenderer :
         SKPath path,
         SKPaint paint,
         PreparedBatchTransform transform,
-        ICanvasAdapter canvas)
+        ICanvasAdapter canvas,
+        SkiaGeometryDrawResourceScope resources)
     {
         if (!transform.UseDeviceSpaceGeometry)
         {
+            resources.DrawSubmit();
             canvas.DrawPath(path, paint);
             return;
         }
 
-        using var scaledPath = new SKPath(path);
-        SkiaPathBuilder.TransientPathCreatedForTesting?.Invoke(scaledPath);
-        scaledPath.Transform(new SKMatrix
-        {
-            ScaleX = transform.LocalScale,
-            ScaleY = transform.LocalScale,
-            Persp2 = 1,
-        });
+        var scaledPath = resources.GetDeviceSpacePath(path, transform.LocalScale);
+        resources.DrawSubmit();
         canvas.DrawPath(scaledPath, paint);
     }
 
@@ -717,7 +779,8 @@ public sealed partial class SkiaTileRenderer :
 
     private static IReadOnlyList<PreparedFeaturePaint> PrepareDrawReadyFeatures(
         IReadOnlyList<ResolvedFeaturePaint> features,
-        float paintScale)
+        float paintScale,
+        SkiaGeometryDrawResourceScope resources)
     {
         var prepared = new PreparedFeaturePaint[features.Count];
         for (var index = 0; index < features.Count; index++)
@@ -727,21 +790,16 @@ public sealed partial class SkiaTileRenderer :
                 resolved.Feature,
                 resolved.Paint,
                 resolved.Outline,
-                PrepareDashIntervals(resolved.Paint, paintScale),
+                resources.PrepareDashIntervals(resolved.Paint, paintScale),
                 resolved.Outline is { } outline
-                    ? PrepareDashIntervals(outline, paintScale)
+                    ? resources.PrepareDashIntervals(outline, paintScale)
                     : null);
         }
 
         return prepared;
     }
 
-    private static float[]? PrepareDashIntervals(SkiaPaintDescriptor descriptor, float paintScale) =>
-        descriptor.DashArray.Count == 0 || descriptor.Width <= 0
-            ? null
-            : ToDashIntervals(descriptor.DashArray, descriptor.Width, paintScale);
-
-    private static float ToPaintStrokeWidth(double width, float localScale)
+    internal static float ToPaintStrokeWidth(double width, float localScale)
     {
         if (width <= 0)
         {
@@ -761,11 +819,12 @@ public sealed partial class SkiaTileRenderer :
         return converted;
     }
 
-    private static PaintLease CreatePaint(
+    internal static PaintLease CreatePaint(
         SkiaPaintDescriptor descriptor,
         float localScale,
         SKPaintStyle style,
-        float[]? dashIntervals)
+        float[]? dashIntervals,
+        SkiaGeometryDrawResourceDiagnostics? diagnostics = null)
     {
         var paint = new SKPaint
         {
@@ -779,38 +838,79 @@ public sealed partial class SkiaTileRenderer :
             StrokeJoin = ToStrokeJoin(descriptor.Join),
             StrokeMiter = 2,
         };
-
         SKPathEffect? effect = null;
         try
         {
+            diagnostics?.PaintCreate();
+            ThrowGeometryResourceFaultForTesting(SkiaGeometryDrawResourceFaultPoint.PaintCreate);
+
             if (style == SKPaintStyle.Stroke
                 && dashIntervals is { Length: > 0 }
                 && descriptor.Width > 0)
             {
                 effect = SKPathEffect.CreateDash(dashIntervals, 0);
                 paint.PathEffect = effect;
+                diagnostics?.PathEffectCreate();
+                ThrowGeometryResourceFaultForTesting(SkiaGeometryDrawResourceFaultPoint.PathEffectCreate);
             }
 
             return new PaintLease(
                 paint,
                 effect,
                 new SkiaPaintSnapshot(
+                    paint.Color,
+                    paint.StrokeWidth,
                     paint.StrokeCap,
                     paint.StrokeJoin,
                     paint.StrokeMiter,
                     dashIntervals is null ? Array.Empty<float>() : Array.AsReadOnly(dashIntervals),
                     0,
-                    paint.PathEffect is not null));
+                    paint.PathEffect is not null),
+                diagnostics);
         }
-        catch
+        catch (Exception original)
         {
-            paint.Dispose();
-            effect?.Dispose();
-            throw;
+            try
+            {
+                paint.Dispose();
+            }
+            catch (Exception)
+            {
+            }
+
+            try
+            {
+                PaintDisposedForTesting?.Invoke(paint);
+            }
+            catch (Exception)
+            {
+            }
+
+            if (effect is not null)
+            {
+                try
+                {
+                    effect.Dispose();
+                }
+                catch (Exception)
+                {
+                }
+
+                try
+                {
+                    PathEffectDisposedForTesting?.Invoke(effect);
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            ExceptionDispatchInfo.Capture(original).Throw();
+            throw new InvalidOperationException("Unreachable.");
         }
     }
 
-    private static float[] ToDashIntervals(
+    internal static float[] ToDashIntervals(
         IReadOnlyList<double> dashArray,
         double width,
         float paintScale)
@@ -835,21 +935,21 @@ public sealed partial class SkiaTileRenderer :
         return intervals;
     }
 
-    private static SKStrokeCap ToStrokeCap(LineCap cap) => cap switch
+    internal static SKStrokeCap ToStrokeCap(LineCap cap) => cap switch
     {
         LineCap.Round => SKStrokeCap.Round,
         LineCap.Square => SKStrokeCap.Square,
         _ => SKStrokeCap.Butt,
     };
 
-    private static SKStrokeJoin ToStrokeJoin(LineJoin join) => join switch
+    internal static SKStrokeJoin ToStrokeJoin(LineJoin join) => join switch
     {
         LineJoin.Bevel => SKStrokeJoin.Bevel,
         LineJoin.Round => SKStrokeJoin.Round,
         _ => SKStrokeJoin.Miter,
     };
 
-    private static SKColor ToColor(StyleColor color, double opacity)
+    internal static SKColor ToColor(StyleColor color, double opacity)
     {
         var alpha = Math.Clamp((int)Math.Round(color.A * opacity, MidpointRounding.ToEven), 0, 255);
         return new SKColor(color.R, color.G, color.B, (byte)alpha);
@@ -982,16 +1082,22 @@ public sealed partial class SkiaTileRenderer :
         }
     }
 
-    private sealed class PaintLease : IDisposable
+    internal sealed class PaintLease : IDisposable
     {
         private readonly SKPathEffect? _effect;
+        private readonly SkiaGeometryDrawResourceDiagnostics? _diagnostics;
         private int _disposed;
 
-        internal PaintLease(SKPaint paint, SKPathEffect? effect, SkiaPaintSnapshot snapshot)
+        internal PaintLease(
+            SKPaint paint,
+            SKPathEffect? effect,
+            SkiaPaintSnapshot snapshot,
+            SkiaGeometryDrawResourceDiagnostics? diagnostics)
         {
             Paint = paint;
             _effect = effect;
             Snapshot = snapshot;
+            _diagnostics = diagnostics;
         }
 
         internal SKPaint Paint { get; }
@@ -1004,16 +1110,52 @@ public sealed partial class SkiaTileRenderer :
                 return;
             }
 
+            ExceptionDispatchInfo? firstFailure = null;
             // Keep the order explicit: release the paint first, then its path
             // effect. The effect is also owned by this lease so its lifetime is
-            // not left to SKPaint's managed wrapper behavior.
-            Paint.Dispose();
-            PaintDisposedForTesting?.Invoke(Paint);
+            // not left to SKPaint's managed wrapper behavior. A failing cleanup
+            // hook never prevents the remaining owned resource from being tried.
+            try
+            {
+                Paint.Dispose();
+            }
+            catch (Exception exception)
+            {
+                firstFailure = ExceptionDispatchInfo.Capture(exception);
+            }
+
+            try
+            {
+                PaintDisposedForTesting?.Invoke(Paint);
+            }
+            catch (Exception exception)
+            {
+                firstFailure ??= ExceptionDispatchInfo.Capture(exception);
+            }
+
             if (_effect is not null)
             {
-                _effect.Dispose();
-                PathEffectDisposedForTesting?.Invoke(_effect);
+                try
+                {
+                    _effect.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    firstFailure ??= ExceptionDispatchInfo.Capture(exception);
+                }
+
+                _diagnostics?.PathEffectDispose();
+                try
+                {
+                    PathEffectDisposedForTesting?.Invoke(_effect);
+                }
+                catch (Exception exception)
+                {
+                    firstFailure ??= ExceptionDispatchInfo.Capture(exception);
+                }
             }
+
+            firstFailure?.Throw();
         }
     }
 

@@ -15,6 +15,7 @@ public sealed class SkiaRenderSurface : IRenderSurface
     private readonly ICanvasAdapter _canvas;
     private readonly bool _ownsCanvas;
     private readonly bool _canvasHasDeviceScale;
+    private readonly SkiaRenderSurfaceDiagnostics? _diagnostics;
     private readonly object _faultGate = new();
     private int _activeThreadId;
     private int _disposed;
@@ -26,12 +27,14 @@ public sealed class SkiaRenderSurface : IRenderSurface
         bool ownsCanvas,
         SizeD backingSize,
         PhysicalPoint viewportOriginPhysical,
-        bool canvasHasDeviceScale)
+        bool canvasHasDeviceScale,
+        SkiaRenderSurfaceDiagnostics? diagnostics = null)
     {
         _canvas = canvas;
         _ownedSurface = ownedSurface;
         _ownsCanvas = ownsCanvas;
         _canvasHasDeviceScale = canvasHasDeviceScale;
+        _diagnostics = diagnostics;
         BackingSize = backingSize;
         ViewportOriginPhysical = viewportOriginPhysical;
         BackingRect = new PhysicalRect(0, 0, backingSize.Width, backingSize.Height);
@@ -75,6 +78,12 @@ public sealed class SkiaRenderSurface : IRenderSurface
     public static SkiaRenderSurface CreateOwned(SizeD logicalSize) => CreateOwned(logicalSize, 1.0);
 
     public static SkiaRenderSurface CreateOwned(SizeD logicalSize, double deviceScale)
+        => CreateOwnedCore(logicalSize, deviceScale, diagnostics: null);
+
+    private static SkiaRenderSurface CreateOwnedCore(
+        SizeD logicalSize,
+        double deviceScale,
+        SkiaRenderSurfaceDiagnostics? diagnostics)
     {
         if (!double.IsFinite(deviceScale) || deviceScale <= 0)
         {
@@ -90,13 +99,15 @@ public sealed class SkiaRenderSurface : IRenderSurface
         var info = new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul);
         var surface = SKSurface.Create(info)
             ?? throw new InvalidOperationException("Skia could not create an offscreen surface.");
+        diagnostics?.RecordOwnedSurfaceCreate();
         return new SkiaRenderSurface(
             new SkiaCanvasAdapter(surface.Canvas),
             surface,
             true,
             new SizeD(width, height),
             new PhysicalPoint(0, 0),
-            canvasHasDeviceScale: false);
+            canvasHasDeviceScale: false,
+            diagnostics);
     }
 
     public static SkiaRenderSurface CreateOwned(int width, int height)
@@ -104,6 +115,16 @@ public sealed class SkiaRenderSurface : IRenderSurface
         if (width < 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height < 0) throw new ArgumentOutOfRangeException(nameof(height));
         return CreateOwned(new SizeD(width, height), 1.0);
+    }
+
+    internal static SkiaRenderSurface CreateOwned(
+        int width,
+        int height,
+        SkiaRenderSurfaceDiagnostics? diagnostics)
+    {
+        if (width < 0) throw new ArgumentOutOfRangeException(nameof(width));
+        if (height < 0) throw new ArgumentOutOfRangeException(nameof(height));
+        return CreateOwnedCore(new SizeD(width, height), 1.0, diagnostics);
     }
 
     /// <summary>
@@ -162,6 +183,7 @@ public sealed class SkiaRenderSurface : IRenderSurface
 
     internal ICanvasAdapter Adapter => _canvas;
     internal bool CanvasHasDeviceScale => _canvasHasDeviceScale;
+    internal bool IsFrameActive => Volatile.Read(ref _activeThreadId) != 0;
 
     internal bool TryClaimFrame(int threadId)
     {
@@ -205,6 +227,10 @@ public sealed class SkiaRenderSurface : IRenderSurface
         }
 
         _ownedSurface?.Dispose();
+        if (_ownedSurface is not null)
+        {
+            _diagnostics?.RecordNativeSurfaceDispose();
+        }
     }
 
     private static int CheckedCeiling(double value, string paramName)

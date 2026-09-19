@@ -1,4 +1,5 @@
 using Mosaica.Control;
+using Mosaica.Rendering.Skia;
 
 namespace Mosaica.Hosting.Skia;
 
@@ -56,6 +57,7 @@ internal sealed class HeadlessCoreRenderResult
 
 internal sealed class HeadlessCoreTestHooks
 {
+    internal SkiaRenderSurfaceDiagnostics? SurfaceDiagnostics { get; set; }
     internal Func<TimeSpan>? MonotonicNow { get; set; }
     internal Action<long>? AfterQueueAdmission { get; set; }
     internal Action<long>? AfterDeadlineTimerInstalledBeforeArm { get; set; }
@@ -65,6 +67,9 @@ internal sealed class HeadlessCoreTestHooks
     internal Action<long>? BeforeCallStart { get; set; }
     internal Action<long>? BeforeSessionCreate { get; set; }
     internal Action<long>? AfterSurfaceCreate { get; set; }
+    internal Action<long>? BeforeSnapshot { get; set; }
+    internal Action<long>? BeforeEncode { get; set; }
+    internal Action<long>? BeforeEncodedDataCopy { get; set; }
     internal Func<long, MultiSourceMapFrame, bool>? FrameAdmission { get; set; }
     internal Func<long, MultiSourceMapFrame, (long Generation, long Submission)>? FrameIdentity { get; set; }
     internal Action<long, MultiSourceMapFrame>? FrameRejected { get; set; }

@@ -22,6 +22,7 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
     private readonly TaskCompletionSource _disposeCompletion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly HeadlessCoreTestHooks? _hooks;
+    private readonly HeadlessOwnedSurfaceCache _surfaceCache;
     private readonly Task _worker;
     private RenderCall? _active;
     private RenderCall? _lastCallForTesting;
@@ -33,6 +34,7 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
     internal HeadlessMapRendererCore(HeadlessCoreTestHooks? hooks = null)
     {
         _hooks = hooks;
+        _surfaceCache = new HeadlessOwnedSurfaceCache(hooks?.SurfaceDiagnostics);
         _worker = Task.Run(WorkerAsync);
     }
 
@@ -221,6 +223,7 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
                 WorkFlowScope.Value = priorWorkFlowScope;
             }
             await Task.WhenAll(pendingPublications).ConfigureAwait(false);
+            _surfaceCache.Dispose();
             _disposeCompletion.TrySetResult();
         }
         catch (Exception exception)
@@ -229,8 +232,12 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
         }
         finally
         {
-            try { _lifetime.Dispose(); }
-            finally { _queueSignal.Dispose(); }
+            try { _surfaceCache.Dispose(); }
+            finally
+            {
+                try { _lifetime.Dispose(); }
+                finally { _queueSignal.Dispose(); }
+            }
         }
     }
 
@@ -277,6 +284,7 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
             MultiSourceMapSession? session = null;
             MultiSourceMapFrame? frame = null;
             SkiaRenderSurface? surface = null;
+            HeadlessOwnedSurfaceCache.Rental? surfaceRental = null;
             EventHandler<MultiSourceFrameInvalidatedEventArgs>? invalidated = null;
             try
             {
@@ -334,18 +342,26 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
                         await pulse.WaitForChangeAsync(observed, call.WorkCancellation.Token).ConfigureAwait(false);
                     }
 
-                    surface = SkiaRenderSurface.CreateOwned(call.Request.Width, call.Request.Height);
+                    surfaceRental = _surfaceCache.Rent(call.Request.Width, call.Request.Height);
+                    surface = surfaceRental.Surface;
                     _hooks?.AfterSurfaceCreate?.Invoke(call.Id);
                     surface.Canvas.Clear(SKColors.Transparent);
                     frame.Render(surface);
                     SkiaOverlayRenderer.Render(surface, call.Request.Viewport, call.Request.OverlayPlan,
                         call.Request.Overlays);
                     call.Request.AttributionPlan?.Burn(surface.Canvas);
+                    _hooks?.BeforeSnapshot?.Invoke(call.Id);
                     using var image = surface.OwnedSurface!.Snapshot();
+                    _hooks?.SurfaceDiagnostics?.RecordSnapshot();
+                    _hooks?.BeforeEncode?.Invoke(call.Id);
                     using var encoded = image.Encode(SKEncodedImageFormat.Png, 100)
                         ?? throw new InvalidOperationException("Skia could not encode the rendered image as PNG.");
+                    _hooks?.SurfaceDiagnostics?.RecordPngEncode();
+                    _hooks?.BeforeEncodedDataCopy?.Invoke(call.Id);
+                    var imageBytes = encoded.ToArray();
+                    _hooks?.SurfaceDiagnostics?.RecordEncodedDataCopy();
                     candidate = new HeadlessCoreRenderResult(
-                        encoded.ToArray(), call.Request.Width, call.Request.Height,
+                        imageBytes, call.Request.Width, call.Request.Height,
                         call.Request.Revision, call.Request.Attribution, frame.IsComplete,
                         call.Request.AttributionPlan?.AdjacentManifest);
                 }
@@ -371,30 +387,43 @@ internal sealed class HeadlessMapRendererCore : IAsyncDisposable
                     _hooks?.CleanupObserved?.Invoke(call.Id, "handler");
                 });
                 if (frame is not null) Cleanup(() => { frame.Dispose(); _hooks?.CleanupObserved?.Invoke(call.Id, "frame"); });
-                if (surface is not null) Cleanup(() => { surface.Dispose(); _hooks?.CleanupObserved?.Invoke(call.Id, "surface"); });
+                if (surfaceRental is not null) Cleanup(() => _hooks?.CleanupObserved?.Invoke(call.Id, "surface"));
                 if (session is not null) Cleanup(() =>
                 {
                     session.DisposeAsync().AsTask().GetAwaiter().GetResult();
                     _hooks?.CleanupObserved?.Invoke(call.Id, "session");
                 });
                 Cleanup(() => _hooks?.AfterOwnedCleanup?.Invoke(call.Id));
-                if (cleanupFault is not null) ReserveTerminal(call, TerminalKind.Faulted, cleanupFault);
+                if (cleanupFault is not null)
+                {
+                    ReserveTerminal(call, TerminalKind.Faulted, cleanupFault);
+                    surfaceRental?.Retire();
+                }
                 else if (candidate is not null)
                 {
+                    var successReserved = false;
                     try
                     {
                         _hooks?.BeforeSuccessReservation?.Invoke(call.Id);
-                        ReserveTerminal(call, TerminalKind.Succeeded, candidate);
+                        successReserved = ReserveTerminal(call, TerminalKind.Succeeded, candidate);
                     }
                     catch (Exception exception) when (!IsProcessFatal(exception))
                     {
                         ReserveTerminal(call, TerminalKind.Faulted, exception);
                     }
+
+                    if (successReserved) surfaceRental?.CommitReturn();
+                    else surfaceRental?.Retire();
                 }
                 else if (!HasTerminal(call) && workFault is null)
                 {
                     ReserveTerminal(call, TerminalKind.Faulted,
                         new InvalidOperationException("Headless render ended without a result."));
+                    surfaceRental?.Retire();
+                }
+                else
+                {
+                    surfaceRental?.Retire();
                 }
             }
 

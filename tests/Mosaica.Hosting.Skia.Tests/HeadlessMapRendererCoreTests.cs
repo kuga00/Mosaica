@@ -7,6 +7,7 @@ using Mosaica.Core;
 using Mosaica.Core.Mvt;
 using Mosaica.Core.Sources;
 using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
 using Mosaica.Style;
 using SkiaSharp;
 
@@ -34,6 +35,454 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Contains(assembly.GetReferencedAssemblies(), static name => name.Name == "Mosaica.Control");
         Assert.DoesNotContain(assembly.GetReferencedAssemblies(), static name => name.Name?.Contains("Avalonia", StringComparison.Ordinal) == true);
         Assert.True(typeof(HeadlessMapRendererCore).IsNotPublic);
+    }
+
+    [Fact]
+    public async Task P9_5a_A1_DiagnosticsReuseOneIdleSurfaceAndKeepResultBytesEqual()
+    {
+        var snapshot = await SnapshotAsync(Content(NoDataSource("a")), 32, 24);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            SurfaceDiagnostics = diagnostics,
+        });
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        var first = await renderer.RenderAsync(snapshot, options);
+        var second = await renderer.RenderAsync(snapshot, options);
+
+        await using var rendererWithoutDiagnostics = new HeadlessMapRendererCore();
+        var withoutDiagnostics = await rendererWithoutDiagnostics.RenderAsync(snapshot, options);
+
+        Assert.Equal(first.ImageBytes.ToArray(), second.ImageBytes.ToArray());
+        Assert.Equal(first.ImageBytes.ToArray(), withoutDiagnostics.ImageBytes.ToArray());
+        Assert.Equal(first.Width, withoutDiagnostics.Width);
+        Assert.Equal(first.Height, withoutDiagnostics.Height);
+        Assert.Equal(first.Revision, withoutDiagnostics.Revision);
+        Assert.Same(first.Attribution, withoutDiagnostics.Attribution);
+        Assert.Equal(first.Attribution.Revision, withoutDiagnostics.Attribution.Revision);
+        Assert.Equal(first.Attribution.ComplianceState, withoutDiagnostics.Attribution.ComplianceState);
+        Assert.Equal(first.Attribution.Entries, withoutDiagnostics.Attribution.Entries);
+        Assert.Equal(first.Attribution.Issues, withoutDiagnostics.Attribution.Issues);
+        Assert.Equal(first.Attribution.CoveredResources, withoutDiagnostics.Attribution.CoveredResources);
+        Assert.Equal(first.IsComplete, withoutDiagnostics.IsComplete);
+        Assert.Equal(2, diagnostics.SurfaceRentCount);
+        Assert.Equal(1, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(1, diagnostics.IdleReuseHitCount);
+        Assert.Equal(2, diagnostics.CommittedReturnCount);
+        Assert.Equal(2, diagnostics.SnapshotCount);
+        Assert.Equal(2, diagnostics.PngEncodeCount);
+        Assert.Equal(2, diagnostics.EncodedDataCopyCount);
+        Assert.Equal(0, diagnostics.NativeSurfaceDisposeCount);
+
+        await renderer.DisposeAsync();
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
+    public async Task P9_5a_A2_WidthOnlyMismatchRetiresOnlyTheWidthIdentity()
+    {
+        var firstSnapshot = await SnapshotAsync(Content(NoDataSource("a")), 32, 24);
+        var widthSnapshot = await SnapshotAsync(Content(NoDataSource("a")), 33, 24);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            SurfaceDiagnostics = diagnostics,
+        });
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        await renderer.RenderAsync(firstSnapshot, options);
+        await renderer.RenderAsync(widthSnapshot, options);
+
+        Assert.Equal(2, diagnostics.SurfaceRentCount);
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(0, diagnostics.IdleReuseHitCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(2, diagnostics.CommittedReturnCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
+    public async Task P9_5a_A2_HeightOnlyMismatchRetiresOnlyTheHeightIdentity()
+    {
+        var firstSnapshot = await SnapshotAsync(Content(NoDataSource("a")), 32, 24);
+        var heightSnapshot = await SnapshotAsync(Content(NoDataSource("a")), 32, 25);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            SurfaceDiagnostics = diagnostics,
+        });
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        await renderer.RenderAsync(firstSnapshot, options);
+        await renderer.RenderAsync(heightSnapshot, options);
+
+        Assert.Equal(2, diagnostics.SurfaceRentCount);
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(0, diagnostics.IdleReuseHitCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(2, diagnostics.CommittedReturnCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(1, 0)]
+    [InlineData(8192.1, 1)]
+    [InlineData(1, 8192.1)]
+    public async Task P9_5a_A2_InvalidDimensionsFailBeforeRentWithZeroDiagnostics(
+        double width, double height)
+    {
+        var snapshot = await SnapshotAsync(Content(NoDataSource("a")), width, height);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            SurfaceDiagnostics = diagnostics,
+        });
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => renderer.RenderAsync(snapshot,
+            new HeadlessCoreRenderOptions(HeadlessCoreFrameReadiness.FirstMatchingFrame,
+                TimeSpan.FromSeconds(1))));
+
+        Assert.Equal(0, diagnostics.SurfaceRentCount);
+        Assert.Equal(0, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(0, diagnostics.IdleReuseHitCount);
+        Assert.Equal(0, diagnostics.CommittedReturnCount);
+        Assert.Equal(0, diagnostics.RetiredCount);
+        Assert.Equal(0, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
+    public async Task P9_5a_A2_CallTransformKeepsOverlayAtExpectedPhysicalPixelsAcrossScale()
+    {
+        var camera = new MapCamera(new LngLat(0, 0), 0);
+        const double firstWidth = 32;
+        const double firstHeight = 24;
+        const double targetX = 13;
+        const double targetY = 10;
+        var markerPosition = ScreenToLngLat(targetX, targetY, firstWidth, firstHeight, 1, camera);
+        var marker = new MapMarker("marker", markerPosition,
+            new MapOverlayColor(255, 0, 0, 255), diameter: 4);
+        var firstSnapshot = await SnapshotAsync(Content(NoDataSource("a")),
+            firstWidth, firstHeight, 1, camera, [marker]);
+        var samePhysicalSnapshot = await SnapshotAsync(Content(NoDataSource("a")),
+            16, 12, 2, camera, [marker]);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            SurfaceDiagnostics = diagnostics,
+        });
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        var first = await renderer.RenderAsync(firstSnapshot, options);
+        var second = await renderer.RenderAsync(samePhysicalSnapshot, options);
+
+        Assert.Equal((32, 24), (first.Width, first.Height));
+        Assert.Equal((32, 24), (second.Width, second.Height));
+        var firstCenter = FindDominantRedPixel(first.ImageBytes);
+        var secondCenter = FindDominantRedPixel(second.ImageBytes);
+        Assert.InRange(firstCenter.X, targetX - .6, targetX + .6);
+        Assert.InRange(firstCenter.Y, targetY - .6, targetY + .6);
+        Assert.InRange(secondCenter.X, 10 - .6, 10 + .6);
+        Assert.InRange(secondCenter.Y, 8 - .6, 8 + .6);
+        Assert.Equal(1, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(1, diagnostics.IdleReuseHitCount);
+    }
+
+    [Fact]
+    public async Task P9_5a_A2_PhysicalIdentityReusesAcrossScaleAndRetiresOnResize()
+    {
+        var firstSnapshot = await SnapshotAsync(Content(NoDataSource("a")), 32, 24, deviceScale: 1);
+        var samePhysicalSnapshot = await SnapshotAsync(Content(NoDataSource("a")), 16, 12, deviceScale: 2);
+        var resizedSnapshot = await SnapshotAsync(Content(NoDataSource("a")), 32, 40);
+        var backToFirstSize = await SnapshotAsync(Content(NoDataSource("a")), 32, 24);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            SurfaceDiagnostics = diagnostics,
+        });
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        await renderer.RenderAsync(firstSnapshot, options);
+        await renderer.RenderAsync(samePhysicalSnapshot, options);
+        await renderer.RenderAsync(resizedSnapshot, options);
+        await renderer.RenderAsync(backToFirstSize, options);
+
+        Assert.Equal(4, diagnostics.SurfaceRentCount);
+        Assert.Equal(3, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(1, diagnostics.IdleReuseHitCount);
+        Assert.Equal(4, diagnostics.CommittedReturnCount);
+        Assert.Equal(2, diagnostics.RetiredCount);
+        Assert.Equal(2, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
+    public async Task P9_5a_A3_TransparentClearPreventsStalePixelsOnReuse()
+    {
+        var drawn = await SnapshotAsync(Content("a"), 24, 24);
+        var empty = await SnapshotAsync(Content(NoDataSource("a")), 24, 24);
+        await using var reused = new HeadlessMapRendererCore();
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        await reused.RenderAsync(drawn, options);
+        var second = await reused.RenderAsync(empty, options);
+        await using var fresh = new HeadlessMapRendererCore();
+        var expected = await fresh.RenderAsync(empty, options);
+
+        using var actualBitmap = Assert.IsType<SKBitmap>(SKBitmap.Decode(second.ImageBytes.ToArray()));
+        using var expectedBitmap = Assert.IsType<SKBitmap>(SKBitmap.Decode(expected.ImageBytes.ToArray()));
+        Assert.Equal(expectedBitmap.Pixels, actualBitmap.Pixels);
+    }
+
+    [Fact]
+    public async Task P9_5a_A4_FaultedSnapshotSurfaceIsRetiredAndNotReused()
+    {
+        var snapshot = await SnapshotAsync(Content(NoDataSource("a")), 24, 24);
+        var fail = true;
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            SurfaceDiagnostics = diagnostics,
+            BeforeSnapshot = _ =>
+            {
+                if (fail) throw new InvalidOperationException("snapshot fault");
+            },
+        });
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        var fault = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => renderer.RenderAsync(snapshot, options).AsTask());
+        Assert.Equal("snapshot fault", fault.Message);
+        Assert.Equal(0, diagnostics.SnapshotCount);
+        fail = false;
+        await renderer.RenderAsync(snapshot, options);
+
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(0, diagnostics.IdleReuseHitCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task P9_5a_A4_EncodeAndCopyFaultsRetireThePendingSurface(int faultStage)
+    {
+        var snapshot = await SnapshotAsync(Content(NoDataSource("a")), 24, 24);
+        var fail = true;
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            SurfaceDiagnostics = diagnostics,
+            BeforeEncode = _ =>
+            {
+                if (faultStage == 0 && fail) throw new InvalidOperationException("encode fault");
+            },
+            BeforeEncodedDataCopy = _ =>
+            {
+                if (faultStage == 1 && fail) throw new InvalidOperationException("copy fault");
+            },
+        });
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        var fault = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => renderer.RenderAsync(snapshot, options).AsTask());
+        Assert.Contains(faultStage == 0 ? "encode" : "copy", fault.Message, StringComparison.Ordinal);
+        fail = false;
+        await renderer.RenderAsync(snapshot, options);
+
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(0, diagnostics.IdleReuseHitCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
+    public async Task P9_5a_A4_AfterOwnedCleanupFaultDoesNotPublishPendingReturn()
+    {
+        var snapshot = await SnapshotAsync(Content(NoDataSource("a")), 24, 24);
+        var fail = true;
+        var cleanup = new List<string>();
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        await using var renderer = new HeadlessMapRendererCore(new HeadlessCoreTestHooks
+        {
+            SurfaceDiagnostics = diagnostics,
+            CleanupObserved = (_, resource) => cleanup.Add(resource),
+            AfterOwnedCleanup = _ =>
+            {
+                if (fail) throw new InvalidOperationException("after-owned cleanup fault");
+            },
+        });
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        var fault = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => renderer.RenderAsync(snapshot, options).AsTask());
+        Assert.Equal("after-owned cleanup fault", fault.Message);
+        Assert.Equal(["handler", "frame", "surface", "session"], cleanup);
+        Assert.Equal(1, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(0, diagnostics.IdleReuseHitCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(0, diagnostics.CommittedReturnCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+        fail = false;
+        await renderer.RenderAsync(snapshot, options);
+
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(0, diagnostics.IdleReuseHitCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(1, diagnostics.CommittedReturnCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
+    public void P9_5a_A5_CacheRejectsConcurrentRentalAndReusesOnlyAfterCommit()
+    {
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        using var cache = new HeadlessOwnedSurfaceCache(diagnostics);
+        var first = cache.Rent(8, 8);
+
+        Assert.Equal(1, cache.ActiveRentalCountForTesting);
+        Assert.Throws<InvalidOperationException>(() => cache.Rent(8, 8));
+        first.CommitReturn();
+        Assert.Equal(0, cache.ActiveRentalCountForTesting);
+        Assert.True(cache.HasIdleSurfaceForTesting);
+        Assert.Equal(1, diagnostics.CommittedReturnCount);
+        Assert.Equal(0, diagnostics.RetiredCount);
+        Assert.Equal(0, diagnostics.NativeSurfaceDisposeCount);
+        first.CommitReturn();
+        first.Retire();
+        first.Retire();
+        Assert.Equal(0, cache.ActiveRentalCountForTesting);
+        Assert.True(cache.HasIdleSurfaceForTesting);
+        Assert.Equal(1, diagnostics.CommittedReturnCount);
+        Assert.Equal(0, diagnostics.RetiredCount);
+        Assert.Equal(0, diagnostics.NativeSurfaceDisposeCount);
+
+        var second = cache.Rent(8, 8);
+        Assert.Same(first.Surface, second.Surface);
+        second.Retire();
+        Assert.Equal(0, cache.ActiveRentalCountForTesting);
+        Assert.Equal(2, diagnostics.SurfaceRentCount);
+        Assert.Equal(1, diagnostics.IdleReuseHitCount);
+        Assert.Equal(1, diagnostics.CommittedReturnCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+        Assert.False(cache.HasIdleSurfaceForTesting);
+        second.CommitReturn();
+        second.Retire();
+        second.Retire();
+        Assert.Equal(0, cache.ActiveRentalCountForTesting);
+        Assert.False(cache.HasIdleSurfaceForTesting);
+        Assert.Equal(1, diagnostics.CommittedReturnCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
+    public void P9_5a_A6_DisposingOwnerRetiresAnActiveRentalInsteadOfCreatingAnIdleSurface()
+    {
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        using var cache = new HeadlessOwnedSurfaceCache(diagnostics);
+        var rental = cache.Rent(8, 8);
+
+        cache.Dispose();
+        rental.CommitReturn();
+
+        Assert.False(cache.HasIdleSurfaceForTesting);
+        Assert.Equal(0, cache.ActiveRentalCountForTesting);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
+    public void P9_5a_A6_FaultedRentalCommitIsRetiredAndDisposedExactlyOnce()
+    {
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        using var cache = new HeadlessOwnedSurfaceCache(diagnostics);
+        var rental = cache.Rent(8, 8);
+        rental.Surface.MarkFaulted(new InvalidOperationException("faulted surface"));
+
+        rental.CommitReturn();
+
+        Assert.Equal(0, diagnostics.CommittedReturnCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+        Assert.Equal(0, cache.ActiveRentalCountForTesting);
+        Assert.False(cache.HasIdleSurfaceForTesting);
+    }
+
+    [Fact]
+    public void P9_5a_A6_ActiveRentalReturnWaitsForFrameReleaseBeforeRetire()
+    {
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        using var cache = new HeadlessOwnedSurfaceCache(diagnostics);
+        var rental = cache.Rent(8, 8);
+        var viewport = new ViewportSnapshot(
+            new CameraState(WebMercator.Project(new LngLat(0, 0)), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(8, 8), 1));
+        using var frame = new SkiaTileRenderer().BeginFrame(rental.Surface, viewport);
+
+        rental.CommitReturn();
+        Assert.Equal(1, cache.ActiveRentalCountForTesting);
+        Assert.Equal(0, diagnostics.CommittedReturnCount);
+        Assert.Equal(0, diagnostics.RetiredCount);
+        Assert.Equal(0, diagnostics.NativeSurfaceDisposeCount);
+
+        frame.Dispose();
+        rental.Retire();
+
+        Assert.Equal(0, cache.ActiveRentalCountForTesting);
+        Assert.Equal(0, diagnostics.CommittedReturnCount);
+        Assert.Equal(1, diagnostics.RetiredCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
+    public async Task P9_5a_A8_PublicResultBytesSurviveReuseAndRendererDispose()
+    {
+        var snapshot = await SnapshotAsync(Content(NoDataSource("a")), 20, 16);
+        var options = new HeadlessRenderOptions(
+            HeadlessAttributionOutput.AdjacentManifest,
+            HeadlessFrameReadiness.CompleteVisibleTiles,
+            TimeSpan.FromSeconds(10));
+        var renderer = new HeadlessMapRenderer();
+
+        var first = await renderer.RenderAsync(snapshot, options);
+        var savedMemory = first.ImageBytes;
+        var expected = savedMemory.ToArray();
+        await renderer.RenderAsync(snapshot, options);
+        await renderer.DisposeAsync();
+
+        Assert.Equal(expected, savedMemory.ToArray());
+        using var bitmap = Assert.IsType<SKBitmap>(SKBitmap.Decode(savedMemory.ToArray()));
+        Assert.Equal((20, 16), (bitmap.Width, bitmap.Height));
+    }
+
+    [Fact]
+    public async Task P9_5a_A8_ResultBytesRemainOwnedAfterReuseAndRendererDispose()
+    {
+        var snapshot = await SnapshotAsync(Content(NoDataSource("a")), 20, 16);
+        await using var renderer = new HeadlessMapRendererCore();
+        var options = new HeadlessCoreRenderOptions(
+            HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(10));
+
+        var result = await renderer.RenderAsync(snapshot, options);
+        var before = result.ImageBytes.ToArray();
+        await renderer.RenderAsync(snapshot, options);
+        await renderer.DisposeAsync();
+
+        Assert.Equal(before, result.ImageBytes.ToArray());
+        using var bitmap = Assert.IsType<SKBitmap>(SKBitmap.Decode(result.ImageBytes.ToArray()));
+        Assert.Equal((20, 16), (bitmap.Width, bitmap.Height));
     }
 
     [Fact]
@@ -2209,14 +2658,48 @@ public sealed class HeadlessMapRendererCoreTests
         double width,
         double height,
         double deviceScale = 1,
-        MapCamera? camera = null)
+        MapCamera? camera = null,
+        IReadOnlyList<MapOverlay>? overlays = null)
     {
         await using var adapter = new SnapshotAdapter();
         await using var model = new MapModel(adapter,
             camera ?? new MapCamera(new LngLat(0, 0), 0), new MapViewport(width, height, deviceScale));
         model.SetContent(content);
+        if (overlays is not null) model.ReplaceOverlays(overlays);
         await model.StartAsync();
         return model.Snapshot;
+    }
+
+    private static LngLat ScreenToLngLat(
+        double x, double y, double width, double height, double deviceScale, MapCamera camera)
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(width, height), deviceScale));
+        return WebMercator.Unproject(new ScreenProjector(viewport).Unproject(new ScreenPoint(x, y)));
+    }
+
+    private static (double X, double Y) FindDominantRedPixel(ReadOnlyMemory<byte> imageBytes)
+    {
+        using var bitmap = Assert.IsType<SKBitmap>(SKBitmap.Decode(imageBytes.ToArray()));
+        double total = 0;
+        double x = 0;
+        double y = 0;
+        for (var row = 0; row < bitmap.Height; row++)
+        {
+            for (var column = 0; column < bitmap.Width; column++)
+            {
+                var color = bitmap.GetPixel(column, row);
+                if (color.Red < 200 || color.Green > 80 || color.Blue > 80 || color.Alpha == 0) continue;
+                var weight = color.Alpha;
+                total += weight;
+                x += column * weight;
+                y += row * weight;
+            }
+        }
+
+        Assert.True(total > 0, "The marker did not produce a red pixel.");
+        return (x / total, y / total);
     }
 
     private static MapContent Content(params string[] ids)

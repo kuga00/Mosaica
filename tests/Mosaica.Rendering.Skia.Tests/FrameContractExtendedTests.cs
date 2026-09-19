@@ -8,6 +8,27 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class FrameContractExtendedTests
 {
     [Fact]
+    public void P9_5a_OwnedSurfaceDiagnosticsCountCreateAndDisposeWithoutChangingBorrowedOwnership()
+    {
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        using (var owned = SkiaRenderSurface.CreateOwned(4, 4, diagnostics))
+        {
+            Assert.True(owned.IsOwned);
+            Assert.Equal(1, diagnostics.OwnedSurfaceCreateCount);
+            Assert.Equal(0, diagnostics.NativeSurfaceDisposeCount);
+        }
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+
+        using var native = SKSurface.Create(new SKImageInfo(4, 4));
+        using var borrowed = SkiaRenderSurface.Borrow(native.Canvas,
+            new SizeD(4, 4), new PhysicalPoint(0, 0));
+        Assert.False(borrowed.IsOwned);
+        Assert.Equal(1, diagnostics.OwnedSurfaceCreateCount);
+        borrowed.Canvas.Clear(SKColors.Transparent);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+    }
+
+    [Fact]
     public void BeginFrame_AppliesTranslateThenScaleThenLogicalClip()
     {
         var canvas = new TestCanvasAdapter();

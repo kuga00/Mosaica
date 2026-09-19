@@ -192,6 +192,9 @@ public sealed class HeadlessRenderTests
             MapFrame.RenderStageObserverForTesting = previousObserver;
         }
 
+        AssertNonTransparentPixels(smallSurface);
+        AssertNonTransparentPixels(manySurface);
+
         Assert.Equal(smallBeforeRender, small.Counters.Snapshot(small.Source.FetchCount));
         Assert.Equal(manyBeforeRender, many.Counters.Snapshot(many.Source.FetchCount));
         Assert.Equal(smallSessionBeforeRender, small.Session.TryAcquireFrameCountForTesting);
@@ -206,6 +209,26 @@ public sealed class HeadlessRenderTests
         Assert.Contains("DrawLabels", stages);
         Assert.DoesNotContain(stages, static stage =>
             stage is "PrepareFrame" or "FeatureLease" or "AssetResolve" or "Decode" or "Fetch");
+    }
+
+    private static void AssertNonTransparentPixels(SkiaRenderSurface surface)
+    {
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var pixels = image.PeekPixels();
+        Assert.NotNull(pixels);
+        var nonBackground = 0;
+        for (var y = 0; y < image.Height; y++)
+        {
+            for (var x = 0; x < image.Width; x++)
+            {
+                if (pixels!.GetPixelAlpha(x, y) != 0)
+                {
+                    nonBackground++;
+                }
+            }
+        }
+
+        Assert.True(nonBackground > 0);
     }
 
     [Theory]
@@ -2089,7 +2112,7 @@ public sealed class HeadlessRenderTests
                             Interlocked.Increment(ref counters.GlyphCalls);
                             return new GlyphRecord(
                                 (uint)codePoint,
-                                new byte[64],
+                                Enumerable.Repeat((byte)255, 64).ToArray(),
                                 8,
                                 8,
                                 8,
@@ -2111,8 +2134,22 @@ public sealed class HeadlessRenderTests
                         {
                             Interlocked.Increment(ref counters.SpriteCalls);
                             return ratio == SpritePixelRatio.OneX
-                                ? new SpriteImageSlice(name, ratio, 1, 4, 4, new byte[64], false)
-                                : new SpriteImageSlice(name, ratio, 2, 8, 8, new byte[256], false);
+                                ? new SpriteImageSlice(
+                                    name,
+                                    ratio,
+                                    1,
+                                    4,
+                                    4,
+                                    Enumerable.Repeat((byte)255, 64).ToArray(),
+                                    false)
+                                : new SpriteImageSlice(
+                                    name,
+                                    ratio,
+                                    2,
+                                    8,
+                                    8,
+                                    Enumerable.Repeat((byte)255, 256).ToArray(),
+                                    false);
                         },
                     }));
             session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));

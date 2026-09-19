@@ -35,10 +35,26 @@ public sealed class LabelFramePassTests
         Assert.NotNull(plan.Placements[0].Icon);
 
         using var surface = SkiaRenderSurface.CreateOwned(new SizeD(32, 32), 1);
+        surface.Canvas.Clear(SkiaSharp.SKColors.Transparent);
         using var frame = new SkiaTileRenderer().BeginFrame(surface, viewport);
         pass.Renderer.DrawLabels(frame, plan);
         using var image = surface.OwnedSurface!.Snapshot();
         Assert.True(image.Width > 0 && image.Height > 0);
+        using var pixels = image.PeekPixels();
+        Assert.NotNull(pixels);
+        var nonBackground = 0;
+        for (var y = 0; y < image.Height; y++)
+        {
+            for (var x = 0; x < image.Width; x++)
+            {
+                if (pixels!.GetPixelAlpha(x, y) != 0)
+                {
+                    nonBackground++;
+                }
+            }
+        }
+
+        Assert.True(nonBackground > 0);
     }
 
     [Fact]

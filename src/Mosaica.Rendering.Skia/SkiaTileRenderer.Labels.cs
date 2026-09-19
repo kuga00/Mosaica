@@ -82,6 +82,7 @@ internal enum SkiaLabelResourceKind
     AtlasBitmapRollback,
     AtlasBitmap,
     Paint,
+    PaintCreate,
     ColorFilter,
     SpriteImageCreate,
     SpriteBitmap,
@@ -609,6 +610,9 @@ public sealed partial class SkiaTileRenderer
     private static readonly AsyncLocal<Action<SkiaSpriteCopySnapshot>?> SpriteCopyObserver = new();
     private static readonly AsyncLocal<Action<SKImage>?> SpriteImageDisposedObserver = new();
     private static readonly AsyncLocal<Action<SKBitmap>?> SpriteBitmapDisposedObserver = new();
+    private static readonly AsyncLocal<Action<SkiaLabelDrawResourceDiagnosticsSnapshot>?>
+        LabelDrawResourceDiagnosticsObserver = new();
+    private static readonly AsyncLocal<Action<Exception>?> LabelCleanupFailureObserver = new();
 
     internal static SkiaSdfTextProfile? SdfProfileForTesting
     {
@@ -682,6 +686,18 @@ public sealed partial class SkiaTileRenderer
         set => SpriteBitmapDisposedObserver.Value = value;
     }
 
+    internal static Action<SkiaLabelDrawResourceDiagnosticsSnapshot>? LabelDrawResourceDiagnosticsForTesting
+    {
+        get => LabelDrawResourceDiagnosticsObserver.Value;
+        set => LabelDrawResourceDiagnosticsObserver.Value = value;
+    }
+
+    internal static Action<Exception>? LabelCleanupFailureForTesting
+    {
+        get => LabelCleanupFailureObserver.Value;
+        set => LabelCleanupFailureObserver.Value = value;
+    }
+
     public void DrawLabels(
         SkiaRenderFrame frame,
         ResolvedLabelFramePlan<SkiaPreparedTile> plan)
@@ -713,176 +729,194 @@ public sealed partial class SkiaTileRenderer
             throw new InvalidOperationException("The frame is faulted and cannot draw labels.");
         }
 
-        if (plan.Placements.Count == 0)
+        var resourceDiagnostics = new SkiaLabelDrawResourceDiagnosticsAccumulator();
+        try
         {
-            return;
-        }
-
-        if (frame.IsNoOp)
-        {
-            if (diagnostics is not null && presentationLease is not null)
+            if (plan.Placements.Count == 0)
             {
-                foreach (var placement in plan.Placements)
+                return;
+            }
+
+            if (frame.IsNoOp)
+            {
+                if (diagnostics is not null && presentationLease is not null)
+                {
+                    foreach (var placement in plan.Placements)
+                    {
+                        RecordSkiaForLabels(
+                            diagnostics,
+                            presentationLease,
+                            placement.DiagnosticLabels,
+                            LabelRole.Text,
+                            LabelDiagnosticOutcome.Terminal,
+                            LabelDiagnosticReason.EmptyPayload,
+                            detail: "Skia render frame is no-op");
+                        RecordSkiaForLabels(
+                            diagnostics,
+                            presentationLease,
+                            placement.DiagnosticLabels,
+                            LabelRole.Icon,
+                            LabelDiagnosticOutcome.Terminal,
+                            LabelDiagnosticReason.EmptyPayload,
+                            detail: "Skia render frame is no-op");
+                    }
+                }
+
+                return;
+            }
+
+            var profile = SdfProfileForTesting ?? SkiaSdfTextProfile.Default;
+            var diagnosticLabelsEnabled = diagnostics is not null && presentationLease is not null;
+            List<SkiaValidatedPlacement> validated;
+            try
+            {
+                validated = ValidatePlacements(plan, frame, profile, diagnosticLabelsEnabled);
+            }
+            catch
+            {
+                if (diagnosticLabelsEnabled)
+                {
+                    foreach (var placement in plan.Placements)
+                    {
+                        RecordSkiaForLabels(
+                            diagnostics,
+                            presentationLease,
+                            placement.DiagnosticLabels,
+                            LabelRole.Text,
+                            LabelDiagnosticOutcome.Terminal,
+                            LabelDiagnosticReason.DrawException,
+                            detail: "placement validation failed");
+                        RecordSkiaForLabels(
+                            diagnostics,
+                            presentationLease,
+                            placement.DiagnosticLabels,
+                            LabelRole.Icon,
+                            LabelDiagnosticOutcome.Terminal,
+                            LabelDiagnosticReason.DrawException,
+                            detail: "placement validation failed");
+                    }
+                }
+
+                throw;
+            }
+            if (validated.Count == 0)
+            {
+                return;
+            }
+
+            if (validated.All(static item => item.Glyphs.Count == 0 && item.Icons.Count == 0))
+            {
+                foreach (var item in validated)
                 {
                     RecordSkiaForLabels(
                         diagnostics,
                         presentationLease,
-                        placement.DiagnosticLabels,
+                        item.DiagnosticLabels,
                         LabelRole.Text,
                         LabelDiagnosticOutcome.Terminal,
                         LabelDiagnosticReason.EmptyPayload,
-                        detail: "Skia render frame is no-op");
+                        detail: "placement has no glyph or icon payload");
                     RecordSkiaForLabels(
                         diagnostics,
                         presentationLease,
-                        placement.DiagnosticLabels,
+                        item.DiagnosticLabels,
                         LabelRole.Icon,
                         LabelDiagnosticOutcome.Terminal,
                         LabelDiagnosticReason.EmptyPayload,
-                        detail: "Skia render frame is no-op");
+                        detail: "placement has no glyph or icon payload");
                 }
+
+                return;
             }
 
-            return;
-        }
-
-        var profile = SdfProfileForTesting ?? SkiaSdfTextProfile.Default;
-        var diagnosticLabelsEnabled = diagnostics is not null && presentationLease is not null;
-        List<SkiaValidatedPlacement> validated;
-        try
-        {
-            validated = ValidatePlacements(plan, frame, profile, diagnosticLabelsEnabled);
-        }
-        catch
-        {
-            if (diagnosticLabelsEnabled)
+            var resources = new SkiaLabelDrawResourceScope(resourceDiagnostics);
+            SkiaGlyphAtlasLease? atlas = null;
+            SkiaSpriteImageLease? spriteLease = null;
+            ExceptionDispatchInfo? primary = null;
+            ExceptionDispatchInfo? cleanupFailure = null;
+            ExceptionDispatchInfo? fatalCleanup = null;
+            try
             {
-                foreach (var placement in plan.Placements)
+                var glyphs = validated.SelectMany(static item => item.Glyphs).ToArray();
+                if (glyphs.Length > 0)
                 {
-                    RecordSkiaForLabels(
-                        diagnostics,
-                        presentationLease,
-                        placement.DiagnosticLabels,
-                        LabelRole.Text,
-                        LabelDiagnosticOutcome.Terminal,
-                        LabelDiagnosticReason.DrawException,
-                        detail: "placement validation failed");
-                    RecordSkiaForLabels(
-                        diagnostics,
-                        presentationLease,
-                        placement.DiagnosticLabels,
-                        LabelRole.Icon,
-                        LabelDiagnosticOutcome.Terminal,
-                        LabelDiagnosticReason.DrawException,
-                        detail: "placement validation failed");
+                    atlas = SkiaGlyphAtlasLease.Build(glyphs);
+                }
+
+                var icons = validated.SelectMany(static item => item.Icons)
+                    .Select(static item => item.Command)
+                    .ToArray();
+                if (icons.Length > 0)
+                {
+                    spriteLease = SkiaSpriteImageLease.Build(icons);
+                }
+
+                foreach (var placement in validated)
+                {
+                    DrawPlacement(frame, placement, atlas, spriteLease, resources, diagnostics, presentationLease);
+                }
+            }
+            catch (Exception exception)
+            {
+                primary = ExceptionDispatchInfo.Capture(exception);
+            }
+            finally
+            {
+                try
+                {
+                    resources.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    CaptureLabelFailure(ref cleanupFailure, ref fatalCleanup, exception);
+                }
+
+                if (atlas is not null)
+                {
+                    try
+                    {
+                        atlas.Dispose();
+                    }
+                    catch (Exception exception)
+                    {
+                        CaptureLabelFailure(ref cleanupFailure, ref fatalCleanup, exception);
+                    }
+                }
+
+                if (spriteLease is not null)
+                {
+                    try
+                    {
+                        spriteLease.Dispose();
+                    }
+                    catch (Exception exception)
+                    {
+                        CaptureLabelFailure(ref cleanupFailure, ref fatalCleanup, exception);
+                    }
                 }
             }
 
-            throw;
-        }
-        if (validated.Count == 0)
-        {
-            return;
-        }
-
-        if (validated.All(static item => item.Glyphs.Count == 0 && item.Icons.Count == 0))
-        {
-            foreach (var item in validated)
+            if (fatalCleanup is not null)
             {
-                RecordSkiaForLabels(
-                    diagnostics,
-                    presentationLease,
-                    item.DiagnosticLabels,
-                    LabelRole.Text,
-                    LabelDiagnosticOutcome.Terminal,
-                    LabelDiagnosticReason.EmptyPayload,
-                    detail: "placement has no glyph or icon payload");
-                RecordSkiaForLabels(
-                    diagnostics,
-                    presentationLease,
-                    item.DiagnosticLabels,
-                    LabelRole.Icon,
-                    LabelDiagnosticOutcome.Terminal,
-                    LabelDiagnosticReason.EmptyPayload,
-                    detail: "placement has no glyph or icon payload");
+                fatalCleanup.Throw();
             }
 
-            return;
-        }
-
-        SkiaGlyphAtlasLease? atlas = null;
-        SkiaSpriteImageLease? spriteLease = null;
-        ExceptionDispatchInfo? primary = null;
-        ExceptionDispatchInfo? cleanupFailure = null;
-        ExceptionDispatchInfo? fatalCleanup = null;
-        try
-        {
-            var glyphs = validated.SelectMany(static item => item.Glyphs).ToArray();
-            if (glyphs.Length > 0)
+            if (primary is not null)
             {
-                atlas = SkiaGlyphAtlasLease.Build(glyphs);
+                if (cleanupFailure is not null)
+                {
+                    ReportLabelCleanupFailureNoThrow(cleanupFailure.SourceException);
+                }
+
+                primary.Throw();
             }
 
-            var icons = validated.SelectMany(static item => item.Icons)
-                .Select(static item => item.Command)
-                .ToArray();
-            if (icons.Length > 0)
-            {
-                spriteLease = SkiaSpriteImageLease.Build(icons);
-            }
-
-            foreach (var placement in validated)
-            {
-                DrawPlacement(frame, placement, atlas, spriteLease, diagnostics, presentationLease);
-            }
-        }
-        catch (Exception exception)
-        {
-            primary = ExceptionDispatchInfo.Capture(exception);
+            cleanupFailure?.Throw();
         }
         finally
         {
-            if (atlas is not null)
-            {
-                try
-                {
-                    atlas.Dispose();
-                }
-                catch (Exception exception)
-                {
-                    CaptureLabelFailure(ref cleanupFailure, ref fatalCleanup, exception);
-                }
-            }
-
-            if (spriteLease is not null)
-            {
-                try
-                {
-                    spriteLease.Dispose();
-                }
-                catch (Exception exception)
-                {
-                    CaptureLabelFailure(ref cleanupFailure, ref fatalCleanup, exception);
-                }
-            }
+            PublishLabelDrawResourceDiagnosticsNoThrow(resourceDiagnostics.Snapshot());
         }
-
-        if (fatalCleanup is not null)
-        {
-            fatalCleanup.Throw();
-        }
-
-        if (primary is not null)
-        {
-            if (cleanupFailure is not null)
-            {
-                ReportLabelCleanupFailureNoThrow(cleanupFailure.SourceException);
-            }
-
-            primary.Throw();
-        }
-
-        cleanupFailure?.Throw();
     }
 
     internal static double Coverage(double alpha, double center, double gamma)
@@ -1139,6 +1173,7 @@ public sealed partial class SkiaTileRenderer
         SkiaValidatedPlacement placement,
         SkiaGlyphAtlasLease? atlas,
         SkiaSpriteImageLease? spriteLease,
+        SkiaLabelDrawResourceScope resources,
         LabelPathDiagnosticCollector? diagnostics,
         LabelPathPresentationLease? presentationLease)
     {
@@ -1150,14 +1185,14 @@ public sealed partial class SkiaTileRenderer
             canvas.Translate(
                 ToFiniteFloat(placement.Placement.ScreenPosition.X, nameof(placement.Placement.ScreenPosition)),
                 ToFiniteFloat(placement.Placement.ScreenPosition.Y, nameof(placement.Placement.ScreenPosition)));
-            DrawIconPass(frame, placement, spriteLease, diagnostics, presentationLease);
+            DrawIconPass(frame, placement, spriteLease, resources, diagnostics, presentationLease);
             if (!placement.Placement.IsCurved)
             {
                 canvas.RotateDegrees(
                     ToFiniteFloat(placement.Placement.RotationDegreesScreen, nameof(placement.Placement.RotationDegreesScreen)));
             }
-            DrawGlyphPass(frame, placement, atlas, halo: true, diagnostics, presentationLease);
-            DrawGlyphPass(frame, placement, atlas, halo: false, diagnostics, presentationLease);
+            DrawGlyphPass(frame, placement, atlas, resources, halo: true, diagnostics, presentationLease);
+            DrawGlyphPass(frame, placement, atlas, resources, halo: false, diagnostics, presentationLease);
         }
         catch (Exception exception)
         {
@@ -1204,6 +1239,7 @@ public sealed partial class SkiaTileRenderer
         SkiaRenderFrame frame,
         SkiaValidatedPlacement placement,
         SkiaGlyphAtlasLease? atlas,
+        SkiaLabelDrawResourceScope resources,
         bool halo,
         LabelPathDiagnosticCollector? diagnostics,
         LabelPathPresentationLease? presentationLease)
@@ -1248,20 +1284,10 @@ public sealed partial class SkiaTileRenderer
                 throw new InvalidOperationException("The glyph bitmap was not present in the frame-local atlas.");
             }
 
-            LabelColorFilterLease? filter = null;
-            LabelPaintLease? paint = null;
             ExceptionDispatchInfo? bodyFailure = null;
-            ExceptionDispatchInfo? cleanupFailure = null;
-            ExceptionDispatchInfo? fatalCleanup = null;
             try
             {
-                filter = new LabelColorFilterLease(lookup);
-                paint = new LabelPaintLease(new SKPaint
-                {
-                    IsAntialias = true,
-                    Color = new SKColor(color.R, color.G, color.B, 255),
-                    ColorFilter = filter.Filter,
-                }, filter);
+                var paint = resources.GetGlyphPaint(color, lookup);
                 var canvas = frame.Surface.Adapter;
                 if (glyph.RotationDegreesScreen == 0.0)
                 {
@@ -1270,7 +1296,7 @@ public sealed partial class SkiaTileRenderer
                         entry.Source,
                         glyph.Destination,
                         new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
-                        paint.Paint);
+                        paint);
                 }
                 else
                 {
@@ -1293,7 +1319,7 @@ public sealed partial class SkiaTileRenderer
                             entry.Source,
                             glyph.Destination,
                             new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
-                            paint.Paint);
+                            paint);
                     }
                     catch (Exception exception)
                     {
@@ -1312,6 +1338,7 @@ public sealed partial class SkiaTileRenderer
                     glyphDrawFailure?.Throw();
                     glyphRestoreFailure?.Throw();
                 }
+                resources.GlyphDrawSubmit();
                 RecordSkiaForLabels(
                     diagnostics,
                     presentationLease,
@@ -1339,48 +1366,10 @@ public sealed partial class SkiaTileRenderer
                     LabelDiagnosticReason.DrawException,
                     detail: "glyph draw call failed");
             }
-            finally
-            {
-                if (paint is not null)
-                {
-                    try
-                    {
-                        paint.Dispose();
-                    }
-                    catch (Exception exception)
-                    {
-                        CaptureLabelFailure(ref cleanupFailure, ref fatalCleanup, exception);
-                    }
-                }
-                else if (filter is not null)
-                {
-                    try
-                    {
-                        filter.Dispose();
-                    }
-                    catch (Exception exception)
-                    {
-                        CaptureLabelFailure(ref cleanupFailure, ref fatalCleanup, exception);
-                    }
-                }
-            }
-
-            if (fatalCleanup is not null)
-            {
-                fatalCleanup.Throw();
-            }
-
             if (bodyFailure is not null)
             {
-                if (cleanupFailure is not null)
-                {
-                    ReportLabelCleanupFailureNoThrow(cleanupFailure.SourceException);
-                }
-
                 bodyFailure.Throw();
             }
-
-            cleanupFailure?.Throw();
         }
     }
 
@@ -1388,6 +1377,7 @@ public sealed partial class SkiaTileRenderer
         SkiaRenderFrame frame,
         SkiaValidatedPlacement placement,
         SkiaSpriteImageLease? spriteLease,
+        SkiaLabelDrawResourceScope resources,
         LabelPathDiagnosticCollector? diagnostics,
         LabelPathPresentationLease? presentationLease)
     {
@@ -1418,18 +1408,12 @@ public sealed partial class SkiaTileRenderer
 
             var checkpoint = canvas.Save();
             ExceptionDispatchInfo? drawFailure = null;
-            SKPaint? paint = null;
             try
             {
                 canvas.RotateDegrees(ToFiniteFloat(
                     icon.Command.RotationDegreesScreen,
                     nameof(icon.Command.RotationDegreesScreen)));
-                ThrowLabelResourceFaultForTesting(SkiaLabelResourceKind.SpritePaintCreate);
-                paint = new SKPaint
-                {
-                    IsAntialias = true,
-                    Color = SKColors.White.WithAlpha(ToAlpha(icon.Command.Opacity)),
-                };
+                var paint = resources.GetIconPaint(icon.Command.Opacity);
                 ThrowLabelResourceFaultForTesting(SkiaLabelResourceKind.SpriteImageDraw);
                 canvas.DrawImage(
                     entry.Image,
@@ -1437,6 +1421,7 @@ public sealed partial class SkiaTileRenderer
                     icon.Destination,
                     new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
                     paint);
+                resources.IconDrawSubmit();
                 RecordSkiaForLabels(
                     diagnostics,
                     presentationLease,
@@ -1466,47 +1451,6 @@ public sealed partial class SkiaTileRenderer
             }
             finally
             {
-                if (paint is not null)
-                {
-                    ExceptionDispatchInfo? paintCleanupFailure = null;
-                    ExceptionDispatchInfo? fatalPaintCleanup = null;
-                    try
-                    {
-                        InvokeLabelObserver(LabelPaintDisposedForTesting, paint);
-                        ThrowLabelResourceFaultForTesting(SkiaLabelResourceKind.Paint);
-                    }
-                    catch (Exception cleanup)
-                    {
-                        CaptureLabelFailure(ref paintCleanupFailure, ref fatalPaintCleanup, cleanup);
-                    }
-
-                    try
-                    {
-                        paint.Dispose();
-                    }
-                    catch (Exception cleanup)
-                    {
-                        CaptureLabelFailure(ref paintCleanupFailure, ref fatalPaintCleanup, cleanup);
-                    }
-
-                    if (fatalPaintCleanup is not null)
-                    {
-                        fatalPaintCleanup.Throw();
-                    }
-
-                    if (paintCleanupFailure is not null)
-                    {
-                        if (drawFailure is null)
-                        {
-                            drawFailure = paintCleanupFailure;
-                        }
-                        else
-                        {
-                            ReportLabelCleanupFailureNoThrow(paintCleanupFailure.SourceException);
-                        }
-                    }
-                }
-
                 try
                 {
                     canvas.RestoreToCount(checkpoint);
@@ -1588,7 +1532,7 @@ public sealed partial class SkiaTileRenderer
             && top < height;
     }
 
-    private static byte ToAlpha(double opacity) =>
+    internal static byte ToAlpha(double opacity) =>
         checked((byte)Math.Round(Math.Clamp(opacity, 0.0, 1.0) * 255.0, MidpointRounding.ToEven));
 
     private static byte[] BuildLookupTable(double center, double gamma, double combinedAlpha)
@@ -1606,12 +1550,19 @@ public sealed partial class SkiaTileRenderer
     {
         try
         {
+            InvokeLabelObserver(LabelCleanupFailureForTesting, exception);
             Debug.WriteLine("SDF label atlas cleanup failed: " + exception);
         }
         catch
         {
             // Diagnostics cannot replace the draw primary.
         }
+    }
+
+    internal static void PublishLabelDrawResourceDiagnosticsNoThrow(
+        SkiaLabelDrawResourceDiagnosticsSnapshot snapshot)
+    {
+        InvokeLabelObserver(LabelDrawResourceDiagnosticsForTesting, snapshot);
     }
 
     private static void RequireFinite(double value, string name)

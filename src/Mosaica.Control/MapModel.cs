@@ -203,8 +203,9 @@ public sealed class MapModel : IAsyncDisposable
             if (nextContent?.AttributionPolicy == AttributionPolicy.RequireResolved
                 && resolved.Resolution.ComplianceState != AttributionComplianceState.Resolved)
                 throw new InvalidOperationException("Attribution policy rejected the proposed map state.");
-            current = MapSnapshot.Create(revision, previous.IsRunning, nextCamera, nextViewport,
-                nextContent, resolved.Visible, new AttributionSnapshot(revision, resolved.Resolution), previous.Overlays);
+            current = MapSnapshot.CreateWithReuseCandidate(revision, previous.IsRunning, nextCamera, nextViewport,
+                nextContent, resolved.Visible, new AttributionSnapshot(revision, resolved.Resolution), previous.Overlays,
+                previous.TryGetMaterializedOverlayPlan());
             _snapshot = current;
             apply = _state == LifecycleState.Running;
             EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
@@ -223,8 +224,9 @@ public sealed class MapModel : IAsyncDisposable
             var overlays = mutation(previous.Overlays);
             if (overlays is null) return previous.Revision;
             var revision = checked(previous.Revision + 1);
-            current = MapSnapshot.Create(revision, previous.IsRunning, previous.Camera, previous.Viewport,
-                previous.Content, previous.VisibleSourceIds, previous.Attribution, overlays);
+            current = MapSnapshot.CreateWithReuseCandidate(revision, previous.IsRunning, previous.Camera, previous.Viewport,
+                previous.Content, previous.VisibleSourceIds, previous.Attribution, overlays,
+                previous.TryGetMaterializedOverlayPlan());
             _snapshot = current;
             apply = _state == LifecycleState.Running;
             EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
@@ -269,8 +271,9 @@ public sealed class MapModel : IAsyncDisposable
             if (_state is LifecycleState.Disposing or LifecycleState.Disposed) { completion.TrySetException(new ObjectDisposedException(nameof(MapModel))); return Task.CompletedTask; }
             _generation = checked(_generation + 1); _runCancellation = new CancellationTokenSource(); _lastFrameSequence = 0; _hasFrameSequence = false; _adapterStopped = false;
             previous = _snapshot;
-            current = MapSnapshot.Create(previous.Revision, true, previous.Camera, previous.Viewport, previous.Content,
-                previous.VisibleSourceIds, previous.Attribution, previous.Overlays);
+            current = MapSnapshot.CreateWithReuseCandidate(previous.Revision, true, previous.Camera, previous.Viewport, previous.Content,
+                previous.VisibleSourceIds, previous.Attribution, previous.Overlays,
+                previous.TryGetMaterializedOverlayPlan());
             _snapshot = current; _state = LifecycleState.Running;
             if (ReferenceEquals(_startCompletion, completion)) _startCompletion = null;
             if (ReferenceEquals(_restartCompletion, completion)) _restartCompletion = null;
@@ -301,8 +304,9 @@ public sealed class MapModel : IAsyncDisposable
             _pendingApply = null; _applyScheduled = false;
             if (_snapshot.IsRunning)
             {
-                previous = _snapshot; current = MapSnapshot.Create(previous.Revision, false, previous.Camera, previous.Viewport,
-                    previous.Content, previous.VisibleSourceIds, previous.Attribution, previous.Overlays); _snapshot = current;
+                previous = _snapshot; current = MapSnapshot.CreateWithReuseCandidate(previous.Revision, false, previous.Camera, previous.Viewport,
+                    previous.Content, previous.VisibleSourceIds, previous.Attribution, previous.Overlays,
+                    previous.TryGetMaterializedOverlayPlan()); _snapshot = current;
                 EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
             }
             if (!disposing && _state != LifecycleState.Disposing) _state = LifecycleState.Stopped;

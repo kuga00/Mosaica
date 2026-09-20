@@ -545,6 +545,372 @@ public sealed class OverlayModelTests
     }
 
     [Fact]
+    public void P9_6a_A1_SameSnapshotSharesOnePlanAndTerminalDiagnostic()
+    {
+        using var holder = new SyncModel(Model());
+        var model = holder.Value;
+        var marker = new MapMarker("marker", default, Red, zIndex: 2);
+        var line = new MapPolyline("line", [new(-1, 0), new(1, 0)], Red, 2, zIndex: 0);
+        var polygon = new MapPolygon("polygon", [new(-2, -2), new(2, -2), new(2, 2)], [], Red, zIndex: 1);
+        model.ReplaceOverlays([marker, line, polygon]);
+        var snapshot = model.Snapshot;
+        var terminal = new List<ProjectedOverlayPlanDiagnosticsSnapshot>();
+        var previous = ProjectedOverlayPlan.DiagnosticsObserverForTesting;
+        ProjectedOverlayPlan.DiagnosticsObserverForTesting = terminal.Add;
+        try
+        {
+            var first = ProjectedOverlayPlan.Create(snapshot);
+            var hit = snapshot.HitTest(new ScreenPoint(100, 50));
+            var second = ProjectedOverlayPlan.Create(snapshot);
+
+            Assert.Same(first, second);
+            Assert.Same(marker, hit);
+            Assert.Equal(3, first.Items.Count);
+        }
+        finally
+        {
+            ProjectedOverlayPlan.DiagnosticsObserverForTesting = previous;
+        }
+
+        var diagnostic = Assert.Single(terminal);
+        Assert.True(diagnostic.Succeeded);
+        Assert.Equal(3, diagnostic.ProjectedItemCount);
+        Assert.Equal(1, diagnostic.MarkerProjectionCount);
+        Assert.Equal(1, diagnostic.LineProjectionCount);
+        Assert.Equal(1, diagnostic.PolygonProjectionCount);
+        Assert.Equal(0, diagnostic.ReusedItemCount);
+    }
+
+    [Fact]
+    public void P9_6a_A2_OnlyReplacedOverlayIsProjectedAndUnchangedItemsReuseByReference()
+    {
+        using var holder = new SyncModel(Model());
+        var model = holder.Value;
+        var marker = new MapMarker("marker", default, Red, zIndex: 2);
+        var line = new MapPolyline("line", [new(-1, 0), new(1, 0)], Red, 2, zIndex: 0);
+        var polygon = new MapPolygon("polygon", [new(-2, -2), new(2, -2), new(2, 2)], [], Red, zIndex: 0);
+        model.ReplaceOverlays([marker, line, polygon]);
+        var oldSnapshot = model.Snapshot;
+        var oldPlan = ProjectedOverlayPlan.Create(oldSnapshot);
+        var replacement = new MapMarker("marker", new LngLat(1, 0), Red, zIndex: 2);
+        model.UpdateOverlay(replacement);
+        var currentSnapshot = model.Snapshot;
+        var terminal = new List<ProjectedOverlayPlanDiagnosticsSnapshot>();
+        var previous = ProjectedOverlayPlan.DiagnosticsObserverForTesting;
+        ProjectedOverlayPlan.DiagnosticsObserverForTesting = terminal.Add;
+        try
+        {
+            var currentPlan = ProjectedOverlayPlan.Create(currentSnapshot);
+            Assert.NotSame(oldPlan, currentPlan);
+            var currentMarker = Assert.Single(currentPlan.Items, item => ReferenceEquals(item.Source, replacement));
+            Assert.Same(oldPlan.Items.Single(item => ReferenceEquals(item.Source, line)), currentPlan.Items.Single(item => ReferenceEquals(item.Source, line)));
+            Assert.Same(oldPlan.Items.Single(item => ReferenceEquals(item.Source, polygon)), currentPlan.Items.Single(item => ReferenceEquals(item.Source, polygon)));
+            Assert.Equal(2, currentPlan.Diagnostics.ReusedItemCount);
+            Assert.Same(replacement, currentSnapshot.HitTest(Assert.IsType<ProjectedMarker>(currentMarker).Center));
+            Assert.Same(marker, oldSnapshot.HitTest(Assert.IsType<ProjectedMarker>(oldPlan.Items.Single(item => ReferenceEquals(item.Source, marker))).Center));
+        }
+        finally
+        {
+            ProjectedOverlayPlan.DiagnosticsObserverForTesting = previous;
+        }
+
+        var diagnostic = Assert.Single(terminal);
+        Assert.Equal(1, diagnostic.MarkerProjectionCount);
+        Assert.Equal(2, diagnostic.ReusedItemCount);
+        Assert.Equal(0, diagnostic.LineProjectionCount + diagnostic.PolygonProjectionCount);
+        Assert.Null(typeof(MapSnapshot).GetField(
+            "_reuseCandidate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(currentSnapshot));
+    }
+
+    [Fact]
+    public void P9_6a_A3_CameraAndViewportChangesInvalidateEveryProjectedItem()
+    {
+        var mutations = new Action<MapModel>[]
+        {
+            model => model.SetCamera(new MapCamera(new LngLat(.25, .5), 8.5)),
+            model => model.SetCamera(new MapCamera(default, .5)),
+            model => model.SetViewport(new MapViewport(201, 100, 1)),
+            model => model.SetViewport(new MapViewport(200, 101, 1)),
+            model => model.SetViewport(new MapViewport(200, 100, 2)),
+        };
+
+        foreach (var mutate in mutations)
+        {
+            using var holder = new SyncModel(Model());
+            var model = holder.Value;
+            model.ReplaceOverlays([
+                new MapMarker("marker", default, Red),
+                new MapPolyline("line", [new(-1, 0), new(1, 0)], Red, 2),
+                new MapPolygon("polygon", [new(-2, -2), new(2, -2), new(2, 2)], [], Red),
+            ]);
+            var oldPlan = ProjectedOverlayPlan.Create(model.Snapshot);
+            mutate(model);
+            var terminal = new List<ProjectedOverlayPlanDiagnosticsSnapshot>();
+            var previous = ProjectedOverlayPlan.DiagnosticsObserverForTesting;
+            ProjectedOverlayPlan.DiagnosticsObserverForTesting = terminal.Add;
+            try
+            {
+                var currentPlan = ProjectedOverlayPlan.Create(model.Snapshot);
+                Assert.Equal(0, currentPlan.Diagnostics.ReusedItemCount);
+                Assert.Equal(oldPlan.Items.Count, currentPlan.Items.Count);
+                Assert.All(Enumerable.Range(0, oldPlan.Items.Count), index =>
+                    Assert.NotSame(oldPlan.Items[index], currentPlan.Items[index]));
+            }
+            finally
+            {
+                ProjectedOverlayPlan.DiagnosticsObserverForTesting = previous;
+            }
+
+            Assert.Single(terminal);
+        }
+    }
+
+    [Fact]
+    public void P9_6a_A4_IndexShiftReprojectsAndCurrentOrderControlsPainterAndHitOrder()
+    {
+        using var holder = new SyncModel(Model());
+        var model = holder.Value;
+        var first = new MapMarker("first", default, Red, 12, zIndex: 0);
+        var second = new MapMarker("second", default, new MapOverlayColor(0, 0, 255, 255), 12, zIndex: 0);
+        model.ReplaceOverlays([first, second]);
+        var oldPlan = ProjectedOverlayPlan.Create(model.Snapshot);
+        model.ReplaceOverlays([new MapMarker("new", default, Red), first, second]);
+        var current = model.Snapshot;
+        var terminal = new List<ProjectedOverlayPlanDiagnosticsSnapshot>();
+        var previous = ProjectedOverlayPlan.DiagnosticsObserverForTesting;
+        ProjectedOverlayPlan.DiagnosticsObserverForTesting = terminal.Add;
+        try
+        {
+            var plan = ProjectedOverlayPlan.Create(current);
+            Assert.Equal(["new", "first", "second"], plan.Items.Select(item => item.Source.Id));
+            Assert.Equal(0, plan.Diagnostics.ReusedItemCount);
+            Assert.Same(second, current.HitTest(new ScreenPoint(100, 50)));
+        }
+        finally
+        {
+            ProjectedOverlayPlan.DiagnosticsObserverForTesting = previous;
+        }
+
+        Assert.Single(terminal);
+        Assert.Equal(["first", "second"], oldPlan.Items.Select(item => item.Source.Id));
+    }
+
+    [Fact]
+    public async Task P9_6a_A5_UnmaterializedHistoryDoesNotChainAndConcurrentBuildIsSingleFlight()
+    {
+        using var holder = new SyncModel(Model());
+        var model = holder.Value;
+        var first = new MapMarker("first", default, Red);
+        model.ReplaceOverlays([first]);
+        var unmaterialized = model.Snapshot;
+        model.UpdateOverlay(new MapMarker("first", new LngLat(1, 0), Red));
+        var middle = model.Snapshot;
+        model.UpdateOverlay(new MapMarker("first", new LngLat(2, 0), Red));
+        var newest = model.Snapshot;
+        Assert.Null(typeof(MapSnapshot).GetField(
+            "_reuseCandidate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(middle));
+        Assert.Null(unmaterialized.TryGetMaterializedOverlayPlan());
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var previousBuild = ProjectedOverlayPlan.BuildStartedForTesting;
+        var terminal = new List<ProjectedOverlayPlanDiagnosticsSnapshot>();
+        var previousObserver = ProjectedOverlayPlan.DiagnosticsObserverForTesting;
+        ProjectedOverlayPlan.BuildStartedForTesting = () =>
+        {
+            if (entered.TrySetResult()) release.Task.GetAwaiter().GetResult();
+        };
+        ProjectedOverlayPlan.DiagnosticsObserverForTesting = terminal.Add;
+        try
+        {
+            var tasks = Enumerable.Range(0, 4)
+                .Select(_ => Task.Run(() => ProjectedOverlayPlan.Create(newest)))
+                .ToArray();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            release.SetResult();
+            var plans = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.All(plans, plan => Assert.Same(plans[0], plan));
+            Assert.Single(terminal);
+            Assert.Null(typeof(MapSnapshot).GetField(
+                "_reuseCandidate",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(newest));
+        }
+        finally
+        {
+            release.TrySetResult();
+            ProjectedOverlayPlan.BuildStartedForTesting = previousBuild;
+            ProjectedOverlayPlan.DiagnosticsObserverForTesting = previousObserver;
+        }
+    }
+
+    [Fact]
+    public async Task P9_6a_A5_FailedBuildIsStickyAndSharesOriginalExceptionWithoutRetry()
+    {
+        using var holder = new SyncModel(Model());
+        var model = holder.Value;
+        model.ReplaceOverlays([new MapMarker("marker", default, Red)]);
+        var previousSnapshot = model.Snapshot;
+        var previousPlan = ProjectedOverlayPlan.Create(previousSnapshot);
+        var failure = new InvalidOperationException("sticky overlay projection");
+        model.UpdateOverlay(new MapMarker("marker", new LngLat(1, 0), Red));
+        var snapshot = model.Snapshot;
+        Assert.Same(previousPlan, typeof(MapSnapshot).GetField(
+            "_reuseCandidate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(snapshot));
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callersStarted = new CountdownEvent(4);
+        var attempts = 0;
+        var observerCalls = 0;
+        var observerDiagnosticFailure = default(Exception);
+        var observerReentryError = default(Exception);
+        var observerReentryCompleted = false;
+        var previousBuild = ProjectedOverlayPlan.BuildStartedForTesting;
+        var previousObserver = ProjectedOverlayPlan.DiagnosticsObserverForTesting;
+        ProjectedOverlayPlan.BuildStartedForTesting = () =>
+        {
+            Interlocked.Increment(ref attempts);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            throw failure;
+        };
+        ProjectedOverlayPlan.DiagnosticsObserverForTesting = diagnostic =>
+        {
+            Interlocked.Increment(ref observerCalls);
+            observerDiagnosticFailure = diagnostic.Failure;
+            var reentry = Task.Run(() => Record.Exception(() => ProjectedOverlayPlan.Create(snapshot)));
+            observerReentryCompleted = reentry.Wait(TimeSpan.FromSeconds(2));
+            if (observerReentryCompleted) observerReentryError = reentry.Result;
+            throw new InvalidOperationException("failure observer fault");
+        };
+        try
+        {
+            var tasks = Enumerable.Range(0, 4)
+                .Select(_ => Task.Run(() =>
+                {
+                    callersStarted.Signal();
+                    return Record.Exception(() => ProjectedOverlayPlan.Create(snapshot));
+                }))
+                .ToArray();
+            Assert.True(callersStarted.Wait(TimeSpan.FromSeconds(5)));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.All(tasks, task => Assert.False(task.IsCompleted));
+            release.SetResult();
+            var errors = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.All(errors, error => Assert.Same(failure, error));
+            var second = Record.Exception(() => ProjectedOverlayPlan.Create(snapshot));
+            Assert.Same(failure, second);
+            Assert.Equal(1, attempts);
+            Assert.Null(typeof(MapSnapshot).GetField(
+                "_reuseCandidate",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(snapshot));
+            Assert.Equal(1, observerCalls);
+            Assert.Same(failure, observerDiagnosticFailure);
+            Assert.True(observerReentryCompleted);
+            Assert.Same(failure, observerReentryError);
+        }
+        finally
+        {
+            release.TrySetResult();
+            ProjectedOverlayPlan.BuildStartedForTesting = previousBuild;
+            ProjectedOverlayPlan.DiagnosticsObserverForTesting = previousObserver;
+        }
+    }
+
+    [Fact]
+    public void P9_6a_A6_ObserverReentryAndThrowCannotChangeReadyResult()
+    {
+        using var holder = new SyncModel(Model());
+        var model = holder.Value;
+        model.ReplaceOverlays([new MapMarker("marker", default, Red)]);
+        var snapshot = model.Snapshot;
+        var calls = 0;
+        ProjectedOverlayPlan? reentered = null;
+        var previous = ProjectedOverlayPlan.DiagnosticsObserverForTesting;
+        ProjectedOverlayPlan.DiagnosticsObserverForTesting = _ =>
+        {
+            calls++;
+            var waiter = Task.Run(() => ProjectedOverlayPlan.Create(snapshot));
+            Assert.True(waiter.Wait(TimeSpan.FromSeconds(2)));
+            reentered = waiter.Result;
+            Assert.Same(snapshot.Overlays[0], snapshot.HitTest(new ScreenPoint(100, 50)));
+            throw new InvalidOperationException("observer fault");
+        };
+        try
+        {
+            var plan = ProjectedOverlayPlan.Create(snapshot);
+            Assert.Same(plan, reentered);
+            Assert.Equal(1, calls);
+            Assert.Same(plan, ProjectedOverlayPlan.Create(snapshot));
+        }
+        finally
+        {
+            ProjectedOverlayPlan.DiagnosticsObserverForTesting = previous;
+        }
+    }
+
+    [Fact]
+    public void P9_6a_A6_ExtremeOverlayIsOmittedAndReportedWithoutSuppressingNormalItem()
+    {
+        using var holder = new SyncModel(Model());
+        var model = holder.Value;
+        model.ReplaceOverlays([
+            new MapMarker("extreme", new LngLat(1e100, 0), Red),
+            new MapMarker("normal", default, Red),
+        ]);
+        var terminal = new List<ProjectedOverlayPlanDiagnosticsSnapshot>();
+        var previous = ProjectedOverlayPlan.DiagnosticsObserverForTesting;
+        ProjectedOverlayPlan.DiagnosticsObserverForTesting = terminal.Add;
+        try
+        {
+            var plan = ProjectedOverlayPlan.Create(model.Snapshot);
+            Assert.Single(plan.Items);
+            Assert.Equal("normal", plan.Items[0].Source.Id);
+            Assert.Same(model.Snapshot.Overlays[1], model.Snapshot.HitTest(new ScreenPoint(100, 50)));
+        }
+        finally
+        {
+            ProjectedOverlayPlan.DiagnosticsObserverForTesting = previous;
+        }
+
+        var diagnostic = Assert.Single(terminal);
+        Assert.Equal(1, diagnostic.ProjectedItemCount);
+        Assert.Equal(1, diagnostic.OmittedItemCount);
+        Assert.Equal(2, diagnostic.MarkerProjectionCount);
+    }
+
+    [Fact]
+    public void P9_6a_A8_PreviousAndCurrentSnapshotsRetainIndependentPlansWithoutStaticPlanCache()
+    {
+        using var holder = new SyncModel(Model());
+        var model = holder.Value;
+        var oldMarker = new MapMarker("old", default, Red);
+        model.ReplaceOverlays([oldMarker]);
+        var previousSnapshot = model.Snapshot;
+        var previousPlan = ProjectedOverlayPlan.Create(previousSnapshot);
+        model.UpdateOverlay(new MapMarker("old", new LngLat(1, 0), Red));
+        var currentSnapshot = model.Snapshot;
+        var currentPlan = ProjectedOverlayPlan.Create(currentSnapshot);
+
+        Assert.NotSame(previousPlan, currentPlan);
+        Assert.Same(oldMarker, previousSnapshot.HitTest(new ScreenPoint(100, 50)));
+        Assert.Same(currentSnapshot.Overlays[0], currentSnapshot.HitTest(new ScreenPoint(100, 50)));
+        var staticFields = typeof(ProjectedOverlayPlan).GetFields(
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        Assert.DoesNotContain(staticFields, field =>
+            typeof(ProjectedOverlayPlan).IsAssignableFrom(field.FieldType)
+            || typeof(IReadOnlyDictionary<int, ProjectedOverlay>).IsAssignableFrom(field.FieldType));
+    }
+
+    [Fact]
     public void P2_ProjectedPlanViewsAreDeeplyImmutableAndKindMismatchFailsFast()
     {
         using var holder = new SyncModel(Model()); var model = holder.Value;

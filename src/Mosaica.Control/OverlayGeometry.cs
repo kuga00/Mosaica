@@ -3,31 +3,162 @@ using Mosaica.Rendering;
 
 namespace Mosaica.Control;
 
+internal readonly record struct ProjectedOverlayPlanDiagnosticsSnapshot(
+    bool Succeeded,
+    int ProjectedItemCount,
+    int MarkerProjectionCount,
+    int LineProjectionCount,
+    int PolygonProjectionCount,
+    int ReusedItemCount,
+    int OmittedItemCount,
+    Exception? Failure)
+{
+    internal static ProjectedOverlayPlanDiagnosticsSnapshot Failed(Exception exception) =>
+        new(false, 0, 0, 0, 0, 0, 0, exception);
+}
+
 internal sealed class ProjectedOverlayPlan
 {
     private const double SafeCoordinate = 16777216;
+    private static readonly AsyncLocal<Action<ProjectedOverlayPlanDiagnosticsSnapshot>?>
+        DiagnosticsObserver = new();
     private readonly ProjectedOverlay[] _items;
     private readonly IReadOnlyList<ProjectedOverlay> _view;
+    private readonly MapCamera _camera;
+    private readonly MapViewport _viewport;
 
-    private ProjectedOverlayPlan(ProjectedOverlay[] items) { _items = items; _view = Array.AsReadOnly(items); }
+    private ProjectedOverlayPlan(
+        ProjectedOverlay[] items,
+        MapCamera camera,
+        MapViewport viewport,
+        ProjectedOverlayPlanDiagnosticsSnapshot diagnostics)
+    {
+        _items = items;
+        _view = Array.AsReadOnly(items);
+        _camera = camera;
+        _viewport = viewport;
+        Diagnostics = diagnostics;
+    }
 
     internal IReadOnlyList<ProjectedOverlay> Items => _view;
+    internal ProjectedOverlayPlanDiagnosticsSnapshot Diagnostics { get; }
 
-    internal static ProjectedOverlayPlan Create(MapSnapshot snapshot)
+    internal static Action<ProjectedOverlayPlanDiagnosticsSnapshot>? DiagnosticsObserverForTesting
     {
+        get => DiagnosticsObserver.Value;
+        set => DiagnosticsObserver.Value = value;
+    }
+
+    private static readonly AsyncLocal<Action?> BuildStartedObserver = new();
+
+    internal static Action? BuildStartedForTesting
+    {
+        get => BuildStartedObserver.Value;
+        set => BuildStartedObserver.Value = value;
+    }
+
+    internal static ProjectedOverlayPlan Create(MapSnapshot snapshot) =>
+        (snapshot ?? throw new ArgumentNullException(nameof(snapshot))).GetOverlayPlan();
+
+    internal static ProjectedOverlayPlan Build(MapSnapshot snapshot, ProjectedOverlayPlan? previous)
+    {
+        BuildStartedObserver.Value?.Invoke();
         if (!TryCreateProjector(snapshot, out var projector))
-            return new ProjectedOverlayPlan(Array.Empty<ProjectedOverlay>());
+        {
+            return new ProjectedOverlayPlan(
+                Array.Empty<ProjectedOverlay>(),
+                snapshot.Camera,
+                snapshot.Viewport,
+                new ProjectedOverlayPlanDiagnosticsSnapshot(
+                    true,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    snapshot.Overlays.Count,
+                    null));
+        }
 
         var ordered = snapshot.Overlays.Select((overlay, index) => (overlay, index))
             .OrderBy(item => item.overlay.ZIndex).ThenBy(item => item.index);
         var projected = new List<ProjectedOverlay>();
+        var reused = 0;
+        var markerCount = 0;
+        var lineCount = 0;
+        var polygonCount = 0;
+        var omitted = 0;
+        var canReuse = previous is not null
+            && previous._camera.Equals(snapshot.Camera)
+            && previous._viewport.Equals(snapshot.Viewport);
         foreach (var (overlay, index) in ordered)
         {
+            if (canReuse
+                && RuntimeKindMatches(overlay)
+                && previous!.TryGetItem(index, out var candidate)
+                && ReferenceEquals(candidate.Source, overlay)
+                && candidate.Source.GetType() == overlay.GetType()
+                && candidate.Source.Kind == overlay.Kind)
+            {
+                projected.Add(candidate);
+                reused++;
+                continue;
+            }
+
             var item = Project(overlay, index, projector!);
+            switch (overlay)
+            {
+                case MapMarker:
+                    markerCount++;
+                    break;
+                case MapPolyline:
+                    lineCount++;
+                    break;
+                case MapPolygon:
+                    polygonCount++;
+                    break;
+            }
+
             if (item is not null) projected.Add(item);
+            else omitted++;
         }
-        return new ProjectedOverlayPlan(projected.ToArray());
+        return new ProjectedOverlayPlan(
+            projected.ToArray(),
+            snapshot.Camera,
+            snapshot.Viewport,
+            new ProjectedOverlayPlanDiagnosticsSnapshot(
+                true,
+                projected.Count,
+                markerCount,
+                lineCount,
+                polygonCount,
+                reused,
+                omitted,
+                null));
     }
+
+    private bool TryGetItem(int snapshotIndex, out ProjectedOverlay item)
+    {
+        foreach (var candidate in _items)
+        {
+            if (candidate.SnapshotIndex == snapshotIndex)
+            {
+                item = candidate;
+                return true;
+            }
+        }
+
+        item = null!;
+        return false;
+    }
+
+    private static bool RuntimeKindMatches(MapOverlay overlay) => overlay switch
+    {
+        MapMarker marker => marker.Kind == MapOverlayKind.Marker,
+        MapPolyline line => line.Kind == MapOverlayKind.Polyline,
+        MapPolygon polygon => polygon.Kind == MapOverlayKind.Polygon,
+        _ => false,
+    };
 
     internal MapOverlay? HitTest(ScreenPoint point, double tolerance)
     {

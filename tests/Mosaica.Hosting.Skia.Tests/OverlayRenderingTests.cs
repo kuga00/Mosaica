@@ -14,6 +14,34 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class OverlayRenderingTests
 {
     [Fact]
+    public void P9_6a_A1_DiagnosticsNullAndEnabledPreservePlanPixelOrderAndHit()
+    {
+        var viewport = new MapViewport(80, 80, 1);
+        var camera = new MapCamera(new LngLat(0, 0), 8);
+        var overlays = new MapOverlay[]
+        {
+            new MapPolygon("polygon", Ring(50, 10, 70, 30, camera, viewport), [],
+                new MapOverlayColor(0, 180, 0, 255), zIndex: -1),
+            new MapPolyline("line", [AtScreen(10, 40, camera, viewport), AtScreen(70, 40, camera, viewport)],
+                new MapOverlayColor(0, 0, 255, 255), 4, zIndex: 0),
+            new MapMarker("marker", AtScreen(25, 25, camera, viewport),
+                new MapOverlayColor(255, 0, 0, 255), 12, zIndex: 1),
+        };
+
+        var without = RunObservedPlan(overlays, camera, viewport, diagnosticsEnabled: false);
+        var with = RunObservedPlan(overlays, camera, viewport, diagnosticsEnabled: true);
+
+        Assert.Equal(without.PlanOrder, with.PlanOrder);
+        Assert.Equal(without.DrawOrder, with.DrawOrder);
+        Assert.Equal(without.Pixels, with.Pixels);
+        Assert.Equal(without.HitId, with.HitId);
+        Assert.Equal(0, without.TerminalDiagnostics);
+        Assert.Equal(1, with.TerminalDiagnostics);
+        Assert.NotNull(with.Diagnostic);
+        Assert.Equal(3, with.Diagnostic!.Value.ProjectedItemCount);
+    }
+
+    [Fact]
     public void A6_MarkerAnchorFillAndStrokeProduceDistinctPixels()
     {
         var viewport = new MapViewport(80, 80, 1);
@@ -448,6 +476,59 @@ public sealed class OverlayRenderingTests
         return bitmap;
     }
 
+    private static ObservedPlanResult RunObservedPlan(
+        IReadOnlyList<MapOverlay> overlays,
+        MapCamera camera,
+        MapViewport viewport,
+        bool diagnosticsEnabled)
+    {
+        var snapshot = Snapshot(overlays, camera, viewport);
+        var planOrder = new List<string>();
+        var drawOrder = new List<string>();
+        var terminal = new List<SkiaOverlayProjectionDiagnosticsSnapshot>();
+        var previousDiagnostics = SkiaOverlayRenderer.ProjectionDiagnosticsForTesting;
+        var previousHooks = SkiaOverlayRenderer.HooksForTesting;
+        SkiaOverlayRenderer.ProjectionDiagnosticsForTesting = diagnosticsEnabled ? terminal.Add : null;
+        SkiaOverlayRenderer.HooksForTesting = new SkiaOverlayRendererTestHooks
+        {
+            StageObserved = stage => drawOrder.Add(stage),
+            BeforeDraw = (stage, _, _) => drawOrder.Add(stage),
+        };
+        try
+        {
+            using var surface = SkiaRenderSurface.CreateOwned(
+                new SizeD(viewport.Width, viewport.Height), viewport.DeviceScale);
+            surface.Canvas.Clear(SKColors.Transparent);
+            SkiaOverlayRenderer.Render(surface, Viewport(camera, viewport), snapshot);
+            planOrder.AddRange(drawOrder.Where(stage => stage != "Overlay"));
+            using var image = surface.OwnedSurface!.Snapshot();
+            using var pixels = image.PeekPixels();
+            Assert.NotNull(pixels);
+            var digest = 14_695_981_039_346_656_037UL;
+            for (var y = 0; y < image.Height; y++)
+            {
+                for (var x = 0; x < image.Width; x++)
+                {
+                    digest ^= unchecked((uint)pixels!.GetPixelColor(x, y));
+                    digest *= 1_099_511_628_211UL;
+                }
+            }
+
+            return new ObservedPlanResult(
+                planOrder.ToArray(),
+                drawOrder.ToArray(),
+                new PixelDigest(digest),
+                snapshot.HitTest(new ScreenPoint(25, 25))?.Id,
+                terminal.Count,
+                terminal.Count == 1 ? terminal[0] : null);
+        }
+        finally
+        {
+            SkiaOverlayRenderer.HooksForTesting = previousHooks;
+            SkiaOverlayRenderer.ProjectionDiagnosticsForTesting = previousDiagnostics;
+        }
+    }
+
     private static HeadlessCoreRenderOptions Options(HeadlessAttributionRenderPlan? attribution = null) =>
         new(HeadlessCoreFrameReadiness.CompleteVisibleTiles, TimeSpan.FromSeconds(15), attribution);
 
@@ -509,6 +590,16 @@ public sealed class OverlayRenderingTests
         double left, double top, double right, double bottom, MapCamera camera, MapViewport viewport) =>
         [AtScreen(left, top, camera, viewport), AtScreen(right, top, camera, viewport),
             AtScreen(right, bottom, camera, viewport), AtScreen(left, bottom, camera, viewport)];
+
+    private sealed record ObservedPlanResult(
+        string[] PlanOrder,
+        string[] DrawOrder,
+        PixelDigest Pixels,
+        string? HitId,
+        int TerminalDiagnostics,
+        SkiaOverlayProjectionDiagnosticsSnapshot? Diagnostic);
+
+    private readonly record struct PixelDigest(ulong Value);
 
     private sealed class SnapshotAdapter : IMapPresentationAdapter
     {

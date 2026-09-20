@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Mosaica.Core;
 
 namespace Mosaica.Control;
@@ -78,6 +79,21 @@ public sealed class AttributionSnapshot
 
 public sealed class MapSnapshot
 {
+    private enum OverlayPlanState
+    {
+        Unmaterialized,
+        Building,
+        Ready,
+        Failed,
+    }
+
+    private readonly object _overlayPlanGate = new();
+    private ProjectedOverlayPlan? _overlayPlan;
+    private ProjectedOverlayPlan? _reuseCandidate;
+    private ExceptionDispatchInfo? _overlayPlanFailure;
+    private TaskCompletionSource? _overlayPlanCompletion;
+    private OverlayPlanState _overlayPlanState;
+
     internal MapSnapshot(ulong revision, bool isRunning, MapCamera camera, MapViewport viewport,
         MapContent? content, IReadOnlyList<string> visibleSourceIds, AttributionSnapshot attribution)
     {
@@ -89,6 +105,7 @@ public sealed class MapSnapshot
         VisibleSourceIds = AttributionValidation.Snapshot(visibleSourceIds, nameof(visibleSourceIds));
         Attribution = attribution;
         Overlays = Array.AsReadOnly(Array.Empty<MapOverlay>());
+        _overlayPlanState = OverlayPlanState.Unmaterialized;
     }
 
     internal static MapSnapshot Create(ulong revision, bool isRunning, MapCamera camera, MapViewport viewport,
@@ -96,6 +113,21 @@ public sealed class MapSnapshot
         IReadOnlyList<MapOverlay> overlays) =>
         new(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution)
         { Overlays = overlays ?? throw new ArgumentNullException(nameof(overlays)) };
+
+    internal static MapSnapshot CreateWithReuseCandidate(ulong revision, bool isRunning, MapCamera camera,
+        MapViewport viewport, MapContent? content, IReadOnlyList<string> visibleSourceIds,
+        AttributionSnapshot attribution, IReadOnlyList<MapOverlay> overlays, ProjectedOverlayPlan? reuseCandidate) =>
+        CreateWithCandidate(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution, overlays, reuseCandidate);
+
+    private static MapSnapshot CreateWithCandidate(ulong revision, bool isRunning, MapCamera camera,
+        MapViewport viewport, MapContent? content, IReadOnlyList<string> visibleSourceIds,
+        AttributionSnapshot attribution, IReadOnlyList<MapOverlay> overlays, ProjectedOverlayPlan? reuseCandidate)
+    {
+        var snapshot = new MapSnapshot(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution)
+        { Overlays = overlays ?? throw new ArgumentNullException(nameof(overlays)) };
+        snapshot._reuseCandidate = reuseCandidate;
+        return snapshot;
+    }
 
     public ulong Revision { get; }
     public bool IsRunning { get; }
@@ -105,6 +137,113 @@ public sealed class MapSnapshot
     public IReadOnlyList<string> VisibleSourceIds { get; }
     public AttributionSnapshot Attribution { get; }
     public IReadOnlyList<MapOverlay> Overlays { get; private init; }
+
+    internal ProjectedOverlayPlan GetOverlayPlan()
+    {
+        while (true)
+        {
+            Task? completion = null;
+            ProjectedOverlayPlan? candidate = null;
+            lock (_overlayPlanGate)
+            {
+                switch (_overlayPlanState)
+                {
+                    case OverlayPlanState.Ready:
+                        return _overlayPlan!;
+                    case OverlayPlanState.Failed:
+                        _overlayPlanFailure!.Throw();
+                        throw new InvalidOperationException("Unreachable.");
+                    case OverlayPlanState.Building:
+                        completion = _overlayPlanCompletion!.Task;
+                        break;
+                    case OverlayPlanState.Unmaterialized:
+                        _overlayPlanState = OverlayPlanState.Building;
+                        candidate = _reuseCandidate;
+                        _reuseCandidate = null;
+                        _overlayPlanCompletion = new TaskCompletionSource(
+                            TaskCreationOptions.RunContinuationsAsynchronously);
+                        break;
+                    default:
+                        throw new InvalidOperationException("Unknown overlay plan state.");
+                }
+            }
+
+            if (completion is null)
+            {
+                return BuildOverlayPlan(candidate);
+            }
+
+            completion.GetAwaiter().GetResult();
+        }
+    }
+
+    internal ProjectedOverlayPlan? TryGetMaterializedOverlayPlan()
+    {
+        lock (_overlayPlanGate)
+        {
+            return _overlayPlanState == OverlayPlanState.Ready ? _overlayPlan : null;
+        }
+    }
+
+    private ProjectedOverlayPlan BuildOverlayPlan(ProjectedOverlayPlan? candidate)
+    {
+        ProjectedOverlayPlan? plan = null;
+        ExceptionDispatchInfo? failure = null;
+        try
+        {
+            plan = ProjectedOverlayPlan.Build(this, candidate);
+        }
+        catch (Exception exception)
+        {
+            failure = ExceptionDispatchInfo.Capture(exception);
+        }
+
+        TaskCompletionSource completion;
+        Action<ProjectedOverlayPlanDiagnosticsSnapshot>? observer;
+        lock (_overlayPlanGate)
+        {
+            completion = _overlayPlanCompletion!;
+            observer = ProjectedOverlayPlan.DiagnosticsObserverForTesting;
+            if (failure is null)
+            {
+                _overlayPlan = plan!;
+                _overlayPlanFailure = null;
+                _overlayPlanState = OverlayPlanState.Ready;
+            }
+            else
+            {
+                _overlayPlan = null;
+                _overlayPlanFailure = failure;
+                _overlayPlanState = OverlayPlanState.Failed;
+            }
+
+            _overlayPlanCompletion = null;
+            completion.TrySetResult();
+        }
+
+        if (observer is not null)
+        {
+            try
+            {
+                observer(failure is null
+                    ? plan!.Diagnostics
+                    : ProjectedOverlayPlanDiagnosticsSnapshot.Failed(failure.SourceException));
+            }
+            catch
+            {
+                // Diagnostics are strictly observational and cannot replace
+                // the terminal plan result or sticky failure.
+            }
+        }
+
+        if (failure is not null)
+        {
+            failure.Throw();
+            throw new InvalidOperationException("Unreachable.");
+        }
+
+        return plan!;
+    }
 
     public MapOverlay? HitTest(Mosaica.Rendering.ScreenPoint point, double tolerance = 0)
     {

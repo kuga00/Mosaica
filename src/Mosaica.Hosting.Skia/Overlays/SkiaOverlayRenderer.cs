@@ -9,11 +9,33 @@ namespace Mosaica.Hosting.Skia;
 internal static class SkiaOverlayRenderer
 {
     private static readonly AsyncLocal<SkiaOverlayRendererTestHooks?> TestHooks = new();
+    private static readonly AsyncLocal<Action<SkiaOverlayProjectionDiagnosticsSnapshot>?>
+        ProjectionDiagnosticsObserver = new();
 
     internal static SkiaOverlayRendererTestHooks? HooksForTesting
     {
         get => TestHooks.Value;
         set => TestHooks.Value = value;
+    }
+
+    internal static Action<SkiaOverlayProjectionDiagnosticsSnapshot>? ProjectionDiagnosticsForTesting
+    {
+        get => ProjectionDiagnosticsObserver.Value;
+        set
+        {
+            ProjectionDiagnosticsObserver.Value = value;
+            ProjectedOverlayPlan.DiagnosticsObserverForTesting = value is null
+                ? null
+                : snapshot => value(new SkiaOverlayProjectionDiagnosticsSnapshot(
+                    snapshot.Succeeded,
+                    snapshot.ProjectedItemCount,
+                    snapshot.MarkerProjectionCount,
+                    snapshot.LineProjectionCount,
+                    snapshot.PolygonProjectionCount,
+                    snapshot.ReusedItemCount,
+                    snapshot.OmittedItemCount,
+                    snapshot.Failure));
+        }
     }
 
     internal static ProjectedOverlayPlan CreatePlan(MapSnapshot snapshot) =>
@@ -232,3 +254,13 @@ internal sealed class SkiaOverlayRendererTestHooks
     internal Action<string, SKPath, SKPaint>? AfterDraw { get; set; }
     internal Action<Exception>? FaultObserved { get; set; }
 }
+
+internal readonly record struct SkiaOverlayProjectionDiagnosticsSnapshot(
+    bool Succeeded,
+    int ProjectedItemCount,
+    int MarkerProjectionCount,
+    int LineProjectionCount,
+    int PolygonProjectionCount,
+    int ReusedItemCount,
+    int OmittedItemCount,
+    Exception? Failure);

@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Rendering;
@@ -64,22 +65,27 @@ internal static class SkiaOverlayRenderer
         using var frame = new SkiaTileRenderer().BeginFrame(surface, viewport);
         if (frame.IsNoOp) return;
 
+        var hooks = HooksForTesting;
+        SkiaOverlayDrawResourceScope? resources = null;
+        ExceptionDispatchInfo? bodyException = null;
+        Exception? cleanupException = null;
         try
         {
-            HooksForTesting?.StageObserved?.Invoke("Overlay");
+            resources = new SkiaOverlayDrawResourceScope(hooks);
+            hooks?.StageObserved?.Invoke("Overlay");
             foreach (var item in plan.Items)
             {
                 if (!item.Source.IsVisible) continue;
                 switch (item)
                 {
                     case ProjectedMarker marker:
-                        DrawMarker(frame, marker);
+                        DrawMarker(frame, marker, resources);
                         break;
                     case ProjectedLine line:
-                        DrawLine(frame, line);
+                        DrawLine(frame, line, resources);
                         break;
                     case ProjectedPolygon polygon:
-                        DrawPolygon(frame, polygon);
+                        DrawPolygon(frame, polygon, resources);
                         break;
                     default:
                         throw new InvalidOperationException("Unknown projected overlay type.");
@@ -88,119 +94,88 @@ internal static class SkiaOverlayRenderer
         }
         catch (Exception exception)
         {
-            HooksForTesting?.FaultObserved?.Invoke(exception);
-            throw;
+            bodyException = ExceptionDispatchInfo.Capture(exception);
         }
+        finally
+        {
+            cleanupException = resources?.DisposeAndCapture();
+            try
+            {
+                hooks?.ResourceDiagnosticsObserved?.Invoke(resources?.Diagnostics ?? default);
+            }
+            catch
+            {
+                // Diagnostics are observational only and must never affect rendering.
+            }
+        }
+
+        var finalException = bodyException?.SourceException ?? cleanupException;
+        if (finalException is null) return;
+
+        try
+        {
+            hooks?.FaultObserved?.Invoke(finalException);
+        }
+        catch
+        {
+            // Fault reporting must not replace the original body/cleanup exception.
+        }
+
+        ExceptionDispatchInfo.Capture(finalException).Throw();
     }
 
-    private static void DrawMarker(SkiaRenderFrame frame, ProjectedMarker projected)
+    private static void DrawMarker(
+        SkiaRenderFrame frame,
+        ProjectedMarker projected,
+        SkiaOverlayDrawResourceScope resources)
     {
         var marker = (MapMarker)projected.Source;
-        var path = NewPath("MarkerPath");
-        try
+        var path = resources.BeginItem();
+        path.AddCircle(ToFloat(projected.Center.X), ToFloat(projected.Center.Y),
+            ToFloat(marker.Diameter / 2));
+        var fill = resources.GetPaint(marker.FillColor, 1, SKPaintStyle.Fill, 0,
+            SKStrokeCap.Butt, SKStrokeJoin.Miter, "MarkerFill");
+        resources.Draw(frame, path, fill, "MarkerFill");
+        if (marker.StrokeColor is { } stroke)
         {
-            path.AddCircle(ToFloat(projected.Center.X), ToFloat(projected.Center.Y),
-                ToFloat(marker.Diameter / 2));
-            DrawWithPaint(frame, path, marker.FillColor, 1, SKPaintStyle.Fill, 0,
-                SKStrokeCap.Butt, SKStrokeJoin.Miter, "MarkerFill");
-            if (marker.StrokeColor is { } stroke)
-            {
-                DrawWithPaint(frame, path, stroke, 1, SKPaintStyle.Stroke, marker.StrokeWidth,
-                    SKStrokeCap.Butt, SKStrokeJoin.Miter, "MarkerStroke");
-            }
-        }
-        finally
-        {
-            path.Dispose();
-            HooksForTesting?.NativeDisposed?.Invoke("MarkerPath", path);
+            var outline = resources.GetPaint(stroke, 1, SKPaintStyle.Stroke, marker.StrokeWidth,
+                SKStrokeCap.Butt, SKStrokeJoin.Miter, "MarkerStroke");
+            resources.Draw(frame, path, outline, "MarkerStroke");
         }
     }
 
-    private static void DrawLine(SkiaRenderFrame frame, ProjectedLine projected)
+    private static void DrawLine(
+        SkiaRenderFrame frame,
+        ProjectedLine projected,
+        SkiaOverlayDrawResourceScope resources)
     {
         var line = (MapPolyline)projected.Source;
-        var path = NewPath("PolylinePath");
-        try
-        {
-            AddOpenPath(path, projected.Points);
-            DrawWithPaint(frame, path, line.Color, line.Opacity, SKPaintStyle.Stroke, line.Width,
-                Cap(line.LineCap), Join(line.LineJoin), "PolylineStroke");
-        }
-        finally
-        {
-            path.Dispose();
-            HooksForTesting?.NativeDisposed?.Invoke("PolylinePath", path);
-        }
+        var path = resources.BeginItem();
+        AddOpenPath(path, projected.Points);
+        var paint = resources.GetPaint(line.Color, line.Opacity, SKPaintStyle.Stroke, line.Width,
+            Cap(line.LineCap), Join(line.LineJoin), "PolylineStroke");
+        resources.Draw(frame, path, paint, "PolylineStroke");
     }
 
-    private static void DrawPolygon(SkiaRenderFrame frame, ProjectedPolygon projected)
+    private static void DrawPolygon(
+        SkiaRenderFrame frame,
+        ProjectedPolygon projected,
+        SkiaOverlayDrawResourceScope resources)
     {
         var polygon = (MapPolygon)projected.Source;
-        var path = NewPath("PolygonPath");
-        try
+        var path = resources.BeginItem();
+        path.FillType = SKPathFillType.EvenOdd;
+        AddRing(path, projected.Exterior);
+        foreach (var hole in projected.Holes) AddRing(path, hole);
+        var fill = resources.GetPaint(polygon.FillColor, polygon.FillOpacity, SKPaintStyle.Fill, 0,
+            SKStrokeCap.Butt, SKStrokeJoin.Miter, "PolygonFill");
+        resources.Draw(frame, path, fill, "PolygonFill");
+        if (polygon.OutlineColor is { } outline)
         {
-            path.FillType = SKPathFillType.EvenOdd;
-            AddRing(path, projected.Exterior);
-            foreach (var hole in projected.Holes) AddRing(path, hole);
-            DrawWithPaint(frame, path, polygon.FillColor, polygon.FillOpacity, SKPaintStyle.Fill, 0,
-                SKStrokeCap.Butt, SKStrokeJoin.Miter, "PolygonFill");
-            if (polygon.OutlineColor is { } outline)
-            {
-                DrawWithPaint(frame, path, outline, polygon.OutlineOpacity, SKPaintStyle.Stroke,
-                    polygon.OutlineWidth, SKStrokeCap.Butt, Join(polygon.OutlineJoin), "PolygonOutline");
-            }
+            var paint = resources.GetPaint(outline, polygon.OutlineOpacity, SKPaintStyle.Stroke,
+                polygon.OutlineWidth, SKStrokeCap.Butt, Join(polygon.OutlineJoin), "PolygonOutline");
+            resources.Draw(frame, path, paint, "PolygonOutline");
         }
-        finally
-        {
-            path.Dispose();
-            HooksForTesting?.NativeDisposed?.Invoke("PolygonPath", path);
-        }
-    }
-
-    private static SKPath NewPath(string stage)
-    {
-        var path = new SKPath();
-        HooksForTesting?.NativeCreated?.Invoke(stage, path);
-        return path;
-    }
-
-    private static SKPaint NewPaint(MapOverlayColor color, double opacity, SKPaintStyle style,
-        double width, SKStrokeCap cap, SKStrokeJoin join, string stage)
-    {
-        var paint = new SKPaint
-        {
-            IsAntialias = true,
-            Style = style,
-            Color = new SKColor(color.Red, color.Green, color.Blue, MultipliedAlpha(color.Alpha, opacity)),
-            StrokeWidth = style == SKPaintStyle.Stroke ? ToFloat(width) : 0,
-            StrokeCap = cap,
-            StrokeJoin = join,
-        };
-        HooksForTesting?.NativeCreated?.Invoke(stage, paint);
-        return paint;
-    }
-
-    private static void DrawWithPaint(SkiaRenderFrame frame, SKPath path,
-        MapOverlayColor color, double opacity, SKPaintStyle style, double width,
-        SKStrokeCap cap, SKStrokeJoin join, string stage)
-    {
-        var paint = NewPaint(color, opacity, style, width, cap, join, stage);
-        try
-        {
-            Draw(frame, path, paint, stage);
-        }
-        finally
-        {
-            paint.Dispose();
-            HooksForTesting?.NativeDisposed?.Invoke(stage, paint);
-        }
-    }
-
-    private static void Draw(SkiaRenderFrame frame, SKPath path, SKPaint paint, string stage)
-    {
-        HooksForTesting?.BeforeDraw?.Invoke(stage, path, paint);
-        frame.Surface.Adapter.DrawPath(path, paint);
-        HooksForTesting?.AfterDraw?.Invoke(stage, path, paint);
     }
 
     private static void AddOpenPath(SKPath path, IReadOnlyList<ScreenPoint> points)
@@ -215,9 +190,6 @@ internal static class SkiaOverlayRenderer
         AddOpenPath(path, points);
         path.Close();
     }
-
-    private static byte MultipliedAlpha(byte alpha, double opacity) =>
-        checked((byte)Math.Round(alpha * opacity, MidpointRounding.AwayFromZero));
 
     private static float ToFloat(double value)
     {
@@ -252,6 +224,7 @@ internal sealed class SkiaOverlayRendererTestHooks
     internal Action<string, SKObject>? NativeDisposed { get; set; }
     internal Action<string, SKPath, SKPaint>? BeforeDraw { get; set; }
     internal Action<string, SKPath, SKPaint>? AfterDraw { get; set; }
+    internal Action<SkiaOverlayResourceDiagnosticsSnapshot>? ResourceDiagnosticsObserved { get; set; }
     internal Action<Exception>? FaultObserved { get; set; }
 }
 

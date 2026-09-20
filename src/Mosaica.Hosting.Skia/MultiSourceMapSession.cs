@@ -18,6 +18,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private readonly TaskCompletionSource _disposeCompletion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<Task> _retirements = [];
+    private Exception? _firstRetirementFault;
+    private Task? _lastRetirementCompletionForTesting;
+    private Task? _lastRetirementTrackingCompletionForTesting;
     private SourceTileBranch[] _branches = [];
     private Task[] _branchMonitorTasks = [];
     private StyleRuntimeBinding? _runtimeBinding;
@@ -37,6 +40,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private bool _running;
     private bool _hasCurrentSubmission;
     private bool _disposed;
+    private Action? _beforeRetirementAdmissionForTesting;
+    private Action? _afterRetirementAdmissionForTesting;
+    private Func<Exception?>? _submissionFailureForTesting;
+    private Action? _retirementCleanupStartedForTesting;
+    private Action<string>? _retirementCleanupObserverForTesting;
+    private Func<string, Exception?>? _retirementCleanupFailureForTesting;
     private Action? _afterBranchCaptureForTesting;
     private Action? _beforeFinalAdmissionForTesting;
     private Action? _beforeStaleLeaseCleanupForTesting;
@@ -199,6 +208,48 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         get { lock (_gate) return _beforeStaleLeaseCleanupForTesting; }
         set { lock (_gate) _beforeStaleLeaseCleanupForTesting = value; }
     }
+    internal Action? BeforeRetirementAdmissionForTesting
+    {
+        get { lock (_gate) return _beforeRetirementAdmissionForTesting; }
+        set { lock (_gate) _beforeRetirementAdmissionForTesting = value; }
+    }
+    internal Action? AfterRetirementAdmissionForTesting
+    {
+        get { lock (_gate) return _afterRetirementAdmissionForTesting; }
+        set { lock (_gate) _afterRetirementAdmissionForTesting = value; }
+    }
+    internal int RetirementTaskCountForTesting
+    {
+        get { lock (_gate) return _retirements.Count; }
+    }
+    internal Func<Exception?>? SubmissionFailureForTesting
+    {
+        get { lock (_gate) return _submissionFailureForTesting; }
+        set { lock (_gate) _submissionFailureForTesting = value; }
+    }
+    internal Action? RetirementCleanupStartedForTesting
+    {
+        get { lock (_gate) return _retirementCleanupStartedForTesting; }
+        set { lock (_gate) _retirementCleanupStartedForTesting = value; }
+    }
+    internal Action<string>? RetirementCleanupObserverForTesting
+    {
+        get { lock (_gate) return _retirementCleanupObserverForTesting; }
+        set { lock (_gate) _retirementCleanupObserverForTesting = value; }
+    }
+    internal Func<string, Exception?>? RetirementCleanupFailureForTesting
+    {
+        get { lock (_gate) return _retirementCleanupFailureForTesting; }
+        set { lock (_gate) _retirementCleanupFailureForTesting = value; }
+    }
+    internal Task? RetirementCompletionForTesting
+    {
+        get { lock (_gate) return _lastRetirementCompletionForTesting; }
+    }
+    internal Task? RetirementTrackingCompletionForTesting
+    {
+        get { lock (_gate) return _lastRetirementTrackingCompletionForTesting; }
+    }
     internal Action? BeforeInvalidationDeliveryAdmissionForTesting
     {
         get { lock (_gate) return _beforeInvalidationDeliveryAdmissionForTesting; }
@@ -277,84 +328,166 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             throw new ArgumentException("Bindings must exactly cover every source declared by the style.", nameof(bindings));
         }
 
-        SourceTileBranch[] retired;
-        SymbolPreparationRuntime? retiredRuntime;
+        RetirementWork? retirement = null;
+        RetirementWork? rollback = null;
+        ExceptionDispatchInfo? failure = null;
+        Submission? candidate = null;
+        var candidateCommitted = false;
         lock (_gate)
         {
-            ThrowIfDisposedLocked();
-            var nextGeneration = checked(_generation + 1);
-            var candidate = _running
-                ? CreateSubmission(style, runtimeBinding, snapshot, _viewport, nextGeneration)
-                : null;
-            retired = _branches;
-            retiredRuntime = _runtime;
-            ResetLinePhaseStateLocked();
-            _branches = [];
-            _branchMonitorTasks = [];
-            _runtime = null;
-            _preparer = null;
-            _labelPass = null;
-            _style = style;
-            _runtimeBinding = runtimeBinding;
-            _bindings = snapshot;
-            _generation = nextGeneration;
-            _lastIssuedSequence = -1;
-            _hasCurrentSubmission = false;
-            if (candidate is not null) CommitSubmissionLocked(candidate);
+            try
+            {
+                ThrowIfDisposedLocked();
+                var nextGeneration = checked(_generation + 1);
+                candidate = _running
+                    ? CreateSubmission(style, runtimeBinding, snapshot, _viewport, nextGeneration, out rollback)
+                    : null;
+                var retired = _branches;
+                var retiredRuntime = _runtime;
+                ResetLinePhaseStateLocked();
+                _branches = [];
+                _branchMonitorTasks = [];
+                _runtime = null;
+                _preparer = null;
+                _labelPass = null;
+                _style = style;
+                _runtimeBinding = runtimeBinding;
+                _bindings = snapshot;
+                _generation = nextGeneration;
+                _lastIssuedSequence = -1;
+                _hasCurrentSubmission = false;
+                if (candidate is not null)
+                {
+                    CommitSubmissionLocked(candidate);
+                    candidateCommitted = true;
+                }
+                retirement = RegisterRetirementLocked(retired, retiredRuntime);
+            }
+            catch (Exception exception)
+            {
+                if (candidate is not null && !candidateCommitted)
+                {
+                    rollback ??= RegisterRetirementLocked(candidate.Branches, candidate.Runtime);
+                }
+                failure = ExceptionDispatchInfo.Capture(exception);
+            }
         }
-        Retire(retired, retiredRuntime);
+        rollback?.Start();
+        retirement?.Start();
+        failure?.Throw();
     }
 
     internal void SetViewport(ViewportSnapshot viewport)
     {
         ArgumentNullException.ThrowIfNull(viewport);
-        SourceTileBranch[] retired;
-        SymbolPreparationRuntime? retiredRuntime;
+        RetirementWork? retirement = null;
+        RetirementWork? rollback = null;
+        ExceptionDispatchInfo? failure = null;
+        Submission? candidate = null;
+        var candidateCommitted = false;
         lock (_gate)
         {
-            ThrowIfDisposedLocked();
-            if (_viewport == viewport) return;
-            _viewport = viewport;
-            retired = _branches;
-            retiredRuntime = _runtime;
-            ResetLinePhaseStateLocked();
-            _branches = [];
-            _branchMonitorTasks = [];
-            _runtime = null;
-            _preparer = null;
-            _labelPass = null;
-            _generation = checked(_generation + 1);
-            _lastIssuedSequence = -1;
-            _hasCurrentSubmission = false;
-            if (_running) CreateAndSubmitLocked();
+            try
+            {
+                ThrowIfDisposedLocked();
+                if (_viewport == viewport) return;
+                var nextGeneration = checked(_generation + 1);
+                candidate = _running && _style is not null && _runtimeBinding is not null
+                    ? CreateSubmission(
+                        _style,
+                        _runtimeBinding,
+                        _bindings,
+                        viewport,
+                        nextGeneration,
+                        out rollback)
+                    : null;
+                var retired = _branches;
+                var retiredRuntime = _runtime;
+                _viewport = viewport;
+                ResetLinePhaseStateLocked();
+                _branches = [];
+                _branchMonitorTasks = [];
+                _runtime = null;
+                _preparer = null;
+                _labelPass = null;
+                _generation = nextGeneration;
+                _lastIssuedSequence = -1;
+                _hasCurrentSubmission = false;
+                if (candidate is not null)
+                {
+                    CommitSubmissionLocked(candidate);
+                    candidateCommitted = true;
+                }
+                retirement = RegisterRetirementLocked(retired, retiredRuntime);
+            }
+            catch (Exception exception)
+            {
+                if (candidate is not null && !candidateCommitted)
+                {
+                    rollback ??= RegisterRetirementLocked(candidate.Branches, candidate.Runtime);
+                }
+                failure = ExceptionDispatchInfo.Capture(exception);
+            }
         }
-        Retire(retired, retiredRuntime);
+        rollback?.Start();
+        retirement?.Start();
+        failure?.Throw();
     }
 
     internal void Start()
     {
+        RetirementWork? rollback = null;
+        ExceptionDispatchInfo? failure = null;
+        Submission? candidate = null;
+        var candidateCommitted = false;
         lock (_gate)
         {
-            ThrowIfDisposedLocked();
-            if (_running) return;
-            _running = true;
-            _generation = checked(_generation + 1);
-            _hasCurrentSubmission = false;
-            CreateAndSubmitLocked();
+            try
+            {
+                ThrowIfDisposedLocked();
+                if (_running) return;
+                var nextGeneration = checked(_generation + 1);
+                candidate = _style is not null && _runtimeBinding is not null
+                    ? CreateSubmission(
+                        _style,
+                        _runtimeBinding,
+                        _bindings,
+                        _viewport,
+                        nextGeneration,
+                        out rollback)
+                    : null;
+                _running = true;
+                _generation = nextGeneration;
+                _hasCurrentSubmission = false;
+                if (candidate is not null)
+                {
+                    CommitSubmissionLocked(candidate);
+                    candidateCommitted = true;
+                }
+            }
+            catch (Exception exception)
+            {
+                if (candidate is not null && !candidateCommitted)
+                {
+                    rollback ??= RegisterRetirementLocked(candidate.Branches, candidate.Runtime);
+                }
+                failure = ExceptionDispatchInfo.Capture(exception);
+            }
         }
+        rollback?.Start();
+        failure?.Throw();
     }
 
     internal void Stop()
     {
-        SourceTileBranch[] retired;
-        SymbolPreparationRuntime? runtime;
+        RetirementWork? retirement;
         lock (_gate)
         {
             ThrowIfDisposedLocked();
             if (!_running) return;
             _running = false;
-            retired = _branches;
-            runtime = _runtime;
+            var retired = _branches;
+            var runtime = _runtime;
             ResetLinePhaseStateLocked();
             _branches = [];
             _branchMonitorTasks = [];
@@ -363,8 +496,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             _labelPass = null;
             _hasCurrentSubmission = false;
             _generation = checked(_generation + 1);
+            retirement = RegisterRetirementLocked(retired, runtime);
         }
-        Retire(retired, runtime);
+        retirement?.Start();
     }
 
     internal MultiSourceMapFrame? TryAcquireFrame()
@@ -929,20 +1063,15 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         return hash * 1099511628211UL;
     }
 
-    private void CreateAndSubmitLocked()
-    {
-        if (_style is null || _runtimeBinding is null) return;
-        var submission = CreateSubmission(_style, _runtimeBinding, _bindings, _viewport, _generation);
-        CommitSubmissionLocked(submission);
-    }
-
     private Submission CreateSubmission(
         CompiledStyle style,
         StyleRuntimeBinding runtimeBinding,
         MultiSourceBranchSnapshot[] bindings,
         ViewportSnapshot viewport,
-        long generation)
+        long generation,
+        out RetirementWork? rollback)
     {
+        rollback = null;
         SymbolPreparationRuntime? runtime = null;
         var branches = new List<SourceTileBranch>();
         try
@@ -965,11 +1094,15 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 branches.Add(branch);
                 branch.Submit(viewport, style);
             }
+            if (SubmissionFailureForTesting?.Invoke() is { } injectedFailure)
+            {
+                throw injectedFailure;
+            }
             return new Submission(runtime, preparer, labelPass, branches.ToArray());
         }
         catch
         {
-            Retire(branches.ToArray(), runtime);
+            rollback = RegisterRetirementLocked(branches.ToArray(), runtime);
             throw;
         }
     }
@@ -1069,23 +1202,44 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         }
     }
 
-    private void Retire(SourceTileBranch[] branches, SymbolPreparationRuntime? runtime)
+    private RetirementWork? RegisterRetirementLocked(
+        SourceTileBranch[] branches,
+        SymbolPreparationRuntime? runtime)
     {
-        var task = Task.Run(async () =>
-        {
-            foreach (var branch in branches) await branch.DisposeAsync().ConfigureAwait(false);
-            if (runtime is not null)
+        if (branches.Length == 0 && runtime is null) return null;
+
+        try { _beforeRetirementAdmissionForTesting?.Invoke(); }
+        catch (Exception exception) { System.Diagnostics.Debug.WriteLine(exception); }
+
+        var retirement = new RetirementWork(
+            branches,
+            runtime,
+            _retirementCleanupStartedForTesting,
+            _retirementCleanupObserverForTesting,
+            _retirementCleanupFailureForTesting);
+        _retirements.Add(retirement.Completion);
+        _lastRetirementCompletionForTesting = retirement.Completion;
+        _lastRetirementTrackingCompletionForTesting = retirement.TrackingCompletion;
+        _ = retirement.Completion.ContinueWith(
+            completed =>
             {
-                runtime.RequestExternalRetirement();
-                await runtime.ExternalRetirementCompletion.ConfigureAwait(false);
-            }
-        });
-        lock (_gate) _retirements.Add(task);
-        _ = task.ContinueWith(
-            completed => { lock (_gate) _retirements.Remove(completed); },
+                lock (_gate)
+                {
+                    if (completed.IsFaulted)
+                    {
+                        _firstRetirementFault ??= completed.Exception?.InnerException
+                            ?? completed.Exception;
+                    }
+                    _retirements.Remove(completed);
+                }
+                retirement.MarkTrackingCompleted();
+            },
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
+        try { _afterRetirementAdmissionForTesting?.Invoke(); }
+        catch (Exception exception) { System.Diagnostics.Debug.WriteLine(exception); }
+        return retirement;
     }
 
     public ValueTask DisposeAsync()
@@ -1124,26 +1278,153 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         Task[] prior,
         Task[] linePhaseDrains)
     {
+        Exception? firstFault = null;
         try
         {
-            foreach (var branch in branches) await branch.DisposeAsync().ConfigureAwait(false);
+            foreach (var branch in branches)
+            {
+                try { await branch.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception exception) { firstFault ??= exception; }
+            }
             if (runtime is not null)
             {
-                runtime.RequestExternalRetirement();
-                await runtime.ExternalRetirementCompletion.ConfigureAwait(false);
+                try
+                {
+                    runtime.RequestExternalRetirement();
+                    await runtime.ExternalRetirementCompletion.ConfigureAwait(false);
+                }
+                catch (Exception exception) { firstFault ??= exception; }
             }
-            await Task.WhenAll(prior).ConfigureAwait(false);
-            await Task.WhenAll(linePhaseDrains).ConfigureAwait(false);
-            lock (_gate) _retainedLinePhaseTokens.Clear();
-            _disposeCompletion.TrySetResult();
+            try { await Task.WhenAll(prior).ConfigureAwait(false); }
+            catch (Exception exception) { firstFault ??= exception; }
+            try { await Task.WhenAll(linePhaseDrains).ConfigureAwait(false); }
+            catch (Exception exception) { firstFault ??= exception; }
+            Exception? retirementFault;
+            lock (_gate)
+            {
+                _retirements.RemoveAll(static task => task.IsCompleted);
+                _retainedLinePhaseTokens.Clear();
+                retirementFault = _firstRetirementFault;
+            }
+            firstFault ??= retirementFault;
+            if (firstFault is null) _disposeCompletion.TrySetResult();
+            else _disposeCompletion.TrySetException(firstFault);
         }
         catch (Exception exception) { _disposeCompletion.TrySetException(exception); }
-        finally { _lifetime.Dispose(); }
+        finally
+        {
+            lock (_gate) _retirements.RemoveAll(static task => task.IsCompleted);
+            _lifetime.Dispose();
+        }
     }
 
     private void ThrowIfDisposedLocked()
     {
         if (_disposed) throw new ObjectDisposedException(nameof(MultiSourceMapSession));
+    }
+
+    private sealed class RetirementWork(
+        SourceTileBranch[] branches,
+        SymbolPreparationRuntime? runtime,
+        Action? cleanupStarted,
+        Action<string>? cleanupObserver,
+        Func<string, Exception?>? cleanupFailure)
+    {
+        private readonly SourceTileBranch[] _branches = branches;
+        private readonly SymbolPreparationRuntime? _runtime = runtime;
+        private readonly Action? _cleanupStarted = cleanupStarted;
+        private readonly Action<string>? _cleanupObserver = cleanupObserver;
+        private readonly Func<string, Exception?>? _cleanupFailure = cleanupFailure;
+        private readonly TaskCompletionSource _completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _trackingCompletion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _started;
+
+        internal Task Completion => _completion.Task;
+        internal Task TrackingCompletion => _trackingCompletion.Task;
+
+        internal void MarkTrackingCompleted() => _trackingCompletion.TrySetResult();
+
+        internal void Start()
+        {
+            if (Interlocked.Exchange(ref _started, 1) != 0) return;
+            _ = RunAsync();
+        }
+
+        private async Task RunAsync()
+        {
+            Exception? cleanupFault = null;
+            try
+            {
+                Observe("started");
+                try
+                {
+                    _cleanupStarted?.Invoke();
+                }
+                catch (Exception exception)
+                {
+                    cleanupFault = exception;
+                }
+
+                foreach (var branch in _branches)
+                {
+                    Observe("branch-attempt");
+                    try
+                    {
+                        if (TryGetInjectedFailure("branch-attempt") is { } injectedFailure)
+                        {
+                            throw injectedFailure;
+                        }
+                        await branch.DisposeAsync().ConfigureAwait(false);
+                        Observe("branch-completed");
+                    }
+                    catch (Exception exception)
+                    {
+                        cleanupFault ??= exception;
+                    }
+                }
+
+                if (_runtime is not null)
+                {
+                    Observe("runtime-attempt");
+                    try
+                    {
+                        if (TryGetInjectedFailure("runtime-attempt") is { } injectedFailure)
+                        {
+                            throw injectedFailure;
+                        }
+                        _runtime.RequestExternalRetirement();
+                        await _runtime.ExternalRetirementCompletion.ConfigureAwait(false);
+                        Observe("runtime-completed");
+                    }
+                    catch (Exception exception)
+                    {
+                        cleanupFault ??= exception;
+                    }
+                }
+
+                if (cleanupFault is null) _completion.TrySetResult();
+                else _completion.TrySetException(cleanupFault);
+                Observe("completed");
+            }
+            catch (Exception exception)
+            {
+                _completion.TrySetException(exception);
+            }
+
+            void Observe(string phase)
+            {
+                try { _cleanupObserver?.Invoke(phase); }
+                catch (Exception exception) { System.Diagnostics.Debug.WriteLine(exception); }
+            }
+
+            Exception? TryGetInjectedFailure(string phase)
+            {
+                try { return _cleanupFailure?.Invoke(phase); }
+                catch (Exception exception) { return exception; }
+            }
+        }
     }
 
     private sealed class PreFrameRollback(

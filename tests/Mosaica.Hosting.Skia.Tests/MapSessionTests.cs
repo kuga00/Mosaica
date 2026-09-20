@@ -1354,6 +1354,112 @@ public sealed class MapSessionTests
         Assert.Same(stableHandle, session.CurrentHandleForTesting);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task P9_7a1_A5_SourceAndRuntimeRetirementKeepOldFrameUsable(bool runtimeOnly)
+    {
+        var styleJson =
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"land\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#ff0000\"}}]}";
+        var context = StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(styleJson), new StyleBaseLocation("p9-7a1"));
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.SetSource(new HeadlessRenderTests.DataSource());
+        session.SetStyle(context.Style);
+        if (runtimeOnly)
+        {
+            session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));
+        }
+        session.Start();
+
+        var oldHandle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+        foreach (var tile in session.TargetPlacementsForTesting.Select(static item => item.Tile).Distinct())
+        {
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await oldHandle.WaitForOutcomeAsync(tile)).Kind);
+        }
+
+        using var oldFrame = session.TryAcquireFrame();
+        Assert.NotNull(oldFrame);
+        Assert.Equal(0, oldFrame!.DisposeCountForTesting);
+        var oldRaw = FrameRawTiles(oldFrame);
+        Assert.NotEmpty(oldRaw);
+        Assert.All(oldRaw, static tile => Assert.False(tile.IsDisposed));
+
+        var lifecycleEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lifecycleGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.ShutdownContinuationBeforeGateForTesting = () => lifecycleEntered.TrySetResult(true);
+        session.TrackShutdownForTesting(lifecycleGate.Task);
+
+        if (runtimeOnly)
+        {
+            session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));
+        }
+        else
+        {
+            session.SetSource(new HeadlessRenderTests.DataSource());
+        }
+        var newHandle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+        Assert.NotSame(oldHandle, newHandle);
+        foreach (var tile in session.TargetPlacementsForTesting.Select(static item => item.Tile).Distinct())
+        {
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await newHandle.WaitForOutcomeAsync(tile)).Kind);
+        }
+        using var newFrame = session.TryAcquireFrame();
+        Assert.NotNull(newFrame);
+        Assert.InRange(session.MonitorCaptureRetentionCountForTesting, 0, 1);
+        Assert.True(await lifecycleEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        using var oldSurface = SkiaRenderSurface.CreateOwned(oldFrame.Viewport.Metrics);
+        oldFrame.Render(oldSurface);
+        using var newSurface = SkiaRenderSurface.CreateOwned(newFrame!.Viewport.Metrics);
+        newFrame.Render(newSurface);
+
+        var dispose = session.DisposeAsync().AsTask();
+        Assert.False(dispose.IsCompleted);
+        lifecycleGate.TrySetResult(true);
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        session.ShutdownContinuationBeforeGateForTesting = null;
+        Assert.Equal(0, session.RawShutdownTaskCountForTesting);
+        Assert.Empty(((IMapSessionDiagnosticsBridge)session).ShutdownTasks);
+        Assert.Equal(0, oldFrame.DisposeCountForTesting);
+
+        using var postDisposeSurface = SkiaRenderSurface.CreateOwned(oldFrame.Viewport.Metrics);
+        oldFrame.Render(postDisposeSurface);
+        Assert.All(oldRaw, static tile => Assert.False(tile.IsDisposed));
+
+        oldFrame.Dispose();
+        Assert.All(oldRaw, static tile => Assert.True(tile.IsDisposed));
+    }
+
+    [Fact]
+    public async Task P9_7a1_A6_StopClearsCurrentPresentationAndDisposeDrainsShutdowns()
+    {
+        var style = StyleCompiler.Compile(
+            "{\"version\":8,\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"land\",\"type\":\"fill\",\"source\":\"source\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#ff0000\"}}]}");
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.SetSource(new HeadlessRenderTests.DataSource());
+        session.SetStyle(style);
+        session.Start();
+        var handle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
+        foreach (var tile in session.TargetPlacementsForTesting.Select(static item => item.Tile).Distinct())
+        {
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(tile)).Kind);
+        }
+
+        using var frame = session.TryAcquireFrame();
+        Assert.NotNull(frame);
+        session.Stop();
+        Assert.Null(session.CurrentHandleForTesting);
+        Assert.Equal(0, session.MonitorCaptureRetentionCountForTesting);
+        Assert.Empty(session.PlacementsForTesting);
+        Assert.NotNull(frame);
+
+        frame.Dispose();
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, session.RawShutdownTaskCountForTesting);
+        Assert.Empty(((IMapSessionDiagnosticsBridge)session).ShutdownTasks);
+    }
+
     private static SessionState Snapshot(MapSession session)
     {
         static object? Field(MapSession value, string name) =>
@@ -1375,6 +1481,21 @@ public sealed class MapSessionTests
             Field(session, "_currentHandle"),
             Field(session, "_drawablePlacements"),
             ((IMapSessionDiagnosticsBridge)session).ShutdownTasks.Count);
+    }
+
+    private static IReadOnlyList<SkiaPreparedTile> FrameRawTiles(MapFrame frame)
+    {
+        var leases = (IEnumerable<PreparedTileLease<SkiaPreparedTile>>)typeof(MapFrame)
+            .GetField("_leases", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(frame)!;
+        var raw = new List<SkiaPreparedTile>();
+        foreach (var lease in leases)
+        {
+            using var pin = lease.AcquireDrawPin();
+            raw.Add(pin.Raw);
+        }
+
+        return raw;
     }
 
     private static void SetPrivate(MapSession session, string name, object value) =>

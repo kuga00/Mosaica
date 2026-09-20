@@ -9,6 +9,149 @@ namespace Mosaica.Rendering.Tests;
 public sealed class TileLoadCoordinatorDiagnosticTests
 {
     [Fact]
+    public async Task P9_7a1_A1_CurrentReadyBoundTracksCanonicalCoverageAcrossGenerations()
+    {
+        var source = new CoordinatorFakeSource();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(
+            source, new CoordinatorFakePreparer(), CoordinatorTestSupport.DecoderOptions());
+        var style = CoordinatorTestSupport.Style();
+        var a = new TileId(8, 2, 1);
+        var b = new TileId(8, 3, 1);
+        var c = new TileId(8, 4, 1);
+
+        async Task<TileWorkDiagnosticSnapshot> SubmitAndCapture(
+            IReadOnlyList<TileSnapshotItem> items,
+            int distinct)
+        {
+            var handle = coordinator.SubmitSnapshot(items, style);
+            foreach (var tile in items.Select(static item => item.Placement.Tile).Distinct())
+            {
+                Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(tile)).Kind);
+            }
+
+            var diagnostic = coordinator.CaptureWorkDiagnostics(handle);
+            Assert.NotNull(diagnostic);
+            Assert.Equal(distinct, diagnostic!.ReadyCurrentCount);
+            Assert.Equal(0, diagnostic.RetiredProtectedCount);
+            Assert.Equal(distinct, diagnostic.ReadyCount);
+            return diagnostic;
+        }
+
+        await SubmitAndCapture(
+            [
+                new TileSnapshotItem(new TilePlacement(a, -1), 1),
+                new TileSnapshotItem(new TilePlacement(a, 0), 2),
+            ],
+            distinct: 1);
+        await SubmitAndCapture([new TileSnapshotItem(new TilePlacement(b, 0), 0)], distinct: 1);
+        await SubmitAndCapture([new TileSnapshotItem(new TilePlacement(c, 0), 0)], distinct: 1);
+    }
+
+    [Fact]
+    public async Task P9_7a1_A2_DuplicateCanonicalInputNeverCreatesAdditionalResident()
+    {
+        var source = new CoordinatorFakeSource();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(
+            source, new CoordinatorFakePreparer(), CoordinatorTestSupport.DecoderOptions());
+        var style = CoordinatorTestSupport.Style();
+        var tile = new TileId(8, 5, 2);
+        var first = coordinator.SubmitSnapshot(
+            [
+                new TileSnapshotItem(new TilePlacement(tile, -2), 1),
+                new TileSnapshotItem(new TilePlacement(tile, 0), 2),
+                new TileSnapshotItem(new TilePlacement(tile, 3), 3),
+            ],
+            style);
+        Assert.Equal(TileLoadOutcomeKind.Ready, (await first.WaitForOutcomeAsync(tile)).Kind);
+        var second = coordinator.SubmitSnapshot(
+            [
+                new TileSnapshotItem(new TilePlacement(tile, 4), 4),
+                new TileSnapshotItem(new TilePlacement(tile, 0), 5),
+            ],
+            style);
+        Assert.Equal(TileLoadOutcomeKind.Ready, (await second.WaitForOutcomeAsync(tile)).Kind);
+        var diagnostic = coordinator.CaptureWorkDiagnostics(second);
+        Assert.NotNull(diagnostic);
+        Assert.Equal(1, diagnostic!.ReadyCurrentCount);
+        Assert.Equal(1, diagnostic.ReadyCount);
+        Assert.Equal(0, diagnostic.RetiredProtectedCount);
+        Assert.True(diagnostic.InputDuplicateCollapseCount >= 1);
+    }
+
+    [Fact]
+    public async Task P9_7a1_A3_LeaseAndPinEachProtectOneRetiredResidentUntilFinalOwnerRelease()
+    {
+        var source = new CoordinatorFakeSource();
+        var preparer = new CoordinatorFakePreparer();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(
+            source, preparer, CoordinatorTestSupport.DecoderOptions());
+        var firstStyle = CoordinatorTestSupport.Style();
+        var secondStyle = CoordinatorTestSupport.Style();
+        var thirdStyle = CoordinatorTestSupport.Style();
+        var tile = new TileId(8, 6, 2);
+
+        var first = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], firstStyle);
+        await CoordinatorTestSupport.AwaitReadyAsync(first, tile);
+        var firstLease = first.TryAcquire(tile).Lease!;
+        var firstPin = firstLease.AcquireDrawPin();
+        var second = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], secondStyle);
+        await CoordinatorTestSupport.AwaitReadyAsync(second, tile);
+        var protectedAfterSwitch = coordinator.CaptureWorkDiagnostics(second);
+        Assert.NotNull(protectedAfterSwitch);
+        Assert.Equal(1, protectedAfterSwitch!.RetiredProtectedCount);
+        Assert.Equal(2, protectedAfterSwitch.ReadyCount);
+
+        firstLease.Dispose();
+        var protectedByPin = coordinator.CaptureWorkDiagnostics(second);
+        Assert.NotNull(protectedByPin);
+        Assert.Equal(1, protectedByPin!.RetiredProtectedCount);
+        firstPin.Dispose();
+        var released = coordinator.CaptureWorkDiagnostics(second);
+        Assert.NotNull(released);
+        Assert.Equal(0, released!.RetiredProtectedCount);
+        Assert.Equal(1, released.ReadyCount);
+
+        var secondLease = second.TryAcquire(tile).Lease!;
+        var secondPin = secondLease.AcquireDrawPin();
+        var third = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], thirdStyle);
+        await CoordinatorTestSupport.AwaitReadyAsync(third, tile);
+        secondPin.Dispose();
+        var protectedByLease = coordinator.CaptureWorkDiagnostics(third);
+        Assert.NotNull(protectedByLease);
+        Assert.Equal(1, protectedByLease!.RetiredProtectedCount);
+        secondLease.Dispose();
+        var releasedByLease = coordinator.CaptureWorkDiagnostics(third);
+        Assert.NotNull(releasedByLease);
+        Assert.Equal(0, releasedByLease!.RetiredProtectedCount);
+        Assert.Equal(1, releasedByLease.ReadyCount);
+    }
+
+    [Theory]
+    [InlineData(TileLoadOutcomeKind.TransientFailure)]
+    [InlineData(TileLoadOutcomeKind.NoData)]
+    public async Task P9_7a1_A4_TerminalOutcomeNeverBecomesReadyResident(TileLoadOutcomeKind expected)
+    {
+        var tile = new TileId(8, 7, expected == TileLoadOutcomeKind.NoData ? 0 : 1);
+        var source = new CoordinatorFakeSource
+        {
+            FetchHandler = (requested, _) => new ValueTask<MvtFetchResult>(
+                expected == TileLoadOutcomeKind.NoData
+                    ? MvtFetchResult.FromNoData(requested, NoDataReason.NotFound)
+                    : MvtFetchResult.FromTransientFailure(requested, new FailureInfo("transient"))),
+        };
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(
+            source, new CoordinatorFakePreparer(), CoordinatorTestSupport.DecoderOptions());
+        var handle = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], CoordinatorTestSupport.Style());
+        Assert.Equal(expected, (await handle.WaitForOutcomeAsync(tile)).Kind);
+        var diagnostic = coordinator.CaptureWorkDiagnostics(handle);
+        Assert.NotNull(diagnostic);
+        Assert.Equal(0, diagnostic!.ReadyCount);
+        Assert.Equal(0, diagnostic.ReadyCurrentCount);
+        Assert.Equal(0, diagnostic.SourceWorkCount);
+        Assert.Equal(0, diagnostic.PrepareWorkCount);
+    }
+
+    [Fact]
     public async Task A1_InputDuplicateCollapseIsDistinctFromWorkJoins()
     {
         var source = new CoordinatorFakeSource();
@@ -613,7 +756,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
     }
 
     [Fact]
-    public async Task A5_LifetimeCancellationClearsSourceAndPrepareOwners()
+    public async Task P9_7a1_A8_CoordinatorDisposeClearsAllOwners()
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var source = new CoordinatorFakeSource
@@ -645,7 +788,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
     }
 
     [Fact]
-    public async Task A6_DiagnosticCaptureDoesNotChangeOutcomeOrWorkLifecycle()
+    public async Task P9_7a1_A8_DiagnosticCaptureDoesNotChangeOutcomeOrWorkLifecycle()
     {
         static async Task<DiagnosticRunResult>
             RunAsync(bool observe, CompiledStyle style)
@@ -728,6 +871,74 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(1, withCapture.Decode);
         Assert.Equal(1, withCapture.Prepare);
         Assert.Equal(1, withCapture.Disposed);
+    }
+
+    [Fact]
+    public async Task P9_7a1_A8_CancelTerminalClearsAllOwners()
+    {
+        var source = new CoordinatorFakeSource
+        {
+            FetchHandler = (_, _) => throw new OperationCanceledException("synthetic cancellation"),
+        };
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(
+            source, new CoordinatorFakePreparer(), CoordinatorTestSupport.DecoderOptions());
+        var tile = new TileId(7, 1, 0);
+        var handle = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], CoordinatorTestSupport.Style());
+
+        var outcome = await handle.WaitForOutcomeAsync(tile);
+        Assert.Equal(TileLoadOutcomeKind.TransientFailure, outcome.Kind);
+        var diagnostic = coordinator.CaptureWorkDiagnostics(handle);
+        Assert.NotNull(diagnostic);
+        Assert.Equal(0, diagnostic!.SourceWorkCount);
+        Assert.Equal(0, diagnostic.PrepareWorkCount);
+        Assert.Equal(0, diagnostic.ReadyCount);
+        Assert.Equal(0, diagnostic.ReadyCurrentCount);
+    }
+
+    [Fact]
+    public async Task P9_7a1_A8_FaultTerminalClearsAllOwners()
+    {
+        var source = new CoordinatorFakeSource();
+        var preparer = new CoordinatorFakePreparer
+        {
+            PrepareHandler = (sourceId, tile, _, style, revision) =>
+                new CoordinatorFakePreparedTile(new PreparedTileKey(
+                    "wrong", tile, revision, style.Revision, RenderBackendKind.Skia)),
+        };
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(
+            source, preparer, CoordinatorTestSupport.DecoderOptions());
+        var tile = new TileId(7, 2, 0);
+        var handle = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], CoordinatorTestSupport.Style());
+
+        var outcome = await handle.WaitForOutcomeAsync(tile);
+        Assert.Equal(TileLoadOutcomeKind.Faulted, outcome.Kind);
+        Assert.NotNull(outcome.Exception);
+        var diagnostic = coordinator.CaptureWorkDiagnostics(handle);
+        Assert.NotNull(diagnostic);
+        Assert.Equal(0, diagnostic!.SourceWorkCount);
+        Assert.Equal(0, diagnostic.PrepareWorkCount);
+        Assert.Equal(0, diagnostic.ReadyCount);
+        Assert.Equal(0, diagnostic.ReadyCurrentCount);
+    }
+
+    [Fact]
+    public async Task P9_7a1_A8_SupersededTerminalClearsAllOwners()
+    {
+        var source = new CoordinatorFakeSource();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(
+            source, new CoordinatorFakePreparer(), CoordinatorTestSupport.DecoderOptions());
+        var style = CoordinatorTestSupport.Style();
+        var tile = new TileId(7, 3, 0);
+        var first = coordinator.SubmitSnapshot([new TileSnapshotItem(tile)], style);
+        var second = coordinator.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
+
+        Assert.Equal(TileLoadOutcomeKind.Superseded, (await first.WaitForOutcomeAsync(tile)).Kind);
+        var diagnostic = coordinator.CaptureWorkDiagnostics(second);
+        Assert.NotNull(diagnostic);
+        Assert.Equal(0, diagnostic!.SourceWorkCount);
+        Assert.Equal(0, diagnostic.PrepareWorkCount);
+        Assert.Equal(0, diagnostic.ReadyCount);
+        Assert.Equal(0, diagnostic.ReadyCurrentCount);
     }
 
     private readonly record struct DiagnosticRunResult(

@@ -4,6 +4,7 @@ using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Style;
 using Mosaica.Rendering.Skia;
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 
@@ -3679,6 +3680,332 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Theory]
+    [InlineData("SetContent")]
+    [InlineData("SetViewport")]
+    [InlineData("Stop")]
+    public async Task P9_7a1_A7_RetirementAdmissionPrecedesConcurrentDispose(string operation)
+    {
+        var (style, binding) = SingleStyle();
+        var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(style, binding,
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new RenamedSource("a"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        using var frame = await AcquireAsync(session, static candidate => candidate.IsComplete);
+        var oldRaw = FrameRawTiles(frame);
+        Assert.NotEmpty(oldRaw);
+        Assert.All(oldRaw, static tile => Assert.False(tile.IsDisposed));
+
+        var admissionEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admissionReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lifecycleStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lifecycleReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registeredCount = 0;
+        var beforeCount = 0;
+        session.BeforeRetirementAdmissionForTesting = () =>
+        {
+            if (Interlocked.Increment(ref beforeCount) != 1) return;
+            admissionEntered.TrySetResult();
+            admissionReleased.Task.GetAwaiter().GetResult();
+        };
+        session.AfterRetirementAdmissionForTesting = () =>
+        {
+            registeredCount = session.RetirementTaskCountForTesting;
+            registered.TrySetResult();
+        };
+        session.RetirementCleanupStartedForTesting = () =>
+        {
+            lifecycleStarted.TrySetResult();
+            lifecycleReleased.Task.GetAwaiter().GetResult();
+        };
+
+        var lifecycle = Task.Run(async () =>
+        {
+            switch (operation)
+            {
+                case "SetContent":
+                    session.SetContent(style, binding,
+                        [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new RenamedSource("a"))]);
+                    break;
+                case "SetViewport": session.SetViewport(ViewportAtZoom(1)); break;
+                case "Stop": session.Stop(); break;
+                default: throw new InvalidOperationException(operation);
+            }
+        });
+        await admissionEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var disposeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispose = Task.Run(async () =>
+        {
+            disposeStarted.TrySetResult();
+            await session.DisposeAsync();
+        });
+        await disposeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(dispose.IsCompleted);
+        Assert.False(registered.Task.IsCompleted);
+
+        admissionReleased.TrySetResult();
+        await registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(registeredCount > 0);
+        await lifecycleStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(dispose.IsCompleted);
+        using (var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics))
+        {
+            frame.Render(surface);
+        }
+        lifecycleReleased.TrySetResult();
+        await lifecycle.WaitAsync(TimeSpan.FromSeconds(5));
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        using (var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics))
+        {
+            frame.Render(surface);
+        }
+        Assert.All(oldRaw, static tile => Assert.False(tile.IsDisposed));
+        frame.Dispose();
+        Assert.All(oldRaw, static tile => Assert.True(tile.IsDisposed));
+        Assert.Equal(0, session.RetirementTaskCountForTesting);
+    }
+
+    [Theory]
+    [InlineData("Start")]
+    [InlineData("SetViewport")]
+    [InlineData("SetContent")]
+    public async Task P9_7a1_A7_PartialSubmissionFailureRollsBackAfterGate(string operation)
+    {
+        var (style, binding) = Style();
+        var initialBindings = new[]
+        {
+            new MultiSourceBranchBinding(
+                new CompositeSourceIdentity(Guid.NewGuid(), "a"),
+                new RenamedSource("a")),
+            new MultiSourceBranchBinding(
+                new CompositeSourceIdentity(Guid.NewGuid(), "b"),
+                new RenamedSource("b")),
+        };
+        var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(style, binding, initialBindings);
+        if (operation != "Start")
+        {
+            session.Start();
+            await WaitForAllBranchOutcomesAsync(session);
+        }
+
+        var gate = typeof(MultiSourceMapSession).GetField(
+            "_gate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(session)!;
+        var cleanupStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanupCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanupEvents = new ConcurrentQueue<string>();
+        var cleanupStartCount = 0;
+        var completionWasTerminalAtNotification = false;
+        var cleanupException = new InvalidOperationException("rollback cleanup fault");
+        var submissionException = new InvalidOperationException("partial submission failure");
+        session.RetirementCleanupStartedForTesting = () =>
+        {
+            if (Interlocked.Increment(ref cleanupStartCount) != 1) return;
+            _ = session.BranchCount;
+            cleanupStarted.TrySetResult(Monitor.IsEntered(gate));
+            throw cleanupException;
+        };
+        session.RetirementCleanupObserverForTesting = phase =>
+        {
+            cleanupEvents.Enqueue(phase);
+            if (phase == "completed")
+            {
+                completionWasTerminalAtNotification =
+                    session.RetirementCompletionForTesting?.IsCompleted == true;
+                cleanupCompleted.TrySetResult();
+            }
+        };
+        session.SubmissionFailureForTesting = () => submissionException;
+
+        Exception? caught = null;
+        try
+        {
+            switch (operation)
+            {
+                case "Start":
+                    session.Start();
+                    break;
+                case "SetViewport":
+                    session.SetViewport(ViewportAtZoom(1));
+                    break;
+                case "SetContent":
+                    session.SetContent(
+                    style,
+                    binding,
+                    [
+                        new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new RenamedSource("a")),
+                        new(new CompositeSourceIdentity(Guid.NewGuid(), "b"), new RenamedSource("b")),
+                    ]);
+                    break;
+                default:
+                    throw new InvalidOperationException(operation);
+            }
+        }
+        catch (Exception exception)
+        {
+            caught = exception;
+        }
+
+        Assert.NotNull(caught);
+        Assert.Same(submissionException, caught);
+        Assert.Contains("CreateSubmission", caught!.StackTrace, StringComparison.Ordinal);
+        Assert.False(await cleanupStarted.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        await cleanupCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, cleanupStartCount);
+        Assert.Equal(2, cleanupEvents.Count(static phase => phase == "branch-attempt"));
+        Assert.Equal(2, cleanupEvents.Count(static phase => phase == "branch-completed"));
+        Assert.Equal(1, cleanupEvents.Count(static phase => phase == "runtime-attempt"));
+        Assert.Equal(1, cleanupEvents.Count(static phase => phase == "runtime-completed"));
+        Assert.Equal(1, cleanupEvents.Count(static phase => phase == "started"));
+        Assert.Equal(1, cleanupEvents.Count(static phase => phase == "completed"));
+        Assert.True(completionWasTerminalAtNotification);
+        await session.RetirementTrackingCompletionForTesting!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, session.RetirementTaskCountForTesting);
+
+        session.RetirementCleanupStartedForTesting = null;
+        session.RetirementCleanupObserverForTesting = null;
+        var dispose = session.DisposeAsync().AsTask();
+        var disposeException = await Assert.ThrowsAsync<InvalidOperationException>(() => dispose);
+        Assert.Same(cleanupException, disposeException);
+        Assert.Equal(0, session.RetirementTaskCountForTesting);
+    }
+
+    [Theory]
+    [InlineData("branch-attempt")]
+    [InlineData("runtime-attempt")]
+    public async Task P9_7a1_A7_RetirementFaultContinuesAndPropagates(string faultPhase)
+    {
+        var (style, binding) = Style();
+        var initialBindings = new[]
+        {
+            new MultiSourceBranchBinding(
+                new CompositeSourceIdentity(Guid.NewGuid(), "a"),
+                new RenamedSource("a")),
+            new MultiSourceBranchBinding(
+                new CompositeSourceIdentity(Guid.NewGuid(), "b"),
+                new RenamedSource("b")),
+        };
+        var replacementBindings = new[]
+        {
+            new MultiSourceBranchBinding(
+                new CompositeSourceIdentity(Guid.NewGuid(), "a"),
+                new RenamedSource("a")),
+            new MultiSourceBranchBinding(
+                new CompositeSourceIdentity(Guid.NewGuid(), "b"),
+                new RenamedSource("b")),
+        };
+        var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        try
+        {
+            session.SetContent(style, binding, initialBindings);
+            session.Start();
+            await WaitForAllBranchOutcomesAsync(session);
+
+            var cleanupCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cleanupEvents = new ConcurrentQueue<string>();
+            var completionWasTerminalAtNotification = false;
+            var fault = new InvalidOperationException($"retirement {faultPhase} fault");
+            var faultIssued = 0;
+            session.RetirementCleanupFailureForTesting = phase =>
+                phase == faultPhase && Interlocked.Exchange(ref faultIssued, 1) == 0
+                    ? fault
+                    : null;
+            session.RetirementCleanupObserverForTesting = phase =>
+            {
+                cleanupEvents.Enqueue(phase);
+                if (phase == "completed")
+                {
+                    completionWasTerminalAtNotification =
+                        session.RetirementCompletionForTesting?.IsCompleted == true;
+                    cleanupCompleted.TrySetResult();
+                }
+            };
+
+            session.SetContent(style, binding, replacementBindings);
+            await cleanupCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await session.RetirementTrackingCompletionForTesting!.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var completion = session.RetirementCompletionForTesting;
+            Assert.NotNull(completion);
+            var completionException = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => completion!);
+            Assert.Same(fault, completionException);
+            Assert.True(completionWasTerminalAtNotification);
+            Assert.Equal(1, cleanupEvents.Count(static phase => phase == "started"));
+            Assert.Equal(2, cleanupEvents.Count(static phase => phase == "branch-attempt"));
+            Assert.Equal(faultPhase == "branch-attempt" ? 1 : 2,
+                cleanupEvents.Count(static phase => phase == "branch-completed"));
+            Assert.Equal(1, cleanupEvents.Count(static phase => phase == "runtime-attempt"));
+            Assert.Equal(faultPhase == "runtime-attempt" ? 0 : 1,
+                cleanupEvents.Count(static phase => phase == "runtime-completed"));
+            Assert.Equal(1, cleanupEvents.Count(static phase => phase == "completed"));
+            Assert.Equal(0, session.RetirementTaskCountForTesting);
+
+            session.RetirementCleanupFailureForTesting = null;
+            session.RetirementCleanupObserverForTesting = null;
+            var disposeException = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => session.DisposeAsync().AsTask());
+            Assert.Same(fault, disposeException);
+            Assert.Equal(0, session.RetirementTaskCountForTesting);
+        }
+        finally
+        {
+            try { await session.DisposeAsync(); }
+            catch (Exception) { }
+        }
+    }
+
+    [Fact]
+    public async Task P9_7a1_A7_MultiSourceRetiresOnlyRemovedBranchesAfterFrameRelease()
+    {
+        var (style, binding) = Style();
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        var a = new CompositeSourceIdentity(Guid.NewGuid(), "a");
+        var b = new CompositeSourceIdentity(Guid.NewGuid(), "b");
+        session.SetContent(style, binding,
+            [new(a, new MixedGeometrySource("a")), new(b, new MixedGeometrySource("b"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        Assert.Equal(2, session.BranchCount);
+        var removedBranch = session.BranchesForTesting.Single(branch =>
+            branch.Binding.Identity.SourceId == "a");
+        using var frame = await AcquireAsync(session, static candidate => candidate.IsComplete);
+        Assert.True(frame.LeaseCountForTesting > 0);
+
+        const string oneSourceJson = """
+            {"version":8,"sources":{"b":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"b1","type":"fill","source":"b","source-layer":"land","paint":{"fill-color":"#00ff00"}}]}
+            """;
+        var oneSourceContext = StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(oneSourceJson), new StyleBaseLocation("p9-7a1"));
+        session.SetContent(
+            oneSourceContext.Style,
+            new StyleRuntimeBinding(oneSourceContext, new NoopResolver()),
+            [new(b, new MixedGeometrySource("b"))]);
+        Assert.Equal(1, session.BranchCount);
+        var currentBranch = session.BranchesForTesting.Single();
+        Assert.Equal("b", currentBranch.Binding.Identity.SourceId);
+        await WaitForAllBranchOutcomesAsync(session);
+        using var current = await AcquireAsync(session, static candidate => candidate.IsComplete);
+        Assert.True(current.LeaseCountForTesting > 0);
+        var disposedField = typeof(SourceTileBranch).GetField(
+            "_disposed",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(disposedField);
+        Assert.Equal(0, (int)disposedField!.GetValue(currentBranch)!);
+
+        frame.Dispose();
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, (int)disposedField.GetValue(removedBranch)!);
+        Assert.Equal(1, (int)disposedField.GetValue(currentBranch)!);
+        Assert.Equal(0, session.BranchCount);
+        Assert.Equal(0, session.RetirementTaskCountForTesting);
+    }
+
     private static async Task<GlobalPointSnapshot> CaptureGlobalPointSnapshotAsync(
         bool reverseBindings,
         bool swapBindingIds = false)
@@ -5666,6 +5993,21 @@ public sealed class MultiSourceMapSessionTests
             }
             previous?.Dispose();
         }
+    }
+
+    private static IReadOnlyList<SkiaPreparedTile> FrameRawTiles(MultiSourceMapFrame frame)
+    {
+        var leases = (IEnumerable<PreparedTileLease<SkiaPreparedTile>>)typeof(MultiSourceMapFrame)
+            .GetField("_leases", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(frame)!;
+        var raw = new List<SkiaPreparedTile>();
+        foreach (var lease in leases)
+        {
+            using var pin = lease.AcquireDrawPin();
+            raw.Add(pin.Raw);
+        }
+
+        return raw;
     }
 
     private static async Task<MultiSourceMapFrame> AcquireAsync(

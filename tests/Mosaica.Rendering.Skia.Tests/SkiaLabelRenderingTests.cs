@@ -465,7 +465,7 @@ public sealed class SkiaLabelRenderingTests
     }
 
     [Fact]
-    public void A3_MultiPageAndSingleEdgeBoundaryAreValidatedBeforeDraw()
+    public void A4_P9_7b2_GlyphPixelAndSingleEdgeBoundsAreValidatedBeforeAllocation()
     {
         var accepted = AtlasWork(new byte[2046], 2046, 1);
         using (var atlas = SkiaGlyphAtlasLease.Build([accepted]))
@@ -488,7 +488,7 @@ public sealed class SkiaLabelRenderingTests
     }
 
     [Fact]
-    public void A3_PackedPixelLimitRejectsBeforeNativePageAllocation()
+    public void A4_P9_7b2_PackedPixelLimitRejectsBeforeNativePageAllocation()
     {
         var works = Enumerable.Range(0, 5)
             .Select(index =>
@@ -513,7 +513,7 @@ public sealed class SkiaLabelRenderingTests
     }
 
     [Fact]
-    public void A3_PageCountBoundaryAndFragmentedRowsUseBoundedPacking()
+    public void A4_P9_7b2_PageCountBoundaryAndFragmentedRowsUseBoundedPacking()
     {
         Assert.True(SkiaGlyphAtlasLease.IsPageCountAllowedForTesting(64));
         Assert.False(SkiaGlyphAtlasLease.IsPageCountAllowedForTesting(65));
@@ -532,7 +532,7 @@ public sealed class SkiaLabelRenderingTests
     }
 
     [Fact]
-    public void A3_ActualSixtyFourPageBoundaryIsAcceptedAndSixtyFiveIsRejected()
+    public void A4_P9_7b2_ActualSixtyFourPageBoundaryIsAcceptedAndSixtyFiveIsRejected()
     {
         var works = new List<SkiaLabelGlyphWork>();
         for (var index = 0; index < 32; index++)
@@ -559,7 +559,7 @@ public sealed class SkiaLabelRenderingTests
     }
 
     [Fact]
-    public void A3_FragmentedPackedAreaRejectsBeforeNativeAllocationEvenWhenBytesAreSmall()
+    public void A4_P9_7b2_FragmentedPackedAreaRejectsBeforeNativeAllocationEvenWhenBytesAreSmall()
     {
         var works = new List<SkiaLabelGlyphWork>();
         for (var index = 0; index < 5; index++)
@@ -586,6 +586,383 @@ public sealed class SkiaLabelRenderingTests
         {
             SkiaTileRenderer.GlyphAtlasSnapshotForTesting = previous;
         }
+    }
+
+    [Fact]
+    public void A5_P9_7b2_SpriteDistinctPixelLimitAcceptsExactAndRejectsPlusOne()
+    {
+        Assert.Equal(6_291_456L, SkiaSpriteImageLease.MaxPixels);
+        var first = SpriteSlice("first", 1, 1);
+        var second = SpriteSlice("second", 1, 1);
+
+        using (var exact = SkiaSpriteImageLease.BuildForTesting(
+                   [IconCommand(first), IconCommand(second)],
+                   maxPixels: 2))
+        {
+            Assert.Equal(2, exact.EntryCount);
+            Assert.True(exact.TryGetEntry(first, out _));
+            Assert.True(exact.TryGetEntry(second, out _));
+        }
+
+        var rejected = Assert.Throws<InvalidOperationException>(() =>
+            SkiaSpriteImageLease.BuildForTesting(
+                [IconCommand(first), IconCommand(second)],
+                maxPixels: 1));
+        Assert.Contains("pixel limit", rejected.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A5_P9_7b2_SpriteDuplicateSliceChargesOnceByReference()
+    {
+        var slice = SpriteSlice("duplicate", 1, 1);
+        using var lease = SkiaSpriteImageLease.BuildForTesting(
+            [IconCommand(slice), IconCommand(slice)],
+            maxPixels: 1);
+
+        Assert.Equal(1, lease.EntryCount);
+        Assert.True(lease.TryGetEntry(slice, out var entry));
+        Assert.Same(slice, entry.Slice);
+    }
+
+    [Fact]
+    public void A5_P9_7b2_SpriteOverLimitFailsBeforeNativeBitmapAllocation()
+    {
+        var first = SpriteSlice("first", 1, 1);
+        var second = SpriteSlice("second", 1, 1);
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        SkiaTileRenderer.LabelResourceFaultForTesting = static kind =>
+            kind == SkiaLabelResourceKind.SpriteBitmap
+                ? new InvalidOperationException("bitmap allocation reached")
+                : null;
+        try
+        {
+            var failure = Assert.Throws<InvalidOperationException>(() =>
+                SkiaSpriteImageLease.BuildForTesting(
+                    [IconCommand(first), IconCommand(second)],
+                    maxPixels: 1));
+            Assert.Contains("pixel limit", failure.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+        }
+    }
+
+    [Fact]
+    public void A5_P9_7b2_SpriteBuildRollbackDisposesCreatedEntriesExactlyOnce()
+    {
+        var first = SpriteSlice("first", 1, 1);
+        var second = SpriteSlice("second", 1, 1);
+        var bitmapDisposed = 0;
+        var imageDisposed = 0;
+        var bitmapAttempts = 0;
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        var previousBitmapDisposed = SkiaTileRenderer.SpriteBitmapDisposedForTesting;
+        var previousImageDisposed = SkiaTileRenderer.SpriteImageDisposedForTesting;
+        SkiaTileRenderer.LabelResourceFaultForTesting = kind =>
+            kind == SkiaLabelResourceKind.SpriteBitmap
+                && Interlocked.Increment(ref bitmapAttempts) == 2
+                ? new InvalidOperationException("second bitmap allocation")
+                : null;
+        SkiaTileRenderer.SpriteBitmapDisposedForTesting = _ => Interlocked.Increment(ref bitmapDisposed);
+        SkiaTileRenderer.SpriteImageDisposedForTesting = _ => Interlocked.Increment(ref imageDisposed);
+        try
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                SkiaSpriteImageLease.BuildForTesting(
+                    [IconCommand(first), IconCommand(second)],
+                    maxPixels: 2));
+            Assert.Equal(1, bitmapDisposed);
+            Assert.Equal(1, imageDisposed);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+            SkiaTileRenderer.SpriteBitmapDisposedForTesting = previousBitmapDisposed;
+            SkiaTileRenderer.SpriteImageDisposedForTesting = previousImageDisposed;
+        }
+    }
+
+    [Fact]
+    public void A5_P9_7b2_SpriteBuildRollbackDisposesEntriesInReverseCreationOrder()
+    {
+        var first = SpriteSlice("first", 1, 1);
+        var second = SpriteSlice("second", 2, 1);
+        var third = SpriteSlice("third", 3, 1);
+        var copies = new List<SkiaSpriteCopySnapshot>();
+        var imageOrder = new List<string>();
+        var bitmapOrder = new List<string>();
+        var bitmapAttempts = 0;
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        var previousCopy = SkiaTileRenderer.SpriteCopyForTesting;
+        var previousBitmapDisposed = SkiaTileRenderer.SpriteBitmapDisposedForTesting;
+        var previousImageDisposed = SkiaTileRenderer.SpriteImageDisposedForTesting;
+        SkiaTileRenderer.LabelResourceFaultForTesting = kind =>
+            kind == SkiaLabelResourceKind.SpriteBitmap
+                && Interlocked.Increment(ref bitmapAttempts) == 3
+                ? new InvalidOperationException("third bitmap allocation")
+                : null;
+        SkiaTileRenderer.SpriteCopyForTesting = copies.Add;
+        SkiaTileRenderer.SpriteBitmapDisposedForTesting = bitmap =>
+            bitmapOrder.Add(bitmap.Width switch
+            {
+                1 => "first",
+                2 => "second",
+                _ => "unexpected",
+            });
+        SkiaTileRenderer.SpriteImageDisposedForTesting = image =>
+            imageOrder.Add(image.Width switch
+            {
+                1 => "first",
+                2 => "second",
+                _ => "unexpected",
+            });
+        try
+        {
+            var failure = Assert.Throws<InvalidOperationException>(() =>
+                SkiaSpriteImageLease.BuildForTesting(
+                    [IconCommand(first), IconCommand(second), IconCommand(third)],
+                    maxPixels: 6));
+
+            Assert.Equal("third bitmap allocation", failure.Message);
+            Assert.Equal(new[] { "first", "second" }, copies.Select(static copy => copy.Name));
+            Assert.Equal(new[] { "second", "first" }, imageOrder);
+            Assert.Equal(new[] { "second", "first" }, bitmapOrder);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+            SkiaTileRenderer.SpriteCopyForTesting = previousCopy;
+            SkiaTileRenderer.SpriteBitmapDisposedForTesting = previousBitmapDisposed;
+            SkiaTileRenderer.SpriteImageDisposedForTesting = previousImageDisposed;
+        }
+    }
+
+    [Fact]
+    public void A6_P9_7b2_TextIconAndCombinedDrawReleaseFrameLocalSpriteLease()
+    {
+        var disposedBitmaps = 0;
+        var disposedImages = 0;
+        var previousBitmapDisposed = SkiaTileRenderer.SpriteBitmapDisposedForTesting;
+        var previousImageDisposed = SkiaTileRenderer.SpriteImageDisposedForTesting;
+        SkiaTileRenderer.SpriteBitmapDisposedForTesting = _ => Interlocked.Increment(ref disposedBitmaps);
+        SkiaTileRenderer.SpriteImageDisposedForTesting = _ => Interlocked.Increment(ref disposedImages);
+        try
+        {
+            var adapter = new TestCanvasAdapter();
+            using var surface = SkiaRenderSurface.ForTesting(
+                adapter,
+                new SizeD(48, 48),
+                new PhysicalPoint(0, 0));
+            var renderer = new SkiaTileRenderer();
+            var slice = SpriteSlice("marker", 1, 1);
+            using (var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(48, 48))))
+            using (var plan = Plan(Placement([], icon: IconCommand(slice))))
+            {
+                renderer.DrawLabels(frame, plan);
+            }
+
+            using (var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(48, 48))))
+            using (var plan = Plan(Placement([Glyph(bitmap: [255])], icon: IconCommand(slice))))
+            {
+                renderer.DrawLabels(frame, plan);
+            }
+
+            using (var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(48, 48))))
+            using (var plan = Plan(Placement([Glyph(bitmap: [255])])))
+            {
+                renderer.DrawLabels(frame, plan);
+            }
+
+            Assert.Equal(2, disposedBitmaps);
+            Assert.Equal(2, disposedImages);
+            Assert.Equal(4, adapter.Operations.Count(static operation => operation == "draw-image"));
+        }
+        finally
+        {
+            SkiaTileRenderer.SpriteBitmapDisposedForTesting = previousBitmapDisposed;
+            SkiaTileRenderer.SpriteImageDisposedForTesting = previousImageDisposed;
+        }
+    }
+
+    [Fact]
+    public void A6_P9_7b2_SpriteDrawFaultPreservesPrimaryAndReleasesLeaseExactlyOnce()
+    {
+        var disposedBitmaps = 0;
+        var disposedImages = 0;
+        var drawFailure = new InvalidOperationException("sprite draw primary");
+        var previousFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        var previousBitmapDisposed = SkiaTileRenderer.SpriteBitmapDisposedForTesting;
+        var previousImageDisposed = SkiaTileRenderer.SpriteImageDisposedForTesting;
+        SkiaTileRenderer.LabelResourceFaultForTesting = kind =>
+            kind == SkiaLabelResourceKind.SpriteImageDraw ? drawFailure : null;
+        SkiaTileRenderer.SpriteBitmapDisposedForTesting = _ => Interlocked.Increment(ref disposedBitmaps);
+        SkiaTileRenderer.SpriteImageDisposedForTesting = _ => Interlocked.Increment(ref disposedImages);
+        try
+        {
+            var adapter = new TestCanvasAdapter();
+            using var surface = SkiaRenderSurface.ForTesting(
+                adapter,
+                new SizeD(48, 48),
+                new PhysicalPoint(0, 0));
+            var renderer = new SkiaTileRenderer();
+            var slice = SpriteSlice("marker", 1, 1);
+            using var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(48, 48)));
+            using var plan = Plan(Placement([], icon: IconCommand(slice)));
+
+            var thrown = Assert.Throws<InvalidOperationException>(() => renderer.DrawLabels(frame, plan));
+            Assert.Same(drawFailure, thrown);
+            Assert.Equal(1, disposedBitmaps);
+            Assert.Equal(1, disposedImages);
+        }
+        finally
+        {
+            SkiaTileRenderer.LabelResourceFaultForTesting = previousFault;
+            SkiaTileRenderer.SpriteBitmapDisposedForTesting = previousBitmapDisposed;
+            SkiaTileRenderer.SpriteImageDisposedForTesting = previousImageDisposed;
+        }
+    }
+
+    [Fact]
+    public void A6_P9_7b2_SpriteDisposeObserverFaultStillDisposesImageAndBitmap()
+    {
+        var imageObserverCalls = 0;
+        var bitmapObserverCalls = 0;
+        var observerFailure = new InvalidOperationException("sprite image dispose observer");
+        var previousBitmapDisposed = SkiaTileRenderer.SpriteBitmapDisposedForTesting;
+        var previousImageDisposed = SkiaTileRenderer.SpriteImageDisposedForTesting;
+        SkiaTileRenderer.SpriteImageDisposedForTesting = _ =>
+        {
+            Interlocked.Increment(ref imageObserverCalls);
+            throw observerFailure;
+        };
+        SkiaTileRenderer.SpriteBitmapDisposedForTesting = _ => Interlocked.Increment(ref bitmapObserverCalls);
+        try
+        {
+            var adapter = new TestCanvasAdapter();
+            using var surface = SkiaRenderSurface.ForTesting(
+                adapter,
+                new SizeD(48, 48),
+                new PhysicalPoint(0, 0));
+            var renderer = new SkiaTileRenderer();
+            var slice = SpriteSlice("marker", 1, 1);
+            using var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(48, 48)));
+            using var plan = Plan(Placement([], icon: IconCommand(slice)));
+
+            renderer.DrawLabels(frame, plan);
+            Assert.Equal(1, imageObserverCalls);
+            Assert.Equal(1, bitmapObserverCalls);
+        }
+        finally
+        {
+            SkiaTileRenderer.SpriteBitmapDisposedForTesting = previousBitmapDisposed;
+            SkiaTileRenderer.SpriteImageDisposedForTesting = previousImageDisposed;
+        }
+    }
+
+    [Fact]
+    public async Task A5_P9_7b2_FrameRatioMismatchIsRejectedBeforeSkiaLease()
+    {
+        const string styleJson = """
+            {"version":8,"glyphs":"glyphs","sprite":"opaque-sprite","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[{"id":"label","type":"symbol","source":"src","source-layer":"roads","layout":{"text-field":"","text-font":["A"],"icon-image":"marker","icon-size":1}}]}
+            """;
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(styleJson),
+            new StyleBaseLocation("ratio-test"));
+        var resolver = new FixtureGlyphResolver(Array.Empty<byte>());
+        var mismatchedSlice = SpriteSlice("marker", 2, 2, SpritePixelRatio.TwoX);
+        await using var runtime = new SymbolPreparationRuntime(
+            context,
+            resolver,
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            testHooks: new SymbolPreparationRuntimeTestHooks
+            {
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                TryGetGlyph = (_, _) => null,
+                EnsureAtlasRequested = ratio => SpriteEnsureResult.Accepted(
+                    new SpriteAtlasIdentity(resolver, context.Base, context.Style.Sprite!, ratio)),
+                TryGetSprite = (_, name) => string.Equals(name, "marker", StringComparison.Ordinal)
+                    ? mismatchedSlice
+                    : null,
+            });
+
+        using var prepared = runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            new DecodedVectorTile([
+                new DecodedLayer(
+                    "roads",
+                    2,
+                    4096,
+                    [new DecodedFeature(
+                        null,
+                        new MvtPointGeometry([new TileLocalPoint(2048, 2048)]),
+                        new Dictionary<string, MvtValue>())]),
+            ]),
+            new TileContentRevision(1));
+
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            new ViewportSnapshot(
+                new CameraState(new WorldXY(0, 0), 10, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(128, 128), 1)));
+
+        Assert.Empty(result.IconCandidates);
+    }
+
+    [Fact]
+    public async Task A5_P9_7b2_LineFrameRatioMismatchIsRejectedBeforeSkiaLease()
+    {
+        const string styleJson = """
+            {"version":8,"glyphs":"glyphs","sprite":"opaque-sprite","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[{"id":"label","type":"symbol","source":"src","source-layer":"roads","layout":{"symbol-placement":"line","symbol-spacing":100,"text-field":"","text-font":["A"],"icon-image":"marker","icon-size":1}}]}
+            """;
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes(styleJson),
+            new StyleBaseLocation("ratio-line-test"));
+        var resolver = new FixtureGlyphResolver(Array.Empty<byte>());
+        var mismatchedSlice = SpriteSlice("marker", 2, 2, SpritePixelRatio.TwoX);
+        await using var runtime = new SymbolPreparationRuntime(
+            context,
+            resolver,
+            GlyphBitmapLayout.Create(0, 0),
+            static () => { },
+            testHooks: new SymbolPreparationRuntimeTestHooks
+            {
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                TryGetGlyph = (_, _) => null,
+                EnsureAtlasRequested = ratio => SpriteEnsureResult.Accepted(
+                    new SpriteAtlasIdentity(resolver, context.Base, context.Style.Sprite!, ratio)),
+                TryGetSprite = (_, name) => string.Equals(name, "marker", StringComparison.Ordinal)
+                    ? mismatchedSlice
+                    : null,
+            });
+
+        using var prepared = runtime.PrepareTile(
+            "src",
+            new TileId(0, 0, 0),
+            new DecodedVectorTile([
+                new DecodedLayer(
+                    "roads",
+                    2,
+                    4096,
+                    [new DecodedFeature(
+                        null,
+                        new MvtLineGeometry([[
+                            new TileLocalPoint(0, 2048),
+                            new TileLocalPoint(4096, 2048),
+                        ]]),
+                        new Dictionary<string, MvtValue>())]),
+            ]),
+            new TileContentRevision(1));
+
+        var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            new ViewportSnapshot(
+                new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(128, 128), 1)));
+
+        Assert.Empty(result.IconCandidates);
     }
 
     [Fact]
@@ -1754,7 +2131,8 @@ public sealed class SkiaLabelRenderingTests
         double rotation = 0,
         StyleColor? fillColor = null,
         StyleColor? haloColor = null,
-        double opacity = 1) =>
+        double opacity = 1,
+        LabelIconDrawCommand? icon = null) =>
         new(
             "label",
             screenPosition ?? new ScreenPoint(0, 0),
@@ -1765,7 +2143,8 @@ public sealed class SkiaLabelRenderingTests
             opacity,
             haloWidth,
             haloBlur,
-            glyphs);
+            glyphs,
+            icon);
 
     private static LabelGlyphDrawCommand Glyph(
         byte[] bitmap,
@@ -1794,6 +2173,50 @@ public sealed class SkiaLabelRenderingTests
 
     private static LabelGlyphDrawCommand MetricsGlyph() =>
         Glyph(Array.Empty<byte>(), bitmapWidth: 0, bitmapHeight: 0);
+
+    private static LabelIconDrawCommand IconCommand(SpriteImageSlice slice, string groupId = "label")
+    {
+        var tile = new TileId(0, 0, 0);
+        var placement = new TilePlacement(tile, 0);
+        var identity = new PreparedLabelIdentity(
+            "src",
+            tile,
+            new TileContentRevision(1),
+            1,
+            groupId,
+            0,
+            "roads",
+            0,
+            0);
+        var layout = new PointIconLayout(
+            identity,
+            placement,
+            groupId,
+            slice.Name,
+            slice.RequestedRatio,
+            slice,
+            slice.PixelWidth,
+            slice.PixelHeight,
+            0,
+            1,
+            PointLabelOrderMode.Source,
+            null);
+        return new LabelIconDrawCommand(layout);
+    }
+
+    private static SpriteImageSlice SpriteSlice(
+        string name,
+        int width,
+        int height,
+        SpritePixelRatio ratio = SpritePixelRatio.OneX) =>
+        new(
+            name,
+            ratio,
+            ratio == SpritePixelRatio.OneX ? 1 : 2,
+            width,
+            height,
+            Enumerable.Repeat((byte)255, checked(width * height * 4)).ToArray(),
+            false);
 
     private static SkiaLabelGlyphWork AtlasWork(
         byte[] bytes,

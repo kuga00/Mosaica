@@ -9,8 +9,11 @@ namespace Mosaica.Rendering.Skia;
 /// <summary>Frame-local native ownership for raster sprite slices.</summary>
 internal sealed class SkiaSpriteImageLease : IDisposable
 {
+    internal const long MaxPixels = 6_291_456;
+
     private readonly Dictionary<SpriteImageSlice, Entry> _entries =
         new(ReferenceEqualityComparer.Instance);
+    private readonly List<Entry> _creationOrder = new();
     private int _disposed;
 
     private SkiaSpriteImageLease()
@@ -21,15 +24,55 @@ internal sealed class SkiaSpriteImageLease : IDisposable
 
     internal static SkiaSpriteImageLease Build(IReadOnlyList<LabelIconDrawCommand> icons)
     {
+        return BuildCore(icons, MaxPixels);
+    }
+
+    internal static SkiaSpriteImageLease BuildForTesting(
+        IReadOnlyList<LabelIconDrawCommand> icons,
+        long maxPixels)
+    {
+        if (maxPixels <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxPixels));
+        }
+
+        return BuildCore(icons, maxPixels);
+    }
+
+    private static SkiaSpriteImageLease BuildCore(
+        IReadOnlyList<LabelIconDrawCommand> icons,
+        long maxPixels)
+    {
         ArgumentNullException.ThrowIfNull(icons);
+
+        var slices = new List<SpriteImageSlice>();
+        var distinct = new HashSet<SpriteImageSlice>(ReferenceEqualityComparer.Instance);
+        foreach (var icon in icons)
+        {
+            ArgumentNullException.ThrowIfNull(icon);
+            if (!distinct.Add(icon.Slice)) continue;
+            slices.Add(icon.Slice);
+        }
+
+        long totalPixels = 0;
+        foreach (var slice in slices)
+        {
+            totalPixels = checked(totalPixels + checked((long)slice.PixelWidth * slice.PixelHeight));
+        }
+
+        if (totalPixels > maxPixels)
+        {
+            throw new InvalidOperationException("The sprite native pixel limit was exceeded.");
+        }
+
         var lease = new SkiaSpriteImageLease();
         try
         {
-            foreach (var icon in icons)
+            foreach (var slice in slices)
             {
-                ArgumentNullException.ThrowIfNull(icon);
-                if (lease._entries.ContainsKey(icon.Slice)) continue;
-                lease._entries.Add(icon.Slice, Entry.Create(icon.Slice));
+                var entry = Entry.Create(slice);
+                lease._creationOrder.Add(entry);
+                lease._entries.Add(slice, entry);
             }
 
             return lease;
@@ -57,8 +100,9 @@ internal sealed class SkiaSpriteImageLease : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         ExceptionDispatchInfo? first = null;
-        foreach (var entry in _entries.Values.Reverse())
+        for (var index = _creationOrder.Count - 1; index >= 0; index--)
         {
+            var entry = _creationOrder[index];
             try
             {
                 entry.Dispose();
@@ -70,6 +114,7 @@ internal sealed class SkiaSpriteImageLease : IDisposable
         }
 
         _entries.Clear();
+        _creationOrder.Clear();
         first?.Throw();
     }
 

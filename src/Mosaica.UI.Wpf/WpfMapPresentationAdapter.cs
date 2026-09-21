@@ -245,6 +245,7 @@ internal sealed class WpfMapPresentationAdapter : IMapPresentationAdapter
     private readonly Dispatcher _dispatcher;
     private readonly WpfMapControl? _control;
     private readonly MultiSourceMapSession _session;
+    private readonly Func<WpfSkiaBackBuffer> _bufferFactory;
     private int _disposeStarted;
     private bool _disposed;
     private bool _attached;
@@ -278,11 +279,13 @@ internal sealed class WpfMapPresentationAdapter : IMapPresentationAdapter
     internal WpfMapPresentationAdapter(
         Dispatcher dispatcher,
         WpfMapControl? control = null,
-        MultiSourceMapSession? session = null)
+        MultiSourceMapSession? session = null,
+        Func<WpfSkiaBackBuffer>? bufferFactory = null)
     {
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _control = control;
         _session = session ?? new MultiSourceMapSession(DefaultViewport());
+        _bufferFactory = bufferFactory ?? (() => new WpfSkiaBackBuffer());
         _session.FrameInvalidated += OnFrameInvalidated;
     }
 
@@ -686,7 +689,8 @@ internal sealed class WpfMapPresentationAdapter : IMapPresentationAdapter
         out WpfAcceptedPresentation? accepted)
     {
         accepted = null;
-        var baseBuffer = new WpfSkiaBackBuffer();
+        var baseBuffer = _bufferFactory()
+            ?? throw new InvalidOperationException("The WPF buffer factory returned null.");
         var baseOk = mapIdentitySame && !forceFrame && previous is not null
             ? previous.BaseMap.CopyAcceptedTo(baseBuffer)
             : candidate is not null
@@ -701,7 +705,8 @@ internal sealed class WpfMapPresentationAdapter : IMapPresentationAdapter
             return false;
         }
 
-        var presentation = new WpfSkiaBackBuffer();
+        var presentation = _bufferFactory()
+            ?? throw new InvalidOperationException("The WPF buffer factory returned null.");
         if (!baseBuffer.CopyAcceptedTo(presentation))
         {
             baseBuffer.Dispose();

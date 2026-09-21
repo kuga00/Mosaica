@@ -1,4 +1,6 @@
 using System.Windows.Threading;
+using System.Windows;
+using System.Windows.Media.Imaging;
 using System.Text;
 using System.Runtime.ExceptionServices;
 using System.Reflection;
@@ -6,8 +8,10 @@ using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
 using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
 using Mosaica.Style;
 using Mosaica.UI.Wpf;
+using SkiaSharp;
 
 namespace Mosaica.UI.Wpf.Tests;
 
@@ -613,6 +617,160 @@ public sealed class WpfMapPresentationTests
     }
 
     [Fact]
+    public void A4_SharedFactoryBoundsAcceptedPairAndCandidateFailure()
+    {
+        Exception? failure = null;
+        using var completed = new ManualResetEventSlim();
+        var backend = new PairRecordingBackend();
+        var thread = new Thread(() =>
+        {
+            WpfMapControl? control = null;
+            try
+            {
+                control = new WpfMapControl(() => new WpfSkiaBackBuffer(backend));
+                var content = CreateContent();
+                control.SetContentForTesting(content);
+                var model = control.ModelForTesting;
+                model.SetViewport(new MapViewport(320, 200, 1));
+                ApplyUntilAccepted(control, AsRunning(model.Snapshot));
+
+                var first = Assert.IsType<WpfAcceptedPresentation>(control.AdapterForTesting.AcceptedForTesting);
+                Assert.Equal(2, backend.OwnedCount);
+                Assert.Equal(0, backend.RetiredCount);
+                Assert.Equal(2, backend.PeakOwnedCount);
+
+                var cameraRevision = model.SetCamera(new MapCamera(new LngLat(2, 2), 3));
+                var cameraChanged = model.Snapshot;
+                Assert.Equal(cameraRevision, cameraChanged.Revision);
+                ApplyUntilAcceptedRevision(control, AsRunning(cameraChanged), cameraChanged.Revision, 320, 200);
+                var second = Assert.IsType<WpfAcceptedPresentation>(control.AdapterForTesting.AcceptedForTesting);
+                Assert.NotSame(first, second);
+                Assert.Equal(2, backend.OwnedCount);
+                Assert.Equal(2, backend.RetiredCount);
+                Assert.InRange(backend.PeakOwnedCount, 2, 4);
+
+                model.AddOverlay(new MapMarker(
+                    "pair-overlay",
+                    new LngLat(0, 0),
+                    new MapOverlayColor(220, 40, 40, 255),
+                    diameter: 8));
+                var overlaySnapshot = model.Snapshot;
+                control.AdapterForTesting.ApplyAsync(AsRunning(overlaySnapshot), CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                var overlay = Assert.IsType<WpfAcceptedPresentation>(control.AdapterForTesting.AcceptedForTesting);
+                Assert.NotSame(second, overlay);
+                Assert.Equal(second.Identity, overlay.Identity);
+                Assert.Equal(2, backend.OwnedCount);
+                Assert.Equal(4, backend.RetiredCount);
+
+                var oldAccepted = overlay;
+                control.AdapterForTesting.AttributionLayoutFactoryForTesting = (_, _) =>
+                    throw new InvalidOperationException("pair candidate failure");
+                try
+                {
+                    model.AddOverlay(new MapMarker(
+                        "pair-failure-overlay",
+                        new LngLat(1, 1),
+                        new MapOverlayColor(40, 40, 220, 255),
+                        diameter: 8));
+                    control.AdapterForTesting.ApplyAsync(
+                            AsRunning(model.Snapshot),
+                            CancellationToken.None)
+                        .GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    control.AdapterForTesting.AttributionLayoutFactoryForTesting = null;
+                }
+
+                Assert.Same(oldAccepted, control.AdapterForTesting.AcceptedForTesting);
+                Assert.Equal(2, backend.OwnedCount);
+                Assert.Equal(6, backend.RetiredCount);
+
+                control.AdapterForTesting.StopAsync(CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                Assert.Same(oldAccepted, control.AdapterForTesting.AcceptedForTesting);
+                Assert.Equal(2, backend.OwnedCount);
+
+                control.AdapterForTesting.DisposeAsync().GetAwaiter().GetResult();
+                Assert.Null(control.AdapterForTesting.AcceptedForTesting);
+                Assert.Equal(0, backend.OwnedCount);
+                Assert.Equal(8, backend.RetiredCount);
+                Assert.Equal(0, backend.DuplicateRetireCount);
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
+            finally
+            {
+                try { control?.AdapterForTesting.DisposeAsync().GetAwaiter().GetResult(); }
+                catch (Exception exception) { failure ??= exception; }
+                completed.Set();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Mosaica WPF accepted pair bounds test",
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(completed.Wait(TimeSpan.FromSeconds(20)), "STA WPF pair test did not complete.");
+        if (failure is not null)
+            ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    [Fact]
+    public void A4_ControlDisposeClearsAcceptedPairAndRetiresBothResources()
+    {
+        Exception? failure = null;
+        using var completed = new ManualResetEventSlim();
+        var backend = new PairRecordingBackend();
+        var thread = new Thread(() =>
+        {
+            WpfMapControl? control = null;
+            try
+            {
+                control = new WpfMapControl(() => new WpfSkiaBackBuffer(backend));
+                control.SetContentForTesting(CreateContent());
+                var model = control.ModelForTesting;
+                model.SetViewport(new MapViewport(320, 200, 1));
+                ApplyUntilAccepted(control, AsRunning(model.Snapshot));
+                Assert.NotNull(control.AcceptedForTesting);
+                Assert.NotNull(control.AdapterForTesting.AcceptedForTesting);
+                Assert.Equal(2, backend.OwnedCount);
+
+                AwaitOnDispatcher(control.DisposeAsync());
+
+                Assert.Null(control.AcceptedForTesting);
+                Assert.Null(control.AdapterForTesting.AcceptedForTesting);
+                Assert.Equal(0, backend.OwnedCount);
+                Assert.Equal(2, backend.RetiredCount);
+                Assert.Equal(0, backend.DuplicateRetireCount);
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
+            finally
+            {
+                try { if (control is not null) AwaitOnDispatcher(control.DisposeAsync()); }
+                catch (Exception exception) { failure ??= exception; }
+                completed.Set();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Mosaica WPF control disposal pair test",
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(completed.Wait(TimeSpan.FromSeconds(20)), "STA WPF control disposal test did not complete.");
+        if (failure is not null)
+            ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    [Fact]
     public void A4_OverlayOnlySnapshotReusesMapIdentityWithoutFrameAcquire()
     {
         Exception? failure = null;
@@ -899,6 +1057,22 @@ public sealed class WpfMapPresentationTests
         Assert.NotNull(control.AdapterForTesting.AcceptedForTesting);
     }
 
+    private static void AwaitOnDispatcher(ValueTask operation)
+    {
+        var task = operation.AsTask();
+        if (!task.IsCompleted)
+        {
+            var frame = new DispatcherFrame();
+            _ = task.ContinueWith(
+                _ => frame.Continue = false,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            Dispatcher.PushFrame(frame);
+        }
+        task.GetAwaiter().GetResult();
+    }
+
     private static void ApplyUntilAcceptedRevision(
         WpfMapControl control,
         MapSnapshot snapshot,
@@ -922,6 +1096,59 @@ public sealed class WpfMapPresentationTests
         Assert.Equal(revision, final!.Revision);
         Assert.Equal(expectedWidth, final.Bitmap!.PixelWidth);
         Assert.Equal(expectedHeight, final.Bitmap.PixelHeight);
+    }
+
+    private sealed class PairRecordingBackend : IWpfBitmapBackend
+    {
+        private readonly HashSet<WpfBitmapResource> _owned = [];
+
+        internal int OwnedCount => _owned.Count;
+        internal int PeakOwnedCount { get; private set; }
+        internal int RetiredCount { get; private set; }
+        internal int DuplicateRetireCount { get; private set; }
+
+        public WpfBitmapResource Create(WpfPhysicalSize size, double dpiScaleX, double dpiScaleY)
+        {
+            var resource = new WpfBitmapResource(
+                new WriteableBitmap(
+                    size.Width,
+                    size.Height,
+                    96 * dpiScaleX,
+                    96 * dpiScaleY,
+                    System.Windows.Media.PixelFormats.Pbgra32,
+                    null),
+                size.Width,
+                size.Height,
+                size.Width * 4);
+            _owned.Add(resource);
+            PeakOwnedCount = Math.Max(PeakOwnedCount, _owned.Count);
+            return resource;
+        }
+
+        public void Retire(WpfBitmapResource resource)
+        {
+            if (_owned.Remove(resource)) RetiredCount++;
+            else DuplicateRetireCount++;
+        }
+
+        public void Lock(WpfBitmapResource resource) => resource.Bitmap.Lock();
+        public IntPtr BackBuffer(WpfBitmapResource resource) => resource.Bitmap.BackBuffer;
+        public int BackBufferStride(WpfBitmapResource resource) => resource.Bitmap.BackBufferStride;
+        public void Flush(SKCanvas canvas) => canvas.Flush();
+        public void AddDirtyRect(WpfBitmapResource resource, Int32Rect rect) => resource.Bitmap.AddDirtyRect(rect);
+        public void Unlock(WpfBitmapResource resource) => resource.Bitmap.Unlock();
+
+        public void Copy(WpfBitmapResource source, WpfBitmapResource destination)
+        {
+            var bytes = checked(source.Width * source.Height * 4);
+            var pixels = new byte[bytes];
+            source.Bitmap.CopyPixels(pixels, source.Width * 4, 0);
+            destination.Bitmap.WritePixels(
+                new Int32Rect(0, 0, destination.Width, destination.Height),
+                pixels,
+                destination.Width * 4,
+                0);
+        }
     }
 
     private sealed class Source : IMvtTileSource

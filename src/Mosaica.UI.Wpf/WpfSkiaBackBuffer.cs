@@ -34,6 +34,8 @@ internal sealed class WpfBitmapResource
 internal interface IWpfBitmapBackend
 {
     WpfBitmapResource Create(WpfPhysicalSize size, double dpiScaleX, double dpiScaleY);
+    /// <summary>Retires a library-owned bitmap resource. Implementations must not throw.</summary>
+    void Retire(WpfBitmapResource resource);
     void Lock(WpfBitmapResource resource);
     IntPtr BackBuffer(WpfBitmapResource resource);
     int BackBufferStride(WpfBitmapResource resource);
@@ -75,6 +77,13 @@ internal sealed class ActualWpfBitmapBackend : IWpfBitmapBackend
             PixelFormats.Pbgra32,
             null);
         return new WpfBitmapResource(bitmap, size.Width, size.Height, size.Width * 4);
+    }
+
+    public void Retire(WpfBitmapResource resource)
+    {
+        // WriteableBitmap has no IDisposable contract. The adapter's ownership
+        // boundary is the reference held by WpfSkiaBackBuffer, so the actual
+        // backend has no native retirement work to perform.
     }
 
     public void Lock(WpfBitmapResource resource) => resource.Bitmap.Lock();
@@ -209,6 +218,8 @@ internal sealed class WpfSkiaBackBuffer : IDisposable
         {
             lock (_gate) _lastFault = primary;
             accepted = Bitmap;
+            if (candidate is not null)
+                _backend.Retire(candidate);
             return false;
         }
 
@@ -219,21 +230,32 @@ internal sealed class WpfSkiaBackBuffer : IDisposable
         }
 
         WpfBitmapResource? retired;
+        var rejectedByDispose = false;
         lock (_gate)
         {
             if (_disposed)
             {
                 accepted = _accepted?.Bitmap;
-                return false;
+                rejectedByDispose = true;
+                retired = null;
             }
-            retired = _accepted;
-            _accepted = candidate;
-            _lastFault = null;
-            accepted = candidate.Bitmap;
+            else
+            {
+                retired = _accepted;
+                _accepted = candidate;
+                _lastFault = null;
+                accepted = candidate.Bitmap;
+            }
         }
-        // WriteableBitmap has no IDisposable contract.  Retiring simply drops
-        // the old owner reference after the successful swap.
-        _ = retired;
+        if (rejectedByDispose)
+        {
+            _backend.Retire(candidate);
+            return false;
+        }
+        // Retire outside _gate: backend seams may synchronously re-enter the
+        // buffer and the internal backend contract is no-throw.
+        if (retired is not null)
+            _backend.Retire(retired);
         return true;
     }
 
@@ -318,6 +340,12 @@ internal sealed class WpfSkiaBackBuffer : IDisposable
         lock (_gate)
         {
             if (_disposed) return false;
+        }
+
+        WpfBitmapResource? candidate = null;
+        Exception? primary = null;
+        try
+        {
             var size = new WpfPhysicalSize(source.Width, source.Height);
             // A presentation copy must retain the source bitmap's DPI metadata;
             // changing only the pixel dimensions would make a same-identity
@@ -326,11 +354,48 @@ internal sealed class WpfSkiaBackBuffer : IDisposable
             var dpiScaleY = source.Bitmap.DpiY / 96.0;
             if (!double.IsFinite(dpiScaleX) || dpiScaleX <= 0) dpiScaleX = 1;
             if (!double.IsFinite(dpiScaleY) || dpiScaleY <= 0) dpiScaleY = 1;
-            var candidate = _backend.Create(size, dpiScaleX, dpiScaleY);
+            candidate = _backend.Create(size, dpiScaleX, dpiScaleY);
             _backend.Copy(source, candidate);
-            _accepted = candidate;
-            return true;
         }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            primary = exception;
+        }
+
+        if (primary is not null || candidate is null)
+        {
+            lock (_gate) _lastFault = primary;
+            if (candidate is not null)
+                _backend.Retire(candidate);
+            return false;
+        }
+
+        WpfBitmapResource? retired;
+        var rejectedByDispose = false;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                rejectedByDispose = true;
+                retired = null;
+            }
+            else
+            {
+                retired = _accepted;
+                _accepted = candidate;
+                _lastFault = null;
+            }
+        }
+
+        if (rejectedByDispose)
+        {
+            _backend.Retire(candidate);
+            return false;
+        }
+
+        if (retired is not null)
+            _backend.Retire(retired);
+        return true;
     }
 
     internal static WpfPhysicalSize PhysicalSize(SizeD logicalSize, double deviceScale)
@@ -352,12 +417,17 @@ internal sealed class WpfSkiaBackBuffer : IDisposable
 
     public void Dispose()
     {
+        WpfBitmapResource? retired;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
+            retired = _accepted;
             _accepted = null;
         }
+
+        if (retired is not null)
+            _backend.Retire(retired);
     }
 
     private static bool IsProcessFatal(Exception exception) =>

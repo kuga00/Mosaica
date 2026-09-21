@@ -27,10 +27,13 @@ internal sealed class WpfMapControl : FrameworkElement, IAsyncDisposable
     private static readonly AsyncLocal<WpfMapControl?> DisposeContext = new();
 
     internal WpfMapControl()
+        : this(null) { }
+
+    internal WpfMapControl(Func<WpfSkiaBackBuffer>? bufferFactory)
     {
         Focusable = true;
         ClipToBounds = true;
-        _adapter = new WpfMapPresentationAdapter(Dispatcher, this);
+        _adapter = new WpfMapPresentationAdapter(Dispatcher, this, bufferFactory: bufferFactory);
         _model = new MapModel(
             _adapter,
             new MapCamera(new LngLat(0, 0), 0),

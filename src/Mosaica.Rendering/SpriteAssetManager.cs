@@ -321,17 +321,11 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 _workingCharge = 0;
                 if (_options.MemoryObserver is not null)
                 {
-                    var snapshot = new SpriteAssetMemorySnapshot(
+                    var snapshot = SnapshotLocked(
                         SpriteAssetBuildPhase.Cleanup,
                         SpritePixelRatio.OneX,
-                        false,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        false);
+                        foundRetained: false,
+                        nextWaiterStarted: false);
                     _ = Task.Run(() => InvokeMemoryObserver(snapshot));
                 }
                 startDispatcher = MarkDispatcherStartLocked();
@@ -722,7 +716,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         }
 
         var retained = ComputeRetainedCharge(atlas, index.MetadataChargeBytes);
-        if (retained > 24L * 1024 * 1024)
+        if (retained > SpriteAssetManagerOptions.DefaultMaxRetainedBytesPerRatio)
         {
             CompleteFailure(flight, pngIdentity, new FailureInfo("sprite atlas retained bytes exceed the ratio limit"), StyleAssetRetryDisposition.Terminal, false);
             return;
@@ -989,7 +983,9 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
     private void ReleaseRetainedLocked(SpritePixelRatio ratio, Entry entry)
     {
         if (entry.RetainedCharge == 0) return;
-        _totalRetainedCharge = Math.Max(0, _totalRetainedCharge - entry.RetainedCharge);
+        if (_totalRetainedCharge < entry.RetainedCharge)
+            throw new InvalidOperationException("Sprite retained charge invariant was violated.");
+        _totalRetainedCharge = checked(_totalRetainedCharge - entry.RetainedCharge);
         entry.RetainedCharge = 0;
     }
 

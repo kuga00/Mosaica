@@ -99,6 +99,80 @@ public sealed class SpriteAssetManagerTests
     }
 
     [Fact]
+    public async Task A3_P9_7b1_RatioRetentionIsBoundedAndReleasedExactlyOnce()
+    {
+        Assert.Equal(24L * 1024 * 1024, SpriteAssetManagerOptions.DefaultMaxRetainedBytesPerRatio);
+        var snapshots = new ConcurrentQueue<SpriteAssetMemorySnapshot>();
+        var resolver = new RecordingResolver(
+            StyleAssetResult.FromFound(Json(1)),
+            StyleAssetResult.FromFound(Png(1, 1, [1, 2, 3, 255])),
+            StyleAssetResult.FromFound(Json(2)),
+            StyleAssetResult.FromFound(Png(1, 1, [4, 5, 6, 255])));
+        var manager = new SpriteAssetManager(
+            Context(), resolver, SpriteAssetManagerOptions.Create(memoryObserver: snapshots.Enqueue));
+
+        var one = await manager.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None);
+        var two = await manager.LoadAtlasAsync(SpritePixelRatio.TwoX, CancellationToken.None);
+        Assert.Equal(SpriteLoadResultKind.Ready, one.Kind);
+        Assert.Equal(SpriteLoadResultKind.Ready, two.Kind);
+        Assert.NotNull(one.Atlas);
+        Assert.NotNull(two.Atlas);
+        Assert.True(manager.TryGetSprite(SpritePixelRatio.OneX, "icon", out _));
+        Assert.True(manager.TryGetSprite(SpritePixelRatio.TwoX, "icon", out _));
+        Assert.Contains(snapshots, snapshot => snapshot.Phase == SpriteAssetBuildPhase.ReadyRetained
+            && snapshot.RetainedCharge > 0
+            && snapshot.ManagerTotal <= SpriteAssetManagerOptions.MaxLedgerBytes);
+
+        var beforeInvalidateSnapshots = snapshots.Count;
+        manager.Invalidate(SpritePixelRatio.OneX);
+        await WaitUntilAsync(() => snapshots.Count > beforeInvalidateSnapshots);
+        Assert.Contains(snapshots.Skip(beforeInvalidateSnapshots), snapshot => snapshot.Phase == SpriteAssetBuildPhase.Cleanup
+            && snapshot.PixelRatio == SpritePixelRatio.OneX
+            && snapshot.RetainedCharge > 0
+            && snapshot.ManagerTotal > 0);
+        Assert.False(manager.TryGetSprite(SpritePixelRatio.OneX, "icon", out _));
+        Assert.True(manager.TryGetSprite(SpritePixelRatio.TwoX, "icon", out _));
+        Assert.True(one.Atlas!.TryGetSprite("icon", out _));
+
+        var beforeDisposeSnapshots = snapshots.Count;
+        await manager.DisposeAsync();
+        await WaitUntilAsync(() => snapshots.Count > beforeDisposeSnapshots);
+        Assert.Contains(snapshots.Skip(beforeDisposeSnapshots), snapshot => snapshot.Phase == SpriteAssetBuildPhase.Cleanup
+            && snapshot.RetainedCharge == 0
+            && snapshot.ManagerTotal == 0);
+        await manager.DisposeAsync();
+        Assert.All(snapshots, snapshot => Assert.InRange(snapshot.ManagerTotal, 0, SpriteAssetManagerOptions.MaxLedgerBytes));
+    }
+
+    [Fact]
+    public async Task A3_P9_7b1_PerRatioOverLimitFailsBeforeReadyPublish()
+    {
+        const int width = 2600;
+        const int height = 2600;
+        var json = Json(1, width: width, height: height);
+        var raw = new byte[checked((width * 4 + 1) * height)];
+        var png = PngScanlines(width, height, raw);
+        var snapshots = new ConcurrentQueue<SpriteAssetMemorySnapshot>();
+        var diagnostics = new CollectingSpriteDiagnostics();
+        var options = SpriteAssetManagerOptions.Create(
+            memoryObserver: snapshots.Enqueue,
+            diagnosticSink: diagnostics,
+            pngOptions: SpritePngDecoderOptions.Create(
+                maxDecodedPixels: 7_000_000,
+                maxDecodedBytes: 32L * 1024 * 1024,
+                maxSliceBytes: 32L * 1024 * 1024));
+        await using var manager = new SpriteAssetManager(
+            Context(), new RecordingResolver(StyleAssetResult.FromFound(json), StyleAssetResult.FromFound(png)), options);
+
+        var result = await manager.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None);
+        Assert.Equal(SpriteLoadResultKind.Failure, result.Kind);
+        Assert.Equal("sprite atlas retained bytes exceed the ratio limit", result.Failure!.Message);
+        Assert.Null(manager.TryGetAtlasForTesting(SpritePixelRatio.OneX));
+        Assert.DoesNotContain(snapshots, snapshot => snapshot.Phase == SpriteAssetBuildPhase.ReadyRetained);
+        Assert.Single(diagnostics.Items);
+    }
+
+    [Fact]
     public async Task A8_SameRatioConcurrentLoadsShareOnePairAndDifferentRatiosDoNot()
     {
         var resolver = new BlockingPairResolver(Json(1), Png(1, 1, [9, 8, 7, 255]));

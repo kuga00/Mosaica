@@ -340,6 +340,7 @@ internal sealed class SpriteAssetManagerOptions
     internal const int DefaultMaxStretchSegmentsTotal = 16384;
     internal const long MaxLedgerBytes = 96L * 1024 * 1024;
     internal const long DefaultMaxMemoryLedgerBytes = MaxLedgerBytes;
+    internal const long DefaultMaxRetainedBytesPerRatio = 24L * 1024 * 1024;
 
     internal int MaxJsonBytes { get; init; } = DefaultJsonBytes;
     internal int MaxPngBytes { get; init; } = DefaultPngBytes;

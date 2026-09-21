@@ -591,6 +591,114 @@ public sealed class GlyphAssetManagerTests
     }
 
     [Fact]
+    public async Task A1_P9_7b1_ReadyBitmapBudgetEvictsByteLruAndPreservesHeldRange()
+    {
+        Assert.Equal(64L * 1024 * 1024, GlyphAssetManagerOptions.DefaultMaxReadyBitmapBytes);
+        var resolver = new DelegateResolver((request, _) =>
+        {
+            var result = request.Range switch
+            {
+                "0-255" => StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4])),
+                "256-511" => StyleAssetResult.FromFound(Pbf("Noto Sans", 300, [5, 6, 7, 8])),
+                _ => StyleAssetResult.FromFound(Pbf("Noto Sans", 600, [9, 10, 11, 12])),
+            };
+            return new ValueTask<StyleAssetResult>(result);
+        });
+        var options = GlyphAssetManagerOptions.Create(
+            maxReadyEntries: 3,
+            maxReadyBitmapBytes: 8);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+
+        var first = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        _ = await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None);
+        Assert.Equal(2, manager.ReadyCount);
+        Assert.Equal(8, manager.ReadyBitmapBytes);
+        Assert.Equal(8, manager.ReadyBitmapByteLimit);
+
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+        _ = await manager.LoadRangeAsync(["Noto Sans"], 600, CancellationToken.None)
+            .AsTask()
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(2, manager.ReadyCount);
+        Assert.Equal(8, manager.ReadyBitmapBytes);
+        Assert.False(manager.TryGetGlyph(["Noto Sans"], 300, out _));
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 600, out _));
+        Assert.Equal(1, first.Range!.Glyphs[65u].Bitmap.Span[0]);
+    }
+
+    [Fact]
+    public async Task A1_P9_7b1_SingleRangeOverBudgetIsStickyFailureWithoutEvictingReady()
+    {
+        var diagnostics = new DiagnosticSink();
+        var invalidations = 0;
+        var resolver = new DelegateResolver((request, _) => request.Range switch
+        {
+            "0-255" => new(StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4]))),
+            _ => new(StyleAssetResult.FromFound(PbfMany("Noto Sans", 300, 301, 302))),
+        });
+        var options = GlyphAssetManagerOptions.Create(maxReadyBitmapBytes: 8);
+        await using var manager = Create(
+            resolver, diagnostics, invalidate: () => invalidations++, options: options);
+
+        _ = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        var readyInvalidations = invalidations;
+        var failure = await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.Failure, failure.Kind);
+        Assert.Equal("glyph range decoded bitmap bytes exceed the manager ready budget", failure.Failure!.Message);
+        Assert.Equal(StyleAssetRetryDisposition.Terminal, failure.RetryDisposition);
+        Assert.Equal(1UL, failure.FailureEpoch);
+        Assert.Single(diagnostics.Items);
+        Assert.Equal("glyphs", diagnostics.Items[0].Diagnostic.JsonPath);
+        Assert.Equal(1, manager.ReadyCount);
+        Assert.Equal(4, manager.ReadyBitmapBytes);
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+        Assert.True(manager.TryGetFailure(["Noto Sans"], 300, out var snapshot));
+        Assert.Equal(failure.FailureEpoch, snapshot.FailureEpoch);
+        Assert.Equal(readyInvalidations + 1, invalidations);
+
+        var cached = await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None);
+        Assert.Equal(GlyphLoadResultKind.Failure, cached.Kind);
+        Assert.Equal(2, resolver.Calls);
+        Assert.Single(diagnostics.Items);
+        Assert.Equal(readyInvalidations + 1, invalidations);
+    }
+
+    [Fact]
+    public async Task A1_P9_7b1_CountFullOverBudgetRejectKeepsReadyAndDiagnosticShape()
+    {
+        var diagnostics = new DiagnosticSink();
+        var invalidations = 0;
+        var resolver = new DelegateResolver((request, _) => request.Range == "0-255"
+            ? new(StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4])))
+            : new(StyleAssetResult.FromFound(PbfMany("Noto Sans", 300, 301, 302))));
+        var options = GlyphAssetManagerOptions.Create(
+            maxReadyEntries: 1,
+            maxReadyBitmapBytes: 8);
+        await using var manager = Create(
+            resolver, diagnostics, invalidate: () => invalidations++, options: options);
+
+        _ = await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+        var readyInvalidations = invalidations;
+        var failure = await manager.LoadRangeAsync(["Noto Sans"], 300, CancellationToken.None);
+
+        Assert.Equal(GlyphLoadResultKind.Failure, failure.Kind);
+        Assert.Equal(1, manager.ReadyCount);
+        Assert.Equal(4, manager.ReadyBitmapBytes);
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], 65, out _));
+        Assert.True(manager.TryGetFailure(["Noto Sans"], 300, out var snapshot));
+        Assert.Equal(failure.FailureEpoch, snapshot.FailureEpoch);
+        var diagnostic = Assert.Single(diagnostics.Items);
+        Assert.Equal(StyleErrorCode.InvalidValue, diagnostic.Diagnostic.Code);
+        Assert.Equal("glyphs", diagnostic.Diagnostic.JsonPath);
+        Assert.Equal(RecoveryScope.Feature, diagnostic.Diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLabel, diagnostic.Diagnostic.Disposition);
+        Assert.Equal(readyInvalidations + 1, invalidations);
+    }
+
+    [Fact]
     public async Task A5_ProductionManagerPendingAndFailureCapsStaySuppressedUntilInvalidate()
     {
         var firstGate = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1053,6 +1161,38 @@ public sealed class GlyphAssetManagerTests
         var stack = new List<byte>();
         Field(stack, 1, Encoding.UTF8.GetBytes(fontstack));
         Field(stack, 3, glyph.ToArray());
+        var root = new List<byte>();
+        Field(root, 1, stack.ToArray());
+        return root.ToArray();
+    }
+
+    private static byte[] PbfMany(string fontstack, params uint[] ids)
+    {
+        static byte[] Var(ulong value)
+        {
+            var bytes = new List<byte>();
+            while (value >= 0x80) { bytes.Add((byte)(value | 0x80)); value >>= 7; }
+            bytes.Add((byte)value);
+            return bytes.ToArray();
+        }
+        static void Field(List<byte> target, uint field, byte[] value)
+        {
+            target.AddRange(Var((field << 3) | 2));
+            target.AddRange(Var((ulong)value.Length));
+            target.AddRange(value);
+        }
+        var stack = new List<byte>();
+        Field(stack, 1, Encoding.UTF8.GetBytes(fontstack));
+        foreach (var id in ids)
+        {
+            var glyph = new List<byte>();
+            glyph.AddRange(Var(8)); glyph.AddRange(Var(id));
+            Field(glyph, 2, [1, 2, 3, 4]);
+            glyph.AddRange(Var(24)); glyph.AddRange(Var(2));
+            glyph.AddRange(Var(32)); glyph.AddRange(Var(2));
+            glyph.AddRange(Var(56)); glyph.AddRange(Var(1));
+            Field(stack, 3, glyph.ToArray());
+        }
         var root = new List<byte>();
         Field(root, 1, stack.ToArray());
         return root.ToArray();

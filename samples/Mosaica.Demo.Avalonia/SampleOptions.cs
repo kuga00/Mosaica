@@ -11,7 +11,9 @@ internal sealed record SampleOptions(
     double Longitude,
     double Latitude,
     double Zoom,
-    string? AttributionManifestPath = null)
+    string? AttributionManifestPath = null,
+    bool ShowOverlays = false,
+    bool NoSymbols = false)
 {
     internal const string StyleOption = "--style";
     internal const string PmTilesOption = "--pmtiles";
@@ -20,6 +22,8 @@ internal sealed record SampleOptions(
     internal const string LongitudeOption = "--longitude";
     internal const string LatitudeOption = "--latitude";
     internal const string ZoomOption = "--zoom";
+    internal const string ShowOverlaysOption = "--show-overlays";
+    internal const string NoSymbolsOption = "--no-symbols";
 
     internal static bool TryParse(
         IReadOnlyList<string> args,
@@ -31,9 +35,35 @@ internal sealed record SampleOptions(
         error = null;
 
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var showOverlays = false;
+        var noSymbols = false;
         for (var index = 0; index < args.Count; index++)
         {
             var name = args[index];
+            if (name == ShowOverlaysOption)
+            {
+                if (showOverlays)
+                {
+                    error = $"Duplicate option '{name}'.";
+                    return false;
+                }
+
+                showOverlays = true;
+                continue;
+            }
+
+            if (name == NoSymbolsOption)
+            {
+                if (noSymbols)
+                {
+                    error = $"Duplicate option '{name}'.";
+                    return false;
+                }
+
+                noSymbols = true;
+                continue;
+            }
+
             if (name is not (StyleOption or PmTilesOption or AttributionManifestOption or SourceOption
                 or LongitudeOption or LatitudeOption or ZoomOption))
             {
@@ -123,7 +153,9 @@ internal sealed record SampleOptions(
             longitude,
             latitude,
             zoom,
-            attributionManifestPath);
+            attributionManifestPath,
+            showOverlays,
+            noSymbols);
         return true;
     }
 

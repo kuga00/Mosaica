@@ -18,6 +18,26 @@ namespace Mosaica.Demo.Avalonia.Tests;
 
 public sealed class SampleLifecycleTests
 {
+    [Fact]
+    public void SymbolFreeComparisonRetainsNonSymbolLayersAndOriginalBytes()
+    {
+        var original = System.Text.Encoding.UTF8.GetBytes("""
+            {"version":8,"sources":{"map":{"type":"vector","tiles":["x"]}},
+             "layers":[{"id":"land","type":"fill"},{"id":"place","type":"symbol"},
+                       {"id":"road","type":"line"}],"glyphs":"https://example.test/{fontstack}/{range}.pbf"}
+            """);
+        var originalCopy = original.ToArray();
+
+        var filtered = SampleMapResources.WithoutSymbolLayers(original);
+
+        using var document = System.Text.Json.JsonDocument.Parse(filtered);
+        Assert.Equal(["land", "road"], document.RootElement.GetProperty("layers")
+            .EnumerateArray().Select(static layer => layer.GetProperty("id").GetString()!).ToArray());
+        Assert.Equal("https://example.test/{fontstack}/{range}.pbf",
+            document.RootElement.GetProperty("glyphs").GetString());
+        Assert.Equal(originalCopy, original);
+    }
+
     // The rendering seam is intentionally static on the production operation.
     // Keep only the visual capture fixture serialized; the assembly remains
     // normally parallelizable for all other tests.
@@ -486,7 +506,8 @@ public sealed class SampleLifecycleTests
         var resources = new RecordingComposedResources();
         var commit = SampleMapResources.CreateCanonicalCommitForTesting(
             resources.Source!, resources.RuntimeBinding!,
-            new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, 4.5));
+            new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, 4.5,
+                ShowOverlays: true));
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         MapControlCommitTarget.CommitHookForTesting = stage =>
@@ -896,7 +917,8 @@ public sealed class SampleLifecycleTests
                     postThreads.Add(Environment.CurrentManagedThreadId);
                     pendingPosts.Add(action);
                 },
-                () => hitTests++);
+                () => hitTests++,
+                showOverlays: true);
             try
             {
                 window.Show();
@@ -1030,6 +1052,24 @@ public sealed class SampleLifecycleTests
     }
 
     [Fact]
+    public Task DefaultSampleCommitsNoSyntheticOverlays() => RunOnUiThread(async () =>
+    {
+        var window = CreateSampleWindow(new RecordingCompositionBackend());
+        try
+        {
+            window.Show();
+            Layout(window, 320, 240);
+            await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Empty(window.OverlayKindsForTesting);
+            Assert.Null(window.HitTestIdForTesting(160, 120));
+        }
+        finally
+        {
+            await CloseSampleWindow(window);
+        }
+    });
+
+    [Fact]
     public Task A5_ProductionSnapshotHitTestAndRoutedClickCoverEveryOverlayAndNegativeCase() =>
         RunOnUiThread(async () =>
         {
@@ -1040,7 +1080,8 @@ public sealed class SampleLifecycleTests
                 backend,
                 pendingPosts.Add,
                 () => hitTests++,
-                zoom: 12);
+                zoom: 12,
+                showOverlays: true);
             try
             {
                 window.Width = 480;
@@ -1638,9 +1679,11 @@ public sealed class SampleLifecycleTests
         RecordingCompositionBackend backend,
         Action<Action>? dispatcherPost = null,
         Action? hitTestObserver = null,
-        double zoom = 2) =>
+        double zoom = 2,
+        bool showOverlays = false) =>
         new(
-            new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, zoom),
+            new SampleOptions("style.json", "map.pmtiles", "source", 135, 35, zoom,
+                ShowOverlays: showOverlays),
             usageError: null,
             compositionBackend: backend,
             dispatcherPost: dispatcherPost,

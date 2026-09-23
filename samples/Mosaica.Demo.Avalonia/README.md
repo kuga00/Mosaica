@@ -145,6 +145,15 @@ dotnet run --project samples/Mosaica.Demo.Avalonia -- --style <absolute-path-to-
 確認できます。診断値の変更通知を UI へ反映するときは、描画中の再入を避けて次の dispatcher turn
 へ送ります。
 
+通常はサンプル専用の赤いマーカー・青い線・緑の面を表示しません。これらのoverlayとhit-testの例を
+表示する場合だけ、起動引数の末尾に`--show-overlays`を追加してください。地図データ由来の図形や
+Styleのlayerには影響しません。
+
+文字・アイコンを除いた地図本体だけを確認するときは、起動引数の末尾に
+`--no-symbols`を追加できます。元のStyleと出典マニフェストを検証した後、
+サンプル内でsymbolレイヤーだけを一時的に除外します。入力ファイルは変更せず、
+背景・fill・lineおよび常設の出典表示は維持します。通常起動では元のStyleを表示します。
+
 ## ownership と終了
 
 caller が source、Style JSON、PMTiles reader、必要 asset、resolver、attribution manifest を所有します。

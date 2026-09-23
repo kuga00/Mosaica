@@ -18,6 +18,40 @@ public sealed class SampleOptionsTests
         Assert.Equal(34.8, options.Latitude);
         Assert.Equal(16, options.Zoom);
         Assert.Equal(files.AttributionPath, options.AttributionManifestPath);
+        Assert.False(options.ShowOverlays);
+        Assert.False(options.NoSymbols);
+    }
+
+    [Fact]
+    public void SymbolFreeComparisonIsExplicitAndRejectsDuplicateFlag()
+    {
+        using var files = FixtureFiles.Create();
+        var args = files.Args("source", "135.5", "34.8", "14");
+        Assert.True(SampleOptions.TryParse(
+            args.Concat([SampleOptions.NoSymbolsOption]).ToArray(),
+            out var options, out var error), error);
+        Assert.True(options!.NoSymbols);
+        Assert.False(SampleOptions.TryParse(
+            args.Concat([SampleOptions.NoSymbolsOption, SampleOptions.NoSymbolsOption]).ToArray(),
+            out _, out var duplicateError));
+        Assert.Equal("Duplicate option '--no-symbols'.", duplicateError);
+    }
+
+    [Fact]
+    public void SyntheticOverlaysRequireAnExplicitFlag()
+    {
+        using var files = FixtureFiles.Create();
+        var args = files.Args("source", "135.5", "34.8", "16");
+
+        Assert.True(SampleOptions.TryParse(
+            args.Concat([SampleOptions.ShowOverlaysOption]).ToArray(),
+            out var options,
+            out var error), error);
+        Assert.True(options!.ShowOverlays);
+        Assert.False(SampleOptions.TryParse(
+            args.Concat([SampleOptions.ShowOverlaysOption, SampleOptions.ShowOverlaysOption]).ToArray(),
+            out _, out var duplicateError));
+        Assert.Equal("Duplicate option '--show-overlays'.", duplicateError);
     }
 
     [Fact]

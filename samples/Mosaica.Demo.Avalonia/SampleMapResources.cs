@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
 using Mosaica.Control;
@@ -144,9 +145,12 @@ internal sealed class SampleMapResources : ISampleComposedResources
                 .ConfigureAwait(false);
             var baseLocation = new StyleBaseLocation(
                 new Uri(options.StylePath, UriKind.Absolute).AbsoluteUri);
-            var context = StyleDocumentContext.Load(bytes, baseLocation);
-            ValidateStyle(context, options.SourceId);
-            SampleAttributionManifest.ValidateStyleBinding(manifest, options, context, bytes);
+            var originalContext = StyleDocumentContext.Load(bytes, baseLocation);
+            ValidateStyle(originalContext, options.SourceId);
+            SampleAttributionManifest.ValidateStyleBinding(manifest, options, originalContext, bytes);
+            var context = options.NoSymbols
+                ? StyleDocumentContext.Load(WithoutSymbolLayers(bytes), baseLocation)
+                : originalContext;
 
             reader = FileRandomAccessReader.Open(options.PmTilesPath);
             await SampleAttributionManifest.ValidatePmTilesBindingAsync(
@@ -198,6 +202,43 @@ internal sealed class SampleMapResources : ISampleComposedResources
             await DisposePartialAsync(source, reader, client).ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Creates a sample-only comparison style after the original file has
+    /// passed provenance validation. The caller's style file is never edited.
+    /// </summary>
+    internal static byte[] WithoutSymbolLayers(byte[] original)
+    {
+        ArgumentNullException.ThrowIfNull(original);
+        using var document = JsonDocument.Parse(original);
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (!property.NameEquals("layers"))
+                {
+                    property.WriteTo(writer);
+                    continue;
+                }
+
+                writer.WritePropertyName(property.Name);
+                writer.WriteStartArray();
+                foreach (var layer in property.Value.EnumerateArray())
+                {
+                    if (layer.TryGetProperty("type", out var type)
+                        && type.ValueKind == JsonValueKind.String
+                        && type.GetString() == "symbol")
+                        continue;
+                    layer.WriteTo(writer);
+                }
+                writer.WriteEndArray();
+            }
+            writer.WriteEndObject();
+        }
+        return stream.ToArray();
     }
 
     internal static async ValueTask<byte[]> ReadStyleAsync(
@@ -281,7 +322,7 @@ internal sealed class SampleMapResources : ISampleComposedResources
     internal Task CommitAsync(
         ISampleMapCommitTarget target,
         SampleOptions options) =>
-        CommitCoreAsync(target, options, _content, CreateOverlays(new LngLat(options.Longitude, options.Latitude)));
+        CommitCoreAsync(target, options, _content, SelectOverlays(options));
 
     /// <summary>
     /// Applies composed camera and resource state in the one production order
@@ -330,7 +371,7 @@ internal sealed class SampleMapResources : ISampleComposedResources
         return new SampleCanonicalCommit(
             content,
             new MapCamera(new LngLat(options.Longitude, options.Latitude), options.Zoom),
-            CreateOverlays(new LngLat(options.Longitude, options.Latitude)));
+            SelectOverlays(options));
     }
 
     internal static MapContent CreateContent(
@@ -490,6 +531,11 @@ internal sealed class SampleMapResources : ISampleComposedResources
 
     internal static int PolygonHoleCountForTesting(LngLat center) =>
         ((MapPolygon)CreateOverlays(center)[0]).Holes.Count;
+
+    private static IReadOnlyList<MapOverlay> SelectOverlays(SampleOptions options) =>
+        options.ShowOverlays
+            ? CreateOverlays(new LngLat(options.Longitude, options.Latitude))
+            : Array.Empty<MapOverlay>();
 
     private static IReadOnlyList<MapOverlay> CreateOverlays(LngLat center)
     {

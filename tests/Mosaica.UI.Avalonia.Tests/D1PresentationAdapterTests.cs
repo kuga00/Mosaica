@@ -2409,6 +2409,404 @@ public sealed class D1PresentationAdapterTests
     }
 
     [Fact]
+    public async Task PanPreview_MovesAcceptedPixelsBeforeSubmittingFinalCamera()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 64, Height = 64, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreatePixelContent("pan-preview", "#ff0000", "pan-credit");
+                model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(64, 64, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    using var pixels = Decode(frame);
+                    return control.AdapterFrameLifetimeForTesting is not null
+                        && ContainsColor(pixels, IsRed);
+                });
+
+                using var beforeFrame = window.CaptureRenderedFrame();
+                using var before = Decode(beforeFrame);
+                var initialRow = RedRowCenterAtX(before, 32);
+                var initialSequence = adapter.InputSequenceForTesting;
+
+                window.MouseDown(new Point(32, 32), MouseButton.Left);
+                window.MouseMove(new Point(32, 40));
+                Assert.True(control.PanPreviewActiveForTesting);
+                using var firstFrame = window.CaptureRenderedFrame();
+                using var first = Decode(firstFrame);
+                Assert.InRange(RedRowCenterAtX(first, 32) - initialRow, 7, 9);
+                Assert.Equal(initialSequence, adapter.InputSequenceForTesting);
+
+                window.MouseMove(new Point(32, 48));
+                using var secondFrame = window.CaptureRenderedFrame();
+                using var second = Decode(secondFrame);
+                Assert.InRange(RedRowCenterAtX(second, 32) - initialRow, 15, 17);
+                Assert.Equal(initialSequence, adapter.InputSequenceForTesting);
+
+                window.MouseUp(new Point(32, 48), MouseButton.Left);
+                Assert.Equal(initialSequence + 1, adapter.InputSequenceForTesting);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return !control.PanPreviewActiveForTesting
+                        && adapter.AcceptedRevision == model.Snapshot.Revision;
+                });
+                using var finalFrame = window.CaptureRenderedFrame();
+                using var final = Decode(finalFrame);
+                Assert.InRange(RedRowCenterAtX(final, 32) - initialRow, 15, 17);
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task PanBuffer_RevealsPreparedOffscreenGeometryWithoutAVisibleCameraRequest()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreatePixelContent("buffered-pan", "#ff0000", "credit",
+                    PixelLineTileAtY(76));
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameLifetimeForTesting is not null;
+                });
+                Assert.Equal(480, adapter.SessionViewportForTesting.Metrics.LogicalSize.Width);
+                Assert.Equal(320, model.Snapshot.Viewport.Width);
+                using (var initialFrame = window.CaptureRenderedFrame())
+                using (var initial = Decode(initialFrame))
+                    Assert.DoesNotContain(Enumerable.Range(0, initial.Height),
+                        y => IsRed(initial.GetPixel(160, y)));
+
+                var sequence = adapter.InputSequenceForTesting;
+                window.MouseDown(new Point(160, 160), MouseButton.Left);
+                window.MouseMove(new Point(160, 220));
+                using var movedFrame = window.CaptureRenderedFrame();
+                using var moved = Decode(movedFrame);
+                Assert.InRange(RedRowCenterAtX(moved, 160), 34, 46);
+                Assert.Equal(sequence, adapter.InputSequenceForTesting);
+                window.MouseUp(new Point(160, 220), MouseButton.Left);
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task PanBuffer_RecenterRefreshesPreviewWithoutPublishingIntermediateCamera()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreatePixelContent("buffer-recenter", "#ff0000", "credit");
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 2),
+                    new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameLifetimeForTesting is not null
+                        && control.PanPreviewViewportForTesting is null;
+                });
+                var originalCenter = adapter.SessionViewportForTesting.Camera.CenterWorld;
+                var sequence = adapter.InputSequenceForTesting;
+
+                window.MouseDown(new Point(160, 160), MouseButton.Left);
+                window.MouseMove(new Point(210, 160));
+                Assert.True(control.PanPreviewActiveForTesting);
+                Assert.Equal(sequence, adapter.InputSequenceForTesting);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.PanPreviewViewportForTesting is { } preview
+                        && preview.Camera.CenterWorld != originalCenter;
+                });
+                var firstBufferedCenter = control.PanPreviewViewportForTesting!.Camera.CenterWorld;
+                Assert.Equal(sequence, adapter.InputSequenceForTesting);
+
+                window.MouseMove(new Point(280, 160));
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.PanPreviewViewportForTesting is { } preview
+                        && preview.Camera.CenterWorld != firstBufferedCenter
+                        && preview.Camera.CenterWorld == adapter.SessionViewportForTesting.Camera.CenterWorld;
+                });
+                Assert.Equal(sequence, adapter.InputSequenceForTesting);
+                window.MouseUp(new Point(280, 160), MouseButton.Left);
+                Assert.Equal(sequence + 1, adapter.InputSequenceForTesting);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return !control.PanPreviewActiveForTesting
+                        && control.AdapterFrameIdentityForTesting?.SnapshotRevision == model.Snapshot.Revision;
+                });
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public void PanProgress_FillsTransparentPixelsWithoutDarkeningTranslucentPixels()
+    {
+        var info = new SKImageInfo(2, 1, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using var previousSurface = SKSurface.Create(info)!;
+        using var red = new SKPaint { Color = new SKColor(200, 40, 40, 128) };
+        previousSurface.Canvas.DrawRect(SKRect.Create(0, 0, 1, 1), red);
+        using var previous = previousSurface.Snapshot();
+
+        using var candidateSurface = SKSurface.Create(info)!;
+        using var blue = new SKPaint { Color = new SKColor(40, 40, 200, 128) };
+        candidateSurface.Canvas.DrawRect(SKRect.Create(0, 0, 2, 1), blue);
+        using var candidate = candidateSurface.Snapshot();
+
+        using var mergedSurface = SKSurface.Create(info)!;
+        PanPreviewImage.CompositeProgress(mergedSurface.Canvas, previous, candidate,
+            SKRect.Create(0, 0, 2, 1), SKRect.Create(0, 0, 2, 1));
+        using var merged = mergedSurface.Snapshot();
+        using var previousPixels = SKBitmap.FromImage(previous);
+        using var candidatePixels = SKBitmap.FromImage(candidate);
+        using var mergedPixels = SKBitmap.FromImage(merged);
+        Assert.Equal(previousPixels.GetPixel(0, 0), mergedPixels.GetPixel(0, 0));
+        Assert.Equal(candidatePixels.GetPixel(1, 0), mergedPixels.GetPixel(1, 0));
+    }
+
+    [Fact]
+    public async Task PanRelease_KeepsTranslatedPreviewWhileRefreshedTilesAreIncomplete()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            MapModel? model = null;
+            Setup? setup = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                setup = CreateTwoSourcePixelContent();
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    using var pixels = Decode(frame);
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true
+                        && control.AdapterFrameLifetimeForTesting is not null
+                        && Enumerable.Range(0, pixels.Height)
+                            .Any(y => IsRed(pixels.GetPixel(160, y)));
+                });
+                using var beforeFrame = window.CaptureRenderedFrame();
+                using var before = Decode(beforeFrame);
+                var initialRow = RedRowCenterAtX(before, 160);
+
+                setup.Sources[1].HoldOneTile();
+                window.MouseDown(new Point(160, 160), MouseButton.Left);
+                window.MouseMove(new Point(160, 180));
+                window.MouseUp(new Point(160, 180), MouseButton.Left);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return setup.Sources[1].GatedFetches > 0
+                        && control.PanPreviewCompositedIncompleteForTesting > 0;
+                });
+                using var duringFrame = window.CaptureRenderedFrame();
+                using var during = Decode(duringFrame);
+                Assert.True(control.PanPreviewActiveForTesting);
+                Assert.Equal(WebMercator.Project(model.Snapshot.Camera.Center),
+                    control.PanPreviewViewportForTesting!.Camera.CenterWorld);
+                Assert.InRange(RedRowCenterAtX(during, 160) - initialRow, 19, 21);
+
+                setup.Sources[1].ReleaseHeldTile();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return !control.PanPreviewActiveForTesting;
+                });
+                using var finalFrame = window.CaptureRenderedFrame();
+                using var final = Decode(finalFrame);
+                Assert.InRange(RedRowCenterAtX(final, 160) - initialRow, 19, 21);
+            }
+            finally
+            {
+                setup?.Sources[1].ReleaseHeldTile();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task PanPreview_AddsTilesThatFinishWhileThePointerIsStillDown()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var setup = CreateTwoSourcePixelContent();
+            setup.Sources[1].HoldOneTile();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: false, ItemCount: > 0 }
+                        && control.AdapterFrameLifetimeForTesting is not null;
+                });
+                Assert.True(setup.Sources[1].GatedFetches > 0);
+                window.MouseDown(new Point(160, 160), MouseButton.Left);
+                window.MouseMove(new Point(160, 180));
+                Assert.True(control.PanPreviewActiveForTesting);
+                var sequence = adapter.InputSequenceForTesting;
+
+                setup.Sources[1].ReleaseHeldTile();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    using var pixels = Decode(frame);
+                    return control.PanPreviewActiveForTesting
+                        && Enumerable.Range(0, pixels.Height)
+                            .Any(y => IsRed(pixels.GetPixel(160, y)));
+                });
+                using var refreshedFrame = window.CaptureRenderedFrame();
+                using var refreshed = Decode(refreshedFrame);
+                Assert.InRange(RedRowCenterAtX(refreshed, 160), 175, 185);
+                Assert.Equal(sequence, adapter.InputSequenceForTesting);
+                window.MouseUp(new Point(160, 180), MouseButton.Left);
+            }
+            finally
+            {
+                setup.Sources[1].ReleaseHeldTile();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task PanRelease_AtFractionalMapCameraEventuallyAdmitsFinalFrame()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 1024, Height = 720, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreatePixelContent("fractional-pan", "#ff0000", "credit");
+                model = new MapModel(adapter,
+                    new MapCamera(new LngLat(135.593256889419, 34.8376352201565), 14),
+                    new MapViewport(1024, 720, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true;
+                });
+
+                window.MouseDown(new Point(300, 300), MouseButton.Left);
+                window.MouseMove(new Point(540, 300));
+                Assert.True(control.PanPreviewActiveForTesting);
+                window.MouseUp(new Point(540, 300), MouseButton.Left);
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return !control.PanPreviewActiveForTesting
+                        && control.AdapterFrameIdentityForTesting?.SnapshotRevision == model.Snapshot.Revision;
+                });
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public void PanBufferViewport_BoundsPixelBudgetAndPreservesPublicViewport()
+    {
+        var setup = CreatePixelContent("buffer-budget", "#ff0000", "credit");
+        var camera = new MapCamera(new LngLat(0, 0), 0);
+        var ordinary = new MapViewport(320, 320, 1);
+        var buffered = PanBufferViewport.Create(camera, ordinary, setup.Content);
+        Assert.Equal(480, buffered.Metrics.LogicalSize.Width);
+        Assert.Equal(480, buffered.Metrics.LogicalSize.Height);
+        Assert.Equal(320, ordinary.Width);
+        Assert.Equal(320, ordinary.Height);
+
+        var limited = PanBufferViewport.Create(camera,
+            new MapViewport(3000, 3000, 1), setup.Content);
+        Assert.Equal(3750, limited.Metrics.LogicalSize.Width);
+        Assert.Equal(3750, limited.Metrics.LogicalSize.Height);
+        Assert.True(limited.Metrics.PhysicalSize.Width * limited.Metrics.PhysicalSize.Height
+            <= 16_000_000);
+
+        var tooLarge = PanBufferViewport.Create(camera,
+            new MapViewport(4000, 4000, 2), setup.Content);
+        Assert.Equal(4000, tooLarge.Metrics.LogicalSize.Width);
+        Assert.Equal(4000, tooLarge.Metrics.LogicalSize.Height);
+    }
+
+    [Fact]
     public async Task A5_AllCenterZoomIngressPathsAreReverseOnlyAndBoundsRollback()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -2857,7 +3255,7 @@ public sealed class D1PresentationAdapterTests
             AttributionPolicy.RequireResolved), sources);
     }
 
-    private static Setup CreatePixelContent(string id, string color, string credit)
+    private static Setup CreatePixelContent(string id, string color, string credit, byte[]? tile = null)
     {
         var json = $$"""
             {
@@ -2879,7 +3277,7 @@ public sealed class D1PresentationAdapterTests
         var context = StyleDocumentContext.Load(
             Encoding.UTF8.GetBytes(json),
             new StyleBaseLocation("base"));
-        var source = new Source(id, PixelLineTile());
+        var source = new Source(id, tile ?? PixelLineTile());
         var declaration = new AttributionDeclarationInput(
             AttributionInputKind.Caller,
             0,
@@ -2901,6 +3299,27 @@ public sealed class D1PresentationAdapterTests
         return new Setup(content, [source]);
     }
 
+    private static Setup CreateTwoSourcePixelContent()
+    {
+        const string json = """
+            {"version":8,"sources":{"blue":{"type":"vector","tiles":["x"]},"red":{"type":"vector","tiles":["x"]}},
+             "layers":[
+               {"id":"blue-line","type":"line","source":"blue","source-layer":"roads","paint":{"line-color":"#0000ff","line-width":16}},
+               {"id":"red-line","type":"line","source":"red","source-layer":"roads","paint":{"line-color":"#ff0000","line-width":8}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var sources = new[] { new Source("blue", PixelLineTile()), new Source("red", PixelLineTile()) };
+        var bindings = sources.Select(source => MapSourceBinding.CreateCaller(
+            source, context.Style, source.Descriptor.Id, "pixel-" + source.Descriptor.Id,
+            AttributionResourceOriginKind.Caller, Inputs())).ToArray();
+        return new Setup(new MapContent(
+            bindings,
+            MapStyleBinding.Create(context.Style, Inputs()),
+            new StyleRuntimeBinding(context, new Resolver()),
+            Array.Empty<MapAssetBinding>(),
+            AttributionPolicy.RequireResolved), sources);
+    }
+
     private static SKBitmap Decode(Bitmap? frame)
     {
         ArgumentNullException.ThrowIfNull(frame);
@@ -2914,6 +3333,15 @@ public sealed class D1PresentationAdapterTests
 
     private static bool IsRed(SKColor color) =>
         color.Alpha > 0 && color.Red > color.Green + 50 && color.Red > color.Blue + 50;
+
+    private static int RedRowCenterAtX(SKBitmap bitmap, int x)
+    {
+        var rows = Enumerable.Range(0, bitmap.Height)
+            .Where(y => IsRed(bitmap.GetPixel(x, y)))
+            .ToArray();
+        Assert.NotEmpty(rows);
+        return (rows[0] + rows[^1]) / 2;
+    }
 
     private static bool IsBlue(SKColor color) =>
         color.Alpha > 0 && color.Blue > color.Red + 50 && color.Blue > color.Green + 50;
@@ -3053,6 +3481,11 @@ public sealed class D1PresentationAdapterTests
         MvtFeature(
             2,
             [MoveTo(1), ZigZag(0), ZigZag(256), LineTo(1), ZigZag(512), ZigZag(0)]));
+
+    private static byte[] PixelLineTileAtY(int y) => MvtTile(
+        "roads", 512,
+        MvtFeature(2,
+            [MoveTo(1), ZigZag(0), ZigZag(y), LineTo(1), ZigZag(512), ZigZag(0)]));
 
     private static byte[] MvtTile(string layerName, uint extent, params byte[][] features)
     {
@@ -3345,12 +3778,46 @@ public sealed class D1PresentationAdapterTests
 
     private sealed class Source(string id, byte[]? payload = null) : IMvtTileSource, IAsyncDisposable
     {
+        private readonly object _fetchGateLock = new();
+        private TaskCompletionSource<bool>? _fetchGate;
+        private TileId? _heldTile;
         internal int DisposeCalls;
+        internal int GatedFetches;
         public MvtTileSourceDescriptor Descriptor { get; } = new(id, new TilePyramidSpec(0, 4, true));
-        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) =>
-            ValueTask.FromResult<MvtFetchResult>(payload is null
+        internal void HoldOneTile()
+        {
+            lock (_fetchGateLock)
+            {
+                _fetchGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _heldTile = null;
+            }
+        }
+
+        internal void ReleaseHeldTile()
+        {
+            lock (_fetchGateLock) _fetchGate?.TrySetResult(true);
+        }
+
+        public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        {
+            Task? wait = null;
+            lock (_fetchGateLock)
+            {
+                if (_fetchGate is { } gate)
+                {
+                    _heldTile ??= tile;
+                    if (_heldTile.Value.Equals(tile))
+                    {
+                        Interlocked.Increment(ref GatedFetches);
+                        wait = gate.Task;
+                    }
+                }
+            }
+            if (wait is not null) await wait.WaitAsync(cancellationToken);
+            return payload is null
                 ? MvtFetchResult.FromNoData(tile, NoDataReason.NotFound)
-                : MvtFetchResult.FromData(tile, payload));
+                : MvtFetchResult.FromData(tile, payload);
+        }
         public ValueTask DisposeAsync()
         {
             Interlocked.Increment(ref DisposeCalls);

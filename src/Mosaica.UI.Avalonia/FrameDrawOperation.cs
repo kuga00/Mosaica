@@ -28,7 +28,9 @@ internal readonly record struct FrameDrawItem(
 internal sealed class AcceptedFrameLifetime
 {
     private readonly object _gate = new();
+    private readonly object _renderGate = new();
     private MultiSourceMapFrame? _frame;
+    private SKImage? _bufferedImage;
     private int _referenceCount = 1;
     private bool _ownerReferenceCreated;
     private bool _ownerReferenceReleased;
@@ -86,6 +88,35 @@ internal sealed class AcceptedFrameLifetime
         }
     }
 
+    internal void Render(SkiaRenderSurface surface)
+    {
+        lock (_renderGate)
+        {
+            Frame.Render(surface);
+        }
+    }
+
+    internal SKImage GetBufferedImage()
+    {
+        lock (_renderGate)
+        {
+            if (_bufferedImage is not null) return _bufferedImage;
+            var viewport = Frame.Viewport;
+            var size = viewport.Metrics.PhysicalSize;
+            using var raster = SKSurface.Create(new SKImageInfo(
+                checked((int)Math.Ceiling(size.Width)),
+                checked((int)Math.Ceiling(size.Height)),
+                SKColorType.Rgba8888,
+                SKAlphaType.Premul)) ?? throw new InvalidOperationException("Buffered map surface could not be created.");
+            raster.Canvas.Scale((float)viewport.Metrics.DeviceScale);
+            using var surface = SkiaRenderSurface.Borrow(
+                raster.Canvas, size, new PhysicalPoint(0, 0), canvasHasDeviceScale: true);
+            Frame.Render(surface);
+            raster.Canvas.Flush();
+            return _bufferedImage = raster.Snapshot();
+        }
+    }
+
     internal void ReleaseOwnerReference() => Release(isOwner: true);
 
     internal void ReleasePresentationReference() => Release(isOwner: false);
@@ -93,6 +124,7 @@ internal sealed class AcceptedFrameLifetime
     private void Release(bool isOwner)
     {
         MultiSourceMapFrame? frameToDispose = null;
+        SKImage? imageToDispose = null;
         lock (_gate)
         {
             if (isOwner)
@@ -107,12 +139,15 @@ internal sealed class AcceptedFrameLifetime
             {
                 frameToDispose = _frame;
                 _frame = null;
+                imageToDispose = _bufferedImage;
+                _bufferedImage = null;
                 Interlocked.Increment(ref _baseDisposeCount);
             }
         }
 
         // Never invoke user/hosting cleanup while holding the holder gate.
         frameToDispose?.Dispose();
+        imageToDispose?.Dispose();
     }
 }
 
@@ -131,6 +166,12 @@ internal sealed class AcceptedFrameReference : IDisposable
 
     internal MultiSourceMapFrame Frame =>
         (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).Frame;
+
+    internal void Render(SkiaRenderSurface surface) =>
+        (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).Render(surface);
+
+    internal SKImage GetBufferedImage() =>
+        (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).GetBufferedImage();
 
     internal AcceptedFrameLifetime LifetimeForTesting =>
         _lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference));
@@ -163,6 +204,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly SkiaTileRenderer _renderer;
     private readonly MapFrame? _mapFrame;
     private readonly AcceptedFrameReference? _acceptedFrameReference;
+    private readonly SizeD? _acceptedVisibleSize;
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
     private bool _disposed;
@@ -283,9 +325,10 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         Bounds = new Rect(0, 0, frame.Viewport.Metrics.LogicalSize.Width, frame.Viewport.Metrics.LogicalSize.Height);
     }
 
-    internal FrameDrawOperation(AcceptedFrameReference frameReference)
+    internal FrameDrawOperation(AcceptedFrameReference frameReference, SizeD? visibleSize = null)
     {
         _acceptedFrameReference = frameReference ?? throw new ArgumentNullException(nameof(frameReference));
+        _acceptedVisibleSize = visibleSize;
         var frame = frameReference.Frame;
         _viewport = frame.Viewport;
         _items = Array.Empty<FrameDrawItem>();
@@ -424,6 +467,34 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         var multiSourceFrame = _acceptedFrameReference?.Frame;
         if (_mapFrame is not null || multiSourceFrame is not null)
         {
+            if (multiSourceFrame is not null
+                && _acceptedVisibleSize is { } visible
+                && (visible.Width < _viewport.Metrics.LogicalSize.Width
+                    || visible.Height < _viewport.Metrics.LogicalSize.Height))
+            {
+                using var apiLease = feature.Lease();
+                var sourceImage = _acceptedFrameReference!.GetBufferedImage();
+                var dx = (_viewport.Metrics.LogicalSize.Width - visible.Width) / 2;
+                var dy = (_viewport.Metrics.LogicalSize.Height - visible.Height) / 2;
+                var canvas = apiLease.SkCanvas;
+                var checkpoint = canvas.Save();
+                try
+                {
+                    canvas.ClipRect(SKRect.Create(0, 0, (float)visible.Width, (float)visible.Height));
+                    canvas.DrawImage(sourceImage,
+                        SKRect.Create(
+                            (float)(dx * _viewport.Metrics.DeviceScale),
+                            (float)(dy * _viewport.Metrics.DeviceScale),
+                            (float)(visible.Width * _viewport.Metrics.DeviceScale),
+                            (float)(visible.Height * _viewport.Metrics.DeviceScale)),
+                        SKRect.Create(0, 0, (float)visible.Width, (float)visible.Height));
+                }
+                finally
+                {
+                    canvas.RestoreToCount(checkpoint);
+                }
+                return;
+            }
             IDisposable? mapApiLeaseForCleanup = null;
             SkiaRenderSurface? mapSurfaceForCleanup = null;
             ExceptionDispatchInfo? mapPrimary = null;
@@ -439,7 +510,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 mapSurfaceForCleanup = surface;
                 if (multiSourceFrame is not null)
                 {
-                    multiSourceFrame.Render(surface);
+                    _acceptedFrameReference!.Render(surface);
                 }
                 else
                 {

@@ -2373,17 +2373,21 @@ public sealed class D1PresentationAdapterTests
                 await model.StartAsync();
                 await Eventually(() => adapter.IsInputEnabled);
                 var cameraEvents = new List<MapCameraRequestedEventArgs>();
+                var zoomEvents = new List<MapRelativeZoomRequestedEventArgs>();
                 adapter.CameraRequested += (_, args) => cameraEvents.Add(args);
+                adapter.RelativeZoomRequested += (_, args) => zoomEvents.Add(args);
                 var before = adapter.InputSequenceForTesting;
 
                 window.MouseWheel(new Point(50, 50), new Vector(0, 1));
                 window.MouseDown(new Point(50, 50), MouseButton.Left);
                 window.MouseMove(new Point(55, 60));
                 window.MouseUp(new Point(55, 60), MouseButton.Left);
-                Assert.True(cameraEvents.Count >= 2);
-                Assert.Equal(before + (ulong)cameraEvents.Count, adapter.InputSequenceForTesting);
-                Assert.Equal(cameraEvents.Select(static item => item.InputSequence).Order().ToArray(),
-                    cameraEvents.Select(static item => item.InputSequence).ToArray());
+                Assert.Single(zoomEvents);
+                Assert.NotEmpty(cameraEvents);
+                var sequences = zoomEvents.Select(static item => item.InputSequence)
+                    .Concat(cameraEvents.Select(static item => item.InputSequence)).ToArray();
+                Assert.Equal(before + (ulong)sequences.Length, adapter.InputSequenceForTesting);
+                Assert.Equal(sequences.Order().ToArray(), sequences);
 
                 await model.StopAsync();
                 var stoppedSequence = adapter.InputSequenceForTesting;
@@ -2771,6 +2775,243 @@ public sealed class D1PresentationAdapterTests
                     return !control.PanPreviewActiveForTesting
                         && control.AdapterFrameIdentityForTesting?.SnapshotRevision == model.Snapshot.Revision;
                 });
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task ZoomAfterPendingPan_ExposesDesiredCameraWhileRetainingOldFrame()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var setup = CreateTwoSourcePixelContent();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true;
+                });
+                var initialIdentity = control.AdapterFrameIdentityForTesting!.Value;
+                var initialCamera = control.AdapterAcceptedSnapshotForTesting!.Camera;
+                using var initialRendered = window.CaptureRenderedFrame();
+                using var initialPixels = Decode(initialRendered);
+
+                setup.Sources[1].HoldAllTiles();
+                window.MouseDown(new Point(160, 160), MouseButton.Left);
+                window.MouseMove(new Point(280, 160));
+                window.MouseUp(new Point(280, 160), MouseButton.Left);
+                await Eventually(() => setup.Sources[1].GatedFetches > 0);
+                Assert.True(control.PanPreviewActiveForTesting);
+                var panRevision = model.Snapshot.Revision;
+
+                window.MouseWheel(new Point(160, 160), new Vector(0, -1));
+                await Eventually(() => model.Snapshot.Revision > panRevision);
+                var zoomOutRevision = model.Snapshot.Revision;
+                window.MouseWheel(new Point(160, 160), new Vector(0, 1));
+                await Eventually(() => model.Snapshot.Revision > zoomOutRevision);
+                using var displayed = window.CaptureRenderedFrame();
+                using var displayedPixels = Decode(displayed);
+
+                Assert.False(control.PanPreviewActiveForTesting);
+                Assert.Equal(initialIdentity, control.AdapterFrameIdentityForTesting);
+                Assert.Equal(initialCamera, control.AdapterAcceptedSnapshotForTesting!.Camera);
+                Assert.True(model.Snapshot.Revision > initialIdentity.SnapshotRevision);
+                Assert.Equal(initialCamera.Zoom, model.Snapshot.Camera.Zoom);
+                Assert.NotEqual(initialCamera, model.Snapshot.Camera);
+                Assert.Equal(initialPixels.Pixels, displayedPixels.Pixels);
+            }
+            finally
+            {
+                setup.Sources[1].ReleaseHeldTile();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task RapidAdapterWheelOutIn_RestoresRequestedCameraBeforeApply()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 100, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreateContent("s");
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 100, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && control.Zoom == 3);
+                var initial = model.Snapshot.Camera;
+                var sequence = adapter.InputSequenceForTesting;
+                var pointer = new Point(72, 37);
+
+                Assert.True(control.ApplyWheelForTesting(-1, pointer));
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+
+                Assert.Equal(sequence + 2, adapter.InputSequenceForTesting);
+                Assert.Equal(initial.Zoom, model.Snapshot.Camera.Zoom);
+                Assert.InRange(Math.Abs(initial.Center.Longitude - model.Snapshot.Camera.Center.Longitude), 0, 1e-10);
+                Assert.InRange(Math.Abs(initial.Center.Latitude - model.Snapshot.Camera.Center.Latitude), 0, 1e-10);
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task RapidAdapterWheel_KeepsLatestRequestAcrossOldApplyAndExternalCamera()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 100, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreateContent("s");
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 100, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && control.Zoom == 3);
+                var first = model.Snapshot.Camera;
+                var pointer = new Point(63, 42);
+                var sequence = adapter.InputSequenceForTesting;
+
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+                control.ApplyAdapterCamera(first); // An older queued apply must not reset the input basis.
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+                Assert.Equal(first.Zoom + 0.75, model.Snapshot.Camera.Zoom);
+                Assert.Equal(sequence + 3, adapter.InputSequenceForTesting);
+
+                control.Center = new LngLat(10, 5);
+                var external = model.Snapshot.Camera;
+                Assert.Equal(10, external.Center.Longitude);
+                Assert.Equal(5, external.Center.Latitude);
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+                Assert.Equal(external.Zoom + 0.25, model.Snapshot.Camera.Zoom);
+
+                await model.StopAsync();
+                var stopped = model.Snapshot.Camera;
+                Assert.False(control.ApplyWheelForTesting(1, pointer));
+                Assert.Equal(stopped, model.Snapshot.Camera);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled);
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+                Assert.Equal(stopped.Zoom + 0.25, model.Snapshot.Camera.Zoom);
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task RapidAdapterWheel_DirectModelCameraUpdateSupersedesPendingWheel()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 100, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreateContent("s");
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 100, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && control.Zoom == 3);
+                Assert.True(control.ApplyWheelForTesting(1, new Point(50, 50)));
+
+                var external = new MapCamera(new LngLat(20, 10), 4);
+                model.SetCamera(external);
+                control.ApplyAdapterCamera(external); // The latest desired camera may bypass a coalesced wheel apply.
+                Assert.True(control.ApplyWheelForTesting(1, new Point(50, 50)));
+                Assert.Equal(4.25, model.Snapshot.Camera.Zoom);
+                Assert.Equal(20, model.Snapshot.Camera.Center.Longitude);
+                Assert.Equal(10, model.Snapshot.Camera.Center.Latitude);
+            }
+            finally
+            {
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task RapidAdapterWheel_DetachRejectsInputAndZoomClampKeepsSequence()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 100, Content = control };
+            window.Show();
+            MapModel? model = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreateContent("s");
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0),
+                    new MapViewport(100, 100, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled);
+                var pointer = new Point(61, 39);
+                var sequence = adapter.InputSequenceForTesting;
+                var revision = model.Snapshot.Revision;
+                Assert.True(control.ApplyWheelForTesting(-1, pointer));
+                Assert.Equal(sequence + 1, adapter.InputSequenceForTesting);
+                Assert.Equal(revision, model.Snapshot.Revision);
+
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+                var beforeDetach = model.Snapshot.Camera;
+                adapter.SetAttached(false);
+                Assert.False(control.ApplyWheelForTesting(1, pointer));
+                Assert.Equal(beforeDetach, model.Snapshot.Camera);
+                Assert.Equal(sequence + 2, adapter.InputSequenceForTesting);
+
+                adapter.SetAttached(true);
+                control.ApplyAdapterCamera(beforeDetach);
+                Assert.True(control.ApplyWheelForTesting(1, pointer));
+                Assert.Equal(beforeDetach.Zoom + 0.25, model.Snapshot.Camera.Zoom);
             }
             finally
             {
@@ -3781,6 +4022,7 @@ public sealed class D1PresentationAdapterTests
         private readonly object _fetchGateLock = new();
         private TaskCompletionSource<bool>? _fetchGate;
         private TileId? _heldTile;
+        private bool _holdAllTiles;
         internal int DisposeCalls;
         internal int GatedFetches;
         public MvtTileSourceDescriptor Descriptor { get; } = new(id, new TilePyramidSpec(0, 4, true));
@@ -3790,7 +4032,14 @@ public sealed class D1PresentationAdapterTests
             {
                 _fetchGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _heldTile = null;
+                _holdAllTiles = false;
             }
+        }
+
+        internal void HoldAllTiles()
+        {
+            HoldOneTile();
+            lock (_fetchGateLock) _holdAllTiles = true;
         }
 
         internal void ReleaseHeldTile()
@@ -3806,7 +4055,7 @@ public sealed class D1PresentationAdapterTests
                 if (_fetchGate is { } gate)
                 {
                     _heldTile ??= tile;
-                    if (_heldTile.Value.Equals(tile))
+                    if (_holdAllTiles || _heldTile.Value.Equals(tile))
                     {
                         Interlocked.Increment(ref GatedFetches);
                         wait = gate.Task;

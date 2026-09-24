@@ -33,6 +33,7 @@ public sealed class ControlBoundaryTests
             "Mosaica.Control.AttributionResourceOriginKind",
             "Mosaica.Control.AttributionSnapshot",
             "Mosaica.Control.IMapPresentationAdapter",
+            "Mosaica.Control.IMapRelativeZoomInputAdapter",
             "Mosaica.Control.MapAssetBinding",
             "Mosaica.Control.MapCamera",
             "Mosaica.Control.MapCameraRequestedEventArgs",
@@ -49,6 +50,7 @@ public sealed class ControlBoundaryTests
             "Mosaica.Control.MapPolygon",
             "Mosaica.Control.MapPresentationFaultedEventArgs",
             "Mosaica.Control.MapPolyline",
+            "Mosaica.Control.MapRelativeZoomRequestedEventArgs",
             "Mosaica.Control.MapSnapshot",
             "Mosaica.Control.MapSnapshotChangedEventArgs",
             "Mosaica.Control.MapSourceBinding",
@@ -108,6 +110,8 @@ public sealed class ControlBoundaryTests
         AssertMembers<MapFrameInvalidatedEventArgs>("Constructor:.ctor", "Property:Revision", "Property:Sequence");
         AssertMembers<MapPresentationFaultedEventArgs>("Property:Exception", "Property:Revision");
         AssertMembers<MapCameraRequestedEventArgs>("Constructor:.ctor", "Property:Camera", "Property:InputSequence");
+        AssertMembers<MapRelativeZoomRequestedEventArgs>("Constructor:.ctor", "Property:Anchor", "Property:InputSequence", "Property:ZoomDelta");
+        AssertMembers(typeof(IMapRelativeZoomInputAdapter), "Event:RelativeZoomRequested");
         AssertMembers<MapViewportRequestedEventArgs>("Constructor:.ctor", "Property:InputSequence", "Property:Viewport");
         AssertMembers<MapModel>("Method:AddOverlay", "Constructor:.ctor", "Event:FrameInvalidated", "Event:PresentationFaulted", "Method:DisposeAsync", "Method:RemoveOverlay", "Method:ReplaceOverlays", "Method:SetCamera", "Method:SetContent", "Method:SetViewport", "Property:Snapshot", "Event:SnapshotChanged", "Method:StartAsync", "Method:StopAsync", "Method:UpdateOverlay");
     }
@@ -262,6 +266,7 @@ public sealed class ControlBoundaryTests
                 "MapOverlayColor..ctor(Red,Green,Blue,Alpha)",
                 "MapPolygon..ctor(id,exterior,holes,fillColor,fillOpacity,outlineColor,outlineWidth,outlineOpacity,outlineJoin,isVisible,zIndex)",
                 "MapPolyline..ctor(id,points,color,width,opacity,lineJoin,lineCap,isVisible,zIndex)",
+                "MapRelativeZoomRequestedEventArgs..ctor(zoomDelta,anchor,inputSequence)",
                 "MapSourceBinding.CreateCaller(source,style,styleSourceId,contentIdentity,originKind,callerInputs)",
                 "MapStyleBinding.Create(style,inputs)",
                 "MapViewport..ctor(width,height,deviceScale)",

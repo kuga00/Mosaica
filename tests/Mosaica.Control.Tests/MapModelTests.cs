@@ -554,6 +554,123 @@ public sealed class MapModelTests
     }
 
     [Fact]
+    public async Task RelativeZoom_UsesLatestDesiredCameraAndExternalReturnToEarlierValue()
+    {
+        var holdApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new RelativeZoomAdapter { BlockApply = holdApply };
+        await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 3),
+            new MapViewport(100, 100, 1));
+        await model.StartAsync();
+        await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            var initial = model.Snapshot.Camera;
+            var anchor = new ScreenPoint(72, 37);
+            adapter.RequestRelativeZoom(-0.25, anchor, 1);
+            adapter.RequestRelativeZoom(0.25, anchor, 2);
+            Assert.Equal(initial.Zoom, model.Snapshot.Camera.Zoom);
+            Assert.InRange(Math.Abs(initial.Center.Longitude - model.Snapshot.Camera.Center.Longitude), 0, 1e-10);
+            Assert.InRange(Math.Abs(initial.Center.Latitude - model.Snapshot.Camera.Center.Latitude), 0, 1e-10);
+
+            adapter.RequestRelativeZoom(0.25, anchor, 3);
+            adapter.RequestRelativeZoom(0.25, anchor, 4);
+            Assert.Equal(3.5, model.Snapshot.Camera.Zoom);
+            model.SetCamera(initial); // New external revision, equal to a past camera value.
+            adapter.RequestRelativeZoom(0.25, new ScreenPoint(50, 50), 5);
+            Assert.Equal(3.25, model.Snapshot.Camera.Zoom);
+            Assert.Equal(initial.Center, model.Snapshot.Camera.Center);
+        }
+        finally
+        {
+            holdApply.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task RelativeZoom_SharesSequenceWithCameraAndViewportAndConsumesClampNoOp()
+    {
+        var adapter = new RelativeZoomAdapter();
+        await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0),
+            new MapViewport(100, 100, 1));
+        await model.StartAsync();
+        var revision = model.Snapshot.Revision;
+        adapter.RequestRelativeZoom(-0.25, new ScreenPoint(50, 50), 1);
+        Assert.Equal(revision, model.Snapshot.Revision);
+        adapter.RequestCamera(new MapCamera(new LngLat(9, 0), 1), 1);
+        adapter.RequestViewport(new MapViewport(80, 80, 1), 0);
+        Assert.Equal(0, model.Snapshot.Camera.Zoom);
+        Assert.Equal(100, model.Snapshot.Viewport.Width);
+        adapter.RequestViewport(new MapViewport(80, 80, 1), 2);
+        Assert.Equal(80, model.Snapshot.Viewport.Width);
+        adapter.RequestRelativeZoom(0.25, new ScreenPoint(40, 40), 2);
+        Assert.Equal(0, model.Snapshot.Camera.Zoom);
+        adapter.RequestCamera(new MapCamera(new LngLat(0, 0), 2), 3);
+        adapter.RequestRelativeZoom(0.25, new ScreenPoint(40, 40), 4);
+        Assert.Equal(2.25, model.Snapshot.Camera.Zoom);
+        model.SetCamera(new MapCamera(new LngLat(0, 0), TileId.MaxZoomLevel));
+        var maximumRevision = model.Snapshot.Revision;
+        adapter.RequestRelativeZoom(0.25, new ScreenPoint(40, 40), 5);
+        Assert.Equal(maximumRevision, model.Snapshot.Revision);
+        adapter.RequestCamera(new MapCamera(new LngLat(1, 0), 3), 5);
+        Assert.Equal(TileId.MaxZoomLevel, model.Snapshot.Camera.Zoom);
+        adapter.RequestRelativeZoom(-0.25, new ScreenPoint(50, 50), 6);
+        Assert.Equal(TileId.MaxZoomLevel - 0.25, model.Snapshot.Camera.Zoom);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapRelativeZoomRequestedEventArgs(double.NaN, new ScreenPoint(0, 0), 5));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapRelativeZoomRequestedEventArgs(1, new ScreenPoint(double.PositiveInfinity, 0), 5));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MapRelativeZoomRequestedEventArgs(1, new ScreenPoint(0, double.NegativeInfinity), 5));
+    }
+
+    [Fact]
+    public async Task RelativeZoom_OptionalSubscriptionIsRemovedOnDispose()
+    {
+        var adapter = new RelativeZoomAdapter();
+        var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 3),
+            new MapViewport(100, 100, 1));
+        Assert.Equal(1, adapter.RelativeZoomSubscriberCount);
+        await model.DisposeAsync();
+        Assert.Equal(0, adapter.RelativeZoomSubscriberCount);
+    }
+
+    [Fact]
+    public async Task RelativeZoom_SequenceAndStopLinearizeBeforeBlockedInput()
+    {
+        var adapter = new RelativeZoomAdapter();
+        await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 3),
+            new MapViewport(100, 100, 1));
+        await model.StartAsync();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        model.BeforeInputGateForTesting = sequence =>
+        {
+            if (sequence != 1) return;
+            entered.Set();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+        };
+        var older = Task.Run(() => adapter.RequestRelativeZoom(0.25, new ScreenPoint(50, 50), 1));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        adapter.RequestCamera(new MapCamera(new LngLat(8, 0), 4), 2);
+        release.Set();
+        await older.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new MapCamera(new LngLat(8, 0), 4), model.Snapshot.Camera);
+
+        using var stopEntered = new ManualResetEventSlim();
+        using var stopRelease = new ManualResetEventSlim();
+        model.BeforeInputGateForTesting = sequence =>
+        {
+            if (sequence != 3) return;
+            stopEntered.Set();
+            Assert.True(stopRelease.Wait(TimeSpan.FromSeconds(5)));
+        };
+        var pending = Task.Run(() => adapter.RequestRelativeZoom(0.25, new ScreenPoint(50, 50), 3));
+        Assert.True(stopEntered.Wait(TimeSpan.FromSeconds(5)));
+        var stopping = model.StopAsync();
+        stopRelease.Set();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        await stopping;
+        Assert.Equal(new MapCamera(new LngLat(8, 0), 4), model.Snapshot.Camera);
+    }
+
+    [Fact]
     public async Task A5_ContentSwapUsesOnlyNewBindingCoverageAndBorrowedResourcesAreNotDisposed()
     {
         var first = CreateContent(AttributionPolicy.RequireResolved);
@@ -628,7 +745,7 @@ public sealed class MapModelTests
         public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
     }
 
-    private sealed class Adapter : IMapPresentationAdapter
+    private class Adapter : IMapPresentationAdapter
     {
         public event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated;
         public event EventHandler<MapCameraRequestedEventArgs>? CameraRequested;
@@ -678,5 +795,14 @@ public sealed class MapModelTests
         public void RequestCamera(MapCamera camera, ulong sequence) => CameraRequested?.Invoke(this, new MapCameraRequestedEventArgs(camera, sequence));
         public void RequestViewport(MapViewport viewport, ulong sequence) => ViewportRequested?.Invoke(this, new MapViewportRequestedEventArgs(viewport, sequence));
         public void Invalidate(ulong revision, ulong sequence) => FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(revision, sequence));
+    }
+
+    private sealed class RelativeZoomAdapter : Adapter, IMapRelativeZoomInputAdapter
+    {
+        public event EventHandler<MapRelativeZoomRequestedEventArgs>? RelativeZoomRequested;
+        public int RelativeZoomSubscriberCount => RelativeZoomRequested?.GetInvocationList().Length ?? 0;
+
+        public void RequestRelativeZoom(double zoomDelta, ScreenPoint anchor, ulong sequence) =>
+            RelativeZoomRequested?.Invoke(this, new MapRelativeZoomRequestedEventArgs(zoomDelta, anchor, sequence));
     }
 }

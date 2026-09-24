@@ -603,6 +603,14 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return false;
         }
 
+        if (_presentationMode == MapPresentationMode.AdapterLive)
+        {
+            var accepted = _presentationAdapter!.RequestRelativeZoom(
+                delta * WheelZoomStep, new ScreenPoint(pointer.X, pointer.Y));
+            if (accepted) ClearPanPreview();
+            return accepted;
+        }
+
         var viewport = GetInputViewport();
         var requestedZoom = viewport.Camera.Zoom + delta * WheelZoomStep;
         // Clamp before constructing the provisional projector. The anchor is
@@ -632,10 +640,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         var requestedCenter = WebMercator.Unproject(newCenterWorld);
         ClearPanPreview();
-        if (!RequestAdapterCamera(requestedCenter, effectiveZoom))
-        {
-            ApplyCamera(requestedCenter, effectiveZoom, refreshCoverage: false);
-        }
+        ApplyCamera(requestedCenter, effectiveZoom, refreshCoverage: false);
         return true;
     }
 

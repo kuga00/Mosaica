@@ -1,4 +1,6 @@
 using System.Threading.Channels;
+using Mosaica.Core;
+using Mosaica.Rendering;
 
 namespace Mosaica.Control;
 
@@ -34,6 +36,7 @@ public sealed class MapModel : IAsyncDisposable
     private ulong _frameRevision;
     private bool _adapterDisposed;
     private bool _adapterStopped = true;
+    internal Action<ulong>? BeforeInputGateForTesting { get; set; }
 
     public MapModel(IMapPresentationAdapter adapter, MapCamera camera, MapViewport viewport)
     {
@@ -49,6 +52,8 @@ public sealed class MapModel : IAsyncDisposable
         _adapter.FrameInvalidated += OnFrameInvalidated;
         _adapter.CameraRequested += OnCameraRequested;
         _adapter.ViewportRequested += OnViewportRequested;
+        if (_adapter is IMapRelativeZoomInputAdapter relativeZoomAdapter)
+            relativeZoomAdapter.RelativeZoomRequested += OnRelativeZoomRequested;
         _worker = Task.Run(WorkerAsync);
     }
 
@@ -178,6 +183,8 @@ public sealed class MapModel : IAsyncDisposable
             _adapter.FrameInvalidated -= OnFrameInvalidated;
             _adapter.CameraRequested -= OnCameraRequested;
             _adapter.ViewportRequested -= OnViewportRequested;
+            if (_adapter is IMapRelativeZoomInputAdapter relativeZoomAdapter)
+                relativeZoomAdapter.RelativeZoomRequested -= OnRelativeZoomRequested;
             cancel = _runCancellation;
             _commands.Writer.TryWrite(new LifecycleCommand(LifecycleCommandKind.Dispose, null));
         }
@@ -361,20 +368,44 @@ public sealed class MapModel : IAsyncDisposable
 
     private void OnCameraRequested(object? sender, MapCameraRequestedEventArgs args) => HandleInput(args.InputSequence, () => SetCamera(args.Camera));
     private void OnViewportRequested(object? sender, MapViewportRequestedEventArgs args) => HandleInput(args.InputSequence, () => SetViewport(args.Viewport));
+    private void OnRelativeZoomRequested(object? sender, MapRelativeZoomRequestedEventArgs args) =>
+        HandleInput(args.InputSequence, () => SetRelativeZoom(args.ZoomDelta, args.Anchor));
+
+    private ulong SetRelativeZoom(double zoomDelta, ScreenPoint anchor)
+    {
+        // HandleInput holds _gate: the desired camera, viewport and update are
+        // one linearized operation, independent of delayed presentation applies.
+        var current = _snapshot;
+        var zoom = Math.Clamp(current.Camera.Zoom + zoomDelta, 0, TileId.MaxZoomLevel);
+        if (zoom == current.Camera.Zoom) return current.Revision;
+        var metrics = new ViewportMetrics(
+            new SizeD(current.Viewport.Width, current.Viewport.Height), current.Viewport.DeviceScale);
+        var center = WebMercator.Project(current.Camera.Center);
+        var before = new ScreenProjector(new ViewportSnapshot(
+            new CameraState(center, current.Camera.Zoom, 0, Insets.Zero), metrics));
+        var after = new ScreenProjector(new ViewportSnapshot(
+            new CameraState(center, zoom, 0, Insets.Zero), metrics));
+        var oldAnchor = before.Unproject(anchor);
+        var newAnchor = after.Unproject(anchor);
+        var nextCenter = WebMercator.Unproject(new WorldXY(
+            center.X + oldAnchor.X - newAnchor.X,
+            center.Y + oldAnchor.Y - newAnchor.Y));
+        return SetSnapshot(new MapCamera(nextCenter, zoom), null, null);
+    }
 
     private void HandleInput(ulong sequence, Func<ulong> set)
     {
-        MapSnapshot? corrective = null;
+        BeforeInputGateForTesting?.Invoke(sequence);
         lock (_gate)
         {
             if (_state != LifecycleState.Running || (_hasInputSequence && sequence <= _lastInputSequence)) return;
             _lastInputSequence = sequence; _hasInputSequence = true;
-        }
-        try { set(); }
-        catch (Exception ex)
-        {
-            RaiseFault(ex);
-            lock (_gate) { if (_state == LifecycleState.Running) { corrective = _snapshot; QueueApplyLocked(corrective); } }
+            try { set(); }
+            catch (Exception ex)
+            {
+                RaiseFault(ex);
+                if (_state == LifecycleState.Running) QueueApplyLocked(_snapshot);
+            }
         }
     }
 

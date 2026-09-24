@@ -38,7 +38,7 @@ internal sealed record AdapterFrameCandidate(
     AttributionSnapshot Attribution,
     MapSnapshot Snapshot);
 
-internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
+internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, IMapRelativeZoomInputAdapter
 {
     private readonly object _gate = new();
     private readonly MapControl _control;
@@ -73,6 +73,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
     public event EventHandler<Mosaica.Control.MapFrameInvalidatedEventArgs>? FrameInvalidated;
     public event EventHandler<MapCameraRequestedEventArgs>? CameraRequested;
     public event EventHandler<MapViewportRequestedEventArgs>? ViewportRequested;
+    public event EventHandler<MapRelativeZoomRequestedEventArgs>? RelativeZoomRequested;
 
     internal ulong? AcceptedRevision { get { lock (_gate) return _acceptedRevision; } }
     internal bool IsInputEnabled { get { lock (_gate) return !_disposed && !_unavailable && _attached && !_stopped && _snapshot?.IsRunning == true; } }
@@ -183,10 +184,18 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
     }
 
     internal bool RequestCamera(MapCamera camera) =>
-        EmitInput(camera, null);
+        EmitInput(camera, null, null);
 
     internal bool RequestViewport(MapViewport viewport) =>
-        EmitInput(null, viewport);
+        EmitInput(null, viewport, null);
+
+    internal bool RequestRelativeZoom(double zoomDelta, ScreenPoint anchor)
+    {
+        if (!double.IsFinite(zoomDelta)) throw new ArgumentOutOfRangeException(nameof(zoomDelta));
+        if (!double.IsFinite(anchor.X) || !double.IsFinite(anchor.Y))
+            throw new ArgumentOutOfRangeException(nameof(anchor));
+        return EmitInput(null, null, (zoomDelta, anchor));
+    }
 
     internal bool RequestPanBuffer(LngLat center)
     {
@@ -527,7 +536,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
         }
     }
 
-    private bool EmitInput(MapCamera? camera, MapViewport? viewport)
+    private bool EmitInput(MapCamera? camera, MapViewport? viewport, (double ZoomDelta, ScreenPoint Anchor)? relativeZoom)
     {
         ulong sequence;
         lock (_gate)
@@ -553,6 +562,11 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter
         if (camera is { } cameraValue)
         {
             InvokeSafely(CameraRequested, new MapCameraRequestedEventArgs(cameraValue, sequence));
+        }
+        else if (relativeZoom is { } zoom)
+        {
+            InvokeSafely(RelativeZoomRequested,
+                new MapRelativeZoomRequestedEventArgs(zoom.ZoomDelta, zoom.Anchor, sequence));
         }
         else
         {

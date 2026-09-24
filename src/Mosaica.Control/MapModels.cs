@@ -1,5 +1,6 @@
 using System.Runtime.ExceptionServices;
 using Mosaica.Core;
+using Mosaica.Rendering;
 
 namespace Mosaica.Control;
 
@@ -279,6 +280,30 @@ public sealed class MapCameraRequestedEventArgs : EventArgs
     public MapCameraRequestedEventArgs(MapCamera camera, ulong inputSequence) { Camera = camera; InputSequence = inputSequence; }
     public MapCamera Camera { get; }
     public ulong InputSequence { get; }
+}
+
+/// <summary>Requests a relative zoom about a logical viewport point.</summary>
+public sealed class MapRelativeZoomRequestedEventArgs : EventArgs
+{
+    public MapRelativeZoomRequestedEventArgs(double zoomDelta, ScreenPoint anchor, ulong inputSequence)
+    {
+        if (!double.IsFinite(zoomDelta)) throw new ArgumentOutOfRangeException(nameof(zoomDelta));
+        if (!double.IsFinite(anchor.X) || !double.IsFinite(anchor.Y))
+            throw new ArgumentOutOfRangeException(nameof(anchor));
+        ZoomDelta = zoomDelta;
+        Anchor = anchor;
+        InputSequence = inputSequence;
+    }
+
+    public double ZoomDelta { get; }
+    public ScreenPoint Anchor { get; }
+    public ulong InputSequence { get; }
+}
+
+/// <summary>Optional relative-zoom input supported by presentation adapters.</summary>
+public interface IMapRelativeZoomInputAdapter
+{
+    event EventHandler<MapRelativeZoomRequestedEventArgs>? RelativeZoomRequested;
 }
 
 public sealed class MapViewportRequestedEventArgs : EventArgs

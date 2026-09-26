@@ -91,6 +91,24 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
     internal long SessionGenerationForTesting { get { lock (_gate) return _sessionGeneration; } }
     internal long CurrentSessionGenerationForTesting => _session.Generation;
     internal long SessionSubmissionRevisionForTesting => _session.SubmissionRevision;
+    internal AdapterFrameIdentity GetFrameTraceRequestIdentity()
+    {
+        lock (_gate)
+        {
+            if (FrameTraceRequestIdentityOverrideForTesting is { } overridden)
+                return overridden;
+            return new AdapterFrameIdentity(
+                _snapshot?.Revision ?? _acceptedRevision ?? 0,
+                _sessionGeneration,
+                _session.SubmissionRevision,
+                0,
+                false,
+                0,
+                0,
+                Array.Empty<Guid>());
+        }
+    }
+    internal AdapterFrameIdentity? FrameTraceRequestIdentityOverrideForTesting { get; set; }
     internal bool IsGateEnteredForTesting => Monitor.IsEntered(_gate);
     internal Action? AfterFrameAcquiredForTesting { get; set; }
     internal Action? RejectedFrameDisposeObserverForTesting { get; set; }
@@ -209,6 +227,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
         if (snapshot?.Content is null) return false;
         var viewport = PanBufferViewport.Create(
             new MapCamera(center, snapshot.Camera.Zoom), snapshot.Viewport, snapshot.Content);
+        _control.RetireTemporaryPanPreviewForNewRequest();
         _session.SetViewport(viewport);
         lock (_gate)
         {
@@ -330,21 +349,37 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
     {
         lock (_gate)
         {
-            if (_disposed || _unavailable || _stopped || !_attached || _snapshot?.IsRunning != true
-                || _content is null || _acceptedRevision != identity.SnapshotRevision
-                || _sessionGeneration != identity.SessionGeneration
-                || _session.SubmissionRevision != identity.SubmissionRevision)
-            {
-                return false;
-            }
-            var sources = _content.Sources;
-            if (sources.Count != identity.BindingIds.Count) return false;
-            for (var index = 0; index < sources.Count; index++)
-            {
-                if (sources[index].ResourceKey.BindingId != identity.BindingIds[index]) return false;
-            }
-            return true;
+            return IsFrameCurrentLocked(identity);
         }
+    }
+
+    internal bool IsFrameCurrentForPreview(AdapterFrameIdentity identity, CameraState viewportCamera)
+    {
+        lock (_gate)
+        {
+            if (!IsFrameCurrentLocked(identity) || _snapshot is not { } snapshot) return false;
+            return viewportCamera.Zoom == snapshot.Camera.Zoom
+                && viewportCamera.BearingDegrees == 0
+                && viewportCamera.PaddingLogical == Insets.Zero;
+        }
+    }
+
+    private bool IsFrameCurrentLocked(AdapterFrameIdentity identity)
+    {
+        if (_disposed || _unavailable || _stopped || !_attached || _snapshot?.IsRunning != true
+            || _content is null || _acceptedRevision != identity.SnapshotRevision
+            || _sessionGeneration != identity.SessionGeneration
+            || _session.SubmissionRevision != identity.SubmissionRevision)
+        {
+            return false;
+        }
+        var sources = _content.Sources;
+        if (sources.Count != identity.BindingIds.Count) return false;
+        for (var index = 0; index < sources.Count; index++)
+        {
+            if (sources[index].ResourceKey.BindingId != identity.BindingIds[index]) return false;
+        }
+        return true;
     }
 
     internal (bool Acquired, bool IsComplete, int ItemCount) TryAcquireFrameSnapshotForTesting()
@@ -441,6 +476,8 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
         {
             if (_acceptedRevision is { } revision && snapshot.Revision < revision) return;
         }
+
+        _control.RetireTemporaryPanPreviewForNewRequest();
 
         var equal = false;
         MapContent? previousContent;
@@ -558,6 +595,8 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
             }
             sequence = ++_inputSequence;
         }
+
+        _control.RetireTemporaryPanPreviewForNewRequest();
 
         if (camera is { } cameraValue)
         {
@@ -755,6 +794,7 @@ public sealed partial class MapControl
     /// <c>DrawingContext.Custom</c> to the shared transfer helper.
     /// </summary>
     internal Action<FrameDrawOperation>? CustomSinkForTesting { get; set; }
+    internal Action<PanPreviewDrawOperation>? PanPreviewCustomSinkForTesting { get; set; }
     internal object? AdapterDrawOperationForTesting => _adapterDrawOperation;
     internal AcceptedFrameLifetime? AdapterFrameLifetimeForTesting => _adapterFrameOwner;
     internal OverlayDrawOperation? AdapterOverlayOperationForTesting => _adapterOverlayOperation;
@@ -762,7 +802,30 @@ public sealed partial class MapControl
     internal MapSnapshot? AdapterAcceptedSnapshotForTesting => _adapterAcceptedSnapshot;
     internal bool IsAttachedToVisualTreeForTesting => this.IsAttachedToVisualTree();
     internal bool PanPreviewActiveForTesting => _panPreviewImage is not null;
+    internal PanPreviewImage? PanPreviewImageForTesting => _panPreviewImage;
+    internal AdapterFrameIdentity? PanPreviewCandidateIdentityForTesting => _panPreviewCandidateIdentity;
     internal ViewportSnapshot? PanPreviewViewportForTesting => _panPreviewImage?.Viewport;
+    internal LngLat? PanPreviewVisualCenterForTesting => _panPreviewVisualCenter;
+    internal LngLat? PanPreviewCenterForTesting => _panPreviewCenter;
+    internal bool PanPreviewIntersectsForTesting =>
+        _panPreviewImage is { } preview
+        && PanPreviewIntersects(preview, _panPreviewVisualCenter ?? Center);
+    internal Point? PanPreviewOffsetForTesting => _panPreviewImage is { } preview
+        ? PanPreviewOffset(preview.Viewport, _panPreviewVisualCenter ?? Center)
+        : null;
+
+    internal void SeedPanPreviewForTesting(
+        global::SkiaSharp.SKImage image,
+        ViewportSnapshot viewport,
+        LngLat visualCenter,
+        LngLat? requestedCenter = null)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        ClearPanPreview();
+        _panPreviewImage = PanPreviewImage.CreateForTesting(image, viewport);
+        _panPreviewCenter = requestedCenter ?? visualCenter;
+        _panPreviewVisualCenter = visualCenter;
+    }
     internal int PanPreviewSkippedIncompleteForTesting { get; private set; }
     internal int PanPreviewCompositedIncompleteForTesting { get; private set; }
 
@@ -859,6 +922,7 @@ public sealed partial class MapControl
     private bool DetachPresentationAdapter()
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
+        ClearPanPreview();
         _presentationAdapter!.SetAttached(false);
         return true;
     }
@@ -875,20 +939,58 @@ public sealed partial class MapControl
         if (_adapterTransferInProgress
             || _adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active })
         {
+            if (_frameTraceCollector is not null)
+            {
+                var requested = _presentationAdapter!.GetFrameTraceRequestIdentity();
+                var requestContext = CreateFrameTraceContext(
+                    requested, allocateOperation: false, kind: FrameTraceKind.Request)!.Value;
+                RecordFrameTrace(requestContext.Event(
+                    FrameTraceStage.Request, FrameTraceReason.None,
+                    identityOverride: FrameTraceIdentity.From(requested)));
+                RecordFrameTrace(requestContext.Event(
+                    FrameTraceStage.Candidate, FrameTraceReason.TransferInProgress));
+            }
             _adapterPendingRender = true;
             RenderRetainedAdapterFrame(context);
             return true;
         }
 
+        var traceRequestIdentity = _frameTraceCollector is null
+            ? default
+            : _presentationAdapter!.GetFrameTraceRequestIdentity();
         var candidate = _presentationAdapter!.TryAcquireFrameCandidate();
+        var candidateTraceKind = _frameTraceCollector is null || candidate is null
+            ? FrameTraceKind.Request
+            : _panPreviewImage is not null && (_isPanning || !candidate.Identity.IsComplete)
+                ? FrameTraceKind.Preview
+                : FrameTraceKind.Accepted;
+        var candidateTraceContext = _frameTraceCollector is null
+            ? null
+            : candidate is null
+                ? CreateFrameTraceContext(
+                    traceRequestIdentity, allocateOperation: false, kind: FrameTraceKind.Request)
+                : CreateFrameTraceContext(candidate.Identity, kind: candidateTraceKind);
+        if (candidateTraceContext is { } acquisitionTrace)
+        {
+            RecordFrameTrace(acquisitionTrace.Event(
+                FrameTraceStage.Request,
+                FrameTraceReason.None,
+                identityOverride: FrameTraceIdentity.From(traceRequestIdentity)));
+            RecordFrameTrace(acquisitionTrace.Event(
+                FrameTraceStage.Candidate,
+                candidate is null ? FrameTraceReason.CandidateAbsent : FrameTraceReason.CandidateAcquired));
+        }
         if (_panPreviewImage is not null
             && _isPanning
             && candidate is not null
             && candidate.Identity.IsComplete
             && candidate.Identity.SnapshotRevision == _adapterFrameIdentity?.SnapshotRevision
+            && candidate.Frame.Viewport.Camera.Zoom == _panPreviewImage.Viewport.Camera.Zoom
             && (_presentationAdapter.IsPanBufferCandidate(candidate)
                 || (candidate.Frame.Viewport == _panPreviewImage.Viewport
-                    && _presentationAdapter.IsFrameCurrent(candidate.Identity))))
+                    && (candidateTraceContext is { } currentTrace1
+                        ? IsFrameCurrentWithTrace(candidate.Identity, currentTrace1)
+                        : _presentationAdapter.IsFrameCurrent(candidate.Identity)))))
         {
             var owned = false;
             try
@@ -896,13 +998,19 @@ public sealed partial class MapControl
                 var previewLifetime = new AcceptedFrameLifetime(candidate.Frame);
                 using var previewOwner = previewLifetime.AcquireOwnerReference();
                 owned = true;
-                var replacement = PanPreviewImage.Capture(previewLifetime, candidate.Snapshot);
+                var replacement = PanPreviewImage.Capture(
+                    previewLifetime, candidate.Snapshot, candidateTraceContext);
                 var previous = _panPreviewImage;
                 _panPreviewImage = replacement;
                 previous.Dispose();
             }
             catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
             {
+                if (candidateTraceContext is { } failedCaptureTrace)
+                    RecordFrameTrace(failedCaptureTrace.Event(
+                        FrameTraceStage.Image,
+                        FrameTraceReason.ImageAbsent,
+                        error: FrameTraceClassification.Classify(exception)));
                 _presentationAdapter.RecordRenderStageFault(exception);
                 if (!owned) candidate.Frame.Dispose();
             }
@@ -910,12 +1018,32 @@ public sealed partial class MapControl
             RenderPanPreview(context);
             return true;
         }
+        if (candidate is { Identity: { IsComplete: false } } incompleteCandidate
+            && (System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) != 0
+                || _panPreviewImage is { } offscreenPreview
+                    && !PanPreviewIntersects(offscreenPreview, _panPreviewVisualCenter ?? Center)))
+        {
+            // Once the old raster is wholly outside the viewport, never blend
+            // it into or submit it instead of a current candidate. After a
+            // temporary fallback expires, keep the accepted owner alive but
+            // suppress its old pixels until a current frame is accepted.
+            System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
+            if (TryCaptureCurrentCandidatePreview(incompleteCandidate))
+                RenderPanPreview(context);
+            else
+                ClearPanPreview();
+            return true;
+        }
         if (_panPreviewImage is { } retainedPreview
             && !_isPanning
             && candidate is { Identity: { IsComplete: false } }
-            && _presentationAdapter.IsFrameCurrent(candidate.Identity)
+            && (candidateTraceContext is { } currentTrace2
+                ? IsFrameCurrentWithTrace(candidate.Identity, currentTrace2)
+                : _presentationAdapter.IsFrameCurrent(candidate.Identity))
             && PanPreviewMatches(candidate.Frame.Viewport)
-            && candidate.Frame.Viewport.Metrics == retainedPreview.Viewport.Metrics)
+            && PanPreviewImage.CanCompositeProgress(
+                (_panPreviewRetainedBase ?? retainedPreview).Viewport,
+                candidate.Frame.Viewport))
         {
             var owned = false;
             try
@@ -924,8 +1052,20 @@ public sealed partial class MapControl
                 using var progressOwner = progressLifetime.AcquireOwnerReference();
                 owned = true;
                 var basis = _panPreviewRetainedBase ?? retainedPreview;
-                var offset = PanPreviewOffset(basis.Viewport, candidate.Snapshot.Camera.Center);
-                var replacement = PanPreviewImage.CaptureProgress(progressLifetime, basis, offset);
+                var visualCenter = _panPreviewVisualCenter ?? candidate.Snapshot.Camera.Center;
+                var candidateViewport = candidate.Frame.Viewport;
+                var outputViewport = new ViewportSnapshot(
+                    new CameraState(
+                        WebMercator.Project(visualCenter),
+                        candidateViewport.Camera.Zoom,
+                        candidateViewport.Camera.BearingDegrees,
+                        candidateViewport.Camera.PaddingLogical),
+                    candidateViewport.Metrics);
+                var previousOffset = PanPreviewOffset(basis.Viewport, visualCenter);
+                var candidateOffset = PanPreviewOffset(candidateViewport, visualCenter);
+                var replacement = PanPreviewImage.CaptureProgress(
+                    progressLifetime, basis, outputViewport, previousOffset, candidateOffset,
+                    candidateTraceContext);
                 if (_panPreviewRetainedBase is null)
                 {
                     if (!basis.TryAcquire()) throw new ObjectDisposedException(nameof(PanPreviewImage));
@@ -937,6 +1077,11 @@ public sealed partial class MapControl
             }
             catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
             {
+                if (candidateTraceContext is { } failedProgressTrace)
+                    RecordFrameTrace(failedProgressTrace.Event(
+                        FrameTraceStage.Image,
+                        FrameTraceReason.ImageAbsent,
+                        error: FrameTraceClassification.Classify(exception)));
                 _presentationAdapter.RecordRenderStageFault(exception);
                 if (!owned) candidate.Frame.Dispose();
             }
@@ -945,7 +1090,9 @@ public sealed partial class MapControl
         }
         if (_panPreviewImage is not null
             && (_isPanning || candidate is null || !candidate.Identity.IsComplete
-                || !PanPreviewMatches(candidate.Frame.Viewport)))
+                || !(candidateTraceContext is { } currentTrace3
+                    ? IsFrameCurrentWithTrace(candidate.Identity, currentTrace3)
+                    : _presentationAdapter.IsFrameCurrent(candidate.Identity))))
         {
             if (!_isPanning && candidate is { Identity: { IsComplete: false } })
                 PanPreviewSkippedIncompleteForTesting++;
@@ -970,12 +1117,12 @@ public sealed partial class MapControl
         {
             lifetime = new AcceptedFrameLifetime(candidate.Frame);
             owner = new FrameDrawOperation(lifetime.AcquireOwnerReference());
-            if (!CanAdmitAdapterFrame(candidate))
+            if (!CanAdmitAdapterFrame(candidate, candidateTraceContext))
             {
                 owner.Dispose();
                 owner = null;
                 lifetime = null;
-                RenderRetainedAdapterFrame(context);
+                RenderRetainedOrPanPreview(context);
                 return true;
             }
 
@@ -987,7 +1134,10 @@ public sealed partial class MapControl
             try
             {
                 presentation = new FrameDrawOperation(
-                    presentationReference, new SizeD(Bounds.Width, Bounds.Height));
+                    presentationReference,
+                    new SizeD(Bounds.Width, Bounds.Height),
+                    candidateTraceContext,
+                    FrameTraceSink);
             }
             catch
             {
@@ -1009,7 +1159,7 @@ public sealed partial class MapControl
             {
                 _adapterTransferInProgress = priorTransferState;
             }
-            if (!CanAdmitAdapterFrame(candidate))
+            if (!CanAdmitAdapterFrame(candidate, candidateTraceContext))
             {
                 presentationOperation.Dispose();
                 owner.Dispose();
@@ -1018,7 +1168,7 @@ public sealed partial class MapControl
                 var retry = _adapterPendingRender;
                 _adapterPendingRender = false;
                 if (retry) RequestAdapterInvalidateAfterRender();
-                RenderRetainedAdapterFrame(context);
+                RenderRetainedOrPanPreview(context);
                 return true;
             }
 
@@ -1056,8 +1206,23 @@ public sealed partial class MapControl
             _adapterPendingOverlaySnapshot = null;
             _adapterOverlayOperation = candidateOverlay;
 
+            if (candidateTraceContext is { } imageTrace)
+                RecordFrameTrace(imageTrace.Event(
+                    FrameTraceStage.Image,
+                    FrameTraceReason.ImagePresent,
+                    imagePresent: true,
+                    intersects: TraceRectIntersects(
+                        new Size(
+                            candidate.Frame.Viewport.Metrics.LogicalSize.Width,
+                            candidate.Frame.Viewport.Metrics.LogicalSize.Height),
+                        Bounds.Size)));
+            if (candidateTraceContext is { } transferTrace)
+                RecordFrameTrace(transferTrace.Event(FrameTraceStage.Transfer, FrameTraceReason.Started));
             TransferAdapterPresentation(presentationOperation, CustomSinkForTesting ?? context.Custom);
             transferSucceeded = true;
+            if (candidateTraceContext is { } transferredTrace)
+                RecordFrameTrace(transferredTrace.Event(
+                    FrameTraceStage.Transfer, FrameTraceReason.TransferSuccess));
 
             if (!ReferenceEquals(_adapterPresentationTransaction, transaction)
                 || transaction.Outcome != AdapterTransactionOutcome.Active)
@@ -1074,9 +1239,8 @@ public sealed partial class MapControl
             CommitAdapterPresentationTransaction(transaction);
             if (transaction.Outcome == AdapterTransactionOutcome.Committed
                 && ReferenceEquals(_adapterFrameOwner, lifetime)
-                && _panPreviewImage is not null
-                && PanPreviewMatches(candidate.Frame.Viewport))
-                ClearPanPreview();
+                && _panPreviewImage is not null)
+                ClearPanPreview(suppressAcceptedFrame: false);
             committed = true;
             owner = null;
             lifetime = null;
@@ -1093,6 +1257,11 @@ public sealed partial class MapControl
             {
                 _presentationAdapter?.RecordRenderStageFault(exception);
             }
+            if (transferAttempted && !transferSucceeded && candidateTraceContext is { } failedTransferTrace)
+                RecordFrameTrace(failedTransferTrace.Event(
+                    FrameTraceStage.Transfer,
+                    FrameTraceReason.TransferFailure,
+                    error: FrameTraceClassification.Classify(exception)));
 
             if (transaction is { Outcome: AdapterTransactionOutcome.Active } active)
             {
@@ -1117,10 +1286,24 @@ public sealed partial class MapControl
             {
                 InvokeTransferFailureObserverNoThrow(exception);
             }
+            if (!processFatal && _panPreviewImage is not null)
+            {
+                try { RenderPanPreview(context); }
+                catch (Exception previewException) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(previewException))
+                {
+                    _presentationAdapter?.RecordRenderStageFault(previewException);
+                }
+            }
             if (!processFatal) return true;
             throw;
         }
         return true;
+    }
+
+    private void RenderRetainedOrPanPreview(DrawingContext context)
+    {
+        if (_panPreviewImage is not null) RenderPanPreview(context);
+        else RenderRetainedAdapterFrame(context);
     }
 
     private void RenderRetainedAdapterFrame(DrawingContext context)
@@ -1136,27 +1319,55 @@ public sealed partial class MapControl
             return;
         }
 
+        if (System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) != 0) return;
+
         if (_adapterFrameOwner is { } lifetime)
         {
             var presentationReference = lifetime.TryAcquirePresentationReference();
             if (presentationReference is null) return;
+            var traceContext = _frameTraceCollector is not null && _adapterFrameIdentity is { } identity
+                ? CreateFrameTraceContext(identity)
+                : null;
             FrameDrawOperation presentation;
             try
             {
                 presentation = new FrameDrawOperation(
-                    presentationReference, new SizeD(Bounds.Width, Bounds.Height));
+                    presentationReference,
+                    new SizeD(Bounds.Width, Bounds.Height),
+                    traceContext,
+                    FrameTraceSink);
             }
             catch
             {
                 presentationReference.Dispose();
                 throw;
             }
+            if (traceContext is { } imageTrace)
+                RecordFrameTrace(imageTrace.Event(
+                    FrameTraceStage.Image,
+                    FrameTraceReason.ImagePresent,
+                    imagePresent: true,
+                    intersects: TraceRectIntersects(
+                        new Size(
+                            lifetime.Frame.Viewport.Metrics.LogicalSize.Width,
+                            lifetime.Frame.Viewport.Metrics.LogicalSize.Height),
+                        Bounds.Size)));
+            if (traceContext is { } startTrace)
+                RecordFrameTrace(startTrace.Event(FrameTraceStage.Transfer, FrameTraceReason.Started));
             try
             {
                 TransferAdapterPresentation(presentation, CustomSinkForTesting ?? context.Custom);
+                if (traceContext is { } successTrace)
+                    RecordFrameTrace(successTrace.Event(
+                        FrameTraceStage.Transfer, FrameTraceReason.TransferSuccess));
             }
             catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
             {
+                if (traceContext is { } failedTrace)
+                    RecordFrameTrace(failedTrace.Event(
+                        FrameTraceStage.Transfer,
+                        FrameTraceReason.TransferFailure,
+                        error: FrameTraceClassification.Classify(exception)));
                 _presentationAdapter?.RecordRenderStageFault(exception);
                 return;
             }
@@ -1189,25 +1400,138 @@ public sealed partial class MapControl
             return;
 
         ClearPanPreview();
+        FrameTraceContext? traceContext = null;
         try
         {
-            _panPreviewImage = PanPreviewImage.Capture(lifetime, _adapterAcceptedSnapshot);
+            traceContext = _frameTraceCollector is not null && _adapterFrameIdentity is { } identity
+                ? CreateFrameTraceContext(identity, kind: FrameTraceKind.Preview)
+                : null;
+            _panPreviewImage = PanPreviewImage.Capture(
+                lifetime, _adapterAcceptedSnapshot, traceContext);
+            _panPreviewVisualCenter = WebMercator.Unproject(_panPreviewImage.Viewport.Camera.CenterWorld);
         }
         catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
         {
+            if (traceContext is { } failedCaptureTrace)
+                RecordFrameTrace(failedCaptureTrace.Event(
+                    FrameTraceStage.Image,
+                    FrameTraceReason.ImageAbsent,
+                    error: FrameTraceClassification.Classify(exception)));
             _presentationAdapter?.RecordRenderStageFault(exception);
         }
     }
 
-    private void ClearPanPreview()
+    private void ClearPanPreview(bool suppressAcceptedFrame = true)
     {
         var preview = _panPreviewImage;
         var retainedBase = _panPreviewRetainedBase;
+        var displayEligibility = System.Threading.Interlocked.Exchange(
+            ref _panPreviewDisplayEligibility, null);
+        var wasTemporaryCandidatePreview = _panPreviewCandidateIdentity is not null
+            || displayEligibility is not null;
         _panPreviewImage = null;
         _panPreviewRetainedBase = null;
+        _panPreviewCandidateIdentity = null;
         _panPreviewCenter = null;
+        _panPreviewVisualCenter = null;
+        if (wasTemporaryCandidatePreview && suppressAcceptedFrame)
+            System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
+        displayEligibility?.Invalidate();
+        if (wasTemporaryCandidatePreview)
+            preview?.InvalidateDisplayEligibility();
         preview?.Dispose();
         retainedBase?.Dispose();
+    }
+
+    private bool TryCaptureCurrentCandidatePreview(AdapterFrameCandidate candidate)
+    {
+        var sourceCamera = candidate.Frame.Viewport.Camera;
+        var adapter = _presentationAdapter;
+        var desiredCenter = _panPreviewVisualCenter ?? candidate.Snapshot.Camera.Center;
+        if (_disposed || _presentationMode != MapPresentationMode.AdapterLive
+            || adapter is null
+            || candidate.Identity.IsComplete
+            || candidate.Identity.Richness <= 0
+            || sourceCamera.Zoom != candidate.Snapshot.Camera.Zoom
+            || !adapter.IsFrameCurrentForPreview(candidate.Identity, sourceCamera))
+        {
+            candidate.Frame.Dispose();
+            return false;
+        }
+
+        var lifetime = new AcceptedFrameLifetime(candidate.Frame);
+        using var owner = lifetime.AcquireOwnerReference();
+        PanPreviewImage? captured = null;
+        var displayEligibility = new PanPreviewDisplayEligibility();
+        try
+        {
+            var traceContext = _frameTraceCollector is null
+                ? null
+                : CreateFrameTraceContext(candidate.Identity, kind: FrameTraceKind.Preview);
+            var previousEligibility = System.Threading.Interlocked.Exchange(
+                ref _panPreviewDisplayEligibility, displayEligibility);
+            previousEligibility?.Invalidate();
+            System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
+            captured = PanPreviewImage.Capture(
+                lifetime,
+                candidate.Snapshot,
+                traceContext,
+                displayEligibility);
+            AfterCandidatePreviewCaptureForTesting?.Invoke();
+
+            if (!displayEligibility.IsEligible
+                || !CanRenderCandidatePreview(candidate.Identity, sourceCamera)
+                || !PanPreviewIntersects(captured, desiredCenter))
+            {
+                captured.Dispose();
+                displayEligibility.Invalidate();
+                System.Threading.Interlocked.CompareExchange(
+                    ref _panPreviewDisplayEligibility, null, displayEligibility);
+                return false;
+            }
+
+            var previous = _panPreviewImage;
+            var previousBase = _panPreviewRetainedBase;
+            if (_panPreviewCandidateIdentity is not null)
+                previous?.InvalidateDisplayEligibility();
+            _panPreviewImage = captured;
+            _panPreviewRetainedBase = null;
+            _panPreviewCandidateIdentity = candidate.Identity;
+            _panPreviewVisualCenter = desiredCenter;
+            captured = null;
+            previous?.Dispose();
+            previousBase?.Dispose();
+            return true;
+        }
+        catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+        {
+            captured?.Dispose();
+            displayEligibility.Invalidate();
+            System.Threading.Interlocked.CompareExchange(
+                ref _panPreviewDisplayEligibility, null, displayEligibility);
+            adapter.RecordRenderStageFault(exception);
+            return false;
+        }
+    }
+
+    private bool CanRenderCandidatePreview(AdapterFrameIdentity identity, CameraState sourceCamera) =>
+        !_disposed
+        && _presentationMode == MapPresentationMode.AdapterLive
+        && _presentationAdapter is { } adapter
+        && adapter.IsFrameCurrentForPreview(identity, sourceCamera);
+
+    private bool PanPreviewIntersects(PanPreviewImage preview, LngLat desiredCenter)
+    {
+        if (!preview.HasImage
+            || preview.Viewport.Metrics.LogicalSize.Width < Bounds.Width
+            || preview.Viewport.Metrics.LogicalSize.Height < Bounds.Height)
+        {
+            return false;
+        }
+        var offset = PanPreviewOffset(preview.Viewport, desiredCenter);
+        var imageRect = PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
+        return imageRect.Right > 0 && imageRect.Bottom > 0
+            && imageRect.X < Bounds.Width && imageRect.Y < Bounds.Height;
     }
 
     private bool PanPreviewMatches(ViewportSnapshot viewport) =>
@@ -1217,20 +1541,40 @@ public sealed partial class MapControl
 
     private void MaybeRequestPanBuffer()
     {
-        if (_panPreviewImage is not { } preview || _panPreviewCenter is not { } center)
+        if (_panPreviewImage is not { } preview || _panPreviewVisualCenter is not { } visualCenter
+            || _panPreviewCenter is not { } center || preview.Viewport.Camera.Zoom != Zoom)
             return;
         var marginX = (preview.Viewport.Metrics.LogicalSize.Width - Bounds.Width) / 2;
         var marginY = (preview.Viewport.Metrics.LogicalSize.Height - Bounds.Height) / 2;
         if (marginX <= 0 || marginY <= 0) return;
-        var offset = PanPreviewOffset(preview.Viewport, center);
+        var offset = PanPreviewOffset(preview.Viewport, visualCenter);
         if (Math.Abs(offset.X) < marginX / 2 && Math.Abs(offset.Y) < marginY / 2)
             return;
         _presentationAdapter?.RequestPanBuffer(center);
     }
 
+    private void MovePanPreviewVisualCenter(Point previous, Point current)
+    {
+        if (_panPreviewImage is not { } preview) return;
+        var visualCenter = _panPreviewVisualCenter
+            ?? WebMercator.Unproject(preview.Viewport.Camera.CenterWorld);
+        var viewport = new ViewportSnapshot(
+            CreateCamera(visualCenter, preview.Viewport.Camera.Zoom), preview.Viewport.Metrics);
+        var projector = new ScreenProjector(viewport);
+        var previousWorld = projector.Unproject(new ScreenPoint(previous.X, previous.Y));
+        var currentWorld = projector.Unproject(new ScreenPoint(current.X, current.Y));
+        var oldCenter = viewport.Camera.CenterWorld;
+        _panPreviewVisualCenter = WebMercator.Unproject(new WorldXY(
+            oldCenter.X + previousWorld.X - currentWorld.X,
+            oldCenter.Y + previousWorld.Y - currentWorld.Y));
+    }
+
     private Point PanPreviewOffset(ViewportSnapshot source, LngLat desired)
     {
-        var target = new ViewportSnapshot(CreateCamera(desired, Zoom), source.Metrics);
+        // The preview is an image at its captured zoom. While a relative
+        // zoom is pending, keep showing the moved image at that same scale
+        // until a complete frame for the new camera is admitted.
+        var target = new ViewportSnapshot(CreateCamera(desired, source.Camera.Zoom), source.Metrics);
         var sourceProjector = new ScreenProjector(source);
         var targetProjector = new ScreenProjector(target);
         var oldCenter = source.Camera.CenterWorld;
@@ -1245,28 +1589,98 @@ public sealed partial class MapControl
     private void RenderPanPreview(DrawingContext context)
     {
         if (_panPreviewImage is not { } preview) return;
-        var desired = _panPreviewCenter ?? Center;
+        if (_panPreviewCandidateIdentity is { } candidateIdentity
+            && (!preview.IsDisplayEligible
+                || !CanRenderCandidatePreview(candidateIdentity, preview.Viewport.Camera)))
+        {
+            ClearPanPreview();
+            return;
+        }
+        var traceContext = _frameTraceCollector is null ? null : CreateFrameTraceContext(preview);
+        var desired = _panPreviewVisualCenter ?? Center;
         var source = preview.Viewport;
-        if (source.Camera.Zoom != Zoom
-            || source.Metrics.LogicalSize.Width < Bounds.Width
+        if (source.Metrics.LogicalSize.Width < Bounds.Width
             || source.Metrics.LogicalSize.Height < Bounds.Height)
         {
+            if (traceContext is { } tooSmallTrace)
+                RecordFrameTrace(tooSmallTrace.Event(
+                    FrameTraceStage.Skip, FrameTraceReason.NoDrawWork,
+                    imagePresent: preview.HasImage));
+            if (_panPreviewCandidateIdentity is not null)
+            {
+                ClearPanPreview();
+                return;
+            }
             RenderRetainedAdapterFrame(context);
             return;
         }
 
         var offset = PanPreviewOffset(source, desired);
+        var imageRect = PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
+        var intersects = imageRect.Right > 0 && imageRect.Bottom > 0
+            && imageRect.X < Bounds.Width && imageRect.Y < Bounds.Height;
+        if (traceContext is { } imageTrace)
+            RecordFrameTrace(imageTrace.Event(
+                FrameTraceStage.Image,
+                preview.HasImage ? FrameTraceReason.ImagePresent : FrameTraceReason.ImageAbsent,
+                imagePresent: preview.HasImage,
+                intersects: intersects));
+        if (!preview.HasImage || !intersects)
+        {
+            if (traceContext is { } skipTrace)
+                RecordFrameTrace(skipTrace.Event(
+                    FrameTraceStage.Skip,
+                    preview.HasImage ? FrameTraceReason.Outside : FrameTraceReason.ImageAbsent,
+                    imagePresent: preview.HasImage));
+            return;
+        }
+        if (_panPreviewCandidateIdentity is { } latestCandidateIdentity)
+        {
+            BeforeCandidatePreviewHandoffForTesting?.Invoke();
+            desired = _panPreviewVisualCenter ?? Center;
+            offset = PanPreviewOffset(source, desired);
+            imageRect = PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
+            intersects = imageRect.Right > 0 && imageRect.Bottom > 0
+                && imageRect.X < Bounds.Width && imageRect.Y < Bounds.Height;
+            if (!CanRenderCandidatePreview(latestCandidateIdentity, preview.Viewport.Camera)
+                || !preview.HasImage
+                || !intersects)
+            {
+                ClearPanPreview();
+                return;
+            }
+        }
         var operation = new PanPreviewDrawOperation(
             preview,
             offset,
-            Bounds.Size);
+            Bounds.Size,
+            traceContext,
+            FrameTraceSink);
+        var isTemporaryCandidatePreview = _panPreviewCandidateIdentity is not null;
+        if (traceContext is { } transferTrace)
+            RecordFrameTrace(transferTrace.Event(FrameTraceStage.Transfer, FrameTraceReason.Started));
         try
         {
-            context.Custom(operation);
+            (PanPreviewCustomSinkForTesting ?? context.Custom)(operation);
+            if (traceContext is { } successTrace)
+                RecordFrameTrace(successTrace.Event(
+                    FrameTraceStage.Transfer, FrameTraceReason.TransferSuccess));
         }
-        catch
+        catch (Exception exception)
         {
             operation.Dispose();
+            if (traceContext is { } failedTrace)
+                RecordFrameTrace(failedTrace.Event(
+                    FrameTraceStage.Transfer,
+                    FrameTraceReason.TransferFailure,
+                    error: FrameTraceClassification.Classify(exception)));
+            if (isTemporaryCandidatePreview)
+            {
+                // A failed compositor handoff must not escape Avalonia's render
+                // dispatcher. Keep the owned image for a later redraw retry.
+                _presentationAdapter?.RecordRenderStageFault(exception);
+                return;
+            }
             throw;
         }
     }
@@ -1322,6 +1736,8 @@ public sealed partial class MapControl
         var candidateStillAccepted = ReferenceEquals(_adapterAcceptedSnapshot, transaction.CandidateSnapshot)
             && ReferenceEquals(_adapterFrameOwner, transaction.CandidateLifetime)
             && _adapterFrameIdentity == transaction.CandidateIdentity;
+        if (candidateStillAccepted)
+            System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 0);
         if (_adapterPendingRender)
         {
             _adapterPendingRender = false;
@@ -1630,7 +2046,8 @@ public sealed partial class MapControl
         if (_adapterApply || _cameraBatch) return true;
         if (_presentationMode == MapPresentationMode.AdapterLive)
         {
-            if (!_isPanning) ClearPanPreview();
+            if (_panPreviewCandidateIdentity is not null || !_isPanning)
+                ClearPanPreview();
             _presentationAdapter!.RequestCamera(new MapCamera(Center, Zoom));
             return true;
         }
@@ -1640,6 +2057,8 @@ public sealed partial class MapControl
     private bool RequestAdapterCamera(LngLat center, double zoom)
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
+        if (_panPreviewCandidateIdentity is not null)
+            ClearPanPreview();
         _presentationAdapter!.RequestCamera(new MapCamera(center, zoom));
         return true;
     }
@@ -1825,6 +2244,30 @@ public sealed partial class MapControl
         CanAdmitAdapterFrame(candidate.Identity, candidate.Snapshot);
 
     private bool CanAdmitAdapterFrame(
+        AdapterFrameCandidate candidate,
+        FrameTraceContext? traceContext)
+    {
+        if (traceContext is null) return CanAdmitAdapterFrame(candidate);
+        var admitted = CanAdmitAdapterFrameCore(
+            candidate.Identity,
+            candidate.Snapshot,
+            allowNewerIncomplete: false,
+            out var current,
+            out var reason);
+        if (traceContext is { } context)
+        {
+            var currentReason = current
+                ? FrameTraceReason.Current
+                : reason == FrameTraceReason.OverlayOnly
+                    ? FrameTraceReason.NotCheckedOverlay
+                    : reason;
+            RecordFrameTrace(context.Event(FrameTraceStage.Current, currentReason));
+            RecordFrameTrace(context.Event(FrameTraceStage.Admission, reason));
+        }
+        return admitted;
+    }
+
+    private bool CanAdmitAdapterFrame(
         AdapterFrameIdentity candidateIdentity,
         MapSnapshot candidateSnapshot) =>
         !IsOverlayOnlyFrameCandidate(candidateIdentity, candidateSnapshot)
@@ -1877,9 +2320,6 @@ public sealed partial class MapControl
         }
         if (!candidate.IsComplete && candidate.Richness == 0) return false;
         if (_adapterFrameIdentity is not { } current) return true;
-        // Once a complete frame is being presented, an incomplete refresh
-        // candidate must never replace it.  The compositor keeps the accepted
-        // operation retained until the next complete generation is ready.
         if (current.IsComplete && !candidate.IsComplete
             && !(allowNewerIncomplete && candidate.SnapshotRevision > current.SnapshotRevision))
         {
@@ -1896,6 +2336,85 @@ public sealed partial class MapControl
             if (candidate.InvalidationSequence <= current.InvalidationSequence) return false;
             if (!current.IsComplete && !candidate.IsComplete && candidate.Richness <= current.Richness) return false;
         }
+        return true;
+    }
+
+    private bool CanAdmitAdapterFrameCore(
+        AdapterFrameIdentity candidate,
+        MapSnapshot? candidateSnapshot,
+        bool allowNewerIncomplete,
+        out bool currentCheckPassed,
+        out FrameTraceReason reason)
+    {
+        currentCheckPassed = false;
+        if (candidateSnapshot is not null
+            && IsOverlayOnlyFrameCandidate(candidate, candidateSnapshot))
+        {
+            reason = FrameTraceReason.OverlayOnly;
+            return false;
+        }
+
+        if (_disposed)
+        {
+            reason = FrameTraceReason.Disposed;
+            return false;
+        }
+        if (_presentationMode != MapPresentationMode.AdapterLive)
+        {
+            reason = FrameTraceReason.NotAdapter;
+            return false;
+        }
+        if (!_presentationAdapter!.IsFrameCurrent(candidate))
+        {
+            reason = FrameTraceReason.Stale;
+            return false;
+        }
+        currentCheckPassed = true;
+
+        if (!candidate.IsComplete && candidate.Richness == 0)
+        {
+            reason = FrameTraceReason.IncompleteEmpty;
+            return false;
+        }
+        if (_adapterFrameIdentity is not { } current)
+        {
+            reason = FrameTraceReason.Admitted;
+            return true;
+        }
+        // Once a complete frame is being presented, an incomplete refresh
+        // candidate must never replace it.  The compositor keeps the accepted
+        // operation retained until the next complete generation is ready.
+        if (current.IsComplete && !candidate.IsComplete
+            && !(allowNewerIncomplete && candidate.SnapshotRevision > current.SnapshotRevision))
+        {
+            reason = FrameTraceReason.CompleteRetained;
+            return false;
+        }
+        if (candidate.SnapshotRevision < current.SnapshotRevision)
+        {
+            reason = FrameTraceReason.OlderRevision;
+            return false;
+        }
+        if (candidate.SnapshotRevision == current.SnapshotRevision)
+        {
+            if (candidate.SessionGeneration != current.SessionGeneration
+                || !BindingIdsEqual(candidate.BindingIds, current.BindingIds))
+            {
+                reason = FrameTraceReason.SessionMismatch;
+                return false;
+            }
+            if (candidate.InvalidationSequence <= current.InvalidationSequence)
+            {
+                reason = FrameTraceReason.InvalidationNotNewer;
+                return false;
+            }
+            if (!current.IsComplete && !candidate.IsComplete && candidate.Richness <= current.Richness)
+            {
+                reason = FrameTraceReason.NotRicher;
+                return false;
+            }
+        }
+        reason = FrameTraceReason.Admitted;
         return true;
     }
 

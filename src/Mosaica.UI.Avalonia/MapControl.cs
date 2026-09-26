@@ -13,10 +13,142 @@ using Avalonia.Threading;
 
 namespace Mosaica.UI.Avalonia;
 
+// Fixed, value-only events shared with the compositor operations. These types
+// deliberately have no fields capable of carrying user strings or locations.
+internal enum FrameTraceStage : byte
+{
+    Request,
+    Candidate,
+    Current,
+    Admission,
+    Transfer,
+    Image,
+    RenderStart,
+    Draw,
+    Skip,
+    RenderEnd,
+    RenderException,
+}
+
+internal enum FrameTraceKind : byte
+{
+    Request,
+    Accepted,
+    Preview,
+}
+
+internal enum FrameTraceReason : byte
+{
+    None,
+    CandidateAbsent,
+    CandidateAcquired,
+    TransferInProgress,
+    Current,
+    Stale,
+    NotCheckedOverlay,
+    Admitted,
+    OverlayOnly,
+    Disposed,
+    NotAdapter,
+    IncompleteEmpty,
+    CompleteRetained,
+    OlderRevision,
+    SessionMismatch,
+    InvalidationNotNewer,
+    NotRicher,
+    Started,
+    TransferSuccess,
+    TransferFailure,
+    ImagePresent,
+    ImageAbsent,
+    Intersects,
+    Outside,
+    MissingSkia,
+    OperationDisposed,
+    NoDrawWork,
+    Drawn,
+    Completed,
+    Failed,
+    RecordFailure,
+}
+
+internal enum FrameTraceErrorKind : byte
+{
+    None,
+    Cancelled,
+    Disposed,
+    Argument,
+    InvalidOperation,
+    Other,
+}
+
+internal readonly record struct FrameTraceContext(
+    long SessionId,
+    long OperationId,
+    FrameTraceKind Kind,
+    ulong Revision,
+    long Generation,
+    long SubmissionRevision,
+    long InvalidationSequence,
+    int ItemCount,
+    bool Complete)
+{
+    internal FrameTraceRecord Event(
+        FrameTraceStage stage,
+        FrameTraceReason reason,
+        bool imagePresent = false,
+        bool intersects = false,
+        FrameTraceErrorKind error = FrameTraceErrorKind.None,
+        FrameTraceIdentity? identityOverride = null) =>
+        new(this, stage, reason, imagePresent, intersects, error, identityOverride);
+}
+
+internal readonly record struct FrameTraceIdentity(
+    ulong Revision,
+    long Generation,
+    long SubmissionRevision,
+    long InvalidationSequence,
+    int ItemCount,
+    bool Complete)
+{
+    internal static FrameTraceIdentity From(AdapterFrameIdentity identity) => new(
+        identity.SnapshotRevision,
+        identity.SessionGeneration,
+        identity.SubmissionRevision,
+        identity.InvalidationSequence,
+        identity.ItemCount,
+        identity.IsComplete);
+}
+
+internal readonly record struct FrameTraceRecord(
+    FrameTraceContext Context,
+    FrameTraceStage Stage,
+    FrameTraceReason Reason,
+    bool ImagePresent,
+    bool Intersects,
+    FrameTraceErrorKind Error,
+    FrameTraceIdentity? IdentityOverride);
+
+internal static class FrameTraceClassification
+{
+    internal static FrameTraceErrorKind Classify(Exception exception) =>
+        exception switch
+        {
+            OperationCanceledException => FrameTraceErrorKind.Cancelled,
+            ObjectDisposedException => FrameTraceErrorKind.Disposed,
+            ArgumentException => FrameTraceErrorKind.Argument,
+            InvalidOperationException => FrameTraceErrorKind.InvalidOperation,
+            _ => FrameTraceErrorKind.Other,
+        };
+}
+
 /// <summary>Avalonia map control for the Stage1 camera and display adapter.</summary>
 public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsyncDisposable
 {
+    private static long _nextFrameTraceSessionId;
     private readonly MapController _controller;
+    private readonly FrameTraceCollector? _frameTraceCollector;
+    private readonly Action<FrameTraceRecord>? _frameTraceSink;
     private readonly CameraRefreshCoalescer _interactiveRefresh;
     private bool _cameraBatch;
     private bool _disposed;
@@ -37,10 +169,17 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private Point _previousPointer;
     private PanPreviewImage? _panPreviewImage;
     private PanPreviewImage? _panPreviewRetainedBase;
+    private PanPreviewDisplayEligibility? _panPreviewDisplayEligibility;
+    private AdapterFrameIdentity? _panPreviewCandidateIdentity;
     private LngLat? _panPreviewCenter;
+    private LngLat? _panPreviewVisualCenter;
+    private int _suppressRetainedFrameForPanPreview;
     private bool _panPreviewCaptureAttempted;
     private int _invalidateRequestCount;
     private int _renderPassCount;
+
+    internal Action? AfterCandidatePreviewCaptureForTesting { get; set; }
+    internal Action? BeforeCandidatePreviewHandoffForTesting { get; set; }
 
     private const double WheelZoomStep = 0.25;
 
@@ -94,6 +233,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             timeProvider: timeProvider,
             tileVisibilityNotification: OnTileVisibilityNotification,
             runtimeInvalidate: OnRuntimeInvalidate);
+        _frameTraceCollector = TryCreateFrameTraceCollector();
+        _frameTraceSink = _frameTraceCollector is null ? null : RecordFrameTrace;
         _interactiveRefresh = new CameraRefreshCoalescer(
             animationFrameScheduler ?? new AvaloniaAnimationFrameScheduler(this),
             _controller.Refresh);
@@ -381,6 +522,115 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     internal int RenderPassCountForTesting => Volatile.Read(ref _renderPassCount);
     internal bool IsAnimationFramePendingForTesting => _interactiveRefresh.IsFramePending;
     internal Exception? DisposeFaultForTesting => _disposeFault;
+    internal Action? FrameTraceRecordFailureForTesting { get; set; }
+
+    internal void RecordFrameTraceForTesting(int count)
+    {
+        if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+        var collector = _frameTraceCollector;
+        if (collector is null) return;
+        var context = new FrameTraceContext(
+            collector.SessionId,
+            long.MaxValue,
+            FrameTraceKind.Accepted,
+            ulong.MaxValue,
+            long.MinValue,
+            long.MaxValue,
+            long.MinValue,
+            int.MaxValue,
+            true);
+        for (var index = 0; index < count; index++)
+            RecordFrameTrace(context.Event(
+                FrameTraceStage.RenderException,
+                FrameTraceReason.Failed,
+                imagePresent: true,
+                intersects: true,
+                error: FrameTraceErrorKind.InvalidOperation));
+    }
+
+    private static FrameTraceCollector? TryCreateFrameTraceCollector()
+    {
+        try
+        {
+            return string.Equals(
+                    Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE"),
+                    "1",
+                    StringComparison.Ordinal)
+                ? new FrameTraceCollector(Interlocked.Increment(ref _nextFrameTraceSessionId))
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private FrameTraceContext? CreateFrameTraceContext(
+        AdapterFrameIdentity identity,
+        bool allocateOperation = true,
+        FrameTraceKind kind = FrameTraceKind.Accepted)
+    {
+        var collector = _frameTraceCollector;
+        if (collector is null) return null;
+        return new FrameTraceContext(
+            collector.SessionId,
+            allocateOperation ? collector.NextOperationId() : 0,
+            kind,
+            identity.SnapshotRevision,
+            identity.SessionGeneration,
+            identity.SubmissionRevision,
+            identity.InvalidationSequence,
+            identity.ItemCount,
+            identity.IsComplete);
+    }
+
+    private FrameTraceContext? CreateFrameTraceContext(PanPreviewImage preview)
+    {
+        var collector = _frameTraceCollector;
+        if (collector is null) return null;
+        var origin = preview.TraceContext;
+        if (origin is { } existing)
+            return existing with { OperationId = collector.NextOperationId() };
+        if (_adapterFrameIdentity is { } identity)
+            return CreateFrameTraceContext(identity, kind: FrameTraceKind.Preview);
+        return new FrameTraceContext(
+            collector.SessionId, collector.NextOperationId(), FrameTraceKind.Preview,
+            0, 0, 0, 0, 0, false);
+    }
+
+    private void RecordFrameTrace(FrameTraceRecord traceEvent)
+    {
+        var collector = _frameTraceCollector;
+        if (collector is null) return;
+        try
+        {
+            FrameTraceRecordFailureForTesting?.Invoke();
+            collector.Record(traceEvent);
+        }
+        catch
+        {
+            collector.RecordDrop();
+        }
+    }
+
+    private Action<FrameTraceRecord>? FrameTraceSink => _frameTraceSink;
+
+    private bool IsFrameCurrentWithTrace(AdapterFrameIdentity identity, FrameTraceContext? context)
+    {
+        var current = _presentationAdapter!.IsFrameCurrent(identity);
+        if (context is { } traceContext)
+            RecordFrameTrace(traceContext.Event(
+                FrameTraceStage.Current,
+                current ? FrameTraceReason.Current : FrameTraceReason.Stale));
+        return current;
+    }
+
+    private static bool TraceRectIntersects(Size rectSize, Size viewportSize)
+    {
+        var width = Math.Max(0, Math.Min(rectSize.Width, viewportSize.Width));
+        var height = Math.Max(0, Math.Min(rectSize.Height, viewportSize.Height));
+        return width > 0 && height > 0;
+    }
     internal void UpdatePresentationViewportForTesting(SizeD logicalSize, double deviceScale) =>
         UpdatePresentationViewport(logicalSize, deviceScale);
 
@@ -538,6 +788,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         var requestedCenter = WebMercator.Unproject(newCenterWorld);
         if (_presentationMode == MapPresentationMode.AdapterLive
             && _panPreviewImage is null
+            && System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) == 0
             && !_panPreviewCaptureAttempted)
         {
             _panPreviewCaptureAttempted = true;
@@ -545,6 +796,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
         if (_panPreviewImage is not null)
         {
+            MovePanPreviewVisualCenter(_previousPointer, current);
             _panPreviewCenter = requestedCenter;
             MaybeRequestPanBuffer();
             RequestInvalidate();
@@ -607,7 +859,6 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             var accepted = _presentationAdapter!.RequestRelativeZoom(
                 delta * WheelZoomStep, new ScreenPoint(pointer.X, pointer.Y));
-            if (accepted) ClearPanPreview();
             return accepted;
         }
 
@@ -693,6 +944,114 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             // the public DisposeAsync completion or stop the caller-owned
             // resource cleanup that follows it.
             Interlocked.CompareExchange(ref _disposeFault, exception, null);
+        }
+        finally
+        {
+            _frameTraceCollector?.Dump();
+        }
+    }
+
+    private sealed class FrameTraceCollector
+    {
+        private const int Capacity = 256;
+        private readonly object _gate = new();
+        private readonly FrameTraceRecord[] _ring = new FrameTraceRecord[Capacity];
+        private int _next;
+        private int _count;
+        private long _nextOperationId;
+        private long _overwritten;
+        private long _dropped;
+        private int _dumped;
+
+        internal FrameTraceCollector(long sessionId) => SessionId = sessionId;
+
+        internal long SessionId { get; }
+        internal long NextOperationId() => Interlocked.Increment(ref _nextOperationId);
+
+        internal void Record(FrameTraceRecord traceEvent)
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    if (_dumped != 0)
+                    {
+                        _dropped++;
+                        return;
+                    }
+
+                    _ring[_next] = traceEvent;
+                    _next = (_next + 1) % Capacity;
+                    if (_count == Capacity) _overwritten++;
+                    else _count++;
+                }
+            }
+            catch
+            {
+                RecordDrop();
+            }
+        }
+
+        internal void RecordDrop()
+        {
+            try { Interlocked.Increment(ref _dropped); }
+            catch { }
+        }
+
+        internal void Dump()
+        {
+            if (Interlocked.Exchange(ref _dumped, 1) != 0) return;
+
+            // This is a point-in-time snapshot. A compositor callback may arrive
+            // later and be counted as dropped without changing the already-written
+            // header; therefore an absent RenderEnd in the dump is not proof that
+            // the operation never executed.
+            FrameTraceRecord[] snapshot;
+            long overwritten;
+            long dropped;
+            try
+            {
+                lock (_gate)
+                {
+                    snapshot = new FrameTraceRecord[_count];
+                    var start = (_next - _count + Capacity) % Capacity;
+                    for (var index = 0; index < _count; index++)
+                        snapshot[index] = _ring[(start + index) % Capacity];
+                    overwritten = _overwritten;
+                    dropped = _dropped;
+                }
+            }
+            catch
+            {
+                RecordDrop();
+                return;
+            }
+
+            try
+            {
+                var output = Console.Out;
+                output.WriteLine($"FRAME_TRACE_BEGIN s={SessionId} n={snapshot.Length} over={overwritten} drop={dropped}");
+                foreach (var traceEvent in snapshot)
+                    output.WriteLine(FormatFrameTraceEvent(traceEvent));
+                output.WriteLine($"FRAME_TRACE_END s={SessionId}");
+            }
+            catch
+            {
+                // stdout is best effort and must not change shutdown.
+            }
+        }
+
+        private static string FormatFrameTraceEvent(FrameTraceRecord item)
+        {
+            var context = item.Context;
+            var identity = item.IdentityOverride;
+            var revision = identity?.Revision ?? context.Revision;
+            var generation = identity?.Generation ?? context.Generation;
+            var submission = identity?.SubmissionRevision ?? context.SubmissionRevision;
+            var invalidation = identity?.InvalidationSequence ?? context.InvalidationSequence;
+            var itemCount = identity?.ItemCount ?? context.ItemCount;
+            var complete = identity?.Complete ?? context.Complete;
+            return $"FRAME_TRACE s={context.SessionId} o={context.OperationId} k={context.Kind} st={item.Stage} r={item.Reason} rev={revision} gen={generation} sub={submission} inv={invalidation} n={itemCount} c={(complete ? 1 : 0)} img={(item.ImagePresent ? 1 : 0)} hit={(item.Intersects ? 1 : 0)} err={item.Error}";
         }
     }
 
@@ -1166,6 +1525,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         if (_panPreviewImage is not null)
         {
+            var isTemporaryCandidatePreview = _panPreviewCandidateIdentity is not null;
             if (_panPreviewCenter is { } center)
             {
                 if (_presentationAdapter?.RequestCamera(new MapCamera(center, Zoom)) != true)
@@ -1175,6 +1535,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             {
                 ClearPanPreview();
             }
+            if (isTemporaryCandidatePreview)
+                ClearPanPreview();
         }
         var pointer = _activePointer;
         _isPanning = false;
@@ -1194,5 +1556,24 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             pointer.Capture(null);
         }
+    }
+
+    internal void RevokeTemporaryPanPreviewForNewRequest()
+    {
+        var eligibility = System.Threading.Volatile.Read(ref _panPreviewDisplayEligibility);
+        if (eligibility is null) return;
+        System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
+        eligibility.Invalidate();
+    }
+
+    internal void RetireTemporaryPanPreviewForNewRequest()
+    {
+        if (global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
+            && _panPreviewCandidateIdentity is not null)
+        {
+            ClearPanPreview();
+            return;
+        }
+        RevokeTemporaryPanPreviewForNewRequest();
     }
 }

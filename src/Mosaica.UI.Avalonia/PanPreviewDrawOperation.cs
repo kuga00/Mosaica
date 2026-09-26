@@ -12,6 +12,38 @@ using SkiaSharp;
 namespace Mosaica.UI.Avalonia;
 
 /// <summary>
+/// Separates a temporary candidate's right to be displayed from ownership of
+/// its captured pixels. Queued compositor operations can keep the image alive
+/// while this lease prevents a stale candidate from being drawn.
+/// </summary>
+internal sealed class PanPreviewDisplayEligibility
+{
+    private readonly object _gate = new();
+    private bool _eligible = true;
+
+    internal bool IsEligible
+    {
+        get { lock (_gate) return _eligible; }
+    }
+
+    internal bool TryDraw(Action draw)
+    {
+        ArgumentNullException.ThrowIfNull(draw);
+        lock (_gate)
+        {
+            if (!_eligible) return false;
+            draw();
+            return true;
+        }
+    }
+
+    internal void Invalidate()
+    {
+        lock (_gate) _eligible = false;
+    }
+}
+
+/// <summary>
 /// A raster of the last accepted map and overlays. The control owns one reference;
 /// each queued compositor operation owns another, so replacement cannot dispose
 /// pixels before Avalonia has rendered or discarded that operation.
@@ -25,16 +57,45 @@ internal sealed class PanPreviewImage : IDisposable
     private readonly object _gate = new();
     private SKImage? _image;
     private int _references = 1;
+    private readonly PanPreviewDisplayEligibility? _displayEligibility;
 
-    private PanPreviewImage(SKImage image, ViewportSnapshot viewport)
+    private PanPreviewImage(
+        SKImage image,
+        ViewportSnapshot viewport,
+        FrameTraceContext? traceContext,
+        PanPreviewDisplayEligibility? displayEligibility = null)
     {
         _image = image;
         Viewport = viewport;
+        TraceContext = traceContext;
+        _displayEligibility = displayEligibility;
     }
 
-    internal ViewportSnapshot Viewport { get; }
+    internal static PanPreviewImage CreateForTesting(SKImage image, ViewportSnapshot viewport) =>
+        new(image, viewport, traceContext: null);
 
-    internal static PanPreviewImage Capture(AcceptedFrameLifetime lifetime, MapSnapshot? snapshot)
+    internal ViewportSnapshot Viewport { get; }
+    internal FrameTraceContext? TraceContext { get; }
+    internal bool HasImage { get { lock (_gate) return _image is not null; } }
+    internal bool IsDisplayEligible => _displayEligibility?.IsEligible ?? true;
+
+    internal bool TryDrawIfEligible(Action draw) =>
+        _displayEligibility?.TryDraw(draw) ?? DrawWithoutEligibility(draw);
+
+    private static bool DrawWithoutEligibility(Action draw)
+    {
+        ArgumentNullException.ThrowIfNull(draw);
+        draw();
+        return true;
+    }
+
+    internal void InvalidateDisplayEligibility() => _displayEligibility?.Invalidate();
+
+    internal static PanPreviewImage Capture(
+        AcceptedFrameLifetime lifetime,
+        MapSnapshot? snapshot,
+        FrameTraceContext? traceContext = null,
+        PanPreviewDisplayEligibility? displayEligibility = null)
     {
         using var reference = lifetime.TryAcquirePresentationReference()
             ?? throw new InvalidOperationException("The accepted frame was retired before pan capture.");
@@ -68,39 +129,51 @@ internal sealed class PanPreviewImage : IDisposable
 
         return new PanPreviewImage(
             raster.Snapshot(),
-            viewport);
+            viewport,
+            traceContext,
+            displayEligibility);
     }
 
     internal static PanPreviewImage CaptureProgress(
         AcceptedFrameLifetime lifetime,
         PanPreviewImage previous,
-        Point previousOffset)
+        ViewportSnapshot outputViewport,
+        Point previousOffset,
+        Point candidateOffset,
+        FrameTraceContext? traceContext = null)
     {
         ArgumentNullException.ThrowIfNull(previous);
         using var reference = lifetime.TryAcquirePresentationReference()
             ?? throw new InvalidOperationException("The frame was retired before pan progress capture.");
-        var viewport = reference.Frame.Viewport;
-        if (viewport.Metrics != previous.Viewport.Metrics)
-            throw new ArgumentException("Pan progress requires matching viewport metrics.", nameof(previous));
-        var size = viewport.Metrics.PhysicalSize;
+        var candidateViewport = reference.Frame.Viewport;
+        if (!CanCompositeProgress(previous.Viewport, outputViewport)
+            || !CanCompositeProgress(candidateViewport, outputViewport))
+            throw new ArgumentException("Pan progress requires compatible viewport scale and metrics.", nameof(previous));
+        var size = outputViewport.Metrics.PhysicalSize;
         if (!double.IsFinite(size.Width) || !double.IsFinite(size.Height)
             || size.Width < 1 || size.Height < 1
             || size.Width * size.Height > 64_000_000)
-            throw new ArgumentOutOfRangeException(nameof(viewport), "Pan progress backing is too large.");
+            throw new ArgumentOutOfRangeException(nameof(outputViewport), "Pan progress backing is too large.");
         using var raster = SKSurface.Create(new SKImageInfo(
             checked((int)Math.Ceiling(size.Width)),
             checked((int)Math.Ceiling(size.Height)),
             SKColorType.Rgba8888,
             SKAlphaType.Premul)) ?? throw new InvalidOperationException("Pan progress surface could not be created.");
-        raster.Canvas.Scale((float)viewport.Metrics.DeviceScale);
-        var width = (float)viewport.Metrics.LogicalSize.Width;
-        var height = (float)viewport.Metrics.LogicalSize.Height;
+        raster.Canvas.Scale((float)outputViewport.Metrics.DeviceScale);
+        var width = (float)outputViewport.Metrics.LogicalSize.Width;
+        var height = (float)outputViewport.Metrics.LogicalSize.Height;
         CompositeProgress(raster.Canvas, previous.Image, reference.GetBufferedImage(),
             SKRect.Create((float)previousOffset.X, (float)previousOffset.Y, width, height),
-            SKRect.Create(0, 0, width, height));
+            SKRect.Create((float)candidateOffset.X, (float)candidateOffset.Y, width, height));
         raster.Canvas.Flush();
-        return new PanPreviewImage(raster.Snapshot(), viewport);
+        return new PanPreviewImage(raster.Snapshot(), outputViewport, traceContext);
     }
+
+    internal static bool CanCompositeProgress(ViewportSnapshot previous, ViewportSnapshot candidate) =>
+        previous.Metrics == candidate.Metrics
+        && previous.Camera.Zoom == candidate.Camera.Zoom
+        && previous.Camera.BearingDegrees == candidate.Camera.BearingDegrees
+        && previous.Camera.PaddingLogical == candidate.Camera.PaddingLogical;
 
     internal static void CompositeProgress(
         SKCanvas canvas, SKImage previous, SKImage candidate, SKRect previousRect, SKRect candidateRect)
@@ -157,16 +230,32 @@ internal sealed class PanPreviewImage : IDisposable
 /// <summary>A lightweight translation of a captured frame during pointer panning.</summary>
 internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
 {
+    private static Func<ImmediateDrawingContext, ISkiaSharpApiLeaseFeature?>? FeatureLookupObserver;
     private readonly object _gate = new();
     private readonly PanPreviewImage _preview;
     private readonly Point _offset;
+    private readonly FrameTraceContext? _traceContext;
+    private readonly Action<FrameTraceRecord>? _trace;
     private int _disposed;
 
-    internal PanPreviewDrawOperation(PanPreviewImage preview, Point offset, Size visibleSize)
+    internal static Func<ImmediateDrawingContext, ISkiaSharpApiLeaseFeature?>? FeatureLookupForTesting
+    {
+        get => Volatile.Read(ref FeatureLookupObserver);
+        set => Volatile.Write(ref FeatureLookupObserver, value);
+    }
+
+    internal PanPreviewDrawOperation(
+        PanPreviewImage preview,
+        Point offset,
+        Size visibleSize,
+        FrameTraceContext? traceContext = null,
+        Action<FrameTraceRecord>? trace = null)
     {
         _preview = preview ?? throw new ArgumentNullException(nameof(preview));
         if (!preview.TryAcquire()) throw new ObjectDisposedException(nameof(preview));
         _offset = offset;
+        _traceContext = traceContext;
+        _trace = trace;
         Bounds = new Rect(0, 0, visibleSize.Width, visibleSize.Height);
     }
 
@@ -179,28 +268,122 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
     {
         lock (_gate)
         {
-            if (_disposed != 0) return;
-            var feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
-            if (feature is null) return;
-            using var lease = feature.Lease();
-            var canvas = lease.SkCanvas;
-            var save = canvas.Save();
+            if (_traceContext is null || _trace is null)
+            {
+                RenderUntracedLocked(context);
+                return;
+            }
+
+            Trace(FrameTraceStage.RenderStart, FrameTraceReason.Started);
+            var failed = false;
+            var failureKind = FrameTraceErrorKind.None;
             try
             {
-                canvas.ClipRect(SKRect.Create(0, 0, (float)Bounds.Width, (float)Bounds.Height));
-                canvas.DrawImage(
-                    _preview.Image,
-                    SKRect.Create(
-                        (float)(_offset.X - (_preview.Viewport.Metrics.LogicalSize.Width - Bounds.Width) / 2),
-                        (float)(_offset.Y - (_preview.Viewport.Metrics.LogicalSize.Height - Bounds.Height) / 2),
-                        (float)_preview.Viewport.Metrics.LogicalSize.Width,
-                        (float)_preview.Viewport.Metrics.LogicalSize.Height));
+                if (_disposed != 0)
+                {
+                    Trace(FrameTraceStage.Skip, FrameTraceReason.OperationDisposed);
+                    return;
+                }
+                if (!_preview.IsDisplayEligible)
+                {
+                    Trace(FrameTraceStage.Skip, FrameTraceReason.Stale);
+                    return;
+                }
+                var featureLookup = FeatureLookupForTesting;
+                var feature = featureLookup is null
+                    ? context.TryGetFeature<ISkiaSharpApiLeaseFeature>()
+                    : featureLookup(context);
+                if (feature is null)
+                {
+                    Trace(FrameTraceStage.Skip, FrameTraceReason.MissingSkia);
+                    return;
+                }
+                using var lease = feature.Lease();
+                var canvas = lease.SkCanvas;
+                var save = canvas.Save();
+                var drawn = false;
+                try
+                {
+                    canvas.ClipRect(SKRect.Create(0, 0, (float)Bounds.Width, (float)Bounds.Height));
+                    drawn = _preview.TryDrawIfEligible(() =>
+                    {
+                        Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
+                        canvas.DrawImage(
+                            _preview.Image,
+                            SKRect.Create(
+                                (float)(_offset.X - (_preview.Viewport.Metrics.LogicalSize.Width - Bounds.Width) / 2),
+                                (float)(_offset.Y - (_preview.Viewport.Metrics.LogicalSize.Height - Bounds.Height) / 2),
+                                (float)_preview.Viewport.Metrics.LogicalSize.Width,
+                                (float)_preview.Viewport.Metrics.LogicalSize.Height));
+                    });
+                    if (!drawn) Trace(FrameTraceStage.Skip, FrameTraceReason.Stale);
+                }
+                finally
+                {
+                    canvas.RestoreToCount(save);
+                }
+            }
+            catch (Exception exception)
+            {
+                failed = true;
+                failureKind = FrameTraceClassification.Classify(exception);
+                Trace(
+                    FrameTraceStage.RenderException,
+                    FrameTraceReason.Failed,
+                    failureKind);
+                throw;
             }
             finally
             {
-                canvas.RestoreToCount(save);
+                Trace(
+                    FrameTraceStage.RenderEnd,
+                    failed ? FrameTraceReason.Failed : FrameTraceReason.Completed,
+                    failureKind);
             }
         }
+    }
+
+    private void RenderUntracedLocked(ImmediateDrawingContext context)
+    {
+        if (_disposed != 0 || !_preview.IsDisplayEligible) return;
+        var feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+        if (feature is null) return;
+        using var lease = feature.Lease();
+        var canvas = lease.SkCanvas;
+        var save = canvas.Save();
+        try
+        {
+            canvas.ClipRect(SKRect.Create(0, 0, (float)Bounds.Width, (float)Bounds.Height));
+            var imageRect = ImageRect(_preview, _offset, Bounds.Size);
+            _preview.TryDrawIfEligible(() => canvas.DrawImage(
+                    _preview.Image,
+                    SKRect.Create(
+                        (float)imageRect.X,
+                        (float)imageRect.Y,
+                        (float)imageRect.Width,
+                        (float)imageRect.Height)));
+        }
+        finally
+        {
+            canvas.RestoreToCount(save);
+        }
+    }
+
+    internal static Rect ImageRect(PanPreviewImage preview, Point offset, Size visibleSize) =>
+        new(
+            offset.X - (preview.Viewport.Metrics.LogicalSize.Width - visibleSize.Width) / 2,
+            offset.Y - (preview.Viewport.Metrics.LogicalSize.Height - visibleSize.Height) / 2,
+            preview.Viewport.Metrics.LogicalSize.Width,
+            preview.Viewport.Metrics.LogicalSize.Height);
+
+    private void Trace(
+        FrameTraceStage stage,
+        FrameTraceReason reason,
+        FrameTraceErrorKind error = FrameTraceErrorKind.None)
+    {
+        if (_traceContext is not { } context || _trace is null) return;
+        try { _trace(context.Event(stage, reason, _preview.HasImage, false, error)); }
+        catch { }
     }
 
     public void Dispose()

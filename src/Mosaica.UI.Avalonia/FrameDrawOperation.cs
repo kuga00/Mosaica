@@ -212,6 +212,8 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly HostingFrameId? _hostingFrame = null;
     private readonly UiRenderAttemptId? _renderAttempt;
     private readonly LabelPathUiScope? _uiScope;
+    private readonly FrameTraceContext? _traceContext = null;
+    private readonly Action<FrameTraceRecord>? _trace = null;
     private int _executionStarted;
     private int _disposeCount;
 
@@ -325,10 +327,16 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         Bounds = new Rect(0, 0, frame.Viewport.Metrics.LogicalSize.Width, frame.Viewport.Metrics.LogicalSize.Height);
     }
 
-    internal FrameDrawOperation(AcceptedFrameReference frameReference, SizeD? visibleSize = null)
+    internal FrameDrawOperation(
+        AcceptedFrameReference frameReference,
+        SizeD? visibleSize = null,
+        FrameTraceContext? traceContext = null,
+        Action<FrameTraceRecord>? trace = null)
     {
         _acceptedFrameReference = frameReference ?? throw new ArgumentNullException(nameof(frameReference));
         _acceptedVisibleSize = visibleSize;
+        _traceContext = traceContext;
+        _trace = trace;
         var frame = frameReference.Frame;
         _viewport = frame.Viewport;
         _items = Array.Empty<FrameDrawItem>();
@@ -394,7 +402,16 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     {
         lock (_gate)
         {
+            if (_traceContext is null || _trace is null)
+            {
+                RenderUntracedLocked(context);
+                return;
+            }
+
             Interlocked.Exchange(ref _executionStarted, 1);
+            Trace(FrameTraceStage.RenderStart, FrameTraceReason.Started);
+            var failed = false;
+            var failureKind = FrameTraceErrorKind.None;
             if (_hostingFrame is { } startedFrame && _renderAttempt is { } startedAttempt)
             {
                 _labelPathDiagnostics?.RecordUiRender(
@@ -407,6 +424,8 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
 
             try
             {
+                if (_disposed)
+                    Trace(FrameTraceStage.Skip, FrameTraceReason.OperationDisposed);
                 RunRenderBodyLocked(() =>
                 {
                     RenderOperationObserverForTesting?.Invoke(this);
@@ -423,8 +442,11 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                         detail: "Avalonia custom operation completed");
                 }
             }
-            catch
+            catch (Exception exception)
             {
+                failed = true;
+                failureKind = FrameTraceClassification.Classify(exception);
+                Trace(FrameTraceStage.RenderException, FrameTraceReason.Failed, failureKind);
                 if (_hostingFrame is { } failedFrame && _renderAttempt is { } failedAttempt)
                 {
                     _labelPathDiagnostics?.RecordUiRender(
@@ -443,8 +465,73 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 // submission.  Its token makes completion idempotent and
                 // guarantees active=0 on success, failure, or an early return
                 // from RenderCore (for example a missing Skia feature).
-                _uiScope?.Complete();
+                try
+                {
+                    _uiScope?.Complete();
+                }
+                catch (Exception cleanupException)
+                {
+                    failureKind = FrameTraceClassification.Classify(cleanupException);
+                    Trace(FrameTraceStage.RenderException, FrameTraceReason.Failed, failureKind);
+                    Trace(FrameTraceStage.RenderEnd, FrameTraceReason.Failed, failureKind);
+                    throw;
+                }
+
+                Trace(
+                    FrameTraceStage.RenderEnd,
+                    failed ? FrameTraceReason.Failed : FrameTraceReason.Completed,
+                    failureKind);
             }
+        }
+    }
+
+    private void RenderUntracedLocked(global::Avalonia.Media.ImmediateDrawingContext context)
+    {
+        Interlocked.Exchange(ref _executionStarted, 1);
+        if (_hostingFrame is { } startedFrame && _renderAttempt is { } startedAttempt)
+        {
+            _labelPathDiagnostics?.RecordUiRender(
+                startedAttempt,
+                LabelDiagnosticOutcome.ExecutionStarted,
+                LabelDiagnosticReason.Drawn,
+                startedFrame,
+                detail: "Avalonia custom operation started");
+        }
+
+        try
+        {
+            RunRenderBodyLocked(() =>
+            {
+                RenderOperationObserverForTesting?.Invoke(this);
+                ArgumentNullException.ThrowIfNull(context);
+                RenderCore(ResolveFeature(context));
+            });
+            if (_hostingFrame is { } completedFrame && _renderAttempt is { } completedAttempt)
+            {
+                _labelPathDiagnostics?.RecordUiRender(
+                    completedAttempt,
+                    LabelDiagnosticOutcome.ExecutionCompleted,
+                    LabelDiagnosticReason.Drawn,
+                    completedFrame,
+                    detail: "Avalonia custom operation completed");
+            }
+        }
+        catch
+        {
+            if (_hostingFrame is { } failedFrame && _renderAttempt is { } failedAttempt)
+            {
+                _labelPathDiagnostics?.RecordUiRender(
+                    failedAttempt,
+                    LabelDiagnosticOutcome.ExecutionFailed,
+                    LabelDiagnosticReason.DrawException,
+                    failedFrame,
+                    detail: "Avalonia custom operation failed");
+            }
+            throw;
+        }
+        finally
+        {
+            _uiScope?.Complete();
         }
     }
 
@@ -459,14 +546,17 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
 
     private void RenderCore(ISkiaSharpApiLeaseFeature? feature)
     {
+        var tracing = _traceContext is not null && _trace is not null;
         if (feature is null)
         {
+            if (tracing) Trace(FrameTraceStage.Skip, FrameTraceReason.MissingSkia);
             return;
         }
 
         var multiSourceFrame = _acceptedFrameReference?.Frame;
         if (_mapFrame is not null || multiSourceFrame is not null)
         {
+            if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
             if (multiSourceFrame is not null
                 && _acceptedVisibleSize is { } visible
                 && (visible.Width < _viewport.Metrics.LogicalSize.Width
@@ -574,6 +664,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 true);
             if (!frame.IsNoOp)
             {
+                if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
                 foreach (var item in _items)
                 {
                     RenderStageObserverForTesting?.Invoke("DrawTile");
@@ -585,6 +676,10 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                     RenderStageObserverForTesting?.Invoke("DrawLabels");
                     _labelPass.Renderer.DrawLabels(frame, labelPlan!);
                 }
+            }
+            else
+            {
+                if (tracing) Trace(FrameTraceStage.Skip, FrameTraceReason.NoDrawWork);
             }
         }
         catch (Exception exception)
@@ -841,6 +936,16 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
 
         BeforeRenderForTesting?.Invoke();
         body();
+    }
+
+    private void Trace(
+        FrameTraceStage stage,
+        FrameTraceReason reason,
+        FrameTraceErrorKind error = FrameTraceErrorKind.None)
+    {
+        if (_traceContext is not { } context || _trace is null) return;
+        try { _trace(context.Event(stage, reason, imagePresent: _acceptedFrameReference is not null, error: error)); }
+        catch { }
     }
 
     private static bool IsProcessFatal(Exception exception) =>

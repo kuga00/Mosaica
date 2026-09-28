@@ -9,6 +9,7 @@
     <ProjectReference Include="..\..\src\Mosaica.UI.Avalonia\Mosaica.UI.Avalonia.csproj" />
     <ProjectReference Include="..\..\src\Mosaica.Control\Mosaica.Control.csproj" />
     <ProjectReference Include="..\..\src\Mosaica.Rendering.Skia\Mosaica.Rendering.Skia.csproj" />
+    <Compile Include="..\Mosaica.Hosting.Skia.Tests\R0PerformanceProtocol.cs" Link="R0PerformanceProtocol.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -2800,6 +2800,7 @@ public sealed class HeadlessMapRendererCoreTests
                 replaceContent ? content : source.Content,
                 source.VisibleSourceIds,
                 attribution ?? source.Attribution,
+                HostingInputOriginParticipant.TryReadOrigin(source, out var origin) ? origin.InputSequence : null,
             ]);
 
     private static byte[] CreateDeterministicTestFont()

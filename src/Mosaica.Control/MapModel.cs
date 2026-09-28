@@ -12,6 +12,7 @@ public sealed class MapModel : IAsyncDisposable
 
     private readonly object _gate = new();
     private readonly IMapPresentationAdapter _adapter;
+    private readonly IMapInputOriginCapability? _inputOriginCapability;
     private readonly Channel<LifecycleCommand> _commands;
     private readonly Task _worker;
     private readonly Queue<Action> _events = new();
@@ -37,10 +38,13 @@ public sealed class MapModel : IAsyncDisposable
     private bool _adapterDisposed;
     private bool _adapterStopped = true;
     internal Action<ulong>? BeforeInputGateForTesting { get; set; }
+    internal Action? BeforeInputExceptionPostGateForTesting { get; set; }
+    internal Action<MapInputOriginResult>? BeforeInputOriginNotificationForTesting { get; set; }
 
     public MapModel(IMapPresentationAdapter adapter, MapCamera camera, MapViewport viewport)
     {
         _adapter = adapter ?? throw new ArgumentNullException(nameof(adapter));
+        _inputOriginCapability = adapter as IMapInputOriginCapability;
         MapCamera.Validate(camera);
         MapViewport.Validate(viewport);
         var empty = new AttributionResolution(AttributionComplianceState.Resolved,
@@ -194,40 +198,55 @@ public sealed class MapModel : IAsyncDisposable
 
     private ulong SetSnapshot(MapCamera? camera, MapViewport? viewport, OptionalContent? content)
     {
-        MapSnapshot previous; MapSnapshot current; bool apply;
+        var tracking = IsInputOriginTrackingEnabled;
+        SnapshotMutation mutation;
         lock (_gate)
         {
-            ThrowIfDisposed();
-            previous = _snapshot;
-            var nextCamera = camera ?? previous.Camera;
-            var nextViewport = viewport ?? previous.Viewport;
-            var nextContent = content is null ? previous.Content : content.Value.Value;
-            if (camera is not null && camera.Value.Equals(previous.Camera)
-                || viewport is not null && viewport.Value.Equals(previous.Viewport)
-                || content is not null && SameContent(nextContent, previous.Content)) return previous.Revision;
-            var revision = checked(previous.Revision + 1);
-            var resolved = Resolve(nextContent, nextCamera.Zoom);
-            if (nextContent?.AttributionPolicy == AttributionPolicy.RequireResolved
-                && resolved.Resolution.ComplianceState != AttributionComplianceState.Resolved)
-                throw new InvalidOperationException("Attribution policy rejected the proposed map state.");
-            current = MapSnapshot.CreateWithReuseCandidate(revision, previous.IsRunning, nextCamera, nextViewport,
-                nextContent, resolved.Visible, new AttributionSnapshot(revision, resolved.Resolution), previous.Overlays,
-                previous.TryGetMaterializedOverlayPlan());
-            _snapshot = current;
-            apply = _state == LifecycleState.Running;
-            EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
-            if (apply) QueueApplyLocked(current);
+            mutation = SetSnapshotLocked(camera, viewport, content, null, tracking);
         }
-        return current.Revision;
+        NotifyInputOriginResult(mutation.Superseded);
+        return mutation.Revision;
+    }
+
+    private SnapshotMutation SetSnapshotLocked(MapCamera? camera, MapViewport? viewport, OptionalContent? content,
+        ulong? inputOriginSequence, bool tracking)
+    {
+        ThrowIfDisposed();
+        var previous = _snapshot;
+        var nextCamera = camera ?? previous.Camera;
+        var nextViewport = viewport ?? previous.Viewport;
+        var nextContent = content is null ? previous.Content : content.Value.Value;
+        if (camera is not null && camera.Value.Equals(previous.Camera)
+            || viewport is not null && viewport.Value.Equals(previous.Viewport)
+            || content is not null && SameContent(nextContent, previous.Content))
+            return new SnapshotMutation(previous.Revision, false, null);
+
+        var revision = checked(previous.Revision + 1);
+        var resolved = Resolve(nextContent, nextCamera.Zoom);
+        if (nextContent?.AttributionPolicy == AttributionPolicy.RequireResolved
+            && resolved.Resolution.ComplianceState != AttributionComplianceState.Resolved)
+            throw new InvalidOperationException("Attribution policy rejected the proposed map state.");
+
+        var current = MapSnapshot.CreateWithReuseCandidate(revision, previous.IsRunning, nextCamera, nextViewport,
+            nextContent, resolved.Visible, new AttributionSnapshot(revision, resolved.Resolution), previous.Overlays,
+            previous.TryGetMaterializedOverlayPlan(), tracking ? inputOriginSequence : null);
+        _snapshot = current;
+        MapInputOriginResult? superseded = null;
+        if (_state == LifecycleState.Running)
+            superseded = QueueApplyLocked(current, tracking);
+        EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
+        return new SnapshotMutation(current.Revision, true, superseded);
     }
 
     private ulong MutateOverlays(Func<IReadOnlyList<MapOverlay>, IReadOnlyList<MapOverlay>?> mutation)
     {
-        MapSnapshot previous; MapSnapshot current; bool apply;
+        var tracking = IsInputOriginTrackingEnabled;
+        MapSnapshot current;
+        MapInputOriginResult? superseded = null;
         lock (_gate)
         {
             ThrowIfDisposed();
-            previous = _snapshot;
+            var previous = _snapshot;
             var overlays = mutation(previous.Overlays);
             if (overlays is null) return previous.Revision;
             var revision = checked(previous.Revision + 1);
@@ -235,10 +254,11 @@ public sealed class MapModel : IAsyncDisposable
                 previous.Content, previous.VisibleSourceIds, previous.Attribution, overlays,
                 previous.TryGetMaterializedOverlayPlan());
             _snapshot = current;
-            apply = _state == LifecycleState.Running;
+            if (_state == LifecycleState.Running)
+                superseded = QueueApplyLocked(current, tracking);
             EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
-            if (apply) QueueApplyLocked(current);
         }
+        NotifyInputOriginResult(superseded);
         return current.Revision;
     }
 
@@ -272,7 +292,9 @@ public sealed class MapModel : IAsyncDisposable
 
     private Task ExecuteStartAsync(TaskCompletionSource completion)
     {
+        var tracking = IsInputOriginTrackingEnabled;
         MapSnapshot previous; MapSnapshot current; CancellationTokenSource? cancel = null;
+        MapInputOriginResult? superseded;
         lock (_gate)
         {
             if (_state is LifecycleState.Disposing or LifecycleState.Disposed) { completion.TrySetException(new ObjectDisposedException(nameof(MapModel))); return Task.CompletedTask; }
@@ -284,10 +306,11 @@ public sealed class MapModel : IAsyncDisposable
             _snapshot = current; _state = LifecycleState.Running;
             if (ReferenceEquals(_startCompletion, completion)) _startCompletion = null;
             if (ReferenceEquals(_restartCompletion, completion)) _restartCompletion = null;
-            QueueApplyLocked(current);
+            superseded = QueueApplyLocked(current, tracking);
             if (_stopCompletion is not null) cancel = _runCancellation;
             EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
         }
+        NotifyInputOriginResult(superseded);
         completion?.TrySetResult();
         if (cancel is not null) _ = Task.Run(() => CancelSafely(cancel));
         return Task.CompletedTask;
@@ -304,10 +327,14 @@ public sealed class MapModel : IAsyncDisposable
             catch (Exception ex) { RaiseFault(ex); }
             finally { lock (_gate) _adapterStopped = true; }
         }
+        var tracking = IsInputOriginTrackingEnabled;
+        MapInputOriginResult? superseded = null;
         MapSnapshot? previous = null, current = null;
         lock (_gate)
         {
             run?.Dispose(); if (ReferenceEquals(_runCancellation, run)) _runCancellation = null;
+            if (tracking && _pendingApply?.InputOriginSequence is ulong inputSequence)
+                superseded = MapInputOriginResult.Superseded(inputSequence, _pendingApply);
             _pendingApply = null; _applyScheduled = false;
             if (_snapshot.IsRunning)
             {
@@ -319,6 +346,7 @@ public sealed class MapModel : IAsyncDisposable
             if (!disposing && _state != LifecycleState.Disposing) _state = LifecycleState.Stopped;
             if (ReferenceEquals(_stopCompletion, commandCompletion)) _stopCompletion = null;
         }
+        NotifyInputOriginResult(superseded);
         completion?.TrySetResult();
     }
 
@@ -336,13 +364,20 @@ public sealed class MapModel : IAsyncDisposable
         }
     }
 
-    private void QueueApplyLocked(MapSnapshot snapshot)
+    private MapInputOriginResult? QueueApplyLocked(MapSnapshot snapshot, bool tracking)
     {
+        MapInputOriginResult? superseded = null;
+        var replaced = _pendingApply;
+        if (tracking && replaced is not null && !ReferenceEquals(replaced, snapshot)
+            && replaced.InputOriginSequence is ulong inputSequence)
+            superseded = MapInputOriginResult.Superseded(inputSequence, replaced);
+
         _pendingApply = snapshot;
-        if (_applyScheduled) return;
+        if (_applyScheduled) return superseded;
         _applyScheduled = true;
         var generation = _generation;
         _applyCompletion = Task.Run(() => ApplyLoopAsync(generation));
+        return superseded;
     }
 
     private async Task ApplyLoopAsync(ulong generation)
@@ -366,18 +401,23 @@ public sealed class MapModel : IAsyncDisposable
         }
     }
 
-    private void OnCameraRequested(object? sender, MapCameraRequestedEventArgs args) => HandleInput(args.InputSequence, () => SetCamera(args.Camera));
-    private void OnViewportRequested(object? sender, MapViewportRequestedEventArgs args) => HandleInput(args.InputSequence, () => SetViewport(args.Viewport));
-    private void OnRelativeZoomRequested(object? sender, MapRelativeZoomRequestedEventArgs args) =>
-        HandleInput(args.InputSequence, () => SetRelativeZoom(args.ZoomDelta, args.Anchor));
+    private void OnCameraRequested(object? sender, MapCameraRequestedEventArgs args) =>
+        HandleInput(args.InputSequence, args.Camera, null, null, default);
 
-    private ulong SetRelativeZoom(double zoomDelta, ScreenPoint anchor)
+    private void OnViewportRequested(object? sender, MapViewportRequestedEventArgs args) =>
+        HandleInput(args.InputSequence, null, args.Viewport, null, default);
+
+    private void OnRelativeZoomRequested(object? sender, MapRelativeZoomRequestedEventArgs args) =>
+        HandleInput(args.InputSequence, null, null, args.ZoomDelta, args.Anchor);
+
+    private SnapshotMutation SetRelativeZoomLocked(double zoomDelta, ScreenPoint anchor,
+        ulong? inputOriginSequence, bool tracking)
     {
         // HandleInput holds _gate: the desired camera, viewport and update are
         // one linearized operation, independent of delayed presentation applies.
         var current = _snapshot;
         var zoom = Math.Clamp(current.Camera.Zoom + zoomDelta, 0, TileId.MaxZoomLevel);
-        if (zoom == current.Camera.Zoom) return current.Revision;
+        if (zoom == current.Camera.Zoom) return new SnapshotMutation(current.Revision, false, null);
         var metrics = new ViewportMetrics(
             new SizeD(current.Viewport.Width, current.Viewport.Height), current.Viewport.DeviceScale);
         var center = WebMercator.Project(current.Camera.Center);
@@ -390,22 +430,88 @@ public sealed class MapModel : IAsyncDisposable
         var nextCenter = WebMercator.Unproject(new WorldXY(
             center.X + oldAnchor.X - newAnchor.X,
             center.Y + oldAnchor.Y - newAnchor.Y));
-        return SetSnapshot(new MapCamera(nextCenter, zoom), null, null);
+        return SetSnapshotLocked(new MapCamera(nextCenter, zoom), null, null, inputOriginSequence, tracking);
     }
 
-    private void HandleInput(ulong sequence, Func<ulong> set)
+    private void HandleInput(ulong sequence, MapCamera? camera, MapViewport? viewport,
+        double? zoomDelta, ScreenPoint anchor)
     {
+        var tracking = IsInputOriginTrackingEnabled;
         BeforeInputGateForTesting?.Invoke(sequence);
+        MapInputOriginResult? result = null;
+        MapInputOriginResult? superseded = null;
+        Exception? inputException = null;
         lock (_gate)
         {
-            if (_state != LifecycleState.Running || (_hasInputSequence && sequence <= _lastInputSequence)) return;
-            _lastInputSequence = sequence; _hasInputSequence = true;
-            try { set(); }
-            catch (Exception ex)
+            if (_state != LifecycleState.Running || (_hasInputSequence && sequence <= _lastInputSequence))
             {
-                RaiseFault(ex);
-                if (_state == LifecycleState.Running) QueueApplyLocked(_snapshot);
+                if (tracking) result = MapInputOriginResult.Rejected(sequence);
             }
+            else
+            {
+                _lastInputSequence = sequence;
+                _hasInputSequence = true;
+                try
+                {
+                    SnapshotMutation mutation;
+                    if (zoomDelta is double delta)
+                        mutation = SetRelativeZoomLocked(delta, anchor, tracking ? sequence : null, tracking);
+                    else if (camera is MapCamera requestedCamera)
+                    {
+                        MapCamera.Validate(requestedCamera);
+                        mutation = SetSnapshotLocked(requestedCamera, null, null, tracking ? sequence : null, tracking);
+                    }
+                    else if (viewport is MapViewport requestedViewport)
+                    {
+                        MapViewport.Validate(requestedViewport);
+                        mutation = SetSnapshotLocked(null, requestedViewport, null, tracking ? sequence : null, tracking);
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException("An input must specify a camera, viewport, or relative zoom.");
+                    }
+
+                    superseded = mutation.Superseded;
+                    if (tracking)
+                        result = mutation.Changed
+                            ? MapInputOriginResult.Changed(sequence, _snapshot)
+                            : MapInputOriginResult.NoOp(sequence);
+                }
+                catch (Exception ex)
+                {
+                    inputException = ex;
+                    if (tracking)
+                        result = _snapshot.InputOriginSequence == sequence
+                            ? MapInputOriginResult.Changed(sequence, _snapshot)
+                            : MapInputOriginResult.Rejected(sequence);
+                    if (_state == LifecycleState.Running)
+                        superseded ??= QueueApplyLocked(_snapshot, tracking);
+                    RaiseFaultLocked(ex, _snapshot.Revision);
+                }
+            }
+        }
+
+        if (inputException is not null) BeforeInputExceptionPostGateForTesting?.Invoke();
+        NotifyInputOriginResult(superseded);
+        NotifyInputOriginResult(result);
+    }
+
+    private bool IsInputOriginTrackingEnabled =>
+        _inputOriginCapability?.IsInputOriginTrackingEnabled == true;
+
+    private void NotifyInputOriginResult(MapInputOriginResult? result)
+    {
+        if (result is not { } captured || _inputOriginCapability is not { } capability) return;
+
+        BeforeInputOriginNotificationForTesting?.Invoke(captured);
+        try
+        {
+            capability.OnInputOriginResult(captured);
+        }
+        catch
+        {
+            try { capability.OnInputOriginCallbackFailure(captured.InputSequence); }
+            catch { }
         }
     }
 
@@ -424,10 +530,13 @@ public sealed class MapModel : IAsyncDisposable
     private void RaiseFault(Exception exception, ulong? revision = null)
     {
         lock (_gate)
-        {
-            var args = new MapPresentationFaultedEventArgs(revision ?? _snapshot.Revision, exception);
-            EnqueueEventLocked(() => { try { PresentationFaulted?.Invoke(this, args); } catch { } });
-        }
+            RaiseFaultLocked(exception, revision ?? _snapshot.Revision);
+    }
+
+    private void RaiseFaultLocked(Exception exception, ulong revision)
+    {
+        var args = new MapPresentationFaultedEventArgs(revision, exception);
+        EnqueueEventLocked(() => { try { PresentationFaulted?.Invoke(this, args); } catch { } });
     }
 
     private void EnqueueEventLocked(Action action)
@@ -529,6 +638,7 @@ public sealed class MapModel : IAsyncDisposable
     private static TaskCompletionSource NewCompletion() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     private static async Task WaitCallerAsync(Task task, CancellationToken token) { if (!token.CanBeCanceled) { await task.ConfigureAwait(false); return; } await task.WaitAsync(token).ConfigureAwait(false); }
     private readonly record struct OptionalContent(MapContent? Value);
+    private readonly record struct SnapshotMutation(ulong Revision, bool Changed, MapInputOriginResult? Superseded);
     private readonly record struct LifecycleCommand(LifecycleCommandKind Kind, TaskCompletionSource? Completion);
     private enum LifecycleCommandKind { Start, Stop, Dispose }
     private enum LifecycleState { Stopped, Starting, Running, Stopping, Disposing, Disposed }

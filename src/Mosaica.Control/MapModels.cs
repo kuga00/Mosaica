@@ -96,7 +96,8 @@ public sealed class MapSnapshot
     private OverlayPlanState _overlayPlanState;
 
     internal MapSnapshot(ulong revision, bool isRunning, MapCamera camera, MapViewport viewport,
-        MapContent? content, IReadOnlyList<string> visibleSourceIds, AttributionSnapshot attribution)
+        MapContent? content, IReadOnlyList<string> visibleSourceIds, AttributionSnapshot attribution,
+        ulong? inputOriginSequence = null)
     {
         Revision = revision;
         IsRunning = isRunning;
@@ -105,26 +106,31 @@ public sealed class MapSnapshot
         Content = content;
         VisibleSourceIds = AttributionValidation.Snapshot(visibleSourceIds, nameof(visibleSourceIds));
         Attribution = attribution;
+        InputOriginSequence = inputOriginSequence;
         Overlays = Array.AsReadOnly(Array.Empty<MapOverlay>());
         _overlayPlanState = OverlayPlanState.Unmaterialized;
     }
 
     internal static MapSnapshot Create(ulong revision, bool isRunning, MapCamera camera, MapViewport viewport,
         MapContent? content, IReadOnlyList<string> visibleSourceIds, AttributionSnapshot attribution,
-        IReadOnlyList<MapOverlay> overlays) =>
-        new(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution)
+        IReadOnlyList<MapOverlay> overlays, ulong? inputOriginSequence = null) =>
+        new(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution, inputOriginSequence)
         { Overlays = overlays ?? throw new ArgumentNullException(nameof(overlays)) };
 
     internal static MapSnapshot CreateWithReuseCandidate(ulong revision, bool isRunning, MapCamera camera,
         MapViewport viewport, MapContent? content, IReadOnlyList<string> visibleSourceIds,
-        AttributionSnapshot attribution, IReadOnlyList<MapOverlay> overlays, ProjectedOverlayPlan? reuseCandidate) =>
-        CreateWithCandidate(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution, overlays, reuseCandidate);
+        AttributionSnapshot attribution, IReadOnlyList<MapOverlay> overlays, ProjectedOverlayPlan? reuseCandidate,
+        ulong? inputOriginSequence = null) =>
+        CreateWithCandidate(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution, overlays,
+            reuseCandidate, inputOriginSequence);
 
     private static MapSnapshot CreateWithCandidate(ulong revision, bool isRunning, MapCamera camera,
         MapViewport viewport, MapContent? content, IReadOnlyList<string> visibleSourceIds,
-        AttributionSnapshot attribution, IReadOnlyList<MapOverlay> overlays, ProjectedOverlayPlan? reuseCandidate)
+        AttributionSnapshot attribution, IReadOnlyList<MapOverlay> overlays, ProjectedOverlayPlan? reuseCandidate,
+        ulong? inputOriginSequence)
     {
-        var snapshot = new MapSnapshot(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution)
+        var snapshot = new MapSnapshot(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution,
+            inputOriginSequence)
         { Overlays = overlays ?? throw new ArgumentNullException(nameof(overlays)) };
         snapshot._reuseCandidate = reuseCandidate;
         return snapshot;
@@ -138,6 +144,7 @@ public sealed class MapSnapshot
     public IReadOnlyList<string> VisibleSourceIds { get; }
     public AttributionSnapshot Attribution { get; }
     public IReadOnlyList<MapOverlay> Overlays { get; private init; }
+    internal ulong? InputOriginSequence { get; }
 
     internal ProjectedOverlayPlan GetOverlayPlan()
     {
@@ -304,6 +311,43 @@ public sealed class MapRelativeZoomRequestedEventArgs : EventArgs
 public interface IMapRelativeZoomInputAdapter
 {
     event EventHandler<MapRelativeZoomRequestedEventArgs>? RelativeZoomRequested;
+}
+
+internal enum MapInputOriginOutcome
+{
+    Changed,
+    NoOp,
+    Rejected,
+    Superseded,
+}
+
+internal readonly record struct MapInputOriginResult(
+    ulong InputSequence,
+    MapInputOriginOutcome Outcome,
+    ulong Revision,
+    MapCamera Camera,
+    MapViewport Viewport)
+{
+    internal static MapInputOriginResult Changed(ulong inputSequence, MapSnapshot snapshot) =>
+        new(inputSequence, MapInputOriginOutcome.Changed, snapshot.Revision, snapshot.Camera, snapshot.Viewport);
+
+    internal static MapInputOriginResult NoOp(ulong inputSequence) =>
+        new(inputSequence, MapInputOriginOutcome.NoOp, 0, default, default);
+
+    internal static MapInputOriginResult Rejected(ulong inputSequence) =>
+        new(inputSequence, MapInputOriginOutcome.Rejected, 0, default, default);
+
+    internal static MapInputOriginResult Superseded(ulong inputSequence, MapSnapshot snapshot) =>
+        new(inputSequence, MapInputOriginOutcome.Superseded, snapshot.Revision, snapshot.Camera, snapshot.Viewport);
+}
+
+internal interface IMapInputOriginCapability
+{
+    bool IsInputOriginTrackingEnabled { get; }
+
+    void OnInputOriginResult(MapInputOriginResult result);
+
+    void OnInputOriginCallbackFailure(ulong inputSequence);
 }
 
 public sealed class MapViewportRequestedEventArgs : EventArgs

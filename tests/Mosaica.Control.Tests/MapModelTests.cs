@@ -554,6 +554,305 @@ public sealed class MapModelTests
     }
 
     [Fact]
+    public async Task InputOrigin_ChangedNoOpRejectedAndInputExceptionReportActualOutcome()
+    {
+        var adapter = new InputOriginAdapter { TrackingEnabled = true };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+
+        var initial = model.Snapshot;
+        adapter.RequestCamera(Camera(), 1);
+        Assert.Same(initial, model.Snapshot);
+        Assert.Null(initial.InputOriginSequence);
+
+        var changedCamera = new MapCamera(new LngLat(5, 1), 2);
+        adapter.RequestCamera(changedCamera, 2);
+        var changed = model.Snapshot;
+        Assert.Equal(2UL, changed.InputOriginSequence);
+        Assert.Equal(new MapInputOriginResult(2, MapInputOriginOutcome.Changed,
+            changed.Revision, changed.Camera, changed.Viewport), adapter.InputOriginResults.ElementAt(1));
+
+        adapter.RequestCamera(changedCamera, 3);
+        Assert.Same(changed, model.Snapshot);
+        adapter.RequestCamera(new MapCamera(new LngLat(9, 0), 3), 2);
+        Assert.Same(changed, model.Snapshot);
+        var appliedBeforeInvalidInput = adapter.Applied.Count;
+        adapter.RequestViewport(default, 4);
+        Assert.Same(changed, model.Snapshot);
+        await Eventually(() => adapter.Applied.Count > appliedBeforeInvalidInput);
+
+        await model.StopAsync();
+        adapter.RequestCamera(new MapCamera(new LngLat(7, 0), 1), 5);
+        Assert.False(model.Snapshot.IsRunning);
+        Assert.Null(model.Snapshot.InputOriginSequence);
+
+        var results = adapter.InputOriginResults.ToArray();
+        Assert.Equal(
+            [MapInputOriginOutcome.NoOp, MapInputOriginOutcome.Changed, MapInputOriginOutcome.NoOp,
+                MapInputOriginOutcome.Rejected, MapInputOriginOutcome.Rejected, MapInputOriginOutcome.Rejected],
+            results.Select(result => result.Outcome));
+        Assert.Equal([1UL, 2UL, 3UL, 2UL, 4UL, 5UL], results.Select(result => result.InputSequence));
+    }
+
+    [Fact]
+    public async Task InputFailure_KeepsGateRevisionAndPublicEventEnqueueOrderAcrossConcurrentSuccess()
+    {
+        var adapter = new Adapter();
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+
+        var failedAtRevision = model.Snapshot.Revision;
+        var events = new ConcurrentQueue<string>();
+        var releaseFailureThread = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failureThreadPaused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        model.PresentationFaulted += (_, args) => events.Enqueue($"fault:{args.Revision}");
+        model.SnapshotChanged += (_, args) => events.Enqueue($"snapshot:{args.Current.Revision}");
+        model.BeforeInputExceptionPostGateForTesting = () =>
+        {
+            failureThreadPaused.TrySetResult();
+            releaseFailureThread.Task.GetAwaiter().GetResult();
+        };
+
+        var failureInput = Task.Run(() => adapter.RequestViewport(default, 1));
+        try
+        {
+            await failureThreadPaused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            adapter.RequestCamera(new MapCamera(new LngLat(8, 1), 2), 2);
+            var successfulRevision = model.Snapshot.Revision;
+            Assert.Equal(failedAtRevision + 1, successfulRevision);
+
+            await Eventually(() => events.Count >= 2);
+            Assert.Equal([$"fault:{failedAtRevision}", $"snapshot:{successfulRevision}"], events.ToArray());
+        }
+        finally
+        {
+            releaseFailureThread.TrySetResult();
+            await failureInput.WaitAsync(TimeSpan.FromSeconds(5));
+            model.BeforeInputExceptionPostGateForTesting = null;
+        }
+    }
+
+    [Fact]
+    public async Task InputOrigin_ProgrammaticSnapshotsDoNotInheritInputOrigin()
+    {
+        var releaseApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new InputOriginAdapter { TrackingEnabled = true, BlockApply = releaseApply };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            adapter.RequestCamera(new MapCamera(new LngLat(1, 0), 2), 10);
+            Assert.Equal(10UL, model.Snapshot.InputOriginSequence);
+
+            model.SetCamera(new MapCamera(new LngLat(2, 0), 3));
+            Assert.Null(model.Snapshot.InputOriginSequence);
+            Assert.Equal([MapInputOriginOutcome.Changed, MapInputOriginOutcome.Superseded],
+                adapter.InputOriginResults.Select(result => result.Outcome));
+            Assert.Equal([10UL, 10UL], adapter.InputOriginResults.Select(result => result.InputSequence));
+        }
+        finally
+        {
+            releaseApply.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task InputOrigin_TrackingOffLeavesSnapshotsUnstampedAndDoesNotNotify()
+    {
+        var adapter = new InputOriginAdapter { TrackingEnabled = false };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+
+        adapter.RequestCamera(new MapCamera(new LngLat(3, 0), 2), 1);
+        Assert.Null(model.Snapshot.InputOriginSequence);
+        Assert.Empty(adapter.InputOriginResults);
+        Assert.Empty(adapter.CallbackFailures);
+
+        adapter.TrackingEnabled = true;
+        adapter.RequestCamera(new MapCamera(new LngLat(4, 0), 3), 2);
+        Assert.Equal(2UL, model.Snapshot.InputOriginSequence);
+        Assert.Equal(MapInputOriginOutcome.Changed, Assert.Single(adapter.InputOriginResults).Outcome);
+
+        adapter.TrackingEnabled = false;
+        model.SetCamera(new MapCamera(new LngLat(5, 0), 4));
+        Assert.Null(model.Snapshot.InputOriginSequence);
+        Assert.Single(adapter.InputOriginResults);
+    }
+
+    [Fact]
+    public async Task InputOrigin_ResultNotificationCanPrecedeApply()
+    {
+        var releaseApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new InputOriginAdapter { TrackingEnabled = true, BlockApply = releaseApply };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            adapter.RequestCamera(new MapCamera(new LngLat(6, 0), 2), 1);
+            Assert.Equal(MapInputOriginOutcome.Changed, Assert.Single(adapter.InputOriginResults).Outcome);
+            Assert.DoesNotContain(adapter.Applied, snapshot => snapshot.InputOriginSequence == 1);
+
+            releaseApply.TrySetResult();
+            await Eventually(() => adapter.Applied.Any(snapshot => snapshot.InputOriginSequence == 1));
+        }
+        finally
+        {
+            releaseApply.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task InputOrigin_ApplyCanPrecedeResultNotification()
+    {
+        var notificationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseNotification = new ManualResetEventSlim();
+        var adapter = new InputOriginAdapter { TrackingEnabled = true };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        model.BeforeInputOriginNotificationForTesting = result =>
+        {
+            if (result.InputSequence != 7 || result.Outcome != MapInputOriginOutcome.Changed) return;
+            notificationEntered.TrySetResult();
+            Assert.True(releaseNotification.Wait(TimeSpan.FromSeconds(5)));
+        };
+        await model.StartAsync();
+
+        var input = Task.Run(() => adapter.RequestCamera(new MapCamera(new LngLat(7, 0), 2), 7));
+        try
+        {
+            await notificationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Eventually(() => adapter.Applied.Any(snapshot => snapshot.InputOriginSequence == 7));
+            Assert.Empty(adapter.InputOriginResults);
+        }
+        finally
+        {
+            releaseNotification.Set();
+        }
+
+        await input.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(MapInputOriginOutcome.Changed, Assert.Single(adapter.InputOriginResults).Outcome);
+    }
+
+    [Fact]
+    public async Task InputOrigin_PendingApplyReplacementReportsSupersededAndDropsOriginForProgrammaticChange()
+    {
+        var releaseApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new InputOriginAdapter { TrackingEnabled = true, BlockApply = releaseApply };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            adapter.RequestCamera(new MapCamera(new LngLat(1, 0), 1), 11);
+            adapter.RequestCamera(new MapCamera(new LngLat(2, 0), 2), 12);
+            model.SetCamera(new MapCamera(new LngLat(3, 0), 3));
+
+            var results = adapter.InputOriginResults.ToArray();
+            Assert.Equal(
+                [MapInputOriginOutcome.Changed, MapInputOriginOutcome.Superseded,
+                    MapInputOriginOutcome.Changed, MapInputOriginOutcome.Superseded],
+                results.Select(result => result.Outcome));
+            Assert.Equal([11UL, 11UL, 12UL, 12UL], results.Select(result => result.InputSequence));
+            Assert.Null(model.Snapshot.InputOriginSequence);
+
+            releaseApply.TrySetResult();
+            await Eventually(() => adapter.Applied.Any(snapshot => snapshot.Camera.Center.Longitude == 3));
+            Assert.DoesNotContain(adapter.Applied, snapshot => snapshot.InputOriginSequence is 11UL or 12UL);
+        }
+        finally
+        {
+            releaseApply.TrySetResult();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InputOrigin_StopOrDisposeRetiresUnsubmittedInput(bool dispose)
+    {
+        var releaseApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new InputOriginAdapter { TrackingEnabled = true, BlockApply = releaseApply };
+        var model = new MapModel(adapter, Camera(), Viewport());
+        try
+        {
+            await model.StartAsync();
+            await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            adapter.RequestCamera(new MapCamera(new LngLat(8, 0), 2), 21);
+            Assert.Equal(MapInputOriginOutcome.Changed, Assert.Single(adapter.InputOriginResults).Outcome);
+
+            if (dispose)
+                await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            else
+                await model.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(1, adapter.InputOriginResults.Count(result =>
+                result.InputSequence == 21 && result.Outcome == MapInputOriginOutcome.Superseded));
+            Assert.Null(model.Snapshot.InputOriginSequence);
+        }
+        finally
+        {
+            releaseApply.TrySetResult();
+            await model.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task InputOrigin_CallbackFailureIsIsolatedAndReportedOutsideModelGate()
+    {
+        var adapter = new InputOriginAdapter { TrackingEnabled = true };
+        await using var model = new MapModel(adapter, Camera(), Viewport());
+        await model.StartAsync();
+        var gate = typeof(MapModel).GetField("_gate", System.Reflection.BindingFlags.NonPublic
+            | System.Reflection.BindingFlags.Instance)!.GetValue(model)!;
+        var callbackObservedUnlockedGate = false;
+        adapter.ResultCallback = _ =>
+        {
+            callbackObservedUnlockedGate = Task.Run(() =>
+            {
+                if (!Monitor.TryEnter(gate, TimeSpan.FromSeconds(2))) return false;
+                try { return true; }
+                finally { Monitor.Exit(gate); }
+            }).GetAwaiter().GetResult();
+            throw new InvalidOperationException("intentional origin callback failure");
+        };
+        adapter.FailureCallback = _ => throw new InvalidOperationException("intentional loss callback failure");
+
+        var camera = new MapCamera(new LngLat(9, 0), 2);
+        adapter.RequestCamera(camera, 31);
+
+        Assert.True(callbackObservedUnlockedGate);
+        Assert.Equal(camera, model.Snapshot.Camera);
+        Assert.Equal([31UL], adapter.CallbackFailures);
+    }
+
+    [Fact]
+    public async Task RelativeZoom_InputOriginUsesCurrentModelCameraAndViewport()
+    {
+        var adapter = new RelativeZoomAdapter { TrackingEnabled = true };
+        await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 1), Viewport());
+        await model.StartAsync();
+
+        model.SetViewport(new MapViewport(200, 140, 1.5));
+        var viewport = model.Snapshot.Viewport;
+        model.SetCamera(new MapCamera(new LngLat(12, 4), 5));
+        var beforeZoom = model.Snapshot.Camera;
+        adapter.RequestRelativeZoom(0.5, new ScreenPoint(40, 80), 41);
+
+        var snapshot = model.Snapshot;
+        var result = Assert.Single(adapter.InputOriginResults);
+        Assert.Equal(MapInputOriginOutcome.Changed, result.Outcome);
+        Assert.Equal(41UL, snapshot.InputOriginSequence);
+        Assert.Equal(snapshot.Camera, result.Camera);
+        Assert.Equal(viewport, snapshot.Viewport);
+        Assert.Equal(beforeZoom.Zoom + 0.5, snapshot.Camera.Zoom);
+        Assert.NotEqual(beforeZoom.Center, snapshot.Camera.Center);
+    }
+
+    [Fact]
     public async Task RelativeZoom_UsesLatestDesiredCameraAndExternalReturnToEarlierValue()
     {
         var holdApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -797,7 +1096,37 @@ public sealed class MapModelTests
         public void Invalidate(ulong revision, ulong sequence) => FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(revision, sequence));
     }
 
-    private sealed class RelativeZoomAdapter : Adapter, IMapRelativeZoomInputAdapter
+    private class InputOriginAdapter : Adapter, IMapInputOriginCapability
+    {
+        private int _trackingEnabled;
+
+        public ConcurrentQueue<MapInputOriginResult> InputOriginResults { get; } = new();
+        public ConcurrentQueue<ulong> CallbackFailures { get; } = new();
+        public Action<MapInputOriginResult>? ResultCallback { get; set; }
+        public Action<ulong>? FailureCallback { get; set; }
+
+        public bool TrackingEnabled
+        {
+            get => Volatile.Read(ref _trackingEnabled) != 0;
+            set => Volatile.Write(ref _trackingEnabled, value ? 1 : 0);
+        }
+
+        bool IMapInputOriginCapability.IsInputOriginTrackingEnabled => TrackingEnabled;
+
+        void IMapInputOriginCapability.OnInputOriginResult(MapInputOriginResult result)
+        {
+            InputOriginResults.Enqueue(result);
+            ResultCallback?.Invoke(result);
+        }
+
+        void IMapInputOriginCapability.OnInputOriginCallbackFailure(ulong inputSequence)
+        {
+            CallbackFailures.Enqueue(inputSequence);
+            FailureCallback?.Invoke(inputSequence);
+        }
+    }
+
+    private sealed class RelativeZoomAdapter : InputOriginAdapter, IMapRelativeZoomInputAdapter
     {
         public event EventHandler<MapRelativeZoomRequestedEventArgs>? RelativeZoomRequested;
         public int RelativeZoomSubscriberCount => RelativeZoomRequested?.GetInvocationList().Length ?? 0;

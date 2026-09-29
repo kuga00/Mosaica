@@ -17,12 +17,14 @@ internal readonly record struct R0CorrelationLedgerSnapshot(
     long SinkFailureCount,
     Exception? FirstSinkException,
     Exception? ReaderException,
-    bool DrainTimedOut)
+    bool DrainTimedOut,
+    long RequestCorrelationLossCount)
 {
     internal bool IsValid => DroppedEventCount == 0
         && SinkFailureCount == 0
         && ReaderException is null
-        && !DrainTimedOut;
+        && !DrainTimedOut
+        && RequestCorrelationLossCount == 0;
 }
 
 /// <summary>
@@ -47,6 +49,7 @@ internal sealed class R0CorrelationCollector : IR0InternalEventQueue, IAsyncDisp
     private Exception? _readerException;
     private int _disposeStarted;
     private int _drainTimedOut;
+    private long _requestCorrelationLossCount;
 
     internal R0CorrelationCollector(
         Action<R0InternalEvent> sink,
@@ -82,11 +85,18 @@ internal sealed class R0CorrelationCollector : IR0InternalEventQueue, IAsyncDisp
                 Interlocked.Read(ref _sinkFailureCount),
                 Volatile.Read(ref _firstSinkException),
                 Volatile.Read(ref _readerException),
-                Volatile.Read(ref _drainTimedOut) != 0);
+                Volatile.Read(ref _drainTimedOut) != 0,
+                Interlocked.Read(ref _requestCorrelationLossCount));
         }
     }
 
     internal Task ReaderCompletion => _readerTask;
+
+    internal void RecordRequestCorrelationLoss(long count = 1)
+    {
+        if (count <= 0) return;
+        Interlocked.Add(ref _requestCorrelationLossCount, count);
+    }
 
     bool IR0InternalEventQueue.TryWrite(in R0InternalEvent value)
     {

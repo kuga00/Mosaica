@@ -38,8 +38,22 @@ internal sealed record AdapterFrameCandidate(
     AttributionSnapshot Attribution,
     MapSnapshot Snapshot);
 
-internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, IMapRelativeZoomInputAdapter
+internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter
 {
+    private const int MaxPendingR0RequestKeys = R0CorrelationCollector.DefaultCapacity;
+    private readonly record struct PendingR0Input(
+        ulong InputSequence,
+        MapCamera Camera,
+        MapViewport Viewport,
+        bool ExpectedCameraChange,
+        bool ExpectedStateChange,
+        R0RequestKey? RequestKey,
+        bool ResultSeen = false,
+        ulong? ResultRevision = null,
+        bool Applied = false,
+        ulong? AppliedRevision = null,
+        bool LossRecorded = false);
+
     private readonly object _gate = new();
     private readonly MapControl _control;
     private readonly MultiSourceMapSession _session;
@@ -60,6 +74,10 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
     private static readonly AsyncLocal<AvaloniaMapPresentationAdapter?> DisposeContext = new();
     private Exception? _fault;
     private MapViewport? _lastInputViewport;
+    private MapCamera? _r0PredictedCamera;
+    private MapViewport? _r0PredictedViewport;
+    private List<PendingR0Input>? _pendingR0Inputs;
+    private ulong _retiredR0InputSequence;
     private long? _panBufferGeneration;
 
     internal AvaloniaMapPresentationAdapter(MapControl control, bool attached)
@@ -68,6 +86,98 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
         _attached = attached;
         _session = new MultiSourceMapSession(CreateViewport(new MapCamera(new LngLat(0, 0), 0), new MapViewport(0, 0, 1)));
         _session.FrameInvalidated += OnFrameInvalidated;
+    }
+
+    protected override bool IsInputOriginTrackingEnabled => _control.IsR0CorrelationEnabled;
+
+    protected override void OnHostingInputOriginResult(HostingInputOriginResult result)
+    {
+        BeforeInputOriginResultForTesting?.Invoke(result);
+        var lossCount = 0L;
+        lock (_gate)
+        {
+            if (!_control.IsR0CorrelationEnabled) return;
+            var index = FindPendingR0InputLocked(result.InputSequence);
+            if (index < 0)
+            {
+                if (result.InputSequence > _retiredR0InputSequence)
+                {
+                    _retiredR0InputSequence = result.InputSequence;
+                    lossCount = 1;
+                }
+            }
+            else
+            {
+                var pending = _pendingR0Inputs![index];
+                switch (result.Outcome)
+                {
+                    case HostingInputOriginOutcome.Changed:
+                        if (!pending.ExpectedStateChange
+                            || result.Camera != pending.Camera || result.Viewport != pending.Viewport
+                            || pending.ResultSeen && pending.ResultRevision != result.Revision
+                            || pending.Applied && pending.AppliedRevision != result.Revision)
+                        {
+                            lossCount += MarkPendingR0LossLocked(index, force: true);
+                            RetirePendingR0InputLocked(index);
+                        }
+                        else if (pending.ResultSeen)
+                        {
+                            // Duplicate notification for the same immutable origin is idempotent.
+                        }
+                        else
+                        {
+                            pending = pending with { ResultSeen = true, ResultRevision = result.Revision };
+                            if (pending.Applied)
+                                RetirePendingR0InputLocked(index);
+                            else
+                                _pendingR0Inputs[index] = pending;
+                        }
+                        break;
+                    case HostingInputOriginOutcome.NoOp:
+                        if (pending.ExpectedCameraChange)
+                            lossCount += MarkPendingR0LossLocked(index);
+                        RetirePendingR0InputLocked(index);
+                        break;
+                    case HostingInputOriginOutcome.Rejected:
+                        lossCount += MarkPendingR0LossLocked(index, force: true);
+                        RetirePendingR0InputLocked(index);
+                        break;
+                    case HostingInputOriginOutcome.Superseded:
+                        if (pending.Applied)
+                        {
+                            lossCount += MarkPendingR0LossLocked(index, force: true);
+                        }
+                        RetirePendingR0InputLocked(index);
+                        break;
+                    default:
+                        lossCount += MarkPendingR0LossLocked(index, force: true);
+                        RetirePendingR0InputLocked(index);
+                        break;
+                }
+            }
+        }
+        if (lossCount > 0) _control.RecordR0RequestCorrelationLoss(lossCount);
+    }
+
+    protected override void OnHostingInputOriginCallbackFailure(ulong inputSequence)
+    {
+        var lossCount = 0L;
+        lock (_gate)
+        {
+            if (!_control.IsR0CorrelationEnabled) return;
+            var index = FindPendingR0InputLocked(inputSequence);
+            if (index >= 0)
+            {
+                lossCount += MarkPendingR0LossLocked(index, force: true);
+                RetirePendingR0InputLocked(index);
+            }
+            else if (inputSequence > _retiredR0InputSequence)
+            {
+                _retiredR0InputSequence = inputSequence;
+                lossCount = 1;
+            }
+        }
+        if (lossCount > 0) _control.RecordR0RequestCorrelationLoss(lossCount);
     }
 
     public event EventHandler<Mosaica.Control.MapFrameInvalidatedEventArgs>? FrameInvalidated;
@@ -87,6 +197,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
     }
     internal bool IsSessionRunningForTesting => _session.IsRunningForTesting;
     internal ulong InputSequenceForTesting { get { lock (_gate) return _inputSequence; } }
+    internal int PendingR0InputCountForTesting { get { lock (_gate) return _pendingR0Inputs?.Count ?? 0; } }
     internal bool IsStoppedForTesting { get { lock (_gate) return _stopped; } }
     internal long SessionGenerationForTesting { get { lock (_gate) return _sessionGeneration; } }
     internal long CurrentSessionGenerationForTesting => _session.Generation;
@@ -116,7 +227,12 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
     internal Func<Task>? BeforeSessionDisposeForTesting { get; set; }
     internal Exception? FaultForTesting { get { lock (_gate) return _fault; } }
     internal MapSnapshot? SnapshotForTesting { get { lock (_gate) return _snapshot; } }
+    internal Action<MapSnapshot>? BeforeApplyOnUiForTesting { get; set; }
+    internal Action<HostingInputOriginResult>? BeforeInputOriginResultForTesting { get; set; }
     internal ViewportSnapshot SessionViewportForTesting => _session.ViewportForTesting;
+
+    internal void DeliverInputOriginResultForTesting(HostingInputOriginResult result) =>
+        OnHostingInputOriginResult(result);
 
     internal void SetInputSequenceForTesting(ulong value)
     {
@@ -153,11 +269,14 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
         {
             cancellationToken.ThrowIfCancellationRequested();
             ThrowIfUnavailable();
+            long lostOrigins;
             lock (_gate)
             {
                 _stopped = true;
                 _sessionContentRetired = true;
+                lostOrigins = RetirePendingR0InputsLocked();
             }
+            if (lostOrigins > 0) _control.RecordR0RequestCorrelationLoss(lostOrigins);
             _session.Stop();
             _control.RetireAdapterFrame();
         }).ConfigureAwait(false);
@@ -429,12 +548,15 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
             {
                 await DispatchAsync(() =>
                 {
+                    long lostOrigins;
                     lock (_gate)
                     {
                         _disposed = true;
                         _stopped = true;
                         _attached = false;
+                        lostOrigins = RetirePendingR0InputsLocked();
                     }
+                    if (lostOrigins > 0) _control.RecordR0RequestCorrelationLoss(lostOrigins);
                     _session.FrameInvalidated -= OnFrameInvalidated;
                     _session.Stop();
                     _control.ReleasePresentationAdapter(this);
@@ -463,6 +585,7 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
 
     private void ApplyOnUi(MapSnapshot snapshot, CancellationToken cancellationToken)
     {
+        BeforeApplyOnUiForTesting?.Invoke(snapshot);
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfUnavailable();
 
@@ -472,9 +595,21 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
         // candidate that follows the handoff cannot be lost.
         _control.MarkAdapterPresentationPendingRender();
 
+        long staleOriginLoss = 0;
+        var staleRevision = false;
+        // Keep stale filtering in this single existing gate. Correlation-only
+        // retirement is opt-in and must not add another OFF-path gate.
         lock (_gate)
         {
-            if (_acceptedRevision is { } revision && snapshot.Revision < revision) return;
+            staleRevision = _acceptedRevision is { } revision && snapshot.Revision < revision;
+            if (staleRevision && _control.IsR0CorrelationEnabled)
+                staleOriginLoss = RetireOriginForRejectedApplyLocked(snapshot);
+        }
+        if (staleRevision)
+        {
+            if (staleOriginLoss > 0)
+                _control.RecordR0RequestCorrelationLoss(staleOriginLoss);
+            return;
         }
 
         _control.RetireTemporaryPanPreviewForNewRequest();
@@ -483,21 +618,28 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
         MapContent? previousContent;
         bool sessionContentRetired;
         bool attached;
+        R0RequestKey? requestKey;
+        long originLoss;
         lock (_gate)
         {
             equal = _acceptedRevision == snapshot.Revision;
             previousContent = _content;
             sessionContentRetired = _sessionContentRetired;
+            requestKey = TakePendingR0RequestKeyLocked(snapshot, out originLoss);
             _acceptedRevision = snapshot.Revision;
             _snapshot = snapshot;
             _content = snapshot.Content;
             _stopped = !snapshot.IsRunning || snapshot.Content is null;
+            // This field is part of ordinary duplicate-viewport suppression.
+            // Keep it synchronized regardless of whether instrumentation has
+            // outstanding correlation records.
             _lastInputViewport = snapshot.Viewport;
             _panBufferGeneration = null;
             attached = _attached;
         }
+        if (originLoss > 0) _control.RecordR0RequestCorrelationLoss(originLoss);
 
-        _control.ApplyAdapterCamera(snapshot.Camera);
+        _control.ApplyAdapterCamera(snapshot.Camera, requestKey);
         var viewport = PanBufferViewport.Create(snapshot);
         _session.SetViewport(viewport);
 
@@ -575,7 +717,9 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
 
     private bool EmitInput(MapCamera? camera, MapViewport? viewport, (double ZoomDelta, ScreenPoint Anchor)? relativeZoom)
     {
-        ulong sequence;
+        ulong sequence = 0;
+        long originLoss = 0;
+        var sequenceExhausted = false;
         lock (_gate)
         {
             if (_disposed || _unavailable || _stopped || !_attached || _snapshot?.IsRunning != true || _inputExhausted)
@@ -586,15 +730,26 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
             {
                 _inputExhausted = true;
                 _fault ??= new OverflowException("The adapter input sequence is exhausted.");
-                return false;
+                sequenceExhausted = true;
+                if (_control.IsR0CorrelationEnabled)
+                    originLoss = 1;
             }
-            if (viewport is { } viewportValue)
+            else if (viewport is { } viewportValue)
             {
                 if (_lastInputViewport == viewportValue) return false;
                 _lastInputViewport = viewportValue;
             }
-            sequence = ++_inputSequence;
+            if (!sequenceExhausted)
+            {
+                sequence = ++_inputSequence;
+
+                if (_control.IsR0CorrelationEnabled)
+                    originLoss = TrackR0InputLocked(camera, viewport, relativeZoom, sequence);
+            }
         }
+
+        if (originLoss > 0) _control.RecordR0RequestCorrelationLoss(originLoss);
+        if (sequenceExhausted) return false;
 
         _control.RetireTemporaryPanPreviewForNewRequest();
 
@@ -612,6 +767,202 @@ internal sealed class AvaloniaMapPresentationAdapter : IMapPresentationAdapter, 
             InvokeSafely(ViewportRequested, new MapViewportRequestedEventArgs(viewport!.Value, sequence));
         }
         return true;
+    }
+
+    private long TrackR0InputLocked(
+        MapCamera? camera,
+        MapViewport? viewport,
+        (double ZoomDelta, ScreenPoint Anchor)? relativeZoom,
+        ulong inputSequence)
+    {
+        var currentCamera = _r0PredictedCamera ?? _snapshot!.Camera;
+        var currentViewport = _r0PredictedViewport ?? _snapshot!.Viewport;
+        var targetCamera = camera ?? currentCamera;
+        var targetViewport = viewport ?? currentViewport;
+        if (relativeZoom is { } zoom)
+            targetCamera = ApplyRelativeZoom(currentCamera, currentViewport, zoom);
+
+        var cameraChanged = targetCamera != currentCamera;
+        var stateChanged = cameraChanged || targetViewport != currentViewport;
+        R0RequestKey? requestKey = null;
+        var lossRecorded = false;
+        var lossCount = 0L;
+        if (cameraChanged)
+        {
+            if (_control.TryCreateR0RequestKey(targetCamera, targetViewport, out var key))
+            {
+                requestKey = key;
+            }
+            else
+            {
+                lossCount = 1;
+                lossRecorded = true;
+            }
+        }
+
+        _pendingR0Inputs ??= new List<PendingR0Input>();
+        if (_pendingR0Inputs.Count == MaxPendingR0RequestKeys)
+        {
+            var dropped = _pendingR0Inputs[0];
+            _pendingR0Inputs.RemoveAt(0);
+            RetireR0SequenceLocked(dropped.InputSequence);
+            if (dropped.ExpectedCameraChange && !dropped.LossRecorded)
+                lossCount++;
+        }
+        _pendingR0Inputs.Add(new PendingR0Input(
+            inputSequence,
+            targetCamera,
+            targetViewport,
+            cameraChanged,
+            stateChanged,
+            requestKey,
+            LossRecorded: lossRecorded));
+        _r0PredictedCamera = targetCamera;
+        _r0PredictedViewport = targetViewport;
+        return lossCount;
+    }
+
+    private int FindPendingR0InputLocked(ulong inputSequence)
+    {
+        if (_pendingR0Inputs is not { } pending) return -1;
+        for (var index = 0; index < pending.Count; index++)
+            if (pending[index].InputSequence == inputSequence) return index;
+        return -1;
+    }
+
+    private R0RequestKey? TakePendingR0RequestKeyLocked(MapSnapshot snapshot, out long lossCount)
+    {
+        lossCount = 0;
+        if (!_control.IsR0CorrelationEnabled) return null;
+
+        if (!HostingInputOriginParticipant.TryReadOrigin(snapshot, out var origin))
+        {
+            if (_pendingR0Inputs is null)
+            {
+                _r0PredictedCamera = snapshot.Camera;
+                _r0PredictedViewport = snapshot.Viewport;
+            }
+            return null;
+        }
+
+        var index = FindPendingR0InputLocked(origin.InputSequence);
+        if (index < 0)
+        {
+            if (origin.InputSequence > _retiredR0InputSequence)
+            {
+                _retiredR0InputSequence = origin.InputSequence;
+                lossCount = 1;
+            }
+            return null;
+        }
+
+        var pending = _pendingR0Inputs![index];
+        if (!pending.ExpectedStateChange
+            || pending.Camera != origin.Camera
+            || pending.Viewport != origin.Viewport
+            || pending.ResultSeen && pending.ResultRevision != origin.Revision
+            || pending.Applied && pending.AppliedRevision != origin.Revision)
+        {
+            lossCount += MarkPendingR0LossLocked(index, force: true);
+            RetirePendingR0InputLocked(index);
+            return null;
+        }
+
+        if (pending.Applied) return null;
+
+        var requestKey = pending.RequestKey;
+        pending = pending with { Applied = true, AppliedRevision = origin.Revision };
+        if (pending.ResultSeen)
+            RetirePendingR0InputLocked(index);
+        else
+            _pendingR0Inputs[index] = pending;
+        return requestKey;
+    }
+
+    private long RetireOriginForRejectedApplyLocked(MapSnapshot snapshot)
+    {
+        if (!_control.IsR0CorrelationEnabled
+            || !HostingInputOriginParticipant.TryReadOrigin(snapshot, out var origin))
+            return 0;
+
+        var index = FindPendingR0InputLocked(origin.InputSequence);
+        if (index >= 0)
+        {
+            var lossCount = MarkPendingR0LossLocked(index, force: true);
+            RetirePendingR0InputLocked(index);
+            return lossCount;
+        }
+
+        if (origin.InputSequence <= _retiredR0InputSequence) return 0;
+        _retiredR0InputSequence = origin.InputSequence;
+        return 1;
+    }
+
+    private long MarkPendingR0LossLocked(int index, bool force = false)
+    {
+        var pending = _pendingR0Inputs![index];
+        if (pending.LossRecorded || !force && !pending.ExpectedCameraChange) return 0;
+        _pendingR0Inputs[index] = pending with { LossRecorded = true };
+        return 1;
+    }
+
+    private void RetirePendingR0InputLocked(int index)
+    {
+        var pending = _pendingR0Inputs![index];
+        _pendingR0Inputs.RemoveAt(index);
+        RetireR0SequenceLocked(pending.InputSequence);
+        if (_pendingR0Inputs.Count == 0)
+            _pendingR0Inputs = null;
+    }
+
+    private void RetireR0SequenceLocked(ulong inputSequence)
+    {
+        if (inputSequence > _retiredR0InputSequence)
+            _retiredR0InputSequence = inputSequence;
+    }
+
+    private long RetirePendingR0InputsLocked()
+    {
+        if (_pendingR0Inputs is not { } pending)
+        {
+            _r0PredictedCamera = null;
+            _r0PredictedViewport = null;
+            return 0;
+        }
+        var lossCount = 0L;
+        foreach (var input in pending)
+        {
+            if (input.ExpectedCameraChange && !input.LossRecorded)
+                lossCount++;
+            RetireR0SequenceLocked(input.InputSequence);
+        }
+        _pendingR0Inputs = null;
+        _r0PredictedCamera = null;
+        _r0PredictedViewport = null;
+        return lossCount;
+    }
+
+    private static MapCamera ApplyRelativeZoom(
+        MapCamera current,
+        MapViewport viewport,
+        (double ZoomDelta, ScreenPoint Anchor) request)
+    {
+        var zoom = Math.Clamp(current.Zoom + request.ZoomDelta, 0, TileId.MaxZoomLevel);
+        if (zoom == current.Zoom)
+            return current;
+
+        var metrics = new ViewportMetrics(new SizeD(viewport.Width, viewport.Height), viewport.DeviceScale);
+        var center = WebMercator.Project(current.Center);
+        var before = new ScreenProjector(new ViewportSnapshot(
+            new CameraState(center, current.Zoom, 0, Insets.Zero), metrics));
+        var after = new ScreenProjector(new ViewportSnapshot(
+            new CameraState(center, zoom, 0, Insets.Zero), metrics));
+        var oldAnchor = before.Unproject(request.Anchor);
+        var newAnchor = after.Unproject(request.Anchor);
+        var nextCenter = WebMercator.Unproject(new WorldXY(
+            center.X + oldAnchor.X - newAnchor.X,
+            center.Y + oldAnchor.Y - newAnchor.Y));
+        return new MapCamera(nextCenter, zoom);
     }
 
     private static bool SourceIdsEqual(IReadOnlyList<string> left, IReadOnlyList<string> right)
@@ -1956,8 +2307,12 @@ public sealed partial class MapControl
     }
 
     internal void ApplyAdapterCamera(MapCamera camera)
+        => ApplyAdapterCamera(camera, requestKey: null);
+
+    internal void ApplyAdapterCamera(MapCamera camera, R0RequestKey? requestKey)
     {
         EnsureUiThread();
+        var changed = Center != camera.Center || Zoom != camera.Zoom;
         _adapterApply = true;
         _cameraBatch = true;
         try
@@ -1969,6 +2324,14 @@ public sealed partial class MapControl
         {
             _cameraBatch = false;
             _adapterApply = false;
+        }
+
+        if (changed && requestKey is { } key)
+        {
+            R0InternalEvent.TryWriteIfEnabled(
+                Volatile.Read(ref _r0CorrelationCollector),
+                R0InternalEventKind.CameraCommitted,
+                key);
         }
         RequestAdapterInvalidateSafe();
     }

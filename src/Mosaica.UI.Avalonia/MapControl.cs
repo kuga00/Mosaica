@@ -7,6 +7,7 @@ using Avalonia.VisualTree;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Style;
 using Avalonia.Threading;
@@ -150,6 +151,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private readonly FrameTraceCollector? _frameTraceCollector;
     private readonly Action<FrameTraceRecord>? _frameTraceSink;
     private readonly CameraRefreshCoalescer _interactiveRefresh;
+    private R0CorrelationCollector? _r0CorrelationCollector;
+    private long _nextR0RequestSequence;
     private bool _cameraBatch;
     private bool _disposed;
     private Task? _disposeTask;
@@ -514,6 +517,63 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     internal long Epoch => _controller.Epoch;
     internal long SubmitCount => _controller.SubmitCount;
     internal int InvalidateRequestCount => Volatile.Read(ref _invalidateRequestCount);
+    internal R0CorrelationCollector? R0CorrelationCollectorForTesting =>
+        Volatile.Read(ref _r0CorrelationCollector);
+    internal bool IsR0CorrelationEnabled => Volatile.Read(ref _r0CorrelationCollector) is not null;
+    internal long R0RequestSequenceForTesting => Interlocked.Read(ref _nextR0RequestSequence);
+
+    internal void RecordR0RequestCorrelationLoss(long count = 1) =>
+        Volatile.Read(ref _r0CorrelationCollector)?.RecordRequestCorrelationLoss(count);
+
+    /// <summary>Enables bounded internal R0 correlation for an explicitly opted-in run.</summary>
+    internal void EnableR0Correlation(Action<R0InternalEvent> sink, int capacity = R0CorrelationCollector.DefaultCapacity,
+        TimeSpan? drainTimeout = null)
+    {
+        EnsureUiThread();
+        if (_disposed) throw new ObjectDisposedException(nameof(MapControl));
+        if (_r0CorrelationCollector is not null)
+            throw new InvalidOperationException("R0 correlation is already enabled for this control.");
+
+        _r0CorrelationCollector = new R0CorrelationCollector(sink, capacity, drainTimeout);
+    }
+
+    internal bool TryCreateR0RequestKey(MapCamera camera, MapViewport viewport, out R0RequestKey requestKey)
+    {
+        if (Volatile.Read(ref _r0CorrelationCollector) is null)
+        {
+            requestKey = default;
+            return false;
+        }
+
+        try
+        {
+            // R0RequestKey owns the same validation contract as its immutable payload.
+            _ = new R0RequestKey(1, camera, viewport);
+        }
+        catch (ArgumentException)
+        {
+            // Instrumentation must not change how the regular input path reports invalid requests.
+            requestKey = default;
+            return false;
+        }
+
+        long sequence;
+        while (true)
+        {
+            var current = Interlocked.Read(ref _nextR0RequestSequence);
+            if (current == long.MaxValue)
+            {
+                requestKey = default;
+                return false;
+            }
+            sequence = current + 1;
+            if (Interlocked.CompareExchange(ref _nextR0RequestSequence, sequence, current) == current)
+                break;
+        }
+
+        requestKey = new R0RequestKey(sequence, camera, viewport);
+        return true;
+    }
 
     internal void ApplyReadyNotificationForTesting(MapController.ReadyNotification notification) =>
         ApplyReadyNotification(notification);
@@ -947,7 +1007,20 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
         finally
         {
-            _frameTraceCollector?.Dump();
+            var correlationCollector = Interlocked.Exchange(ref _r0CorrelationCollector, null);
+            try
+            {
+                if (correlationCollector is not null)
+                    await correlationCollector.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                Interlocked.CompareExchange(ref _disposeFault, exception, null);
+            }
+            finally
+            {
+                _frameTraceCollector?.Dump();
+            }
         }
     }
 
@@ -1314,7 +1387,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             ref _sourceStyleDiagnostic,
             _controller.SourceStyleDiagnostic);
 
-    private void CommitCamera(bool refreshCoverage = true)
+    private void CommitCamera(bool refreshCoverage = true, R0RequestKey? requestKey = null)
     {
         var oldCamera = _controller.Viewport.Camera;
         var newCamera = CreateCamera(Center, Zoom);
@@ -1330,7 +1403,17 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             _interactiveRefresh.CancelWithoutRefresh();
         }
 
-        _controller.SetCamera(newCamera, refreshCoverage);
+        var correlationQueue = Volatile.Read(ref _r0CorrelationCollector);
+        if (requestKey is null && correlationQueue is not null
+            && TryCreateR0RequestKey(
+                new MapCamera(Center, Zoom),
+                ToMapViewport(_controller.Viewport.Metrics),
+                out var committedRequestKey))
+        {
+            requestKey = committedRequestKey;
+        }
+
+        _controller.SetCamera(newCamera, refreshCoverage, correlationQueue, requestKey);
         RequestInvalidate();
         if (!refreshCoverage)
         {
@@ -1357,6 +1440,15 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
+        R0RequestKey? requestKey = null;
+        if (IsR0CorrelationEnabled && TryCreateR0RequestKey(
+            new MapCamera(coercedCenter, coercedZoom),
+            ToMapViewport(_controller.Viewport.Metrics),
+            out var capturedRequestKey))
+        {
+            requestKey = capturedRequestKey;
+        }
+
         _cameraBatch = true;
         try
         {
@@ -1370,8 +1462,13 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         // Property callbacks are intentionally suppressed during the batch;
         // commit side effects and event delivery happen exactly once here.
-        CommitCamera(refreshCoverage);
+        CommitCamera(refreshCoverage, requestKey);
     }
+
+    private static MapViewport ToMapViewport(ViewportMetrics metrics) => new(
+        metrics.LogicalSize.Width,
+        metrics.LogicalSize.Height,
+        metrics.DeviceScale);
 
     private void UpdateViewportMetrics(SizeD logicalSize, double deviceScale)
     {

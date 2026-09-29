@@ -590,6 +590,13 @@ internal sealed class MapController : IAsyncDisposable
     /// public programmatic path retains its immediate refresh behavior.
     /// </summary>
     internal void SetCamera(CameraState camera, bool refreshCoverage)
+        => SetCamera(camera, refreshCoverage, correlationQueue: null, requestKey: null);
+
+    internal void SetCamera(
+        CameraState camera,
+        bool refreshCoverage,
+        IR0InternalEventQueue? correlationQueue,
+        R0RequestKey? requestKey)
     {
         lock (_gate)
         {
@@ -600,6 +607,13 @@ internal sealed class MapController : IAsyncDisposable
             }
 
             _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
+            if (requestKey is { } key)
+            {
+                R0InternalEvent.TryWriteIfEnabled(
+                    correlationQueue,
+                    R0InternalEventKind.CameraCommitted,
+                    key);
+            }
             _sessionBridge!.SetCamera(camera, refreshCoverage);
             if (refreshCoverage) SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
         }

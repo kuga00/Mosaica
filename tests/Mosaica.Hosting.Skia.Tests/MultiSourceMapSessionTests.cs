@@ -142,6 +142,160 @@ public sealed class MultiSourceMapSessionTests
     }
 
     [Fact]
+    public async Task R0_B2b3_Multi_source_draw_events_keep_frame_identity_when_retained_frame_draws_late()
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue();
+        var correlationA = CreateSubmissionCorrelation(queue);
+        var correlationB = correlationA with
+        {
+            RequestKey = new R0RequestKey(
+                43,
+                new MapCamera(new LngLat(139.8, 35.7), 4),
+                new MapViewport(320, 240, 1.5)),
+            Origin = new R0SubmissionOrigin(78, 32),
+        };
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.StartWithCorrelation(correlationA);
+
+        using var oldFrame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+        session.SetViewportWithCorrelation(ViewportAtZoom(2), correlationB);
+        using var currentFrame = await AcquireAsync(
+            session,
+            candidate => candidate.Items.Count > 0 && candidate.HostingFrame != oldFrame.HostingFrame);
+
+        Assert.Equal(correlationA.RequestKey, oldFrame.RequestCorrelationForTesting?.RequestKey);
+        Assert.Equal(correlationB.RequestKey, currentFrame.RequestCorrelationForTesting?.RequestKey);
+        Assert.NotEqual(oldFrame.HostingFrame, currentFrame.HostingFrame);
+
+        // A compositor-held old operation may draw after B is already current.
+        // Its captured frame identity must remain A rather than being rebound.
+        _ = RenderMultiSourceFramePixels(oldFrame);
+        _ = RenderMultiSourceFramePixels(currentFrame);
+
+        var oldDrawEvents = queue.Events
+            .Where(value => value.HostingFrame == oldFrame.HostingFrame
+                && value.Kind is R0InternalEventKind.SkiaDrawStarted
+                    or R0InternalEventKind.SkiaDrawCompleted
+                    or R0InternalEventKind.DrawFault)
+            .ToArray();
+        Assert.Equal(
+            new[] { R0InternalEventKind.SkiaDrawStarted, R0InternalEventKind.SkiaDrawCompleted },
+            oldDrawEvents.Select(static value => value.Kind).ToArray());
+        Assert.All(oldDrawEvents, value =>
+        {
+            Assert.Equal(correlationA.RequestKey, value.RequestKey);
+            Assert.Equal(oldFrame.Generation, value.Generation);
+            Assert.Equal(oldFrame.SubmissionRevision, value.SubmissionRevision);
+            Assert.Equal(oldFrame.HostingFrame.PresentationRevision, value.PresentationRevision);
+            Assert.Equal(oldFrame.HostingFrame, value.HostingFrame);
+        });
+
+        var currentDrawEvents = queue.Events
+            .Where(value => value.HostingFrame == currentFrame.HostingFrame
+                && value.Kind is R0InternalEventKind.SkiaDrawStarted
+                    or R0InternalEventKind.SkiaDrawCompleted
+                    or R0InternalEventKind.DrawFault)
+            .ToArray();
+        Assert.Equal(
+            new[] { R0InternalEventKind.SkiaDrawStarted, R0InternalEventKind.SkiaDrawCompleted },
+            currentDrawEvents.Select(static value => value.Kind).ToArray());
+        Assert.All(currentDrawEvents, value => Assert.Equal(correlationB.RequestKey, value.RequestKey));
+        Assert.Empty(queue.ProducerFailures);
+    }
+
+    [Fact]
+    public async Task R0_B2b3_Multi_source_draw_fault_is_recorded_once_without_completed_event()
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue();
+        var correlation = CreateSubmissionCorrelation(queue);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.StartWithCorrelation(correlation);
+        using var frame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+
+        var expected = new InvalidOperationException("Injected late multi-source draw failure.");
+        MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+        {
+            if (stage == "BeginFrame") throw expected;
+        };
+        try
+        {
+            using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            Assert.Same(expected, Assert.Throws<InvalidOperationException>(() => frame.Render(surface)));
+        }
+        finally
+        {
+            MultiSourceMapFrame.RenderStageObserverForTesting = null;
+        }
+
+        var drawEvents = queue.Events.Where(value => value.HostingFrame == frame.HostingFrame
+            && value.Kind is R0InternalEventKind.SkiaDrawStarted
+                or R0InternalEventKind.SkiaDrawCompleted
+                or R0InternalEventKind.DrawFault).ToArray();
+        var started = Assert.Single(drawEvents, value => value.Kind == R0InternalEventKind.SkiaDrawStarted);
+        var fault = Assert.Single(drawEvents, value => value.Kind == R0InternalEventKind.DrawFault);
+        Assert.DoesNotContain(drawEvents, value => value.Kind == R0InternalEventKind.SkiaDrawCompleted);
+        Assert.Equal(correlation.RequestKey, started.RequestKey);
+        Assert.Equal(correlation.RequestKey, fault.RequestKey);
+        Assert.Equal(frame.HostingFrame, started.HostingFrame);
+        Assert.Equal(frame.HostingFrame, fault.HostingFrame);
+        Assert.Equal(frame.Generation, fault.Generation);
+        Assert.Equal(frame.SubmissionRevision, fault.SubmissionRevision);
+    }
+
+    [Fact]
+    public async Task R0_B2b3_Correlation_on_and_off_keep_multi_source_pixels_and_frame_state_equal()
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue();
+        var correlation = CreateSubmissionCorrelation(queue);
+        await using var correlated = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        await using var uncorrelated = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        var bindingId = Guid.Parse("2a08f8d4-3030-4dd2-a112-525fc233a810");
+        correlated.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(bindingId, "a"), new MixedGeometrySource("a"))]);
+        uncorrelated.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(bindingId, "a"), new MixedGeometrySource("a"))]);
+        correlated.StartWithCorrelation(correlation);
+        uncorrelated.Start();
+
+        using var withCorrelation = await AcquireAsync(correlated, static candidate => candidate.Items.Count > 0);
+        using var withoutCorrelation = await AcquireAsync(uncorrelated, static candidate => candidate.Items.Count > 0);
+        Assert.Equal(withoutCorrelation.Viewport, withCorrelation.Viewport);
+        Assert.Equal(withoutCorrelation.Generation, withCorrelation.Generation);
+        Assert.Equal(withoutCorrelation.SubmissionRevision, withCorrelation.SubmissionRevision);
+        Assert.Equal(withoutCorrelation.Items.Count, withCorrelation.Items.Count);
+        Assert.Null(withoutCorrelation.RequestCorrelationForTesting);
+        Assert.Equal(correlation.RequestKey, withCorrelation.RequestCorrelationForTesting?.RequestKey);
+
+        var uncorrelatedPixels = RenderMultiSourceFramePixels(withoutCorrelation);
+        var correlatedPixels = RenderMultiSourceFramePixels(withCorrelation);
+        Assert.Contains(correlatedPixels, static pixel => pixel != 0);
+        Assert.Equal(uncorrelatedPixels, correlatedPixels);
+        Assert.All(queue.Events.Where(value => value.Kind is R0InternalEventKind.SkiaDrawStarted
+            or R0InternalEventKind.SkiaDrawCompleted), value =>
+        {
+            Assert.Equal(correlation.RequestKey, value.RequestKey);
+            Assert.Equal(withCorrelation.HostingFrame, value.HostingFrame);
+        });
+        Assert.Equal(2, queue.Events.Count(value => value.Kind is R0InternalEventKind.SkiaDrawStarted
+            or R0InternalEventKind.SkiaDrawCompleted));
+    }
+
+    [Fact]
     public async Task R0_B2b1_Submitted_tick_is_captured_before_retirement_and_frame_acquisition()
     {
         var context = GlobalMixedLabelContext();

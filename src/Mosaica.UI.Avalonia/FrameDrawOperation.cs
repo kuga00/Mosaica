@@ -210,6 +210,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private bool _disposed;
     private readonly LabelPathDiagnosticCollector? _labelPathDiagnostics = null;
     private readonly HostingFrameId? _hostingFrame = null;
+    private readonly R0SubmissionCapture? _requestCorrelation;
     private readonly UiRenderAttemptId? _renderAttempt;
     private readonly LabelPathUiScope? _uiScope;
     private readonly FrameTraceContext? _traceContext = null;
@@ -299,6 +300,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Height));
         _viewportOriginPhysical = new PhysicalPoint(0, 0);
         _hostingFrame = frame.HostingFrame;
+        _requestCorrelation = frame.RequestCorrelationForTesting;
         _labelPathDiagnostics = frame.LabelPathDiagnostics;
         _renderAttempt = renderAttempt;
         _uiScope = uiScope;
@@ -315,6 +317,8 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         var lifetime = new AcceptedFrameLifetime(frame);
         _acceptedFrameReference = lifetime.AcquireOwnerReference();
         _viewport = frame.Viewport;
+        _hostingFrame = frame.HostingFrame;
+        _requestCorrelation = frame.RequestCorrelationForTesting;
         _items = Array.Empty<FrameDrawItem>();
         _labelPass = null;
         _labelItems = null;
@@ -339,6 +343,8 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         _trace = trace;
         var frame = frameReference.Frame;
         _viewport = frame.Viewport;
+        _hostingFrame = frame.HostingFrame;
+        _requestCorrelation = frame.RequestCorrelationForTesting;
         _items = Array.Empty<FrameDrawItem>();
         _labelPass = null;
         _labelItems = null;
@@ -363,6 +369,23 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     internal AcceptedFrameReference? AcceptedFrameReferenceForTesting => _acceptedFrameReference;
     internal AcceptedFrameLifetime? AcceptedFrameLifetimeForTesting =>
         _acceptedFrameReference?.LifetimeForTesting;
+    internal HostingFrameId? HostingFrameForTesting => _hostingFrame;
+
+    internal bool TryWriteAdapterAccepted()
+    {
+        if (_requestCorrelation is not { } correlation
+            || _hostingFrame is not { } hostingFrame)
+            return false;
+
+        return R0InternalEvent.TryWriteIfEnabled(
+            correlation.EventQueue,
+            R0InternalEventKind.AdapterAccepted,
+            correlation.RequestKey,
+            correlation.Generation,
+            correlation.SubmissionRevision,
+            hostingFrame.PresentationRevision,
+            hostingFrame);
+    }
 
     internal static Action<string>? RenderStageObserverForTesting { get; set; }
     internal static Action<FrameDrawOperation>? RenderOperationObserverForTesting { get; set; }

@@ -110,8 +110,10 @@ public sealed class MapFrame : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
+            RecordDrawEvent(R0InternalEventKind.SkiaDrawStarted);
             SkiaRenderFrame? renderFrame = null;
             ExceptionDispatchInfo? primary = null;
+            ExceptionDispatchInfo? presentationFailure = null;
             var labelsStarted = false;
             var terminal = LabelPresentationTerminalReason.None;
             try
@@ -189,20 +191,47 @@ public sealed class MapFrame : IDisposable
 
                 if (terminal != LabelPresentationTerminalReason.None)
                 {
-                    if (terminal is LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels
-                        or LabelPresentationTerminalReason.LabelDrawFailed)
+                    try
                     {
-                        _presentationScope?.AbortPresentation(terminal);
+                        if (terminal is LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels
+                            or LabelPresentationTerminalReason.LabelDrawFailed)
+                        {
+                            _presentationScope?.AbortPresentation(terminal);
+                        }
+                        else
+                        {
+                            _presentationScope?.CompletePresentation(terminal);
+                        }
                     }
-                    else
+                    catch (Exception exception)
                     {
-                        _presentationScope?.CompletePresentation(terminal);
+                        presentationFailure = ExceptionDispatchInfo.Capture(exception);
                     }
                 }
             }
 
+            RecordDrawEvent(primary is null && presentationFailure is null
+                ? R0InternalEventKind.SkiaDrawCompleted
+                : R0InternalEventKind.DrawFault);
+            presentationFailure?.Throw();
             primary?.Throw();
         }
+    }
+
+    private void RecordDrawEvent(R0InternalEventKind kind)
+    {
+        if (RequestCorrelationForTesting is not { } correlation
+            || HostingFrame is not { } hostingFrame)
+            return;
+
+        R0InternalEvent.TryWriteIfEnabled(
+            correlation.EventQueue,
+            kind,
+            correlation.RequestKey,
+            correlation.Generation,
+            correlation.SubmissionRevision,
+            hostingFrame.PresentationRevision,
+            hostingFrame);
     }
 
     public void Dispose()

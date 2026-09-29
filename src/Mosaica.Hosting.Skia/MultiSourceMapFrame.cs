@@ -152,6 +152,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
         {
             presentationScope = _presentationScope;
         }
+        RecordDrawEvent(R0InternalEventKind.SkiaDrawStarted);
         try
         {
             RenderStageObserverForTesting?.Invoke("BeginFrame");
@@ -240,7 +241,25 @@ internal sealed class MultiSourceMapFrame : IDisposable
             }
         }
 
+        RecordDrawEvent(primary is null
+            ? R0InternalEventKind.SkiaDrawCompleted
+            : R0InternalEventKind.DrawFault);
         primary?.Throw();
+    }
+
+    private void RecordDrawEvent(R0InternalEventKind kind)
+    {
+        if (RequestCorrelationForTesting is not { } correlation)
+            return;
+
+        R0InternalEvent.TryWriteIfEnabled(
+            correlation.EventQueue,
+            kind,
+            correlation.RequestKey,
+            correlation.Generation,
+            correlation.SubmissionRevision,
+            HostingFrame.PresentationRevision,
+            HostingFrame);
     }
 
     public void Dispose()

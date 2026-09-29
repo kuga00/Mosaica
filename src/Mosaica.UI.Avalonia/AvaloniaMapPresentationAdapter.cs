@@ -2221,6 +2221,14 @@ public sealed partial class MapControl
                 previousOverlay?.Dispose();
                 transaction.Outcome = AdapterTransactionOutcome.Committed;
                 _adapterPresentationTransaction = null;
+                if (ReferenceEquals(_adapterDrawOperation, transaction.CandidateOwner)
+                    && ReferenceEquals(_adapterFrameOwner, transaction.CandidateLifetime)
+                    && _adapterFrameIdentity == transaction.CandidateIdentity
+                    && ReferenceEquals(_adapterAcceptedSnapshot, transaction.CandidateSnapshot))
+                {
+                    transaction.CandidateOwner.TryWriteAdapterAccepted();
+                }
+
                 if (transaction.AttributionCommit is { } commit
                     && ReferenceEquals(_adapterAcceptedSnapshot, transaction.CandidateSnapshot)
                     && ReferenceEquals(_adapterFrameOwner, transaction.CandidateLifetime)

@@ -1,5 +1,6 @@
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using Mosaica.Control;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Style;
@@ -78,6 +79,274 @@ public sealed class MultiSourceMapSessionTests
             new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
             1, "a/line/0/Text"),
     ];
+
+    [Fact]
+    public async Task R0_B2b1_Records_each_committed_submission_and_captures_frame_origin()
+    {
+        var context = GlobalMixedLabelContext();
+        var binding = new StyleRuntimeBinding(context, new FoundGlyphResolver());
+        var source = new MixedGeometrySource("a");
+        var sourceBinding = new MultiSourceBranchBinding(
+            new CompositeSourceIdentity(Guid.NewGuid(), "a"),
+            source);
+        var queue = new RecordingR0Queue();
+        var viewport = HeadlessRenderTests.Viewport();
+        var key = new R0RequestKey(
+            31,
+            new MapCamera(new LngLat(139.7, 35.6), 3),
+            new MapViewport(320, 240, 1.5));
+        var correlation = new R0SubmissionCorrelation(
+            key,
+            queue,
+            new R0SubmissionOrigin(77, 31));
+
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, binding, [sourceBinding]);
+        Assert.Empty(queue.Events);
+
+        session.StartWithCorrelation(correlation);
+        AssertSessionSubmission(queue.Events.Single(), correlation, session.Generation, session.SubmissionRevision);
+
+        session.SetViewportWithCorrelation(viewport, correlation);
+        Assert.Single(queue.Events);
+
+        var changedViewport = ViewportAtZoom(2);
+        session.SetViewportWithCorrelation(changedViewport, correlation);
+        Assert.Equal(2, queue.Events.Count);
+        var viewportSubmission = queue.Events.ToArray()[1];
+        AssertSessionSubmission(viewportSubmission, correlation, session.Generation, session.SubmissionRevision);
+        Assert.Equal(2, viewportSubmission.SubmissionRevision);
+
+        session.SetContentWithCorrelation(context.Style, binding, [sourceBinding], correlation);
+        Assert.Equal(3, queue.Events.Count);
+        var contentSubmission = queue.Events.ToArray()[2];
+        AssertSessionSubmission(contentSubmission, correlation, session.Generation, session.SubmissionRevision);
+        Assert.Equal(3, contentSubmission.SubmissionRevision);
+
+        session.StartWithCorrelation(correlation);
+        Assert.Equal(3, queue.Events.Count);
+
+        using var frame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+        var frameCapture = Assert.IsType<R0SubmissionCapture>(frame.RequestCorrelationForTesting);
+        Assert.Equal(key, frameCapture.RequestKey);
+        Assert.Equal(new R0SubmissionOrigin(77, 31), frameCapture.Origin);
+        Assert.Equal(session.Generation, frameCapture.Generation);
+        Assert.Equal(frame.SubmissionRevision, frameCapture.SubmissionRevision);
+
+        var frameEvent = Assert.Single(queue.Events, value => value.Kind == R0InternalEventKind.FrameAcquired);
+        Assert.Equal(key, frameEvent.RequestKey);
+        Assert.Equal(frame.Generation, frameEvent.Generation);
+        Assert.Equal(frame.SubmissionRevision, frameEvent.SubmissionRevision);
+        Assert.Equal(frame.HostingFrame.PresentationRevision, frameEvent.PresentationRevision);
+        Assert.Equal(frame.HostingFrame, frameEvent.HostingFrame);
+    }
+
+    [Fact]
+    public async Task R0_B2b1_Submitted_tick_is_captured_before_retirement_and_frame_acquisition()
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue();
+        var correlation = CreateSubmissionCorrelation(queue);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using (await AcquireAsync(session, static candidate => candidate.Items.Count > 0)) { }
+
+        using var retirementStarted = new ManualResetEventSlim();
+        using var releaseRetirement = new ManualResetEventSlim();
+        var blockFirstCleanup = 0;
+        session.RetirementCleanupStartedForTesting = () =>
+        {
+            if (Interlocked.Exchange(ref blockFirstCleanup, 1) != 0) return;
+            retirementStarted.Set();
+            if (!releaseRetirement.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("The retirement cleanup barrier was not released.");
+        };
+
+        var submission = Task.Run(() => session.SetViewportWithCorrelation(ViewportAtZoom(2), correlation));
+        Assert.True(retirementStarted.Wait(TimeSpan.FromSeconds(5)), "The old submission did not reach retirement.");
+        MultiSourceMapFrame? frame = null;
+        try
+        {
+            frame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+        }
+        finally
+        {
+            releaseRetirement.Set();
+        }
+
+        using (frame)
+        {
+            await submission.WaitAsync(TimeSpan.FromSeconds(5));
+            var submitted = Assert.Single(queue.Events, value =>
+                value.Kind == R0InternalEventKind.SessionSubmitted
+                && value.RequestKey == correlation.RequestKey);
+            var acquired = Assert.Single(queue.Events, value =>
+                value.Kind == R0InternalEventKind.FrameAcquired
+                && value.RequestKey == correlation.RequestKey);
+
+            Assert.Equal(frame!.Generation, acquired.Generation);
+            Assert.Equal(frame.SubmissionRevision, acquired.SubmissionRevision);
+            Assert.True(submitted.StopwatchTicks <= acquired.StopwatchTicks,
+                "The submission timestamp must be captured at commit, before retirement allows frame acquisition.");
+        }
+    }
+
+    [Fact]
+    public async Task R0_B2b1_Failed_submission_does_not_adopt_or_emit_request_key()
+    {
+        var context = GlobalMixedLabelContext();
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        var priorRevision = session.SubmissionRevision;
+        var queue = new RecordingR0Queue();
+        var correlation = CreateSubmissionCorrelation(queue);
+        session.SubmissionFailureForTesting = static () => new InvalidOperationException("candidate failure");
+
+        var failure = Assert.Throws<InvalidOperationException>(() =>
+            session.SetViewportWithCorrelation(ViewportAtZoom(2), correlation));
+
+        Assert.Equal("candidate failure", failure.Message);
+        Assert.Equal(priorRevision, session.SubmissionRevision);
+        Assert.Empty(queue.Events);
+        Assert.Empty(queue.ProducerFailures);
+
+        session.SubmissionFailureForTesting = null;
+        session.SetViewport(ViewportAtZoom(2));
+        Assert.Empty(queue.Events);
+        using var frame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+        Assert.Null(frame.RequestCorrelationForTesting);
+        Assert.Empty(queue.Events);
+    }
+
+    [Fact]
+    public async Task R0_B2b1_Originless_replacement_cannot_rekey_an_existing_frame()
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue();
+        var correlation = CreateSubmissionCorrelation(queue);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.StartWithCorrelation(correlation);
+
+        using var originalFrame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+        var originalCapture = Assert.IsType<R0SubmissionCapture>(originalFrame.RequestCorrelationForTesting);
+        Assert.Equal(correlation.RequestKey, originalCapture.RequestKey);
+
+        session.SetViewport(ViewportAtZoom(2));
+        using var replacementFrame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+
+        Assert.Equal(correlation.RequestKey, originalCapture.RequestKey);
+        Assert.Null(replacementFrame.RequestCorrelationForTesting);
+        Assert.Equal(1, queue.Events.Count(value => value.Kind == R0InternalEventKind.SessionSubmitted));
+        var acquired = Assert.Single(queue.Events, value => value.Kind == R0InternalEventKind.FrameAcquired);
+        Assert.Equal(originalFrame.HostingFrame, acquired.HostingFrame);
+    }
+
+    [Fact]
+    public async Task R0_B2b1_Failed_new_candidate_preserves_previous_frame_correlation()
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue();
+        var priorCorrelation = CreateSubmissionCorrelation(queue);
+        var nextKey = new R0RequestKey(
+            42,
+            new MapCamera(new LngLat(139.8, 35.7), 4),
+            new MapViewport(320, 240, 1.5));
+        var nextCorrelation = priorCorrelation with
+        {
+            RequestKey = nextKey,
+            Origin = new R0SubmissionOrigin(78, 32),
+        };
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.StartWithCorrelation(priorCorrelation);
+
+        using var originalFrame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+        var originalCapture = Assert.IsType<R0SubmissionCapture>(originalFrame.RequestCorrelationForTesting);
+        var priorRevision = originalFrame.SubmissionRevision;
+        session.SubmissionFailureForTesting = static () => new InvalidOperationException("next candidate failed");
+
+        var failure = Assert.Throws<InvalidOperationException>(() =>
+            session.SetViewportWithCorrelation(ViewportAtZoom(2), nextCorrelation));
+
+        Assert.Equal("next candidate failed", failure.Message);
+        Assert.Equal(priorRevision, session.SubmissionRevision);
+        session.SubmissionFailureForTesting = null;
+        using var laterFrame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+        var laterCapture = Assert.IsType<R0SubmissionCapture>(laterFrame.RequestCorrelationForTesting);
+        Assert.Equal(priorCorrelation.RequestKey, originalCapture.RequestKey);
+        Assert.Equal(priorCorrelation.RequestKey, laterCapture.RequestKey);
+        Assert.DoesNotContain(queue.Events, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted
+            && value.RequestKey == nextCorrelation.RequestKey);
+        var acquired = Assert.Single(queue.Events, value =>
+            value.Kind == R0InternalEventKind.FrameAcquired
+            && value.HostingFrame == laterFrame.HostingFrame);
+        Assert.Equal(priorCorrelation.RequestKey, acquired.RequestKey);
+    }
+
+    [Fact]
+    public async Task R0_B2b1_Producer_callback_failure_does_not_change_submission_or_frame_result()
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue(throwOnWrite: true);
+        var correlation = CreateSubmissionCorrelation(queue);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+
+        var startingRevision = session.SubmissionRevision;
+        session.StartWithCorrelation(correlation);
+        Assert.Equal(startingRevision + 1, session.SubmissionRevision);
+        Assert.Empty(queue.Events);
+        Assert.Single(queue.ProducerFailures);
+
+        using var frame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+        Assert.Equal(session.SubmissionRevision, frame.SubmissionRevision);
+        Assert.NotNull(frame.RequestCorrelationForTesting);
+        Assert.Equal(2, queue.ProducerFailures.Count);
+        Assert.Empty(queue.Events);
+    }
+
+    [Fact]
+    public async Task R0_B2b1_Rejected_measurement_queue_does_not_change_submission_or_frame_result()
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue(returnFalse: true);
+        var correlation = CreateSubmissionCorrelation(queue);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+
+        session.StartWithCorrelation(correlation);
+        Assert.Equal(1, session.SubmissionRevision);
+        Assert.Empty(queue.Events);
+        Assert.Empty(queue.ProducerFailures);
+
+        using var frame = await AcquireAsync(session, static candidate => candidate.Items.Count > 0);
+        Assert.Equal(session.SubmissionRevision, frame.SubmissionRevision);
+        Assert.NotNull(frame.RequestCorrelationForTesting);
+        Assert.Empty(queue.Events);
+        Assert.Empty(queue.ProducerFailures);
+    }
 
     [Fact]
     public async Task D0b1_A1_GlobalPointCollisionUsesOneSharedPlanAndIgnoresBranchEnumerationOrder()
@@ -6026,6 +6295,51 @@ public sealed class MultiSourceMapSessionTests
             await Task.Delay(10);
         }
         throw new TimeoutException("A matching multi-source frame was not produced.");
+    }
+
+    private static R0SubmissionCorrelation CreateSubmissionCorrelation(RecordingR0Queue queue)
+    {
+        var key = new R0RequestKey(
+            41,
+            new MapCamera(new LngLat(139.7, 35.6), 3),
+            new MapViewport(320, 240, 1.5));
+        return new R0SubmissionCorrelation(
+            key,
+            queue,
+            new R0SubmissionOrigin(91, 41));
+    }
+
+    private static void AssertSessionSubmission(
+        R0InternalEvent value,
+        R0SubmissionCorrelation correlation,
+        long generation,
+        long submissionRevision)
+    {
+        Assert.Equal(R0InternalEventKind.SessionSubmitted, value.Kind);
+        Assert.Equal(correlation.RequestKey, value.RequestKey);
+        Assert.Equal(generation, value.Generation);
+        Assert.Equal<long?>(submissionRevision, value.SubmissionRevision);
+        Assert.Null(value.PresentationRevision);
+        Assert.Null(value.HostingFrame);
+    }
+
+    private sealed class RecordingR0Queue(bool throwOnWrite = false, bool returnFalse = false) : IR0InternalEventQueue
+    {
+        private readonly ConcurrentQueue<R0InternalEvent> _events = new();
+        private readonly ConcurrentQueue<Exception> _producerFailures = new();
+
+        internal IReadOnlyList<R0InternalEvent> Events => _events.ToArray();
+        internal IReadOnlyList<Exception> ProducerFailures => _producerFailures.ToArray();
+
+        public bool TryWrite(in R0InternalEvent value)
+        {
+            if (throwOnWrite) throw new InvalidOperationException("synthetic producer queue failure");
+            if (returnFalse) return false;
+            _events.Enqueue(value);
+            return true;
+        }
+
+        public void RecordProducerFailure(Exception exception) => _producerFailures.Enqueue(exception);
     }
 
     private static async Task<MapFrame> AcquireAsync(MapSession session)

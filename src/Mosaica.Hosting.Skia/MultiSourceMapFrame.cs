@@ -40,6 +40,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
         IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> leases,
         ResolvedLabelFramePlan<SkiaPreparedTile> labelPlan,
         HostingFrameId hostingFrame,
+        R0SubmissionCapture? requestCorrelation,
         LabelPathDiagnosticCollector? diagnostics,
         LabelPathPresentationLease? presentationLease,
         CompositePointFrameBuildAttempt attempt)
@@ -55,6 +56,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
         _leases = leases?.ToArray() ?? throw new ArgumentNullException(nameof(leases));
         _labelPlan = labelPlan ?? throw new ArgumentNullException(nameof(labelPlan));
         HostingFrame = hostingFrame;
+        RequestCorrelationForTesting = requestCorrelation;
         _diagnostics = diagnostics;
         _presentationLease = presentationLease;
         FrameBuildAttemptForTesting = attempt ?? throw new ArgumentNullException(nameof(attempt));
@@ -69,6 +71,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
     internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
     internal int LeaseCountForTesting => _leases.Length;
     internal HostingFrameId HostingFrame { get; }
+    internal R0SubmissionCapture? RequestCorrelationForTesting { get; }
     internal ResolvedLabelFramePlan<SkiaPreparedTile> LabelPlanForTesting => _labelPlan;
     internal LabelPathPresentationLease? PresentationLeaseForTesting => _presentationLease;
     internal CompositePointFrameBuildAttempt FrameBuildAttemptForTesting { get; }

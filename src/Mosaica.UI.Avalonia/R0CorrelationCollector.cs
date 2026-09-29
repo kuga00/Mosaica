@@ -16,12 +16,15 @@ internal readonly record struct R0CorrelationLedgerSnapshot(
     R0CorrelationDropReason? FirstDropReason,
     long SinkFailureCount,
     Exception? FirstSinkException,
+    long ProducerFailureCount,
+    Exception? FirstProducerException,
     Exception? ReaderException,
     bool DrainTimedOut,
     long RequestCorrelationLossCount)
 {
     internal bool IsValid => DroppedEventCount == 0
         && SinkFailureCount == 0
+        && ProducerFailureCount == 0
         && ReaderException is null
         && !DrainTimedOut
         && RequestCorrelationLossCount == 0;
@@ -46,6 +49,8 @@ internal sealed class R0CorrelationCollector : IR0InternalEventQueue, IAsyncDisp
     private int _firstDropReason;
     private long _sinkFailureCount;
     private Exception? _firstSinkException;
+    private long _producerFailureCount;
+    private Exception? _firstProducerException;
     private Exception? _readerException;
     private int _disposeStarted;
     private int _drainTimedOut;
@@ -84,6 +89,8 @@ internal sealed class R0CorrelationCollector : IR0InternalEventQueue, IAsyncDisp
                 reason == (int)R0CorrelationDropReason.None ? null : (R0CorrelationDropReason)reason,
                 Interlocked.Read(ref _sinkFailureCount),
                 Volatile.Read(ref _firstSinkException),
+                Interlocked.Read(ref _producerFailureCount),
+                Volatile.Read(ref _firstProducerException),
                 Volatile.Read(ref _readerException),
                 Volatile.Read(ref _drainTimedOut) != 0,
                 Interlocked.Read(ref _requestCorrelationLossCount));
@@ -112,6 +119,15 @@ internal sealed class R0CorrelationCollector : IR0InternalEventQueue, IAsyncDisp
             : R0CorrelationDropReason.WriterClosed;
         RecordDrop(reason);
         return false;
+    }
+
+    void IR0InternalEventQueue.RecordProducerFailure(Exception exception) => RecordProducerFailure(exception);
+
+    internal void RecordProducerFailure(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        Interlocked.Increment(ref _producerFailureCount);
+        Interlocked.CompareExchange(ref _firstProducerException, exception, null);
     }
 
     ValueTask IAsyncDisposable.DisposeAsync() => DisposeAsync();

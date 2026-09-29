@@ -528,6 +528,303 @@ public sealed class R0InternalCorrelationTests
     }
 
     [Fact]
+    public async Task Input_origin_key_is_forwarded_to_each_committed_submission_for_its_exact_snapshot()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 128, Height = 96, Content = control };
+            window.Show();
+            MapModel? model = null;
+            R0CorrelationCollector? collector = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var initialCamera = new MapCamera(new LngLat(1, 2), 3.5);
+                var viewport = new MapViewport(128, 96, 1);
+                model = new MapModel(adapter, initialCamera, viewport);
+                model.SetContent(CreateMinimalContent());
+                await model.StartAsync();
+                await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                    && adapter.IsInputEnabled);
+
+                control.EnableR0Correlation(observed.Enqueue);
+                collector = Assert.IsType<R0CorrelationCollector>(control.R0CorrelationCollectorForTesting);
+                // A no-op input advances the snapshot-origin sequence without
+                // allocating an R0 camera key. The following camera key must
+                // remain associated with origin sequence 2, not key sequence 1.
+                Assert.True(adapter.RequestRelativeZoom(0, new ScreenPoint(64, 48)));
+                await EventuallyAsync(() => adapter.PendingR0InputCountForTesting == 0);
+                Assert.Equal(1UL, adapter.InputSequenceForTesting);
+                Assert.Equal(0, control.R0RequestSequenceForTesting);
+
+                var targetCamera = new MapCamera(new LngLat(30, 40), 5);
+                Assert.True(adapter.RequestCamera(targetCamera));
+
+                await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                    && control.Center == targetCamera.Center
+                    && control.Zoom == targetCamera.Zoom
+                    && observed.Count(value => value.Kind == R0InternalEventKind.SessionSubmitted) == 2);
+
+                await EventuallyAsync(() =>
+                {
+                    if (observed.Any(value => value.Kind == R0InternalEventKind.FrameAcquired)) return true;
+                    _ = adapter.TryAcquireAndDisposeFrameForTesting();
+                    return observed.Any(value => value.Kind == R0InternalEventKind.FrameAcquired);
+                });
+
+                var key = Assert.Single(observed, value => value.Kind == R0InternalEventKind.CameraCommitted).RequestKey;
+                Assert.Equal(1, key.Sequence);
+                Assert.Equal(targetCamera, key.Camera);
+                Assert.Equal(viewport, key.Viewport);
+                var submissions = observed
+                    .Where(value => value.Kind == R0InternalEventKind.SessionSubmitted)
+                    .ToArray();
+                Assert.Equal(2, submissions.Length);
+                Assert.All(submissions, value => Assert.Equal(key, value.RequestKey));
+                Assert.Equal(new long[] { 2, 3 }, submissions.Select(value => value.SubmissionRevision!.Value).ToArray());
+                Assert.Equal(2, submissions.Select(value => value.Generation).Distinct().Count());
+                var frameAcquired = Assert.Single(observed,
+                    value => value.Kind == R0InternalEventKind.FrameAcquired);
+                Assert.Equal(key, frameAcquired.RequestKey);
+                Assert.Contains(submissions, value => value.Generation == frameAcquired.Generation
+                    && value.SubmissionRevision == frameAcquired.SubmissionRevision);
+                Assert.Equal(0, collector.Ledger.RequestCorrelationLossCount);
+                Assert.True(collector.Ledger.IsValid);
+            }
+            finally
+            {
+                if (model is not null) await model.DisposeAsync();
+                window.Close();
+                await control.DisposeAsync();
+            }
+
+            Assert.NotNull(collector);
+            Assert.True(collector!.ReaderCompletion.IsCompleted);
+        });
+    }
+
+    [Fact]
+    public async Task Retained_R0_key_is_scoped_to_exact_snapshot_and_cleared_by_replacement_stop_and_dispose()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var harness = await StartActiveR0HarnessAsync(observed);
+            var adapter = harness.Adapter;
+            var model = harness.Model;
+            var viewport = model.Snapshot.Viewport;
+
+            var cameraA = new MapCamera(new LngLat(12, 23), 4);
+            Assert.True(adapter.RequestCamera(cameraA));
+            await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                && observed.Any(value => value.Kind == R0InternalEventKind.SessionSubmitted
+                    && value.RequestKey.Camera == cameraA));
+            await EventuallyAsync(() => adapter.PendingR0InputCountForTesting == 0);
+            var keyA = Assert.Single(observed, value =>
+                value.Kind == R0InternalEventKind.CameraCommitted && value.RequestKey.Camera == cameraA).RequestKey;
+            var snapshotA = model.Snapshot;
+            Assert.Equal(viewport, keyA.Viewport);
+            Assert.Same(snapshotA, adapter.RetainedR0CorrelationForTesting.SnapshotIdentity);
+            Assert.Equal(keyA, adapter.RetainedR0CorrelationForTesting.RequestKey);
+
+            await adapter.ApplyAsync(snapshotA, CancellationToken.None);
+            Assert.Same(snapshotA, adapter.RetainedR0CorrelationForTesting.SnapshotIdentity);
+            Assert.Equal(keyA, adapter.RetainedR0CorrelationForTesting.RequestKey);
+
+            var externalCamera = new MapCamera(new LngLat(25, 35), 5);
+            model.SetCamera(externalCamera);
+            await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                && controlCameraEquals(harness.Control, externalCamera));
+            Assert.NotSame(snapshotA, adapter.SnapshotForTesting);
+            Assert.Null(adapter.RetainedR0CorrelationForTesting.RequestKey);
+            Assert.Equal(0, harness.Collector.Ledger.RequestCorrelationLossCount);
+
+            var cameraB = new MapCamera(new LngLat(42, -12), 5.5);
+            Assert.True(adapter.RequestCamera(cameraB));
+            await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                && observed.Any(value => value.Kind == R0InternalEventKind.SessionSubmitted
+                    && value.RequestKey.Camera == cameraB));
+            await EventuallyAsync(() => adapter.PendingR0InputCountForTesting == 0);
+            var snapshotB = model.Snapshot;
+            var keyB = Assert.Single(observed, value =>
+                value.Kind == R0InternalEventKind.CameraCommitted && value.RequestKey.Camera == cameraB).RequestKey;
+            Assert.Same(snapshotB, adapter.RetainedR0CorrelationForTesting.SnapshotIdentity);
+            Assert.Equal(keyB, adapter.RetainedR0CorrelationForTesting.RequestKey);
+
+            await adapter.ApplyAsync(snapshotA, CancellationToken.None);
+            Assert.Same(snapshotB, adapter.RetainedR0CorrelationForTesting.SnapshotIdentity);
+            Assert.Equal(keyB, adapter.RetainedR0CorrelationForTesting.RequestKey);
+            Assert.Equal(0, harness.Collector.Ledger.RequestCorrelationLossCount);
+
+            await adapter.StopAsync(CancellationToken.None);
+            Assert.Null(adapter.RetainedR0CorrelationForTesting.RequestKey);
+            Assert.Equal(0, harness.Collector.Ledger.RequestCorrelationLossCount);
+
+            await adapter.ApplyAsync(snapshotB, CancellationToken.None);
+            await EventuallyAsync(() => adapter.IsInputEnabled);
+            Assert.Null(adapter.RetainedR0CorrelationForTesting.RequestKey);
+
+            var cameraC = new MapCamera(new LngLat(-28, 18), 6);
+            Assert.True(adapter.RequestCamera(cameraC));
+            await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                && observed.Any(value => value.Kind == R0InternalEventKind.SessionSubmitted
+                    && value.RequestKey.Camera == cameraC));
+            var keyC = Assert.Single(observed, value =>
+                value.Kind == R0InternalEventKind.CameraCommitted && value.RequestKey.Camera == cameraC).RequestKey;
+            Assert.Equal(keyC, adapter.RetainedR0CorrelationForTesting.RequestKey);
+
+            await adapter.DisposeAsync();
+            Assert.Null(adapter.RetainedR0CorrelationForTesting.RequestKey);
+        });
+
+        static bool controlCameraEquals(MapControl control, MapCamera camera) =>
+            control.Center == camera.Center && control.Zoom == camera.Zoom;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Rejected_or_mismatched_origin_after_apply_retires_retained_key_once(
+        bool useChangedOutcome)
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var harness = await StartActiveR0HarnessAsync(observed);
+            var requestedCamera = new MapCamera(new LngLat(30, -12), 4.5);
+            Assert.True(harness.Adapter.RequestCamera(requestedCamera));
+            await EventuallyAsync(() => harness.Adapter.AcceptedRevision == harness.Model.Snapshot.Revision
+                && observed.Any(value => value.Kind == R0InternalEventKind.SessionSubmitted
+                    && value.RequestKey.Camera == requestedCamera));
+            var snapshot = harness.Model.Snapshot;
+            var key = Assert.Single(observed, value =>
+                value.Kind == R0InternalEventKind.CameraCommitted
+                && value.RequestKey.Camera == requestedCamera).RequestKey;
+            Assert.Equal(key, harness.Adapter.RetainedR0CorrelationForTesting.RequestKey);
+            var outcome = useChangedOutcome
+                ? HostingInputOriginOutcome.Changed
+                : HostingInputOriginOutcome.Rejected;
+            var resultCamera = outcome == HostingInputOriginOutcome.Changed
+                ? new MapCamera(new LngLat(-10, 60), 2)
+                : requestedCamera;
+
+            harness.Adapter.DeliverInputOriginResultForTesting(new HostingInputOriginResult(
+                harness.Adapter.InputSequenceForTesting,
+                outcome,
+                snapshot.Revision,
+                resultCamera,
+                snapshot.Viewport));
+
+            Assert.Null(harness.Adapter.RetainedR0CorrelationForTesting.RequestKey);
+            Assert.Equal(1, harness.Collector.Ledger.RequestCorrelationLossCount);
+            var submittedCount = observed.Count(value =>
+                value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == key);
+            await harness.Adapter.ApplyAsync(snapshot, CancellationToken.None);
+            Assert.Null(harness.Adapter.RetainedR0CorrelationForTesting.RequestKey);
+            Assert.Equal(submittedCount, observed.Count(value =>
+                value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == key));
+            Assert.Equal(1, harness.Collector.Ledger.RequestCorrelationLossCount);
+        });
+    }
+
+    [Fact]
+    public async Task Apply_first_then_origin_callback_failure_retires_key_without_false_rekey_on_reapply()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var harness = await StartActiveR0HarnessAsync(observed);
+            using var resultEntered = new ManualResetEventSlim();
+            using var releaseResult = new ManualResetEventSlim();
+            harness.Adapter.BeforeInputOriginResultForTesting = _ =>
+            {
+                resultEntered.Set();
+                if (!releaseResult.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("The origin-result barrier was not released.");
+                throw new InvalidOperationException("Injected origin callback failure.");
+            };
+
+            try
+            {
+                var requestedCamera = new MapCamera(new LngLat(31, -12), 4.25);
+                var input = Task.Run(() => Assert.True(harness.Adapter.RequestCamera(requestedCamera)));
+                Assert.True(await Task.Run(() => resultEntered.Wait(TimeSpan.FromSeconds(5))));
+                await EventuallyAsync(() => harness.Adapter.AcceptedRevision == harness.Model.Snapshot.Revision
+                    && observed.Any(value => value.Kind == R0InternalEventKind.SessionSubmitted
+                        && value.RequestKey.Camera == requestedCamera));
+
+                var snapshot = harness.Model.Snapshot;
+                var key = Assert.Single(observed, value =>
+                    value.Kind == R0InternalEventKind.CameraCommitted
+                    && value.RequestKey.Camera == requestedCamera).RequestKey;
+                Assert.Same(snapshot, harness.Adapter.RetainedR0CorrelationForTesting.SnapshotIdentity);
+                Assert.Equal(key, harness.Adapter.RetainedR0CorrelationForTesting.RequestKey);
+
+                releaseResult.Set();
+                await input.WaitAsync(TimeSpan.FromSeconds(10));
+                await EventuallyAsync(() => harness.Collector.Ledger.RequestCorrelationLossCount == 1);
+                Assert.Null(harness.Adapter.RetainedR0CorrelationForTesting.RequestKey);
+
+                var submittedBefore = observed.Count(value =>
+                    value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == key);
+                await harness.Adapter.ApplyAsync(snapshot, CancellationToken.None);
+                Assert.Null(harness.Adapter.RetainedR0CorrelationForTesting.RequestKey);
+                Assert.Equal(submittedBefore, observed.Count(value =>
+                    value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == key));
+                Assert.Equal(1, harness.Collector.Ledger.RequestCorrelationLossCount);
+            }
+            finally
+            {
+                releaseResult.Set();
+                harness.Adapter.BeforeInputOriginResultForTesting = null;
+            }
+        });
+    }
+
+    [Fact]
+    public async Task Failed_adapter_submission_retires_new_key_but_preserves_prior_session_capture()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var harness = await StartActiveR0HarnessAsync(observed);
+            var adapter = harness.Adapter;
+            var model = harness.Model;
+            var cameraA = new MapCamera(new LngLat(15, 25), 4);
+            Assert.True(adapter.RequestCamera(cameraA));
+            await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                && observed.Any(value => value.Kind == R0InternalEventKind.SessionSubmitted
+                    && value.RequestKey.Camera == cameraA));
+            var keyA = Assert.Single(observed, value =>
+                value.Kind == R0InternalEventKind.CameraCommitted && value.RequestKey.Camera == cameraA).RequestKey;
+
+            var cameraB = new MapCamera(new LngLat(35, -15), 5);
+            adapter.SessionForTesting.SubmissionFailureForTesting = static () =>
+                new InvalidOperationException("Injected candidate submission failure.");
+            try
+            {
+                Assert.True(adapter.RequestCamera(cameraB));
+                await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                    && harness.Collector.Ledger.RequestCorrelationLossCount == 1);
+                var keyB = Assert.Single(observed, value =>
+                    value.Kind == R0InternalEventKind.CameraCommitted && value.RequestKey.Camera == cameraB).RequestKey;
+                Assert.Null(adapter.RetainedR0CorrelationForTesting.RequestKey);
+                Assert.DoesNotContain(observed, value =>
+                    value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB);
+                Assert.Contains(observed, value => value.Kind == R0InternalEventKind.SessionSubmitted
+                    && value.RequestKey == keyA);
+                Assert.Equal(1, harness.Collector.Ledger.RequestCorrelationLossCount);
+            }
+            finally
+            {
+                adapter.SessionForTesting.SubmissionFailureForTesting = null;
+            }
+        });
+    }
+
+    [Fact]
     public async Task Pendingless_viewport_apply_is_the_baseline_for_later_anchor_zoom()
     {
         var observed = new ConcurrentQueue<R0InternalEvent>();
@@ -1110,6 +1407,48 @@ public sealed class R0InternalCorrelationTests
     }
 
     [Fact]
+    public async Task Producer_failure_and_queue_drop_are_independent_ledger_entries()
+    {
+        using var sinkStarted = new ManualResetEventSlim();
+        using var releaseSink = new ManualResetEventSlim();
+        await using var collector = new R0CorrelationCollector(_ =>
+        {
+            sinkStarted.Set();
+            releaseSink.Wait();
+        }, capacity: 1);
+
+        var key = CreateRequestKey();
+        Assert.True(R0InternalEvent.TryWriteIfEnabled(
+            collector, R0InternalEventKind.CameraCommitted, key));
+        Assert.True(sinkStarted.Wait(TimeSpan.FromSeconds(1)));
+        Assert.True(R0InternalEvent.TryWriteIfEnabled(
+            collector, R0InternalEventKind.CameraCommitted, key));
+        Assert.False(R0InternalEvent.TryWriteIfEnabled(
+            collector, R0InternalEventKind.CameraCommitted, key));
+
+        var firstProducerFailure = new InvalidOperationException("first producer failure");
+        var secondProducerFailure = new ArgumentException("second producer failure");
+        collector.RecordProducerFailure(firstProducerFailure);
+        collector.RecordProducerFailure(secondProducerFailure);
+        var ledger = collector.Ledger;
+        Assert.Equal(1, ledger.DroppedEventCount);
+        Assert.Equal(R0CorrelationDropReason.QueueFull, ledger.FirstDropReason);
+        Assert.Equal(2, ledger.ProducerFailureCount);
+        Assert.Same(firstProducerFailure, ledger.FirstProducerException);
+        Assert.Equal(0, ledger.SinkFailureCount);
+        Assert.Null(ledger.FirstSinkException);
+        Assert.Null(ledger.ReaderException);
+        Assert.False(ledger.DrainTimedOut);
+        Assert.Equal(0, ledger.RequestCorrelationLossCount);
+        Assert.False(ledger.IsValid);
+
+        releaseSink.Set();
+        await collector.DisposeAsync();
+        Assert.Same(firstProducerFailure, collector.Ledger.FirstProducerException);
+        Assert.Equal(1, collector.Ledger.DroppedEventCount);
+    }
+
+    [Fact]
     public async Task Sink_exception_is_ledgered_and_reader_continues()
     {
         var calls = 0;
@@ -1260,6 +1599,61 @@ public sealed class R0InternalCorrelationTests
             if (Stopwatch.GetTimestamp() >= deadline)
                 Assert.Fail("Condition did not become true within five seconds.");
             await Task.Delay(10);
+        }
+    }
+
+    private static async Task<ActiveR0Harness> StartActiveR0HarnessAsync(
+        ConcurrentQueue<R0InternalEvent> observed)
+    {
+        var control = new MapControl();
+        var window = new Window { Width = 128, Height = 96, Content = control };
+        window.Show();
+        MapModel? model = null;
+        try
+        {
+            var adapter = control.CreatePresentationAdapterForTesting();
+            model = new MapModel(
+                adapter,
+                new MapCamera(new LngLat(1, 2), 3.5),
+                new MapViewport(128, 96, 1));
+            model.SetContent(CreateMinimalContent());
+            await model.StartAsync();
+            await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
+                && adapter.IsInputEnabled);
+
+            control.EnableR0Correlation(observed.Enqueue);
+            var collector = Assert.IsType<R0CorrelationCollector>(control.R0CorrelationCollectorForTesting);
+            return new ActiveR0Harness(window, control, adapter, model, collector);
+        }
+        catch
+        {
+            if (model is not null) await model.DisposeAsync();
+            window.Close();
+            await control.DisposeAsync();
+            throw;
+        }
+    }
+
+    private sealed class ActiveR0Harness(
+        Window window,
+        MapControl control,
+        AvaloniaMapPresentationAdapter adapter,
+        MapModel model,
+        R0CorrelationCollector collector) : IAsyncDisposable
+    {
+        internal MapControl Control { get; } = control;
+        internal AvaloniaMapPresentationAdapter Adapter { get; } = adapter;
+        internal MapModel Model { get; } = model;
+        internal R0CorrelationCollector Collector { get; } = collector;
+
+        public async ValueTask DisposeAsync()
+        {
+            try { await Model.DisposeAsync(); }
+            finally
+            {
+                window.Close();
+                await Control.DisposeAsync();
+            }
         }
     }
 

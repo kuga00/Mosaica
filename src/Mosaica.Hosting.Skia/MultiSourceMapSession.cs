@@ -40,6 +40,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private bool _running;
     private bool _hasCurrentSubmission;
     private bool _disposed;
+    private R0SubmissionCorrelation _currentR0Correlation;
     private Action? _beforeRetirementAdmissionForTesting;
     private Action? _afterRetirementAdmissionForTesting;
     private Func<Exception?>? _submissionFailureForTesting;
@@ -280,7 +281,14 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     internal void SetContent(
         CompiledStyle style,
         StyleRuntimeBinding runtimeBinding,
-        IReadOnlyList<MultiSourceBranchBinding> bindings)
+        IReadOnlyList<MultiSourceBranchBinding> bindings) =>
+        SetContentWithCorrelation(style, runtimeBinding, bindings, default);
+
+    internal void SetContentWithCorrelation(
+        CompiledStyle style,
+        StyleRuntimeBinding runtimeBinding,
+        IReadOnlyList<MultiSourceBranchBinding> bindings,
+        R0SubmissionCorrelation correlation)
     {
         ArgumentNullException.ThrowIfNull(style);
         ArgumentNullException.ThrowIfNull(runtimeBinding);
@@ -332,6 +340,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         RetirementWork? rollback = null;
         ExceptionDispatchInfo? failure = null;
         Submission? candidate = null;
+        R0SubmissionCapture? submittedEvent = null;
         var candidateCommitted = false;
         lock (_gate)
         {
@@ -340,7 +349,14 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 ThrowIfDisposedLocked();
                 var nextGeneration = checked(_generation + 1);
                 candidate = _running
-                    ? CreateSubmission(style, runtimeBinding, snapshot, _viewport, nextGeneration, out rollback)
+                    ? CreateSubmission(
+                        style,
+                        runtimeBinding,
+                        snapshot,
+                        _viewport,
+                        nextGeneration,
+                        correlation,
+                        out rollback)
                     : null;
                 var retired = _branches;
                 var retiredRuntime = _runtime;
@@ -360,6 +376,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 {
                     CommitSubmissionLocked(candidate);
                     candidateCommitted = true;
+                    if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var capture))
+                        submittedEvent = capture;
                 }
                 retirement = RegisterRetirementLocked(retired, retiredRuntime);
             }
@@ -372,18 +390,29 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 failure = ExceptionDispatchInfo.Capture(exception);
             }
         }
-        rollback?.Start();
-        retirement?.Start();
-        failure?.Throw();
+        try
+        {
+            rollback?.Start();
+            retirement?.Start();
+            failure?.Throw();
+        }
+        finally
+        {
+            if (submittedEvent is { } captured)
+                captured.TryWriteSessionSubmitted();
+        }
     }
 
-    internal void SetViewport(ViewportSnapshot viewport)
+    internal void SetViewport(ViewportSnapshot viewport) => SetViewportWithCorrelation(viewport, default);
+
+    internal void SetViewportWithCorrelation(ViewportSnapshot viewport, R0SubmissionCorrelation correlation)
     {
         ArgumentNullException.ThrowIfNull(viewport);
         RetirementWork? retirement = null;
         RetirementWork? rollback = null;
         ExceptionDispatchInfo? failure = null;
         Submission? candidate = null;
+        R0SubmissionCapture? submittedEvent = null;
         var candidateCommitted = false;
         lock (_gate)
         {
@@ -399,6 +428,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         _bindings,
                         viewport,
                         nextGeneration,
+                        correlation,
                         out rollback)
                     : null;
                 var retired = _branches;
@@ -417,6 +447,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 {
                     CommitSubmissionLocked(candidate);
                     candidateCommitted = true;
+                    if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var capture))
+                        submittedEvent = capture;
                 }
                 retirement = RegisterRetirementLocked(retired, retiredRuntime);
             }
@@ -429,16 +461,27 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 failure = ExceptionDispatchInfo.Capture(exception);
             }
         }
-        rollback?.Start();
-        retirement?.Start();
-        failure?.Throw();
+        try
+        {
+            rollback?.Start();
+            retirement?.Start();
+            failure?.Throw();
+        }
+        finally
+        {
+            if (submittedEvent is { } captured)
+                captured.TryWriteSessionSubmitted();
+        }
     }
 
-    internal void Start()
+    internal void Start() => StartWithCorrelation(default);
+
+    internal void StartWithCorrelation(R0SubmissionCorrelation correlation)
     {
         RetirementWork? rollback = null;
         ExceptionDispatchInfo? failure = null;
         Submission? candidate = null;
+        R0SubmissionCapture? submittedEvent = null;
         var candidateCommitted = false;
         lock (_gate)
         {
@@ -454,6 +497,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         _bindings,
                         _viewport,
                         nextGeneration,
+                        correlation,
                         out rollback)
                     : null;
                 _running = true;
@@ -463,6 +507,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 {
                     CommitSubmissionLocked(candidate);
                     candidateCommitted = true;
+                    if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var capture))
+                        submittedEvent = capture;
                 }
             }
             catch (Exception exception)
@@ -474,8 +520,16 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 failure = ExceptionDispatchInfo.Capture(exception);
             }
         }
-        rollback?.Start();
-        failure?.Throw();
+        try
+        {
+            rollback?.Start();
+            failure?.Throw();
+        }
+        finally
+        {
+            if (submittedEvent is { } captured)
+                captured.TryWriteSessionSubmitted();
+        }
     }
 
     internal void Stop()
@@ -495,6 +549,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             _preparer = null;
             _labelPass = null;
             _hasCurrentSubmission = false;
+            _currentR0Correlation = default;
             _generation = checked(_generation + 1);
             retirement = RegisterRetirementLocked(retired, runtime);
         }
@@ -513,6 +568,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SkiaLabelFramePass labelPass;
         StyleRuntimeBinding runtimeBinding;
         MultiSourceBranchSnapshot[] bindingSnapshots;
+        R0SubmissionCorrelation correlation;
         lock (_gate)
         {
             ThrowIfDisposedLocked();
@@ -527,8 +583,13 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             labelPass = _labelPass!;
             runtimeBinding = _runtimeBinding!;
             bindingSnapshots = _bindings;
+            correlation = _currentR0Correlation;
             if (sequence <= _lastIssuedSequence) return null;
         }
+
+        R0SubmissionCapture? frameCorrelation = correlation.TryCapture(generation, revision, out var submissionCapture)
+            ? submissionCapture
+            : null;
 
         if (!runtime.TryAcquireFrameBuildPermit(out var permit) || permit is null) return null;
 
@@ -726,6 +787,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     leases,
                     rollback.LabelPlan!,
                     hostingFrame,
+                    frameCorrelation,
                     runtime.LabelPathCollector,
                     presentationLease,
                     attempt);
@@ -736,6 +798,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 frame.AdoptPresentationLifetime(rollback.PresentationCapability);
                 rollback.TransferPresentation();
             }
+            if (frameCorrelation is { } acquiredCapture)
+                acquiredCapture.TryWriteFrameAcquired(sequence, hostingFrame);
             return frame;
         }
         catch (Exception exception)
@@ -1069,6 +1133,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         MultiSourceBranchSnapshot[] bindings,
         ViewportSnapshot viewport,
         long generation,
+        R0SubmissionCorrelation correlation,
         out RetirementWork? rollback)
     {
         rollback = null;
@@ -1098,7 +1163,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             {
                 throw injectedFailure;
             }
-            return new Submission(runtime, preparer, labelPass, branches.ToArray());
+            return new Submission(runtime, preparer, labelPass, branches.ToArray(), correlation);
         }
         catch
         {
@@ -1113,6 +1178,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         _preparer = submission.Preparer;
         _labelPass = submission.LabelPass;
         _branches = submission.Branches;
+        _currentR0Correlation = submission.Correlation;
         _submissionRevision = checked(_submissionRevision + 1);
         _hasCurrentSubmission = true;
         _invalidationSequence = checked(_invalidationSequence + 1);
@@ -1125,7 +1191,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SymbolPreparationRuntime Runtime,
         SkiaSymbolTilePreparer Preparer,
         SkiaLabelFramePass LabelPass,
-        SourceTileBranch[] Branches);
+        SourceTileBranch[] Branches,
+        R0SubmissionCorrelation Correlation);
 
     private async Task MonitorBranchAsync(SourceTileBranch branch, long generation)
     {
@@ -1266,6 +1333,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             _preparer = null;
             _labelPass = null;
             _hasCurrentSubmission = false;
+            _currentR0Correlation = default;
         }
         _lifetime.Cancel();
         _ = DisposeCoreAsync(branches, runtime, prior, linePhaseDrains);

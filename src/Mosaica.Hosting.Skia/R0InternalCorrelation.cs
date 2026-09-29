@@ -33,6 +33,93 @@ internal readonly record struct R0RequestKey
     internal MapViewport Viewport { get; }
 }
 
+/// <summary>Scalar identity for the exact input-origin snapshot used by a submission.</summary>
+internal readonly record struct R0SubmissionOrigin(ulong SnapshotRevision, ulong InputSequence);
+
+/// <summary>Opt-in correlation payload passed to one concrete submission attempt.</summary>
+internal readonly record struct R0SubmissionCorrelation(
+    R0RequestKey? RequestKey,
+    IR0InternalEventQueue? EventQueue,
+    R0SubmissionOrigin? Origin)
+{
+    internal bool TryCapture(long generation, long submissionRevision, out R0SubmissionCapture capture)
+        => TryCapture(generation, submissionRevision, captureSessionSubmittedTick: false, out capture);
+
+    internal bool TryCaptureSubmission(long generation, long submissionRevision, out R0SubmissionCapture capture)
+        => TryCapture(generation, submissionRevision, captureSessionSubmittedTick: true, out capture);
+
+    private bool TryCapture(
+        long generation,
+        long submissionRevision,
+        bool captureSessionSubmittedTick,
+        out R0SubmissionCapture capture)
+    {
+        if (RequestKey is { } key
+            && EventQueue is { } queue
+            && Origin is { } origin)
+        {
+            long? submittedTicks = null;
+            Exception? captureFailure = null;
+            if (captureSessionSubmittedTick)
+            {
+                try { submittedTicks = Stopwatch.GetTimestamp(); }
+                catch (Exception exception) { captureFailure = exception; }
+            }
+            capture = new R0SubmissionCapture(
+                key,
+                queue,
+                origin,
+                generation,
+                submissionRevision,
+                submittedTicks,
+                captureFailure);
+            return true;
+        }
+
+        capture = default;
+        return false;
+    }
+}
+
+/// <summary>Immutable identity captured for one committed submission and its acquired frame.</summary>
+internal readonly record struct R0SubmissionCapture(
+    R0RequestKey RequestKey,
+    IR0InternalEventQueue EventQueue,
+    R0SubmissionOrigin Origin,
+    long Generation,
+    long SubmissionRevision,
+    long? SessionSubmittedStopwatchTicks,
+    Exception? SessionSubmittedCaptureFailure)
+{
+    internal bool TryWriteSessionSubmitted()
+    {
+        if (SessionSubmittedCaptureFailure is { } exception)
+        {
+            R0InternalEvent.RecordProducerFailureNoThrow(EventQueue, exception);
+            return false;
+        }
+
+        return SessionSubmittedStopwatchTicks is { } stopwatchTicks
+            && R0InternalEvent.TryWriteCaptured(
+            EventQueue,
+            stopwatchTicks,
+            R0InternalEventKind.SessionSubmitted,
+            RequestKey,
+            Generation,
+            SubmissionRevision);
+    }
+
+    internal bool TryWriteFrameAcquired(long presentationRevision, HostingFrameId hostingFrame) =>
+        R0InternalEvent.TryWriteIfEnabled(
+            EventQueue,
+            R0InternalEventKind.FrameAcquired,
+            RequestKey,
+            Generation,
+            SubmissionRevision,
+            presentationRevision,
+            hostingFrame);
+}
+
 /// <summary>An allocation-free value captured at an internal measurement boundary.</summary>
 internal readonly record struct R0InternalEvent
 {
@@ -97,16 +184,58 @@ internal readonly record struct R0InternalEvent
         HostingFrameId? hostingFrame = null)
     {
         if (queue is null) return false;
+        try
+        {
+            var value = new R0InternalEvent(
+                kind,
+                Stopwatch.GetTimestamp(),
+                requestKey,
+                generation,
+                submissionRevision,
+                presentationRevision,
+                hostingFrame);
+            return queue.TryWrite(in value);
+        }
+        catch (Exception exception)
+        {
+            RecordProducerFailureNoThrow(queue, exception);
+            return false;
+        }
+    }
 
-        var value = new R0InternalEvent(
-            kind,
-            Stopwatch.GetTimestamp(),
-            requestKey,
-            generation,
-            submissionRevision,
-            presentationRevision,
-            hostingFrame);
-        return queue.TryWrite(in value);
+    internal static bool TryWriteCaptured(
+        IR0InternalEventQueue queue,
+        long stopwatchTicks,
+        R0InternalEventKind kind,
+        R0RequestKey requestKey,
+        long? generation = null,
+        long? submissionRevision = null,
+        long? presentationRevision = null,
+        HostingFrameId? hostingFrame = null)
+    {
+        try
+        {
+            var value = new R0InternalEvent(
+                kind,
+                stopwatchTicks,
+                requestKey,
+                generation,
+                submissionRevision,
+                presentationRevision,
+                hostingFrame);
+            return queue.TryWrite(in value);
+        }
+        catch (Exception exception)
+        {
+            RecordProducerFailureNoThrow(queue, exception);
+            return false;
+        }
+    }
+
+    internal static void RecordProducerFailureNoThrow(IR0InternalEventQueue queue, Exception exception)
+    {
+        try { queue.RecordProducerFailure(exception); }
+        catch (Exception) { }
     }
 
     private static void ValidateRevision(long? value, string name)
@@ -118,4 +247,6 @@ internal readonly record struct R0InternalEvent
 internal interface IR0InternalEventQueue
 {
     bool TryWrite(in R0InternalEvent value);
+
+    void RecordProducerFailure(Exception exception);
 }

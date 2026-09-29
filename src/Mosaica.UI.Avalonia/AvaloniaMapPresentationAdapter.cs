@@ -78,6 +78,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private MapViewport? _r0PredictedViewport;
     private List<PendingR0Input>? _pendingR0Inputs;
     private ulong _retiredR0InputSequence;
+    private MapSnapshot? _retainedR0SnapshotIdentity;
+    private ulong? _retainedR0OriginSequence;
+    private R0RequestKey? _retainedR0RequestKey;
+    private IR0InternalEventQueue? _retainedR0EventQueue;
     private long? _panBufferGeneration;
 
     internal AvaloniaMapPresentationAdapter(MapControl control, bool attached)
@@ -100,10 +104,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             var index = FindPendingR0InputLocked(result.InputSequence);
             if (index < 0)
             {
-                if (result.InputSequence > _retiredR0InputSequence)
+                if (!RetainedR0CorrelationMatchesResultLocked(result))
                 {
-                    _retiredR0InputSequence = result.InputSequence;
-                    lossCount = 1;
+                    lossCount = RetireRetainedR0CorrelationForOriginLocked(result.InputSequence);
+                    if (result.InputSequence > _retiredR0InputSequence)
+                    {
+                        _retiredR0InputSequence = result.InputSequence;
+                        lossCount = Math.Max(lossCount, 1);
+                    }
                 }
             }
             else
@@ -117,8 +125,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                             || pending.ResultSeen && pending.ResultRevision != result.Revision
                             || pending.Applied && pending.AppliedRevision != result.Revision)
                         {
-                            lossCount += MarkPendingR0LossLocked(index, force: true);
-                            RetirePendingR0InputLocked(index);
+                            lossCount += RetirePendingR0InputAsLossLocked(index, force: true);
                         }
                         else if (pending.ResultSeen)
                         {
@@ -134,24 +141,23 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                         }
                         break;
                     case HostingInputOriginOutcome.NoOp:
-                        if (pending.ExpectedCameraChange)
-                            lossCount += MarkPendingR0LossLocked(index);
-                        RetirePendingR0InputLocked(index);
+                        lossCount += RetirePendingR0InputAsLossLocked(index, force: false);
                         break;
                     case HostingInputOriginOutcome.Rejected:
-                        lossCount += MarkPendingR0LossLocked(index, force: true);
-                        RetirePendingR0InputLocked(index);
+                        lossCount += RetirePendingR0InputAsLossLocked(index, force: true);
                         break;
                     case HostingInputOriginOutcome.Superseded:
                         if (pending.Applied)
+                            lossCount += RetirePendingR0InputAsLossLocked(index, force: true);
+                        else
                         {
-                            lossCount += MarkPendingR0LossLocked(index, force: true);
+                            var inputSequence = pending.InputSequence;
+                            RetirePendingR0InputLocked(index);
+                            lossCount += RetireRetainedR0CorrelationForOriginLocked(inputSequence);
                         }
-                        RetirePendingR0InputLocked(index);
                         break;
                     default:
-                        lossCount += MarkPendingR0LossLocked(index, force: true);
-                        RetirePendingR0InputLocked(index);
+                        lossCount += RetirePendingR0InputAsLossLocked(index, force: true);
                         break;
                 }
             }
@@ -168,13 +174,16 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             var index = FindPendingR0InputLocked(inputSequence);
             if (index >= 0)
             {
-                lossCount += MarkPendingR0LossLocked(index, force: true);
-                RetirePendingR0InputLocked(index);
+                lossCount += RetirePendingR0InputAsLossLocked(index, force: true);
             }
-            else if (inputSequence > _retiredR0InputSequence)
+            else
             {
-                _retiredR0InputSequence = inputSequence;
-                lossCount = 1;
+                lossCount = RetireRetainedR0CorrelationForOriginLocked(inputSequence);
+                if (inputSequence > _retiredR0InputSequence)
+                {
+                    _retiredR0InputSequence = inputSequence;
+                    lossCount = Math.Max(lossCount, 1);
+                }
             }
         }
         if (lossCount > 0) _control.RecordR0RequestCorrelationLoss(lossCount);
@@ -190,6 +199,15 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal bool IsAttachedForTesting { get { lock (_gate) return _attached; } }
     internal int BranchCount => _session.BranchCount;
     internal MultiSourceMapSession SessionForTesting => _session;
+    internal (MapSnapshot? SnapshotIdentity, ulong? OriginSequence, R0RequestKey? RequestKey)
+        RetainedR0CorrelationForTesting
+    {
+        get
+        {
+            lock (_gate)
+                return (_retainedR0SnapshotIdentity, _retainedR0OriginSequence, _retainedR0RequestKey);
+        }
+    }
     internal AcceptedFrameLifetime? TryCreateFrameLifetimeForTesting()
     {
         var frame = _session.TryAcquireFrame();
@@ -275,6 +293,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 _stopped = true;
                 _sessionContentRetired = true;
                 lostOrigins = RetirePendingR0InputsLocked();
+                ClearRetainedR0CorrelationLocked();
             }
             if (lostOrigins > 0) _control.RecordR0RequestCorrelationLoss(lostOrigins);
             _session.Stop();
@@ -524,6 +543,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             _unavailable = true;
             _stopped = true;
             _attached = false;
+            ClearRetainedR0CorrelationLocked();
         }
     }
 
@@ -555,6 +575,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                         _stopped = true;
                         _attached = false;
                         lostOrigins = RetirePendingR0InputsLocked();
+                        ClearRetainedR0CorrelationLocked();
                     }
                     if (lostOrigins > 0) _control.RecordR0RequestCorrelationLoss(lostOrigins);
                     _session.FrameInvalidated -= OnFrameInvalidated;
@@ -584,6 +605,20 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     }
 
     private void ApplyOnUi(MapSnapshot snapshot, CancellationToken cancellationToken)
+    {
+        try
+        {
+            ApplyOnUiCore(snapshot, cancellationToken);
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            var lossCount = RetireOriginForFailedApply(snapshot);
+            if (lossCount > 0) _control.RecordR0RequestCorrelationLoss(lossCount);
+            throw;
+        }
+    }
+
+    private void ApplyOnUiCore(MapSnapshot snapshot, CancellationToken cancellationToken)
     {
         BeforeApplyOnUiForTesting?.Invoke(snapshot);
         cancellationToken.ThrowIfCancellationRequested();
@@ -619,6 +654,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         bool sessionContentRetired;
         bool attached;
         R0RequestKey? requestKey;
+        R0SubmissionCorrelation correlation;
         long originLoss;
         lock (_gate)
         {
@@ -626,6 +662,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             previousContent = _content;
             sessionContentRetired = _sessionContentRetired;
             requestKey = TakePendingR0RequestKeyLocked(snapshot, out originLoss);
+            correlation = ResolveR0SubmissionCorrelationLocked(snapshot, requestKey);
             _acceptedRevision = snapshot.Revision;
             _snapshot = snapshot;
             _content = snapshot.Content;
@@ -641,7 +678,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
         _control.ApplyAdapterCamera(snapshot.Camera, requestKey);
         var viewport = PanBufferViewport.Create(snapshot);
-        _session.SetViewport(viewport);
+        _session.SetViewportWithCorrelation(viewport, correlation);
 
         if (snapshot.Content is null)
         {
@@ -670,7 +707,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                     new CompositeSourceIdentity(source.ResourceKey.BindingId, source.StyleSourceId),
                     source.Source))
                 .ToArray();
-            _session.SetContent(snapshot.Content.Style.Style, snapshot.Content.RuntimeBinding, bindings);
+            _session.SetContentWithCorrelation(
+                snapshot.Content.Style.Style,
+                snapshot.Content.RuntimeBinding,
+                bindings,
+                correlation);
             lock (_gate)
             {
                 _sessionContentRetired = false;
@@ -680,7 +721,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
         if (snapshot.IsRunning)
         {
-            _session.Start();
+            _session.StartWithCorrelation(correlation);
             lock (_gate)
             {
                 _stopped = false;
@@ -863,8 +904,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             || pending.ResultSeen && pending.ResultRevision != origin.Revision
             || pending.Applied && pending.AppliedRevision != origin.Revision)
         {
-            lossCount += MarkPendingR0LossLocked(index, force: true);
-            RetirePendingR0InputLocked(index);
+            lossCount += RetirePendingR0InputAsLossLocked(index, force: true);
             return null;
         }
 
@@ -879,23 +919,134 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         return requestKey;
     }
 
+    private R0SubmissionCorrelation ResolveR0SubmissionCorrelationLocked(
+        MapSnapshot snapshot,
+        R0RequestKey? requestKey)
+    {
+        if (!_control.IsR0CorrelationEnabled)
+        {
+            ClearRetainedR0CorrelationLocked();
+            return default;
+        }
+
+        var eventQueue = _control.R0CorrelationCollectorForTesting;
+        if (eventQueue is null)
+        {
+            ClearRetainedR0CorrelationLocked();
+            return default;
+        }
+
+        var hasSnapshotOrigin = HostingInputOriginParticipant.TryReadOrigin(snapshot, out var snapshotOrigin);
+        ulong? originSequence = hasSnapshotOrigin ? snapshotOrigin.InputSequence : null;
+        if (requestKey is { } currentKey)
+        {
+            if (originSequence is null)
+            {
+                ClearRetainedR0CorrelationLocked();
+                return default;
+            }
+
+            _retainedR0SnapshotIdentity = snapshot;
+            _retainedR0OriginSequence = originSequence;
+            _retainedR0RequestKey = currentKey;
+            _retainedR0EventQueue = eventQueue;
+            return new R0SubmissionCorrelation(
+                currentKey,
+                eventQueue,
+                new R0SubmissionOrigin(snapshot.Revision, originSequence.Value));
+        }
+
+        if (ReferenceEquals(_retainedR0SnapshotIdentity, snapshot)
+            && _retainedR0OriginSequence == originSequence
+            && _retainedR0RequestKey is { } retainedKey
+            && _retainedR0EventQueue is { } retainedQueue
+            && originSequence is { } retainedSequence)
+        {
+            return new R0SubmissionCorrelation(
+                retainedKey,
+                retainedQueue,
+                new R0SubmissionOrigin(snapshot.Revision, retainedSequence));
+        }
+
+        ClearRetainedR0CorrelationLocked();
+        return default;
+    }
+
+    private void ClearRetainedR0CorrelationLocked()
+    {
+        _retainedR0SnapshotIdentity = null;
+        _retainedR0OriginSequence = null;
+        _retainedR0RequestKey = null;
+        _retainedR0EventQueue = null;
+    }
+
     private long RetireOriginForRejectedApplyLocked(MapSnapshot snapshot)
     {
         if (!_control.IsR0CorrelationEnabled
             || !HostingInputOriginParticipant.TryReadOrigin(snapshot, out var origin))
             return 0;
 
-        var index = FindPendingR0InputLocked(origin.InputSequence);
+        return RetireOriginForApplyFailureLocked(origin.InputSequence);
+    }
+
+    private long RetireOriginForFailedApply(MapSnapshot snapshot)
+    {
+        if (!_control.IsR0CorrelationEnabled
+            || !HostingInputOriginParticipant.TryReadOrigin(snapshot, out var origin))
+            return 0;
+
+        lock (_gate)
+            return RetireOriginForApplyFailureLocked(origin.InputSequence);
+    }
+
+    private long RetireOriginForApplyFailureLocked(ulong inputSequence)
+    {
+        var index = FindPendingR0InputLocked(inputSequence);
+        var lossCount = 0L;
         if (index >= 0)
         {
-            var lossCount = MarkPendingR0LossLocked(index, force: true);
+            lossCount = MarkPendingR0LossLocked(index, force: true);
             RetirePendingR0InputLocked(index);
-            return lossCount;
         }
 
-        if (origin.InputSequence <= _retiredR0InputSequence) return 0;
-        _retiredR0InputSequence = origin.InputSequence;
+        lossCount = Math.Max(lossCount, RetireRetainedR0CorrelationForOriginLocked(inputSequence));
+        if (index < 0 && inputSequence > _retiredR0InputSequence)
+        {
+            _retiredR0InputSequence = inputSequence;
+            lossCount = Math.Max(lossCount, 1);
+        }
+        return lossCount;
+    }
+
+    private long RetirePendingR0InputAsLossLocked(int index, bool force)
+    {
+        var inputSequence = _pendingR0Inputs![index].InputSequence;
+        var lossCount = MarkPendingR0LossLocked(index, force);
+        RetirePendingR0InputLocked(index);
+        return Math.Max(lossCount, RetireRetainedR0CorrelationForOriginLocked(inputSequence));
+    }
+
+    private long RetireRetainedR0CorrelationForOriginLocked(ulong inputSequence)
+    {
+        if (_retainedR0OriginSequence != inputSequence || _retainedR0RequestKey is null)
+            return 0;
+
+        ClearRetainedR0CorrelationLocked();
         return 1;
+    }
+
+    private bool RetainedR0CorrelationMatchesResultLocked(HostingInputOriginResult result)
+    {
+        if (result.Outcome != HostingInputOriginOutcome.Changed
+            || _retainedR0OriginSequence != result.InputSequence
+            || _retainedR0SnapshotIdentity is not { } snapshot)
+            return false;
+
+        return snapshot.Revision == result.Revision
+            && snapshot.Camera == result.Camera
+            && snapshot.Viewport == result.Viewport
+            && HostingInputOriginParticipant.TryReadOrigin(snapshot, out var origin)
+            && origin.InputSequence == result.InputSequence;
     }
 
     private long MarkPendingR0LossLocked(int index, bool force = false)

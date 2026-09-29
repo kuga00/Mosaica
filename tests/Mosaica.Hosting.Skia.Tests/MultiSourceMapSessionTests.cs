@@ -6327,9 +6327,11 @@ public sealed class MultiSourceMapSessionTests
     {
         private readonly ConcurrentQueue<R0InternalEvent> _events = new();
         private readonly ConcurrentQueue<Exception> _producerFailures = new();
+        private readonly ConcurrentQueue<long> _requestCorrelationLosses = new();
 
         internal IReadOnlyList<R0InternalEvent> Events => _events.ToArray();
         internal IReadOnlyList<Exception> ProducerFailures => _producerFailures.ToArray();
+        internal IReadOnlyList<long> RequestCorrelationLosses => _requestCorrelationLosses.ToArray();
 
         public bool TryWrite(in R0InternalEvent value)
         {
@@ -6340,6 +6342,8 @@ public sealed class MultiSourceMapSessionTests
         }
 
         public void RecordProducerFailure(Exception exception) => _producerFailures.Enqueue(exception);
+
+        public void RecordRequestCorrelationLoss(long count) => _requestCorrelationLosses.Enqueue(count);
     }
 
     private static async Task<MapFrame> AcquireAsync(MapSession session)

@@ -123,6 +123,9 @@ internal sealed class R0CorrelationCollector : IR0InternalEventQueue, IAsyncDisp
 
     void IR0InternalEventQueue.RecordProducerFailure(Exception exception) => RecordProducerFailure(exception);
 
+    void IR0InternalEventQueue.RecordRequestCorrelationLoss(long count) =>
+        RecordRequestCorrelationLoss(count);
+
     internal void RecordProducerFailure(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);

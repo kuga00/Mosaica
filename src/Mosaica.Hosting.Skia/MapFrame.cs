@@ -37,7 +37,8 @@ public sealed class MapFrame : IDisposable
         HostingFrameId? hostingFrame = null,
         LabelPathDiagnosticCollector? diagnostics = null,
         LabelPathPresentationLease? presentationLease = null,
-        LabelPathPresentationScope? presentationScope = null)
+        LabelPathPresentationScope? presentationScope = null,
+        R0SubmissionCapture? requestCorrelation = null)
     {
         ConstructorObserverForTesting?.Invoke();
         Generation = generation;
@@ -53,6 +54,7 @@ public sealed class MapFrame : IDisposable
         LabelPathDiagnostics = diagnostics;
         _presentationLease = presentationLease;
         _presentationScope = presentationScope;
+        RequestCorrelationForTesting = requestCorrelation;
     }
 
     public long Generation { get; }
@@ -63,6 +65,7 @@ public sealed class MapFrame : IDisposable
     internal ViewportSnapshot? LabelPlanViewportForTesting { get; }
     internal IReadOnlyList<MapPresentationOrigin> LabelOriginsForTesting { get; }
     internal HostingFrameId? HostingFrame { get; }
+    internal R0SubmissionCapture? RequestCorrelationForTesting { get; }
     internal LabelPathDiagnosticCollector? LabelPathDiagnostics { get; }
     internal LabelPathPresentationLease? PresentationLeaseForTesting => _presentationLease;
     internal long PresentationRevisionForTesting => HostingFrame?.PresentationRevision ?? -1;

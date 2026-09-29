@@ -32,6 +32,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
     private RuntimeOwner? _runtimeOwner;
     private TileLoadCoordinator<SkiaPreparedTile>? _coordinator;
     private TileSnapshotHandle<SkiaPreparedTile>? _currentHandle;
+    private SuccessfulSubmissionCorrelation? _successfulSubmissionCorrelation;
     private IReadOnlyList<TilePlacement> _targetPlacements = Array.Empty<TilePlacement>();
     private IReadOnlyList<TilePlacement> _stablePlacements = Array.Empty<TilePlacement>();
     private IReadOnlyList<TilePlacement> _submittedPlacements = Array.Empty<TilePlacement>();
@@ -49,6 +50,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
     private Action? _readyMonitorBeforePromotionForTesting;
     private Action? _shutdownContinuationBeforeGateForTesting;
     private Action? _monitorPumpBeforeExitForTesting;
+    private Func<Exception?>? _submissionFailureForTesting;
     private bool _running;
     private bool _disposed;
     private LinePhasePresentationToken? _currentLinePhaseToken;
@@ -176,6 +178,12 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
 
     internal long TryAcquireFrameCountForTesting =>
         Interlocked.Read(ref _tryAcquireFrameCount);
+
+    internal Func<Exception?>? SubmissionFailureForTesting
+    {
+        get { lock (_gate) return _submissionFailureForTesting; }
+        set { lock (_gate) _submissionFailureForTesting = value; }
+    }
 
     internal LinePhasePresentationToken? CurrentLinePhaseTokenForTesting
     {
@@ -416,6 +424,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             if (!_running) return;
             _running = false;
             _currentHandle = null;
+            _successfulSubmissionCorrelation = null;
             ClearPresentationLocked();
             CancelMonitorCaptureLocked();
             StopCoordinatorLocked();
@@ -447,6 +456,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             _generation = nextGeneration;
             _source = source;
             _currentHandle = null;
+            _successfulSubmissionCorrelation = null;
             ClearPresentationLocked();
             CancelMonitorCaptureLocked();
             StopCoordinatorLocked();
@@ -473,6 +483,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             if (detachBinding) _runtimeBinding = null;
             _style = style;
             _currentHandle = null;
+            _successfulSubmissionCorrelation = null;
             ClearPresentationLocked();
             CancelMonitorCaptureLocked();
             StopCoordinatorLocked();
@@ -500,6 +511,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 _style = binding.Context.Style;
             }
             _currentHandle = null;
+            _successfulSubmissionCorrelation = null;
             ClearPresentationLocked();
             CancelMonitorCaptureLocked();
             StopCoordinatorLocked();
@@ -532,6 +544,27 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
             if (_running && refreshCoverage) SubmitCoverageLocked(nextRevision);
         }
+    }
+
+    internal bool SetCameraWithCorrelation(CameraState camera, R0SubmissionCorrelation correlation)
+    {
+        R0SubmissionCapture? submitted = null;
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (_viewport.Camera == camera) return false;
+
+            var nextRevision = HasCoverageInputsLocked()
+                ? CheckedNext(_submissionRevision)
+                : (long?)null;
+            _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
+            if (_running)
+                submitted = SubmitCoverageLocked(nextRevision, correlation);
+        }
+
+        if (submitted is { } capture)
+            capture.TryWriteSessionSubmitted();
+        return submitted.HasValue;
     }
 
     public void SetViewportMetrics(ViewportMetrics metrics)
@@ -567,11 +600,32 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         }
     }
 
+    internal bool RefreshWithCorrelation(R0SubmissionCorrelation correlation)
+    {
+        R0SubmissionCapture? submitted = null;
+        lock (_gate)
+        {
+            ThrowIfDisposedLocked();
+            if (_running)
+            {
+                var nextRevision = HasCoverageInputsLocked()
+                    ? CheckedNext(_submissionRevision)
+                    : (long?)null;
+                submitted = SubmitCoverageLocked(nextRevision, correlation);
+            }
+        }
+
+        if (submitted is { } capture)
+            capture.TryWriteSessionSubmitted();
+        return submitted.HasValue;
+    }
+
     /// <summary>Returns a fully resolved frame without waiting for tile work.</summary>
     public MapFrame? TryAcquireFrame()
     {
         Interlocked.Increment(ref _tryAcquireFrameCount);
         BuildCapture? capture;
+        R0SubmissionCapture? mismatchedCorrelation = null;
         lock (_gate)
         {
             if (_disposed)
@@ -601,7 +655,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
 
             // Phase identity is a rendering contract and must not disappear
             // when the optional diagnostic collector/lease is absent.
-            var hostingFrame = _runtimeOwner is not null
+            var hostingFrame = _runtimeOwner is not null || _successfulSubmissionCorrelation is not null
                 ? HostingFrameId.Create(
                     _generation,
                     _submissionRevision,
@@ -617,6 +671,23 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                     _runtimeOwner?.Runtime.LabelPathCollector)
                 : null;
             var presentationLease = presentationScope?.Lease;
+            R0SubmissionCapture? requestCorrelation = null;
+            if (_successfulSubmissionCorrelation is { } submitted)
+            {
+                var matches = ReferenceEquals(submitted.Handle, _currentHandle)
+                    && submitted.Generation == _generation
+                    && submitted.SubmissionRevision == _submissionRevision
+                    && Equals(submitted.Viewport, _viewport);
+                if (matches && hostingFrame is not null)
+                {
+                    requestCorrelation = submitted.EventCapture;
+                }
+                else
+                {
+                    mismatchedCorrelation = submitted.EventCapture;
+                    _successfulSubmissionCorrelation = null;
+                }
+            }
 
             capture = new BuildCapture(
                 _generation,
@@ -631,8 +702,12 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 _coordinator,
                 _runtimeOwner,
                 permit,
-                _currentLinePhaseToken);
+                _currentLinePhaseToken,
+                requestCorrelation);
         }
+
+        if (mismatchedCorrelation is { } mismatch)
+            R0InternalEvent.RecordRequestCorrelationLossNoThrow(mismatch.EventQueue);
 
         LineRepeatPhaseBuildContext? linePhaseContext = null;
         var leases = new Dictionary<TileId, PreparedTileLease<SkiaPreparedTile>>();
@@ -756,7 +831,8 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                     capture.HostingFrame,
                     capture.RuntimeOwner?.Runtime.LabelPathCollector,
                     capture.PresentationLease,
-                    presentationScope: null);
+                    presentationScope: null,
+                    requestCorrelation: capture.RequestCorrelation);
             }
             catch
             {
@@ -769,6 +845,13 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 frame.AdoptPresentationLifetime(capture.PresentationCapability);
             }
             NotifyFrameObserver(observations);
+            if (capture.RequestCorrelation is { } requestCorrelation
+                && capture.HostingFrame is { } acquiredHostingFrame)
+            {
+                requestCorrelation.TryWriteFrameAcquired(
+                    acquiredHostingFrame.PresentationRevision,
+                    acquiredHostingFrame);
+            }
             return frame;
         }
         catch (ObjectDisposedException)
@@ -834,6 +917,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             _suppressedLinePhasePromotionRevision = 0;
             _suppressedLinePhasePromotionInputDigest = 0;
             _currentHandle = null;
+            _successfulSubmissionCorrelation = null;
             ClearPresentationLocked();
             CancelMonitorCaptureLocked();
             StopCoordinatorLocked();
@@ -921,14 +1005,17 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         }
     }
 
-    private void SubmitCoverageLocked(long? reservedRevision = null)
+    private R0SubmissionCapture? SubmitCoverageLocked(
+        long? reservedRevision = null,
+        R0SubmissionCorrelation correlation = default)
     {
         if (!_running || _source is null || _style is null)
         {
             _currentHandle = null;
+            _successfulSubmissionCorrelation = null;
             ClearPresentationLocked();
             CancelMonitorCaptureLocked();
-            return;
+            return null;
         }
 
         var nextRevision = reservedRevision ?? CheckedNext(_submissionRevision);
@@ -970,10 +1057,25 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             .ToArray();
         RetireCurrentLinePhaseTokenLocked();
         _presentationRevision = CheckedNext(_presentationRevision);
-        _currentHandle = _coordinator.SubmitSnapshot(
+        var injectedFailure = _submissionFailureForTesting?.Invoke();
+        if (injectedFailure is not null) throw injectedFailure;
+        var handle = _coordinator.SubmitSnapshot(
             target.Select(static placement => new TileSnapshotItem(placement, 0))
                 .Concat(stableOnly.Select(static placement => new TileSnapshotItem(placement, 1))),
             _style);
+        _currentHandle = handle;
+        _successfulSubmissionCorrelation = null;
+        R0SubmissionCapture? submittedCorrelation = null;
+        if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var eventCapture))
+        {
+            _successfulSubmissionCorrelation = new SuccessfulSubmissionCorrelation(
+                handle,
+                _generation,
+                _submissionRevision,
+                _viewport,
+                eventCapture);
+            submittedCorrelation = eventCapture;
+        }
         var monitorVersion = CheckedNext(_monitorVersion);
         SetMonitorCaptureLocked(new MonitorCapture(
             _generation,
@@ -983,6 +1085,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             target.Select(static placement => placement.Tile).Distinct().ToArray(),
             monitorVersion));
         _monitorVersion = monitorVersion;
+        return submittedCorrelation;
     }
 
     private MapSessionPresentationSnapshot CapturePresentationLocked() =>
@@ -1670,7 +1773,15 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         TileLoadCoordinator<SkiaPreparedTile> Coordinator,
         RuntimeOwner? RuntimeOwner,
         FrameBuildPermit? Permit,
-        LinePhasePresentationToken? LinePhaseToken);
+        LinePhasePresentationToken? LinePhaseToken,
+        R0SubmissionCapture? RequestCorrelation);
+
+    private sealed record SuccessfulSubmissionCorrelation(
+        TileSnapshotHandle<SkiaPreparedTile> Handle,
+        long Generation,
+        long SubmissionRevision,
+        ViewportSnapshot Viewport,
+        R0SubmissionCapture EventCapture);
 
     private sealed record MonitorCapture(
         long Generation,

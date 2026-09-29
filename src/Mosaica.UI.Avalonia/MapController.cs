@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Text.Encodings.Web;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
@@ -66,6 +67,7 @@ internal sealed class MapController : IAsyncDisposable
     private LabelPathDiagnosticCollector? _labelPathCollector;
     private long _readyNotificationSequence;
     private long _renderSequence;
+    private PendingR0CameraRequest? _pendingR0CameraRequest;
     private readonly Queue<(UiInvalidationTraceId Identity, long Sequence, UiInvalidationAdmissionToken? Token)> _acceptedInvalidations = [];
     private int _droppedPendingAcceptedSincePreviousRender;
     private readonly Dictionary<long, LabelPathUiScope> _uiScopes = [];
@@ -75,6 +77,10 @@ internal sealed class MapController : IAsyncDisposable
         FreshInitialize,
         ReconcileSameContext,
     }
+
+    private readonly record struct PendingR0CameraRequest(
+        CameraState Camera,
+        R0SubmissionCorrelation Correlation);
 
     private sealed record UiRetirementCapture(
         LabelPathDiagnosticCollector? Collector,
@@ -300,6 +306,15 @@ internal sealed class MapController : IAsyncDisposable
     }
 
     internal long SessionGenerationForTesting => _sessionBridge!.Generation;
+    internal bool HasPendingR0CameraRequestForTesting
+    {
+        get { lock (_gate) return _pendingR0CameraRequest is not null; }
+    }
+
+    internal MapSession SessionForTesting => _session;
+
+    internal MapFrame? TryAcquireFrameForTesting() => _session.TryAcquireFrame();
+
     internal LabelPathDiagnosticCollector? LabelPathCollectorForTesting => _labelPathCollector;
     internal int ActiveUiScopeCountForTesting => _labelPathCollector?.ActiveUiOperationCount ?? 0;
 
@@ -427,18 +442,27 @@ internal sealed class MapController : IAsyncDisposable
     public void Detach()
     {
         UiRetirementCapture? retirement = null;
-        lock (_gate)
+        IR0InternalEventQueue? retiredCorrelationQueue = null;
+        try
         {
-            if (_disposed || !_attached)
+            lock (_gate)
             {
-                return;
-            }
+                if (_disposed || !_attached)
+                {
+                    return;
+                }
 
-            _attached = false;
-            checked { _epoch++; }
-            retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleEpoch);
-            _session.Stop();
-            SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
+                _attached = false;
+                retiredCorrelationQueue = RetirePendingR0CameraRequestLocked();
+                checked { _epoch++; }
+                retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleEpoch);
+                _session.Stop();
+                SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
+            }
+        }
+        finally
+        {
+            RecordRetiredR0CorrelationLoss(retiredCorrelationQueue);
         }
 
         ApplyUiRetirement(retirement);
@@ -456,30 +480,39 @@ internal sealed class MapController : IAsyncDisposable
     internal void SetSource(IMvtTileSource? source, bool refresh)
     {
         UiRetirementCapture? retirement = null;
-        lock (_gate)
+        IR0InternalEventQueue? retiredCorrelationQueue = null;
+        try
         {
-            ThrowIfDisposedLocked();
-            if (ReferenceEquals(_source, source))
+            lock (_gate)
             {
-                return;
-            }
+                ThrowIfDisposedLocked();
+                if (ReferenceEquals(_source, source))
+                {
+                    return;
+                }
 
-            checked { _epoch++; }
-            retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleSource);
-            _source = source;
-            UpdateSourceStyleDiagnosticLocked();
-            _sessionBridge!.SetSource(source, refresh);
-            if (!refresh && _attached)
-            {
-                // The public session boundary keeps source changes atomic. A
-                // deferred UI refresh is represented by clearing only the
-                // adapter's diagnostic snapshot until the next camera refresh.
-                ClearTileVisibilityLocked();
-            }
+                retiredCorrelationQueue = RetirePendingR0CameraRequestLocked();
+                checked { _epoch++; }
+                retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleSource);
+                _source = source;
+                UpdateSourceStyleDiagnosticLocked();
+                _sessionBridge!.SetSource(source, refresh);
+                if (!refresh && _attached)
+                {
+                    // The public session boundary keeps source changes atomic. A
+                    // deferred UI refresh is represented by clearing only the
+                    // adapter's diagnostic snapshot until the next camera refresh.
+                    ClearTileVisibilityLocked();
+                }
 
-            SyncSessionLocked(refresh
-                ? TileVisibilityResetMode.FreshInitialize
-                : TileVisibilityResetMode.ReconcileSameContext);
+                SyncSessionLocked(refresh
+                    ? TileVisibilityResetMode.FreshInitialize
+                    : TileVisibilityResetMode.ReconcileSameContext);
+            }
+        }
+        finally
+        {
+            RecordRetiredR0CorrelationLoss(retiredCorrelationQueue);
         }
 
         ApplyUiRetirement(retirement);
@@ -489,93 +522,110 @@ internal sealed class MapController : IAsyncDisposable
     public void SetStyle(CompiledStyle? style)
     {
         UiRetirementCapture? retirement = null;
-        lock (_gate)
+        IR0InternalEventQueue? retiredCorrelationQueue = null;
+        try
         {
-            ThrowIfDisposedLocked();
+            lock (_gate)
+            {
+                ThrowIfDisposedLocked();
 
-            if (ReferenceEquals(_style, style))
-            {
-                return;
-            }
-
-            checked { _epoch++; }
-            retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleStyle);
-            _style = style;
-            if (_styleRuntimeBinding is not null
-                && !ReferenceEquals(_styleRuntimeBinding.Context.Style, style))
-            {
-                _styleRuntimeBinding = null;
-                _labelPathCollector = null;
-                _frameAdapter.ClearRuntime();
-            }
-            UpdateSourceStyleDiagnosticLocked();
-            _session.SetStyle(style);
-            if (style is null)
-            {
-                // Keep the adapter's terminal empty-coverage snapshot while
-                // the session owns coordinator disposal and the handle.
-                checked { _submitCount++; }
-                _placements = Array.Empty<TilePlacement>();
-                _targetPlacements = Array.Empty<TilePlacement>();
-                _coverageCamera = null;
-                _currentHandle = null;
-                _coordinator = null;
-                CancelTileVisibilityPollLocked();
-                if (_tileVisibilityDiagnosticsEnabled)
+                if (ReferenceEquals(_style, style))
                 {
-                    var reducer = _tileVisibilityReducer ??= new TileVisibilityReducer();
-                    reducer.FreshInitialize(
-                        _submitCount,
-                        handleGeneration: 0,
-                        Array.Empty<TilePlacement>(),
-                        _timeProvider.GetUtcNow(),
-                        coverageCamera: null);
-                    PublishTileVisibilityLocked(reducer.Snapshot, handle: null);
+                    return;
+                }
+
+                retiredCorrelationQueue = RetirePendingR0CameraRequestLocked();
+                checked { _epoch++; }
+                retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleStyle);
+                _style = style;
+                if (_styleRuntimeBinding is not null
+                    && !ReferenceEquals(_styleRuntimeBinding.Context.Style, style))
+                {
+                    _styleRuntimeBinding = null;
+                    _labelPathCollector = null;
+                    _frameAdapter.ClearRuntime();
+                }
+                UpdateSourceStyleDiagnosticLocked();
+                _session.SetStyle(style);
+                if (style is null)
+                {
+                    // Keep the adapter's terminal empty-coverage snapshot while
+                    // the session owns coordinator disposal and the handle.
+                    checked { _submitCount++; }
+                    _placements = Array.Empty<TilePlacement>();
+                    _targetPlacements = Array.Empty<TilePlacement>();
+                    _coverageCamera = null;
+                    _currentHandle = null;
+                    _coordinator = null;
+                    CancelTileVisibilityPollLocked();
+                    if (_tileVisibilityDiagnosticsEnabled)
+                    {
+                        var reducer = _tileVisibilityReducer ??= new TileVisibilityReducer();
+                        reducer.FreshInitialize(
+                            _submitCount,
+                            handleGeneration: 0,
+                            Array.Empty<TilePlacement>(),
+                            _timeProvider.GetUtcNow(),
+                            coverageCamera: null);
+                        PublishTileVisibilityLocked(reducer.Snapshot, handle: null);
+                    }
+                    else
+                    {
+                        ClearTileVisibilityLocked();
+                    }
                 }
                 else
                 {
-                    ClearTileVisibilityLocked();
+                    SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
                 }
             }
-            else
-            {
-                SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
-            }
         }
-
+        finally
+        {
+            RecordRetiredR0CorrelationLoss(retiredCorrelationQueue);
+        }
         ApplyUiRetirement(retirement);
     }
 
     internal void SetStyleRuntimeBinding(StyleRuntimeBinding? binding)
     {
         UiRetirementCapture? retirement = null;
-        lock (_gate)
+        IR0InternalEventQueue? retiredCorrelationQueue = null;
+        try
         {
-            ThrowIfDisposedLocked();
-            if (ReferenceEquals(_styleRuntimeBinding, binding))
+            lock (_gate)
             {
-                return;
-            }
+                ThrowIfDisposedLocked();
+                if (ReferenceEquals(_styleRuntimeBinding, binding))
+                {
+                    return;
+                }
 
-            retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleStyle);
-            _styleRuntimeBinding = binding;
-            _labelPathCollector = binding?.LabelPathCollector;
-            if (binding is not null)
-            {
-                _style = binding.Context.Style;
-                var generation = checked(++_runtimeGeneration);
-                _ = generation;
-            }
+                retiredCorrelationQueue = RetirePendingR0CameraRequestLocked();
+                retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleStyle);
+                _styleRuntimeBinding = binding;
+                _labelPathCollector = binding?.LabelPathCollector;
+                if (binding is not null)
+                {
+                    _style = binding.Context.Style;
+                    var generation = checked(++_runtimeGeneration);
+                    _ = generation;
+                }
 
-            UpdateSourceStyleDiagnosticLocked();
-            var runtimeFactory = RuntimeFactoryForTesting;
-            _sessionBridge!.SetRuntimeFactory(
-                runtimeFactory is null
-                    ? null
-                    : (current, invalidate) => runtimeFactory(current, invalidate));
-            _session.SetRuntimeBinding(binding);
-            SyncRuntimeTestPassLocked();
-            SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
+                UpdateSourceStyleDiagnosticLocked();
+                var runtimeFactory = RuntimeFactoryForTesting;
+                _sessionBridge!.SetRuntimeFactory(
+                    runtimeFactory is null
+                        ? null
+                        : (current, invalidate) => runtimeFactory(current, invalidate));
+                _session.SetRuntimeBinding(binding);
+                SyncRuntimeTestPassLocked();
+                SyncSessionLocked(TileVisibilityResetMode.FreshInitialize);
+            }
+        }
+        finally
+        {
+            RecordRetiredR0CorrelationLoss(retiredCorrelationQueue);
         }
 
         ApplyUiRetirement(retirement);
@@ -598,25 +648,74 @@ internal sealed class MapController : IAsyncDisposable
         IR0InternalEventQueue? correlationQueue,
         R0RequestKey? requestKey)
     {
+        IR0InternalEventQueue? retiredCorrelationQueue;
+        var rejectedRequestCount = 0L;
+        var correlatedSubmissionSucceeded = false;
+        ExceptionDispatchInfo? failure = null;
+        var correlation = CreateR0SubmissionCorrelation(correlationQueue, requestKey);
         lock (_gate)
         {
             ThrowIfDisposedLocked();
+            retiredCorrelationQueue = RetirePendingR0CameraRequestLocked();
             if (_viewport.Camera == camera)
             {
-                return;
+                if (correlation.RequestKey is not null)
+                    rejectedRequestCount = 1;
             }
-
-            _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
-            if (requestKey is { } key)
+            else
             {
-                R0InternalEvent.TryWriteIfEnabled(
-                    correlationQueue,
-                    R0InternalEventKind.CameraCommitted,
-                    key);
+                _viewport = new ViewportSnapshot(camera, _viewport.Metrics);
+                if (requestKey is { } key)
+                {
+                    R0InternalEvent.TryWriteIfEnabled(
+                        correlationQueue,
+                        R0InternalEventKind.CameraCommitted,
+                        key);
+                }
+
+                try
+                {
+                    if (refreshCoverage)
+                    {
+                        if (correlation.RequestKey is not null)
+                        {
+                            correlatedSubmissionSucceeded = _session.SetCameraWithCorrelation(camera, correlation);
+                            if (!correlatedSubmissionSucceeded)
+                                rejectedRequestCount = 1;
+                        }
+                        else
+                        {
+                            _sessionBridge!.SetCamera(camera, refreshCoverage: true);
+                        }
+
+                        SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
+                    }
+                    else
+                    {
+                        _sessionBridge!.SetCamera(camera, refreshCoverage: false);
+                        if (correlation.RequestKey is not null)
+                        {
+                            if (_attached)
+                                _pendingR0CameraRequest = new PendingR0CameraRequest(camera, correlation);
+                            else
+                                rejectedRequestCount = 1;
+                        }
+                    }
+                }
+                catch (Exception exception) when (!IsProcessFatal(exception))
+                {
+                    if (correlation.RequestKey is not null && !correlatedSubmissionSucceeded)
+                        rejectedRequestCount = 1;
+                    failure = ExceptionDispatchInfo.Capture(exception);
+                }
             }
-            _sessionBridge!.SetCamera(camera, refreshCoverage);
-            if (refreshCoverage) SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
         }
+
+        if (retiredCorrelationQueue is not null)
+            R0InternalEvent.RecordRequestCorrelationLossNoThrow(retiredCorrelationQueue);
+        if (rejectedRequestCount > 0 && correlationQueue is not null)
+            R0InternalEvent.RecordRequestCorrelationLossNoThrow(correlationQueue, rejectedRequestCount);
+        failure?.Throw();
     }
 
     /// <summary>
@@ -628,34 +727,109 @@ internal sealed class MapController : IAsyncDisposable
     public void SetViewportMetrics(ViewportMetrics metrics)
     {
         ArgumentNullException.ThrowIfNull(metrics);
-        lock (_gate)
+        IR0InternalEventQueue? retiredCorrelationQueue = null;
+        try
         {
-            ThrowIfDisposedLocked();
-            var oldMetrics = _viewport.Metrics;
-            if (oldMetrics == metrics)
+            lock (_gate)
             {
-                return;
-            }
+                ThrowIfDisposedLocked();
+                var oldMetrics = _viewport.Metrics;
+                if (oldMetrics == metrics)
+                {
+                    return;
+                }
 
-            _viewport = _viewport.WithMetrics(metrics);
-            _session.SetViewportMetrics(metrics);
-            if (!oldMetrics.LogicalSize.Equals(metrics.LogicalSize)
-                || oldMetrics.DeviceScale != metrics.DeviceScale)
-            {
-                SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
+                retiredCorrelationQueue = RetirePendingR0CameraRequestLocked();
+                _viewport = _viewport.WithMetrics(metrics);
+                _session.SetViewportMetrics(metrics);
+                if (!oldMetrics.LogicalSize.Equals(metrics.LogicalSize)
+                    || oldMetrics.DeviceScale != metrics.DeviceScale)
+                {
+                    SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
+                }
             }
+        }
+        finally
+        {
+            RecordRetiredR0CorrelationLoss(retiredCorrelationQueue);
         }
     }
 
     /// <summary>Submits the current logical viewport, if the map is active.</summary>
     public void Refresh()
     {
+        IR0InternalEventQueue? retiredCorrelationQueue = null;
+        var rejectedRequestCount = 0L;
+        var correlatedSubmissionSucceeded = false;
+        ExceptionDispatchInfo? failure = null;
         lock (_gate)
         {
             ThrowIfDisposedLocked();
-            _session.Refresh();
-            SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
+            var pending = _pendingR0CameraRequest;
+            _pendingR0CameraRequest = null;
+            if (pending is { } request)
+                retiredCorrelationQueue = request.Correlation.EventQueue;
+
+            try
+            {
+                if (pending is { } deferred
+                    && _attached
+                    && deferred.Camera == _viewport.Camera)
+                {
+                    correlatedSubmissionSucceeded = _session.RefreshWithCorrelation(deferred.Correlation);
+                    if (!correlatedSubmissionSucceeded)
+                        rejectedRequestCount = 1;
+                }
+                else
+                {
+                    if (pending is not null)
+                        rejectedRequestCount = 1;
+                    _session.Refresh();
+                }
+                SyncSessionLocked(TileVisibilityResetMode.ReconcileSameContext);
+            }
+            catch (Exception exception) when (!IsProcessFatal(exception))
+            {
+                if (pending is not null && !correlatedSubmissionSucceeded)
+                    rejectedRequestCount = Math.Max(rejectedRequestCount, 1);
+                failure = ExceptionDispatchInfo.Capture(exception);
+            }
         }
+
+        if (retiredCorrelationQueue is not null && rejectedRequestCount > 0)
+            R0InternalEvent.RecordRequestCorrelationLossNoThrow(
+                retiredCorrelationQueue,
+                rejectedRequestCount);
+        failure?.Throw();
+    }
+
+    private IR0InternalEventQueue? RetirePendingR0CameraRequestLocked()
+    {
+        var correlationQueue = _pendingR0CameraRequest?.Correlation.EventQueue;
+        _pendingR0CameraRequest = null;
+        return correlationQueue;
+    }
+
+    private static void RecordRetiredR0CorrelationLoss(IR0InternalEventQueue? queue)
+    {
+        if (queue is not null)
+            R0InternalEvent.RecordRequestCorrelationLossNoThrow(queue);
+    }
+
+    private static R0SubmissionCorrelation CreateR0SubmissionCorrelation(
+        IR0InternalEventQueue? correlationQueue,
+        R0RequestKey? requestKey)
+    {
+        if (correlationQueue is null || requestKey is not { } key)
+            return default;
+
+        // Legacy single-source input has no MapSnapshot origin.  The explicit
+        // request sequence is its origin identity; no camera/value inference is
+        // used to create or recover the key.
+        return new R0SubmissionCorrelation(
+            key,
+            correlationQueue,
+            new R0SubmissionOrigin(0, checked((ulong)key.Sequence)));
     }
 
     /// <summary>
@@ -1062,12 +1236,14 @@ internal sealed class MapController : IAsyncDisposable
         Task[] tileVisibilityPolls;
         Task sessionDispose;
         UiRetirementCapture? retirement = null;
+        IR0InternalEventQueue? retiredCorrelationQueue = null;
         lock (_gate)
         {
             if (!_disposed)
             {
                 _disposed = true;
                 _attached = false;
+                retiredCorrelationQueue = RetirePendingR0CameraRequestLocked();
                 checked { _epoch++; }
                 retirement = RetireUiStateLocked(LabelDiagnosticReason.RejectedStaleEpoch);
                 ClearTileVisibilityLocked();
@@ -1081,6 +1257,8 @@ internal sealed class MapController : IAsyncDisposable
             tileVisibilityPolls = _tileVisibilityPollTasks.ToArray();
         }
 
+        if (retiredCorrelationQueue is not null)
+            R0InternalEvent.RecordRequestCorrelationLossNoThrow(retiredCorrelationQueue);
         ApplyUiRetirement(retirement);
 
         // Cancel the session-owned ready monitor/coordinator before awaiting

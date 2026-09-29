@@ -238,6 +238,15 @@ internal readonly record struct R0InternalEvent
         catch (Exception) { }
     }
 
+    internal static void RecordRequestCorrelationLossNoThrow(
+        IR0InternalEventQueue queue,
+        long count = 1)
+    {
+        if (count <= 0) return;
+        try { queue.RecordRequestCorrelationLoss(count); }
+        catch (Exception exception) { RecordProducerFailureNoThrow(queue, exception); }
+    }
+
     private static void ValidateRevision(long? value, string name)
     {
         if (value < 0) throw new ArgumentOutOfRangeException(name);
@@ -249,4 +258,6 @@ internal interface IR0InternalEventQueue
     bool TryWrite(in R0InternalEvent value);
 
     void RecordProducerFailure(Exception exception);
+
+    void RecordRequestCorrelationLoss(long count);
 }

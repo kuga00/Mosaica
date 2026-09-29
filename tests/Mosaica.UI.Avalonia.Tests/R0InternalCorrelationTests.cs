@@ -8,13 +8,310 @@ using Mosaica.Core.Sources;
 using Mosaica.Hosting.Skia;
 using Mosaica.Hosting.Skia.Tests;
 using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
 using Mosaica.Style;
+using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia.Tests;
 
 [Collection("AvaloniaHeadless")]
 public sealed class R0InternalCorrelationTests
 {
+    [Fact]
+    public async Task Single_source_deferred_camera_is_keyless_until_matching_refresh_then_uses_its_key()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await using var collector = new R0CorrelationCollector(observed.Enqueue);
+        await using var harness = CreateSingleSourceControllerHarness();
+        var controller = harness.Controller;
+        var cameraA = new MapCamera(new LngLat(0, 0), 2);
+        var cameraB = new MapCamera(new LngLat(0.2, 0.1), 2);
+        var keyA = CreateSingleSourceKey(51, cameraA);
+        var keyB = CreateSingleSourceKey(52, cameraB);
+
+        controller.SetCamera(ToCameraState(cameraA), refreshCoverage: true, collector, keyA);
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyA));
+        Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyA);
+        using var frameA = await AcquireSingleSourceFrameAsync(controller);
+        Assert.Equal(keyA, frameA.RequestCorrelationForTesting?.RequestKey);
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.FrameAcquired && value.HostingFrame == frameA.HostingFrame));
+        var acquiredA = Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.FrameAcquired && value.HostingFrame == frameA.HostingFrame);
+        Assert.Equal(keyA, acquiredA.RequestKey);
+        Assert.Equal(0, collector.Ledger.RequestCorrelationLossCount);
+
+        controller.SetCamera(ToCameraState(cameraB), refreshCoverage: false, collector, keyB);
+        Assert.True(controller.HasPendingR0CameraRequestForTesting);
+        using (var mixed = await AcquireSingleSourceFrameAsync(controller))
+        {
+            Assert.Null(mixed.RequestCorrelationForTesting);
+            Assert.DoesNotContain(observed, value =>
+                value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB);
+            Assert.DoesNotContain(observed, value =>
+                value.Kind == R0InternalEventKind.FrameAcquired && value.RequestKey == keyB);
+        }
+
+        controller.Refresh();
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB));
+        Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB);
+        using var frameB = await AcquireSingleSourceFrameAsync(controller);
+        Assert.Equal(keyB, frameB.RequestCorrelationForTesting?.RequestKey);
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.FrameAcquired && value.HostingFrame == frameB.HostingFrame));
+        var acquiredB = Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.FrameAcquired && value.HostingFrame == frameB.HostingFrame);
+        Assert.Equal(keyB, acquiredB.RequestKey);
+
+        RenderFrame(frameA);
+        Assert.Equal(keyA, frameA.RequestCorrelationForTesting?.RequestKey);
+        Assert.True(collector.Ledger.RequestCorrelationLossCount > 0,
+            "The mixed pre-refresh capture must invalidate correlation without changing normal frame acquisition.");
+    }
+
+    [Fact]
+    public async Task Single_source_failed_deferred_submission_returns_keyless_frame_and_preserves_old_frame_key()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await using var collector = new R0CorrelationCollector(observed.Enqueue);
+        await using var harness = CreateSingleSourceControllerHarness();
+        var controller = harness.Controller;
+        var cameraA = new MapCamera(new LngLat(0, 0), 2);
+        var cameraB = new MapCamera(new LngLat(0.2, 0.1), 2);
+        var keyA = CreateSingleSourceKey(61, cameraA);
+        var keyB = CreateSingleSourceKey(62, cameraB);
+
+        controller.SetCamera(ToCameraState(cameraA), refreshCoverage: true, collector, keyA);
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyA));
+        Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyA);
+        using var frameA = await AcquireSingleSourceFrameAsync(controller);
+        Assert.Equal(keyA, frameA.RequestCorrelationForTesting?.RequestKey);
+
+        controller.SetCamera(ToCameraState(cameraB), refreshCoverage: false, collector, keyB);
+        controller.SessionForTesting.SubmissionFailureForTesting = static () =>
+            new InvalidOperationException("Injected single-source submission failure.");
+        try
+        {
+            var failure = Assert.Throws<InvalidOperationException>(() => controller.Refresh());
+            Assert.Equal("Injected single-source submission failure.", failure.Message);
+        }
+        finally
+        {
+            controller.SessionForTesting.SubmissionFailureForTesting = null;
+        }
+
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+        Assert.DoesNotContain(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB);
+        using (var mixed = await AcquireSingleSourceFrameAsync(controller))
+        {
+            Assert.Null(mixed.RequestCorrelationForTesting);
+            Assert.DoesNotContain(observed, value =>
+                value.Kind == R0InternalEventKind.FrameAcquired && value.RequestKey == keyB);
+        }
+
+        RenderFrame(frameA);
+        Assert.Equal(keyA, frameA.RequestCorrelationForTesting?.RequestKey);
+        Assert.True(collector.Ledger.RequestCorrelationLossCount >= 2,
+            "The failed B request and mismatched old submission must both invalidate the run.");
+    }
+
+    [Fact]
+    public async Task Single_source_without_runtime_binding_correlates_success_and_rejects_mixed_capture()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await using var collector = new R0CorrelationCollector(observed.Enqueue);
+        await using var harness = CreateSingleSourceControllerHarness(withRuntimeBinding: false);
+        var controller = harness.Controller;
+        var cameraA = new MapCamera(new LngLat(0.05, 0), 2);
+        var cameraB = new MapCamera(new LngLat(0.15, 0), 2);
+        var keyA = CreateSingleSourceKey(66, cameraA);
+        var keyB = CreateSingleSourceKey(67, cameraB);
+
+        controller.SetCamera(ToCameraState(cameraA), refreshCoverage: true, collector, keyA);
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyA));
+        Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyA);
+        using var frameA = await AcquireSingleSourceFrameAsync(controller);
+        Assert.NotNull(frameA.HostingFrame);
+        Assert.Equal(keyA, frameA.RequestCorrelationForTesting?.RequestKey);
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.FrameAcquired && value.HostingFrame == frameA.HostingFrame));
+        var acquiredA = Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.FrameAcquired && value.HostingFrame == frameA.HostingFrame);
+        Assert.Equal(keyA, acquiredA.RequestKey);
+        RenderFrame(frameA);
+        Assert.Equal(keyA, frameA.RequestCorrelationForTesting?.RequestKey);
+        Assert.Equal(0, collector.Ledger.RequestCorrelationLossCount);
+
+        controller.SetCamera(ToCameraState(cameraB), refreshCoverage: false, collector, keyB);
+        using (var mixed = await AcquireSingleSourceFrameAsync(controller))
+        {
+            Assert.Null(mixed.RequestCorrelationForTesting);
+            Assert.NotNull(mixed.HostingFrame);
+        }
+        Assert.True(collector.Ledger.RequestCorrelationLossCount > 0);
+        Assert.DoesNotContain(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB);
+
+        controller.Refresh();
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB));
+        Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB);
+        using var frameB = await AcquireSingleSourceFrameAsync(controller);
+        Assert.NotNull(frameB.HostingFrame);
+        Assert.Equal(keyB, frameB.RequestCorrelationForTesting?.RequestKey);
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.FrameAcquired && value.HostingFrame == frameB.HostingFrame));
+        var acquiredB = Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.FrameAcquired && value.HostingFrame == frameB.HostingFrame);
+        Assert.Equal(keyB, acquiredB.RequestKey);
+    }
+
+    [Fact]
+    public async Task Single_source_viewport_change_throw_still_records_retired_deferred_loss_once()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await using var collector = new R0CorrelationCollector(observed.Enqueue);
+        await using var harness = CreateSingleSourceControllerHarness();
+        var controller = harness.Controller;
+        var camera = new MapCamera(new LngLat(0.12, 0), 2);
+        var requestKey = CreateSingleSourceKey(68, camera);
+        controller.SetCamera(ToCameraState(camera), refreshCoverage: false, collector, requestKey);
+        Assert.True(controller.HasPendingR0CameraRequestForTesting);
+
+        var expected = new InvalidOperationException("Injected viewport submission failure.");
+        controller.SessionForTesting.SubmissionFailureForTesting = () => expected;
+        InvalidOperationException actual;
+        try
+        {
+            actual = Assert.Throws<InvalidOperationException>(() =>
+                controller.SetViewportMetrics(new ViewportMetrics(new SizeD(129, 96), 1)));
+        }
+        finally
+        {
+            controller.SessionForTesting.SubmissionFailureForTesting = null;
+        }
+
+        Assert.Same(expected, actual);
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+        Assert.Equal(1, collector.Ledger.RequestCorrelationLossCount);
+        Assert.DoesNotContain(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == requestKey);
+    }
+
+    [Fact]
+    public async Task Single_source_replacement_programmatic_change_and_noop_do_not_carry_deferred_keys()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await using var collector = new R0CorrelationCollector(observed.Enqueue);
+        await using var harness = CreateSingleSourceControllerHarness();
+        var controller = harness.Controller;
+        var cameraA = new MapCamera(new LngLat(0, 0), 2);
+        var cameraB = new MapCamera(new LngLat(0.1, 0), 2);
+        var cameraC = new MapCamera(new LngLat(0.2, 0), 2);
+        var cameraD = new MapCamera(new LngLat(0.3, 0), 2);
+        var keyA = CreateSingleSourceKey(71, cameraA);
+        var keyB = CreateSingleSourceKey(72, cameraB);
+        var keyC = CreateSingleSourceKey(73, cameraC);
+        var noOpKey = CreateSingleSourceKey(74, cameraD);
+
+        controller.SetCamera(ToCameraState(cameraA), refreshCoverage: false, collector, keyA);
+        controller.SetCamera(ToCameraState(cameraB), refreshCoverage: false, collector, keyB);
+        Assert.True(controller.HasPendingR0CameraRequestForTesting);
+        controller.Refresh();
+        await EventuallyAsync(() => observed.Any(value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB));
+        Assert.DoesNotContain(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyA);
+        Assert.Single(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyB);
+        Assert.Equal(1, collector.Ledger.RequestCorrelationLossCount);
+
+        controller.SetCamera(ToCameraState(cameraC), refreshCoverage: false, collector, keyC);
+        controller.SetCamera(ToCameraState(cameraD));
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+        controller.Refresh();
+        Assert.DoesNotContain(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == keyC);
+        Assert.Equal(2, collector.Ledger.RequestCorrelationLossCount);
+
+        var committedCount = observed.Count(value => value.Kind == R0InternalEventKind.CameraCommitted);
+        var submissionCount = observed.Count(value => value.Kind == R0InternalEventKind.SessionSubmitted);
+        controller.SetCamera(ToCameraState(cameraD), refreshCoverage: true, collector, noOpKey);
+        Assert.Equal(committedCount, observed.Count(value => value.Kind == R0InternalEventKind.CameraCommitted));
+        Assert.Equal(submissionCount, observed.Count(value => value.Kind == R0InternalEventKind.SessionSubmitted));
+        Assert.Equal(3, collector.Ledger.RequestCorrelationLossCount);
+    }
+
+    [Fact]
+    public async Task Single_source_viewport_content_stop_and_dispose_retire_deferred_pairs()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        await using var collector = new R0CorrelationCollector(observed.Enqueue);
+        await using var harness = CreateSingleSourceControllerHarness();
+        var controller = harness.Controller;
+        var camera = new MapCamera(new LngLat(0.1, 0), 2);
+        controller.SetCamera(ToCameraState(camera), refreshCoverage: false, collector, CreateSingleSourceKey(81, camera));
+        controller.SetViewportMetrics(new ViewportMetrics(new SizeD(129, 96), 1));
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+
+        camera = new MapCamera(new LngLat(0.2, 0), 2);
+        var noSubmissionKey = CreateSingleSourceKey(82, camera);
+        controller.SetCamera(ToCameraState(camera), refreshCoverage: false, collector, noSubmissionKey);
+        controller.SessionForTesting.Stop();
+        controller.Refresh();
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+        Assert.Equal(2, collector.Ledger.RequestCorrelationLossCount);
+        Assert.DoesNotContain(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == noSubmissionKey);
+        controller.Detach();
+        controller.Attach();
+
+        camera = new MapCamera(new LngLat(0.22, 0), 2);
+        controller.SetCamera(ToCameraState(camera), refreshCoverage: false, collector, CreateSingleSourceKey(83, camera));
+        var replacementSource = new SingleSourceMvtSource("r0", CreateSingleSourceMvt());
+        controller.SetSource(replacementSource);
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+
+        camera = new MapCamera(new LngLat(0.25, 0), 2);
+        controller.SetCamera(ToCameraState(camera), refreshCoverage: false, collector, CreateSingleSourceKey(84, camera));
+        controller.SetStyle(CreateMinimalContent().Style.Style);
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+
+        camera = new MapCamera(new LngLat(0.3, 0), 2);
+        controller.SetCamera(ToCameraState(camera), refreshCoverage: false, collector, CreateSingleSourceKey(85, camera));
+        controller.Detach();
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+
+        camera = new MapCamera(new LngLat(0.35, 0), 2);
+        var stoppedKey = CreateSingleSourceKey(86, camera);
+        controller.SetCamera(ToCameraState(camera), refreshCoverage: false, collector, stoppedKey);
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+        Assert.Equal(6, collector.Ledger.RequestCorrelationLossCount);
+        Assert.DoesNotContain(observed, value =>
+            value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == stoppedKey);
+        controller.Attach();
+
+        camera = new MapCamera(new LngLat(0.4, 0), 2);
+        controller.SetCamera(ToCameraState(camera), refreshCoverage: false, collector, CreateSingleSourceKey(87, camera));
+        Assert.True(controller.HasPendingR0CameraRequestForTesting);
+        await controller.DisposeAsync();
+        Assert.False(controller.HasPendingR0CameraRequestForTesting);
+        Assert.Equal(7, collector.Ledger.RequestCorrelationLossCount);
+        await harness.DisposeSourceAsync();
+        await replacementSource.DisposeAsync();
+    }
+
     [Fact]
     public void Map_control_correlation_is_off_by_default_and_does_not_consume_request_sequence()
     {
@@ -1631,6 +1928,151 @@ public sealed class R0InternalCorrelationTests
             window.Close();
             await control.DisposeAsync();
             throw;
+        }
+    }
+
+    private static SingleSourceHarness CreateSingleSourceControllerHarness(bool withRuntimeBinding = true)
+    {
+        var content = CreateMinimalContent();
+        var source = new SingleSourceMvtSource("r0", CreateSingleSourceMvt());
+        var initialCamera = new MapCamera(new LngLat(-1, -1), 1);
+        var viewport = new ViewportSnapshot(
+            ToCameraState(initialCamera),
+            new ViewportMetrics(new SizeD(128, 96), 1));
+        var controller = new MapController(
+            viewport,
+            renderer: null,
+            new TileLoadCoordinatorOptions(2, 2, 1));
+        controller.SetSource(source);
+        controller.SetStyle(content.Style.Style);
+        if (withRuntimeBinding)
+            controller.SetStyleRuntimeBinding(content.RuntimeBinding);
+        controller.Attach();
+        return new SingleSourceHarness(controller, source);
+    }
+
+    private static async Task<MapFrame> AcquireSingleSourceFrameAsync(MapController controller)
+    {
+        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 5;
+        while (true)
+        {
+            var frame = controller.TryAcquireFrameForTesting();
+            if (frame is not null) return frame;
+            if (Stopwatch.GetTimestamp() >= deadline)
+                Assert.Fail("A ready single-source frame was not produced within five seconds.");
+            await Task.Delay(10);
+        }
+    }
+
+    private static void RenderFrame(MapFrame frame)
+    {
+        var size = frame.Viewport.Metrics.PhysicalSize;
+        var width = Math.Max(1, checked((int)Math.Ceiling(size.Width)));
+        var height = Math.Max(1, checked((int)Math.Ceiling(size.Height)));
+        using var target = SKSurface.Create(new SKImageInfo(
+            width,
+            height,
+            SKColorType.Rgba8888,
+            SKAlphaType.Premul));
+        Assert.NotNull(target);
+        using var surface = SkiaRenderSurface.Borrow(
+            target!.Canvas,
+            new SizeD(width, height),
+            new PhysicalPoint(0, 0));
+        frame.Render(surface);
+    }
+
+    private static CameraState ToCameraState(MapCamera camera) =>
+        new(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero);
+
+    private static R0RequestKey CreateSingleSourceKey(long sequence, MapCamera camera) =>
+        new(sequence, camera, new MapViewport(128, 96, 1));
+
+    private static byte[] CreateSingleSourceMvt()
+    {
+        var geometry = new List<byte>();
+        WriteMvtVarint(geometry, 9); // MoveTo(1)
+        WriteMvtVarint(geometry, ZigZag(24));
+        WriteMvtVarint(geometry, ZigZag(24));
+        WriteMvtVarint(geometry, 10); // LineTo(1)
+        WriteMvtVarint(geometry, ZigZag(160));
+        WriteMvtVarint(geometry, ZigZag(0));
+
+        var feature = new List<byte>();
+        WriteMvtTag(feature, 3, 0);
+        WriteMvtVarint(feature, 2); // line geometry
+        WriteMvtTag(feature, 4, 2);
+        WriteMvtBytes(feature, geometry.ToArray());
+
+        var layer = new List<byte>();
+        WriteMvtTag(layer, 1, 2);
+        WriteMvtBytes(layer, Encoding.UTF8.GetBytes("roads"));
+        WriteMvtTag(layer, 2, 2);
+        WriteMvtBytes(layer, feature.ToArray());
+        WriteMvtTag(layer, 5, 0);
+        WriteMvtVarint(layer, 512);
+        WriteMvtTag(layer, 15, 0);
+        WriteMvtVarint(layer, 2);
+
+        var tile = new List<byte>();
+        WriteMvtTag(tile, 3, 2);
+        WriteMvtBytes(tile, layer.ToArray());
+        return tile.ToArray();
+    }
+
+    private static uint ZigZag(int value) => (uint)((value << 1) ^ (value >> 31));
+
+    private static void WriteMvtTag(List<byte> output, int field, int wireType) =>
+        WriteMvtVarint(output, checked((uint)((field << 3) | wireType)));
+
+    private static void WriteMvtBytes(List<byte> output, byte[] value)
+    {
+        WriteMvtVarint(output, checked((uint)value.Length));
+        output.AddRange(value);
+    }
+
+    private static void WriteMvtVarint(List<byte> output, uint value)
+    {
+        while (value >= 0x80)
+        {
+            output.Add((byte)(value | 0x80));
+            value >>= 7;
+        }
+        output.Add((byte)value);
+    }
+
+    private sealed class SingleSourceMvtSource(string id, byte[] payload) : IMvtTileSource, IAsyncDisposable
+    {
+        public MvtTileSourceDescriptor Descriptor { get; } =
+            new(id, new TilePyramidSpec(0, 4, wrapX: true));
+
+        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<MvtFetchResult>(MvtFetchResult.FromData(tile, payload));
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class SingleSourceHarness : IAsyncDisposable
+    {
+        private readonly SingleSourceMvtSource _source;
+
+        internal SingleSourceHarness(MapController controller, SingleSourceMvtSource source)
+        {
+            Controller = controller;
+            _source = source;
+        }
+
+        internal MapController Controller { get; }
+
+        internal ValueTask DisposeSourceAsync() => _source.DisposeAsync();
+
+        public async ValueTask DisposeAsync()
+        {
+            await Controller.DisposeAsync();
+            await _source.DisposeAsync();
         }
     }
 

@@ -537,6 +537,19 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _r0CorrelationCollector = new R0CorrelationCollector(sink, capacity, drainTimeout);
     }
 
+    /// <summary>Enables the sample-only scalar bridge for an explicitly opted-in raw capture.</summary>
+    internal SampleRawCaptureHandle EnableSampleRawCapture(
+        Action<SampleRawEvent> sink,
+        int capacity = R0CorrelationCollector.DefaultCapacity,
+        TimeSpan? drainTimeout = null)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        EnableR0Correlation(value => sink(SampleRawEvent.From(value)), capacity, drainTimeout);
+        return new SampleRawCaptureHandle(
+            Volatile.Read(ref _r0CorrelationCollector)
+                ?? throw new InvalidOperationException("The R0 collector was not installed."));
+    }
+
     internal bool TryCreateR0RequestKey(MapCamera camera, MapViewport viewport, out R0RequestKey requestKey)
     {
         if (Volatile.Read(ref _r0CorrelationCollector) is null)

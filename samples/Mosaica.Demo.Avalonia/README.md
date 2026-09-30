@@ -138,6 +138,18 @@ dotnet run --project samples/Mosaica.Demo.Avalonia -- --style <absolute-path-to-
 dotnet run --project samples/Mosaica.Demo.Avalonia -- --style <absolute-path-to-style.json> --pmtiles <absolute-path-to-map.pmtiles> --attribution-manifest <absolute-path-to-attribution.json> --source-id <style-source-id> --longitude <longitude> --latitude <latitude> --zoom <zoom>
 ```
 
+### 短時間 raw capture（開発・個人確認専用）
+
+通常起動ではcapture用collectorも出力fileも作成しません。明示的に有効にする場合だけ、ローカルの新しい絶対pathを
+`--r0-raw <absolute-output-path>`として追加します。既存fileは上書きされず起動エラーになります。出力は有界なversion 1 JSONLで、
+reader drain、footer書き込み、flush、closeが全て正常に完了したrunだけを最終pathへ衝突なしでpublishします。失敗やtimeout時は回収用の
+`.incomplete` staging fileが残る場合がありますが、最終成果物として扱わないでください。終了時に`RawCapturePending: publish`と表示された場合は
+publish開始が終了待機より先行しており、その処理が後から完了する可能性があります。出力先はrepositoryの外にし、capture fileをcommit・共有・自動送信しないでください。
+
+この内部eventは地図上の描画完了時刻を表しません。とくに`AdapterAccepted`を画面可視時刻として解釈しないでください。
+raw captureは短い実操作の記録だけを行い、区間集計や原因判定は行いません。cold/warm cache、source、操作回数、実行環境は
+出力とは別のrun noteに記録してください。
+
 ## UI で確認できること
 
 `MapControl` に任せた pan、pointer-anchor を保つ fractional zoom、overzoom、Marker/Polyline/Polygon

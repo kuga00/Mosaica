@@ -13,7 +13,8 @@ internal sealed record SampleOptions(
     double Zoom,
     string? AttributionManifestPath = null,
     bool ShowOverlays = false,
-    bool NoSymbols = false)
+    bool NoSymbols = false,
+    string? RawCapturePath = null)
 {
     internal const string StyleOption = "--style";
     internal const string PmTilesOption = "--pmtiles";
@@ -24,6 +25,7 @@ internal sealed record SampleOptions(
     internal const string ZoomOption = "--zoom";
     internal const string ShowOverlaysOption = "--show-overlays";
     internal const string NoSymbolsOption = "--no-symbols";
+    internal const string RawCaptureOption = "--r0-raw";
 
     internal static bool TryParse(
         IReadOnlyList<string> args,
@@ -65,7 +67,7 @@ internal sealed record SampleOptions(
             }
 
             if (name is not (StyleOption or PmTilesOption or AttributionManifestOption or SourceOption
-                or LongitudeOption or LatitudeOption or ZoomOption))
+                or LongitudeOption or LatitudeOption or ZoomOption or RawCaptureOption))
             {
                 error = $"Unknown or positional argument '{name}'.";
                 return false;
@@ -146,6 +148,13 @@ internal sealed record SampleOptions(
             return false;
         }
 
+        string? rawCapturePath = null;
+        if (values.TryGetValue(RawCaptureOption, out var rawCaptureArgument)
+            && !TryLocalAbsoluteOutputPath(rawCaptureArgument, out rawCapturePath, out error))
+        {
+            return false;
+        }
+
         options = new SampleOptions(
             stylePath,
             pmTilesPath,
@@ -155,8 +164,38 @@ internal sealed record SampleOptions(
             zoom,
             attributionManifestPath,
             showOverlays,
-            noSymbols);
+            noSymbols,
+            rawCapturePath);
         return true;
+    }
+
+    internal static bool TryLocalAbsoluteOutputPath(
+        string text,
+        out string path,
+        out string? error)
+    {
+        path = string.Empty;
+        error = null;
+        if (string.IsNullOrWhiteSpace(text)
+            || text != text.Trim()
+            || !Path.IsPathFullyQualified(text)
+            || text.StartsWith("\\\\", StringComparison.Ordinal)
+            || text.StartsWith("//", StringComparison.Ordinal))
+        {
+            error = "--r0-raw must be a local absolute output path (UNC paths are not allowed).";
+            return false;
+        }
+
+        try
+        {
+            path = Path.GetFullPath(text);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            error = "--r0-raw is not a valid local output path.";
+            return false;
+        }
     }
 
     private static bool TryFinite(string text, out double value, out string? error)

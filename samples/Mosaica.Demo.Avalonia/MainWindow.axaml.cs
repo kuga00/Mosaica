@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
@@ -14,6 +15,7 @@ public sealed partial class MainWindow : Window
     private readonly ISampleCompositionBackend _compositionBackend;
     private readonly Action<Action> _dispatcherPost;
     private readonly Action? _hitTestObserver;
+    private readonly Func<string, long, SampleRawCapture>? _rawCaptureFactory;
     private SampleCompositionCoordinator? _compositionCoordinator;
     private MapControlCommitTarget? _commitTarget;
     private SampleMapClickRouter? _clickRouter;
@@ -21,6 +23,10 @@ public sealed partial class MainWindow : Window
     private ISampleComposedResources? _resources;
     private Task? _startupTask;
     private Task? _closeTask;
+    private SampleRawCapture? _rawCapture;
+    private SampleRawCaptureHandle? _rawCaptureHandle;
+    private Task<SampleRawCaptureResult>? _rawCaptureFinalization;
+    private string? _rawCaptureFailureReason;
     private int _closing;
     private int _closeStartCount;
     private int _allowClose;
@@ -36,7 +42,8 @@ public sealed partial class MainWindow : Window
         string? usageError,
         ISampleCompositionBackend? compositionBackend = null,
         Action<Action>? dispatcherPost = null,
-        Action? hitTestObserver = null)
+        Action? hitTestObserver = null,
+        Func<string, long, SampleRawCapture>? rawCaptureFactory = null)
     {
         _options = options;
         _usageError = usageError;
@@ -44,6 +51,7 @@ public sealed partial class MainWindow : Window
         _dispatcherPost = dispatcherPost
             ?? (action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background));
         _hitTestObserver = hitTestObserver;
+        _rawCaptureFactory = rawCaptureFactory;
         InitializeComponent();
         Opened += OnOpened;
         Closing += OnClosing;
@@ -56,6 +64,7 @@ public sealed partial class MainWindow : Window
     internal string StatusTextForTesting => Status.Text ?? string.Empty;
     internal Task? StartupTaskForTesting => _startupTask;
     internal Task? CloseTaskForTesting => _closeTask;
+    internal Task<SampleRawCaptureResult>? RawCaptureFinalizationForTesting => _rawCaptureFinalization;
     internal int CloseStartCountForTesting => Volatile.Read(ref _closeStartCount);
     internal MapSnapshot? SnapshotForTesting => _commitTarget?.Snapshot;
     internal double? SnapshotZoomForTesting => _commitTarget?.Snapshot?.Camera.Zoom;
@@ -88,6 +97,26 @@ public sealed partial class MainWindow : Window
         if (_startupTask is not null || _options is null)
         {
             return;
+        }
+
+        if (_options.RawCapturePath is { } outputPath)
+        {
+            try
+            {
+                var runStartTick = Stopwatch.GetTimestamp();
+                _rawCapture = _rawCaptureFactory is { } factory
+                    ? factory(outputPath, runStartTick)
+                    : new SampleRawCapture(outputPath, runStartTick);
+                _rawCaptureHandle = Map.EnableSampleRawCapture(_rawCapture.Record);
+                _rawCapture.SetCollectionStartTick(Stopwatch.GetTimestamp());
+            }
+            catch (Exception exception)
+            {
+                _rawCaptureFailureReason = "startup-failure";
+                Status.Text = $"RawCaptureFailed: {SafeMessage(exception)}";
+                _startupTask = Task.CompletedTask;
+                return;
+            }
         }
 
         _commitTarget = new MapControlCommitTarget(Map);
@@ -136,6 +165,9 @@ public sealed partial class MainWindow : Window
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            if (_rawCapture is not null && !coordinator.IsReady)
+                _rawCaptureFailureReason ??= "startup-cancelled";
+
             if (Volatile.Read(ref _closing) == 0)
             {
                 Status.Text = "ShuttingDown";
@@ -144,6 +176,7 @@ public sealed partial class MainWindow : Window
         catch (Exception exception)
         {
             _resources = null;
+            if (_rawCapture is not null) _rawCaptureFailureReason = "startup-failure";
 
             if (Volatile.Read(ref _closing) == 0)
             {
@@ -163,6 +196,10 @@ public sealed partial class MainWindow : Window
         if (Interlocked.Exchange(ref _closing, 1) == 0)
         {
             Interlocked.Increment(ref _closeStartCount);
+            if (_rawCapture is { } rawCapture)
+            {
+                rawCapture.MarkStopped(Stopwatch.GetTimestamp());
+            }
             // Retire routed-input state at the same close linearization
             // point so a late release cannot become a map selection while
             // startup/resource cleanup is still joining.
@@ -222,6 +259,15 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
+            try
+            {
+                await FinalizeRawCaptureAsync().ConfigureAwait(true);
+            }
+            catch (Exception exception)
+            {
+                primary ??= exception;
+            }
+
             _startupCancellation.Dispose();
             if (primary is not null)
             {
@@ -231,6 +277,47 @@ public sealed partial class MainWindow : Window
             Volatile.Write(ref _allowClose, 1);
             Dispatcher.UIThread.Post(Close);
         }
+    }
+
+    private async Task FinalizeRawCaptureAsync()
+    {
+        if (_rawCapture is not { } rawCapture) return;
+
+        var finalization = rawCapture.FinalizeAsync(_rawCaptureHandle, _rawCaptureFailureReason);
+        _rawCaptureFinalization = finalization;
+        var completed = await Task.WhenAny(finalization, Task.Delay(TimeSpan.FromSeconds(1)))
+            .ConfigureAwait(true);
+        if (!ReferenceEquals(completed, finalization))
+        {
+            if (finalization.IsCompleted)
+            {
+                var completedResult = await finalization.ConfigureAwait(true);
+                if (!completedResult.IsValid)
+                    Status.Text = $"RawCaptureInvalid: {completedResult.InvalidReason ?? "collector-invalid"}";
+                return;
+            }
+
+            if (rawCapture.TryExpireFinalizationWait())
+            {
+                Status.Text = "RawCaptureInvalid: finalization-timeout";
+            }
+            else if (finalization.IsCompleted)
+            {
+                var completedResult = await finalization.ConfigureAwait(true);
+                if (!completedResult.IsValid)
+                    Status.Text = $"RawCaptureInvalid: {completedResult.InvalidReason ?? "collector-invalid"}";
+            }
+            else
+            {
+                Status.Text = "RawCapturePending: publish";
+            }
+
+            return;
+        }
+
+        var result = await finalization.ConfigureAwait(true);
+        if (!result.IsValid)
+            Status.Text = $"RawCaptureInvalid: {result.InvalidReason ?? "collector-invalid"}";
     }
 
     private void OnSnapshotChanged(object? sender, MapSnapshotChangedEventArgs e) => PostStatusUpdate();

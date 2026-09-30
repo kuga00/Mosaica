@@ -156,6 +156,32 @@ public sealed class SampleOptionsTests
         Assert.False(SampleOptions.TryParse(args, out _, out _));
     }
 
+    [Fact]
+    public void RawCaptureIsExplicitAndRequiresOneLocalAbsolutePath()
+    {
+        using var files = FixtureFiles.Create();
+        var args = files.Args("source", "0", "0", "0");
+        Assert.True(SampleOptions.TryParse(args, out var defaults, out var defaultError), defaultError);
+        Assert.Null(defaults!.RawCapturePath);
+
+        var output = Path.Combine(files.DirectoryPath, "raw.jsonl");
+        Assert.True(SampleOptions.TryParse(
+            args.Concat([SampleOptions.RawCaptureOption, output]).ToArray(),
+            out var options,
+            out var error), error);
+        Assert.Equal(Path.GetFullPath(output), options!.RawCapturePath);
+
+        Assert.False(SampleOptions.TryParse(
+            args.Concat([SampleOptions.RawCaptureOption, "relative.jsonl"]).ToArray(), out _, out _));
+        Assert.False(SampleOptions.TryParse(
+            args.Concat([SampleOptions.RawCaptureOption, "\\\\server\\share\\raw.jsonl"]).ToArray(), out _, out _));
+        Assert.False(SampleOptions.TryParse(
+            args.Concat([SampleOptions.RawCaptureOption]).ToArray(), out _, out _));
+        Assert.False(SampleOptions.TryParse(
+            args.Concat([SampleOptions.RawCaptureOption, output,
+                SampleOptions.RawCaptureOption, output]).ToArray(), out _, out _));
+    }
+
     private sealed class FixtureFiles : IDisposable
     {
         private readonly string _directory;

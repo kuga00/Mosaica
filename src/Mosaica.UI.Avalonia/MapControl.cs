@@ -29,6 +29,7 @@ internal enum FrameTraceStage : byte
     Skip,
     RenderEnd,
     RenderException,
+    PreviewDecision,
 }
 
 internal enum FrameTraceKind : byte
@@ -83,6 +84,46 @@ internal enum FrameTraceErrorKind : byte
     Other,
 }
 
+internal enum FrameTracePreviewSelection : byte
+{
+    RetainedPreview,
+    CompositeProgress,
+    CandidateFallback,
+}
+
+internal enum FrameTracePreviewReason : byte
+{
+    Panning,
+    CandidateAbsent,
+    CandidateIncomplete,
+    CandidateStale,
+    CenterMismatch,
+    RequestZoomMismatch,
+    PreviewZoomMismatch,
+    MetricsMismatch,
+    BearingMismatch,
+    PaddingMismatch,
+    Suppressed,
+    Offscreen,
+    CompositeEligible,
+}
+
+internal readonly record struct FrameTracePreviewDecision(
+    FrameTracePreviewSelection Selection,
+    FrameTracePreviewReason Reason,
+    double? RequestZoom,
+    double? CandidateZoom,
+    double? PreviewZoom,
+    bool? PreviewIntersects,
+    bool? HoldSuppressed,
+    bool? CenterMatches,
+    bool? RequestZoomMatches,
+    bool? MetricsMatch,
+    bool? PreviewZoomMatches,
+    bool? BearingMatches,
+    bool? PaddingMatches,
+    bool? CandidateCurrent);
+
 internal readonly record struct FrameTraceContext(
     long SessionId,
     long OperationId,
@@ -102,6 +143,10 @@ internal readonly record struct FrameTraceContext(
         FrameTraceErrorKind error = FrameTraceErrorKind.None,
         FrameTraceIdentity? identityOverride = null) =>
         new(this, stage, reason, imagePresent, intersects, error, identityOverride);
+
+    internal FrameTraceRecord PreviewDecision(FrameTracePreviewDecision decision) =>
+        new(this, FrameTraceStage.PreviewDecision, FrameTraceReason.None,
+            false, false, FrameTraceErrorKind.None, null, decision);
 }
 
 internal readonly record struct FrameTraceIdentity(
@@ -128,7 +173,8 @@ internal readonly record struct FrameTraceRecord(
     bool ImagePresent,
     bool Intersects,
     FrameTraceErrorKind Error,
-    FrameTraceIdentity? IdentityOverride);
+    FrameTraceIdentity? IdentityOverride,
+    FrameTracePreviewDecision? PreviewDecision = null);
 
 internal static class FrameTraceClassification
 {
@@ -686,6 +732,13 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
+    private void RecordFrameTracePreviewDecision(
+        FrameTraceContext context,
+        FrameTracePreviewDecision decision)
+    {
+        RecordFrameTrace(context.PreviewDecision(decision));
+    }
+
     private Action<FrameTraceRecord>? FrameTraceSink => _frameTraceSink;
 
     private bool IsFrameCurrentWithTrace(AdapterFrameIdentity identity, FrameTraceContext? context)
@@ -1130,6 +1183,17 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         private static string FormatFrameTraceEvent(FrameTraceRecord item)
         {
             var context = item.Context;
+            if (item.PreviewDecision is { } decision)
+            {
+                var kind = context.Kind switch
+                {
+                    FrameTraceKind.Preview => "P",
+                    FrameTraceKind.Accepted => "A",
+                    _ => "Q",
+                };
+                return $"FRAME_TRACE s={context.SessionId} o={context.OperationId} k={kind} st=Dec sel={SelectionCode(decision.Selection)} r={ReasonCode(decision.Reason)} rev={context.Revision} rq={ZoomCode(decision.RequestZoom)} cz={ZoomCode(decision.CandidateZoom)} pv={ZoomCode(decision.PreviewZoom)} f=pi{BoolCode(decision.PreviewIntersects)},hs{BoolCode(decision.HoldSuppressed)},cm{BoolCode(decision.CenterMatches)},qz{BoolCode(decision.RequestZoomMatches)},mt{BoolCode(decision.MetricsMatch)},pz{BoolCode(decision.PreviewZoomMatches)},br{BoolCode(decision.BearingMatches)},pd{BoolCode(decision.PaddingMatches)},cu{BoolCode(decision.CandidateCurrent)}";
+            }
+
             var identity = item.IdentityOverride;
             var revision = identity?.Revision ?? context.Revision;
             var generation = identity?.Generation ?? context.Generation;
@@ -1139,6 +1203,39 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             var complete = identity?.Complete ?? context.Complete;
             return $"FRAME_TRACE s={context.SessionId} o={context.OperationId} k={context.Kind} st={item.Stage} r={item.Reason} rev={revision} gen={generation} sub={submission} inv={invalidation} n={itemCount} c={(complete ? 1 : 0)} img={(item.ImagePresent ? 1 : 0)} hit={(item.Intersects ? 1 : 0)} err={item.Error}";
         }
+
+        private static string SelectionCode(FrameTracePreviewSelection selection) => selection switch
+        {
+            FrameTracePreviewSelection.RetainedPreview => "keep",
+            FrameTracePreviewSelection.CompositeProgress => "comp",
+            _ => "fallback",
+        };
+
+        private static string ReasonCode(FrameTracePreviewReason reason) => reason switch
+        {
+            FrameTracePreviewReason.Panning => "pan",
+            FrameTracePreviewReason.CandidateAbsent => "absent",
+            FrameTracePreviewReason.CandidateIncomplete => "incomplete",
+            FrameTracePreviewReason.CandidateStale => "stale",
+            FrameTracePreviewReason.CenterMismatch => "center",
+            FrameTracePreviewReason.RequestZoomMismatch => "reqzoom",
+            FrameTracePreviewReason.PreviewZoomMismatch => "prevzoom",
+            FrameTracePreviewReason.MetricsMismatch => "metrics",
+            FrameTracePreviewReason.BearingMismatch => "bearing",
+            FrameTracePreviewReason.PaddingMismatch => "padding",
+            FrameTracePreviewReason.Suppressed => "suppressed",
+            FrameTracePreviewReason.Offscreen => "offscreen",
+            _ => "composite",
+        };
+
+        private static string BoolCode(bool? value) => value switch
+        {
+            true => "1",
+            false => "0",
+            _ => "?",
+        };
+
+        private static string ZoomCode(double? value) => value?.ToString("G", System.Globalization.CultureInfo.InvariantCulture) ?? "?";
     }
 
     private void OnReadyNotification(MapController.ReadyNotification notification)

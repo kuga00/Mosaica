@@ -3030,6 +3030,15 @@ public sealed class D1PresentationAdapterTests
                     (enabled.Identity.SnapshotRevision, enabled.Identity.SessionGeneration,
                         enabled.Identity.SubmissionRevision, enabled.Identity.IsComplete,
                         enabled.Identity.ItemCount, enabled.Identity.LabelPlacementCount));
+                Assert.Equal(disabled.RequestedCamera, enabled.RequestedCamera);
+                Assert.Equal(
+                    (disabled.AcceptedIdentity.SnapshotRevision, disabled.AcceptedIdentity.SessionGeneration,
+                        disabled.AcceptedIdentity.SubmissionRevision, disabled.AcceptedIdentity.IsComplete,
+                        disabled.AcceptedIdentity.ItemCount, disabled.AcceptedIdentity.LabelPlacementCount),
+                    (enabled.AcceptedIdentity.SnapshotRevision, enabled.AcceptedIdentity.SessionGeneration,
+                        enabled.AcceptedIdentity.SubmissionRevision, enabled.AcceptedIdentity.IsComplete,
+                        enabled.AcceptedIdentity.ItemCount, enabled.AcceptedIdentity.LabelPlacementCount));
+                Assert.Equal(disabled.AttributionEntries, enabled.AttributionEntries);
                 Assert.True(disabled.HasRedPixel);
                 Assert.True(enabled.HasRedPixel);
                 var output = enabledOutput.ToString();
@@ -3085,6 +3094,153 @@ public sealed class D1PresentationAdapterTests
                 Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", originalVariable);
             }
         });
+    }
+
+    [Fact]
+    public async Task FrameTrace_RetainedPreviewDecisionIdentifiesAbsentCandidateWithoutChangingState()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var originalVariable = Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE");
+            var originalOutput = Console.Out;
+            using var disabledOutput = new StringWriter();
+            using var enabledOutput = new StringWriter();
+            try
+            {
+                async Task<(bool HasBluePixel, LngLat Center, double Zoom,
+                    AdapterFrameIdentity? AcceptedIdentity, string[] Credits)> CaptureAsync(
+                    bool enabled, StringWriter output)
+                {
+                    Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", enabled ? "1" : null);
+                    Console.SetOut(output);
+                    var control = new MapControl();
+                    var window = new Window { Width = 320, Height = 320, Content = control };
+                    window.Show();
+                    try
+                    {
+                        control.CreatePresentationAdapterForTesting();
+                        SeedSyntheticOffscreenBluePreview(control, new LngLat(0, 0));
+                        using var frame = window.CaptureRenderedFrame();
+                        using var pixels = Decode(frame);
+                        return (ContainsColor(pixels, IsBlue), control.Center, control.Zoom,
+                            control.AdapterFrameIdentityForTesting,
+                            control.CurrentAttribution?.Entries.Select(static entry => entry.DisplayText).ToArray()
+                                ?? Array.Empty<string>());
+                    }
+                    finally
+                    {
+                        window.Close();
+                        await control.DisposeAsync();
+                    }
+                }
+
+                var disabled = await CaptureAsync(false, disabledOutput);
+                var enabled = await CaptureAsync(true, enabledOutput);
+                Assert.True(disabled.HasBluePixel);
+                Assert.Equal(disabled.HasBluePixel, enabled.HasBluePixel);
+                Assert.Equal(disabled.Center, enabled.Center);
+                Assert.Equal(disabled.Zoom, enabled.Zoom);
+                Assert.Equal(disabled.AcceptedIdentity, enabled.AcceptedIdentity);
+                Assert.Equal(disabled.Credits, enabled.Credits);
+                Assert.DoesNotContain("FRAME_TRACE", disabledOutput.ToString(), StringComparison.Ordinal);
+
+                var events = ParseFrameTraceEvents(enabledOutput.ToString());
+                Assert.Contains(events, static item => item["st"] == "Candidate"
+                    && item["r"] == nameof(FrameTraceReason.CandidateAbsent));
+                var decisions = events.Where(static item => item["st"] == "Dec").ToArray();
+                Assert.NotEmpty(decisions);
+                Assert.All(decisions, static item =>
+                {
+                    Assert.Equal("keep", item["sel"]);
+                    Assert.Equal("absent", item["r"]);
+                    Assert.Equal("0", item["rq"]);
+                    Assert.Equal("?", item["cz"]);
+                    Assert.Equal("2", item["pv"]);
+                    Assert.Contains("cu?", item["f"], StringComparison.Ordinal);
+                });
+                Assert.All(enabledOutput.ToString().Replace("\r\n", "\n", StringComparison.Ordinal)
+                    .Split('\n', StringSplitOptions.RemoveEmptyEntries),
+                    static line => Assert.True(line.Length <= 256, $"trace line length {line.Length}"));
+            }
+            finally
+            {
+                Console.SetOut(originalOutput);
+                Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", originalVariable);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData("same-zoom-composite")]
+    [InlineData("different-zoom-retained")]
+    [InlineData("offscreen-current-candidate")]
+    [InlineData("offscreen-requested-center")]
+    public async Task R0_FrameTraceTogglePreservesRetainedPreviewOutcome(string scenario)
+    {
+        using var disabledOutput = new StringWriter();
+        using var enabledOutput = new StringWriter();
+        var disabled = await CapturePreviewTraceParityOutcomeAsync(
+            scenario, traceEnabled: false, disabledOutput);
+        var enabled = await CapturePreviewTraceParityOutcomeAsync(
+            scenario, traceEnabled: true, enabledOutput);
+
+        Assert.Equal(disabled.DisplayPixels, enabled.DisplayPixels);
+        Assert.Equal(disabled.RequestCamera, enabled.RequestCamera);
+        Assert.Equal(disabled.RequestViewport, enabled.RequestViewport);
+        Assert.Equal(disabled.RequestRevision, enabled.RequestRevision);
+        Assert.Equal(disabled.RequestIsRunning, enabled.RequestIsRunning);
+        Assert.Equal(disabled.AcceptedRevision, enabled.AcceptedRevision);
+        Assert.Equal(disabled.AcceptedCamera, enabled.AcceptedCamera);
+        Assert.Equal(disabled.AcceptedViewport, enabled.AcceptedViewport);
+        Assert.Equal(disabled.AcceptedIsRunning, enabled.AcceptedIsRunning);
+        Assert.Equal(disabled.AcceptedVisibleSourceIds, enabled.AcceptedVisibleSourceIds);
+        Assert.Equal(disabled.IdentitySnapshotRevision, enabled.IdentitySnapshotRevision);
+        Assert.Equal(disabled.IdentityIsComplete, enabled.IdentityIsComplete);
+        Assert.Equal(disabled.IdentityItemCount, enabled.IdentityItemCount);
+        Assert.Equal(disabled.IdentityLabelPlacementCount, enabled.IdentityLabelPlacementCount);
+        Assert.Equal(disabled.IdentityBindingCount, enabled.IdentityBindingCount);
+        Assert.Equal(disabled.CurrentCredits, enabled.CurrentCredits);
+        Assert.Equal(disabled.AcceptedCredits, enabled.AcceptedCredits);
+        Assert.Equal(disabled.PreviewZoom, enabled.PreviewZoom);
+        Assert.Equal(disabled.PreviewCenter, enabled.PreviewCenter);
+        Assert.Equal(disabled.PreviewVisualCenter, enabled.PreviewVisualCenter);
+        Assert.NotNull(enabled.AcceptedRevision);
+        Assert.NotNull(enabled.IdentitySnapshotRevision);
+        Assert.Equal(0.5, enabled.AcceptedCamera!.Value.Zoom);
+        Assert.NotEmpty(enabled.CurrentCredits);
+        Assert.NotEmpty(enabled.AcceptedCredits);
+        Assert.DoesNotContain("FRAME_TRACE", disabled.TraceOutput, StringComparison.Ordinal);
+
+        var events = ParseFrameTraceEvents(enabled.TraceOutput);
+        Assert.NotEmpty(events);
+        switch (scenario)
+        {
+            case "same-zoom-composite":
+                Assert.Contains(events, static item => item["st"] == "Dec"
+                    && item["sel"] == "comp" && item["r"] == "composite");
+                Assert.Equal(0.5, enabled.RequestCamera.Zoom);
+                Assert.Equal(0.5, enabled.PreviewZoom);
+                Assert.True(enabled.DisplayHasRed);
+                Assert.True(enabled.DisplayHasBlue);
+                break;
+            case "different-zoom-retained":
+                Assert.Contains(events, static item => item["st"] == "Dec"
+                    && item["sel"] == "keep" && item["r"] == "prevzoom");
+                Assert.Equal(0.25, enabled.RequestCamera.Zoom);
+                Assert.Equal(0.5, enabled.AcceptedCamera!.Value.Zoom);
+                Assert.True(enabled.DisplayHasRed);
+                Assert.True(enabled.DisplayHasBlue);
+                break;
+            case "offscreen-current-candidate":
+            case "offscreen-requested-center":
+                Assert.Contains(events, static item => item["st"] == "Dec"
+                    && item["sel"] == "fallback" && item["r"] == "offscreen");
+                Assert.Equal(0, enabled.RequestCamera.Zoom);
+                Assert.True(enabled.DisplayHasRed);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
     }
 
     [Fact]
@@ -3312,6 +3468,8 @@ public sealed class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
+            var originalTraceVariable = Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE");
+            Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", null);
             var control = new MapControl();
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
@@ -3399,7 +3557,98 @@ public sealed class D1PresentationAdapterTests
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
+                Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", originalTraceVariable);
             }
+        });
+    }
+
+    [Fact]
+    public async Task FrameTrace_OffscreenFallbackDecisionMatchesCurrentCandidateDisplay()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var originalTraceVariable = Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE");
+            var originalOutput = Console.Out;
+            using var traceOutput = new StringWriter();
+            Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", "1");
+            Console.SetOut(traceOutput);
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var setup = CreateTwoSourcePixelContent();
+            SKBitmap? candidatePixels = null;
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5),
+                    new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    using var pixels = Decode(frame);
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true }
+                        && ContainsColor(pixels, IsRed);
+                });
+
+                var acceptedIdentity = control.AdapterFrameIdentityForTesting;
+                var acceptedSnapshot = control.AdapterAcceptedSnapshotForTesting;
+                var attribution = control.CurrentAttribution;
+                setup.Sources[0].HoldAllTiles();
+                var offscreenCenter = new LngLat(-180, 0);
+                SeedSyntheticOffscreenBluePreview(control, offscreenCenter);
+                Assert.False(control.PanPreviewIntersectsForTesting);
+
+                var previousRevision = model.Snapshot.Revision;
+                model.SetCamera(new MapCamera(offscreenCenter, 0));
+                await Eventually(() => model.Snapshot.Revision > previousRevision
+                    && setup.Sources[0].GatedFetches > 0);
+                var requestedCamera = model.Snapshot.Camera;
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    using var pixels = Decode(frame);
+                    if (control.PanPreviewCandidateIdentityForTesting is not
+                            { IsComplete: false, ItemCount: > 0 }
+                        || !ContainsColor(pixels, IsRed))
+                        return false;
+                    candidatePixels = pixels.Copy();
+                    return true;
+                });
+
+                Assert.NotNull(candidatePixels);
+                Assert.True(ContainsColor(candidatePixels!, IsRed));
+                Assert.False(ContainsColor(candidatePixels!, IsBlue));
+                Assert.Equal(acceptedIdentity, control.AdapterFrameIdentityForTesting);
+                Assert.Same(acceptedSnapshot, control.AdapterAcceptedSnapshotForTesting);
+                Assert.Same(attribution, control.CurrentAttribution);
+                Assert.Equal(requestedCamera, model.Snapshot.Camera);
+            }
+            finally
+            {
+                candidatePixels?.Dispose();
+                setup.Sources[0].ReleaseHeldTile();
+                setup.Sources[1].ReleaseHeldTile();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+                Console.SetOut(originalOutput);
+                Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", originalTraceVariable);
+            }
+
+            var events = ParseFrameTraceEvents(traceOutput.ToString());
+            var decision = events.First(static item => item["st"] == "Dec"
+                && item["sel"] == "fallback" && item["r"] == "offscreen");
+            Assert.Equal("0", decision["rq"]);
+            Assert.Equal("0", decision["cz"]);
+            Assert.Equal("2", decision["pv"]);
+            Assert.Contains("pi0", decision["f"], StringComparison.Ordinal);
+            Assert.Contains("hs0", decision["f"], StringComparison.Ordinal);
+            Assert.All(traceOutput.ToString().Replace("\r\n", "\n", StringComparison.Ordinal)
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries),
+                static line => Assert.True(line.Length <= 256, $"trace line length {line.Length}"));
         });
     }
 
@@ -4268,6 +4517,11 @@ public sealed class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
+            var originalTraceVariable = Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE");
+            var originalOutput = Console.Out;
+            using var traceOutput = new StringWriter();
+            Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", "1");
+            Console.SetOut(traceOutput);
             var control = new MapControl();
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
@@ -4340,7 +4594,24 @@ public sealed class D1PresentationAdapterTests
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
+                Console.SetOut(originalOutput);
+                Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", originalTraceVariable);
             }
+
+            var traceEvents = ParseFrameTraceEvents(traceOutput.ToString());
+            var compositeDecision = traceEvents.Last(static item => item["st"] == "Dec"
+                && item["sel"] == "comp" && item["r"] == "composite");
+            Assert.Equal("0.5", compositeDecision["rq"]);
+            Assert.Equal("0.5", compositeDecision["cz"]);
+            Assert.Equal("0.5", compositeDecision["pv"]);
+            Assert.Contains("cm1", compositeDecision["f"], StringComparison.Ordinal);
+            Assert.Contains("qz1", compositeDecision["f"], StringComparison.Ordinal);
+            Assert.Contains("mt1", compositeDecision["f"], StringComparison.Ordinal);
+            Assert.Contains("pz1", compositeDecision["f"], StringComparison.Ordinal);
+            Assert.Contains("cu1", compositeDecision["f"], StringComparison.Ordinal);
+            Assert.All(traceOutput.ToString().Replace("\r\n", "\n", StringComparison.Ordinal)
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries),
+                static line => Assert.True(line.Length <= 256, $"trace line length {line.Length}"));
         });
     }
 
@@ -4349,6 +4620,11 @@ public sealed class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
+            var originalTraceVariable = Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE");
+            var originalOutput = Console.Out;
+            using var traceOutput = new StringWriter();
+            Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", "1");
+            Console.SetOut(traceOutput);
             var control = new MapControl();
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
@@ -4425,7 +4701,25 @@ public sealed class D1PresentationAdapterTests
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
+                Console.SetOut(originalOutput);
+                Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", originalTraceVariable);
             }
+
+            var traceEvents = ParseFrameTraceEvents(traceOutput.ToString());
+            var retainedDecision = traceEvents.First(static item => item["st"] == "Dec"
+                && item["sel"] == "keep" && item["r"] == "prevzoom"
+                && item["rq"] == "0");
+            Assert.Equal("0", retainedDecision["rq"]);
+            Assert.Equal("0", retainedDecision["cz"]);
+            Assert.Equal("0.5", retainedDecision["pv"]);
+            Assert.Contains("cm1", retainedDecision["f"], StringComparison.Ordinal);
+            Assert.Contains("qz1", retainedDecision["f"], StringComparison.Ordinal);
+            Assert.Contains("mt1", retainedDecision["f"], StringComparison.Ordinal);
+            Assert.Contains("pz0", retainedDecision["f"], StringComparison.Ordinal);
+            Assert.Contains("cu1", retainedDecision["f"], StringComparison.Ordinal);
+            Assert.All(traceOutput.ToString().Replace("\r\n", "\n", StringComparison.Ordinal)
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries),
+                static line => Assert.True(line.Length <= 256, $"trace line length {line.Length}"));
         });
     }
 
@@ -5363,6 +5657,207 @@ public sealed class D1PresentationAdapterTests
         control.SeedPanPreviewForTesting(image, viewport, visualCenter, requestedCenter);
     }
 
+    private static async Task<PreviewTraceParityOutcome> CapturePreviewTraceParityOutcomeAsync(
+        string scenario,
+        bool traceEnabled,
+        StringWriter output)
+    {
+        var originalTraceVariable = Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE");
+        var originalOutput = Console.Out;
+        try
+        {
+            Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", traceEnabled ? "1" : null);
+            Console.SetOut(output);
+            PreviewTraceParityOutcome? outcome = null;
+            await Stage1AcceptanceTests.RunOnUiThread(async () =>
+            {
+                var control = new MapControl();
+                var window = new Window { Width = 320, Height = 320, Content = control };
+                window.Show();
+                Setup? setup = null;
+                MapModel? model = null;
+                var pointerDown = false;
+                try
+                {
+                    var adapter = control.CreatePresentationAdapterForTesting();
+                    setup = CreateTwoSourcePixelContent(includeCredits: true);
+                    model = new MapModel(
+                        adapter,
+                        new MapCamera(new LngLat(0, 0), 0.5),
+                        new MapViewport(320, 320, 1));
+                    model.SetContent(setup.Content);
+                    await model.StartAsync();
+                    await Eventually(() =>
+                    {
+                        using var frame = window.CaptureRenderedFrame();
+                        using var pixels = Decode(frame);
+                        return control.AdapterFrameIdentityForTesting is { IsComplete: true }
+                            && control.AdapterFrameLifetimeForTesting is not null
+                            && ContainsColor(pixels, IsRed);
+                    });
+
+                    switch (scenario)
+                    {
+                        case "same-zoom-composite":
+                        {
+                            setup.Sources[1].HoldAllTiles();
+                            var beforeZoomOut = model.Snapshot.Revision;
+                            window.MouseWheel(new Point(160, 160), new Vector(0, -2));
+                            await Eventually(() => model.Snapshot.Revision > beforeZoomOut
+                                && model.Snapshot.Camera.Zoom == 0
+                                && setup.Sources[1].GatedFetches > 0);
+
+                            var beforePan = model.Snapshot.Revision;
+                            window.MouseDown(new Point(160, 160), MouseButton.Left);
+                            pointerDown = true;
+                            window.MouseMove(new Point(160, 260));
+                            window.MouseUp(new Point(160, 260), MouseButton.Left);
+                            pointerDown = false;
+                            await Eventually(() => model.Snapshot.Revision > beforePan
+                                && control.PanPreviewActiveForTesting);
+
+                            var beforeZoomReturn = model.Snapshot.Revision;
+                            var compositesBeforeReturn = control.PanPreviewCompositedIncompleteForTesting;
+                            window.MouseWheel(new Point(160, 160), new Vector(0, 2));
+                            await Eventually(() => model.Snapshot.Revision > beforeZoomReturn
+                                && model.Snapshot.Camera.Zoom == 0.5
+                                && control.PanPreviewCompositedIncompleteForTesting > compositesBeforeReturn);
+                            Assert.Equal(0.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
+                            break;
+                        }
+                        case "different-zoom-retained":
+                        {
+                            setup.Sources[1].HoldAllTiles();
+                            var beforeZoomOut = model.Snapshot.Revision;
+                            window.MouseWheel(new Point(230, 105), new Vector(0, -2));
+                            await Eventually(() => model.Snapshot.Revision > beforeZoomOut
+                                && model.Snapshot.Camera.Zoom == 0
+                                && setup.Sources[1].GatedFetches > 0);
+
+                            window.MouseDown(new Point(160, 160), MouseButton.Left);
+                            pointerDown = true;
+                            window.MouseMove(new Point(160, 180));
+                            Assert.True(control.PanPreviewActiveForTesting);
+                            Assert.Equal(0.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
+                            window.MouseUp(new Point(160, 180), MouseButton.Left);
+                            pointerDown = false;
+
+                            await Eventually(() => setup.Sources[1].GatedFetches > 0
+                                && (control.PanPreviewSkippedIncompleteForTesting > 0
+                                    || control.PanPreviewCompositedIncompleteForTesting > 0));
+                            Assert.True(control.PanPreviewSkippedIncompleteForTesting > 0);
+                            Assert.Equal(0, control.PanPreviewCompositedIncompleteForTesting);
+                            var skippedBeforeNextZoom = control.PanPreviewSkippedIncompleteForTesting;
+                            var beforeNextZoom = model.Snapshot.Revision;
+                            window.MouseWheel(new Point(160, 160), new Vector(0, 1));
+                            await Eventually(() => model.Snapshot.Revision > beforeNextZoom
+                                && model.Snapshot.Camera.Zoom == 0.25
+                                && control.PanPreviewSkippedIncompleteForTesting > skippedBeforeNextZoom);
+                            break;
+                        }
+                        case "offscreen-current-candidate":
+                        {
+                            setup.Sources[0].HoldAllTiles();
+                            var offscreenCenter = new LngLat(-180, 0);
+                            SeedSyntheticOffscreenBluePreview(control, offscreenCenter);
+                            Assert.False(control.PanPreviewIntersectsForTesting);
+                            var before = model.Snapshot.Revision;
+                            model.SetCamera(new MapCamera(offscreenCenter, 0));
+                            await Eventually(() => model.Snapshot.Revision > before
+                                && setup.Sources[0].GatedFetches > 0
+                                && control.PanPreviewCandidateIdentityForTesting is
+                                    { IsComplete: false, ItemCount: > 0 });
+                            await Eventually(() =>
+                            {
+                                using var frame = window.CaptureRenderedFrame();
+                                using var pixels = Decode(frame);
+                                return ContainsColor(pixels, IsRed);
+                            });
+                            break;
+                        }
+                        case "offscreen-requested-center":
+                        {
+                            setup.Sources[0].HoldAllTiles();
+                            window.MouseDown(new Point(160, 160), MouseButton.Left);
+                            pointerDown = true;
+                            var requestedCenter = new LngLat(-179.5, 0);
+                            var visualCenter = new LngLat(-180, 0);
+                            SeedSyntheticOffscreenBluePreview(control, visualCenter, requestedCenter);
+                            Assert.Equal(2, control.PanPreviewViewportForTesting!.Camera.Zoom);
+                            Assert.False(control.PanPreviewIntersectsForTesting);
+                            var before = model.Snapshot.Revision;
+                            model.SetCamera(new MapCamera(requestedCenter, 0));
+                            await Eventually(() => model.Snapshot.Revision > before
+                                && setup.Sources[0].GatedFetches > 0
+                                && control.PanPreviewCandidateIdentityForTesting is
+                                    { IsComplete: false, ItemCount: > 0 });
+                            Assert.Equal(0, control.PanPreviewViewportForTesting!.Camera.Zoom);
+                            Assert.Equal(requestedCenter, control.PanPreviewCenterForTesting);
+                            Assert.Equal(visualCenter, control.PanPreviewVisualCenterForTesting);
+                            await Eventually(() =>
+                            {
+                                using var frame = window.CaptureRenderedFrame();
+                                using var pixels = Decode(frame);
+                                return ContainsColor(pixels, IsRed);
+                            });
+                            break;
+                        }
+                        default:
+                            throw new ArgumentOutOfRangeException(nameof(scenario));
+                    }
+
+                    using var rendered = window.CaptureRenderedFrame();
+                    using var displayed = Decode(rendered);
+                    var requested = model.Snapshot;
+                    var accepted = control.AdapterAcceptedSnapshotForTesting;
+                    var identity = control.AdapterFrameIdentityForTesting;
+                    outcome = new PreviewTraceParityOutcome(
+                        displayed.Pixels.ToArray(),
+                        ContainsColor(displayed, IsRed),
+                        ContainsColor(displayed, IsBlue),
+                        requested.Camera,
+                        requested.Viewport,
+                        requested.Revision,
+                        requested.IsRunning,
+                        accepted?.Revision,
+                        accepted?.Camera,
+                        accepted?.Viewport,
+                        accepted?.IsRunning,
+                        accepted?.VisibleSourceIds.ToArray() ?? Array.Empty<string>(),
+                        identity?.SnapshotRevision,
+                        identity?.IsComplete,
+                        identity?.ItemCount,
+                        identity?.LabelPlacementCount,
+                        identity?.BindingIds.Count,
+                        control.CurrentAttribution?.Entries
+                            .Select(static entry => entry.DisplayText).ToArray() ?? Array.Empty<string>(),
+                        accepted?.Attribution.Entries
+                            .Select(static entry => entry.DisplayText).ToArray() ?? Array.Empty<string>(),
+                        control.PanPreviewViewportForTesting?.Camera.Zoom,
+                        control.PanPreviewCenterForTesting,
+                        control.PanPreviewVisualCenterForTesting,
+                        string.Empty);
+                }
+                finally
+                {
+                    if (pointerDown) window.MouseUp(new Point(160, 160), MouseButton.Left);
+                    setup?.Sources[0].ReleaseHeldTile();
+                    setup?.Sources[1].ReleaseHeldTile();
+                    window.Close();
+                    if (model is not null) await model.DisposeAsync();
+                    await control.DisposeAsync();
+                }
+            });
+
+            return outcome! with { TraceOutput = output.ToString() };
+        }
+        finally
+        {
+            Console.SetOut(originalOutput);
+            Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", originalTraceVariable);
+        }
+    }
+
     private static Setup CreatePixelContent(string id, string color, string credit, byte[]? tile = null)
     {
         var json = $$"""
@@ -5407,7 +5902,8 @@ public sealed class D1PresentationAdapterTests
         return new Setup(content, [source]);
     }
 
-    private static async Task<(AdapterFrameIdentity Identity, bool HasRedPixel)> CaptureTraceAdoptionAsync(
+    private static async Task<(AdapterFrameIdentity Identity, bool HasRedPixel, MapCamera RequestedCamera,
+        AdapterFrameIdentity AcceptedIdentity, string[] AttributionEntries)> CaptureTraceAdoptionAsync(
         MapControl control,
         string id,
         bool exercisePreview = false,
@@ -5457,7 +5953,11 @@ public sealed class D1PresentationAdapterTests
                 }
             }
             afterOperationsCaptured?.Invoke(acceptedOperation, previewOperation);
-            return (identity, hasRedPixel);
+            var acceptedIdentity = control.AdapterFrameIdentityForTesting
+                ?? throw new InvalidOperationException("The test control lost its accepted frame identity.");
+            var attributionEntries = control.CurrentAttribution?.Entries
+                .Select(static entry => entry.DisplayText).ToArray() ?? Array.Empty<string>();
+            return (identity, hasRedPixel, model.Snapshot.Camera, acceptedIdentity, attributionEntries);
         }
         finally
         {
@@ -5522,7 +6022,7 @@ public sealed class D1PresentationAdapterTests
         Assert.True(renderEnd > renderAction);
     }
 
-    private static Setup CreateTwoSourcePixelContent()
+    private static Setup CreateTwoSourcePixelContent(bool includeCredits = false)
     {
         const string json = """
             {"version":8,"sources":{"blue":{"type":"vector","tiles":["x"]},"red":{"type":"vector","tiles":["x"]}},
@@ -5532,9 +6032,22 @@ public sealed class D1PresentationAdapterTests
             """;
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
         var sources = new[] { new Source("blue", PixelLineTile()), new Source("red", PixelLineTile()) };
-        var bindings = sources.Select(source => MapSourceBinding.CreateCaller(
-            source, context.Style, source.Descriptor.Id, "pixel-" + source.Descriptor.Id,
-            AttributionResourceOriginKind.Caller, Inputs())).ToArray();
+        var bindings = sources.Select(source =>
+        {
+            IReadOnlyList<AttributionDeclarationInput> attribution = includeCredits
+                ? [new AttributionDeclarationInput(
+                    AttributionInputKind.Caller,
+                    0,
+                    AttributionDeclaration.Declared([
+                        new AttributionEntry(
+                            source.Descriptor.Id,
+                            source.Descriptor.Id + "-credit",
+                            Array.Empty<AttributionLink>())]))]
+                : Inputs();
+            return MapSourceBinding.CreateCaller(
+                source, context.Style, source.Descriptor.Id, "pixel-" + source.Descriptor.Id,
+                AttributionResourceOriginKind.Caller, attribution);
+        }).ToArray();
         return new Setup(new MapContent(
             bindings,
             MapStyleBinding.Create(context.Style, Inputs()),
@@ -5891,6 +6404,31 @@ public sealed class D1PresentationAdapterTests
             await Task.Delay(10, timeout.Token);
         }
     }
+
+    private sealed record PreviewTraceParityOutcome(
+        SKColor[] DisplayPixels,
+        bool DisplayHasRed,
+        bool DisplayHasBlue,
+        MapCamera RequestCamera,
+        MapViewport RequestViewport,
+        ulong RequestRevision,
+        bool RequestIsRunning,
+        ulong? AcceptedRevision,
+        MapCamera? AcceptedCamera,
+        MapViewport? AcceptedViewport,
+        bool? AcceptedIsRunning,
+        string[] AcceptedVisibleSourceIds,
+        ulong? IdentitySnapshotRevision,
+        bool? IdentityIsComplete,
+        int? IdentityItemCount,
+        int? IdentityLabelPlacementCount,
+        int? IdentityBindingCount,
+        string[] CurrentCredits,
+        string[] AcceptedCredits,
+        double? PreviewZoom,
+        LngLat? PreviewCenter,
+        LngLat? PreviewVisualCenter,
+        string TraceOutput);
 
     private sealed record Setup(MapContent Content, Source[] Sources);
     private sealed record TransferAttempt(

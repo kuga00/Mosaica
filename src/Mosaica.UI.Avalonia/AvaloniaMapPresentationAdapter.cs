@@ -66,6 +66,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private bool _attached;
     private bool _stopped = true;
     private bool _sessionContentRetired = true;
+    private MapContent? _sessionConfiguredContent;
+    private MapSnapshot? _lastSuccessfullyAppliedSnapshot;
+    private bool _sessionContentReuseEligible;
+    private bool _forceSetContentAfterFailedApply;
+    private ulong? _activeApplyRevision;
+    private long _applyAttempt;
+    private bool _hasOutstandingPanBufferSubmission;
     private bool _disposed;
     private bool _unavailable;
     private int _disposeStarted;
@@ -292,6 +299,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             {
                 _stopped = true;
                 _sessionContentRetired = true;
+                AdvanceApplyAttemptLocked();
+                ClearSessionContentReuseLocked();
                 lostOrigins = RetirePendingR0InputsLocked();
                 ClearRetainedR0CorrelationLocked();
             }
@@ -371,6 +380,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             _sessionGeneration = _session.Generation;
             _panBufferGeneration = _sessionGeneration;
+            _hasOutstandingPanBufferSubmission = true;
         }
         return true;
     }
@@ -543,6 +553,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             _unavailable = true;
             _stopped = true;
             _attached = false;
+            AdvanceApplyAttemptLocked();
+            ClearSessionContentReuseLocked();
             ClearRetainedR0CorrelationLocked();
         }
     }
@@ -574,6 +586,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                         _disposed = true;
                         _stopped = true;
                         _attached = false;
+                        AdvanceApplyAttemptLocked();
+                        ClearSessionContentReuseLocked();
                         lostOrigins = RetirePendingR0InputsLocked();
                         ClearRetainedR0CorrelationLocked();
                     }
@@ -606,21 +620,28 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     private void ApplyOnUi(MapSnapshot snapshot, CancellationToken cancellationToken)
     {
+        var (applyAttempt, ownsApplyAttempt) = BeginApplyAttempt(snapshot);
         try
         {
-            ApplyOnUiCore(snapshot, cancellationToken);
+            ApplyOnUiCore(snapshot, cancellationToken, applyAttempt);
         }
         catch (Exception exception) when (!IsProcessFatal(exception))
         {
+            InvalidateContentReuseAfterFailure(applyAttempt);
             var lossCount = RetireOriginForFailedApply(snapshot);
             if (lossCount > 0) _control.RecordR0RequestCorrelationLoss(lossCount);
             throw;
         }
+        finally
+        {
+            CompleteApplyAttempt(applyAttempt, ownsApplyAttempt);
+        }
     }
 
-    private void ApplyOnUiCore(MapSnapshot snapshot, CancellationToken cancellationToken)
+    private void ApplyOnUiCore(MapSnapshot snapshot, CancellationToken cancellationToken, long applyAttempt)
     {
         BeforeApplyOnUiForTesting?.Invoke(snapshot);
+        if (!IsCurrentApplyRevision(applyAttempt, snapshot.Revision)) return;
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfUnavailable();
 
@@ -629,6 +650,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         // that update on the pending-render side of the transaction so the
         // candidate that follows the handoff cannot be lost.
         _control.MarkAdapterPresentationPendingRender();
+        if (!IsCurrentApply(applyAttempt)) return;
 
         long staleOriginLoss = 0;
         var staleRevision = false;
@@ -636,6 +658,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         // retirement is opt-in and must not add another OFF-path gate.
         lock (_gate)
         {
+            if (!IsCurrentApplyLocked(applyAttempt)) return;
             staleRevision = _acceptedRevision is { } revision && snapshot.Revision < revision;
             if (staleRevision && _control.IsR0CorrelationEnabled)
                 staleOriginLoss = RetireOriginForRejectedApplyLocked(snapshot);
@@ -648,19 +671,25 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         }
 
         _control.RetireTemporaryPanPreviewForNewRequest();
+        if (!IsCurrentApply(applyAttempt)) return;
 
         var equal = false;
         MapContent? previousContent;
         bool sessionContentRetired;
+        bool forceSetContentAfterFailure;
+        bool panBufferActive;
         bool attached;
         R0RequestKey? requestKey;
         R0SubmissionCorrelation correlation;
         long originLoss;
         lock (_gate)
         {
+            if (!IsCurrentApplyLocked(applyAttempt)) return;
             equal = _acceptedRevision == snapshot.Revision;
             previousContent = _content;
             sessionContentRetired = _sessionContentRetired;
+            forceSetContentAfterFailure = _forceSetContentAfterFailedApply;
+            panBufferActive = _panBufferGeneration is not null || _hasOutstandingPanBufferSubmission;
             requestKey = TakePendingR0RequestKeyLocked(snapshot, out originLoss);
             correlation = ResolveR0SubmissionCorrelationLocked(snapshot, requestKey);
             _acceptedRevision = snapshot.Revision;
@@ -673,18 +702,33 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             _lastInputViewport = snapshot.Viewport;
             _panBufferGeneration = null;
             attached = _attached;
+            if (!snapshot.IsRunning || snapshot.Content is null)
+            {
+                _sessionContentRetired = true;
+                ClearSessionContentReuseLocked();
+            }
         }
         if (originLoss > 0) _control.RecordR0RequestCorrelationLoss(originLoss);
+        if (!IsCurrentApply(applyAttempt)) return;
 
         _control.ApplyAdapterCamera(snapshot.Camera, requestKey);
+        if (!IsCurrentApply(applyAttempt)) return;
         var viewport = PanBufferViewport.Create(snapshot);
         _session.SetViewportWithCorrelation(viewport, correlation);
+        if (!IsCurrentApply(applyAttempt)) return;
 
         if (snapshot.Content is null)
         {
-            lock (_gate) _sessionContentRetired = true;
+            lock (_gate)
+            {
+                if (!IsCurrentApplyLocked(applyAttempt)) return;
+                _sessionContentRetired = true;
+                ClearSessionContentReuseLocked();
+            }
             _session.Stop();
+            if (!IsCurrentApply(applyAttempt)) return;
             _control.CommitAdapterBlankPresentation(snapshot.Attribution);
+            if (!IsCurrentApply(applyAttempt)) return;
             return;
         }
 
@@ -700,21 +744,38 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             && acceptedSnapshot.Viewport == snapshot.Viewport
             && SourceIdsEqual(acceptedSnapshot.VisibleSourceIds, snapshot.VisibleSourceIds)
             && ReferenceEquals(acceptedSnapshot.Attribution, snapshot.Attribution);
-        if (sessionContentRetired || (!equal && !overlayOnly) || !ReferenceEquals(previousContent, snapshot.Content))
+        var setContentRequired = forceSetContentAfterFailure
+            || sessionContentRetired
+            || (!equal && !overlayOnly)
+            || !ReferenceEquals(previousContent, snapshot.Content);
+        var skipSetContent = false;
+        lock (_gate)
+        {
+            if (!IsCurrentApplyLocked(applyAttempt)) return;
+            skipSetContent = CanSkipSetContentLocked(
+                snapshot, equal, overlayOnly, sessionContentRetired,
+                forceSetContentAfterFailure, panBufferActive);
+        }
+        if (setContentRequired && !skipSetContent)
         {
             var bindings = snapshot.Content.Sources
                 .Select(static source => new MultiSourceBranchBinding(
                     new CompositeSourceIdentity(source.ResourceKey.BindingId, source.StyleSourceId),
                     source.Source))
                 .ToArray();
+            if (!IsCurrentApply(applyAttempt)) return;
             _session.SetContentWithCorrelation(
                 snapshot.Content.Style.Style,
                 snapshot.Content.RuntimeBinding,
                 bindings,
                 correlation);
+            if (!IsCurrentApply(applyAttempt)) return;
             lock (_gate)
             {
+                if (!IsCurrentApplyLocked(applyAttempt)) return;
                 _sessionContentRetired = false;
+                _sessionConfiguredContent = snapshot.Content;
+                _sessionContentReuseEligible = false;
                 _sessionGeneration = _session.Generation;
             }
         }
@@ -722,8 +783,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (snapshot.IsRunning)
         {
             _session.StartWithCorrelation(correlation);
+            if (!IsCurrentApply(applyAttempt)) return;
             lock (_gate)
             {
+                if (!IsCurrentApplyLocked(applyAttempt)) return;
                 _stopped = false;
                 _sessionGeneration = _session.Generation;
             }
@@ -734,26 +797,139 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 // but the frame and the new overlay capture are still swapped
                 // as one accepted presentation.
                 _control.CommitAdapterOverlay(snapshot);
+                if (!IsCurrentApply(applyAttempt)) return;
             }
             else if (_control.AdapterAcceptedSnapshotForTesting is null)
             {
                 if (!attached) _control.RetireAdapterOverlay();
                 else _control.CommitAdapterOverlay(snapshot);
+                if (!IsCurrentApply(applyAttempt)) return;
             }
             else if (!attached)
             {
                 // An accepted capture survives detachment, while its
                 // compositor operation is retired by SetAttached(false).
                 _control.RetireAdapterOverlay();
+                if (!IsCurrentApply(applyAttempt)) return;
             }
             _control.CommitAdapterLoadingPresentation(snapshot.Attribution);
+            if (!IsCurrentApply(applyAttempt)) return;
+            lock (_gate)
+            {
+                if (!IsCurrentApplyLocked(applyAttempt)) return;
+                if (!_sessionContentRetired
+                    && ReferenceEquals(_sessionConfiguredContent, snapshot.Content))
+                {
+                    _lastSuccessfullyAppliedSnapshot = snapshot;
+                    _sessionContentReuseEligible = true;
+                    _forceSetContentAfterFailedApply = false;
+                    _hasOutstandingPanBufferSubmission = false;
+                }
+            }
         }
         else
         {
-            lock (_gate) _sessionContentRetired = true;
+            lock (_gate)
+            {
+                if (!IsCurrentApplyLocked(applyAttempt)) return;
+                _sessionContentRetired = true;
+                ClearSessionContentReuseLocked();
+            }
             _session.Stop();
+            if (!IsCurrentApply(applyAttempt)) return;
             _control.CommitAdapterBlankPresentation(snapshot.Attribution);
         }
+    }
+
+    private (long Attempt, bool OwnsAttempt) BeginApplyAttempt(MapSnapshot snapshot)
+    {
+        lock (_gate)
+        {
+            if (_activeApplyRevision is { } activeRevision && snapshot.Revision < activeRevision)
+                return (_applyAttempt, false);
+
+            AdvanceApplyAttemptLocked();
+            _activeApplyRevision = snapshot.Revision;
+            return (_applyAttempt, true);
+        }
+    }
+
+    private void AdvanceApplyAttemptLocked()
+    {
+        _applyAttempt = checked(_applyAttempt + 1);
+        _activeApplyRevision = null;
+    }
+
+    private void CompleteApplyAttempt(long applyAttempt, bool ownsApplyAttempt)
+    {
+        if (!ownsApplyAttempt) return;
+        lock (_gate)
+        {
+            if (IsCurrentApplyLocked(applyAttempt))
+                _activeApplyRevision = null;
+        }
+    }
+
+    private bool IsCurrentApply(long applyAttempt)
+    {
+        lock (_gate) return IsCurrentApplyLocked(applyAttempt);
+    }
+
+    private bool IsCurrentApplyLocked(long applyAttempt) =>
+        applyAttempt == _applyAttempt && !_disposed && !_unavailable;
+
+    private bool IsCurrentApplyRevision(long applyAttempt, ulong revision)
+    {
+        lock (_gate)
+        {
+            return IsCurrentApplyLocked(applyAttempt)
+                && (_activeApplyRevision is not { } activeRevision || revision >= activeRevision);
+        }
+    }
+
+    private bool CanSkipSetContentLocked(
+        MapSnapshot snapshot,
+        bool equal,
+        bool overlayOnly,
+        bool sessionContentRetired,
+        bool forceSetContentAfterFailure,
+        bool panBufferActive)
+    {
+        var previous = _lastSuccessfullyAppliedSnapshot;
+        return !equal
+            && !overlayOnly
+            && !sessionContentRetired
+            && !forceSetContentAfterFailure
+            && !panBufferActive
+            && _sessionContentReuseEligible
+            && !_sessionContentRetired
+            && !_forceSetContentAfterFailedApply
+            && snapshot.IsRunning
+            && snapshot.Content is not null
+            && previous is { IsRunning: true, Content: not null }
+            && ReferenceEquals(previous.Content, snapshot.Content)
+            && ReferenceEquals(_sessionConfiguredContent, snapshot.Content)
+            && ReferenceEquals(previous.Overlays, snapshot.Overlays)
+            && (previous.Camera != snapshot.Camera || previous.Viewport != snapshot.Viewport);
+    }
+
+    private void InvalidateContentReuseAfterFailure(long applyAttempt)
+    {
+        lock (_gate)
+        {
+            if (!IsCurrentApplyLocked(applyAttempt)) return;
+            _sessionContentReuseEligible = false;
+            _forceSetContentAfterFailedApply = true;
+        }
+    }
+
+    private void ClearSessionContentReuseLocked()
+    {
+        _sessionConfiguredContent = null;
+        _lastSuccessfullyAppliedSnapshot = null;
+        _sessionContentReuseEligible = false;
+        _forceSetContentAfterFailedApply = false;
+        _hasOutstandingPanBufferSubmission = false;
     }
 
     private bool EmitInput(MapCamera? camera, MapViewport? viewport, (double ZoomDelta, ScreenPoint Anchor)? relativeZoom)

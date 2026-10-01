@@ -1,4 +1,5 @@
 using System.Text;
+using System.Collections.Concurrent;
 using System.Collections;
 using System.Reflection;
 using System.ComponentModel;
@@ -13,6 +14,7 @@ using Avalonia.Skia;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using Mosaica.Style;
@@ -118,6 +120,505 @@ public sealed class D1PresentationAdapterTests
                 Assert.True(adapter.IsStoppedForTesting);
                 Assert.False(adapter.IsInputEnabled);
                 Assert.Equal(0, setup.Sources.Sum(static source => source.DisposeCalls));
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task R0_CameraZoomAndViewportOnlyUpdatesUseOneCorrelatedSubmission()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var observed = new ConcurrentQueue<R0InternalEvent>();
+            var presentations = new ConcurrentQueue<FrameDrawOperation>();
+            var cameraRequestCount = 0;
+            var viewportRequestCount = 0;
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 80, Content = control };
+            window.Show();
+            try
+            {
+                control.EnableR0Correlation(observed.Enqueue);
+                var adapter = control.CreatePresentationAdapterForTesting();
+                adapter.CameraRequested += (_, _) => Interlocked.Increment(ref cameraRequestCount);
+                adapter.ViewportRequested += (_, _) => Interlocked.Increment(ref viewportRequestCount);
+                R0RequestKey? expectedFrameKey = null;
+                control.CustomSinkForTesting = operation =>
+                {
+                    var requestKey = operation.AcceptedFrameReferenceForTesting?
+                        .Frame.RequestCorrelationForTesting?.RequestKey;
+                    if (expectedFrameKey is { } expected && requestKey == expected)
+                        presentations.Enqueue(operation);
+                    else
+                        operation.Dispose();
+                };
+                var setup = CreateContentWithZoomVisibility();
+                await using var model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 4),
+                    new MapViewport(100, 80, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.AcceptedRevision == model.Snapshot.Revision && adapter.IsInputEnabled);
+                await Eventually(() => control.AdapterFrameIdentityForTesting?.SnapshotRevision == model.Snapshot.Revision
+                    && control.AdapterFrameIdentityForTesting?.IsComplete == true
+                    && adapter.SessionViewportForTesting == PanBufferViewport.Create(model.Snapshot));
+                Assert.Equal(new[] { "low" }, model.Snapshot.VisibleSourceIds);
+                Assert.Equal(PanBufferViewport.Create(model.Snapshot), adapter.SessionViewportForTesting);
+
+                async Task<R0RequestKey?> AssertOneSubmissionAsync(Action input, bool cameraInput)
+                {
+                    var priorSequence = control.R0RequestSequenceForTesting;
+                    var priorSubmissionRevision = adapter.SessionSubmissionRevisionForTesting;
+                    var priorCameraRequestCount = Volatile.Read(ref cameraRequestCount);
+                    var priorViewportRequestCount = Volatile.Read(ref viewportRequestCount);
+                    input();
+                    await Eventually(() =>
+                        adapter.AcceptedRevision == model.Snapshot.Revision
+                        && adapter.SessionSubmissionRevisionForTesting > priorSubmissionRevision);
+                    await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { });
+
+                    var submissions = observed.Where(value =>
+                        value.Kind == R0InternalEventKind.SessionSubmitted
+                        && value.RequestKey.Sequence > priorSequence).ToArray();
+                    Assert.True(
+                        adapter.SessionSubmissionRevisionForTesting == priorSubmissionRevision + 1,
+                        $"submission delta={adapter.SessionSubmissionRevisionForTesting - priorSubmissionRevision}; "
+                        + $"camera requests={Volatile.Read(ref cameraRequestCount) - priorCameraRequestCount}; "
+                        + $"viewport requests={Volatile.Read(ref viewportRequestCount) - priorViewportRequestCount}; "
+                        + $"correlated submissions={submissions.Length}; "
+                        + $"snapshot revision={model.Snapshot.Revision}; accepted={adapter.AcceptedRevision}");
+                    Assert.Equal(PanBufferViewport.Create(model.Snapshot), adapter.SessionViewportForTesting);
+                    if (cameraInput)
+                    {
+                        Assert.Equal(priorCameraRequestCount + 1, Volatile.Read(ref cameraRequestCount));
+                        Assert.Equal(priorViewportRequestCount, Volatile.Read(ref viewportRequestCount));
+                        var submission = Assert.Single(submissions);
+                        Assert.Equal(priorSequence + 1, submission.RequestKey.Sequence);
+                        Assert.Equal(model.Snapshot.Camera, submission.RequestKey.Camera);
+                        Assert.Equal(model.Snapshot.Viewport, submission.RequestKey.Viewport);
+                        return submission.RequestKey;
+                    }
+
+                    Assert.Equal(priorCameraRequestCount, Volatile.Read(ref cameraRequestCount));
+                    Assert.Equal(priorViewportRequestCount + 1, Volatile.Read(ref viewportRequestCount));
+                    Assert.Empty(submissions);
+                    return null;
+                }
+
+                _ = await AssertOneSubmissionAsync(() => Assert.True(
+                    adapter.RequestCamera(new MapCamera(new LngLat(0.2, 0.1), model.Snapshot.Camera.Zoom))), cameraInput: true);
+                var beforeZoom = model.Snapshot;
+                var zoomRequest = (await AssertOneSubmissionAsync(() => Assert.True(
+                    adapter.RequestCamera(new MapCamera(model.Snapshot.Camera.Center, 6))), cameraInput: true))!.Value;
+                var afterZoom = model.Snapshot;
+                Assert.Equal(new[] { "low" }, beforeZoom.VisibleSourceIds);
+                Assert.Equal(new[] { "high" }, afterZoom.VisibleSourceIds);
+                Assert.NotSame(beforeZoom.Attribution, afterZoom.Attribution);
+                Assert.Equal(afterZoom.Camera, zoomRequest.Camera);
+                await Eventually(() => ReferenceEquals(afterZoom, control.AdapterAcceptedSnapshotForTesting)
+                    && ReferenceEquals(afterZoom.Attribution, control.CurrentAttribution)
+                    && control.AdapterFrameIdentityForTesting?.SnapshotRevision == afterZoom.Revision);
+                Assert.Equal("high-credit", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
+
+                expectedFrameKey = zoomRequest;
+                control.InvalidateVisual();
+                await Eventually(() => !presentations.IsEmpty);
+                control.CustomSinkForTesting = null;
+                Assert.True(presentations.TryDequeue(out var presentation));
+                try
+                {
+                    var frame = presentation!.AcceptedFrameReferenceForTesting!.Frame;
+                    Assert.NotEmpty(frame.Items);
+                    Assert.All(frame.Items, item => Assert.Equal("high", item.Key.Source.SourceId));
+                    Assert.Equal(adapter.SessionGenerationForTesting, frame.Generation);
+                    Assert.Equal(adapter.SessionSubmissionRevisionForTesting, frame.SubmissionRevision);
+                    Assert.Equal(WebMercator.Project(afterZoom.Camera.Center), frame.Viewport.Camera.CenterWorld);
+                    Assert.Equal(afterZoom.Camera.Zoom, frame.Viewport.Camera.Zoom);
+                    Assert.Equal(zoomRequest, frame.RequestCorrelationForTesting!.Value.RequestKey);
+                    Assert.Equal(adapter.SessionViewportForTesting, frame.Viewport);
+                }
+                finally
+                {
+                    presentation!.Dispose();
+                }
+
+                _ = await AssertOneSubmissionAsync(
+                    () =>
+                    {
+                        window.Width = 120;
+                        window.Height = 90;
+                    }, cameraInput: false);
+                Assert.Equal(new MapViewport(120, 90, 1), model.Snapshot.Viewport);
+            }
+            finally
+            {
+                control.CustomSinkForTesting = null;
+                while (presentations.TryDequeue(out var pendingPresentation))
+                    pendingPresentation.Dispose();
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task R0_FailedViewportAndContentApplyRequireSetContentOnSameRevisionRetry()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 80, Content = control };
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreateContent("a");
+                await using var model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 80, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && adapter.AcceptedRevision == model.Snapshot.Revision);
+
+                var current = model.Snapshot;
+                var replacement = CreateContent("replacement");
+                var snapshots = await CreateSnapshotSequenceAsync(
+                    current.Content!,
+                    current.Camera,
+                    current.Viewport,
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.1, 0), current.Camera.Zoom)),
+                    snapshotModel => snapshotModel.SetContent(replacement.Content));
+                var moved = snapshots[1];
+                var replaced = snapshots[2];
+                var beforeViewportFailure = adapter.SessionSubmissionRevisionForTesting;
+                var viewportFailure = new InvalidOperationException("injected viewport submission failure");
+                adapter.SessionForTesting.SubmissionFailureForTesting = () => viewportFailure;
+                var actualViewportFailure = await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => adapter.ApplyAsync(moved, CancellationToken.None).AsTask());
+                Assert.Same(viewportFailure, actualViewportFailure);
+                Assert.Equal(beforeViewportFailure, adapter.SessionSubmissionRevisionForTesting);
+                adapter.SessionForTesting.SubmissionFailureForTesting = null;
+
+                await adapter.ApplyAsync(moved, CancellationToken.None);
+                Assert.Equal(beforeViewportFailure + 2, adapter.SessionSubmissionRevisionForTesting);
+                Assert.Equal(moved.Revision, adapter.AcceptedRevision);
+                Assert.Same(moved.Content!.RuntimeBinding, adapter.SessionForTesting.RuntimeBindingForTesting);
+
+                var beforeContentFailure = adapter.SessionSubmissionRevisionForTesting;
+                var contentFailure = new InvalidOperationException("injected content submission failure");
+                adapter.SessionForTesting.SubmissionFailureForTesting = () => contentFailure;
+                var actualContentFailure = await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => adapter.ApplyAsync(replaced, CancellationToken.None).AsTask());
+                Assert.Same(contentFailure, actualContentFailure);
+                Assert.Equal(beforeContentFailure, adapter.SessionSubmissionRevisionForTesting);
+                adapter.SessionForTesting.SubmissionFailureForTesting = null;
+
+                await adapter.ApplyAsync(replaced, CancellationToken.None);
+                Assert.Equal(beforeContentFailure + 1, adapter.SessionSubmissionRevisionForTesting);
+                Assert.Equal(replaced.Revision, adapter.AcceptedRevision);
+                Assert.Same(replacement.Content.RuntimeBinding, adapter.SessionForTesting.RuntimeBindingForTesting);
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task R0_FailedViewportApplyAllowsNewerCameraCorrectionWithoutSameRevisionRetry()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 80, Content = control };
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreateContent("failure-newer-correction");
+                await using var model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 80, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && adapter.AcceptedRevision == model.Snapshot.Revision);
+
+                var current = model.Snapshot;
+                var snapshots = await CreateSnapshotSequenceAsync(
+                    current.Content!,
+                    current.Camera,
+                    current.Viewport,
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.1, 0), current.Camera.Zoom)),
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.2, 0), current.Camera.Zoom)),
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.3, 0), current.Camera.Zoom)));
+                var failed = snapshots[1];
+                var correction = snapshots[2];
+                var subsequent = snapshots[3];
+                var initialSubmissionRevision = adapter.SessionSubmissionRevisionForTesting;
+                var submissionFailure = new InvalidOperationException("injected viewport failure before newer correction");
+                adapter.SessionForTesting.SubmissionFailureForTesting = () => submissionFailure;
+                var actualFailure = await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => adapter.ApplyAsync(failed, CancellationToken.None).AsTask());
+                Assert.Same(submissionFailure, actualFailure);
+                Assert.Equal(initialSubmissionRevision, adapter.SessionSubmissionRevisionForTesting);
+
+                adapter.SessionForTesting.SubmissionFailureForTesting = null;
+                await adapter.ApplyAsync(correction, CancellationToken.None);
+                Assert.Equal(correction.Revision, adapter.AcceptedRevision);
+                Assert.Equal(initialSubmissionRevision + 2, adapter.SessionSubmissionRevisionForTesting);
+                Assert.Same(setup.Content.RuntimeBinding, adapter.SessionForTesting.RuntimeBindingForTesting);
+
+                var beforeSubsequentApply = adapter.SessionSubmissionRevisionForTesting;
+                await adapter.ApplyAsync(subsequent, CancellationToken.None);
+                Assert.Equal(subsequent.Revision, adapter.AcceptedRevision);
+                Assert.Equal(beforeSubsequentApply + 1, adapter.SessionSubmissionRevisionForTesting);
+                Assert.Same(setup.Content.RuntimeBinding, adapter.SessionForTesting.RuntimeBindingForTesting);
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task R0_ReentrantNewerContentAfterDesiredCameraUpdateCannotRestoreStaleSessionEvidence()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 80, Content = control };
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var initialContent = CreateContent("post-desired-initial");
+                await using var model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 80, 1));
+                model.SetContent(initialContent.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && adapter.AcceptedRevision == model.Snapshot.Revision);
+
+                var current = model.Snapshot;
+                var newerContent = CreateContent("post-desired-newer");
+                var snapshots = await CreateSnapshotSequenceAsync(
+                    current.Content!,
+                    current.Camera,
+                    current.Viewport,
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.1, 0), current.Camera.Zoom)),
+                    snapshotModel => snapshotModel.SetContent(newerContent.Content),
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.2, 0), current.Camera.Zoom)));
+                var older = snapshots[1];
+                var newer = snapshots[2];
+                var nextCamera = snapshots[3];
+                var reentered = 0;
+                control.PropertyChanged += (_, args) =>
+                {
+                    if (args.Property == MapControl.CenterProperty
+                        && adapter.SnapshotForTesting?.Revision == older.Revision
+                        && Interlocked.Exchange(ref reentered, 1) == 0)
+                    {
+                        adapter.ApplyAsync(newer, CancellationToken.None)
+                            .AsTask().GetAwaiter().GetResult();
+                    }
+                };
+
+                await adapter.ApplyAsync(older, CancellationToken.None);
+
+                Assert.Equal(1, reentered);
+                Assert.Equal(newer.Revision, adapter.AcceptedRevision);
+                Assert.Same(newer, adapter.SnapshotForTesting);
+                Assert.Same(newerContent.Content.RuntimeBinding, adapter.SessionForTesting.RuntimeBindingForTesting);
+                Assert.Equal(newer.Camera.Center, control.Center);
+                Assert.Equal(newer.Camera.Zoom, control.Zoom);
+
+                var beforeNextApply = adapter.SessionSubmissionRevisionForTesting;
+                await adapter.ApplyAsync(nextCamera, CancellationToken.None);
+                Assert.Equal(nextCamera.Revision, adapter.AcceptedRevision);
+                Assert.Equal(beforeNextApply + 1, adapter.SessionSubmissionRevisionForTesting);
+                Assert.Same(newerContent.Content.RuntimeBinding, adapter.SessionForTesting.RuntimeBindingForTesting);
+                Assert.Equal(nextCamera.Camera.Center, control.Center);
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task R0_ReentrantNewerContentApplyWinsOverOlderApply()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 80, Content = control };
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var initial = CreateContent("initial");
+                await using var model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 80, 1));
+                model.SetContent(initial.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && adapter.AcceptedRevision == model.Snapshot.Revision);
+
+                var basis = model.Snapshot;
+                var newerContent = CreateContent("newer");
+                var snapshots = await CreateSnapshotSequenceAsync(
+                    basis.Content!,
+                    basis.Camera,
+                    basis.Viewport,
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.1, 0), basis.Camera.Zoom)),
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.2, 0), basis.Camera.Zoom)),
+                    snapshotModel => snapshotModel.SetContent(newerContent.Content));
+                var older = snapshots[1];
+                var newer = snapshots[3];
+                var reentered = 0;
+                adapter.BeforeApplyOnUiForTesting = requested =>
+                {
+                    if (requested.Revision == older.Revision && Interlocked.Exchange(ref reentered, 1) == 0)
+                        adapter.ApplyAsync(newer, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+                };
+
+                await adapter.ApplyAsync(older, CancellationToken.None);
+
+                Assert.Equal(1, reentered);
+                Assert.Equal(newer.Revision, adapter.AcceptedRevision);
+                Assert.Same(newer, adapter.SnapshotForTesting);
+                Assert.Same(newerContent.Content.RuntimeBinding, adapter.SessionForTesting.RuntimeBindingForTesting);
+                Assert.Equal(newer.Camera.Center, control.Center);
+                Assert.Equal(newer.Camera.Zoom, control.Zoom);
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task R0_ReentrantStaleApplyCannotSupersedeNewerApply()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 80, Content = control };
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var initial = CreateContent("initial");
+                await using var model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 80, 1));
+                model.SetContent(initial.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && adapter.AcceptedRevision == model.Snapshot.Revision);
+
+                var basis = model.Snapshot;
+                var newerContent = CreateContent("newer");
+                var snapshots = await CreateSnapshotSequenceAsync(
+                    basis.Content!,
+                    basis.Camera,
+                    basis.Viewport,
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.1, 0), basis.Camera.Zoom)),
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.2, 0), basis.Camera.Zoom)),
+                    snapshotModel => snapshotModel.SetContent(newerContent.Content));
+                var stale = snapshots[1];
+                var newer = snapshots[3];
+                var reentered = 0;
+                adapter.BeforeApplyOnUiForTesting = requested =>
+                {
+                    if (requested.Revision == newer.Revision && Interlocked.Exchange(ref reentered, 1) == 0)
+                        adapter.ApplyAsync(stale, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+                };
+
+                await adapter.ApplyAsync(newer, CancellationToken.None);
+
+                Assert.Equal(1, reentered);
+                Assert.Equal(newer.Revision, adapter.AcceptedRevision);
+                Assert.Same(newer, adapter.SnapshotForTesting);
+                Assert.Same(newerContent.Content.RuntimeBinding, adapter.SessionForTesting.RuntimeBindingForTesting);
+            }
+            finally
+            {
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task R0_ReentrantStopInvalidatesInFlightOlderApply()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 100, Height = 80, Content = control };
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = CreateContent("s");
+                await using var model = new MapModel(
+                    adapter,
+                    new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 80, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && adapter.AcceptedRevision == model.Snapshot.Revision);
+
+                var basis = model.Snapshot;
+                var snapshots = await CreateSnapshotSequenceAsync(
+                    basis.Content!,
+                    basis.Camera,
+                    basis.Viewport,
+                    snapshotModel => snapshotModel.SetCamera(
+                        new MapCamera(new LngLat(0.1, 0), basis.Camera.Zoom)));
+                var older = snapshots[1];
+                var stopped = 0;
+                adapter.BeforeApplyOnUiForTesting = requested =>
+                {
+                    if (requested.Revision == older.Revision && Interlocked.Exchange(ref stopped, 1) == 0)
+                        adapter.StopAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+                };
+
+                await adapter.ApplyAsync(older, CancellationToken.None);
+
+                Assert.Equal(1, stopped);
+                Assert.True(adapter.IsStoppedForTesting);
+                Assert.False(adapter.IsSessionRunningForTesting);
+                Assert.Equal(basis.Revision, adapter.AcceptedRevision);
             }
             finally
             {
@@ -5305,6 +5806,59 @@ public sealed class D1PresentationAdapterTests
             Array.Empty<MapAssetBinding>(),
             AttributionPolicy.RequireResolved);
         return new Setup(content, sources);
+    }
+
+    private static Setup CreateContentWithZoomVisibility()
+    {
+        var context = StyleDocumentContext.Load(
+            Encoding.UTF8.GetBytes("""
+                {"version":8,"sources":{"low":{"type":"vector","tiles":["x"]},"high":{"type":"vector","tiles":["x"]}},"layers":[{"id":"low-layer","type":"line","source":"low","source-layer":"roads","minzoom":0,"maxzoom":5,"paint":{"line-color":"#ff0000","line-width":12}},{"id":"high-layer","type":"line","source":"high","source-layer":"roads","minzoom":5,"paint":{"line-color":"#0000ff","line-width":12}}]}
+                """),
+            new StyleBaseLocation("base"));
+        var runtime = new StyleRuntimeBinding(context, new Resolver());
+        var sources = new[] { new Source("low", PixelLineTile()), new Source("high", PixelLineTile()) };
+        var bindings = sources.Select(source =>
+        {
+            var credit = source.Descriptor.Id == "low" ? "low-credit" : "high-credit";
+            var attribution = new AttributionDeclarationInput(
+                AttributionInputKind.Caller,
+                0,
+                AttributionDeclaration.Declared([
+                    new AttributionEntry(source.Descriptor.Id, credit, Array.Empty<AttributionLink>())]));
+            return MapSourceBinding.CreateCaller(
+                source,
+                context.Style,
+                source.Descriptor.Id,
+                "zoom-content-" + source.Descriptor.Id,
+                AttributionResourceOriginKind.Caller,
+                [attribution]);
+        }).ToArray();
+        var content = new MapContent(
+            bindings,
+            MapStyleBinding.Create(context.Style, Inputs()),
+            runtime,
+            Array.Empty<MapAssetBinding>(),
+            AttributionPolicy.RequireResolved);
+        return new Setup(content, sources);
+    }
+
+    private static async Task<MapSnapshot[]> CreateSnapshotSequenceAsync(
+        MapContent initialContent,
+        MapCamera initialCamera,
+        MapViewport initialViewport,
+        params Action<MapModel>[] mutations)
+    {
+        await using var model = new MapModel(new SnapshotAdapter(), initialCamera, initialViewport);
+        model.SetContent(initialContent);
+        await model.StartAsync();
+
+        var snapshots = new List<MapSnapshot>(mutations.Length + 1) { model.Snapshot };
+        foreach (var mutation in mutations)
+        {
+            mutation(model);
+            snapshots.Add(model.Snapshot);
+        }
+        return snapshots.ToArray();
     }
 
     private static IReadOnlyList<AttributionDeclarationInput> Inputs() =>

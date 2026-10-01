@@ -1204,7 +1204,9 @@ public sealed class R0InternalCorrelationTests
                 model.SetContent(CreateMinimalContent());
                 await model.StartAsync();
                 await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
-                    && adapter.IsInputEnabled);
+                    && adapter.IsInputEnabled
+                    && control.AdapterAcceptedSnapshotForTesting?.Revision == model.Snapshot.Revision
+                    && control.AdapterFrameIdentityForTesting?.IsComplete == true);
 
                 control.EnableR0Correlation(observed.Enqueue);
                 collector = Assert.IsType<R0CorrelationCollector>(control.R0CorrelationCollectorForTesting);
@@ -1216,13 +1218,18 @@ public sealed class R0InternalCorrelationTests
                 Assert.Equal(1UL, adapter.InputSequenceForTesting);
                 Assert.Equal(0, control.R0RequestSequenceForTesting);
 
+                var sessionRevisionBeforeInput = adapter.SessionSubmissionRevisionForTesting;
+                var sessionGenerationBeforeInput = adapter.CurrentSessionGenerationForTesting;
                 var targetCamera = new MapCamera(new LngLat(30, 40), 5);
                 Assert.True(adapter.RequestCamera(targetCamera));
 
                 await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
                     && control.Center == targetCamera.Center
                     && control.Zoom == targetCamera.Zoom
-                    && observed.Count(value => value.Kind == R0InternalEventKind.SessionSubmitted) == 2);
+                    && observed.Any(value => value.Kind == R0InternalEventKind.CameraCommitted
+                        && value.RequestKey.Sequence == 1)
+                    && observed.Any(value => value.Kind == R0InternalEventKind.SessionSubmitted
+                        && value.RequestKey.Sequence == 1));
 
                 await EventuallyAsync(() =>
                 {
@@ -1231,22 +1238,25 @@ public sealed class R0InternalCorrelationTests
                     return observed.Any(value => value.Kind == R0InternalEventKind.FrameAcquired);
                 });
 
-                var key = Assert.Single(observed, value => value.Kind == R0InternalEventKind.CameraCommitted).RequestKey;
+                var key = Assert.Single(observed, value =>
+                    value.Kind == R0InternalEventKind.CameraCommitted).RequestKey;
                 Assert.Equal(1, key.Sequence);
                 Assert.Equal(targetCamera, key.Camera);
                 Assert.Equal(viewport, key.Viewport);
-                var submissions = observed
-                    .Where(value => value.Kind == R0InternalEventKind.SessionSubmitted)
-                    .ToArray();
-                Assert.Equal(2, submissions.Length);
-                Assert.All(submissions, value => Assert.Equal(key, value.RequestKey));
-                Assert.Equal(new long[] { 2, 3 }, submissions.Select(value => value.SubmissionRevision!.Value).ToArray());
-                Assert.Equal(2, submissions.Select(value => value.Generation).Distinct().Count());
+                var submission = Assert.Single(observed, value =>
+                    value.Kind == R0InternalEventKind.SessionSubmitted);
+                Assert.Equal(key, submission.RequestKey);
+                Assert.Equal(sessionRevisionBeforeInput + 1, submission.SubmissionRevision);
+                Assert.Equal(adapter.SessionSubmissionRevisionForTesting, submission.SubmissionRevision);
+                Assert.Equal(sessionGenerationBeforeInput + 1, submission.Generation);
+                Assert.Equal(adapter.CurrentSessionGenerationForTesting, submission.Generation);
+                Assert.Equal(PanBufferViewport.Create(model.Snapshot), adapter.SessionViewportForTesting);
                 var frameAcquired = Assert.Single(observed,
                     value => value.Kind == R0InternalEventKind.FrameAcquired);
                 Assert.Equal(key, frameAcquired.RequestKey);
-                Assert.Contains(submissions, value => value.Generation == frameAcquired.Generation
-                    && value.SubmissionRevision == frameAcquired.SubmissionRevision);
+                Assert.Equal(submission.Generation, frameAcquired.Generation);
+                Assert.Equal(submission.SubmissionRevision, frameAcquired.SubmissionRevision);
+                Assert.NotNull(frameAcquired.HostingFrame);
                 Assert.Equal(0, collector.Ledger.RequestCorrelationLossCount);
                 Assert.True(collector.Ledger.IsValid);
             }

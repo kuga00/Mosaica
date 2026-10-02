@@ -10,6 +10,23 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class SampleRawCaptureBridgeTests
 {
     [Fact]
+    public void R0_C1_BridgePreservesEveryTerminalTimingScalar()
+    {
+        var key = new R0RequestKey(42, new MapCamera(new LngLat(1, 2), 3), new MapViewport(40, 30, 1));
+        var frame = new HostingFrameId(3, 5, 8, "camera", "viewport");
+        var timing = new R0RenderTiming(1, 2, null, 3, 9, 4, 5, false, false, true);
+        var value = new R0InternalEvent(R0InternalEventKind.DrawFault, 100, key, 3, 5, 8, frame, timing);
+        var result = SampleRawEvent.From(value);
+        Assert.Equal(new SampleRenderTiming(1, 2, null, 3, 9, 4, 5, false, false, true), result.RenderTiming);
+        Assert.Equal(frame.CameraDigest, result.FrameCameraDigest);
+        Assert.Equal(42, result.RequestSequence);
+        Assert.Throws<ArgumentException>(() => new R0InternalEvent(
+            R0InternalEventKind.SkiaDrawStarted, 100, key, 3, 5, 8, frame, timing));
+        Assert.Throws<ArgumentException>(() => new R0InternalEvent(
+            R0InternalEventKind.SkiaDrawCompleted, 100, key, 3, 5, 8, frame, timing));
+    }
+
+    [Fact]
     public Task SampleBridgeIsOptInAndProducesOnlyScalarEvents() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {

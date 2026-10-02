@@ -153,12 +153,23 @@ internal sealed class MultiSourceMapFrame : IDisposable
             presentationScope = _presentationScope;
         }
         RecordDrawEvent(R0InternalEventKind.SkiaDrawStarted);
+        var clock = new R0RenderClock(RequestCorrelationForTesting?.EventQueue);
+        var placementCount = RequestCorrelationForTesting is not null ? _labelPlan.Placements.Count : 0;
+        var totalStart = clock.Read();
+        long? beginTicks = null, geometryTicks = null, labelsTicks = null, terminalTicks = null;
+        bool? noOp = null;
+        var beginStart = clock.Read();
+        long? geometryStart = null, labelsStart = null;
         try
         {
             RenderStageObserverForTesting?.Invoke("BeginFrame");
             frame = _renderer.BeginFrame(surface, Viewport);
+            beginTicks = clock.Elapsed(beginStart);
+            beginStart = null;
+            noOp = frame.IsNoOp;
             if (!frame.IsNoOp)
             {
+                geometryStart = clock.Read();
                 foreach (var item in _items)
                 {
                     RenderStageObserverForTesting?.Invoke("DrawTileLayerSlice");
@@ -168,7 +179,10 @@ internal sealed class MultiSourceMapFrame : IDisposable
                         item.Placement,
                         item.DocumentLayerIndex);
                 }
+                geometryTicks = clock.Elapsed(geometryStart);
+                geometryStart = null;
 
+                labelsStart = clock.Read();
                 labelsStarted = true;
                 RenderStageObserverForTesting?.Invoke("DrawLabels");
                 if (_presentationLease is { } presentationLease)
@@ -181,6 +195,8 @@ internal sealed class MultiSourceMapFrame : IDisposable
                         detail: "composite label plan handed to Skia");
                 }
                 _renderer.DrawLabels(frame, _labelPlan, _diagnostics, _presentationLease);
+                labelsTicks = clock.Elapsed(labelsStart);
+                labelsStart = null;
                 terminal = _labelPlan.Placements.Count == 0
                     ? LabelPresentationTerminalReason.NoLabelPlacements
                     : LabelPresentationTerminalReason.RenderCompleted;
@@ -199,6 +215,11 @@ internal sealed class MultiSourceMapFrame : IDisposable
         }
         finally
         {
+            // Capture even partially executed stages, before entering the existing terminal sequence.
+            if (beginStart is not null) beginTicks = clock.Elapsed(beginStart);
+            if (geometryStart is not null) geometryTicks = clock.Elapsed(geometryStart);
+            if (labelsStart is not null) labelsTicks = clock.Elapsed(labelsStart);
+            var terminalStart = clock.Read();
             if (frame is not null)
             {
                 try { frame.Dispose(); }
@@ -239,15 +260,21 @@ internal sealed class MultiSourceMapFrame : IDisposable
             {
                 primary ??= RunCleanupAndPublish();
             }
+            terminalTicks = clock.Elapsed(terminalStart);
         }
 
+        var totalTicks = clock.Elapsed(totalStart);
+        R0RenderTiming? timing = totalTicks is { } total
+            ? new R0RenderTiming(beginTicks, geometryTicks, labelsTicks, terminalTicks,
+                total, _items.Length, placementCount, IsComplete, noOp, primary is not null)
+            : null;
         RecordDrawEvent(primary is null
             ? R0InternalEventKind.SkiaDrawCompleted
-            : R0InternalEventKind.DrawFault);
+            : R0InternalEventKind.DrawFault, timing);
         primary?.Throw();
     }
 
-    private void RecordDrawEvent(R0InternalEventKind kind)
+    private void RecordDrawEvent(R0InternalEventKind kind, R0RenderTiming? timing = null)
     {
         if (RequestCorrelationForTesting is not { } correlation)
             return;
@@ -259,7 +286,8 @@ internal sealed class MultiSourceMapFrame : IDisposable
             correlation.Generation,
             correlation.SubmissionRevision,
             HostingFrame.PresentationRevision,
-            HostingFrame);
+            HostingFrame,
+            timing);
     }
 
     public void Dispose()

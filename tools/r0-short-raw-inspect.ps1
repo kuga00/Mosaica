@@ -361,7 +361,9 @@ function Invoke-Inspector {
     $header = $records[0]
     Assert-ExactFieldSet -Object $header -ExpectedNames $headerFields
     if ((Read-String -Object $header -Name 'type') -cne 'header') { Stop-InvalidRun 'record-order-invalid' }
-    if ((Read-Int64 -Object $header -Name 'version') -ne 1) { Stop-InvalidRun 'version-unsupported' }
+    $version = Read-Int64 -Object $header -Name 'version'
+    if ($version -notin @(1, 2)) { Stop-InvalidRun 'version-unsupported' }
+    if ($version -eq 2) { $eventFields += 'renderTiming' }
     [void](Read-String -Object $header -Name 'runId')
     $frequency = Read-Int64 -Object $header -Name 'stopwatchFrequency'
     $runStartTick = Read-Int64 -Object $header -Name 'runStartTick'
@@ -373,7 +375,7 @@ function Invoke-Inspector {
     $footer = $records[$records.Count - 1]
     Assert-ExactFieldSet -Object $footer -ExpectedNames $footerFields
     if ((Read-String -Object $footer -Name 'type') -cne 'footer') { Stop-InvalidRun 'record-order-invalid' }
-    if ((Read-Int64 -Object $footer -Name 'version') -ne 1) { Stop-InvalidRun 'version-unsupported' }
+    if ((Read-Int64 -Object $footer -Name 'version') -ne $version) { Stop-InvalidRun 'version-unsupported' }
     $stopTick = Read-Int64 -Object $footer -Name 'stopTick'
     $readerCompletionObservedTick = Read-Int64 -Object $footer -Name 'readerCompletionObservedTick'
     $droppedCount = Read-Int64 -Object $footer -Name 'droppedEventCount'
@@ -418,7 +420,7 @@ function Invoke-Inspector {
         $record = $records[$index]
         Assert-ExactFieldSet -Object $record -ExpectedNames $eventFields
         if ((Read-String -Object $record -Name 'type') -cne 'event') { Stop-InvalidRun 'record-order-invalid' }
-        if ((Read-Int64 -Object $record -Name 'version') -ne 1) { Stop-InvalidRun 'version-unsupported' }
+        if ((Read-Int64 -Object $record -Name 'version') -ne $version) { Stop-InvalidRun 'version-unsupported' }
         $kind = Read-String -Object $record -Name 'kind'
         if ($allowedKinds -cnotcontains $kind) { Stop-InvalidRun 'event-kind-unsupported' }
         $tick = Read-Int64 -Object $record -Name 'tick'
@@ -434,6 +436,54 @@ function Invoke-Inspector {
         $presentationRevision = Read-Int64 -Object $record -Name 'presentationRevision' -AllowNull
         $frameCameraDigest = Read-String -Object $record -Name 'frameCameraDigest' -AllowNull
         $frameViewportDigest = Read-String -Object $record -Name 'frameViewportDigest' -AllowNull
+        $timing = $null
+        if ($version -eq 2) {
+            $timing = Get-ExactField -Object $record -Name 'renderTiming'
+            $isTerminal = $kind -cin @('SkiaDrawCompleted', 'DrawFault')
+            # Legacy single-source MapFrame is not instrumented by C1. Keep its events readable,
+            # but report missing stage coverage instead of treating them as zero-duration samples.
+            if (-not $isTerminal -and $null -ne $timing) { Stop-InvalidRun 'render-timing-event-shape' }
+            if ($null -ne $timing) {
+                Assert-ExactFieldSet -Object $timing -ExpectedNames @(
+                    'beginFrameTicks', 'geometryTicks', 'labelsTicks', 'terminalTicks', 'totalTicks',
+                    'geometrySliceCount', 'labelPlacementCount', 'isComplete', 'noOp', 'fault')
+                $total = Read-Int64 -Object $timing -Name 'totalTicks'
+                $sum = [decimal]0
+                foreach ($field in @('beginFrameTicks', 'geometryTicks', 'labelsTicks', 'terminalTicks')) {
+                    $duration = Read-Int64 -Object $timing -Name $field -AllowNull
+                    if ($null -ne $duration) {
+                        if ($duration -lt 0) { Stop-InvalidRun 'render-timing-negative' }
+                        $sum += [decimal]$duration
+                    }
+                }
+                if ($total -lt 0 -or $sum -gt [decimal]$total) { Stop-InvalidRun 'render-timing-total' }
+                foreach ($field in @('geometrySliceCount', 'labelPlacementCount')) {
+                    $count = Read-Int64 -Object $timing -Name $field
+                    if ($count -lt 0 -or $count -gt [int]::MaxValue) { Stop-InvalidRun 'render-timing-count' }
+                }
+                [void](Read-Boolean -Object $timing -Name 'isComplete')
+                $fault = Read-Boolean -Object $timing -Name 'fault'
+                $noOp = Get-ExactField -Object $timing -Name 'noOp'
+                if ($null -ne $noOp -and $noOp -isnot [bool]) { Stop-InvalidRun 'render-timing-noop' }
+                if ($fault -ne ($kind -ceq 'DrawFault')) { Stop-InvalidRun 'render-timing-fault' }
+                if ($null -eq $timing.beginFrameTicks -or $null -eq $timing.terminalTicks) {
+                    Stop-InvalidRun 'render-timing-reached-shape'
+                }
+                if ($noOp -eq $true -and ($null -ne $timing.geometryTicks -or $null -ne $timing.labelsTicks)) {
+                    Stop-InvalidRun 'render-timing-noop'
+                }
+                if (-not $fault -and ($null -eq $noOp -or
+                    ($noOp -eq $false -and ($null -eq $timing.geometryTicks -or $null -eq $timing.labelsTicks)))) {
+                    Stop-InvalidRun 'render-timing-success-shape'
+                }
+                if ($null -eq $noOp -and ($null -ne $timing.geometryTicks -or $null -ne $timing.labelsTicks)) {
+                    Stop-InvalidRun 'render-timing-reached-shape'
+                }
+                if ($null -eq $timing.geometryTicks -and $null -ne $timing.labelsTicks) {
+                    Stop-InvalidRun 'render-timing-reached-shape'
+                }
+            }
+        }
 
         if ($tick -lt $collectionStartTick -or $tick -gt $readerCompletionObservedTick) {
             Stop-InvalidRun 'event-outside-run-window'
@@ -502,6 +552,7 @@ function Invoke-Inspector {
             ScalarSignature = $scalarSignature
             SubmissionKey = $submissionKey
             DrawKey = $drawKey
+            Timing = $timing
         })
     }
 
@@ -570,6 +621,46 @@ function Invoke-Inspector {
     $summary.Add((Format-IntervalSummary -Name 'C->S' -Summary $cameraSubmission))
     $summary.Add((Format-IntervalSummary -Name 'S->F' -Summary $submissionFrame))
     $summary.Add((Format-IntervalSummary -Name 'draw' -Summary $draw))
+    if ($version -eq 2) {
+        $terminalEvents = @($events | Where-Object { $null -ne $_.Timing })
+        $missingTiming = @($events | Where-Object {
+            $_.Kind -cin @('SkiaDrawCompleted', 'DrawFault') -and $null -eq $_.Timing
+        }).Count
+        $summary.Add(('render_coverage measured={0} missing={1}' -f $terminalEvents.Count, $missingTiming))
+        foreach ($event in $terminalEvents) {
+            $summary.Add(('render request={0} frame={1} complete={2} noop={3} fault={4} placements={5} slices={6}' -f
+                $event.RequestSequence, $event.DrawKey, $event.Timing.isComplete, $event.Timing.noOp,
+                $event.Timing.fault, $event.Timing.labelPlacementCount, $event.Timing.geometrySliceCount))
+        }
+        # Do not mix faults, incomplete frames or NoOp draws with successful complete draws.
+        foreach ($group in @($terminalEvents | Group-Object {
+            '{0}/{1}/{2}' -f $_.Timing.isComplete, $_.Timing.noOp, $_.Timing.fault
+        })) {
+            foreach ($field in @('geometryTicks', 'labelsTicks', 'terminalTicks', 'totalTicks', 'unclassifiedTicks')) {
+                $values = @($group.Group | ForEach-Object {
+                    if ($field -eq 'unclassifiedTicks') {
+                        $known = [decimal]0
+                        foreach ($stage in @('beginFrameTicks', 'geometryTicks', 'labelsTicks', 'terminalTicks')) {
+                            if ($null -ne $_.Timing.$stage) { $known += [decimal]$_.Timing.$stage }
+                        }
+                        ([double]([decimal]$_.Timing.totalTicks - $known) * 1000.0) / $frequency
+                    } elseif ($null -ne $_.Timing.$field) {
+                        ([double]$_.Timing.$field * 1000.0) / $frequency
+                    }
+                } | Sort-Object)
+                $median = 'not-computable'; $maximum = 'not-computable'
+                if ($values.Count -gt 0) {
+                    $middle = [int][math]::Floor($values.Count / 2.0)
+                    $m = [double]$values[$middle]
+                    if ($values.Count % 2 -eq 0) { $m = ($m + [double]$values[$middle - 1]) / 2.0 }
+                    $median = Format-Number $m
+                    $maximum = Format-Number ([double]$values[-1])
+                }
+                $summary.Add(('render_stage class={0} stage={1} n={2} median_ms={3} max_ms={4}' -f
+                    $group.Name, $field, $values.Count, $median, $maximum))
+            }
+        }
+    }
     return [string]::Join("`n", $summary.ToArray())
 }
 

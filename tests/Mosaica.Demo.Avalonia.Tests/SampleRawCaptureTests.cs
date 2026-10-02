@@ -66,14 +66,15 @@ public sealed class SampleRawCaptureTests
             result.FileBytes);
 
         using var header = JsonDocument.Parse(lines[0]);
-        Assert.Equal(1, header.RootElement.GetProperty("version").GetInt32());
+        Assert.Equal(2, header.RootElement.GetProperty("version").GetInt32());
         Assert.Equal(32, header.RootElement.GetProperty("runId").GetString()!.Length);
         Assert.True(header.RootElement.GetProperty("stopwatchFrequency").GetInt64() > 0);
         Assert.Equal(100, header.RootElement.GetProperty("runStartTick").GetInt64());
         Assert.Equal(110, header.RootElement.GetProperty("collectionStartTick").GetInt64());
 
         using var eventRecord = JsonDocument.Parse(lines[1]);
-        Assert.Equal(1, eventRecord.RootElement.GetProperty("version").GetInt32());
+        Assert.Equal(2, eventRecord.RootElement.GetProperty("version").GetInt32());
+        Assert.Equal(JsonValueKind.Null, eventRecord.RootElement.GetProperty("renderTiming").ValueKind);
         Assert.Equal("CameraCommitted", eventRecord.RootElement.GetProperty("kind").GetString());
         Assert.Equal(115, eventRecord.RootElement.GetProperty("tick").GetInt64());
         Assert.Equal(17, eventRecord.RootElement.GetProperty("requestSequence").GetInt64());
@@ -90,7 +91,7 @@ public sealed class SampleRawCaptureTests
         Assert.Equal("viewport-digest", eventRecord.RootElement.GetProperty("frameViewportDigest").GetString());
 
         using var footer = JsonDocument.Parse(lines[2]);
-        Assert.Equal(1, footer.RootElement.GetProperty("version").GetInt32());
+        Assert.Equal(2, footer.RootElement.GetProperty("version").GetInt32());
         Assert.Equal(120, footer.RootElement.GetProperty("stopTick").GetInt64());
         Assert.Equal(1, footer.RootElement.GetProperty("savedEventCount").GetInt32());
         Assert.Equal(0, footer.RootElement.GetProperty("rejectedEventCount").GetInt64());

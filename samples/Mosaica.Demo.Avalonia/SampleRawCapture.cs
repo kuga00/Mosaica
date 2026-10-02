@@ -38,7 +38,7 @@ internal readonly record struct SampleRawCaptureResult(
 /// </summary>
 internal sealed class SampleRawCapture
 {
-    private const int SchemaVersion = 1;
+    private const int SchemaVersion = 2;
     private const int PublicationAvailable = 0;
     private const int WaitExpired = 1;
     private const int PublishStarted = 2;
@@ -382,6 +382,27 @@ internal sealed class SampleRawCapture
         WriteNullableNumber(writer, "presentationRevision", value.PresentationRevision);
         WriteNullableString(writer, "frameCameraDigest", value.FrameCameraDigest);
         WriteNullableString(writer, "frameViewportDigest", value.FrameViewportDigest);
+        writer.WritePropertyName("renderTiming");
+        if (value.RenderTiming is { } timing)
+        {
+            if (value.Kind is not ("SkiaDrawCompleted" or "DrawFault")
+                || timing.Fault != (value.Kind == "DrawFault"))
+                throw new ArgumentException("Invalid terminal render timing.");
+            writer.WriteStartObject();
+            WriteNullableNumber(writer, "beginFrameTicks", timing.BeginFrameTicks);
+            WriteNullableNumber(writer, "geometryTicks", timing.GeometryTicks);
+            WriteNullableNumber(writer, "labelsTicks", timing.LabelsTicks);
+            WriteNullableNumber(writer, "terminalTicks", timing.TerminalTicks);
+            writer.WriteNumber("totalTicks", timing.TotalTicks);
+            writer.WriteNumber("geometrySliceCount", timing.GeometrySliceCount);
+            writer.WriteNumber("labelPlacementCount", timing.LabelPlacementCount);
+            writer.WriteBoolean("isComplete", timing.IsComplete);
+            if (timing.NoOp is { } noOp) writer.WriteBoolean("noOp", noOp);
+            else writer.WriteNull("noOp");
+            writer.WriteBoolean("fault", timing.Fault);
+            writer.WriteEndObject();
+        }
+        else writer.WriteNullValue();
         writer.WriteEndObject();
     });
 

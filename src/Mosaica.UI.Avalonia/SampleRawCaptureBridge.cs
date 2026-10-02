@@ -17,7 +17,8 @@ internal readonly record struct SampleRawEvent(
     long? SubmissionRevision,
     long? PresentationRevision,
     string? FrameCameraDigest,
-    string? FrameViewportDigest)
+    string? FrameViewportDigest,
+    SampleRenderTiming? RenderTiming = null)
 {
     internal static SampleRawEvent From(R0InternalEvent value) => new(
         value.Kind.ToString(),
@@ -33,8 +34,17 @@ internal readonly record struct SampleRawEvent(
         value.SubmissionRevision,
         value.PresentationRevision,
         value.HostingFrame?.CameraDigest,
-        value.HostingFrame?.ViewportDigest);
+        value.HostingFrame?.ViewportDigest,
+        value.RenderTiming is { } timing ? new SampleRenderTiming(
+            timing.BeginFrameTicks, timing.GeometryTicks, timing.LabelsTicks, timing.TerminalTicks,
+            timing.TotalTicks, timing.GeometrySliceCount, timing.LabelPlacementCount,
+            timing.IsComplete, timing.NoOp, timing.Fault) : null);
 }
+
+internal readonly record struct SampleRenderTiming(
+    long? BeginFrameTicks, long? GeometryTicks, long? LabelsTicks, long? TerminalTicks,
+    long TotalTicks, int GeometrySliceCount, int LabelPlacementCount,
+    bool IsComplete, bool? NoOp, bool Fault);
 
 /// <summary>Read-only drain and sanitized ledger handle; the MapControl owns the collector.</summary>
 internal sealed class SampleRawCaptureHandle

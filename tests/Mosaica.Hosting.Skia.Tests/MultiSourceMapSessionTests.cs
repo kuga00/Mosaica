@@ -16,6 +16,157 @@ public sealed class MultiSourceMapSessionTests
 {
     private const int RequiredReadinessRepetitions = 10;
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("BeginFrame")]
+    [InlineData("DrawTileLayerSlice")]
+    [InlineData("DrawLabels")]
+    [InlineData("DisposeInRender")]
+    public async Task R0_C1_StageTimingCapturesReachedStagesAndKeepsPrimaryAndLifetime(string? faultStage)
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue();
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.StartWithCorrelation(CreateSubmissionCorrelation(queue));
+        using var frame = await AcquireAsync(session, static f => f.IsComplete && f.LabelPlanForTesting.Placements.Count > 0);
+        var count = frame.LabelPlanForTesting.Placements.Count;
+        var expected = new InvalidOperationException("primary draw failure");
+        MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+        {
+            if (faultStage == "DisposeInRender" && stage == "DrawLabels") frame.Dispose();
+            if (stage == faultStage) throw expected;
+        };
+        try
+        {
+            using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            if (faultStage is null or "DisposeInRender") frame.Render(surface);
+            else Assert.Same(expected, Assert.Throws<InvalidOperationException>(() => frame.Render(surface)));
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = null; }
+        var terminal = Assert.Single(queue.Events, e => e.Kind is R0InternalEventKind.DrawFault or R0InternalEventKind.SkiaDrawCompleted);
+        var timing = Assert.IsType<R0RenderTiming>(terminal.RenderTiming);
+        Assert.All(queue.Events.Where(e => e != terminal), e => Assert.Null(e.RenderTiming));
+        Assert.Equal(frame.HostingFrame, terminal.HostingFrame);
+        Assert.Equal(frame.IsComplete, timing.IsComplete);
+        Assert.Equal(frame.Items.Count, timing.GeometrySliceCount);
+        Assert.Equal(count, timing.LabelPlacementCount);
+        Assert.NotNull(timing.BeginFrameTicks);
+        Assert.NotNull(timing.TerminalTicks);
+        Assert.Equal(faultStage is not (null or "DisposeInRender"), timing.Fault);
+        Assert.Equal(faultStage == "BeginFrame" ? null : false, timing.NoOp);
+        Assert.Equal(faultStage != "BeginFrame", timing.GeometryTicks.HasValue);
+        Assert.Equal(faultStage is not ("BeginFrame" or "DrawTileLayerSlice"), timing.LabelsTicks.HasValue);
+        Assert.True(timing.TotalTicks >= timing.BeginFrameTicks.GetValueOrDefault()
+            + timing.GeometryTicks.GetValueOrDefault() + timing.LabelsTicks.GetValueOrDefault()
+            + timing.TerminalTicks.GetValueOrDefault());
+        var eventsBeforeDispose = queue.Events.Count;
+        frame.Dispose();
+        Assert.Equal(eventsBeforeDispose, queue.Events.Count);
+        Assert.Equal(1, frame.DisposeCountForTesting);
+        Assert.True(frame.LabelPlanForTesting.IsDisposed);
+        Assert.Empty(queue.ProducerFailures);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task R0_C1_GeometryOnlyAndThrowingCollectorDoNotChangeRendering(bool throwOnWrite)
+    {
+        var context = PixelParityContext();
+        var queue = new RecordingR0Queue(throwOnWrite: throwOnWrite);
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.StartWithCorrelation(CreateSubmissionCorrelation(queue));
+        using var frame = await AcquireAsync(session, static f => f.IsComplete && f.Items.Count > 0);
+        var pixels = RenderMultiSourceFramePixels(frame);
+        Assert.Contains(pixels, static pixel => pixel != 0);
+        if (throwOnWrite)
+        {
+            Assert.NotEmpty(queue.ProducerFailures);
+            Assert.Empty(queue.Events);
+        }
+        else
+        {
+            var timing = Assert.IsType<R0RenderTiming>(Assert.Single(queue.Events,
+                e => e.Kind == R0InternalEventKind.SkiaDrawCompleted).RenderTiming);
+            Assert.True(timing.GeometrySliceCount > 0);
+            Assert.Equal(0, timing.LabelPlacementCount);
+            Assert.NotNull(timing.LabelsTicks);
+            Assert.False(timing.Fault);
+        }
+    }
+
+    [Fact]
+    public async Task R0_C1_NoOpHasNullUnreachedStagesButEmptyGeometryHasZeroReachedTime()
+    {
+        var context = GlobalPointContext(singleSource: true);
+        var viewport = HeadlessRenderTests.Viewport();
+        var zero = new ViewportSnapshot(viewport.Camera, new ViewportMetrics(new SizeD(0, 0), 1));
+        foreach (var view in new[] { zero, viewport })
+        {
+            var queue = new RecordingR0Queue();
+            await using var session = new MultiSourceMapSession(view);
+            session.SetContent(context.Style, new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+                [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new FaultSource("a"))]);
+            session.StartWithCorrelation(CreateSubmissionCorrelation(queue));
+            using var frame = await AcquireAsync(session, static f => f.IsComplete);
+            R0RenderClock.TimestampForTesting = () => 100;
+            try
+            {
+                using var surface = SkiaRenderSurface.CreateOwned(view.Metrics);
+                frame.Render(surface);
+            }
+            finally { R0RenderClock.TimestampForTesting = null; }
+            var timing = Assert.IsType<R0RenderTiming>(Assert.Single(queue.Events,
+                e => e.Kind == R0InternalEventKind.SkiaDrawCompleted).RenderTiming);
+            Assert.Equal(view == zero, timing.NoOp);
+            Assert.Equal(0, timing.TotalTicks);
+            Assert.Equal(0, timing.GeometrySliceCount);
+            Assert.Equal(0, timing.LabelPlacementCount);
+            Assert.Equal(view == zero ? (long?)null : 0, timing.GeometryTicks);
+            Assert.Equal(view == zero ? (long?)null : 0, timing.LabelsTicks);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task R0_C1_ClockFailureIsOptInAndDoesNotReplaceDrawFailure(bool enabled)
+    {
+        var context = GlobalMixedLabelContext();
+        var queue = new RecordingR0Queue();
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        if (enabled) session.StartWithCorrelation(CreateSubmissionCorrelation(queue)); else session.Start();
+        using var frame = await AcquireAsync(session, static f => f.Items.Count > 0);
+        var clockCalls = 0;
+        var clockFailure = new IOException("clock failure");
+        var primary = new InvalidOperationException("draw failure");
+        R0RenderClock.TimestampForTesting = () => { clockCalls++; throw clockFailure; };
+        MultiSourceMapFrame.RenderStageObserverForTesting = _ => throw primary;
+        try
+        {
+            using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            Assert.Same(primary, Assert.Throws<InvalidOperationException>(() => frame.Render(surface)));
+        }
+        finally
+        {
+            R0RenderClock.TimestampForTesting = null;
+            MultiSourceMapFrame.RenderStageObserverForTesting = null;
+        }
+        Assert.Equal(enabled ? 1 : 0, clockCalls);
+        if (enabled)
+        {
+            Assert.Same(clockFailure, Assert.Single(queue.ProducerFailures));
+            Assert.Null(Assert.Single(queue.Events, e => e.Kind == R0InternalEventKind.DrawFault).RenderTiming);
+        }
+        else Assert.Empty(queue.Events);
+    }
+
     private static readonly IReadOnlyList<string> CanonicalEarlyEvents =
     [
         "Registered/362.5244444444447/-214.0520378166948/1/a/line/0/Text",

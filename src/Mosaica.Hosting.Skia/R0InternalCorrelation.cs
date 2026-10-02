@@ -36,6 +36,51 @@ internal readonly record struct R0RequestKey
 /// <summary>Scalar identity for the exact input-origin snapshot used by a submission.</summary>
 internal readonly record struct R0SubmissionOrigin(ulong SnapshotRevision, ulong InputSequence);
 
+/// <summary>Elapsed ticks within this Render only; null means the stage was not reached.</summary>
+internal readonly record struct R0RenderTiming(
+    long? BeginFrameTicks, long? GeometryTicks, long? LabelsTicks, long? TerminalTicks,
+    long TotalTicks, int GeometrySliceCount, int LabelPlacementCount,
+    bool IsComplete, bool? NoOp, bool Fault);
+
+/// <summary>Stack-only opt-in clock capture. Measurement failures never become render failures.</summary>
+internal struct R0RenderClock(IR0InternalEventQueue? queue)
+{
+    internal static Func<long>? TimestampForTesting { get; set; }
+    private bool _failed;
+
+    internal long? Read()
+    {
+        if (queue is null || _failed) return null;
+        try
+        {
+            var tick = TimestampForTesting?.Invoke() ?? Stopwatch.GetTimestamp();
+            if (tick < 0) throw new InvalidOperationException("Negative render timestamp.");
+            return tick;
+        }
+        catch (Exception exception)
+        {
+            _failed = true;
+            R0InternalEvent.RecordProducerFailureNoThrow(queue, exception);
+            return null;
+        }
+    }
+
+    internal long? Elapsed(long? start)
+    {
+        if (start is null) return null;
+        var end = Read();
+        if (end is null) return null;
+        if (end < start)
+        {
+            _failed = true;
+            R0InternalEvent.RecordProducerFailureNoThrow(queue!,
+                new InvalidOperationException("Reversed render timestamp."));
+            return null;
+        }
+        return end - start;
+    }
+}
+
 /// <summary>Opt-in correlation payload passed to one concrete submission attempt.</summary>
 internal readonly record struct R0SubmissionCorrelation(
     R0RequestKey? RequestKey,
@@ -130,7 +175,8 @@ internal readonly record struct R0InternalEvent
         long? generation = null,
         long? submissionRevision = null,
         long? presentationRevision = null,
-        HostingFrameId? hostingFrame = null)
+        HostingFrameId? hostingFrame = null,
+        R0RenderTiming? renderTiming = null)
     {
         if (!Enum.IsDefined(kind)) throw new ArgumentOutOfRangeException(nameof(kind));
         if (stopwatchTicks < 0) throw new ArgumentOutOfRangeException(nameof(stopwatchTicks));
@@ -157,6 +203,11 @@ internal readonly record struct R0InternalEvent
                 || frame.PresentationRevision != presentationRevision))
             throw new ArgumentException("Hosting frame identity must match event revisions.", nameof(hostingFrame));
 
+        if (renderTiming is { } timing
+            && (kind is not (R0InternalEventKind.SkiaDrawCompleted or R0InternalEventKind.DrawFault)
+                || timing.Fault != (kind == R0InternalEventKind.DrawFault)))
+            throw new ArgumentException("Render timing belongs only to its terminal draw event.");
+        RenderTiming = renderTiming;
         Kind = kind;
         StopwatchTicks = stopwatchTicks;
         RequestKey = requestKey;
@@ -173,6 +224,7 @@ internal readonly record struct R0InternalEvent
     internal long? SubmissionRevision { get; }
     internal long? PresentationRevision { get; }
     internal HostingFrameId? HostingFrame { get; }
+    internal R0RenderTiming? RenderTiming { get; }
 
     internal static bool TryWriteIfEnabled(
         IR0InternalEventQueue? queue,
@@ -181,7 +233,8 @@ internal readonly record struct R0InternalEvent
         long? generation = null,
         long? submissionRevision = null,
         long? presentationRevision = null,
-        HostingFrameId? hostingFrame = null)
+        HostingFrameId? hostingFrame = null,
+        R0RenderTiming? renderTiming = null)
     {
         if (queue is null) return false;
         try
@@ -193,7 +246,8 @@ internal readonly record struct R0InternalEvent
                 generation,
                 submissionRevision,
                 presentationRevision,
-                hostingFrame);
+                hostingFrame,
+                renderTiming);
             return queue.TryWrite(in value);
         }
         catch (Exception exception)

@@ -3,6 +3,7 @@ using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using SkiaSharp;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 
 namespace Mosaica.Hosting.Skia;
 
@@ -132,9 +133,12 @@ internal sealed class GeometryRasterCache : IDisposable
     private readonly int _maximumSide;
     private readonly Action<SKImage>? _disposedObserver;
     private readonly Action<SKImage>? _beforeUnpublishedImageDispose;
+    private readonly Action<SKImage> _unpublishedImageDisposer;
     private readonly HashSet<Entry> _entries = [];
     private readonly HashSet<GeometryRasterReservation> _reservations = [];
     private readonly HashSet<SKImage> _imagesBeingReturned = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<GeometryRasterReservation> _reservationsBeingReturned = [];
+    private readonly HashSet<PendingCleanupOwner> _pendingCleanups = [];
     private Entry? _candidate;
     private long _generation;
     private long _accountedBytes;
@@ -142,7 +146,8 @@ internal sealed class GeometryRasterCache : IDisposable
 
     internal GeometryRasterCache(long generation, long maximumBytes = DefaultMaximumBytes,
         int maximumSide = DefaultMaximumSide, Action<SKImage>? disposedObserver = null,
-        Action<SKImage>? beforeUnpublishedImageDispose = null)
+        Action<SKImage>? beforeUnpublishedImageDispose = null,
+        Action<SKImage>? unpublishedImageDisposer = null)
     {
         if (generation < 0) throw new ArgumentOutOfRangeException(nameof(generation));
         if (maximumBytes < 0) throw new ArgumentOutOfRangeException(nameof(maximumBytes));
@@ -150,6 +155,7 @@ internal sealed class GeometryRasterCache : IDisposable
         _generation = generation; _maximumBytes = maximumBytes; _maximumSide = maximumSide;
         _disposedObserver = disposedObserver;
         _beforeUnpublishedImageDispose = beforeUnpublishedImageDispose;
+        _unpublishedImageDisposer = unpublishedImageDisposer ?? (static image => image.Dispose());
     }
 
     internal (int CandidateCount, int RetiredBorrowedCount, int ReservationCount, long AccountedBytes) Snapshot
@@ -159,6 +165,46 @@ internal sealed class GeometryRasterCache : IDisposable
             lock (_gate) return (_candidate is null ? 0 : 1,
                 _entries.Count(static entry => !entry.CacheOwned && entry.LeaseCount > 0),
                 _reservations.Count, _accountedBytes);
+        }
+    }
+
+    internal int PendingCleanupCount
+    {
+        get { lock (_gate) return _pendingCleanups.Count; }
+    }
+
+    /// <summary>Retains a failed native cleanup together with the reservation that keeps it budgeted.</summary>
+    internal void RetainPendingCleanup(Action cleanup, GeometryRasterReservation reservation)
+    {
+        ArgumentNullException.ThrowIfNull(cleanup);
+        ArgumentNullException.ThrowIfNull(reservation);
+        if (!ReferenceEquals(reservation.Owner, this)) throw new ArgumentException("The reservation belongs to another cache.", nameof(reservation));
+        lock (_gate) _pendingCleanups.Add(new PendingCleanupOwner(cleanup, reservation));
+    }
+
+    /// <summary>Retries retained cleanup owners without holding the cache gate.</summary>
+    internal void RetryPendingCleanups()
+    {
+        PendingCleanupOwner[] pending;
+        lock (_gate) pending = _pendingCleanups.ToArray();
+        foreach (var owner in pending)
+        {
+            if (!owner.TryBegin()) continue;
+            var completed = false;
+            try
+            {
+                owner.Cleanup();
+                completed = true;
+            }
+            catch (Exception)
+            {
+                // Keep the owner and its charge until native disposal succeeds.
+            }
+            finally
+            {
+                owner.End(completed);
+                if (completed) lock (_gate) _pendingCleanups.Remove(owner);
+            }
         }
     }
 
@@ -180,6 +226,7 @@ internal sealed class GeometryRasterCache : IDisposable
     internal bool TryReserve(GeometryRasterKey key, out GeometryRasterReservation? reservation)
     {
         ArgumentNullException.ThrowIfNull(key);
+        RetryPendingCleanups();
         reservation = null;
         var descriptor = key.Descriptor;
         if (!key.CanReuseWith(key)
@@ -218,7 +265,7 @@ internal sealed class GeometryRasterCache : IDisposable
         List<Entry> release = [];
         var accepted = false;
         var disposeRejectedImage = false;
-        long reservationChargeAfterReturn = 0;
+        var keepReservationForImageReturn = false;
         var ownedReservation = ReferenceEquals(reservation.Owner, this);
         lock (_gate)
         {
@@ -243,16 +290,16 @@ internal sealed class GeometryRasterCache : IDisposable
             else
             {
                 var returnsNewImage = !imageIsOwned && !imageIsBeingReturned;
-                if (ownedReservation)
+                if (ownedReservation && returnsNewImage)
                 {
-                    if (_reservations.Remove(reservation))
-                    {
-                        var releasedBytes = reservation.ReleaseUnderLock();
-                        if (returnsNewImage) reservationChargeAfterReturn = releasedBytes;
-                        else _accountedBytes -= releasedBytes;
-                    }
-                    else reservation.RevokeUnderLock();
+                    // Keep the reservation charged until disposing the rejected image
+                    // actually completes. Concurrent Dispose cannot release it early.
+                    keepReservationForImageReturn = _reservations.Remove(reservation);
+                    if (keepReservationForImageReturn) _reservationsBeingReturned.Add(reservation);
                 }
+                else if (ownedReservation && _reservations.Remove(reservation))
+                    _accountedBytes -= reservation.ReleaseUnderLock();
+                else if (ownedReservation) reservation.RevokeUnderLock();
                 if (returnsNewImage)
                 {
                     _imagesBeingReturned.Add(image);
@@ -262,15 +309,40 @@ internal sealed class GeometryRasterCache : IDisposable
         }
         if (disposeRejectedImage)
         {
-            try { DisposeUnpublishedImage(image); }
-            finally
+            ExceptionDispatchInfo? callbackFailure = null;
+            Exception? imageDisposeFailure = null;
+            try { _beforeUnpublishedImageDispose?.Invoke(image); }
+            catch (Exception exception) { callbackFailure = ExceptionDispatchInfo.Capture(exception); }
+            try { _unpublishedImageDisposer(image); }
+            catch (Exception exception) { imageDisposeFailure = exception; }
+            if (imageDisposeFailure is null) ObserveDispose(image);
+
+            try
             {
                 lock (_gate)
                 {
                     _imagesBeingReturned.Remove(image);
-                    _accountedBytes -= reservationChargeAfterReturn;
+                    if (keepReservationForImageReturn)
+                    {
+                        _reservationsBeingReturned.Remove(reservation);
+                        if (imageDisposeFailure is null)
+                        {
+                            _accountedBytes -= reservation.ReleaseUnderLock();
+                        }
+                        else _reservations.Add(reservation);
+                    }
+                    if (imageDisposeFailure is null) reservation.MarkImageResolvedByPublish();
                 }
             }
+            finally
+            {
+                // The image remains caller-owned if native Dispose failed; its result
+                // object can retry while this active reservation preserves the charge.
+            }
+
+            DisposeEntries(release);
+            if (imageDisposeFailure is not null) ExceptionDispatchInfo.Capture(imageDisposeFailure).Throw();
+            callbackFailure?.Throw();
         }
         DisposeEntries(release);
         return accepted;
@@ -281,12 +353,15 @@ internal sealed class GeometryRasterCache : IDisposable
         List<Entry> release = [];
         lock (_gate)
         {
-            if (_disposed) return;
-            _disposed = true;
-            foreach (var reservation in _reservations) reservation.RevokeUnderLock();
-            if (_candidate is { } entry) { _candidate = null; DropCacheReferenceUnderLock(entry, release); }
+            if (!_disposed)
+            {
+                _disposed = true;
+                foreach (var reservation in _reservations) reservation.RevokeUnderLock();
+                if (_candidate is { } entry) { _candidate = null; DropCacheReferenceUnderLock(entry, release); }
+            }
         }
-        DisposeEntries(release);
+        try { DisposeEntries(release); }
+        finally { RetryPendingCleanups(); }
     }
 
     private void Return(Entry entry)
@@ -306,6 +381,7 @@ internal sealed class GeometryRasterCache : IDisposable
     {
         lock (_gate)
         {
+            if (_reservationsBeingReturned.Contains(reservation)) return;
             if (_reservations.Remove(reservation)) _accountedBytes -= reservation.ReleaseUnderLock();
             else reservation.RevokeUnderLock();
         }
@@ -341,16 +417,6 @@ internal sealed class GeometryRasterCache : IDisposable
         }
     }
 
-    private void DisposeUnpublishedImage(SKImage image)
-    {
-        try { _beforeUnpublishedImageDispose?.Invoke(image); }
-        finally
-        {
-            try { image.Dispose(); }
-            finally { ObserveDispose(image); }
-        }
-    }
-
     private void ObserveDispose(SKImage image)
     {
         try { _disposedObserver?.Invoke(image); } catch (Exception) { }
@@ -373,6 +439,7 @@ internal sealed class GeometryRasterCache : IDisposable
     {
         private readonly GeometryRasterCache _owner;
         private int _state;
+        private int _imageResolvedByPublish;
         internal GeometryRasterReservation(GeometryRasterCache owner, long generation, int width, int height, long bytes)
         { _owner = owner; Generation = generation; Width = width; Height = height; Bytes = bytes; }
         internal long Generation { get; }
@@ -381,7 +448,9 @@ internal sealed class GeometryRasterCache : IDisposable
         internal int Height { get; }
         internal long Bytes { get; }
         internal GeometryRasterKey Key { get; init; } = null!;
+        internal bool IsConsumed => Volatile.Read(ref _state) == 1 || Volatile.Read(ref _imageResolvedByPublish) != 0;
         internal void RevokeUnderLock() => Interlocked.CompareExchange(ref _state, 2, 0);
+        internal void MarkImageResolvedByPublish() => Volatile.Write(ref _imageResolvedByPublish, 1);
         internal bool TryConsumeUnderLock() => Interlocked.CompareExchange(ref _state, 1, 0) == 0;
         internal long ReleaseUnderLock()
         {
@@ -389,6 +458,15 @@ internal sealed class GeometryRasterCache : IDisposable
             return previous is 0 or 2 ? Bytes : 0;
         }
         public void Dispose() => _owner.ReturnReservation(this);
+    }
+
+    private sealed class PendingCleanupOwner(Action cleanup, GeometryRasterReservation reservation)
+    {
+        private int _state;
+        internal Action Cleanup { get; } = cleanup;
+        internal GeometryRasterReservation Reservation { get; } = reservation;
+        internal bool TryBegin() => Interlocked.CompareExchange(ref _state, 1, 0) == 0;
+        internal void End(bool completed) => Volatile.Write(ref _state, completed ? 2 : 0);
     }
 
     internal sealed class GeometryRasterLease : IDisposable

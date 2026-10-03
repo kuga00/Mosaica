@@ -127,6 +127,24 @@ public sealed class SkiaRenderSurface : IRenderSurface
         return CreateOwnedCore(new SizeD(width, height), 1.0, diagnostics);
     }
 
+    /// <summary>Creates a standalone RGBA raster surface for internal image generation.</summary>
+    internal static SkiaRenderSurface? TryCreateOwnedRaster(int width, int height, SKColorSpace colorSpace)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        ArgumentNullException.ThrowIfNull(colorSpace);
+        var info = new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul, colorSpace);
+        var surface = SKSurface.Create(info);
+        if (surface is null) return null;
+        return new SkiaRenderSurface(
+            new SkiaCanvasAdapter(surface.Canvas),
+            surface,
+            true,
+            new SizeD(width, height),
+            new PhysicalPoint(0, 0),
+            canvasHasDeviceScale: false);
+    }
+
     /// <summary>
     /// Borrows an existing canvas without taking ownership. The canvas is treated
     /// as identity-scaled, so <see cref="SkiaTileRenderer.BeginFrame"/> applies
@@ -221,15 +239,24 @@ public sealed class SkiaRenderSurface : IRenderSurface
             throw new InvalidOperationException("The surface cannot be disposed while a frame is active.");
         }
 
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
         {
             return;
         }
 
-        _ownedSurface?.Dispose();
-        if (_ownedSurface is not null)
+        try
         {
-            _diagnostics?.RecordNativeSurfaceDispose();
+            _ownedSurface?.Dispose();
+            if (_ownedSurface is not null)
+            {
+                _diagnostics?.RecordNativeSurfaceDispose();
+            }
+        }
+        catch
+        {
+            // Keep the owner retryable when native cleanup or its observer fails.
+            Volatile.Write(ref _disposed, 0);
+            throw;
         }
     }
 

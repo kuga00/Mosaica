@@ -11,6 +11,7 @@ internal interface ICanvasAdapter
     void RotateDegrees(float degrees);
     void ClipRect(float left, float top, float right, float bottom);
     void DrawPath(SKPath path, SKPaint paint);
+    void Clear(SKColor color) => throw new NotSupportedException("This canvas adapter does not support clearing.");
     void DrawImage(
         SKImage image,
         SKRect source,
@@ -34,6 +35,7 @@ internal sealed class SkiaCanvasAdapter(SKCanvas canvas) : ICanvasAdapter
     public void RotateDegrees(float degrees) => canvas.RotateDegrees(degrees);
     public void ClipRect(float left, float top, float right, float bottom) => canvas.ClipRect(new SKRect(left, top, right, bottom));
     public void DrawPath(SKPath path, SKPaint paint) => canvas.DrawPath(path, paint);
+    public void Clear(SKColor color) => canvas.Clear(color);
     public void DrawImage(
         SKImage image,
         SKRect source,

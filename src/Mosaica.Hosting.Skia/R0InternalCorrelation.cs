@@ -40,7 +40,10 @@ internal readonly record struct R0SubmissionOrigin(ulong SnapshotRevision, ulong
 internal readonly record struct R0RenderTiming(
     long? BeginFrameTicks, long? GeometryTicks, long? LabelsTicks, long? TerminalTicks,
     long TotalTicks, int GeometrySliceCount, int LabelPlacementCount,
-    bool IsComplete, bool? NoOp, bool Fault);
+    bool IsComplete, bool? NoOp, bool Fault,
+    bool GeometryTimingValid = true,
+    long? GeometryPrepareTicks = null, long? GeometryDrawTicks = null, long? GeometryCleanupTicks = null,
+    int GeometryPrepareCount = 0, int GeometryDrawCount = 0, int GeometryCleanupCount = 0);
 
 /// <summary>Stack-only opt-in clock capture. Measurement failures never become render failures.</summary>
 internal struct R0RenderClock(IR0InternalEventQueue? queue)

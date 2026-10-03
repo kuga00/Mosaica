@@ -154,6 +154,9 @@ internal sealed class MultiSourceMapFrame : IDisposable
         }
         RecordDrawEvent(R0InternalEventKind.SkiaDrawStarted);
         var clock = new R0RenderClock(RequestCorrelationForTesting?.EventQueue);
+        GeometryTimingCapture? geometryTiming = RequestCorrelationForTesting is { } captured
+            ? new GeometryTimingCapture(captured.EventQueue.RecordProducerFailure)
+            : null;
         var placementCount = RequestCorrelationForTesting is not null ? _labelPlan.Placements.Count : 0;
         var totalStart = clock.Read();
         long? beginTicks = null, geometryTicks = null, labelsTicks = null, terminalTicks = null;
@@ -177,7 +180,8 @@ internal sealed class MultiSourceMapFrame : IDisposable
                         frame,
                         item.Lease,
                         item.Placement,
-                        item.DocumentLayerIndex);
+                        item.DocumentLayerIndex,
+                        geometryTiming);
                 }
                 geometryTicks = clock.Elapsed(geometryStart);
                 geometryStart = null;
@@ -264,9 +268,13 @@ internal sealed class MultiSourceMapFrame : IDisposable
         }
 
         var totalTicks = clock.Elapsed(totalStart);
+        var geometrySnapshot = geometryTiming?.Snapshot(geometryTicks, _items.Length);
         R0RenderTiming? timing = totalTicks is { } total
             ? new R0RenderTiming(beginTicks, geometryTicks, labelsTicks, terminalTicks,
-                total, _items.Length, placementCount, IsComplete, noOp, primary is not null)
+                total, _items.Length, placementCount, IsComplete, noOp, primary is not null,
+                geometrySnapshot?.Valid ?? false, geometrySnapshot?.PrepareTicks,
+                geometrySnapshot?.DrawTicks, geometrySnapshot?.CleanupTicks,
+                geometrySnapshot?.PrepareCount ?? 0, geometrySnapshot?.DrawCount ?? 0, geometrySnapshot?.CleanupCount ?? 0)
             : null;
         RecordDrawEvent(primary is null
             ? R0InternalEventKind.SkiaDrawCompleted

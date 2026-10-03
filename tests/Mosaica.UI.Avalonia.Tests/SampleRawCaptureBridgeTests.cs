@@ -14,10 +14,10 @@ public sealed class SampleRawCaptureBridgeTests
     {
         var key = new R0RequestKey(42, new MapCamera(new LngLat(1, 2), 3), new MapViewport(40, 30, 1));
         var frame = new HostingFrameId(3, 5, 8, "camera", "viewport");
-        var timing = new R0RenderTiming(1, 2, null, 3, 9, 4, 5, false, false, true);
+        var timing = new R0RenderTiming(1, 2, null, 3, 9, 4, 5, false, false, true, true, 1, 0, 1, 2, 1, 2);
         var value = new R0InternalEvent(R0InternalEventKind.DrawFault, 100, key, 3, 5, 8, frame, timing);
         var result = SampleRawEvent.From(value);
-        Assert.Equal(new SampleRenderTiming(1, 2, null, 3, 9, 4, 5, false, false, true), result.RenderTiming);
+        Assert.Equal(new SampleRenderTiming(1, 2, null, 3, 9, 4, 5, false, false, true, true, 1, 0, 1, 2, 1, 2), result.RenderTiming);
         Assert.Equal(frame.CameraDigest, result.FrameCameraDigest);
         Assert.Equal(42, result.RequestSequence);
         Assert.Throws<ArgumentException>(() => new R0InternalEvent(

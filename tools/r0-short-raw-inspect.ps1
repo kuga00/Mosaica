@@ -362,8 +362,8 @@ function Invoke-Inspector {
     Assert-ExactFieldSet -Object $header -ExpectedNames $headerFields
     if ((Read-String -Object $header -Name 'type') -cne 'header') { Stop-InvalidRun 'record-order-invalid' }
     $version = Read-Int64 -Object $header -Name 'version'
-    if ($version -notin @(1, 2)) { Stop-InvalidRun 'version-unsupported' }
-    if ($version -eq 2) { $eventFields += 'renderTiming' }
+    if ($version -notin @(1, 2, 3)) { Stop-InvalidRun 'version-unsupported' }
+    if ($version -ge 2) { $eventFields += 'renderTiming' }
     [void](Read-String -Object $header -Name 'runId')
     $frequency = Read-Int64 -Object $header -Name 'stopwatchFrequency'
     $runStartTick = Read-Int64 -Object $header -Name 'runStartTick'
@@ -437,16 +437,20 @@ function Invoke-Inspector {
         $frameCameraDigest = Read-String -Object $record -Name 'frameCameraDigest' -AllowNull
         $frameViewportDigest = Read-String -Object $record -Name 'frameViewportDigest' -AllowNull
         $timing = $null
-        if ($version -eq 2) {
+        if ($version -ge 2) {
             $timing = Get-ExactField -Object $record -Name 'renderTiming'
             $isTerminal = $kind -cin @('SkiaDrawCompleted', 'DrawFault')
             # Legacy single-source MapFrame is not instrumented by C1. Keep its events readable,
             # but report missing stage coverage instead of treating them as zero-duration samples.
             if (-not $isTerminal -and $null -ne $timing) { Stop-InvalidRun 'render-timing-event-shape' }
             if ($null -ne $timing) {
-                Assert-ExactFieldSet -Object $timing -ExpectedNames @(
+                $timingFields = @(
                     'beginFrameTicks', 'geometryTicks', 'labelsTicks', 'terminalTicks', 'totalTicks',
                     'geometrySliceCount', 'labelPlacementCount', 'isComplete', 'noOp', 'fault')
+                if ($version -eq 3) { $timingFields += @('geometryTimingValid',
+                    'geometryPrepareTicks', 'geometryDrawTicks', 'geometryCleanupTicks',
+                    'geometryPrepareCount', 'geometryDrawCount', 'geometryCleanupCount') }
+                Assert-ExactFieldSet -Object $timing -ExpectedNames $timingFields
                 $total = Read-Int64 -Object $timing -Name 'totalTicks'
                 $sum = [decimal]0
                 foreach ($field in @('beginFrameTicks', 'geometryTicks', 'labelsTicks', 'terminalTicks')) {
@@ -481,6 +485,34 @@ function Invoke-Inspector {
                 }
                 if ($null -eq $timing.geometryTicks -and $null -ne $timing.labelsTicks) {
                     Stop-InvalidRun 'render-timing-reached-shape'
+                }
+                if ($version -eq 3) {
+                    $geometryValid = Read-Boolean -Object $timing -Name 'geometryTimingValid'
+                    $geometrySum = [decimal]0
+                    foreach ($stage in @('Prepare', 'Draw', 'Cleanup')) {
+                        $stageCount = Read-Int64 -Object $timing -Name ('geometry' + $stage + 'Count')
+                        $stageTicks = Read-Int64 -Object $timing -Name ('geometry' + $stage + 'Ticks') -AllowNull
+                        if ($stageCount -lt 0 -or $stageCount -gt [int]::MaxValue -or
+                            ($null -ne $stageTicks -and $stageTicks -lt 0)) { Stop-InvalidRun 'geometry-timing-range' }
+                        if (-not $geometryValid) {
+                            if ($stageCount -ne 0 -or $null -ne $stageTicks) { Stop-InvalidRun 'geometry-timing-invalid-shape' }
+                        } elseif (($stageCount -eq 0) -ne ($null -eq $stageTicks)) {
+                            Stop-InvalidRun 'geometry-timing-count-null'
+                        }
+                        if ($null -ne $stageTicks) { $geometrySum += [decimal]$stageTicks }
+                    }
+                    if ($geometryValid) {
+                        if ($timing.geometryDrawCount -gt $timing.geometryPrepareCount -or
+                            $timing.geometryCleanupCount -ne $timing.geometryPrepareCount -or
+                            $timing.geometryPrepareCount -gt $timing.geometrySliceCount) {
+                            Stop-InvalidRun 'geometry-timing-count-relation'
+                        }
+                        if ($geometrySum -gt [long]::MaxValue -or
+                            ($timing.geometryPrepareCount -gt 0 -and $null -eq $timing.geometryTicks) -or
+                            ($null -ne $timing.geometryTicks -and $geometrySum -gt [decimal]$timing.geometryTicks)) {
+                            Stop-InvalidRun 'geometry-timing-outer-or-overflow'
+                        }
+                    }
                 }
             }
         }
@@ -621,7 +653,7 @@ function Invoke-Inspector {
     $summary.Add((Format-IntervalSummary -Name 'C->S' -Summary $cameraSubmission))
     $summary.Add((Format-IntervalSummary -Name 'S->F' -Summary $submissionFrame))
     $summary.Add((Format-IntervalSummary -Name 'draw' -Summary $draw))
-    if ($version -eq 2) {
+    if ($version -ge 2) {
         $terminalEvents = @($events | Where-Object { $null -ne $_.Timing })
         $missingTiming = @($events | Where-Object {
             $_.Kind -cin @('SkiaDrawCompleted', 'DrawFault') -and $null -eq $_.Timing
@@ -631,14 +663,36 @@ function Invoke-Inspector {
             $summary.Add(('render request={0} frame={1} complete={2} noop={3} fault={4} placements={5} slices={6}' -f
                 $event.RequestSequence, $event.DrawKey, $event.Timing.isComplete, $event.Timing.noOp,
                 $event.Timing.fault, $event.Timing.labelPlacementCount, $event.Timing.geometrySliceCount))
+            if ($version -eq 3) {
+                $summary.Add(('geometry_reached request={0} frame={1} valid={2} prepare={3} draw={4} cleanup={5}' -f
+                    $event.RequestSequence, $event.DrawKey, $event.Timing.geometryTimingValid,
+                    $event.Timing.geometryPrepareCount, $event.Timing.geometryDrawCount, $event.Timing.geometryCleanupCount))
+            }
         }
         # Do not mix faults, incomplete frames or NoOp draws with successful complete draws.
         foreach ($group in @($terminalEvents | Group-Object {
             '{0}/{1}/{2}' -f $_.Timing.isComplete, $_.Timing.noOp, $_.Timing.fault
         })) {
-            foreach ($field in @('geometryTicks', 'labelsTicks', 'terminalTicks', 'totalTicks', 'unclassifiedTicks')) {
-                $values = @($group.Group | ForEach-Object {
-                    if ($field -eq 'unclassifiedTicks') {
+            $metricEvents = @($group.Group)
+            $stageFields = @('geometryTicks', 'labelsTicks', 'terminalTicks', 'totalTicks', 'unclassifiedTicks')
+            if ($version -eq 3) {
+                $metricEvents = @($group.Group | Where-Object { $_.Timing.geometryTimingValid })
+                $summary.Add(('geometry_coverage class={0} valid={1} invalid={2}' -f
+                    $group.Name, $metricEvents.Count, ($group.Count - $metricEvents.Count)))
+                $stageFields += @('geometryPrepareTicks', 'geometryDrawTicks', 'geometryCleanupTicks', 'geometryUnclassifiedTicks')
+            }
+            foreach ($field in $stageFields) {
+                $values = @($metricEvents | ForEach-Object {
+                    if ($field -eq 'geometryUnclassifiedTicks') {
+                        if ($null -ne $_.Timing.geometryTicks) {
+                            $inner = [decimal]0
+                            foreach ($stage in @('geometryPrepareTicks', 'geometryDrawTicks', 'geometryCleanupTicks')) {
+                                if ($null -ne $_.Timing.$stage) { $inner += [decimal]$_.Timing.$stage }
+                            }
+                            ([double]([decimal]$_.Timing.geometryTicks - $inner) * 1000.0) / $frequency
+                        }
+                    }
+                    elseif ($field -eq 'unclassifiedTicks') {
                         $known = [decimal]0
                         foreach ($stage in @('beginFrameTicks', 'geometryTicks', 'labelsTicks', 'terminalTicks')) {
                             if ($null -ne $_.Timing.$stage) { $known += [decimal]$_.Timing.$stage }

@@ -26,11 +26,15 @@ public sealed class R0RenderTimingRawTests
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
+    [InlineData(3)]
     public async Task R0_C1_InspectorRetainsV1AndSummarizesV2(int version)
     {
         var (directory, path, records) = await CreateRaw();
         try
         {
+            foreach (var record in records) record["version"] = version;
+            if (version == 2)
+                foreach (var field in GeometryFields) records[1]["renderTiming"]!.AsObject().Remove(field);
             if (version == 1)
             {
                 foreach (var record in records) record["version"] = 1;
@@ -40,12 +44,14 @@ public sealed class R0RenderTimingRawTests
             var output = await Inspect(path);
             Assert.Contains("status=valid", output);
             Assert.Contains("draw n=0", output);
-            if (version == 2)
+            if (version >= 2)
             {
                 Assert.Contains("placements=7 slices=2", output);
                 Assert.Contains("stage=geometryTicks n=1", output);
                 Assert.Contains("stage=unclassifiedTicks n=1", output);
                 Assert.Contains("complete=True noop=False fault=False", output);
+                if (version == 3) Assert.Contains("geometry_reached", output);
+                else Assert.DoesNotContain("geometryPrepareTicks", output);
             }
             else Assert.DoesNotContain("render_stage", output);
         }
@@ -122,6 +128,73 @@ public sealed class R0RenderTimingRawTests
                 "fault" => "complete=True noop= fault=True",
                 _ => "complete=False noop=False fault=False",
             }, output);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    private static readonly string[] GeometryFields = ["geometryTimingValid", "geometryPrepareTicks", "geometryDrawTicks", "geometryCleanupTicks", "geometryPrepareCount", "geometryDrawCount", "geometryCleanupCount"];
+
+    [Theory]
+    [InlineData("normal")]
+    [InlineData("invalid-clock")]
+    [InlineData("missing")]
+    [InlineData("negative")]
+    [InlineData("count-type")]
+    [InlineData("count-overflow")]
+    [InlineData("count-null")]
+    [InlineData("draw-count")]
+    [InlineData("cleanup-count")]
+    [InlineData("planned-count")]
+    [InlineData("outer")]
+    [InlineData("missing-outer")]
+    [InlineData("sum-overflow")]
+    [InlineData("invalid-shape")]
+    [InlineData("valid-type")]
+    [InlineData("producer-ledger")]
+    public async Task R0_D1_InspectorValidatesV3CountsAndExcludesInvalidSamples(string shape)
+    {
+        var (directory, path, records) = await CreateRaw();
+        try
+        {
+            var timing = records[1]["renderTiming"]!.AsObject();
+            foreach (var field in GeometryFields.Where(f => f.EndsWith("Count"))) timing[field] = 2;
+            timing["geometryPrepareTicks"] = 0; timing["geometryDrawTicks"] = 1; timing["geometryCleanupTicks"] = 0;
+            switch (shape)
+            {
+                case "invalid-clock":
+                    timing["geometryTimingValid"] = false;
+                    foreach (var field in GeometryFields.Where(f => f.EndsWith("Count"))) timing[field] = 0;
+                    foreach (var field in GeometryFields.Where(f => f.EndsWith("Ticks"))) timing[field] = null;
+                    break;
+                case "missing": timing.Remove("geometryTimingValid"); break;
+                case "negative": timing["geometryPrepareCount"] = -1; break;
+                case "count-type": timing["geometryPrepareCount"] = "2"; break;
+                case "count-overflow": timing["geometryPrepareCount"] = (long)int.MaxValue + 1; break;
+                case "count-null": timing["geometryDrawTicks"] = null; break;
+                case "draw-count": timing["geometryDrawCount"] = 3; break;
+                case "cleanup-count": timing["geometryCleanupCount"] = 1; break;
+                case "planned-count": timing["geometrySliceCount"] = 1; break;
+                case "outer": timing["geometryDrawTicks"] = 3; break;
+                case "missing-outer": timing["geometryTicks"] = null; break;
+                case "sum-overflow": timing["geometryPrepareTicks"] = long.MaxValue; break;
+                case "invalid-shape": timing["geometryTimingValid"] = false; break;
+                case "valid-type": timing["geometryTimingValid"] = "true"; break;
+                case "producer-ledger": records[^1]["producerFailureCount"] = 1; break;
+            }
+            File.WriteAllLines(path, records.Select(r => r.ToJsonString()));
+            var output = await Inspect(path);
+            Assert.Contains(shape is "normal" or "invalid-clock" ? "status=valid" : "status=invalid", output);
+            if (shape == "normal")
+            {
+                Assert.Contains("prepare=2 draw=2 cleanup=2", output);
+                Assert.Contains("stage=geometryPrepareTicks n=1", output);
+                Assert.Contains("stage=geometryUnclassifiedTicks n=1", output);
+            }
+            if (shape == "invalid-clock")
+            {
+                Assert.Contains("valid=0 invalid=1", output);
+                Assert.Contains("stage=geometryPrepareTicks n=0", output);
+            }
         }
         finally { Directory.Delete(directory, true); }
     }

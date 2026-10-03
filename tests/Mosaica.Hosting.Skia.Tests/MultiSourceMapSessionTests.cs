@@ -57,6 +57,16 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(faultStage is not (null or "DisposeInRender"), timing.Fault);
         Assert.Equal(faultStage == "BeginFrame" ? null : false, timing.NoOp);
         Assert.Equal(faultStage != "BeginFrame", timing.GeometryTicks.HasValue);
+        Assert.True(timing.GeometryTimingValid);
+        var reachedSlices = faultStage is "BeginFrame" or "DrawTileLayerSlice" ? 0 : frame.Items.Count;
+        Assert.Equal(reachedSlices, timing.GeometryPrepareCount);
+        Assert.Equal(reachedSlices, timing.GeometryDrawCount);
+        Assert.Equal(reachedSlices, timing.GeometryCleanupCount);
+        Assert.Equal(reachedSlices > 0, timing.GeometryPrepareTicks.HasValue);
+        Assert.Equal(reachedSlices > 0, timing.GeometryDrawTicks.HasValue);
+        Assert.Equal(reachedSlices > 0, timing.GeometryCleanupTicks.HasValue);
+        Assert.True(timing.GeometryTicks.GetValueOrDefault() >= timing.GeometryPrepareTicks.GetValueOrDefault()
+            + timing.GeometryDrawTicks.GetValueOrDefault() + timing.GeometryCleanupTicks.GetValueOrDefault());
         Assert.Equal(faultStage is not ("BeginFrame" or "DrawTileLayerSlice"), timing.LabelsTicks.HasValue);
         Assert.True(timing.TotalTicks >= timing.BeginFrameTicks.GetValueOrDefault()
             + timing.GeometryTicks.GetValueOrDefault() + timing.LabelsTicks.GetValueOrDefault()
@@ -125,6 +135,13 @@ public sealed class MultiSourceMapSessionTests
             Assert.Equal(view == zero, timing.NoOp);
             Assert.Equal(0, timing.TotalTicks);
             Assert.Equal(0, timing.GeometrySliceCount);
+            Assert.True(timing.GeometryTimingValid);
+            Assert.Equal(0, timing.GeometryPrepareCount);
+            Assert.Equal(0, timing.GeometryDrawCount);
+            Assert.Equal(0, timing.GeometryCleanupCount);
+            Assert.Null(timing.GeometryPrepareTicks);
+            Assert.Null(timing.GeometryDrawTicks);
+            Assert.Null(timing.GeometryCleanupTicks);
             Assert.Equal(0, timing.LabelPlacementCount);
             Assert.Equal(view == zero ? (long?)null : 0, timing.GeometryTicks);
             Assert.Equal(view == zero ? (long?)null : 0, timing.LabelsTicks);

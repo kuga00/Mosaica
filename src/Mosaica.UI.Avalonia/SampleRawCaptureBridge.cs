@@ -38,13 +38,19 @@ internal readonly record struct SampleRawEvent(
         value.RenderTiming is { } timing ? new SampleRenderTiming(
             timing.BeginFrameTicks, timing.GeometryTicks, timing.LabelsTicks, timing.TerminalTicks,
             timing.TotalTicks, timing.GeometrySliceCount, timing.LabelPlacementCount,
-            timing.IsComplete, timing.NoOp, timing.Fault) : null);
+            timing.IsComplete, timing.NoOp, timing.Fault,
+            timing.GeometryTimingValid, timing.GeometryPrepareTicks, timing.GeometryDrawTicks,
+            timing.GeometryCleanupTicks, timing.GeometryPrepareCount, timing.GeometryDrawCount,
+            timing.GeometryCleanupCount) : null);
 }
 
 internal readonly record struct SampleRenderTiming(
     long? BeginFrameTicks, long? GeometryTicks, long? LabelsTicks, long? TerminalTicks,
     long TotalTicks, int GeometrySliceCount, int LabelPlacementCount,
-    bool IsComplete, bool? NoOp, bool Fault);
+    bool IsComplete, bool? NoOp, bool Fault,
+    bool GeometryTimingValid = true,
+    long? GeometryPrepareTicks = null, long? GeometryDrawTicks = null, long? GeometryCleanupTicks = null,
+    int GeometryPrepareCount = 0, int GeometryDrawCount = 0, int GeometryCleanupCount = 0);
 
 /// <summary>Read-only drain and sanitized ledger handle; the MapControl owns the collector.</summary>
 internal sealed class SampleRawCaptureHandle

@@ -38,7 +38,7 @@ internal readonly record struct SampleRawCaptureResult(
 /// </summary>
 internal sealed class SampleRawCapture
 {
-    private const int SchemaVersion = 2;
+    private const int SchemaVersion = 3;
     private const int PublicationAvailable = 0;
     private const int WaitExpired = 1;
     private const int PublishStarted = 2;
@@ -400,6 +400,13 @@ internal sealed class SampleRawCapture
             if (timing.NoOp is { } noOp) writer.WriteBoolean("noOp", noOp);
             else writer.WriteNull("noOp");
             writer.WriteBoolean("fault", timing.Fault);
+            writer.WriteBoolean("geometryTimingValid", timing.GeometryTimingValid);
+            WriteNullableNumber(writer, "geometryPrepareTicks", timing.GeometryPrepareTicks);
+            WriteNullableNumber(writer, "geometryDrawTicks", timing.GeometryDrawTicks);
+            WriteNullableNumber(writer, "geometryCleanupTicks", timing.GeometryCleanupTicks);
+            writer.WriteNumber("geometryPrepareCount", timing.GeometryPrepareCount);
+            writer.WriteNumber("geometryDrawCount", timing.GeometryDrawCount);
+            writer.WriteNumber("geometryCleanupCount", timing.GeometryCleanupCount);
             writer.WriteEndObject();
         }
         else writer.WriteNullValue();

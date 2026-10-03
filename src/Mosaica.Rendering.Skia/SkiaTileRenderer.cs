@@ -348,14 +348,16 @@ public sealed partial class SkiaTileRenderer :
         SkiaRenderFrame frame,
         SkiaPreparedTile prepared,
         TilePlacement placement,
-        int documentLayerIndex)
-        => DrawTileCore(frame, prepared, placement, documentLayerIndex);
+        int documentLayerIndex,
+        GeometryTimingCapture? geometryTiming = null)
+        => DrawTileCore(frame, prepared, placement, documentLayerIndex, geometryTiming);
 
     private void DrawTileCore(
         SkiaRenderFrame frame,
         SkiaPreparedTile prepared,
         TilePlacement placement,
-        int? documentLayerIndex)
+        int? documentLayerIndex,
+        GeometryTimingCapture? geometryTiming = null)
     {
         ArgumentNullException.ThrowIfNull(frame);
         ArgumentNullException.ThrowIfNull(prepared);
@@ -378,6 +380,10 @@ public sealed partial class SkiaTileRenderer :
 
         var resources = new SkiaGeometryDrawResourceScope(_geometryDiagnostics);
         ExceptionDispatchInfo? primaryFailure = null;
+        var prepareStart = geometryTiming?.Begin(GeometryTimingStage.Prepare);
+        var prepareEnded = false;
+        var drawEntered = false;
+        long? drawStart = null;
         try
         {
             var viewport = frame.Viewport;
@@ -470,6 +476,10 @@ public sealed partial class SkiaTileRenderer :
                 }
             }
 
+            geometryTiming?.End(GeometryTimingStage.Prepare, prepareStart);
+            prepareEnded = true;
+            drawStart = geometryTiming?.Begin(GeometryTimingStage.Draw);
+            drawEntered = true;
             resources.BeginNativePhase();
 
             // Drawing starts only after every batch has passed both double and float checks.
@@ -515,7 +525,13 @@ public sealed partial class SkiaTileRenderer :
         {
             primaryFailure = ExceptionDispatchInfo.Capture(exception);
         }
+        finally
+        {
+            if (!prepareEnded) geometryTiming?.End(GeometryTimingStage.Prepare, prepareStart);
+            if (drawEntered) geometryTiming?.End(GeometryTimingStage.Draw, drawStart);
+        }
 
+        var cleanupStart = geometryTiming?.Begin(GeometryTimingStage.Cleanup);
         try
         {
             resources.Dispose();
@@ -524,6 +540,7 @@ public sealed partial class SkiaTileRenderer :
         {
             primaryFailure ??= ExceptionDispatchInfo.Capture(cleanupException);
         }
+        finally { geometryTiming?.End(GeometryTimingStage.Cleanup, cleanupStart); }
 
         primaryFailure?.Throw();
     }
@@ -546,11 +563,12 @@ public sealed partial class SkiaTileRenderer :
         SkiaRenderFrame frame,
         PreparedTileLease<SkiaPreparedTile> lease,
         TilePlacement placement,
-        int documentLayerIndex)
+        int documentLayerIndex,
+        GeometryTimingCapture? geometryTiming = null)
     {
         ArgumentNullException.ThrowIfNull(lease);
         using var pin = lease.AcquireDrawPin();
-        DrawTileLayerSlice(frame, pin.Raw, placement, documentLayerIndex);
+        DrawTileLayerSlice(frame, pin.Raw, placement, documentLayerIndex, geometryTiming);
     }
 
     private static SkiaPaintDescriptor? ResolveLayerPaint(

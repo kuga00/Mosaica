@@ -187,6 +187,15 @@ public sealed class SkiaRenderSurface : IRenderSurface
     }
 
     internal static SkiaRenderSurface ForTesting(
+        SKCanvas canvas,
+        SizeD backingSize,
+        PhysicalPoint viewportOriginPhysical,
+        bool canvasHasDeviceScale,
+        Action<SKImage> beforeDrawImageForTesting) =>
+        new(new SkiaCanvasAdapter(canvas, beforeDrawImageForTesting), null, false,
+            backingSize, viewportOriginPhysical, canvasHasDeviceScale);
+
+    internal static SkiaRenderSurface ForTesting(
         ICanvasAdapter canvas,
         SizeD backingSize,
         PhysicalPoint viewportOriginPhysical) =>

@@ -5,6 +5,7 @@ using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Style;
 using Mosaica.Rendering.Skia;
+using SkiaSharp;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -107,6 +108,924 @@ public sealed class MultiSourceMapSessionTests
             Assert.NotNull(timing.LabelsTicks);
             Assert.False(timing.Fault);
         }
+    }
+
+    [Theory]
+    [InlineData(1.0)]
+    [InlineData(1.75)]
+    public async Task E2b_SessionReusesGeometryAcrossLabelOnlyFrameAndDrawsLatestLabels(double deviceScale)
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(new SizeD(160, 120), deviceScale));
+        var context = GlobalMixedLabelContext();
+        var resolver = new BlockingResolver();
+        var queue = new RecordingR0Queue();
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.StartWithCorrelation(CreateSubmissionCorrelation(queue));
+        await WaitForAllBranchOutcomesAsync(session);
+
+        using var first = await AcquireAsync(session, static candidate =>
+            !candidate.IsComplete && candidate.Items.Count > 0
+            && candidate.LabelPlanForTesting.Placements.Count == 0);
+        await resolver.GlyphStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var firstKeyItems = first.Items.Select(static item => item.Key).ToArray();
+        Assert.True(first.SubmissionRevision > 0);
+        Assert.Empty(first.LabelPlanForTesting.Placements);
+
+        var firstPaths = new List<string>();
+        var firstDraws = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = firstPaths.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = firstDraws.Add;
+        try
+        {
+            _ = RenderBufferedFrame(first, explicitSrgb: true);
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+
+        Assert.Equal(new[] { "Miss", "Composite", "Published" }, firstPaths);
+        Assert.Equal(first.Items.Count, firstDraws.Count);
+        var missTiming = Assert.IsType<R0RenderTiming>(queue.Events.Last(
+            static item => item.Kind == R0InternalEventKind.SkiaDrawCompleted).RenderTiming);
+        Assert.True(missTiming.GeometryTimingValid);
+        Assert.Equal(first.Items.Count, missTiming.GeometryPrepareCount);
+        Assert.Equal(first.Items.Count, missTiming.GeometryDrawCount);
+        Assert.Equal(first.Items.Count, missTiming.GeometryCleanupCount);
+        Assert.NotNull(missTiming.GeometryTicks);
+        Assert.NotNull(missTiming.GeometryPrepareTicks);
+        Assert.NotNull(missTiming.GeometryDrawTicks);
+        Assert.NotNull(missTiming.GeometryCleanupTicks);
+        Assert.True(missTiming.GeometryTicks!.Value >= missTiming.GeometryPrepareTicks!.Value
+            + missTiming.GeometryDrawTicks!.Value + missTiming.GeometryCleanupTicks!.Value);
+        var geometryBytes = checked((long)Math.Ceiling(viewport.Metrics.PhysicalSize.Width)
+            * (long)Math.Ceiling(viewport.Metrics.PhysicalSize.Height) * 4);
+        Assert.Equal((1, 0, 0, geometryBytes), session.GeometryRasterCacheForTesting.Snapshot);
+
+        resolver.ReleaseGlyph.TrySetResult(StyleAssetResult.FromFound(GlyphPbf(65, 66)));
+        using var second = await AcquireAsync(session, candidate =>
+            candidate.IsComplete && candidate.Items.Count == first.Items.Count
+            && candidate.LabelPlanForTesting.Placements.Count > 0
+            && candidate.SubmissionRevision == first.SubmissionRevision
+            && candidate.InvalidationSequence > first.InvalidationSequence);
+        Assert.NotSame(first.LabelPlanForTesting, second.LabelPlanForTesting);
+        Assert.Equal(firstKeyItems, second.Items.Select(static item => item.Key).ToArray());
+        Assert.Equal(first.Generation, second.Generation);
+        Assert.Equal(first.SubmissionRevision, second.SubmissionRevision);
+        Assert.True(second.InvalidationSequence > first.InvalidationSequence);
+        Assert.NotEmpty(second.LabelPlanForTesting.Placements);
+
+        var secondPaths = new List<string>();
+        var secondDraws = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = secondPaths.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = secondDraws.Add;
+        uint[] reusedPixels;
+        try
+        {
+            reusedPixels = RenderBufferedFrame(second, explicitSrgb: false);
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+        Assert.Equal(new[] { "Hit", "Composite" }, secondPaths);
+        Assert.Empty(secondDraws);
+        var hitTiming = Assert.IsType<R0RenderTiming>(queue.Events.Last(
+            static item => item.Kind == R0InternalEventKind.SkiaDrawCompleted).RenderTiming);
+        Assert.True(hitTiming.GeometryTimingValid);
+        Assert.Equal(0, hitTiming.GeometryPrepareCount);
+        Assert.Equal(0, hitTiming.GeometryDrawCount);
+        Assert.Equal(0, hitTiming.GeometryCleanupCount);
+        Assert.Null(hitTiming.GeometryDrawTicks);
+        Assert.NotNull(hitTiming.GeometryTicks);
+        Assert.Empty(queue.ProducerFailures);
+        Assert.Equal((1, 0, 0, geometryBytes), session.GeometryRasterCacheForTesting.Snapshot);
+
+        var directPixels = RenderBufferedFrame(second, explicitSrgb: false, direct: true);
+        var parity = ComparePixelArrays(reusedPixels, directPixels);
+        Console.WriteLine($"E2b target=null scale={deviceScale} backing=viewport+64x48 path=hit differingPixels={parity.DifferingPixels} maxChannelDifference={parity.MaximumChannelDifference} totalChannelDifference={parity.TotalChannelDifference}");
+        Assert.True(parity.MaximumChannelDifference <= 1,
+            $"The approved CPU-raster display gate is 1 LSB; observed {parity}.");
+
+        var translatedPaths = new List<string>();
+        var translatedDraws = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = translatedPaths.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = translatedDraws.Add;
+        uint[] explicitSrgbPixels;
+        try
+        {
+            explicitSrgbPixels = RenderBufferedFrame(second, explicitSrgb: true, originX: 5);
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+        Assert.Equal(new[] { "Miss", "Composite", "Published" }, translatedPaths);
+        Assert.Equal(second.Items.Count, translatedDraws.Count);
+
+        translatedPaths.Clear();
+        translatedDraws.Clear();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = translatedPaths.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = translatedDraws.Add;
+        try
+        {
+            explicitSrgbPixels = RenderBufferedFrame(second, explicitSrgb: true, originX: 5);
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+        Assert.Equal(new[] { "Hit", "Composite" }, translatedPaths);
+        Assert.Empty(translatedDraws);
+        var directSrgbPixels = RenderBufferedFrame(
+            second, explicitSrgb: true, direct: true, originX: 5);
+        var translatedParity = ComparePixelArrays(explicitSrgbPixels, directSrgbPixels);
+        Console.WriteLine($"E2b target=explicit-srgb translation=(5,0) scale={deviceScale} backing=viewport+64x48 padding={viewport.Camera.PaddingLogical} path=hit differingPixels={translatedParity.DifferingPixels} maxChannelDifference={translatedParity.MaximumChannelDifference} totalChannelDifference={translatedParity.TotalChannelDifference}");
+        Assert.True(translatedParity.MaximumChannelDifference <= 1,
+            $"The approved CPU-raster display gate is 1 LSB; observed {translatedParity}.");
+    }
+
+    [Fact]
+    public async Task E2b_BorrowedImageAndChargeSurviveGenerationRetirementAndSessionDispose()
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(new SizeD(160, 120), 1.75));
+        var disposedImages = new ConcurrentQueue<SKImage>();
+        var cache = new GeometryRasterCache(0, disposedObserver: disposedImages.Enqueue);
+        await using var session = new MultiSourceMapSession(
+            viewport, geometryRasterCacheForTesting: cache);
+        var context = PixelParityContext();
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+
+        var frame = await AcquireAsync(session, static candidate =>
+            candidate.IsComplete && candidate.Items.Count > 0);
+        using var hitEntered = new ManualResetEventSlim();
+        using var releaseHit = new ManualResetEventSlim();
+        var paths = new ConcurrentQueue<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = path =>
+        {
+            paths.Enqueue(path);
+            if (path == "Hit")
+            {
+                hitEntered.Set();
+                if (!releaseHit.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("The borrowed-image render was not released.");
+            }
+        };
+        try
+        {
+            _ = RenderBufferedFrame(frame, explicitSrgb: true);
+            Assert.Equal(new[] { "Miss", "Composite", "Published" }, paths.ToArray());
+            paths.Clear();
+            var geometryBytes = checked((long)Math.Ceiling(viewport.Metrics.PhysicalSize.Width)
+                * (long)Math.Ceiling(viewport.Metrics.PhysicalSize.Height) * 4);
+            Assert.Equal((1, 0, 0, geometryBytes), cache.Snapshot);
+
+            var hitRender = Task.Run(() => RenderBufferedFrame(frame, explicitSrgb: true));
+            Assert.True(hitEntered.Wait(TimeSpan.FromSeconds(5)), "The frame never borrowed the cached image.");
+            session.SetViewport(new ViewportSnapshot(
+                new CameraState(new WorldXY(1, 0), 0, 13, viewport.Camera.PaddingLogical),
+                viewport.Metrics));
+            await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal((0, 1, 0, geometryBytes), cache.Snapshot);
+            Assert.Empty(disposedImages);
+            releaseHit.Set();
+            _ = await hitRender.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(new[] { "Hit", "Composite" }, paths.ToArray());
+            Assert.Equal((0, 0, 0, 0L), cache.Snapshot);
+            Assert.Single(disposedImages);
+        }
+        finally
+        {
+            releaseHit.Set();
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            frame.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData("camera")]
+    [InlineData("zoom")]
+    [InlineData("padding")]
+    public async Task E2b_CameraZoomAndPaddingChangesMissThroughSessionFrameRender(string change)
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(new SizeD(160, 120), 1.75));
+        var context = PixelParityContext();
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+
+        var firstGeneration = session.Generation;
+        using (var first = await AcquireAsync(session, candidate =>
+            candidate.IsComplete && candidate.Items.Count > 0 && candidate.Generation == firstGeneration))
+        {
+            var initialPaths = new List<string>();
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = initialPaths.Add;
+            try { _ = RenderBufferedFrame(first, explicitSrgb: true); }
+            finally { MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null; }
+            Assert.Equal(new[] { "Miss", "Composite", "Published" }, initialPaths);
+        }
+
+        var camera = change switch
+        {
+            "camera" => new CameraState(new WorldXY(1, 0), viewport.Camera.BearingDegrees,
+                viewport.Camera.Zoom, viewport.Camera.PaddingLogical),
+            "zoom" => new CameraState(viewport.Camera.CenterWorld, viewport.Camera.BearingDegrees,
+                viewport.Camera.Zoom + 1, viewport.Camera.PaddingLogical),
+            "padding" => new CameraState(viewport.Camera.CenterWorld, viewport.Camera.BearingDegrees,
+                viewport.Camera.Zoom, new Insets(8, 3, 2, 1)),
+            _ => throw new ArgumentOutOfRangeException(nameof(change)),
+        };
+        session.SetViewport(new ViewportSnapshot(camera, viewport.Metrics));
+        using var changed = await AcquireAsync(session, candidate =>
+            candidate.IsComplete && candidate.Items.Count > 0 && candidate.Generation > firstGeneration);
+        var paths = new List<string>();
+        var draws = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = paths.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = draws.Add;
+        try { _ = RenderBufferedFrame(changed, explicitSrgb: true); }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+
+        Assert.Equal(new[] { "Miss", "Composite", "Published" }, paths);
+        Assert.Equal(changed.Items.Count, draws.Count);
+        var snapshot = session.GeometryRasterCacheForTesting.Snapshot;
+        var geometryBytes = checked((long)Math.Ceiling(viewport.Metrics.PhysicalSize.Width)
+            * (long)Math.Ceiling(viewport.Metrics.PhysicalSize.Height) * 4);
+        Assert.Equal((1, 0, 0, geometryBytes), snapshot);
+    }
+
+    [Fact]
+    public async Task E2b_GeometryInputChangeAndIncompleteAdditionalSourceMissWithoutWhiteFrame()
+    {
+        var context = TwoSourceFillContext();
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(new SizeD(160, 120), 1.75));
+        var blocked = new BlockingMixedGeometrySource("b");
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+        [
+            new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a")),
+            new(new CompositeSourceIdentity(Guid.NewGuid(), "b"), blocked),
+        ]);
+        session.Start();
+        using var incomplete = await AcquireAsync(session, static candidate =>
+            !candidate.IsComplete && candidate.Items.Count > 0);
+        await blocked.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Single(incomplete.Items);
+        var paths = new List<string>();
+        var draws = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = paths.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = draws.Add;
+        try
+        {
+            var pixels = RenderBufferedFrame(incomplete, explicitSrgb: true);
+            Assert.Contains(pixels, static pixel => pixel != (uint)SKColors.White);
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+            blocked.Release.TrySetResult(true);
+        }
+        Assert.Equal(new[] { "Miss", "Composite", "Published" }, paths);
+        Assert.Single(draws);
+
+        using var complete = await AcquireAsync(session, static candidate => candidate.IsComplete);
+        Assert.Equal(2, complete.Items.Count);
+        var completePaths = new List<string>();
+        var completeDraws = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = completePaths.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = completeDraws.Add;
+        try
+        {
+            _ = RenderBufferedFrame(complete, explicitSrgb: true);
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+        Assert.Equal(new[] { "Miss", "Composite", "Published" }, completePaths);
+        Assert.Equal(2, completeDraws.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task E2b_GenerationTransitionInvalidatesCacheBeforePublishingSessionGeneration(bool changeViewport)
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, Insets.Zero),
+            new ViewportMetrics(new SizeD(160, 120), 1));
+        var disposedImages = new ConcurrentQueue<(SKImage Image, bool SessionGateEntered)>();
+        MultiSourceMapSession? sessionForDisposeObserver = null;
+        using var cache = new GeometryRasterCache(
+            0,
+            maximumBytes: 128,
+            maximumSide: 8,
+            disposedObserver: image => disposedImages.Enqueue((image, sessionForDisposeObserver!.IsGateEnteredForTesting)));
+        await using var session = new MultiSourceMapSession(viewport, geometryRasterCacheForTesting: cache);
+        sessionForDisposeObserver = session;
+
+        var context = GlobalMixedLabelContext();
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+
+        if (changeViewport)
+        {
+            session.Start();
+            using var priorFrame = await AcquireAsync(session, static frame => frame.Items.Count > 0);
+            Assert.Equal(session.Generation, priorFrame.Generation);
+        }
+
+        var oldGeneration = session.Generation;
+        var oldFlightKey = GenerationTransitionKey(oldGeneration, viewport, originX: 0);
+        var oldCandidateKey = GenerationTransitionKey(oldGeneration, viewport, originX: 1);
+        Assert.True(cache.TryReserve(oldFlightKey, out var oldFlightReservation));
+        Assert.True(cache.TryReserve(oldCandidateKey, out var oldCandidateReservation));
+        var oldCandidateImage = CreateGenerationTransitionImage();
+        Assert.True(cache.TryPublish(oldCandidateReservation!, oldCandidateImage));
+
+        using var transitionPaused = new ManualResetEventSlim();
+        using var resumeTransition = new ManualResetEventSlim();
+        var order = new ConcurrentQueue<string>();
+        session.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = nextGeneration =>
+        {
+            order.Enqueue("cache-admission-invalidated");
+            if (nextGeneration != oldGeneration + 1)
+                throw new InvalidOperationException("Unexpected next session generation.");
+            transitionPaused.Set();
+            if (!resumeTransition.Wait(TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("Generation transition was not released.");
+        };
+
+        var transition = Task.Run(() =>
+        {
+            if (changeViewport)
+            {
+                session.SetViewport(new ViewportSnapshot(
+                    new CameraState(new WorldXY(1, 0), 0, 13, Insets.Zero),
+                    viewport.Metrics));
+            }
+            else
+            {
+                session.Start();
+            }
+        });
+        var generationReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<long>? generationRead = null;
+        SKImage? staleImage = null;
+        try
+        {
+            Assert.True(transitionPaused.Wait(TimeSpan.FromSeconds(5)));
+            generationRead = Task.Run(() =>
+            {
+                generationReadStarted.TrySetResult();
+                return session.Generation;
+            });
+            await generationReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(generationRead.IsCompleted);
+
+            staleImage = CreateGenerationTransitionImage();
+            var stalePublished = await Task.Run(() => cache.TryPublish(oldFlightReservation!, staleImage))
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(stalePublished);
+            order.Enqueue("old-flight-publish-rejected");
+
+            resumeTransition.Set();
+            await transition.WaitAsync(TimeSpan.FromSeconds(5));
+            var expectedGeneration = oldGeneration + 1;
+            Assert.Equal(expectedGeneration, await generationRead.WaitAsync(TimeSpan.FromSeconds(5)));
+            order.Enqueue("session-generation-published");
+
+            using var frame = await AcquireAsync(session, candidate =>
+                candidate.Generation == expectedGeneration && candidate.Items.Count > 0);
+            Assert.Equal(expectedGeneration, frame.Generation);
+            order.Enqueue("new-generation-frame-acquired");
+
+            Assert.Equal(
+                new[]
+                {
+                    "cache-admission-invalidated",
+                    "old-flight-publish-rejected",
+                    "session-generation-published",
+                    "new-generation-frame-acquired",
+                },
+                order.ToArray());
+            Assert.Equal(0, cache.Snapshot.ReservationCount);
+            Assert.Equal(0, cache.PendingCleanupCount);
+            Assert.All(disposedImages, item => Assert.False(item.SessionGateEntered));
+            Assert.Single(disposedImages, item => ReferenceEquals(item.Image, oldCandidateImage));
+            Assert.Single(disposedImages, item => ReferenceEquals(item.Image, staleImage));
+        }
+        finally
+        {
+            resumeTransition.Set();
+            if (!transition.IsCompleted)
+                await transition.WaitAsync(TimeSpan.FromSeconds(5));
+            if (generationRead is { IsCompleted: false })
+                await generationRead.WaitAsync(TimeSpan.FromSeconds(5));
+            oldFlightReservation!.Dispose();
+            oldCandidateReservation!.Dispose();
+            staleImage?.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task E2b_StopCallbackFailureCompletesGenerationAndRunsDeferredCacheCleanup()
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, Insets.Zero),
+            new ViewportMetrics(new SizeD(160, 120), 1));
+        var disposedImages = new ConcurrentQueue<(SKImage Image, bool SessionGateEntered)>();
+        MultiSourceMapSession? sessionForDisposeObserver = null;
+        using var cache = new GeometryRasterCache(
+            0,
+            maximumBytes: 128,
+            maximumSide: 8,
+            disposedObserver: image => disposedImages.Enqueue((image, sessionForDisposeObserver!.IsGateEnteredForTesting)));
+        await using var session = new MultiSourceMapSession(viewport, geometryRasterCacheForTesting: cache);
+        sessionForDisposeObserver = session;
+
+        var context = GlobalMixedLabelContext();
+        session.SetContent(
+            context.Style,
+            new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using (var initialFrame = await AcquireAsync(session, static frame => frame.Items.Count > 0))
+            Assert.Equal(session.Generation, initialFrame.Generation);
+
+        var oldGeneration = session.Generation;
+        var oldCandidateKey = GenerationTransitionKey(oldGeneration, viewport, originX: 1);
+        Assert.True(cache.TryReserve(oldCandidateKey, out var oldCandidateReservation));
+        var oldCandidateImage = CreateGenerationTransitionImage();
+        Assert.True(cache.TryPublish(oldCandidateReservation!, oldCandidateImage));
+
+        var callbackFailure = new InvalidOperationException("synthetic stop transition callback failure");
+        session.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = nextGeneration =>
+        {
+            Assert.Equal(oldGeneration + 1, nextGeneration);
+            throw callbackFailure;
+        };
+
+        try
+        {
+            Assert.Same(callbackFailure, Assert.Throws<InvalidOperationException>(session.Stop));
+            Assert.False(session.IsRunningForTesting);
+            Assert.Equal(oldGeneration + 1, session.Generation);
+            Assert.Equal((0, 0, 0, 0L), cache.Snapshot);
+            Assert.Equal(0, cache.PendingCleanupCount);
+            var disposedCandidate = Assert.Single(disposedImages);
+            Assert.Same(oldCandidateImage, disposedCandidate.Image);
+            Assert.False(disposedCandidate.SessionGateEntered);
+
+            session.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = null;
+            session.Start();
+            var expectedGeneration = oldGeneration + 2;
+            using var resumedFrame = await AcquireAsync(session, candidate =>
+                candidate.Generation == expectedGeneration && candidate.Items.Count > 0);
+            Assert.Equal(expectedGeneration, resumedFrame.Generation);
+        }
+        finally
+        {
+            session.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = null;
+            oldCandidateReservation!.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData("budget")]
+    [InlineData("no-op")]
+    public async Task E2b_BudgetAndNoOpBuildRefusalFallBackToCanonicalGeometryOnce(string refusal)
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(new SizeD(160, 120), 1.75));
+        var cache = refusal == "budget" ? new GeometryRasterCache(0, maximumBytes: 0) : null;
+        var context = refusal == "budget"
+            ? PixelParityContext()
+            : StyleDocumentContext.Load(
+                System.Text.Encoding.UTF8.GetBytes("""{"version":8,"sources":{},"layers":[]}"""),
+                new StyleBaseLocation("base"));
+        await using var session = new MultiSourceMapSession(viewport, geometryRasterCacheForTesting: cache);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            refusal == "budget"
+                ? [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]
+                : []);
+        session.Start();
+        using var frame = await AcquireAsync(session, static candidate => candidate.IsComplete);
+        Assert.Equal(refusal == "budget", frame.Items.Count > 0);
+
+        var paths = new List<string>();
+        var draws = new List<string>();
+        var fallbackCount = 0;
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = paths.Add;
+        MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = () => fallbackCount++;
+        SkiaTileRenderer.LayerDrawObserverForTesting = draws.Add;
+        try
+        {
+            _ = RenderBufferedFrame(frame, explicitSrgb: true);
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+
+        Assert.Equal(new[] { "Miss", "BuildRefused" }, paths);
+        Assert.Equal(1, fallbackCount);
+        Assert.Equal(frame.Items.Count, draws.Count);
+        Assert.Equal((0, 0, 0, 0L), session.GeometryRasterCacheForTesting.Snapshot);
+    }
+
+    [Fact]
+    public async Task E2b_NarrowStartClipFaultsBeforeCacheAdmissionOrCanonicalDraw()
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(new SizeD(160, 120), 1.75));
+        var context = PixelParityContext();
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using var frame = await AcquireAsync(session, static candidate => candidate.IsComplete && candidate.Items.Count > 0);
+
+        var physical = viewport.Metrics.PhysicalSize;
+        var width = checked((int)Math.Ceiling(physical.Width) + 64);
+        var height = checked((int)Math.Ceiling(physical.Height) + 48);
+        using var colorSpace = SKColorSpace.CreateSrgb();
+        using var target = SKSurface.Create(new SKImageInfo(
+            width, height, SKColorType.Rgba8888, SKAlphaType.Premul, colorSpace))!;
+        var scale = (float)viewport.Metrics.DeviceScale;
+        target.Canvas.Scale(scale);
+        target.Canvas.ClipRect(new SKRect(0, 0, width / (2 * scale), height / scale));
+        using var surface = SkiaRenderSurface.Borrow(
+            target.Canvas, new SizeD(width, height), new PhysicalPoint(0, 0), canvasHasDeviceScale: true);
+
+        var paths = new List<string>();
+        var stages = new List<string>();
+        var draws = 0;
+        var fallbackCount = 0;
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = paths.Add;
+        MultiSourceMapFrame.RenderStageObserverForTesting = stages.Add;
+        MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = () => fallbackCount++;
+        SkiaTileRenderer.LayerDrawObserverForTesting = _ => draws++;
+        Exception? observed;
+        try { observed = Record.Exception(() => frame.Render(surface)); }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            MultiSourceMapFrame.RenderStageObserverForTesting = null;
+            MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+
+        Assert.NotNull(observed);
+        Assert.Contains("BeginFrame", stages);
+        Assert.DoesNotContain("DrawLabels", stages);
+        Assert.Empty(paths);
+        Assert.Equal(0, fallbackCount);
+        Assert.Equal(0, draws);
+        Assert.Equal((0, 0, 0, 0L), session.GeometryRasterCacheForTesting.Snapshot);
+    }
+
+    [Theory]
+    [InlineData("composition")]
+    [InlineData("stale-publish")]
+    public async Task E2b_RasterPrimaryFailureSurvivesImageCleanupFailureAndRetainsOwnerUntilRetry(string failureStage)
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(new SizeD(160, 120), 1.75));
+        var context = PixelParityContext();
+        var primary = new InvalidOperationException($"synthetic {failureStage} primary failure");
+        var cleanupFailure = new InvalidOperationException("synthetic build-image cleanup failure");
+        var physical = viewport.Metrics.PhysicalSize;
+        var imageBytes = checked((long)Math.Ceiling(physical.Width) * (long)Math.Ceiling(physical.Height) * 4);
+        var unpublishedDisposeCalls = 0;
+        var imageDisposeCalls = 0;
+        using var cache = new GeometryRasterCache(
+            0,
+            maximumBytes: imageBytes * 2,
+            unpublishedImageDisposer: image =>
+            {
+                if (failureStage == "stale-publish" && Interlocked.Increment(ref unpublishedDisposeCalls) == 1)
+                    throw primary;
+                image.Dispose();
+            });
+        await using var session = new MultiSourceMapSession(
+            viewport,
+            geometryRasterCacheForTesting: cache,
+            geometryRasterBuilderFactoryForTesting: (renderer, rasterCache) => new GeometryRasterBuilder(
+                renderer,
+                rasterCache,
+                imageDisposer: image =>
+                {
+                    if (Interlocked.Increment(ref imageDisposeCalls) == 1) throw cleanupFailure;
+                    image.Dispose();
+                }));
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using var frame = await AcquireAsync(session, static candidate => candidate.IsComplete && candidate.Items.Count > 0);
+
+        var paths = new List<string>();
+        var drawCount = 0;
+        var fallbackCount = 0;
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = path =>
+        {
+            paths.Add(path);
+            if (failureStage == "stale-publish" && path == "Composite")
+                cache.AdvanceGeneration(frame.Generation + 1);
+        };
+        MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = () => fallbackCount++;
+        SkiaTileRenderer.LayerDrawObserverForTesting = _ => drawCount++;
+        Exception? observed;
+        try
+        {
+            if (failureStage == "composition")
+            {
+                var width = checked((int)Math.Ceiling(physical.Width) + 64);
+                var height = checked((int)Math.Ceiling(physical.Height) + 48);
+                using var colorSpace = SKColorSpace.CreateSrgb();
+                using var target = SKSurface.Create(new SKImageInfo(
+                    width, height, SKColorType.Rgba8888, SKAlphaType.Premul, colorSpace))!;
+                target.Canvas.Scale((float)viewport.Metrics.DeviceScale);
+                using var surface = SkiaRenderSurface.ForTesting(
+                    target.Canvas, new SizeD(width, height), new PhysicalPoint(0, 0),
+                    canvasHasDeviceScale: true, beforeDrawImageForTesting: _ => throw primary);
+                observed = Record.Exception(() => frame.Render(surface));
+            }
+            else
+            {
+                observed = Record.Exception(() => RenderBufferedFrame(frame, explicitSrgb: true));
+            }
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+
+        Assert.Same(primary, observed);
+        Assert.Equal(failureStage == "composition" ? new[] { "Miss" } : new[] { "Miss", "Composite" }, paths);
+        Assert.Equal(frame.Items.Count, drawCount);
+        Assert.Equal(0, fallbackCount);
+        Assert.Equal(failureStage == "stale-publish" ? 1 : 0, unpublishedDisposeCalls);
+        Assert.Equal(1, imageDisposeCalls);
+        Assert.Equal((0, 0, 1, imageBytes), cache.Snapshot);
+        Assert.Equal(1, cache.PendingCleanupCount);
+
+        cache.RetryPendingCleanups();
+
+        Assert.Equal(2, imageDisposeCalls);
+        Assert.Equal(0, cache.PendingCleanupCount);
+        Assert.Equal((0, 0, 0, 0L), cache.Snapshot);
+        Assert.Equal(frame.Items.Count, drawCount);
+    }
+
+    [Fact]
+    public async Task E2b_HitCompositionFailureRemainsPrimaryWhenLeaseCleanupAlsoThrows()
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(new SizeD(160, 120), 1.75));
+        var context = PixelParityContext();
+        var primary = new InvalidOperationException("synthetic hit composition failure");
+        var cleanupFailure = new InvalidOperationException("synthetic hit lease cleanup failure");
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using var frame = await AcquireAsync(session, static candidate => candidate.IsComplete && candidate.Items.Count > 0);
+        _ = RenderBufferedFrame(frame, explicitSrgb: true);
+        var cachedBytes = session.GeometryRasterCacheForTesting.Snapshot.AccountedBytes;
+        Assert.True(cachedBytes > 0);
+
+        var paths = new List<string>();
+        var drawCount = 0;
+        var fallbackCount = 0;
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = paths.Add;
+        MultiSourceMapFrame.GeometryRasterLeaseCleanupObserverForTesting = () => throw cleanupFailure;
+        MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = () => fallbackCount++;
+        SkiaTileRenderer.LayerDrawObserverForTesting = _ => drawCount++;
+        Exception? observed;
+        try
+        {
+            var physical = viewport.Metrics.PhysicalSize;
+            var width = checked((int)Math.Ceiling(physical.Width) + 64);
+            var height = checked((int)Math.Ceiling(physical.Height) + 48);
+            using var colorSpace = SKColorSpace.CreateSrgb();
+            using var target = SKSurface.Create(new SKImageInfo(
+                width, height, SKColorType.Rgba8888, SKAlphaType.Premul, colorSpace))!;
+            target.Canvas.Scale((float)viewport.Metrics.DeviceScale);
+            using var surface = SkiaRenderSurface.ForTesting(
+                target.Canvas, new SizeD(width, height), new PhysicalPoint(0, 0),
+                canvasHasDeviceScale: true, beforeDrawImageForTesting: _ => throw primary);
+            observed = Record.Exception(() => frame.Render(surface));
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            MultiSourceMapFrame.GeometryRasterLeaseCleanupObserverForTesting = null;
+            MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+
+        Assert.Same(primary, observed);
+        Assert.Equal(new[] { "Hit" }, paths);
+        Assert.Equal(0, drawCount);
+        Assert.Equal(0, fallbackCount);
+        Assert.Equal((1, 0, 0, cachedBytes), session.GeometryRasterCacheForTesting.Snapshot);
+        Assert.Equal(0, session.GeometryRasterCacheForTesting.PendingCleanupCount);
+    }
+
+    [Theory]
+    [InlineData("geometry")]
+    [InlineData("restore")]
+    [InlineData("snapshot")]
+    [InlineData("composition")]
+    public async Task E2b_RenderFaultDoesNotRetryCanonicalGeometry(string faultStage)
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(new SizeD(160, 120), 1.75));
+        var context = PixelParityContext();
+        var failure = new InvalidOperationException($"synthetic {faultStage} failure");
+        var restoreFailure = new InvalidOperationException("synthetic restore failure");
+        SKSurface? offscreen = null;
+        await using var session = new MultiSourceMapSession(
+            viewport,
+            geometryRasterBuilderFactoryForTesting: (renderer, cache) => new GeometryRasterBuilder(
+                renderer,
+                cache,
+                surfaceFactory: faultStage == "restore"
+                    ? (width, height, colorSpace) =>
+                    {
+                        offscreen = SKSurface.Create(new SKImageInfo(
+                            width, height, SKColorType.Rgba8888, SKAlphaType.Premul, colorSpace));
+                        if (offscreen is null) return null;
+                        return SkiaRenderSurface.ForTesting(
+                            new ThrowingRestoreAdapter(offscreen.Canvas, restoreFailure),
+                            new SizeD(width, height), new PhysicalPoint(0, 0));
+                    }
+                    : null,
+                snapshotter: faultStage == "snapshot" ? _ => throw failure : null,
+                surfaceDisposer: faultStage == "restore"
+                    ? surface =>
+                    {
+                        surface.Dispose();
+                        offscreen?.Dispose();
+                        offscreen = null;
+                    }
+                    : null));
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using var frame = await AcquireAsync(session, static candidate => candidate.IsComplete && candidate.Items.Count > 0);
+
+        var paths = new List<string>();
+        var draws = 0;
+        var fallbackCount = 0;
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = paths.Add;
+        MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = () => fallbackCount++;
+        SkiaTileRenderer.LayerDrawObserverForTesting = _ =>
+        {
+            draws++;
+            if (faultStage == "geometry" && draws == 1) throw failure;
+        };
+        Exception? observed;
+        try
+        {
+            if (faultStage == "composition")
+            {
+                var physical = viewport.Metrics.PhysicalSize;
+                var width = checked((int)Math.Ceiling(physical.Width) + 64);
+                var height = checked((int)Math.Ceiling(physical.Height) + 48);
+                using var colorSpace = SKColorSpace.CreateSrgb();
+                using var target = SKSurface.Create(new SKImageInfo(
+                    width, height, SKColorType.Rgba8888, SKAlphaType.Premul, colorSpace))!;
+                target.Canvas.Scale((float)viewport.Metrics.DeviceScale);
+                using var surface = SkiaRenderSurface.ForTesting(
+                    target.Canvas, new SizeD(width, height), new PhysicalPoint(0, 0),
+                    canvasHasDeviceScale: true, beforeDrawImageForTesting: _ => throw failure);
+                observed = Record.Exception(() => frame.Render(surface));
+            }
+            else
+            {
+                observed = Record.Exception(() => RenderBufferedFrame(frame, explicitSrgb: true));
+            }
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            MultiSourceMapFrame.CanonicalGeometryFallbackObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+
+        Assert.Same(faultStage == "restore" ? restoreFailure : failure, observed);
+        Assert.Equal(new[] { "Miss" }, paths);
+        Assert.Equal(0, fallbackCount);
+        Assert.Equal(faultStage == "geometry" ? 1 : frame.Items.Count, draws);
+        if (faultStage == "restore")
+        {
+            session.GeometryRasterCacheForTesting.RetryPendingCleanups();
+            Assert.Equal(0, session.GeometryRasterCacheForTesting.PendingCleanupCount);
+        }
+        Assert.Equal((0, 0, 0, 0L), session.GeometryRasterCacheForTesting.Snapshot);
+    }
+
+    [Theory]
+    [InlineData("bgra")]
+    [InlineData("linear-profile")]
+    [InlineData("scale-mismatch")]
+    [InlineData("half-pixel-translation")]
+    [InlineData("fractional-physical-size")]
+    [InlineData("surface-absent")]
+    public async Task E2b_UnsupportedTargetFallsBackOnceWithoutBorrowBuildOrComposition(string condition)
+    {
+        var logicalSize = condition == "fractional-physical-size"
+            ? new SizeD(160.2, 120)
+            : new SizeD(160, 120);
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 13, new Insets(4, 3, 2, 1)),
+            new ViewportMetrics(logicalSize, 1.75));
+        var context = PixelParityContext();
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using var frame = await AcquireAsync(session, static candidate =>
+            candidate.IsComplete && candidate.Items.Count > 0);
+
+        var paths = new List<string>();
+        var draws = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = paths.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = draws.Add;
+        try
+        {
+            if (condition == "surface-absent")
+            {
+                var physical = frame.Viewport.Metrics.PhysicalSize;
+                var width = checked((int)Math.Ceiling(physical.Width) + 64);
+                var height = checked((int)Math.Ceiling(physical.Height) + 48);
+                using var bitmap = new SKBitmap(new SKImageInfo(
+                    width, height, SKColorType.Rgba8888, SKAlphaType.Premul));
+                using var canvas = new SKCanvas(bitmap);
+                canvas.Scale((float)frame.Viewport.Metrics.DeviceScale);
+                using var surface = SkiaRenderSurface.ForTesting(
+                    canvas, new SizeD(width, height), new PhysicalPoint(0, 0),
+                    canvasHasDeviceScale: true, beforeDrawImageForTesting: static _ => { });
+                Assert.Null(surface.Canvas.Surface);
+                frame.Render(surface);
+            }
+            else
+            {
+                _ = RenderBufferedFrame(
+                    frame,
+                    explicitSrgb: false,
+                    direct: false,
+                    colorType: condition == "bgra" ? SKColorType.Bgra8888 : SKColorType.Rgba8888,
+                    linearProfile: condition == "linear-profile",
+                    startScale: condition == "scale-mismatch" ? 2f : null,
+                    originX: condition == "half-pixel-translation" ? 0.5 : 0);
+            }
+        }
+        finally
+        {
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = null;
+            SkiaTileRenderer.LayerDrawObserverForTesting = null;
+        }
+
+        Assert.Equal(new[] { "Unsupported" }, paths);
+        Assert.Equal(frame.Items.Count, draws.Count);
+        Assert.Equal((0, 0, 0, 0L), session.GeometryRasterCacheForTesting.Snapshot);
     }
 
     [Fact]
@@ -6376,6 +7295,18 @@ public sealed class MultiSourceMapSessionTests
             new StyleBaseLocation("base"));
     }
 
+    private static StyleDocumentContext TwoSourceFillContext()
+    {
+        const string json = """
+            {"version":8,"sources":{"a":{"type":"vector","tiles":["x"]},"b":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"a-fill","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#336699","fill-opacity":1}},
+              {"id":"b-fill","type":"fill","source":"b","source-layer":"land","paint":{"fill-color":"#993366","fill-opacity":1}}]}
+            """;
+        return StyleDocumentContext.Load(
+            System.Text.Encoding.UTF8.GetBytes(json),
+            new StyleBaseLocation("base"));
+    }
+
     private static StyleDocumentContext GlobalLineContext(bool singleSource = false)
     {
         var json = singleSource
@@ -7051,6 +7982,98 @@ public sealed class MultiSourceMapSessionTests
     private static uint[] Pixels(SkiaRenderSurface surface)
     {
         using var image = surface.OwnedSurface!.Snapshot();
+        return Pixels(image);
+    }
+
+    private sealed class ThrowingRestoreAdapter(SKCanvas canvas, Exception failure) : ICanvasAdapter
+    {
+        private readonly SkiaCanvasAdapter _inner = new(canvas);
+        private int _restoreCount;
+        public int Save() => _inner.Save();
+        public void RestoreToCount(int count)
+        {
+            _inner.RestoreToCount(count);
+            if (Interlocked.Increment(ref _restoreCount) == 1) throw failure;
+        }
+        public void Translate(float x, float y) => _inner.Translate(x, y);
+        public void Scale(float scale) => _inner.Scale(scale);
+        public void RotateDegrees(float degrees) => _inner.RotateDegrees(degrees);
+        public void ClipRect(float left, float top, float right, float bottom) => _inner.ClipRect(left, top, right, bottom);
+        public void DrawPath(SKPath path, SKPaint paint) => _inner.DrawPath(path, paint);
+        public void Clear(SKColor color) => _inner.Clear(color);
+        public void DrawImage(SKImage image, SKRect source, SKRect destination, SKSamplingOptions sampling, SKPaint paint) =>
+            _inner.DrawImage(image, source, destination, sampling, paint);
+        public void Concat(SKMatrix matrix) => _inner.Concat(matrix);
+        public SKMatrix TotalMatrix => _inner.TotalMatrix;
+        public bool IsClipRect => _inner.IsClipRect;
+        public SKRectI DeviceClipBounds => _inner.DeviceClipBounds;
+        public int SaveCount => _inner.SaveCount;
+    }
+
+    private static uint[] RenderBufferedFrame(
+        MultiSourceMapFrame frame,
+        bool explicitSrgb,
+        bool direct = false,
+        SKColorType colorType = SKColorType.Rgba8888,
+        bool linearProfile = false,
+        float? startScale = null,
+        double originX = 0,
+        float startTranslationX = 0)
+    {
+        var viewport = frame.Viewport;
+        var physical = viewport.Metrics.PhysicalSize;
+        var width = checked((int)Math.Ceiling(physical.Width) + 64);
+        var height = checked((int)Math.Ceiling(physical.Height) + 48);
+        var scale = startScale ?? (float)viewport.Metrics.DeviceScale;
+        SKColorSpace? colorSpace = explicitSrgb
+            ? SKColorSpace.CreateSrgb()
+            : linearProfile
+                ? SKColorSpace.CreateSrgbLinear()
+                : null;
+        try
+        {
+            using var target = SKSurface.Create(new SKImageInfo(
+                width, height, colorType, SKAlphaType.Premul, colorSpace))
+                ?? throw new InvalidOperationException("Could not create E2b CPU-raster target.");
+            target.Canvas.Clear(SKColors.White);
+            target.Canvas.Scale(scale);
+            if (startTranslationX != 0) target.Canvas.Translate(startTranslationX / scale, 0);
+            using var borrowed = SkiaRenderSurface.Borrow(
+                target.Canvas,
+                new SizeD(width, height),
+                new PhysicalPoint(originX, 0),
+                canvasHasDeviceScale: true);
+
+            if (!direct)
+            {
+                frame.Render(borrowed);
+            }
+            else
+            {
+                var renderer = new SkiaTileRenderer();
+                using var renderFrame = renderer.BeginFrame(borrowed, viewport);
+                foreach (var item in frame.Items)
+                {
+                    renderer.DrawTileLayerSlice(
+                        renderFrame,
+                        item.Lease,
+                        item.Placement,
+                        item.DocumentLayerIndex);
+                }
+                renderer.DrawLabels(renderFrame, frame.LabelPlanForTesting);
+            }
+
+            using var image = target.Snapshot();
+            return Pixels(image);
+        }
+        finally
+        {
+            colorSpace?.Dispose();
+        }
+    }
+
+    private static uint[] Pixels(SKImage image)
+    {
         using var pixels = image.PeekPixels();
         var result = new uint[image.Width * image.Height];
         var offset = 0;
@@ -7058,6 +8081,35 @@ public sealed class MultiSourceMapSessionTests
         for (var x = 0; x < image.Width; x++)
             result[offset++] = (uint)pixels!.GetPixelColor(x, y);
         return result;
+    }
+
+    private readonly record struct PixelDifference(
+        int DifferingPixels,
+        int MaximumChannelDifference,
+        long TotalChannelDifference);
+
+    private static PixelDifference ComparePixelArrays(uint[] first, uint[] second)
+    {
+        Assert.Equal(first.Length, second.Length);
+        var differingPixels = 0;
+        var maximum = 0;
+        long total = 0;
+        for (var index = 0; index < first.Length; index++)
+        {
+            var pixelDiffers = false;
+            for (var shift = 0; shift <= 24; shift += 8)
+            {
+                var left = (int)((first[index] >> shift) & 0xff);
+                var right = (int)((second[index] >> shift) & 0xff);
+                var difference = Math.Abs(left - right);
+                if (difference == 0) continue;
+                pixelDiffers = true;
+                maximum = Math.Max(maximum, difference);
+                total += difference;
+            }
+            if (pixelDiffers) differingPixels++;
+        }
+        return new PixelDifference(differingPixels, maximum, total);
     }
 
     [Fact]
@@ -7739,6 +8791,52 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(1, acquireDelta);
         Assert.Equal(1, releaseDelta);
         Assert.Equal(0, activeCount);
+    }
+
+    private static GeometryRasterKey GenerationTransitionKey(
+        long generation,
+        ViewportSnapshot viewport,
+        double originX)
+    {
+        var tile = new TileId(1, 0, 0);
+        var sourceKey = new CompositePreparedTileKey(
+            new CompositeSourceIdentity(Guid.Parse("11111111-1111-1111-1111-111111111111"), "a"),
+            new PreparedTileKey("a", tile, new TileContentRevision(1), 4, RenderBackendKind.Skia));
+        var slice = new GeometryRasterSlice(
+            sourceKey,
+            0,
+            new TilePlacement(tile, 0),
+            originX,
+            0);
+        return new GeometryRasterKey(
+            generation,
+            1,
+            new object(),
+            new object(),
+            viewport,
+            new GeometryRasterDescriptor(
+                2,
+                2,
+                originX,
+                0,
+                false,
+                SKColorType.Rgba8888,
+                SKAlphaType.Premul,
+                GeometryRasterDescriptor.SupportedColorSpaceIdentity),
+            [slice]);
+    }
+
+    private static SKImage CreateGenerationTransitionImage()
+    {
+        using var colorSpace = SKColorSpace.CreateSrgb();
+        using var bitmap = new SKBitmap(new SKImageInfo(
+            2,
+            2,
+            SKColorType.Rgba8888,
+            SKAlphaType.Premul,
+            colorSpace));
+        using (var canvas = new SKCanvas(bitmap)) canvas.Clear(SKColors.Transparent);
+        return SKImage.FromBitmap(bitmap);
     }
 
     private static byte[] GlyphPbf(params uint[] ids)

@@ -210,17 +210,26 @@ internal sealed class GeometryRasterCache : IDisposable
 
     internal void AdvanceGeneration(long generation)
     {
+        AdvanceGenerationDeferred(generation)?.Invoke();
+    }
+
+    /// <summary>
+    /// Invalidates old admissions immediately, but defers native image cleanup so a
+    /// caller can linearize the cache generation with its owning session state.
+    /// </summary>
+    internal Action? AdvanceGenerationDeferred(long generation)
+    {
         List<Entry> release = [];
         lock (_gate)
         {
             ThrowIfDisposed();
             if (generation < _generation) throw new ArgumentOutOfRangeException(nameof(generation));
-            if (generation == _generation) return;
+            if (generation == _generation) return null;
             _generation = generation;
             foreach (var reservation in _reservations) reservation.RevokeUnderLock();
             if (_candidate is { } old) { _candidate = null; DropCacheReferenceUnderLock(old, release); }
         }
-        DisposeEntries(release);
+        return release.Count == 0 ? null : () => DisposeEntries(release);
     }
 
     internal bool TryReserve(GeometryRasterKey key, out GeometryRasterReservation? reservation)

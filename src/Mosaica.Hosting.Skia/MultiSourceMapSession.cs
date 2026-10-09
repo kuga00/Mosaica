@@ -11,6 +11,11 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
 {
     private readonly object _gate = new();
     private readonly SkiaTileRenderer _renderer;
+    private readonly GeometryRasterCache _geometryRasterCache;
+    private readonly GeometryRasterBuilder _geometryRasterBuilder;
+    private readonly object _geometryCacheGenerationGate = new();
+    private long _geometryCacheGeneration;
+    private bool _geometryCacheDisposed;
     private readonly TileLoadCoordinatorOptions? _coordinatorOptions;
     private readonly GlyphAssetManagerOptions? _glyphOptions;
     private readonly SpriteAssetManagerOptions? _spriteOptions;
@@ -29,6 +34,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private SkiaLabelFramePass? _labelPass;
     private CompiledStyle? _style;
     private MultiSourceBranchSnapshot[] _bindings = [];
+    private GeometryRasterSourceBindingIdentity? _geometrySourceBindingIdentity;
     private ViewportSnapshot _viewport;
     private long _generation;
     private long _submissionRevision;
@@ -43,6 +49,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private R0SubmissionCorrelation _currentR0Correlation;
     private Action? _beforeRetirementAdmissionForTesting;
     private Action? _afterRetirementAdmissionForTesting;
+    private Action<long>? _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting;
     private Func<Exception?>? _submissionFailureForTesting;
     private Action? _retirementCleanupStartedForTesting;
     private Action<string>? _retirementCleanupObserverForTesting;
@@ -78,10 +85,15 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SkiaTileRenderer? renderer = null,
         TileLoadCoordinatorOptions? coordinatorOptions = null,
         GlyphAssetManagerOptions? glyphOptions = null,
-        SpriteAssetManagerOptions? spriteOptions = null)
+        SpriteAssetManagerOptions? spriteOptions = null,
+        GeometryRasterCache? geometryRasterCacheForTesting = null,
+        Func<SkiaTileRenderer, GeometryRasterCache, GeometryRasterBuilder>? geometryRasterBuilderFactoryForTesting = null)
     {
         _viewport = viewport ?? throw new ArgumentNullException(nameof(viewport));
         _renderer = renderer ?? new SkiaTileRenderer();
+        _geometryRasterCache = geometryRasterCacheForTesting ?? new GeometryRasterCache(0);
+        _geometryRasterBuilder = geometryRasterBuilderFactoryForTesting?.Invoke(_renderer, _geometryRasterCache)
+            ?? new GeometryRasterBuilder(_renderer, _geometryRasterCache);
         _coordinatorOptions = coordinatorOptions;
         _glyphOptions = glyphOptions;
         _spriteOptions = spriteOptions;
@@ -99,6 +111,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         get { lock (_gate) return _invalidationDispatcherRunning; }
     }
     internal int BranchCount { get { lock (_gate) return _branches.Length; } }
+    internal GeometryRasterCache GeometryRasterCacheForTesting => _geometryRasterCache;
     internal SymbolPreparationRuntime? RuntimeForTesting { get { lock (_gate) return _runtime; } }
     internal SkiaSymbolTilePreparer? PreparerForTesting { get { lock (_gate) return _preparer; } }
     internal SkiaLabelFramePass? LabelPassForTesting { get { lock (_gate) return _labelPass; } }
@@ -218,6 +231,11 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     {
         get { lock (_gate) return _afterRetirementAdmissionForTesting; }
         set { lock (_gate) _afterRetirementAdmissionForTesting = value; }
+    }
+    internal Action<long>? AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting
+    {
+        get { lock (_gate) return _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting; }
+        set { lock (_gate) _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting = value; }
     }
     internal int RetirementTaskCountForTesting
     {
@@ -342,6 +360,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         Submission? candidate = null;
         R0SubmissionCapture? submittedEvent = null;
         var candidateCommitted = false;
+        Action? geometryCacheCleanup = null;
         lock (_gate)
         {
             try
@@ -368,7 +387,14 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 _labelPass = null;
                 _style = style;
                 _runtimeBinding = runtimeBinding;
+                if (_geometrySourceBindingIdentity is null || !SameGeometryBindings(_bindings, snapshot))
+                {
+                    _geometrySourceBindingIdentity = new GeometryRasterSourceBindingIdentity(
+                        snapshot.Select(static item => item.Identity).ToArray());
+                }
                 _bindings = snapshot;
+                geometryCacheCleanup = AdvanceGeometryRasterCacheForTransitionLocked(nextGeneration);
+                _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration);
                 _generation = nextGeneration;
                 _lastIssuedSequence = -1;
                 _hasCurrentSubmission = false;
@@ -394,6 +420,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         {
             rollback?.Start();
             retirement?.Start();
+            geometryCacheCleanup?.Invoke();
             failure?.Throw();
         }
         finally
@@ -414,6 +441,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         Submission? candidate = null;
         R0SubmissionCapture? submittedEvent = null;
         var candidateCommitted = false;
+        Action? geometryCacheCleanup = null;
         lock (_gate)
         {
             try
@@ -440,6 +468,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 _runtime = null;
                 _preparer = null;
                 _labelPass = null;
+                geometryCacheCleanup = AdvanceGeometryRasterCacheForTransitionLocked(nextGeneration);
+                _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration);
                 _generation = nextGeneration;
                 _lastIssuedSequence = -1;
                 _hasCurrentSubmission = false;
@@ -465,6 +495,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         {
             rollback?.Start();
             retirement?.Start();
+            geometryCacheCleanup?.Invoke();
             failure?.Throw();
         }
         finally
@@ -483,6 +514,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         Submission? candidate = null;
         R0SubmissionCapture? submittedEvent = null;
         var candidateCommitted = false;
+        Action? geometryCacheCleanup = null;
         lock (_gate)
         {
             try
@@ -500,6 +532,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         correlation,
                         out rollback)
                     : null;
+                geometryCacheCleanup = AdvanceGeometryRasterCacheForTransitionLocked(nextGeneration);
+                _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration);
                 _running = true;
                 _generation = nextGeneration;
                 _hasCurrentSubmission = false;
@@ -523,6 +557,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         try
         {
             rollback?.Start();
+            geometryCacheCleanup?.Invoke();
             failure?.Throw();
         }
         finally
@@ -535,10 +570,16 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     internal void Stop()
     {
         RetirementWork? retirement;
+        Action? geometryCacheCleanup;
+        ExceptionDispatchInfo? transitionFailure = null;
         lock (_gate)
         {
             ThrowIfDisposedLocked();
             if (!_running) return;
+            var nextGeneration = checked(_generation + 1);
+            geometryCacheCleanup = AdvanceGeometryRasterCacheForTransitionLocked(nextGeneration);
+            try { _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration); }
+            catch (Exception exception) { transitionFailure = ExceptionDispatchInfo.Capture(exception); }
             _running = false;
             var retired = _branches;
             var runtime = _runtime;
@@ -550,10 +591,14 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             _labelPass = null;
             _hasCurrentSubmission = false;
             _currentR0Correlation = default;
-            _generation = checked(_generation + 1);
+            _generation = nextGeneration;
             retirement = RegisterRetirementLocked(retired, runtime);
         }
-        retirement?.Start();
+        try { geometryCacheCleanup?.Invoke(); }
+        catch (Exception exception) { transitionFailure ??= ExceptionDispatchInfo.Capture(exception); }
+        try { retirement?.Start(); }
+        catch (Exception exception) { transitionFailure ??= ExceptionDispatchInfo.Capture(exception); }
+        transitionFailure?.Throw();
     }
 
     internal MultiSourceMapFrame? TryAcquireFrame()
@@ -568,6 +613,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SkiaLabelFramePass labelPass;
         StyleRuntimeBinding runtimeBinding;
         MultiSourceBranchSnapshot[] bindingSnapshots;
+        GeometryRasterSourceBindingIdentity geometrySourceBindingIdentity;
         R0SubmissionCorrelation correlation;
         lock (_gate)
         {
@@ -583,6 +629,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             labelPass = _labelPass!;
             runtimeBinding = _runtimeBinding!;
             bindingSnapshots = _bindings;
+            geometrySourceBindingIdentity = _geometrySourceBindingIdentity!;
             correlation = _currentR0Correlation;
             if (sequence <= _lastIssuedSequence) return null;
         }
@@ -755,6 +802,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     || !ReferenceEquals(labelPass, _labelPass)
                     || !ReferenceEquals(style, _style) || !ReferenceEquals(runtimeBinding, _runtimeBinding)
                     || !ReferenceEquals(bindingSnapshots, _bindings)
+                    || !ReferenceEquals(geometrySourceBindingIdentity, _geometrySourceBindingIdentity)
                     || branches.Any(branch => !bindingSnapshots.Contains(branch.Binding))
                     || sequence <= _lastIssuedSequence)
                 {
@@ -783,6 +831,10 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     complete,
                     viewport,
                     _renderer,
+                    _geometryRasterCache,
+                    _geometryRasterBuilder,
+                    style,
+                    geometrySourceBindingIdentity,
                     canonical,
                     leases,
                     rollback.LabelPlan!,
@@ -1375,20 +1427,61 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 retirementFault = _firstRetirementFault;
             }
             firstFault ??= retirementFault;
-            if (firstFault is null) _disposeCompletion.TrySetResult();
-            else _disposeCompletion.TrySetException(firstFault);
         }
-        catch (Exception exception) { _disposeCompletion.TrySetException(exception); }
+        catch (Exception exception) { firstFault ??= exception; }
         finally
         {
             lock (_gate) _retirements.RemoveAll(static task => task.IsCompleted);
-            _lifetime.Dispose();
+            try { DisposeGeometryRasterCache(); }
+            catch (Exception exception) { firstFault ??= exception; }
+            try { _lifetime.Dispose(); }
+            catch (Exception exception) { firstFault ??= exception; }
+            if (firstFault is null) _disposeCompletion.TrySetResult();
+            else _disposeCompletion.TrySetException(firstFault);
         }
     }
 
     private void ThrowIfDisposedLocked()
     {
         if (_disposed) throw new ObjectDisposedException(nameof(MultiSourceMapSession));
+    }
+
+    private static bool SameGeometryBindings(
+        IReadOnlyList<MultiSourceBranchSnapshot> current,
+        IReadOnlyList<MultiSourceBranchSnapshot> next)
+    {
+        if (current.Count != next.Count) return false;
+        for (var index = 0; index < current.Count; index++)
+        {
+            if (current[index].Identity != next[index].Identity
+                || !ReferenceEquals(current[index].OriginalSource, next[index].OriginalSource)
+                || current[index].Descriptor != next[index].Descriptor)
+                return false;
+        }
+        return true;
+    }
+
+    private Action? AdvanceGeometryRasterCacheForTransitionLocked(long generation)
+    {
+        if (!Monitor.IsEntered(_gate))
+            throw new InvalidOperationException("The session gate must be held while advancing the geometry cache generation.");
+        lock (_geometryCacheGenerationGate)
+        {
+            if (_geometryCacheDisposed || generation <= _geometryCacheGeneration) return null;
+            var cleanup = _geometryRasterCache.AdvanceGenerationDeferred(generation);
+            _geometryCacheGeneration = generation;
+            return cleanup;
+        }
+    }
+
+    private void DisposeGeometryRasterCache()
+    {
+        lock (_geometryCacheGenerationGate)
+        {
+            if (_geometryCacheDisposed) return;
+            _geometryCacheDisposed = true;
+            _geometryRasterCache.Dispose();
+        }
     }
 
     private sealed class RetirementWork(

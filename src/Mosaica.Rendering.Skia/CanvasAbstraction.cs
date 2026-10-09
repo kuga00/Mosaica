@@ -25,7 +25,7 @@ internal interface ICanvasAdapter
     int SaveCount { get; }
 }
 
-internal sealed class SkiaCanvasAdapter(SKCanvas canvas) : ICanvasAdapter
+internal sealed class SkiaCanvasAdapter(SKCanvas canvas, Action<SKImage>? beforeDrawImageForTesting = null) : ICanvasAdapter
 {
     internal SKCanvas Canvas => canvas;
     public int Save() => canvas.Save();
@@ -41,7 +41,11 @@ internal sealed class SkiaCanvasAdapter(SKCanvas canvas) : ICanvasAdapter
         SKRect source,
         SKRect destination,
         SKSamplingOptions sampling,
-        SKPaint paint) => canvas.DrawImage(image, source, destination, sampling, paint);
+        SKPaint paint)
+    {
+        beforeDrawImageForTesting?.Invoke(image);
+        canvas.DrawImage(image, source, destination, sampling, paint);
+    }
     public void Concat(SKMatrix matrix) => canvas.Concat(matrix);
     public SKMatrix TotalMatrix => canvas.TotalMatrix;
     public bool IsClipRect => canvas.IsClipRect;

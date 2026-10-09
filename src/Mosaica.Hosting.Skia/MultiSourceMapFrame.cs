@@ -2,6 +2,7 @@ using System.Runtime.ExceptionServices;
 using Mosaica.Core;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
+using SkiaSharp;
 
 namespace Mosaica.Hosting.Skia;
 
@@ -9,11 +10,23 @@ internal sealed class MultiSourceMapFrame : IDisposable
 {
     private static readonly AsyncLocal<MultiSourceMapFrame?> CurrentRender = new();
     internal static Action<string>? RenderStageObserverForTesting { get; set; }
+    internal static Action? CanonicalGeometryFallbackObserverForTesting { get; set; }
+    private static readonly AsyncLocal<Action<string>?> GeometryRasterPathObserver = new();
+    internal static Action<string>? GeometryRasterPathObserverForTesting
+    {
+        get => GeometryRasterPathObserver.Value;
+        set => GeometryRasterPathObserver.Value = value;
+    }
+    internal static Action? GeometryRasterLeaseCleanupObserverForTesting { get; set; }
     internal static Action<string>? CleanupStageObserverForTesting { get; set; }
     internal static Action? ConstructorObserverForTesting { get; set; }
     internal static Action? AdoptPresentationObserverForTesting { get; set; }
     private readonly object _gate = new();
     private readonly SkiaTileRenderer _renderer;
+    private readonly GeometryRasterCache _geometryRasterCache;
+    private readonly GeometryRasterBuilder _geometryRasterBuilder;
+    private readonly object _styleIdentity;
+    private readonly GeometryRasterSourceBindingIdentity _sourceBindingIdentity;
     private readonly SourceLayerFrameItem<SkiaPreparedTile>[] _items;
     private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
     private readonly ResolvedLabelFramePlan<SkiaPreparedTile> _labelPlan;
@@ -36,6 +49,10 @@ internal sealed class MultiSourceMapFrame : IDisposable
         bool isComplete,
         ViewportSnapshot viewport,
         SkiaTileRenderer renderer,
+        GeometryRasterCache geometryRasterCache,
+        GeometryRasterBuilder geometryRasterBuilder,
+        object styleIdentity,
+        GeometryRasterSourceBindingIdentity sourceBindingIdentity,
         IReadOnlyList<SourceLayerFrameItem<SkiaPreparedTile>> items,
         IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> leases,
         ResolvedLabelFramePlan<SkiaPreparedTile> labelPlan,
@@ -52,6 +69,10 @@ internal sealed class MultiSourceMapFrame : IDisposable
         IsComplete = isComplete;
         Viewport = viewport ?? throw new ArgumentNullException(nameof(viewport));
         _renderer = renderer ?? throw new ArgumentNullException(nameof(renderer));
+        _geometryRasterCache = geometryRasterCache ?? throw new ArgumentNullException(nameof(geometryRasterCache));
+        _geometryRasterBuilder = geometryRasterBuilder ?? throw new ArgumentNullException(nameof(geometryRasterBuilder));
+        _styleIdentity = styleIdentity ?? throw new ArgumentNullException(nameof(styleIdentity));
+        _sourceBindingIdentity = sourceBindingIdentity ?? throw new ArgumentNullException(nameof(sourceBindingIdentity));
         _items = items?.ToArray() ?? throw new ArgumentNullException(nameof(items));
         _leases = leases?.ToArray() ?? throw new ArgumentNullException(nameof(leases));
         _labelPlan = labelPlan ?? throw new ArgumentNullException(nameof(labelPlan));
@@ -163,8 +184,10 @@ internal sealed class MultiSourceMapFrame : IDisposable
         bool? noOp = null;
         var beginStart = clock.Read();
         long? geometryStart = null, labelsStart = null;
+        var startMatrix = default(SKMatrix);
         try
         {
+            startMatrix = surface.Adapter.TotalMatrix;
             RenderStageObserverForTesting?.Invoke("BeginFrame");
             frame = _renderer.BeginFrame(surface, Viewport);
             beginTicks = clock.Elapsed(beginStart);
@@ -173,16 +196,8 @@ internal sealed class MultiSourceMapFrame : IDisposable
             if (!frame.IsNoOp)
             {
                 geometryStart = clock.Read();
-                foreach (var item in _items)
-                {
-                    RenderStageObserverForTesting?.Invoke("DrawTileLayerSlice");
-                    _renderer.DrawTileLayerSlice(
-                        frame,
-                        item.Lease,
-                        item.Placement,
-                        item.DocumentLayerIndex,
-                        geometryTiming);
-                }
+                if (!TryRenderGeometryRaster(surface, startMatrix, geometryTiming))
+                    DrawCanonicalGeometry(frame, geometryTiming);
                 geometryTicks = clock.Elapsed(geometryStart);
                 geometryStart = null;
 
@@ -280,6 +295,125 @@ internal sealed class MultiSourceMapFrame : IDisposable
             ? R0InternalEventKind.SkiaDrawCompleted
             : R0InternalEventKind.DrawFault, timing);
         primary?.Throw();
+    }
+
+    private bool TryRenderGeometryRaster(
+        SkiaRenderSurface surface,
+        SKMatrix startMatrix,
+        GeometryTimingCapture? geometryTiming)
+    {
+        var logicalSize = Viewport.Metrics.LogicalSize;
+        var physicalSize = Viewport.Metrics.PhysicalSize;
+        if (!TryPixelDimension(physicalSize.Width, out var pixelWidth)
+            || !TryPixelDimension(physicalSize.Height, out var pixelHeight)
+            || !SkiaGeometryRasterCompositor.IsSupportedTarget(
+                surface,
+                startMatrix,
+                Viewport.Metrics.DeviceScale,
+                logicalSize,
+                pixelWidth,
+                pixelHeight))
+        {
+            GeometryRasterPathObserverForTesting?.Invoke("Unsupported");
+            return false;
+        }
+
+        var descriptor = new GeometryRasterDescriptor(
+            pixelWidth,
+            pixelHeight,
+            surface.ViewportOriginPhysical.X,
+            surface.ViewportOriginPhysical.Y,
+            surface.CanvasHasDeviceScale,
+            SKColorType.Rgba8888,
+            SKAlphaType.Premul,
+            GeometryRasterDescriptor.SupportedColorSpaceIdentity);
+        var slices = _items.Select(static item => new GeometryRasterBuildSlice(item)).ToArray();
+        var snapshot = new GeometryRasterBuildSnapshot(
+            Generation,
+            SubmissionRevision,
+            _styleIdentity,
+            _sourceBindingIdentity,
+            Viewport,
+            descriptor,
+            slices);
+        var key = snapshot.CreateKey();
+        var borrowed = _geometryRasterCache.Borrow(key);
+        if (borrowed is not null)
+        {
+            ExceptionDispatchInfo? failure = null;
+            try
+            {
+                GeometryRasterPathObserverForTesting?.Invoke("Hit");
+                SkiaGeometryRasterCompositor.Compose(surface, borrowed.Image, logicalSize, pixelWidth, pixelHeight);
+                GeometryRasterPathObserverForTesting?.Invoke("Composite");
+            }
+            catch (Exception exception)
+            {
+                failure = ExceptionDispatchInfo.Capture(exception);
+            }
+            try { GeometryRasterLeaseCleanupObserverForTesting?.Invoke(); }
+            catch (Exception exception) { failure ??= ExceptionDispatchInfo.Capture(exception); }
+            try { borrowed.Dispose(); }
+            catch (Exception exception) { failure ??= ExceptionDispatchInfo.Capture(exception); }
+            failure?.Throw();
+            return true;
+        }
+
+        GeometryRasterPathObserverForTesting?.Invoke("Miss");
+        var built = _geometryRasterBuilder.TryBuild(snapshot, geometryTiming);
+        if (built is null)
+        {
+            GeometryRasterPathObserverForTesting?.Invoke("BuildRefused");
+            return false;
+        }
+
+        ExceptionDispatchInfo? buildFailure = null;
+        try
+        {
+            SkiaGeometryRasterCompositor.Compose(surface, built.Image, logicalSize, pixelWidth, pixelHeight);
+            GeometryRasterPathObserverForTesting?.Invoke("Composite");
+            var published = built.TryTransferToCache();
+            GeometryRasterPathObserverForTesting?.Invoke(published ? "Published" : "StaleRegistrationRejected");
+        }
+        catch (Exception exception)
+        {
+            buildFailure = ExceptionDispatchInfo.Capture(exception);
+        }
+
+        try { built.Dispose(); }
+        catch (Exception cleanupFailure)
+        {
+            buildFailure ??= ExceptionDispatchInfo.Capture(cleanupFailure);
+            built.RetainFailedCleanupForRetry();
+        }
+        buildFailure?.Throw();
+        return true;
+    }
+
+    private void DrawCanonicalGeometry(SkiaRenderFrame frame, GeometryTimingCapture? geometryTiming)
+    {
+        CanonicalGeometryFallbackObserverForTesting?.Invoke();
+        foreach (var item in _items)
+        {
+            RenderStageObserverForTesting?.Invoke("DrawTileLayerSlice");
+            _renderer.DrawTileLayerSlice(
+                frame,
+                item.Lease,
+                item.Placement,
+                item.DocumentLayerIndex,
+                geometryTiming);
+        }
+    }
+
+    private static bool TryPixelDimension(double physicalSize, out int dimension)
+    {
+        dimension = 0;
+        if (!double.IsFinite(physicalSize) || physicalSize <= 0 || physicalSize > int.MaxValue)
+            return false;
+        var ceiling = Math.Ceiling(physicalSize);
+        if (ceiling != physicalSize) return false;
+        dimension = checked((int)ceiling);
+        return dimension > 0;
     }
 
     private void RecordDrawEvent(R0InternalEventKind kind, R0RenderTiming? timing = null)

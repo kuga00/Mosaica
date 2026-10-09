@@ -373,6 +373,7 @@ internal sealed class GeometryRasterBuilder
     private SKImage? _image;
     private GeometryRasterCache.GeometryRasterReservation? _reservation;
     private readonly Action<SKImage> _imageDisposer;
+    private bool _cleanupRetained;
     private int _state;
 
     private GeometryRasterBuildResult(
@@ -441,6 +442,30 @@ internal sealed class GeometryRasterBuilder
             {
                 lock (_gate) _state = 0;
             }
+            throw;
+        }
+    }
+
+    /// <summary>Moves a still-owned image and its reservation into the cache's bounded cleanup retry path.</summary>
+    internal void RetainFailedCleanupForRetry()
+    {
+        GeometryRasterCache.GeometryRasterReservation reservation;
+        lock (_gate)
+        {
+            if (_state != 0 || _image is null || _reservation is null)
+                throw new InvalidOperationException("Only an undisposed build result can be retained for cleanup retry.");
+            if (_cleanupRetained) return;
+            _cleanupRetained = true;
+            reservation = _reservation;
+        }
+
+        try
+        {
+            _cache.RetainPendingCleanup(Dispose, reservation);
+        }
+        catch
+        {
+            lock (_gate) _cleanupRetained = false;
             throw;
         }
     }

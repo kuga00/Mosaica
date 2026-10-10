@@ -3,6 +3,10 @@ namespace Mosaica.Rendering.Skia;
 /// <summary>
 /// Scalar, call-local observations for label draw-resource reuse.  The value
 /// intentionally contains no references to Skia objects, keys, or plans.
+/// Glyph paint/filter requests count actual resource acquisitions (one per nonempty,
+/// visible glyph pass in the product path); reuse counts successful shared acquisitions.
+/// GlyphDrawSubmitCount counts successful glyph draw calls, not distinct characters or
+/// planned draws. Direct scope acquisitions retain the same request semantics.
 /// </summary>
 internal readonly record struct SkiaLabelDrawResourceDiagnosticsSnapshot(
     long GlyphPaintRequestCount,

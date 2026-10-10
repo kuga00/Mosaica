@@ -14,11 +14,22 @@ internal sealed class SkiaLabelDrawResourceScope : IDisposable
     private readonly Dictionary<GlyphPaintKey, LabelPaintLease> _glyphPaints = new();
     private readonly Dictionary<IconPaintKey, LabelPaintLease> _iconPaints = new();
     private readonly List<CreatedEntry> _creationOrder = new();
+    private readonly bool _glyphFastPathEnabled;
+    private GlyphPaintKey _recentGlyphKey;
+    private LabelPaintLease? _recentGlyphLease;
     private int _disposed;
 
     internal SkiaLabelDrawResourceScope(SkiaLabelDrawResourceDiagnosticsAccumulator diagnostics)
+        : this(diagnostics, glyphFastPathEnabled: true)
+    {
+    }
+
+    internal SkiaLabelDrawResourceScope(
+        SkiaLabelDrawResourceDiagnosticsAccumulator diagnostics,
+        bool glyphFastPathEnabled)
     {
         _diagnostics = diagnostics ?? throw new ArgumentNullException(nameof(diagnostics));
+        _glyphFastPathEnabled = glyphFastPathEnabled;
     }
 
     internal SKPaint GetGlyphPaint(StyleColor color, IReadOnlyList<byte> lookup)
@@ -35,11 +46,20 @@ internal sealed class SkiaLabelDrawResourceScope : IDisposable
         EnsureNotDisposed();
         _diagnostics.GlyphPaintRequest();
         _diagnostics.GlyphFilterRequest();
+        if (_glyphFastPathEnabled && _recentGlyphLease is not null
+            && _recentGlyphKey.Matches(color, lookup))
+        {
+            _diagnostics.GlyphPaintReuseHit();
+            _diagnostics.GlyphFilterReuseHit();
+            return _recentGlyphLease.Paint;
+        }
+
         var key = GlyphPaintKey.Create(color, lookup);
         if (_glyphPaints.TryGetValue(key, out var cached))
         {
             _diagnostics.GlyphPaintReuseHit();
             _diagnostics.GlyphFilterReuseHit();
+            RememberGlyph(key, cached);
             return cached.Paint;
         }
 
@@ -82,6 +102,7 @@ internal sealed class SkiaLabelDrawResourceScope : IDisposable
                 throw;
             }
 
+            RememberGlyph(key, lease);
             return paint;
         }
         catch (Exception exception)
@@ -210,9 +231,19 @@ internal sealed class SkiaLabelDrawResourceScope : IDisposable
 
     internal void IconDrawSubmit() => _diagnostics.IconDrawSubmit();
 
+    private void RememberGlyph(GlyphPaintKey key, LabelPaintLease lease)
+    {
+        if (!_glyphFastPathEnabled) return;
+        _recentGlyphKey = key;
+        _recentGlyphLease = lease;
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        // The slot is non-owning and must not retain snapshots/leases during cleanup.
+        _recentGlyphLease = null;
+        _recentGlyphKey = default;
 
         ExceptionDispatchInfo? cleanupFailure = null;
         ExceptionDispatchInfo? fatalCleanup = null;
@@ -274,6 +305,15 @@ internal sealed class SkiaLabelDrawResourceScope : IDisposable
             var snapshot = new byte[lookup.Count];
             for (var index = 0; index < lookup.Count; index++) snapshot[index] = lookup[index];
             return new GlyphPaintKey(color.R, color.G, color.B, snapshot);
+        }
+
+        internal bool Matches(StyleColor color, IReadOnlyList<byte> lookup)
+        {
+            if (_lookup is null || _red != color.R || _green != color.G || _blue != color.B)
+                return false;
+            for (var index = 0; index < 256; index++)
+                if (_lookup[index] != lookup[index]) return false;
+            return true;
         }
 
         public bool Equals(GlyphPaintKey other) =>

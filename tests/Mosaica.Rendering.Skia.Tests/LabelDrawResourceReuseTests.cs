@@ -7,6 +7,294 @@ namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed class LabelDrawResourceReuseTests
 {
+    [Theory]
+    [InlineData(true, "normal")]
+    [InlineData(false, "normal")]
+    [InlineData(true, "empty")]
+    [InlineData(false, "empty")]
+    [InlineData(true, "transparent")]
+    [InlineData(false, "transparent")]
+    [InlineData(true, "nullLookup")]
+    [InlineData(false, "nullLookup")]
+    [InlineData(true, "atlasNull")]
+    [InlineData(false, "atlasNull")]
+    [InlineData(true, "firstMissing")]
+    [InlineData(false, "firstMissing")]
+    [InlineData(true, "laterMissing")]
+    [InlineData(false, "laterMissing")]
+    [InlineData(true, "paintFailure")]
+    [InlineData(false, "paintFailure")]
+    [InlineData(true, "drawFailure")]
+    [InlineData(false, "drawFailure")]
+    public void PassPaintAcquisition_LazyEntryGateAndFailureOrder(bool perPass, string scenario)
+    {
+        var adapter = new TestCanvasAdapter();
+        using var surface = SkiaRenderSurface.ForTesting(adapter, new SizeD(32, 32), new PhysicalPoint(0, 0));
+        using var frame = new SkiaTileRenderer().BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+        var initialSaveCount = adapter.SaveCount;
+        using var plan = Plan(Placement([Glyph([255]), Glyph([127])]));
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var validate = typeof(SkiaTileRenderer).GetMethod("ValidatePlacements", flags)!
+            .CreateDelegate<Func<ResolvedLabelFramePlan<SkiaPreparedTile>, SkiaRenderFrame, SkiaSdfTextProfile,
+                bool, List<SkiaValidatedPlacement>>>();
+        var draw = typeof(SkiaTileRenderer).GetMethod("DrawPlacementCore", flags)!
+            .CreateDelegate<Action<SkiaRenderFrame, SkiaValidatedPlacement, SkiaGlyphAtlasLease?,
+                SkiaSpriteImageLease?, SkiaLabelDrawResourceScope, LabelPathDiagnosticCollector?,
+                LabelPathPresentationLease?, bool>>();
+        var placement = Assert.Single(validate(plan, frame, SkiaSdfTextProfile.Default, false));
+        if (scenario == "empty") placement = new(placement.Placement, [], [], placement.Lookup, []);
+        if (scenario == "transparent") placement = new(placement.Placement, placement.Glyphs, [],
+            placement.Lookup with { FillCombinedAlpha = 0 }, []);
+        if (scenario == "nullLookup") placement = new(placement.Placement, placement.Glyphs, [],
+            placement.Lookup with { FillLookup = null! }, []);
+        var selected = scenario == "firstMissing" ? placement.Glyphs.Skip(1).ToArray()
+            : scenario == "laterMissing" ? placement.Glyphs.Take(1).ToArray() : placement.Glyphs;
+        using var atlas = scenario == "atlasNull" ? null : SkiaGlyphAtlasLease.Build(selected);
+        var counters = new SkiaLabelDrawResourceDiagnosticsAccumulator();
+        var scope = new SkiaLabelDrawResourceScope(counters);
+        var oldFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        var primary = new InvalidOperationException("pass fault");
+        var drawCalls = 0;
+        try
+        {
+            if (scenario == "paintFailure")
+                SkiaTileRenderer.LabelResourceFaultForTesting = k => k == SkiaLabelResourceKind.PaintCreate ? primary : null;
+            if (scenario == "drawFailure") adapter.BeforeImageDraw = () =>
+            {
+                if (++drawCalls == 2) throw primary;
+            };
+            var exception = Record.Exception(() => draw(frame, placement, atlas, null, scope, null, null, perPass));
+            var fails = scenario is "atlasNull" or "firstMissing" or "laterMissing" or "paintFailure" or "drawFailure";
+            if (fails) Assert.IsType<InvalidOperationException>(exception); else Assert.Null(exception);
+            if (scenario is "paintFailure" or "drawFailure") Assert.Same(primary, exception);
+            scope.Dispose();
+            Assert.Equal(initialSaveCount, adapter.SaveCount);
+            var d = counters.Snapshot();
+            var submits = scenario == "normal" ? 2 : scenario is "laterMissing" or "drawFailure" ? 1 : 0;
+            var requests = scenario == "normal" ? perPass ? 1 : 2
+                : scenario == "drawFailure" ? perPass ? 1 : 2
+                : scenario is "laterMissing" or "paintFailure" ? 1 : 0;
+            Assert.Equal(submits, d.GlyphDrawSubmitCount);
+            Assert.Equal(requests, d.GlyphPaintRequestCount); Assert.Equal(requests, d.GlyphFilterRequestCount);
+            var created = requests > 0 && scenario != "paintFailure" ? 1 : 0;
+            Assert.Equal(created, d.GlyphPaintCreateCount); Assert.Equal(created, d.GlyphPaintDisposeCount);
+            Assert.Equal(requests > 0 ? 1 : 0, d.GlyphFilterCreateCount);
+            Assert.Equal(requests > 0 ? 1 : 0, d.GlyphFilterDisposeCount);
+            Assert.Equal(scenario == "paintFailure" ? 0 : Math.Max(0, requests - 1), d.GlyphPaintReuseHitCount);
+        }
+        finally
+        {
+            try { scope.Dispose(); }
+            finally { SkiaTileRenderer.LabelResourceFaultForTesting = oldFault; }
+        }
+    }
+
+    [Fact]
+    public void PassPaintAcquisition_ProductRequestCountsArePassesNotGlyphs()
+    {
+        foreach (var scenario in new[] { "fill", "halo", "sixteen" })
+        {
+            var count = scenario == "fill" ? 100 : scenario == "halo" ? 2 : 32;
+            var placements = Enumerable.Range(0, count).Select(i => new LabelPlacementResult(
+                "label-" + i, new ScreenPoint(2, 2), 24, 0,
+                scenario == "sixteen" ? Color((byte)(i % 16), 2, 3) : Color(255, 0, 0),
+                Color(0, 0, 255), 1, scenario == "halo" ? 1 : 0, 0,
+                Enumerable.Range(0, 5).Select(_ => Glyph([255])).ToArray())).ToArray();
+            var snapshots = new List<SkiaLabelDrawResourceDiagnosticsSnapshot>();
+            var previous = SkiaTileRenderer.LabelDrawResourceDiagnosticsForTesting;
+            SkiaTileRenderer.LabelDrawResourceDiagnosticsForTesting = snapshots.Add;
+            try
+            {
+                using var surface = SkiaRenderSurface.ForTesting(new TestCanvasAdapter(), new SizeD(32, 32), new PhysicalPoint(0, 0));
+                var renderer = new SkiaTileRenderer();
+                using var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(32, 32)));
+                using var plan = Plan(placements);
+                renderer.DrawLabels(frame, plan);
+                var d = Assert.Single(snapshots);
+                var requests = scenario == "halo" ? 4 : count;
+                var creates = scenario == "fill" ? 1 : scenario == "halo" ? 2 : 16;
+                Assert.Equal(requests, d.GlyphPaintRequestCount); Assert.Equal(requests, d.GlyphFilterRequestCount);
+                Assert.Equal(creates, d.GlyphPaintCreateCount); Assert.Equal(creates, d.GlyphFilterCreateCount);
+                Assert.Equal(requests - creates, d.GlyphPaintReuseHitCount); Assert.Equal(requests - creates, d.GlyphFilterReuseHitCount);
+                Assert.Equal(creates, d.GlyphPaintDisposeCount); Assert.Equal(creates, d.GlyphFilterDisposeCount);
+                Assert.Equal(count * 5 * (scenario == "halo" ? 2 : 1), d.GlyphDrawSubmitCount);
+                Assert.Equal(0, d.IconPaintRequestCount);
+            }
+            finally { SkiaTileRenderer.LabelDrawResourceDiagnosticsForTesting = previous; }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RecentGlyphSlot_PreservesMutablePixelsColorsHaloAndOwnership(bool enabled)
+    {
+        var counters = new SkiaLabelDrawResourceDiagnosticsAccumulator();
+        var scope = new SkiaLabelDrawResourceScope(counters, enabled);
+        var previousPaint = SkiaTileRenderer.LabelPaintDisposedForTesting;
+        var previousFilter = SkiaTileRenderer.LabelFilterDisposedForTesting;
+        var paintDisposals = 0; var filterDisposals = 0;
+        SkiaTileRenderer.LabelPaintDisposedForTesting = _ => paintDisposals++;
+        SkiaTileRenderer.LabelFilterDisposedForTesting = _ => filterDisposals++;
+        try
+        {
+            var fill = Lookup(0);
+            var first = scope.GetGlyphPaint(Color(1, 2, 3), fill);
+            Assert.Same(first, scope.GetGlyphPaint(Color(1, 2, 3), fill.ToArray()));
+            var before = Alpha8Pixel(first);
+            fill[200] = 17;
+            var halo = scope.GetGlyphPaint(Color(1, 2, 3), fill);
+            Assert.NotSame(first, halo);
+            Assert.Equal((byte)200, before.Alpha);
+            Assert.Equal((byte)17, Alpha8Pixel(halo).Alpha);
+            Assert.Equal(before, Alpha8Pixel(first));
+            fill[200] = 200;
+            Assert.Same(first, scope.GetGlyphPaint(Color(1, 2, 3), fill));
+            var rgb = scope.GetGlyphPaint(Color(5, 6, 7), fill);
+            Assert.NotSame(first, rgb);
+            var alphaColor = (StyleColor)typeof(StyleColor).GetConstructor(
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                null, [typeof(byte), typeof(byte), typeof(byte), typeof(byte)], null)!
+                .Invoke(new object[] { (byte)5, (byte)6, (byte)7, (byte)11 });
+            Assert.Same(rgb, scope.GetGlyphPaint(alphaColor, fill));
+            Assert.Same(first, scope.GetGlyphPaint(Color(1, 2, 3), fill));
+            using (var independent = new SkiaLabelDrawResourceScope(new(), enabled))
+                Assert.NotSame(first, independent.GetGlyphPaint(Color(1, 2, 3), fill));
+            var icon = scope.GetIconPaint(.5);
+            Assert.Same(icon, scope.GetIconPaint(.5001));
+            Assert.NotSame(icon, scope.GetIconPaint(0));
+            scope.Dispose(); scope.Dispose();
+            Assert.Null(RecentLease(scope));
+            Assert.Throws<ObjectDisposedException>(() => scope.GetGlyphPaint(Color(1, 2, 3), fill));
+            Assert.Throws<ArgumentNullException>(() => scope.GetGlyphPaint(Color(1, 2, 3), null!));
+            Assert.Throws<ArgumentOutOfRangeException>(() => scope.GetGlyphPaint(Color(1, 2, 3), new byte[255]));
+            Assert.Equal(6, paintDisposals); // Three glyphs + independent + two icons.
+            Assert.Equal(4, filterDisposals);
+            var d = counters.Snapshot();
+            Assert.Equal(7, d.GlyphPaintRequestCount); Assert.Equal(7, d.GlyphFilterRequestCount);
+            Assert.Equal(3, d.GlyphPaintCreateCount); Assert.Equal(3, d.GlyphFilterCreateCount);
+            Assert.Equal(4, d.GlyphPaintReuseHitCount); Assert.Equal(4, d.GlyphFilterReuseHitCount);
+            Assert.Equal(3, d.GlyphPaintDisposeCount); Assert.Equal(3, d.GlyphFilterDisposeCount);
+            Assert.Equal(3, d.IconPaintRequestCount); Assert.Equal(2, d.IconPaintCreateCount);
+            Assert.Equal(1, d.IconPaintReuseHitCount); Assert.Equal(2, d.IconPaintDisposeCount);
+        }
+        finally
+        {
+            try { scope.Dispose(); }
+            finally
+            {
+                SkiaTileRenderer.LabelPaintDisposedForTesting = previousPaint;
+                SkiaTileRenderer.LabelFilterDisposedForTesting = previousFilter;
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RecentGlyphSlot_SixteenKeysFallbackAndSingleSlotStructure(bool enabled)
+    {
+        var counters = new SkiaLabelDrawResourceDiagnosticsAccumulator();
+        var scope = new SkiaLabelDrawResourceScope(counters, enabled);
+        try
+        {
+            var paints = new SKPaint[16];
+            for (var pass = 0; pass < 3; pass++)
+            for (byte i = 0; i < 16; i++)
+            {
+                var paint = scope.GetGlyphPaint(Color(i, 2, 3), Lookup(i));
+                if (pass == 0) paints[i] = paint; else Assert.Same(paints[i], paint);
+            }
+            // There is one lease slot, not an entry-history collection or linear cache.
+            var fields = typeof(SkiaLabelDrawResourceScope).GetFields(
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.Single(fields, f => f.FieldType == typeof(LabelPaintLease));
+            var recent = RecentLease(scope);
+            if (enabled) Assert.Same(paints[15], recent!.Paint); else Assert.Null(recent);
+            scope.Dispose();
+            Assert.Null(RecentLease(scope));
+            var key = fields.Single(f => f.Name == "_recentGlyphKey").GetValue(scope)!;
+            Assert.Null(key.GetType().GetField("_lookup",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(key));
+            var d = counters.Snapshot();
+            Assert.Equal(48, d.GlyphPaintRequestCount); Assert.Equal(48, d.GlyphFilterRequestCount);
+            Assert.Equal(16, d.GlyphPaintCreateCount); Assert.Equal(16, d.GlyphFilterCreateCount);
+            Assert.Equal(32, d.GlyphPaintReuseHitCount); Assert.Equal(32, d.GlyphFilterReuseHitCount);
+            Assert.Equal(16, d.GlyphPaintDisposeCount); Assert.Equal(16, d.GlyphFilterDisposeCount);
+        }
+        finally { scope.Dispose(); }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void RecentGlyphSlot_FailedGenerationOrPublicationPreservesPreviousSuccess(bool enabled, bool publication)
+    {
+        var counters = new SkiaLabelDrawResourceDiagnosticsAccumulator();
+        var scope = new SkiaLabelDrawResourceScope(counters, enabled);
+        var priorFault = SkiaTileRenderer.LabelResourceFaultForTesting;
+        var orderField = typeof(SkiaLabelDrawResourceScope).GetField("_creationOrder",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var order = orderField.GetValue(scope);
+        try
+        {
+            var first = scope.GetGlyphPaint(Color(1, 2, 3), Lookup(0));
+            var previousLease = RecentLease(scope);
+            if (publication)
+            {
+                // Force the existing Add-to-creation-order publication rollback without a new product seam.
+                orderField.SetValue(scope, null);
+                try { Assert.Throws<NullReferenceException>(() => scope.GetGlyphPaint(Color(1, 2, 3), Lookup(1))); }
+                finally { orderField.SetValue(scope, order); }
+            }
+            else
+            {
+                var fault = new InvalidOperationException("new paint");
+                SkiaTileRenderer.LabelResourceFaultForTesting = k => k == SkiaLabelResourceKind.PaintCreate ? fault : null;
+                Assert.Same(fault, Assert.Throws<InvalidOperationException>(
+                    () => scope.GetGlyphPaint(Color(1, 2, 3), Lookup(1))));
+            }
+            Assert.Same(previousLease, RecentLease(scope));
+            Assert.Same(first, scope.GetGlyphPaint(Color(1, 2, 3), Lookup(0)));
+            SkiaTileRenderer.LabelResourceFaultForTesting = priorFault;
+            var second = scope.GetGlyphPaint(Color(1, 2, 3), Lookup(1));
+            Assert.NotSame(first, second);
+            Assert.Same(second, scope.GetGlyphPaint(Color(1, 2, 3), Lookup(1)));
+            scope.Dispose();
+            Assert.Null(RecentLease(scope));
+            var d = counters.Snapshot();
+            Assert.Equal(5, d.GlyphPaintRequestCount); Assert.Equal(2, d.GlyphPaintReuseHitCount);
+            Assert.Equal(publication ? 3 : 2, d.GlyphPaintCreateCount);
+            Assert.Equal(publication ? 3 : 2, d.GlyphPaintDisposeCount);
+            Assert.Equal(3, d.GlyphFilterCreateCount); Assert.Equal(3, d.GlyphFilterDisposeCount);
+        }
+        finally
+        {
+            orderField.SetValue(scope, order);
+            try { scope.Dispose(); }
+            finally { SkiaTileRenderer.LabelResourceFaultForTesting = priorFault; }
+        }
+    }
+
+    private static LabelPaintLease? RecentLease(SkiaLabelDrawResourceScope scope) =>
+        (LabelPaintLease?)typeof(SkiaLabelDrawResourceScope).GetField("_recentGlyphLease",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(scope);
+
+    private static SKColor Alpha8Pixel(SKPaint paint)
+    {
+        using var bitmap = new SKBitmap(new SKImageInfo(1, 1, SKColorType.Alpha8, SKAlphaType.Unpremul));
+        System.Runtime.InteropServices.Marshal.WriteByte(bitmap.GetPixels(), 200);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var surface = SKSurface.Create(new SKImageInfo(1, 1));
+        surface.Canvas.Clear(SKColors.Transparent);
+        surface.Canvas.DrawImage(image, 0, 0, paint);
+        using var rendered = surface.Snapshot();
+        using var result = SKBitmap.FromImage(rendered);
+        return result.GetPixel(0, 0);
+    }
+
     [Fact]
     public void A1_GlyphPaintAndFilterReuseForIdenticalFinalMeaning()
     {
@@ -475,6 +763,7 @@ public sealed class LabelDrawResourceReuseTests
             _ = scope.GetIconPaint(1.0);
             var thrown = Assert.Throws<InvalidOperationException>(() => scope.Dispose());
             Assert.Same(fault, thrown);
+            Assert.Null(RecentLease(scope));
             scope.Dispose();
             Assert.Equal(2, paintDisposed);
             Assert.Equal(1, filterDisposed);

@@ -1176,6 +1176,19 @@ public sealed partial class SkiaTileRenderer
         SkiaLabelDrawResourceScope resources,
         LabelPathDiagnosticCollector? diagnostics,
         LabelPathPresentationLease? presentationLease)
+        => DrawPlacementCore(frame, placement, atlas, spriteLease, resources,
+            diagnostics, presentationLease, acquirePaintPerPass: true);
+
+    // Private reference mode retains the former acquisition position; no global switch.
+    private static void DrawPlacementCore(
+        SkiaRenderFrame frame,
+        SkiaValidatedPlacement placement,
+        SkiaGlyphAtlasLease? atlas,
+        SkiaSpriteImageLease? spriteLease,
+        SkiaLabelDrawResourceScope resources,
+        LabelPathDiagnosticCollector? diagnostics,
+        LabelPathPresentationLease? presentationLease,
+        bool acquirePaintPerPass)
     {
         var canvas = frame.Surface.Adapter;
         var checkpoint = canvas.Save();
@@ -1191,8 +1204,8 @@ public sealed partial class SkiaTileRenderer
                 canvas.RotateDegrees(
                     ToFiniteFloat(placement.Placement.RotationDegreesScreen, nameof(placement.Placement.RotationDegreesScreen)));
             }
-            DrawGlyphPass(frame, placement, atlas, resources, halo: true, diagnostics, presentationLease);
-            DrawGlyphPass(frame, placement, atlas, resources, halo: false, diagnostics, presentationLease);
+            DrawGlyphPass(frame, placement, atlas, resources, halo: true, diagnostics, presentationLease, acquirePaintPerPass);
+            DrawGlyphPass(frame, placement, atlas, resources, halo: false, diagnostics, presentationLease, acquirePaintPerPass);
         }
         catch (Exception exception)
         {
@@ -1242,7 +1255,8 @@ public sealed partial class SkiaTileRenderer
         SkiaLabelDrawResourceScope resources,
         bool halo,
         LabelPathDiagnosticCollector? diagnostics,
-        LabelPathPresentationLease? presentationLease)
+        LabelPathPresentationLease? presentationLease,
+        bool acquirePaintPerPass)
     {
         if (placement.Glyphs.Count > 0 && atlas is null)
         {
@@ -1277,6 +1291,9 @@ public sealed partial class SkiaTileRenderer
         }
 
         var color = halo ? placement.Placement.HaloColor : placement.Placement.Color;
+        // BuildLookup owns read-only snapshots fixed for this validated product pass.
+        // This does not strengthen the mutable-input contract of direct scope calls.
+        SKPaint? passPaint = null;
         foreach (var glyph in placement.Glyphs)
         {
             if (!atlas!.TryGetEntry(glyph.Identity, out var entry))
@@ -1287,7 +1304,9 @@ public sealed partial class SkiaTileRenderer
             ExceptionDispatchInfo? bodyFailure = null;
             try
             {
-                var paint = resources.GetGlyphPaint(color, lookup);
+                var paint = acquirePaintPerPass
+                    ? passPaint ??= resources.GetGlyphPaint(color, lookup)
+                    : resources.GetGlyphPaint(color, lookup);
                 var canvas = frame.Surface.Adapter;
                 if (glyph.RotationDegreesScreen == 0.0)
                 {

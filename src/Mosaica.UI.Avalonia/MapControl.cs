@@ -216,6 +216,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private bool _isPanning;
     private IPointer? _activePointer;
     private Point _previousPointer;
+    // Input state must survive retirement of a temporary display image.
+    private LngLat? _panInputCenter;
     private PanPreviewImage? _panPreviewImage;
     private PanPreviewImage? _panPreviewRetainedBase;
     private PanPreviewDisplayEligibility? _panPreviewDisplayEligibility;
@@ -880,6 +882,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         _isPanning = true;
+        _panInputCenter = null;
         _activePointer = e.Pointer;
         _previousPointer = point.Position;
         _panPreviewCaptureAttempted = false;
@@ -912,6 +915,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             oldCenter.Y + previousWorld.Y - currentWorld.Y);
 
         var requestedCenter = WebMercator.Unproject(newCenterWorld);
+        _panInputCenter = requestedCenter;
         if (_presentationMode == MapPresentationMode.AdapterLive
             && _panPreviewImage is null
             && System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) == 0
@@ -983,6 +987,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         if (_presentationMode == MapPresentationMode.AdapterLive)
         {
+            _panInputCenter = null;
             var accepted = _presentationAdapter!.RequestRelativeZoom(
                 delta * WheelZoomStep, new ScreenPoint(pointer.X, pointer.Y));
             return accepted;
@@ -1730,10 +1735,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage)
     {
+        var finalInputCenter = _panInputCenter;
+        var hadPreview = _panPreviewImage is not null;
         if (_panPreviewImage is not null)
         {
             var isTemporaryCandidatePreview = _panPreviewCandidateIdentity is not null;
-            if (_panPreviewCenter is { } center)
+            if ((finalInputCenter ?? _panPreviewCenter) is { } center)
             {
                 if (_presentationAdapter?.RequestCamera(new MapCamera(center, Zoom)) != true)
                     ClearPanPreview();
@@ -1745,8 +1752,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             if (isTemporaryCandidatePreview)
                 ClearPanPreview();
         }
+        if (!hadPreview && _presentationMode == MapPresentationMode.AdapterLive
+            && finalInputCenter is { } finalCenter)
+            _presentationAdapter?.RequestCamera(new MapCamera(finalCenter, Zoom));
         var pointer = _activePointer;
         _isPanning = false;
+        _panInputCenter = null;
         _activePointer = null;
         _previousPointer = default;
 

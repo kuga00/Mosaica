@@ -26,6 +26,89 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class D1PresentationAdapterTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PanBufferRequest_PreservesAccumulatedDragCenter(bool temporaryPreview)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var setup = CreateContent("drag-center");
+            // No tile contents, labels or collision work are needed: isolate
+            // the state transition observed in the real application's input log.
+            setup.Sources[0].HoldAllTiles();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var camera = new MapCamera(new LngLat(0, 0), 3);
+                model = new MapModel(adapter, camera, new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && control.Zoom == 3);
+
+                using var surface = SKSurface.Create(new SKImageInfo(640, 640));
+                Assert.NotNull(surface);
+                surface!.Canvas.Clear(SKColors.White);
+                var viewport = new ViewportSnapshot(
+                    new CameraState(WebMercator.Project(camera.Center), 3, 0, Insets.Zero),
+                    new ViewportMetrics(new SizeD(640, 640), 1));
+                var generation = adapter.SessionGenerationForTesting;
+                window.MouseDown(new Point(160, 160), MouseButton.Left);
+                // Seed after MouseDown's headless render pump. Do not render
+                // a synthetic candidate: only exercise the following input path.
+                control.SeedPanPreviewForTesting(surface.Snapshot(), viewport, camera.Center, camera.Center);
+                window.MouseMove(new Point(180, 160));
+                var firstCenter = CenterAfterPointerMove(camera, new Point(160, 160), new Point(180, 160));
+                Assert.NotNull(control.PanPreviewCenterForTesting);
+                AssertCameraNear(firstCenter, 3, new MapCamera(control.PanPreviewCenterForTesting!.Value, 3));
+                Assert.Equal(generation, adapter.SessionGenerationForTesting);
+
+                if (temporaryPreview)
+                {
+                    // Mark the already-moving preview immediately before the
+                    // request-triggering event, matching the real log's state.
+                    typeof(MapControl).GetField("_panPreviewCandidateIdentity",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(control, adapter.GetFrameTraceRequestIdentity());
+                }
+
+                // Cross the real pan-buffer request threshold (80 logical pixels).
+                window.MouseMove(new Point(260, 160));
+                Assert.True(adapter.SessionGenerationForTesting > generation,
+                    "The real additional-buffer request must have been submitted.");
+                var expected = CenterAfterPointerMove(camera, new Point(160, 160), new Point(260, 160));
+                MapCamera ReadInputCamera()
+                {
+                    var input = (ViewportSnapshot)typeof(MapControl).GetMethod("GetInputViewport",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, null)!;
+                    return new MapCamera(WebMercator.Unproject(input.Camera.CenterWorld), input.Camera.Zoom);
+                }
+                // Observe the actual basis of the next input calculation, not
+                // whether an obsolete image and its display state stay alive.
+                AssertCameraNear(expected, 3, ReadInputCamera());
+                if (temporaryPreview) Assert.False(control.PanPreviewActiveForTesting);
+
+                window.MouseMove(new Point(280, 160));
+                var finalCenter = CenterAfterPointerMove(camera, new Point(160, 160), new Point(280, 160));
+                AssertCameraNear(finalCenter, 3, ReadInputCamera());
+                window.MouseUp(new Point(280, 160), MouseButton.Left);
+                await Eventually(() => Math.Abs(model.Snapshot.Camera.Center.Longitude - finalCenter.Longitude) < 1e-6);
+                AssertCameraNear(finalCenter, 3, model.Snapshot.Camera);
+            }
+            finally
+            {
+                setup.Sources[0].ReleaseHeldTile();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
     [Fact]
     public void A1_D1_1KeepsPublicSurfaceAndAddsOnlyControlProjectReference()
     {

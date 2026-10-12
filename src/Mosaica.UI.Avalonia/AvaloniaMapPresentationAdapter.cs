@@ -3392,7 +3392,7 @@ public sealed partial class MapControl
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return _controller.Viewport;
         return new ViewportSnapshot(
-            CreateCamera(_panPreviewCenter ?? Center, Zoom),
+            CreateCamera((_isPanning ? _panInputCenter : null) ?? _panPreviewCenter ?? Center, Zoom),
             new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling()));
     }
 }

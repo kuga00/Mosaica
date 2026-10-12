@@ -58,17 +58,20 @@ internal sealed class PanPreviewImage : IDisposable
     private SKImage? _image;
     private int _references = 1;
     private readonly PanPreviewDisplayEligibility? _displayEligibility;
+    private readonly PanPreviewImage? _pixelOwner;
 
     private PanPreviewImage(
         SKImage image,
         ViewportSnapshot viewport,
         FrameTraceContext? traceContext,
-        PanPreviewDisplayEligibility? displayEligibility = null)
+        PanPreviewDisplayEligibility? displayEligibility = null,
+        PanPreviewImage? pixelOwner = null)
     {
         _image = image;
         Viewport = viewport;
         TraceContext = traceContext;
         _displayEligibility = displayEligibility;
+        _pixelOwner = pixelOwner;
     }
 
     internal static PanPreviewImage CreateForTesting(SKImage image, ViewportSnapshot viewport) =>
@@ -90,6 +93,20 @@ internal sealed class PanPreviewImage : IDisposable
     }
 
     internal void InvalidateDisplayEligibility() => _displayEligibility?.Invalidate();
+
+    // Hold already captured pixels independently of the candidate that made
+    // them. A new wrapper holds a reference to the pixel owner; old queued operations
+    // still use the old, revocable display eligibility.
+    internal PanPreviewImage RetainPixels(PanPreviewDisplayEligibility eligibility)
+    {
+        lock (_gate)
+        {
+            var image = _image ?? throw new ObjectDisposedException(nameof(PanPreviewImage));
+            var retained = new PanPreviewImage(image, Viewport, TraceContext, eligibility, this);
+            checked { _references++; }
+            return retained;
+        }
+    }
 
     internal static PanPreviewImage Capture(
         AcceptedFrameLifetime lifetime,
@@ -223,7 +240,11 @@ internal sealed class PanPreviewImage : IDisposable
                 _image = null;
             }
         }
-        image?.Dispose();
+        if (image is not null)
+        {
+            if (_pixelOwner is { } owner) owner.Dispose();
+            else image.Dispose();
+        }
     }
 }
 

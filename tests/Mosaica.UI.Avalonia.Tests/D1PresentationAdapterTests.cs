@@ -26,6 +26,108 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class D1PresentationAdapterTests
 {
+    [Fact]
+    public async Task PanBufferRequest_HoldsVisiblePixelsWithoutAdoptingOldCandidate()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            MapModel? model = null;
+            var setup = CreateContent("preview-gap");
+            setup.Sources[0].HoldAllTiles();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var camera = new MapCamera(new LngLat(0, 0), 3);
+                model = new MapModel(adapter, camera, new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && control.Zoom == 3);
+                using var surface = SKSurface.Create(new SKImageInfo(640, 640));
+                Assert.NotNull(surface);
+                surface!.Canvas.Clear(SKColors.Transparent);
+                using var paint = new SKPaint { Color = SKColors.Red };
+                surface.Canvas.DrawRect(SKRect.Create(240, 0, 10, 640), paint);
+                var viewport = new ViewportSnapshot(
+                    new CameraState(WebMercator.Project(camera.Center), 3, 0, Insets.Zero),
+                    new ViewportMetrics(new SizeD(640, 640), 1));
+                window.MouseDown(new Point(160, 160), MouseButton.Left);
+                control.SeedPanPreviewForTesting(surface.Snapshot(), viewport, camera.Center, camera.Center);
+                window.MouseMove(new Point(180, 160));
+                using (var rendered = window.CaptureRenderedFrame())
+                using (var pixels = Decode(rendered))
+                    Assert.True(IsRed(pixels.GetPixel(105, 160)));
+
+                // Reproduce only the request/retirement transition observed in
+                // the input log. No labels, collision, tile IO or new image.
+                var previewField = typeof(MapControl).GetField("_panPreviewImage",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var seeded = (PanPreviewImage)previewField.GetValue(control)!;
+                var oldEligibility = new PanPreviewDisplayEligibility();
+                var oldPreview = seeded.RetainPixels(oldEligibility);
+                previewField.SetValue(control, oldPreview);
+                seeded.Dispose();
+                typeof(MapControl).GetField("_panPreviewDisplayEligibility",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(control, oldEligibility);
+                using var queuedOldDraw = new PanPreviewDrawOperation(oldPreview, new Point(20, 0), new Size(320, 320));
+                var acceptedIdentity = control.AdapterFrameIdentityForTesting;
+                var acceptedSnapshot = control.AdapterAcceptedSnapshotForTesting;
+                var attribution = control.CurrentAttribution;
+                var requestedCamera = model.Snapshot.Camera;
+                var identity = adapter.GetFrameTraceRequestIdentity() with
+                {
+                    BindingIds = setup.Content.Sources.Select(source => source.ResourceKey.BindingId).ToArray(),
+                    ItemCount = 1
+                };
+                Assert.True(adapter.IsFrameCurrentForPreview(identity, viewport.Camera));
+                typeof(MapControl).GetField("_panPreviewCandidateIdentity",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(control, identity);
+                var generation = adapter.SessionGenerationForTesting;
+                window.MouseMove(new Point(260, 160));
+                Assert.True(adapter.SessionGenerationForTesting > generation);
+                Assert.True(control.PanPreviewActiveForTesting);
+                Assert.Null(control.PanPreviewCandidateIdentityForTesting);
+                Assert.False(oldPreview.IsDisplayEligible);
+                Assert.False(oldPreview.TryDrawIfEligible(() => throw new InvalidOperationException("Old queued draw ran.")));
+                Assert.Same(oldPreview.Image, control.PanPreviewImageForTesting!.Image);
+                queuedOldDraw.Dispose();
+                Assert.True(control.PanPreviewImageForTesting.HasImage);
+                Assert.Equal(1, (int)typeof(MapControl).GetField("_suppressRetainedFrameForPanPreview",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!);
+                using (var rendered = window.CaptureRenderedFrame())
+                using (var pixels = Decode(rendered))
+                {
+                    var redXs = Enumerable.Range(0, pixels.Width).Where(x => IsRed(pixels.GetPixel(x, 160))).ToArray();
+                    Assert.True(IsRed(pixels.GetPixel(185, 160)),
+                        $"redXs={string.Join(',', redXs)}, offset={control.PanPreviewOffsetForTesting}, active={control.PanPreviewActiveForTesting}, eligible={control.PanPreviewImageForTesting?.IsDisplayEligible}");
+                    Assert.False(IsRed(pixels.GetPixel(105, 160)));
+                }
+                window.MouseMove(new Point(280, 160));
+                using (var rendered = window.CaptureRenderedFrame())
+                using (var pixels = Decode(rendered))
+                    Assert.True(IsRed(pixels.GetPixel(205, 160)));
+                Assert.Equal(acceptedIdentity, control.AdapterFrameIdentityForTesting);
+                Assert.Same(acceptedSnapshot, control.AdapterAcceptedSnapshotForTesting);
+                Assert.Same(attribution, control.CurrentAttribution);
+                Assert.Equal(requestedCamera, model.Snapshot.Camera);
+                // Ordinary zoom requests must still revoke the held raster.
+                adapter.RequestRelativeZoom(-1, new ScreenPoint(160, 160));
+                Assert.False(control.PanPreviewActiveForTesting);
+                window.MouseUp(new Point(280, 160), MouseButton.Left);
+            }
+            finally
+            {
+                setup.Sources[0].ReleaseHeldTile();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

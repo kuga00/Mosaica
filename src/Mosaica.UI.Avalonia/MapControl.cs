@@ -218,6 +218,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private Point _previousPointer;
     // Input state must survive retirement of a temporary display image.
     private LngLat? _panInputCenter;
+    private bool _panPreviewHeldForBuffer;
     private PanPreviewImage? _panPreviewImage;
     private PanPreviewImage? _panPreviewRetainedBase;
     private PanPreviewDisplayEligibility? _panPreviewDisplayEligibility;
@@ -1787,11 +1788,63 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     internal void RetireTemporaryPanPreviewForNewRequest()
     {
         if (global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
-            && _panPreviewCandidateIdentity is not null)
+            && (_panPreviewCandidateIdentity is not null || _panPreviewHeldForBuffer))
         {
             ClearPanPreview();
             return;
         }
         RevokeTemporaryPanPreviewForNewRequest();
+    }
+
+    internal void RetainTemporaryPanPreviewForPanBuffer()
+    {
+        if (!global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
+            || !_isPanning || _panPreviewImage is not { } preview
+            || _panPreviewCandidateIdentity is not { } identity
+            || !preview.IsDisplayEligible || preview.Viewport.Camera.Zoom != Zoom
+            || !CanRenderCandidatePreview(identity, preview.Viewport.Camera)
+            || !PanPreviewIntersects(preview, _panPreviewVisualCenter ?? Center))
+        {
+            // An already-held same-zoom raster survives further buffer requests,
+            // but ordinary camera/content requests still retire it.
+            if (global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
+                && _isPanning && _panPreviewHeldForBuffer
+                && _panPreviewImage is { IsDisplayEligible: true } held
+                && held.Viewport.Camera.Zoom == Zoom
+                && PanPreviewIntersects(held, _panPreviewVisualCenter ?? Center)) return;
+            RetireTemporaryPanPreviewForNewRequest();
+            return;
+        }
+
+        var eligibility = new PanPreviewDisplayEligibility();
+        PanPreviewImage? retained = null;
+        try
+        {
+            retained = preview.RetainPixels(eligibility);
+            if (!preview.IsDisplayEligible
+                || !CanRenderCandidatePreview(identity, preview.Viewport.Camera))
+            {
+                retained.Dispose();
+                RetireTemporaryPanPreviewForNewRequest();
+                return;
+            }
+            var previousEligibility = System.Threading.Interlocked.Exchange(
+                ref _panPreviewDisplayEligibility, eligibility);
+            previousEligibility?.Invalidate();
+            preview.InvalidateDisplayEligibility();
+            _panPreviewImage = retained;
+            retained = null;
+            _panPreviewCandidateIdentity = null;
+            _panPreviewHeldForBuffer = true;
+            System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
+            preview.Dispose();
+        }
+        catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+        {
+            retained?.Dispose();
+            eligibility.Invalidate();
+            _presentationAdapter?.RecordRenderStageFault(exception);
+            RetireTemporaryPanPreviewForNewRequest();
+        }
     }
 }

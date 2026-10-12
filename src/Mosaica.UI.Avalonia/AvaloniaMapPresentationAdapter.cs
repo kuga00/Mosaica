@@ -374,7 +374,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (snapshot?.Content is null) return false;
         var viewport = PanBufferViewport.Create(
             new MapCamera(center, snapshot.Camera.Zoom), snapshot.Viewport, snapshot.Content);
-        _control.RetireTemporaryPanPreviewForNewRequest();
+        _control.RetainTemporaryPanPreviewForPanBuffer();
         _session.SetViewport(viewport);
         lock (_gate)
         {
@@ -1698,6 +1698,11 @@ public sealed partial class MapControl
                     previewLifetime, candidate.Snapshot, candidateTraceContext);
                 var previous = _panPreviewImage;
                 _panPreviewImage = replacement;
+                if (_panPreviewHeldForBuffer)
+                {
+                    _panPreviewHeldForBuffer = false;
+                    System.Threading.Interlocked.Exchange(ref _panPreviewDisplayEligibility, null)?.Invalidate();
+                }
                 previous.Dispose();
             }
             catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
@@ -1721,7 +1726,7 @@ public sealed partial class MapControl
                 System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) != 0;
             if (candidateTraceContext is not null)
                 holdSuppressedForDecision = holdSuppressed;
-            useCurrentCandidateFallback = holdSuppressed;
+            useCurrentCandidateFallback = holdSuppressed && !_panPreviewHeldForBuffer;
             if (!useCurrentCandidateFallback && _panPreviewImage is { } offscreenPreview)
             {
                 var previewIntersects = PanPreviewIntersects(
@@ -2278,6 +2283,7 @@ public sealed partial class MapControl
         _panPreviewImage = null;
         _panPreviewRetainedBase = null;
         _panPreviewCandidateIdentity = null;
+        _panPreviewHeldForBuffer = false;
         _panPreviewCenter = null;
         _panPreviewVisualCenter = null;
         if (wasTemporaryCandidatePreview && suppressAcceptedFrame)
@@ -2347,6 +2353,7 @@ public sealed partial class MapControl
             _panPreviewImage = captured;
             _panPreviewRetainedBase = null;
             _panPreviewCandidateIdentity = candidate.Identity;
+            _panPreviewHeldForBuffer = false;
             _panPreviewVisualCenter = desiredCenter;
             captured = null;
             previous?.Dispose();
@@ -2508,9 +2515,9 @@ public sealed partial class MapControl
     private void RenderPanPreview(DrawingContext context)
     {
         if (_panPreviewImage is not { } preview) return;
-        if (_panPreviewCandidateIdentity is { } candidateIdentity
-            && (!preview.IsDisplayEligible
-                || !CanRenderCandidatePreview(candidateIdentity, preview.Viewport.Camera)))
+        if (!preview.IsDisplayEligible
+            || (_panPreviewCandidateIdentity is { } candidateIdentity
+                && !CanRenderCandidatePreview(candidateIdentity, preview.Viewport.Camera)))
         {
             ClearPanPreview();
             return;

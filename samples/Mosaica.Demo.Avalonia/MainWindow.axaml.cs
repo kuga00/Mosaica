@@ -61,6 +61,30 @@ public sealed partial class MainWindow : Window
     }
 
     internal MapControl MapForTesting => Map;
+
+    internal void AddFixedLabelComparison(string imagePath, Mosaica.Core.LngLat anchor, int labelCount = 1, bool differentText = false,
+        bool manualReplacement = false)
+    {
+        if (manualReplacement && !differentText) throw new ArgumentException("手動差し替えは9種類の文字比較でのみ使用できます。", nameof(manualReplacement));
+        if (differentText && labelCount != 9) throw new ArgumentException("異なる文字列の比較は9か所だけです。", nameof(labelCount));
+        var paths = differentText
+            ? Enumerable.Range(0, 9).Select(i => Path.Combine(Path.GetDirectoryName(imagePath)!, $"text-{i}.png")).ToArray()
+            : new[] { imagePath };
+        var label = new FixedLabelOnMapControl(Map, anchor, paths, labelCount, differentText
+            ? new[] { "千", "代", "田", "区", "千代", "代田", "田区", "千代田", "千代田区" }
+            : null);
+        ((Grid)Content!).Children.Add(label);
+        Title = differentText
+            ? "Mosaica — 文字なし地図＋異なる固定文字画像9種類（仮配置・地名ではない）"
+            : $"Mosaica — 文字なし地図＋固定文字画像{labelCount}か所（仮配置）";
+        Closed += (_, _) => label.Dispose();
+        if (manualReplacement)
+        {
+            var panel = new FixedTextReplacementPanel(label, File.ReadAllBytes(paths[0]), File.ReadAllBytes(paths[8]));
+            ((Grid)Content!).Children.Add(panel);
+        }
+    }
+
     internal string StatusTextForTesting => Status.Text ?? string.Empty;
     internal Task? StartupTaskForTesting => _startupTask;
     internal Task? CloseTaskForTesting => _closeTask;

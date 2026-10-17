@@ -7,10 +7,12 @@ namespace Mosaica.Rendering.Skia;
 
 /// <summary>
 /// Short-lived, single-threaded image owner for the matching integer zoom / DPI 1 experiment.
-/// No eviction: not suitable for an unbounded production session.
+/// Bounded retained pixel bytes, no eviction: not suitable for an unbounded production session.
 /// </summary>
 internal sealed class SkiaTileLayerImages : IDisposable
 {
+    internal const long ImagePixelBytes = 512L * 512 * 4;
+    private readonly long _maxRetainedPixelBytes;
     private readonly SkiaTileRenderer _renderer;
     private readonly SKColorType _colorType;
     private readonly SkiaRenderSurfaceDiagnostics? _diagnostics;
@@ -19,17 +21,21 @@ internal sealed class SkiaTileLayerImages : IDisposable
     private bool _disposed;
 
     internal SkiaTileLayerImages(SkiaTileRenderer renderer, SKColorType colorType,
-        SkiaRenderSurfaceDiagnostics? diagnostics = null)
+        SkiaRenderSurfaceDiagnostics? diagnostics = null, long maxRetainedPixelBytes = 64L * 1024 * 1024)
     {
         ArgumentNullException.ThrowIfNull(renderer);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxRetainedPixelBytes);
         if (colorType is not (SKColorType.Bgra8888 or SKColorType.Rgba8888))
             throw new ArgumentOutOfRangeException(nameof(colorType));
         _renderer = renderer;
         _colorType = colorType;
         _diagnostics = diagnostics;
+        _maxRetainedPixelBytes = maxRetainedPixelBytes;
     }
 
     internal int GeneratedImageCount { get; private set; }
+    // Fixed-format image pixels only; excludes prepared references, native overhead and temporary surfaces.
+    internal long RetainedPixelBytes { get; private set; }
 
     internal SKImage GetOrCreate(PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement, int documentLayerIndex)
     {
@@ -50,6 +56,8 @@ internal sealed class SkiaTileLayerImages : IDisposable
         prepared.ThrowIfDisposed();
         var key = new Key(prepared, placement, documentLayerIndex);
         if (_images.TryGetValue(key, out var retained)) return retained;
+        if (_maxRetainedPixelBytes - RetainedPixelBytes < ImagePixelBytes)
+            throw new InvalidOperationException("The retained tile-layer pixel budget is exhausted.");
         var image = SkiaTileLayerRaster.Create(_renderer, prepared, placement, documentLayerIndex,
             placement.Tile.Z, 1, _colorType, _diagnostics);
         try
@@ -62,6 +70,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             throw;
         }
         GeneratedImageCount++;
+        RetainedPixelBytes += ImagePixelBytes;
         return image;
     }
 
@@ -72,6 +81,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         _disposed = true;
         foreach (var image in _images.Values) image.Dispose();
         _images.Clear(); // Release managed prepared references; never Dispose the prepared objects.
+        RetainedPixelBytes = 0;
     }
 
     private void VerifyThread()

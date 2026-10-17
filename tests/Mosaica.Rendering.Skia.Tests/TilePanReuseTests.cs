@@ -11,6 +11,121 @@ namespace Mosaica.Rendering.Skia.Tests;
 /// <summary>Test-only: one fill layer, fixed zoom 2/DPI 1, no symbols or I/O.</summary>
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
+    [Theory]
+    [InlineData(SKColorType.Bgra8888)]
+    [InlineData(SKColorType.Rgba8888)]
+    public void TileLayerImageBudgetRejectsNewImagesButPreservesRetainedPresentation(SKColorType colorType)
+    {
+        const long imageBytes = 512L * 512 * 4; // Independent expected pixel accounting.
+        var renderer = new SkiaTileRenderer();
+        var tile = new TileId(2, 1, 1);
+        var placement = new TilePlacement(tile, 0);
+        var style = BudgetStyle();
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), style, default);
+        using var other = renderer.PrepareTile("s", tile, Geometry(128), style, default);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        using var owner = new SkiaTileLayerImages(renderer, colorType, diagnostics, 2 * imageBytes);
+        var red = owner.GetOrCreate(prepared, placement, 0);
+        var blue = owner.GetOrCreate(prepared, placement, 1);
+        using var initial = SKSurface.Create(new SKImageInfo(64, 64, colorType, SKAlphaType.Premul));
+        initial.Canvas.Clear(SKColors.White);
+        SkiaTileLayerPresentationItem[] items = [new(prepared, placement, 0), new(prepared, placement, 1)];
+        SkiaTileLayerPresentation.Draw(initial.Canvas, Viewport(752, 656, 64, 64), owner, items);
+        using var initialImage = initial.Snapshot();
+        using var initialPixels = SKBitmap.FromImage(initialImage);
+        Assert.NotEqual(SKColors.White, initialPixels.GetPixel(24, 24));
+        using var before = SKBitmap.FromImage(red);
+        var beforePixels = before.Pixels;
+        var acquired = 0;
+        var released = 0;
+        var leaseReleases = 0;
+        using var lease = new PreparedTileLease<SkiaPreparedTile>(other.Key,
+            _ => { acquired++; return new LeaseDrawPin<SkiaPreparedTile>(other, () => released++); },
+            _ => leaseReleases++);
+        Assert.Throws<InvalidOperationException>(() => owner.GetOrCreate(lease, placement, 0));
+        Assert.Throws<InvalidOperationException>(() => owner.GetOrCreate(other, placement, 0));
+        Assert.Equal(1, acquired);
+        Assert.Equal(acquired, released);
+        Assert.Equal(0, leaseReleases);
+        Assert.False(lease.IsDisposed);
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(2, owner.GeneratedImageCount);
+        Assert.Equal(2 * imageBytes, owner.RetainedPixelBytes);
+        Assert.Same(red, owner.GetOrCreate(prepared, placement, 0));
+        Assert.Same(blue, owner.GetOrCreate(prepared, placement, 1));
+        using var after = SKBitmap.FromImage(red);
+        Assert.Equal(beforePixels, after.Pixels);
+        using var result = SKSurface.Create(new SKImageInfo(64, 64, colorType, SKAlphaType.Premul));
+        result.Canvas.Clear(SKColors.White);
+        SkiaTileLayerPresentation.Draw(result.Canvas, Viewport(752, 656, 64, 64), owner, items);
+        using var resultImage = result.Snapshot();
+        using var pixels = SKBitmap.FromImage(resultImage);
+        Assert.Equal(initialPixels.Pixels, pixels.Pixels);
+        Assert.Equal(SKColors.White, pixels.GetPixel(63, 63));
+        owner.Dispose();
+        Assert.Equal(0, owner.RetainedPixelBytes);
+        Assert.Equal(IntPtr.Zero, red.Handle);
+        Assert.Equal(IntPtr.Zero, blue.Handle);
+        prepared.ThrowIfDisposed();
+        other.ThrowIfDisposed();
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => new SkiaTileLayerImages(renderer, colorType, maxRetainedPixelBytes: -1));
+        foreach (var budget in new[] { 0L, imageBytes - 1, 2 * imageBytes - 1 })
+        {
+            var counts = new SkiaRenderSurfaceDiagnostics();
+            using var small = new SkiaTileLayerImages(renderer, colorType, counts, budget);
+            if (budget >= imageBytes) small.GetOrCreate(prepared, placement, 0);
+            var expectedCount = budget >= imageBytes ? 1 : 0;
+            Assert.Throws<InvalidOperationException>(() => small.GetOrCreate(prepared, placement, 1));
+            Assert.Equal(expectedCount, small.GeneratedImageCount);
+            Assert.Equal(expectedCount, counts.OwnedSurfaceCreateCount);
+            Assert.Equal(expectedCount * imageBytes, small.RetainedPixelBytes);
+        }
+    }
+
+    [Fact]
+    public void TileLayerImageBudgetDoesNotChargeFailedGeneration()
+    {
+        const long imageBytes = 512L * 512 * 4;
+        var renderer = new SkiaTileRenderer();
+        var tile = new TileId(2, 1, 1);
+        var placement = new TilePlacement(tile, 0);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), BudgetStyle(), default);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        using var owner = new SkiaTileLayerImages(renderer, SKColorType.Bgra8888, diagnostics, imageBytes);
+        var previous = SkiaTileRenderer.GeometryResourceFaultForTesting;
+        var failure = new InvalidOperationException("budget generation failure");
+        try
+        {
+            SkiaTileRenderer.GeometryResourceFaultForTesting = point =>
+                point == SkiaGeometryDrawResourceFaultPoint.PaintCreate ? failure : null;
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => owner.GetOrCreate(prepared, placement, 0)));
+        }
+        finally { SkiaTileRenderer.GeometryResourceFaultForTesting = previous; }
+        Assert.Equal(0, owner.RetainedPixelBytes);
+        Assert.Equal(0, owner.GeneratedImageCount);
+        Assert.Equal(1, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+        var image = owner.GetOrCreate(prepared, placement, 0);
+        Assert.Equal(imageBytes, owner.RetainedPixelBytes);
+        Assert.Equal(1, owner.GeneratedImageCount);
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount);
+        using var pixels = SKBitmap.FromImage(image);
+        Assert.Equal(new SKColor(255, 0, 0, 128), pixels.GetPixel(264, 168));
+        owner.Dispose();
+        Assert.Equal(0, owner.RetainedPixelBytes);
+        Assert.Equal(IntPtr.Zero, image.Handle);
+    }
+
+    private static CompiledStyle BudgetStyle() => StyleCompiler.Compile("""
+        {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+         "layers":[
+          {"id":"red","type":"fill","source":"s","source-layer":"land",
+           "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+          {"id":"blue","type":"fill","source":"s","source-layer":"land",
+           "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+        """);
+
     [Fact]
     public async Task CoordinatorLeasesShareRetainedLayerImagesWithoutTransferringOwnership()
     {

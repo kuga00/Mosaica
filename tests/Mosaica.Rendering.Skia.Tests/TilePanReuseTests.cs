@@ -11,6 +11,80 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void PanWithLateTileArrivalReusesVisibleAndReturningImages()
+    {
+        var a = new TileId(2, 1, 1);
+        var b = new TileId(2, 2, 1);
+        var c = new TileId(2, 3, 1);
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[
+              {"id":"red","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+              {"id":"blue","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var pa = renderer.PrepareTile("s", a, Geometry(256), style, default);
+        using var pb = renderer.PrepareTile("s", b, Geometry(128), style, default);
+        using var pc = renderer.PrepareTile("s", c, Geometry(192), style, default);
+        var all = new Dictionary<TileId, SkiaPreparedTile> { [a] = pa, [b] = pb, [c] = pc };
+        var ready = new Dictionary<TileId, SkiaPreparedTile> { [a] = pa, [b] = pb };
+        var info = new SKImageInfo(768, 256);
+        using var owner = new SkiaTileLayerImages(renderer, info.ColorType);
+        var retained = new Dictionary<(TileId, int), SKImage>();
+        var color = new SKColor(127, 63, 191, 255);
+        foreach (var state in new[] { 0, 1, 2, 3 })
+        {
+            if (state == 2) ready.Add(c, pc);
+            var left = state is 1 or 2 ? 1152 : 640;
+            var viewport = Viewport(left, 640);
+            TileId[] directTiles = state switch { 0 or 3 => [a, b], 1 => [b], _ => [b, c] };
+            var selected = SkiaTileLayerSelection.SelectAvailable(viewport, [0, 1], ready);
+            Assert.Equal(state == 1 ? new[] { new TilePlacement(c, 0) } : Array.Empty<TilePlacement>(), selected.MissingPlacements);
+            Assert.Equal(directTiles.Select(t => (new TilePlacement(t, 0), 0))
+                .Concat(directTiles.Select(t => (new TilePlacement(t, 0), 1))).ToArray(),
+                selected.Items.Select(i => (i.Placement, i.DocumentLayerIndex)).ToArray());
+            using var outputSurface = SKSurface.Create(info);
+            outputSurface.Canvas.Clear(SKColors.White);
+            SkiaTileLayerPresentation.Draw(outputSurface.Canvas, viewport, owner, selected.Items);
+            var expectedCount = state < 2 ? 4 : 6;
+            Assert.Equal(expectedCount, owner.GeneratedImageCount);
+            foreach (var item in selected.Items)
+            {
+                var key = (item.Placement.Tile, item.DocumentLayerIndex);
+                retained.TryAdd(key, owner.GetOrCreate(item.Prepared, item.Placement, item.DocumentLayerIndex));
+            }
+            // Check even offscreen A and C; inspection must not generate or replace anything.
+            foreach (var (key, oldImage) in retained)
+                Assert.Same(oldImage, owner.GetOrCreate(all[key.Item1], new TilePlacement(key.Item1, 0), key.Item2));
+            Assert.Equal(expectedCount, owner.GeneratedImageCount);
+            using var directSurface = SKSurface.Create(info);
+            directSurface.Canvas.Clear(SKColors.White);
+            using (var surface = SkiaRenderSurface.Borrow(directSurface.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
+            using (var frame = renderer.BeginFrame(surface, viewport))
+                foreach (var layer in new[] { 0, 1 })
+                foreach (var tile in directTiles)
+                    renderer.DrawTileLayerSlice(frame, all[tile], new TilePlacement(tile, 0), layer);
+            using var outputImage = outputSurface.Snapshot();
+            using var directImage = directSurface.Snapshot();
+            using var actual = SKBitmap.FromImage(outputImage);
+            using var reference = SKBitmap.FromImage(directImage);
+            // Explicit world-pixel marker positions, independent of the production projector.
+            Assert.Equal(color, actual.GetPixel(1024 + 128 + 8 - left, 40)); // B, all states
+            if (state is 0 or 3) Assert.Equal(color, actual.GetPixel(512 + 256 + 8 - left, 40)); // A
+            if (state is 1 or 2)
+                Assert.Equal(state == 1 ? SKColors.White : color, actual.GetPixel(1536 + 192 + 8 - left, 40)); // C same world location
+            var differences = 0;
+            for (var y = 0; y < info.Height; y++)
+            for (var x = 0; x < info.Width; x++)
+                if (actual.GetPixel(x, y) != reference.GetPixel(x, y)) differences++;
+            output.WriteLine($"pan readiness state={state}: left={left}, missing={selected.MissingPlacements.Count}, generated={owner.GeneratedImageCount}, differentPixels={differences}");
+            Assert.Equal(0, differences);
+        }
+    }
+
+    [Fact]
     public void AvailableTileLayersAddOnlyArrivingImagesWithoutDarkeningRetainedTiles()
     {
         var a = new TileId(2, 1, 1);

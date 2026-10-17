@@ -11,6 +11,57 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void TileLayerRasterReleasesFailedDrawAndLeavesPreparedReusable()
+    {
+        var tile = new TileId(2, 1, 1);
+        var placement = new TilePlacement(tile, 1);
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[{"id":"land","type":"fill","source":"s","source-layer":"land",
+              "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), style, default);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        var expected = new InvalidOperationException("injected paint creation failure");
+        SkiaRenderFrame? observedFrame = null;
+        var previous = SkiaTileRenderer.GeometryResourceFaultForTesting;
+        try
+        {
+            SkiaTileRenderer.GeometryResourceFaultForTesting = point =>
+                point == SkiaGeometryDrawResourceFaultPoint.PaintCreate ? expected : null;
+            Assert.Same(expected, Assert.Throws<InvalidOperationException>(() =>
+                SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 2, 1, SKColorType.Bgra8888,
+                    diagnostics, frame => observedFrame = frame)));
+        }
+        finally
+        {
+            SkiaTileRenderer.GeometryResourceFaultForTesting = previous;
+        }
+        Assert.NotNull(observedFrame);
+        Assert.True(observedFrame.IsDisposed);
+        Assert.False(observedFrame.Surface.IsFrameActive);
+        Assert.Throws<ObjectDisposedException>(() => observedFrame.Surface.ThrowIfDisposed());
+        Assert.Equal(1, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+        Assert.Equal(0, diagnostics.SnapshotCount);
+        prepared.ThrowIfDisposed();
+        using var image = SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 2, 1,
+            SKColorType.Bgra8888, diagnostics);
+        using var pixels = SKBitmap.FromImage(image);
+        Assert.Equal(new SKColor(255, 0, 0, 128), pixels.GetPixel(264, 168));
+        Assert.Equal(0, pixels.GetPixel(0, 0).Alpha);
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(2, diagnostics.NativeSurfaceDisposeCount);
+        Assert.Equal(1, diagnostics.SnapshotCount);
+        prepared.ThrowIfDisposed();
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 3, 1, SKColorType.Bgra8888));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 2, 1.75, SKColorType.Bgra8888));
+    }
+
+    [Fact]
     public void SingleTranslucentRectangleMatchesThroughTransparentImage()
     {
         var info = new SKImageInfo(32, 32);
@@ -647,7 +698,8 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
             var placements = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld,
                 viewport.Camera.Zoom, viewport.Metrics, new TilePyramidSpec(2, 2, false));
             var size = viewport.Metrics.PhysicalSize;
-            using var output = SKSurface.Create(new SKImageInfo((int)size.Width, (int)size.Height))!;
+            var outputInfo = new SKImageInfo((int)size.Width, (int)size.Height);
+            using var output = SKSurface.Create(outputInfo)!;
             output.Canvas.Clear(SKColors.White);
             var projector = new ScreenProjector(viewport);
             foreach (var layer in Enumerable.Range(0, _style.Layers.Count))
@@ -661,21 +713,27 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
                 }
                 if (!_layerImages.ContainsKey(key))
                 {
-                    using var matchingRaster = matchIntermediateFormat ? SKSurface.Create(new SKImageInfo(512, 512)) : null;
-                    using var surface = matchingRaster is null
-                        ? SkiaRenderSurface.CreateOwned(new SizeD(512, 512), 1)
-                        : SkiaRenderSurface.Borrow(matchingRaster.Canvas, new SizeD(512, 512), new PhysicalPoint(0, 0));
-                    surface.Canvas.Clear(SKColors.Transparent);
-                    var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
-                        new TileGeometryContext(placement, 512));
-                    var source = new ViewportSnapshot(new CameraState(center, 2, 0, Insets.Zero),
-                        new ViewportMetrics(new SizeD(512, 512), 1));
-                    using (var frame = _renderer.BeginFrame(surface, source))
+                    if (matchIntermediateFormat)
                     {
                         LayerRasterizations[key] = LayerRasterizations.GetValueOrDefault(key) + 1;
-                        _renderer.DrawTileLayerSlice(frame, prepared, placement, layer);
+                        _layerImages.Add(key, SkiaTileLayerRaster.Create(_renderer, prepared, placement, layer,
+                            2, 1, outputInfo.ColorType));
                     }
-                    _layerImages.Add(key, (matchingRaster ?? surface.OwnedSurface!).Snapshot());
+                    else
+                    {
+                        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(512, 512), 1);
+                        surface.Canvas.Clear(SKColors.Transparent);
+                        var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
+                            new TileGeometryContext(placement, 512));
+                        var source = new ViewportSnapshot(new CameraState(center, 2, 0, Insets.Zero),
+                            new ViewportMetrics(new SizeD(512, 512), 1));
+                        using (var frame = _renderer.BeginFrame(surface, source))
+                        {
+                            LayerRasterizations[key] = LayerRasterizations.GetValueOrDefault(key) + 1;
+                            _renderer.DrawTileLayerSlice(frame, prepared, placement, layer);
+                        }
+                        _layerImages.Add(key, surface.OwnedSurface!.Snapshot());
+                    }
                 }
                 var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0),
                     new TileGeometryContext(placement, 512));

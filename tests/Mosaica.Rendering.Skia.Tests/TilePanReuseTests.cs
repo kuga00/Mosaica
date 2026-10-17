@@ -1,5 +1,6 @@
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
 using Mosaica.Rendering;
 using Mosaica.Style;
 using SkiaSharp;
@@ -10,6 +11,101 @@ namespace Mosaica.Rendering.Skia.Tests;
 /// <summary>Test-only: one fill layer, fixed zoom 2/DPI 1, no symbols or I/O.</summary>
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
+    [Fact]
+    public async Task CoordinatorLeasesShareRetainedLayerImagesWithoutTransferringOwnership()
+    {
+        var tile = new TileId(14, 8192, 8192);
+        var placement = new TilePlacement(tile, 0);
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[
+              {"id":"red","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+              {"id":"blue","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        await using var coordinator = new TileLoadCoordinator<SkiaPreparedTile>(
+            new RetainedLayerSource(), renderer, new TileLoadCoordinatorOptions(1, 1, 2)
+            { Decoder = static _ => Geometry(256) });
+        var handle = coordinator.SubmitSnapshot([new TileSnapshotItem(placement, 0)], style);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var outcome = await handle.WaitForOutcomeAsync(tile, timeout.Token);
+        Assert.Equal(TileLoadOutcomeKind.Ready, outcome.Kind);
+        var firstResult = handle.TryAcquire(tile);
+        Assert.Equal(TileLoadOutcomeKind.Ready, firstResult.Outcome.Kind);
+        using var first = firstResult.Lease;
+        Assert.NotNull(first);
+        var secondResult = handle.TryAcquire(tile);
+        Assert.Equal(TileLoadOutcomeKind.Ready, secondResult.Outcome.Kind);
+        using var second = secondResult.Lease;
+        Assert.NotNull(second);
+        Assert.NotSame(first, second);
+        // No await from here through owner/canvas/lease disposal. Owner remains on its creation thread.
+        using var referencePrepared = renderer.PrepareTile("s", tile, Geometry(256), style, default);
+        var span = 2 * WebMercator.WorldExtentMeters / 16384;
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(272.0 / 512 * span, -176.0 / 512 * span), 14, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(64, 64), 1)); // left240/top144: entirely inside one tile.
+        var info = new SKImageInfo(64, 64);
+        using var owner = new SkiaTileLayerImages(renderer, info.ColorType);
+        using var direct = SKSurface.Create(info);
+        direct.Canvas.Clear(SKColors.White);
+        using (var surface = SkiaRenderSurface.Borrow(direct.Canvas, new SizeD(64, 64), new PhysicalPoint(0, 0)))
+        using (var frame = renderer.BeginFrame(surface, viewport))
+        {
+            renderer.DrawTileLayerSlice(frame, referencePrepared, placement, 0);
+            renderer.DrawTileLayerSlice(frame, referencePrepared, placement, 1);
+        }
+        using var directImage = direct.Snapshot();
+        using var expected = SKBitmap.FromImage(directImage);
+        SKImage[]? retained = null;
+        foreach (var lease in new[] { first, second })
+        {
+            var selected = SkiaTileLayerSelection.SelectAvailable(viewport, [0, 1],
+                new Dictionary<TileId, PreparedTileLease<SkiaPreparedTile>> { [tile] = lease });
+            Assert.Empty(selected.MissingPlacements);
+            Assert.Equal(new[] { (placement, 0), (placement, 1) },
+                selected.Items.Select(i => (i.Placement, i.DocumentLayerIndex)).ToArray());
+            Assert.All(selected.Items, item => Assert.Same(lease, item.Lease));
+            using var result = SKSurface.Create(info);
+            result.Canvas.Clear(SKColors.White);
+            SkiaTileLayerPresentation.Draw(result.Canvas, viewport, owner, selected.Items);
+            Assert.Equal(2, owner.GeneratedImageCount);
+            SKImage[] images = [owner.GetOrCreate(lease, placement, 0), owner.GetOrCreate(lease, placement, 1)];
+            if (retained is not null)
+                for (var i = 0; i < 2; i++) Assert.Same(retained[i], images[i]);
+            retained = images;
+            using var resultImage = result.Snapshot();
+            using var actual = SKBitmap.FromImage(resultImage);
+            Assert.Equal(new SKColor(127, 63, 191, 255), actual.GetPixel(24, 24));
+            Assert.Equal(SKColors.White, actual.GetPixel(63, 63));
+            Assert.Equal(expected.Pixels, actual.Pixels);
+            Assert.False(lease.IsDisposed);
+            if (ReferenceEquals(lease, first)) first.Dispose();
+        }
+        owner.Dispose();
+        Assert.False(second.IsDisposed);
+        using var afterOwner = SKSurface.Create(info);
+        afterOwner.Canvas.Clear(SKColors.White);
+        using (var surface = SkiaRenderSurface.Borrow(afterOwner.Canvas, new SizeD(64, 64), new PhysicalPoint(0, 0)))
+        using (var frame = renderer.BeginFrame(surface, viewport))
+        {
+            renderer.DrawTileLayerSlice(frame, second, placement, 0);
+            renderer.DrawTileLayerSlice(frame, second, placement, 1);
+        }
+        using var afterImage = afterOwner.Snapshot();
+        using var afterPixels = SKBitmap.FromImage(afterImage);
+        Assert.Equal(expected.Pixels, afterPixels.Pixels);
+    }
+
+    private sealed class RetainedLayerSource : IMvtTileSource
+    {
+        public MvtTileSourceDescriptor Descriptor { get; } = new("s", new TilePyramidSpec(14, 14, false));
+        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+            => new(MvtFetchResult.FromData(tile, [1]));
+    }
+
     [Fact]
     public void Zoom14LeaseSelectionMatchesDirectPanAndReusesImagesOnReturn()
     {

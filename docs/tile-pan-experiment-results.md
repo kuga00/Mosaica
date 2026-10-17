@@ -173,14 +173,27 @@ lease Same、独立中心world式と明示A/B直接slice対照の全画素一致
 初回試験では追加したNaN入力がCameraState構築で拒否され、選択検査へ到達しなかった。
 到達しない追加ケースを除き、新規1件と従前16件で17/17成功。依存build・diff-check成功。
 review #5692で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。
-通常画面・全倍率pixel同値・実性能・非同期退役競合は認定しない。未commit、コミット確認待ち。
+通常画面・全倍率pixel同値・実性能・非同期退役競合は認定しない。2709450でcommit・push済み。
+
+## 実コーディネーターleaseの保持提示
+
+製品コードを変えず、実TileLoadCoordinator・固定decoder・通信なしsourceでz14の
+1tile/半透明2layerをreadyにし、Ready outcomeと別々のlease取得を確認した。
+ready待機は10秒timeout付き。ownerはawait後に生成し以後同期scopeで処理/終了する。
+lease選択→提示を2回実行し、明示項目/元lease/不足なし、独立Prepareの直接slice対照と
+全4096画素一致、固定地物色と背景、生成2→2/画像Sameを確認。
+最初のleaseをcallerがdisposeした後も2つ目で提示でき、owner終了後も2つ目の実leaseで
+直接slice描画が一致。新規1件と従前17件で18/18成功、依存build・diff-check成功。
+正常readyの同期借用のみで、通常Hosting/UI・実機性能・非同期退役競合は認定しない。
+review #5696で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。
+未commit、コミット確認待ち。
 
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、
 任意style、実機性能、一般的な境界/輪郭処理は保証しない。
 
-通常接続候補は共通Hostingのgeometry分岐。同倍率integer zoom選択は限定承認済み、コミット確認待ち。
+通常接続候補は共通Hostingのgeometry分岐。実coordinator lease最小試験は限定承認済み、コミット確認待ち。
 製品接続はthread/lease/容量等の条件を整理した別計画・承認後。
 通常アプリへの一括組み込みや全プラットフォーム展開は行わない。
 アプリへタイル管理を押し出さず、まず固定条件で共通Skia側の保持単位・所有権を決める。

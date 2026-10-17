@@ -113,6 +113,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     internal int BranchCount { get { lock (_gate) return _branches.Length; } }
     internal GeometryRasterCache GeometryRasterCacheForTesting => _geometryRasterCache;
     internal SymbolPreparationRuntime? RuntimeForTesting { get { lock (_gate) return _runtime; } }
+    internal Action<Func<bool>>? RuntimeInvalidationCreatedForTesting { get; set; }
     internal SkiaSymbolTilePreparer? PreparerForTesting { get { lock (_gate) return _preparer; } }
     internal SkiaLabelFramePass? LabelPassForTesting { get { lock (_gate) return _labelPass; } }
     internal StyleRuntimeBinding? RuntimeBindingForTesting { get { lock (_gate) return _runtimeBinding; } }
@@ -449,38 +450,60 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 ThrowIfDisposedLocked();
                 if (_viewport == viewport) return;
                 var nextGeneration = checked(_generation + 1);
-                candidate = _running && _style is not null && _runtimeBinding is not null
-                    ? CreateSubmission(
-                        _style,
-                        _runtimeBinding,
-                        _bindings,
-                        viewport,
-                        nextGeneration,
-                        correlation,
-                        out rollback)
-                    : null;
-                var retired = _branches;
-                var retiredRuntime = _runtime;
-                _viewport = viewport;
-                ResetLinePhaseStateLocked();
-                _branches = [];
-                _branchMonitorTasks = [];
-                _runtime = null;
-                _preparer = null;
-                _labelPass = null;
-                geometryCacheCleanup = AdvanceGeometryRasterCacheForTransitionLocked(nextGeneration);
-                _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration);
-                _generation = nextGeneration;
-                _lastIssuedSequence = -1;
-                _hasCurrentSubmission = false;
-                if (candidate is not null)
+                if (CanRetainReadyCoverageLocked(viewport))
                 {
-                    CommitSubmissionLocked(candidate);
-                    candidateCommitted = true;
-                    if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var capture))
-                        submittedEvent = capture;
+                    // Preflight all fallible arithmetic/injection before changing the current request.
+                    var nextRevision = checked(_submissionRevision + 1);
+                    var nextSequence = checked(_invalidationSequence + 1);
+                    if (SubmissionFailureForTesting?.Invoke() is { } injectedFailure) throw injectedFailure;
+                    geometryCacheCleanup = AdvanceGeometryRasterCacheForTransitionLocked(nextGeneration);
+                    _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration);
+                    ResetLinePhaseStateLocked();
+                    _viewport = viewport;
+                    _generation = nextGeneration;
+                    _submissionRevision = nextRevision;
+                    _invalidationSequence = nextSequence;
+                    _lastIssuedSequence = -1;
+                    _currentR0Correlation = correlation;
+                    QueueInvalidation(_generation);
+                    if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var retainedCapture))
+                        submittedEvent = retainedCapture;
                 }
-                retirement = RegisterRetirementLocked(retired, retiredRuntime);
+                else
+                {
+                    candidate = _running && _style is not null && _runtimeBinding is not null
+                        ? CreateSubmission(
+                            _style,
+                            _runtimeBinding,
+                            _bindings,
+                            viewport,
+                            nextGeneration,
+                            correlation,
+                            out rollback)
+                        : null;
+                    var retired = _branches;
+                    var retiredRuntime = _runtime;
+                    _viewport = viewport;
+                    ResetLinePhaseStateLocked();
+                    _branches = [];
+                    _branchMonitorTasks = [];
+                    _runtime = null;
+                    _preparer = null;
+                    _labelPass = null;
+                    geometryCacheCleanup = AdvanceGeometryRasterCacheForTransitionLocked(nextGeneration);
+                    _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration);
+                    _generation = nextGeneration;
+                    _lastIssuedSequence = -1;
+                    _hasCurrentSubmission = false;
+                    if (candidate is not null)
+                    {
+                        CommitSubmissionLocked(candidate);
+                        candidateCommitted = true;
+                        if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var capture))
+                            submittedEvent = capture;
+                    }
+                    retirement = RegisterRetirementLocked(retired, retiredRuntime);
+                }
             }
             catch (Exception exception)
             {
@@ -506,6 +529,39 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     }
 
     internal void Start() => StartWithCorrelation(default);
+
+    private bool CanRetainReadyCoverageLocked(ViewportSnapshot viewport)
+    {
+        if (!_running || !_hasCurrentSubmission || _runtime is null || _runtimeBinding is null
+            || _preparer is null || _labelPass is null || _style is null || _branches.Length == 0
+            || _style.Layers.Any(layer => layer.Type == StyleLayerType.Symbol)
+            || viewport.Metrics != _viewport.Metrics
+            || viewport.Camera.Zoom != _viewport.Camera.Zoom
+            || viewport.Camera.BearingDegrees != _viewport.Camera.BearingDegrees
+            || viewport.Camera.PaddingLogical != _viewport.Camera.PaddingLogical)
+            return false;
+
+        var activeBindings = _bindings.Where(binding => _style.Layers.Any(layer =>
+            layer.IsVisibleAt(viewport.Camera.Zoom)
+            && string.Equals(layer.SourceId, binding.Identity.SourceId, StringComparison.Ordinal))).ToArray();
+        if (!activeBindings.SequenceEqual(_branches.Select(branch => branch.Binding))) return false;
+        foreach (var branch in _branches)
+        {
+            var coverage = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld, viewport.Camera.Zoom,
+                viewport.Metrics, branch.Binding.Descriptor.Pyramid);
+            if (!coverage.SequenceEqual(branch.Targets) || branch.Handle is not { } handle) return false;
+            foreach (var placement in branch.Targets)
+            {
+                var acquired = handle.TryAcquire(placement.Tile);
+                try
+                {
+                    if (!acquired.IsReady || acquired.Lease is null) return false;
+                }
+                finally { acquired.Lease?.Dispose(); }
+            }
+        }
+        return true;
+    }
 
     internal void StartWithCorrelation(R0SubmissionCorrelation correlation)
     {
@@ -1193,14 +1249,16 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         var branches = new List<SourceTileBranch>();
         try
         {
+            Func<bool> invalidate = () => QueueRuntimeInvalidation(runtime);
             runtime = new SymbolPreparationRuntime(
                 runtimeBinding.Context,
                 runtimeBinding.AssetResolver,
                 GlyphBitmapLayout.Create(runtimeBinding.GlyphPaddingX, runtimeBinding.GlyphPaddingY),
-                () => QueueInvalidation(generation),
+                () => invalidate(),
                 runtimeBinding.DiagnosticSink,
                 _glyphOptions,
                 spriteOptions: _spriteOptions);
+            RuntimeInvalidationCreatedForTesting?.Invoke(invalidate);
             var preparer = new SkiaSymbolTilePreparer(_renderer, runtime);
             var labelPass = new SkiaLabelFramePass(runtime, _renderer, _lineCandidateHooksForTesting);
             foreach (var binding in bindings.Where(binding => style.Layers.Any(layer =>
@@ -1278,6 +1336,16 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             }
         }
         if (startDispatcher) _ = Task.Run(DrainInvalidations);
+    }
+
+    private bool QueueRuntimeInvalidation(SymbolPreparationRuntime? runtime)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_running || runtime is null || !ReferenceEquals(runtime, _runtime)) return false;
+            QueueInvalidation(_generation);
+            return true;
+        }
     }
 
     private void DrainInvalidations()

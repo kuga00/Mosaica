@@ -14,6 +14,112 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class RetainedTileLayerFrameTests
 {
     [Fact]
+    public async Task SeparatePanFramesReuseTileImagesAtEachRequestedViewport()
+    {
+        const string json = """
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+             {"id":"red","type":"fill","source":"s","source-layer":"land",
+              "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+             {"id":"blue","type":"fill","source":"s","source-layer":"land",
+              "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var a = new TileId(14, 8192, 8192);
+        var b = new TileId(14, 8193, 8192);
+        var span = 2 * WebMercator.WorldExtentMeters / 16384;
+        ViewportSnapshot At(int left) => new(
+            new CameraState(new WorldXY((left + 384.0) / 512 * span, -256.0 / 512 * span), 14, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(768, 256), 1));
+        var renderer = new SkiaTileRenderer();
+        using var changed = new SemaphoreSlim(0);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var session = new MultiSourceMapSession(At(128), renderer,
+            new TileLoadCoordinatorOptions(1, 1, 4) { Decoder = static _ => Geometry() });
+        session.FrameInvalidated += (_, _) => changed.Release();
+        var source = new CompositeSourceIdentity(Guid.Parse("14272f61-b1b4-4271-91d4-c9fd42f660e2"), "s");
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoAssets()), [new(source, new Source())]);
+        session.Start();
+        var frames = new List<MultiSourceMapFrame>();
+        var lefts = new[] { 128, 192, 128 };
+        try
+        {
+            foreach (var left in lefts)
+            {
+                var requested = At(left);
+                session.SetViewport(requested);
+                while (true)
+                {
+                    var candidate = session.TryAcquireFrame();
+                    if (candidate is not null)
+                    {
+                        if (candidate.IsComplete && candidate.Items.Count == 4
+                            && candidate.Viewport.Camera == requested.Camera
+                            && candidate.Viewport.Metrics == requested.Metrics)
+                        { frames.Add(candidate); break; }
+                        candidate.Dispose();
+                    }
+                    await changed.WaitAsync(timeout.Token);
+                }
+            }
+            Assert.NotSame(frames[0], frames[1]);
+            Assert.NotSame(frames[1], frames[2]);
+            Assert.NotSame(frames[0], frames[2]);
+            // All acquisition awaits are over. Owner and render frames stay on this thread.
+            using var pa = renderer.PrepareTile("s", a, Geometry(), context.Style, default);
+            using var pb = renderer.PrepareTile("s", b, Geometry(), context.Style, default);
+            var info = new SKImageInfo(768, 256, SKColorType.Bgra8888, SKAlphaType.Premul);
+            using var owner = new SkiaTileLayerImages(renderer, info.ColorType);
+            var retained = new Dictionary<(TileId, int), SKImage>();
+            var expectedItems = new[] { (new TilePlacement(a, 0), 0), (new TilePlacement(b, 0), 0),
+                (new TilePlacement(a, 0), 1), (new TilePlacement(b, 0), 1) };
+            for (var index = 0; index < frames.Count; index++)
+            {
+                var frame = frames[index];
+                Assert.Equal(expectedItems, frame.Items.Select(i => (i.Placement, i.DocumentLayerIndex)).ToArray());
+                Assert.All(frame.Items, item => Assert.Equal(source, item.Key.Source));
+                using var actualSurface = SKSurface.Create(info);
+                actualSurface.Canvas.Clear(SKColors.White);
+                using (var target = SkiaRenderSurface.Borrow(actualSurface.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
+                    frame.RenderWithRetainedTilesForTesting(target, owner);
+                Assert.Equal(4, owner.GeneratedImageCount);
+                foreach (var item in frame.Items)
+                {
+                    Assert.False(item.Lease.IsDisposed);
+                    var key = (item.Placement.Tile, item.DocumentLayerIndex);
+                    var image = owner.GetOrCreate(item.Lease, item.Placement, item.DocumentLayerIndex);
+                    retained.TryAdd(key, image);
+                    Assert.Same(retained[key], image);
+                }
+                using var direct = SKSurface.Create(info);
+                direct.Canvas.Clear(SKColors.White);
+                using (var target = SkiaRenderSurface.Borrow(direct.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
+                using (var renderFrame = renderer.BeginFrame(target, At(lefts[index])))
+                    foreach (var layer in new[] { 0, 1 })
+                    {
+                        renderer.DrawTileLayerSlice(renderFrame, pa, new(a, 0), layer);
+                        renderer.DrawTileLayerSlice(renderFrame, pb, new(b, 0), layer);
+                    }
+                using var actualImage = actualSurface.Snapshot();
+                using var directImage = direct.Snapshot();
+                using var actual = SKBitmap.FromImage(actualImage);
+                using var expected = SKBitmap.FromImage(directImage);
+                foreach (var x in new[] { 264 - lefts[index], 776 - lefts[index] })
+                {
+                    Assert.Equal(new SKColor(127, 63, 191, 255), actual.GetPixel(x, 40));
+                    Assert.Equal(SKColors.White, actual.GetPixel(x, 0)); // local y128, above geometry y160.
+                }
+                Assert.Equal(expected.Pixels, actual.Pixels);
+            }
+            owner.Dispose();
+            Assert.All(frames.SelectMany(f => f.Items), item => Assert.False(item.Lease.IsDisposed));
+        }
+        finally
+        {
+            foreach (var frame in frames) frame.Dispose();
+        }
+    }
+
+    [Fact]
     public async Task ReadyHostingItemsFeedRetainedPresentationWithoutReselectingCoverage()
         => await VerifyPresentation(integrated: false);
 

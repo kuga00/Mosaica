@@ -9,7 +9,7 @@ internal sealed record SkiaTileLayerAvailableSelection(
 internal sealed record SkiaTileLayerLeaseAvailableSelection(
     IReadOnlyList<SkiaTileLayerLeasePresentationItem> Items, IReadOnlyList<TilePlacement> MissingPlacements);
 
-/// <summary>Selection-only experiment for an already prepared, single-source zoom 2 scene.</summary>
+/// <summary>Selection-only experiment for an already prepared, single-source matching integer zoom scene.</summary>
 internal static class SkiaTileLayerSelection
 {
     // Inputs must not change during this synchronous call. Returned leases remain caller-owned;
@@ -73,9 +73,11 @@ internal static class SkiaTileLayerSelection
         ArgumentNullException.ThrowIfNull(viewport);
         ArgumentNullException.ThrowIfNull(documentLayerOrder);
         ArgumentNullException.ThrowIfNull(preparedTiles);
-        if (viewport.Camera.Zoom != 2 || viewport.Camera.BearingDegrees != 0
+        var zoom = viewport.Camera.Zoom;
+        if (!double.IsFinite(zoom) || zoom < 0 || zoom > 30 || zoom != Math.Truncate(zoom)
+            || viewport.Camera.BearingDegrees != 0
             || viewport.Camera.PaddingLogical != Insets.Zero || viewport.Metrics.DeviceScale != 1)
-            throw new ArgumentException("Only zoom 2 / DPI 1 / north-up / zero padding is supported.", nameof(viewport));
+            throw new ArgumentException("Only integer zoom / DPI 1 / north-up / zero padding is supported.", nameof(viewport));
         if (documentLayerOrder.Any(i => i < 0) || documentLayerOrder.Distinct().Count() != documentLayerOrder.Count)
             throw new ArgumentException("Layer indices must be nonnegative and unique.", nameof(documentLayerOrder));
 
@@ -85,15 +87,15 @@ internal static class SkiaTileLayerSelection
         {
             ArgumentNullException.ThrowIfNull(prepared);
             prepared.ThrowIfDisposed();
-            if (prepared.Key.Tile != tile || tile.Z != 2)
-                throw new ArgumentException("Prepared keys must match zoom 2 dictionary tiles.", nameof(preparedTiles));
+            if (prepared.Key.Tile != tile || tile.Z != zoom)
+                throw new ArgumentException("Prepared keys must match dictionary tiles and camera zoom.", nameof(preparedTiles));
             source ??= prepared.Key.SourceId;
             if (!StringComparer.Ordinal.Equals(source, prepared.Key.SourceId))
                 throw new ArgumentException("Only one prepared source is supported.", nameof(preparedTiles));
         }
 
         var placements = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld, viewport.Camera.Zoom,
-            viewport.Metrics, new TilePyramidSpec(2, 2, false));
+            viewport.Metrics, new TilePyramidSpec((int)zoom, (int)zoom, false));
         var items = new List<SkiaTileLayerPresentationItem>();
         var missing = placements.Where(p => !preparedTiles.ContainsKey(p.Tile)).ToArray();
         foreach (var layer in documentLayerOrder)

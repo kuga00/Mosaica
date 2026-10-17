@@ -11,6 +11,110 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void Zoom14LeaseSelectionMatchesDirectPanAndReusesImagesOnReturn()
+    {
+        var a = new TileId(14, 8192, 8192);
+        var b = new TileId(14, 8193, 8192);
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[
+              {"id":"red","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+              {"id":"blue","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var pa = renderer.PrepareTile("s", a, Geometry(256), style, default);
+        using var pb = renderer.PrepareTile("s", b, Geometry(128), style, default);
+        var acquired = 0;
+        var released = 0;
+        var leaseReleases = 0;
+        PreparedTileLease<SkiaPreparedTile> Lease(SkiaPreparedTile raw) => new(raw.Key,
+            _ => { acquired++; return new LeaseDrawPin<SkiaPreparedTile>(raw, () => released++); },
+            _ => leaseReleases++);
+        using var la = Lease(pa);
+        using var lb = Lease(pb);
+        var ready = new Dictionary<TileId, PreparedTileLease<SkiaPreparedTile>> { [a] = la, [b] = lb };
+        var raw = new Dictionary<TileId, SkiaPreparedTile> { [a] = pa, [b] = pb };
+        var expectedItems = new[] { (new TilePlacement(a, 0), 0), (new TilePlacement(b, 0), 0),
+            (new TilePlacement(a, 0), 1), (new TilePlacement(b, 0), 1) };
+        var info = new SKImageInfo(768, 256);
+        using var owner = new SkiaTileLayerImages(renderer, info.ColorType);
+        var retained = new Dictionary<(TileId, int), SKImage>();
+        var span = 2 * WebMercator.WorldExtentMeters / 16384;
+        ViewportSnapshot At(int left, double zoom = 14, double dpi = 1) => new(
+            new CameraState(new WorldXY((left + 384) / 512.0 * span, -256.0 / 512 * span), zoom, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(768, 256), dpi));
+        foreach (var left in new[] { 128, 192, 128 })
+        {
+            var viewport = At(left);
+            var before = acquired;
+            var selected = SkiaTileLayerSelection.SelectAvailable(viewport, [0, 1], ready);
+            Assert.Empty(selected.MissingPlacements);
+            Assert.Equal(expectedItems, selected.Items.Select(i => (i.Placement, i.DocumentLayerIndex)).ToArray());
+            Assert.Equal(before + 2, acquired);
+            Assert.Equal(acquired, released);
+            foreach (var item in selected.Items) Assert.Same(ready[item.Placement.Tile], item.Lease);
+            var rawSelected = SkiaTileLayerSelection.Select(viewport, [0, 1], raw);
+            Assert.Equal(expectedItems, rawSelected.Select(i => (i.Placement, i.DocumentLayerIndex)).ToArray());
+            using var result = SKSurface.Create(info);
+            result.Canvas.Clear(SKColors.White);
+            SkiaTileLayerPresentation.Draw(result.Canvas, viewport, owner, selected.Items);
+            foreach (var item in selected.Items)
+            {
+                var key = (item.Placement.Tile, item.DocumentLayerIndex);
+                var image = owner.GetOrCreate(item.Lease, item.Placement, item.DocumentLayerIndex);
+                retained.TryAdd(key, image);
+                Assert.Same(retained[key], image);
+            }
+            Assert.Equal(4, owner.GeneratedImageCount);
+            using var direct = SKSurface.Create(info);
+            direct.Canvas.Clear(SKColors.White);
+            using (var surface = SkiaRenderSurface.Borrow(direct.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
+            using (var frame = renderer.BeginFrame(surface, viewport))
+                foreach (var layer in new[] { 0, 1 })
+                {
+                    renderer.DrawTileLayerSlice(frame, pa, new(a, 0), layer);
+                    renderer.DrawTileLayerSlice(frame, pb, new(b, 0), layer);
+                }
+            using var actualImage = result.Snapshot();
+            using var referenceImage = direct.Snapshot();
+            using var actual = SKBitmap.FromImage(actualImage);
+            using var reference = SKBitmap.FromImage(referenceImage);
+            foreach (var x in new[] { 264 - left, 648 - left })
+            {
+                Assert.Equal(new SKColor(127, 63, 191, 255), actual.GetPixel(x, 40));
+                Assert.Equal(SKColors.White, actual.GetPixel(x - 9, 40));
+            }
+            var differences = 0;
+            for (var y = 0; y < info.Height; y++)
+            for (var x = 0; x < info.Width; x++)
+                if (actual.GetPixel(x, y) != reference.GetPixel(x, y)) differences++;
+            Assert.Equal(0, differences);
+            Assert.Equal(acquired, released);
+        }
+        foreach (var viewport in new[] { At(128, 14.5), At(128, dpi: 2), At(128, 31), At(128, -1) })
+        {
+            Assert.Throws<ArgumentException>(() => SkiaTileLayerSelection.SelectAvailable(viewport, [0, 1], ready));
+            Assert.Throws<ArgumentException>(() => SkiaTileLayerSelection.Select(viewport, [0, 1], raw));
+            Assert.Equal(acquired, released);
+        }
+        var wrong = new TileId(2, 1, 1);
+        using var wrongPrepared = renderer.PrepareTile("s", wrong, Geometry(256), style, default);
+        using var wrongLease = Lease(wrongPrepared);
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerSelection.SelectAvailable(At(128), [0, 1],
+            new Dictionary<TileId, PreparedTileLease<SkiaPreparedTile>> { [a] = la, [wrong] = wrongLease }));
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerSelection.Select(At(128), [0, 1],
+            new Dictionary<TileId, SkiaPreparedTile> { [a] = pa, [wrong] = wrongPrepared }));
+        Assert.Equal(acquired, released);
+        Assert.Equal(4, owner.GeneratedImageCount);
+        owner.Dispose();
+        Assert.Equal(0, leaseReleases);
+        Assert.False(la.IsDisposed);
+        Assert.False(lb.IsDisposed);
+    }
+
+    [Fact]
     public void LeaseSelectionFeedsPresentationWithPartialThenCompleteTiles()
     {
         var a = new TileId(2, 1, 1);

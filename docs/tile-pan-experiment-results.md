@@ -148,7 +148,7 @@ viewport/全項目倍率の事前検査・原点投影をraw経路と共有し�
 lease非所有、先頭disposed leaseの生成/描画前拒否を確認。新規1件と従前13件で14/14成功。
 限定対象projectの依存build成功、git diff --check成功。通常frame接続・実機性能・
 非同期publish・退役競合・後続例外のrollbackは今回の認定対象外。
-review #5684で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。未commit。
+review #5684で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。64f111eでcommit・push済み。
 
 ## lease入力の必要項目選択
 
@@ -159,15 +159,28 @@ A→A/Bの2layer入力で順序・不足B→空・lease Same、直接slice対照
 画像生成2→4とA画像Sameを確認。画面外の後続disposed、同tile別source key不整合、
 drawable欠損、strict不足、辞書key不一致の例外でもpin逆順解放・lease非所有を確認した。
 新規2件と従前14件で16/16成功、対象project依存build・diff-check成功。
-review #5688で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。未commit。
+review #5688で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。64f111eでcommit・push済み。
 模擬leaseの同期境界のみ。通常画面接続・性能・非同期退役競合は未確認。
+
+## 選択処理の同倍率整数zoom対応
+
+SelectCoreのzoom2固定を有限整数0..30へ広げ、camera zoomと全辞書tileZの一致を要求。
+coverageのmin/maxをその整数zoomへそろえた。raw/lease共通の選択処理だけを変更した。
+z14の隣接2tile・半透明2layerで初期→64px pan→復帰を確認し、明示項目順・不足なし・
+lease Same、独立中心world式と明示A/B直接slice対照の全画素一致・固定地物色/背景、
+画像生成4→4→4/全画像Sameを確認。raw選択も同じ明示列に一致。
+14.5/DPI2/範囲外zoom/後続異tileZの拒否と例外後pin全解放を確認した。
+初回試験では追加したNaN入力がCameraState構築で拒否され、選択検査へ到達しなかった。
+到達しない追加ケースを除き、新規1件と従前16件で17/17成功。依存build・diff-check成功。
+review #5692で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。
+通常画面・全倍率pixel同値・実性能・非同期退役競合は認定しない。未commit、コミット確認待ち。
 
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、
 任意style、実機性能、一般的な境界/輪郭処理は保証しない。
 
-通常接続候補は共通Hostingのgeometry分岐。次は選択処理の同倍率integer zoom対応を計画reviewへ。
+通常接続候補は共通Hostingのgeometry分岐。同倍率integer zoom選択は限定承認済み、コミット確認待ち。
 製品接続はthread/lease/容量等の条件を整理した別計画・承認後。
 通常アプリへの一括組み込みや全プラットフォーム展開は行わない。
 アプリへタイル管理を押し出さず、まず固定条件で共通Skia側の保持単位・所有権を決める。

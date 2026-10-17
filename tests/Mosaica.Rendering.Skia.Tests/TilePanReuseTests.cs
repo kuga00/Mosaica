@@ -11,6 +11,58 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void TileLayerPresentationPreservesOrderAndBorrowedCanvas()
+    {
+        var tile = new TileId(2, 1, 1);
+        var placement = new TilePlacement(tile, 0); // Canonical world copy, not wrap +1.
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[
+              {"id":"red","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+              {"id":"blue","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), style, default);
+        var info = new SKImageInfo(64, 64);
+        using var owner = new SkiaTileLayerImages(renderer, info.ColorType);
+        using var forward = SKSurface.Create(info);
+        using var reverse = SKSurface.Create(info);
+        forward.Canvas.Clear(SKColors.White);
+        reverse.Canvas.Clear(SKColors.White);
+        using var paint = new SKPaint { Color = SKColors.Lime, IsAntialias = false };
+        forward.Canvas.DrawRect(0, 0, 2, 2, paint); // Must survive: Draw must not clear the borrowed canvas.
+        SkiaTileLayerPresentationItem[] ordered = [new(prepared, placement, 0), new(prepared, placement, 1)];
+        var viewport = Viewport(752, 656, 64, 64);
+        var saveCount = forward.Canvas.SaveCount;
+        var matrix = forward.Canvas.TotalMatrix;
+        var clip = forward.Canvas.DeviceClipBounds;
+        SkiaTileLayerPresentation.Draw(forward.Canvas, viewport, owner, ordered);
+        SkiaTileLayerPresentation.Draw(reverse.Canvas, viewport, owner, ordered.Reverse().ToArray());
+        Assert.Equal(2, owner.GeneratedImageCount);
+        Assert.Equal(saveCount, forward.Canvas.SaveCount);
+        Assert.Equal(matrix, forward.Canvas.TotalMatrix);
+        Assert.Equal(clip, forward.Canvas.DeviceClipBounds);
+        forward.Canvas.DrawRect(2, 0, 2, 2, paint); // Canvas remains usable after presentation.
+        using var forwardImage = forward.Snapshot();
+        using var reverseImage = reverse.Snapshot();
+        using var a = SKBitmap.FromImage(forwardImage);
+        using var b = SKBitmap.FromImage(reverseImage);
+        Assert.Equal(new SKColor(127, 63, 191, 255), a.GetPixel(24, 24));
+        Assert.Equal(new SKColor(191, 63, 127, 255), b.GetPixel(24, 24));
+        Assert.Equal(SKColors.Lime, a.GetPixel(0, 0));
+        Assert.Equal(SKColors.Lime, a.GetPixel(2, 0));
+        var unsupported = new ViewportSnapshot(viewport.Camera, new ViewportMetrics(new SizeD(64, 64), 2));
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(forward.Canvas, unsupported, owner, ordered));
+        var fractional = new ViewportSnapshot(
+            new CameraState(WorldAtPixel(784.25, 688), 2, 0, Insets.Zero), viewport.Metrics);
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(forward.Canvas, fractional, owner, ordered));
+        Assert.Equal(2, owner.GeneratedImageCount);
+        prepared.ThrowIfDisposed();
+    }
+
+    [Fact]
     public void TileLayerImageOwnerRetriesSeparatesInputsAndOwnsOnlyImages()
     {
         var tile = new TileId(2, 1, 1);
@@ -768,6 +820,33 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
             var outputInfo = new SKImageInfo((int)size.Width, (int)size.Height);
             using var output = SKSurface.Create(outputInfo)!;
             output.Canvas.Clear(SKColors.White);
+            if (matchIntermediateFormat)
+            {
+                _retainedLayers ??= new SkiaTileLayerImages(_renderer, outputInfo.ColorType);
+                var items = new List<SkiaTileLayerPresentationItem>();
+                foreach (var layer in Enumerable.Range(0, _style.Layers.Count))
+                foreach (var placement in placements)
+                {
+                    if (!_layerPrepared.TryGetValue(placement.Tile, out var prepared))
+                    {
+                        prepared = _renderer.PrepareTile("s", placement.Tile, content[placement.Tile], _style, default);
+                        _layerPrepared.Add(placement.Tile, prepared);
+                    }
+                    items.Add(new(prepared, placement, layer));
+                }
+                SkiaTileLayerPresentation.Draw(output.Canvas, viewport, _retainedLayers, items);
+                var actualGenerationCount = _retainedLayers.GeneratedImageCount;
+                foreach (var item in items)
+                {
+                    var key = (item.Placement.Tile, item.DocumentLayerIndex);
+                    var image = _retainedLayers.GetOrCreate(item.Prepared, item.Placement, item.DocumentLayerIndex);
+                    if (_layerImages.TryAdd(key, image)) LayerRasterizations[key] = 1;
+                    else Assert.Same(_layerImages[key], image);
+                }
+                Assert.Equal(actualGenerationCount, _retainedLayers.GeneratedImageCount); // Inspection must be all hits.
+                Assert.Equal(_layerImages.Count, actualGenerationCount); // Actual generations equal unique materials.
+                return output.Snapshot();
+            }
             var projector = new ScreenProjector(viewport);
             foreach (var layer in Enumerable.Range(0, _style.Layers.Count))
             foreach (var placement in placements)
@@ -778,15 +857,7 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
                     prepared = _renderer.PrepareTile("s", placement.Tile, content[placement.Tile], _style, default);
                     _layerPrepared.Add(placement.Tile, prepared);
                 }
-                if (matchIntermediateFormat)
-                {
-                    _retainedLayers ??= new SkiaTileLayerImages(_renderer, outputInfo.ColorType);
-                    var before = _retainedLayers.GeneratedImageCount;
-                    _layerImages[key] = _retainedLayers.GetOrCreate(prepared, placement, layer);
-                    if (_retainedLayers.GeneratedImageCount != before)
-                        LayerRasterizations[key] = LayerRasterizations.GetValueOrDefault(key) + 1;
-                }
-                else if (!_layerImages.ContainsKey(key))
+                if (!_layerImages.ContainsKey(key))
                 {
                         using var surface = SkiaRenderSurface.CreateOwned(new SizeD(512, 512), 1);
                         surface.Canvas.Clear(SKColors.Transparent);

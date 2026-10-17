@@ -62,12 +62,24 @@ Dispose後取得拒否、preparedのowner終了後の実描画再利用を確認
 review #5644で今回scope限定承認可、P1/P2なし。reviewerは読み取り確認のみ。
 通常画面には未接続。退役・eviction・長期利用の予算管理は未実装。
 
+## 保持画像の位置・順序提示の共通Skia内部への抽出
+
+`SkiaTileLayerPresentation.Draw` を内部同期関数として追加。呼出元が渡す項目順で
+地理的原点を投影し、ownerから取得した画像を描く。canvas/owner/preparedは借用し、
+clear・clip/transform変更・資源所有を行わない。zoom2/DPI1/north-up/padding0、
+Skia float変換後の整数原点に限定。canvas形式一致・identity・clipは呼出契約。
+
+既存5件と順序反転/借用canvas継続利用/対応外拒否の新規1件で6/6成功。
+初回新規試験のplacementをwrap+1と誤記して白画素となり、入力のみcanonical0へ訂正。
+review #5648で今回scope限定承認可、P1/P2なし。reviewerは読み取り確認のみ。
+必要tileの選択と項目列の構築はまだfixture。通常地図接続や実機性能の成果ではない。
+
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、
 任意style、実機性能、一般的な境界/輪郭処理は保証しない。
 
-次は、保持画像をviewport上の正しい位置・document layer順で提示する処理を共通Skia内部へ切り出す。
+次は、必要tileの選択とdocument layer順の項目列構築を共通ライブラリへ移す最小工程を計画する。
 通常アプリへの一括組み込みや全プラットフォーム展開は行わない。
 アプリへタイル管理を押し出さず、まず固定条件で共通Skia側の保持単位・所有権を決める。
 計画reviewと利用者承認の前に製品実装へ進まない。

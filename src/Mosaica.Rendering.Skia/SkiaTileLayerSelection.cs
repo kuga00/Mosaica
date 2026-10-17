@@ -6,9 +6,55 @@ namespace Mosaica.Rendering.Skia;
 internal sealed record SkiaTileLayerAvailableSelection(
     IReadOnlyList<SkiaTileLayerPresentationItem> Items, IReadOnlyList<TilePlacement> MissingPlacements);
 
+internal sealed record SkiaTileLayerLeaseAvailableSelection(
+    IReadOnlyList<SkiaTileLayerLeasePresentationItem> Items, IReadOnlyList<TilePlacement> MissingPlacements);
+
 /// <summary>Selection-only experiment for an already prepared, single-source zoom 2 scene.</summary>
 internal static class SkiaTileLayerSelection
 {
+    // Inputs must not change during this synchronous call. Returned leases remain caller-owned;
+    // callers must keep them alive until presentation completes. No pin/raw reference escapes.
+    internal static IReadOnlyList<SkiaTileLayerLeasePresentationItem> Select(
+        ViewportSnapshot viewport, IReadOnlyList<int> documentLayerOrder,
+        IReadOnlyDictionary<TileId, PreparedTileLease<SkiaPreparedTile>> preparedTiles)
+        => SelectLeases(viewport, documentLayerOrder, preparedTiles, allowMissing: false).Items;
+
+    internal static SkiaTileLayerLeaseAvailableSelection SelectAvailable(
+        ViewportSnapshot viewport, IReadOnlyList<int> documentLayerOrder,
+        IReadOnlyDictionary<TileId, PreparedTileLease<SkiaPreparedTile>> preparedTiles)
+        => SelectLeases(viewport, documentLayerOrder, preparedTiles, allowMissing: true);
+
+    private static SkiaTileLayerLeaseAvailableSelection SelectLeases(
+        ViewportSnapshot viewport, IReadOnlyList<int> documentLayerOrder,
+        IReadOnlyDictionary<TileId, PreparedTileLease<SkiaPreparedTile>> preparedTiles, bool allowMissing)
+    {
+        ArgumentNullException.ThrowIfNull(viewport);
+        ArgumentNullException.ThrowIfNull(documentLayerOrder);
+        ArgumentNullException.ThrowIfNull(preparedTiles);
+        var pins = new List<LeaseDrawPin<SkiaPreparedTile>>(preparedTiles.Count);
+        try
+        {
+            var rawTiles = new Dictionary<TileId, SkiaPreparedTile>();
+            foreach (var (tile, lease) in preparedTiles)
+            {
+                ArgumentNullException.ThrowIfNull(lease);
+                var pin = lease.AcquireDrawPin();
+                pins.Add(pin); // Register before key checks or dictionary operations can throw.
+                if (lease.Key != pin.Raw.Key)
+                    throw new ArgumentException("Lease and pinned prepared keys must match.", nameof(preparedTiles));
+                rawTiles.Add(tile, pin.Raw);
+            }
+            var selected = SelectCore(viewport, documentLayerOrder, rawTiles, allowMissing);
+            var items = selected.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
+                preparedTiles[item.Placement.Tile], item.Placement, item.DocumentLayerIndex)).ToArray();
+            return new(Array.AsReadOnly(items), selected.MissingPlacements);
+        }
+        finally
+        {
+            for (var i = pins.Count - 1; i >= 0; i--) pins[i].Dispose();
+        }
+    }
+
     // Returned items borrow prepared references until presentation completes. No resource ownership or generation.
     internal static IReadOnlyList<SkiaTileLayerPresentationItem> Select(
         ViewportSnapshot viewport, IReadOnlyList<int> documentLayerOrder,

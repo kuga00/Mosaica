@@ -139,13 +139,36 @@ owner終了時画像解放とlease非所有を確認。既存12件と合わせ13
 review #5678で限定承認可・P1/P2なし。reviewerは読み取り確認のみ。
 模擬leaseによる同期境界の成果であり、coordinator退役競合や通常接続は未確認。
 
+## lease付き項目の同期提示
+
+lease・placement・document layer indexのみを持つ内部項目とpresentation overloadを追加。
+viewport/全項目倍率の事前検査・原点投影をraw経路と共有し、ownerのlease取得を経て描画する。
+同prepared別leaseの2回提示で画像生成2→2/Same、独立した直接DrawTileLayerSliceとの
+全4096画素一致・固定色・背景、hit/missのpin取得解放、canvas状態と追加描画、
+lease非所有、先頭disposed leaseの生成/描画前拒否を確認。新規1件と従前13件で14/14成功。
+限定対象projectの依存build成功、git diff --check成功。通常frame接続・実機性能・
+非同期publish・退役競合・後続例外のrollbackは今回の認定対象外。
+review #5684で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。未commit。
+
+## lease入力の必要項目選択
+
+内部Select/SelectAvailableのlease辞書overloadを追加。全入力leaseを同期pinして
+既存raw選択へ委譲し、返却項目を元leaseへ写す。lease.Key/pin.Raw.Key全体を検査し、
+finallyで逆順にpinを解放。raw/pinは返さずleaseは借用する。
+A→A/Bの2layer入力で順序・不足B→空・lease Same、直接slice対照の全画素一致と固定色、
+画像生成2→4とA画像Sameを確認。画面外の後続disposed、同tile別source key不整合、
+drawable欠損、strict不足、辞書key不一致の例外でもpin逆順解放・lease非所有を確認した。
+新規2件と従前14件で16/16成功、対象project依存build・diff-check成功。
+review #5688で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。未commit。
+模擬leaseの同期境界のみ。通常画面接続・性能・非同期退役競合は未確認。
+
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、
 任意style、実機性能、一般的な境界/輪郭処理は保証しない。
 
-通常接続候補は共通Hostingのgeometry分岐。次はlease付き項目の画像提示境界を最小工程として計画する。
+通常接続候補は共通Hostingのgeometry分岐。次は選択処理の同倍率integer zoom対応を計画reviewへ。
 製品接続はthread/lease/容量等の条件を整理した別計画・承認後。
 通常アプリへの一括組み込みや全プラットフォーム展開は行わない。
 アプリへタイル管理を押し出さず、まず固定条件で共通Skia側の保持単位・所有権を決める。
-計画reviewと利用者承認の前に製品実装へ進まない。
+個人用AGENTS.mdの通常工程に従い、計画review後に限定実装・検証・実装reviewを行う。

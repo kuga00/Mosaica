@@ -201,6 +201,18 @@ BGRA/RGBAの2枚予算で第3画像拒否、surface数/成功数/bytes不増、�
 review #5700で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。
 総メモリ保証・通常画面fallback・LRU・session本番寿命・実性能は認定しない。未commit、コミット確認待ち。
 
+## 実Hostingフレーム項目の保持提示
+
+製品変更なしで独立Hosting試験を追加。実MultiSourceMapSessionの完全ready・2項目を
+通知/10秒timeoutで取得し、frame.Itemsを順序維持でlease提示項目へ写した。
+coverage再選択なし、z14/1tile/64×64/輪郭なし半透明2fill、文字なし。
+独立Prepare直接sliceとの全4096画素一致と固定地物色/背景、生成2→2/画像Same、
+owner終了後のframe lease直接描画一致を確認。Hosting1/1・従前Skia21/21成功。
+初回buildではCore内部モデルのconstructorとValueTask型指定で失敗。試験素材を
+公開MVTデコーダー経由へ修正し、製品の可視性や参照は変更しなかった。
+review #5704で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。
+通常Render分岐・session長期保持・thread共有・性能改善は認定しない。未commit、コミット確認待ち。
+
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、

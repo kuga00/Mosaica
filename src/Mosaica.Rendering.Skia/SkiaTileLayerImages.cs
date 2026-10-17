@@ -31,6 +31,15 @@ internal sealed class SkiaTileLayerImages : IDisposable
 
     internal int GeneratedImageCount { get; private set; }
 
+    internal SKImage GetOrCreate(PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement, int documentLayerIndex)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(lease);
+        using var pin = lease.AcquireDrawPin();
+        return GetOrCreate(pin.Raw, placement, documentLayerIndex);
+    }
+
     // Borrowed image: callers must not Dispose it or use it after this owner is disposed.
     // The prepared object remains caller-owned and must be alive throughout this call.
     internal SKImage GetOrCreate(SkiaPreparedTile prepared, TilePlacement placement, int documentLayerIndex)

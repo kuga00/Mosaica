@@ -11,6 +11,91 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void LeaseImageOwnerReusesPreparedAcrossLeasesAndReleasesEveryPin()
+    {
+        var renderer = new SkiaTileRenderer();
+        var tile = new TileId(2, 1, 1);
+        var placement = new TilePlacement(tile, 0);
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[{"id":"red","type":"fill","source":"s","source-layer":"land",
+              "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), style, default);
+        using var replacement = renderer.PrepareTile("s", tile, Geometry(128), style, default);
+        var active = 0;
+        var acquired = 0;
+        var released = 0;
+        var leaseReleases = 0;
+        PreparedTileLease<SkiaPreparedTile> Lease(SkiaPreparedTile raw) => new(raw.Key,
+            _ => { active++; acquired++; return new LeaseDrawPin<SkiaPreparedTile>(raw, () => { active--; released++; }); },
+            _ => leaseReleases++);
+        using var firstLease = Lease(prepared);
+        using var secondLease = Lease(prepared);
+        using var replacementLease = Lease(replacement);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        using var owner = new SkiaTileLayerImages(renderer, SKColorType.Bgra8888, diagnostics);
+        var previous = SkiaTileRenderer.GeometryResourceFaultForTesting;
+        var fail = true;
+        var draws = 0;
+        var expected = new InvalidOperationException("owner lease generation failure");
+        SKImage first;
+        SKImage other;
+        try
+        {
+            SkiaTileRenderer.GeometryResourceFaultForTesting = point =>
+            {
+                if (point != SkiaGeometryDrawResourceFaultPoint.PaintCreate) return null;
+                Assert.Equal(1, active);
+                draws++;
+                return fail ? expected : null;
+            };
+            Assert.Same(expected, Assert.Throws<InvalidOperationException>(() => owner.GetOrCreate(firstLease, placement, 0)));
+            Assert.Equal(0, owner.GeneratedImageCount);
+            Assert.Equal(1, acquired);
+            Assert.Equal(1, released);
+            Assert.Equal(0, active);
+            fail = false;
+            first = owner.GetOrCreate(firstLease, placement, 0);
+            Assert.Same(first, owner.GetOrCreate(secondLease, placement, 0));
+            Assert.Equal(3, acquired);
+            Assert.Equal(3, released);
+            Assert.Equal(1, owner.GeneratedImageCount);
+            other = owner.GetOrCreate(replacementLease, placement, 0);
+            Assert.NotSame(first, other);
+            Assert.Equal(2, owner.GeneratedImageCount);
+            using var a = SKBitmap.FromImage(first);
+            using var b = SKBitmap.FromImage(other);
+            Assert.Equal(new SKColor(255, 0, 0, 128), a.GetPixel(264, 168));
+            Assert.Equal(0, b.GetPixel(264, 168).Alpha);
+            Assert.Equal(128, b.GetPixel(136, 168).Alpha);
+        }
+        finally { SkiaTileRenderer.GeometryResourceFaultForTesting = previous; }
+        Assert.True(draws >= 3);
+        firstLease.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => owner.GetOrCreate(firstLease, placement, 0));
+        Assert.Equal(4, acquired); // Disposed cached-hit attempt acquired no pin.
+        Assert.Same(first, owner.GetOrCreate(secondLease, placement, 0));
+        Assert.Equal(5, acquired);
+        Assert.Equal(5, released);
+        Assert.Equal(0, active);
+        Assert.Equal(3, diagnostics.OwnedSurfaceCreateCount); // One failure, two images.
+        Assert.Equal(3, diagnostics.NativeSurfaceDisposeCount);
+        Assert.Equal(2, diagnostics.SnapshotCount);
+        owner.Dispose();
+        Assert.Equal(IntPtr.Zero, first.Handle);
+        Assert.Equal(IntPtr.Zero, other.Handle);
+        Assert.Equal(1, leaseReleases); // Only explicit caller disposal, not owner disposal.
+        Assert.False(secondLease.IsDisposed);
+        Assert.False(replacementLease.IsDisposed);
+        using var after = SkiaTileLayerRaster.Create(renderer, secondLease, placement, 0, 2, 1, SKColorType.Bgra8888);
+        using var pixels = SKBitmap.FromImage(after);
+        Assert.Equal(new SKColor(255, 0, 0, 128), pixels.GetPixel(264, 168));
+        Assert.Equal(6, acquired);
+        Assert.Equal(6, released);
+    }
+
+    [Fact]
     public void LeaseRasterKeepsPinDuringDrawAndReleasesOnSuccessAndFailure()
     {
         var renderer = new SkiaTileRenderer();

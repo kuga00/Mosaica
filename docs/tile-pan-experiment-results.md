@@ -130,12 +130,21 @@ disposed leaseのsurface作成前拒否を確認。既存11件と合わせ12/12�
 review #5674で限定承認可、P1/P2なし。reviewerは読み取り確認のみ。
 coordinator退役競合やthread移送を証明したものではない。
 
+## lease経由の画像保持owner取得
+
+ownerへlease版GetOrCreateを追加。hit/missとも同期pinの範囲でraw取得へ委譲し、
+lease/pinは保持しない。同prepared別leaseのSame、別prepared同tileの非混同、
+失敗未登録と再試行、disposed lease cached-hit拒否、他有効leaseでの再利用、
+owner終了時画像解放とlease非所有を確認。既存12件と合わせ13/13成功。
+review #5678で限定承認可・P1/P2なし。reviewerは読み取り確認のみ。
+模擬leaseによる同期境界の成果であり、coordinator退役競合や通常接続は未確認。
+
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、
 任意style、実機性能、一般的な境界/輪郭処理は保証しない。
 
-通常接続候補は共通Hostingのgeometry分岐。次は画像保持ownerの取得をlease経由にする最小工程を計画する。
+通常接続候補は共通Hostingのgeometry分岐。次はlease付き項目の画像提示境界を最小工程として計画する。
 製品接続はthread/lease/容量等の条件を整理した別計画・承認後。
 通常アプリへの一括組み込みや全プラットフォーム展開は行わない。
 アプリへタイル管理を押し出さず、まず固定条件で共通Skia側の保持単位・所有権を決める。

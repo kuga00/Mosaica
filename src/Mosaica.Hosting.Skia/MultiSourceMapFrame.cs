@@ -144,6 +144,17 @@ internal sealed class MultiSourceMapFrame : IDisposable
     }
 
     internal void Render(SkiaRenderSurface surface)
+        => RenderCore(surface, null);
+
+    // Fixed identity/origin-zero/DPI-1 surface experiment only. Caller owns the owner;
+    // no default path or session lifetime is changed by this explicit test entry point.
+    internal void RenderWithRetainedTilesForTesting(SkiaRenderSurface surface, SkiaTileLayerImages owner)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        RenderCore(surface, owner);
+    }
+
+    private void RenderCore(SkiaRenderSurface surface, SkiaTileLayerImages? retainedTiles)
     {
         if (surface is null)
         {
@@ -196,7 +207,13 @@ internal sealed class MultiSourceMapFrame : IDisposable
             if (!frame.IsNoOp)
             {
                 geometryStart = clock.Read();
-                if (!TryRenderGeometryRaster(surface, startMatrix, geometryTiming))
+                if (retainedTiles is not null)
+                {
+                    var items = _items.Select(item => new SkiaTileLayerLeasePresentationItem(
+                        item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
+                    SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles, items);
+                }
+                else if (!TryRenderGeometryRaster(surface, startMatrix, geometryTiming))
                     DrawCanonicalGeometry(frame, geometryTiming);
                 geometryTicks = clock.Elapsed(geometryStart);
                 geometryStart = null;

@@ -213,6 +213,20 @@ owner終了後のframe lease直接描画一致を確認。Hosting1/1・従前Ski
 review #5704で限定範囲承認可、P1/P2なし。reviewerは読み取り確認のみ。
 通常Render分岐・session長期保持・thread共有・性能改善は認定しない。未commit、コミット確認待ち。
 
+## Render内の明示タイル提示比較
+
+既定Renderをprivate coreへ委譲し、明示的な内部ForTesting入口だけで図形提示を
+tile ownerへ替える経路を追加。ownerは保存/破棄せず、既定geometry分岐とlabel/終端は維持。
+Hosting最小2/2成功。既定Render・試験Render2回・独立直接sliceの全4096画素一致、
+生成2→2/Same、canvas状態復元、owner終了後の既定Render、0予算例外後のgate解放と
+既定Render再実行を確認した。一般surfaceや通常有効化・性能は認定しない。
+周辺Hosting9件は8成功・1失敗。既存R0_C1_StageTimingのDrawTileLayerSlice例外期待が失敗。
+比較としてRender本体をHEAD同一処理へ戻し、試験コンパイル用未呼出shimのみ残した状態でも
+同じ失敗（5件中4成功）。今回処理へ復元後最小2件は再成功。既存失敗の期待は変更していない。
+Skia限定21/21成功。依存build・diff-check成功。
+review #5708で今回差分は限定承認可、P1/P2なし。既存周辺1failの留保は維持する。
+全体greenや公開品質達成とはしない。未commit、コミット確認待ち。
+
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、

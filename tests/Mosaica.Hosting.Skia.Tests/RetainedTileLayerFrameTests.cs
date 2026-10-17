@@ -15,6 +15,13 @@ public sealed class RetainedTileLayerFrameTests
 {
     [Fact]
     public async Task ReadyHostingItemsFeedRetainedPresentationWithoutReselectingCoverage()
+        => await VerifyPresentation(integrated: false);
+
+    [Fact]
+    public async Task ExplicitRetainedRenderMatchesDefaultAndRestoresGateAfterBudgetFailure()
+        => await VerifyPresentation(integrated: true);
+
+    private static async Task VerifyPresentation(bool integrated)
     {
         const string json = """
             {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
@@ -75,12 +82,44 @@ public sealed class RetainedTileLayerFrameTests
         }
         using var expectedImage = direct.Snapshot();
         using var expected = SKBitmap.FromImage(expectedImage);
+        void AssertDefaultRender()
+        {
+            using var ordinary = SKSurface.Create(info);
+            ordinary.Canvas.Clear(SKColors.White);
+            using (var target = SkiaRenderSurface.Borrow(ordinary.Canvas, new SizeD(64, 64), new PhysicalPoint(0, 0)))
+            {
+                var matrix = ordinary.Canvas.TotalMatrix;
+                var clip = ordinary.Canvas.DeviceClipBounds;
+                var saves = ordinary.Canvas.SaveCount;
+                frame.Render(target);
+                Assert.Equal(matrix, ordinary.Canvas.TotalMatrix);
+                Assert.Equal(clip, ordinary.Canvas.DeviceClipBounds);
+                Assert.Equal(saves, ordinary.Canvas.SaveCount);
+            }
+            using var image = ordinary.Snapshot();
+            using var pixels = SKBitmap.FromImage(image);
+            Assert.Equal(expected.Pixels, pixels.Pixels);
+        }
+        if (integrated) AssertDefaultRender();
         SKImage[]? retained = null;
         for (var repeat = 0; repeat < 2; repeat++)
         {
             using var result = SKSurface.Create(info);
             result.Canvas.Clear(SKColors.White);
-            SkiaTileLayerPresentation.Draw(result.Canvas, frame.Viewport, owner, items);
+            if (integrated)
+            {
+                using var target = SkiaRenderSurface.Borrow(result.Canvas, new SizeD(64, 64), new PhysicalPoint(0, 0));
+                Assert.Equal(new PhysicalPoint(0, 0), target.ViewportOriginPhysical);
+                Assert.Equal(1, frame.Viewport.Metrics.DeviceScale);
+                Assert.Equal(SKMatrix.Identity, result.Canvas.TotalMatrix);
+                var clip = result.Canvas.DeviceClipBounds;
+                var saves = result.Canvas.SaveCount;
+                frame.RenderWithRetainedTilesForTesting(target, owner);
+                Assert.Equal(SKMatrix.Identity, result.Canvas.TotalMatrix);
+                Assert.Equal(clip, result.Canvas.DeviceClipBounds);
+                Assert.Equal(saves, result.Canvas.SaveCount);
+            }
+            else SkiaTileLayerPresentation.Draw(result.Canvas, frame.Viewport, owner, items);
             Assert.Equal(2, owner.GeneratedImageCount);
             var images = items.Select(item => owner.GetOrCreate(item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
             if (retained is not null)
@@ -93,6 +132,25 @@ public sealed class RetainedTileLayerFrameTests
             Assert.Equal(expected.Pixels, actual.Pixels);
         }
         owner.Dispose();
+        if (integrated)
+        {
+            AssertDefaultRender();
+            using var emptyOwner = new SkiaTileLayerImages(renderer, info.ColorType, maxRetainedPixelBytes: 0);
+            using var failed = SKSurface.Create(info);
+            failed.Canvas.Clear(SKColors.Lime);
+            var clip = failed.Canvas.DeviceClipBounds;
+            var saves = failed.Canvas.SaveCount;
+            using (var target = SkiaRenderSurface.Borrow(failed.Canvas, new SizeD(64, 64), new PhysicalPoint(0, 0)))
+                Assert.Throws<InvalidOperationException>(() => frame.RenderWithRetainedTilesForTesting(target, emptyOwner));
+            Assert.Equal(0, emptyOwner.GeneratedImageCount);
+            Assert.Equal(SKMatrix.Identity, failed.Canvas.TotalMatrix);
+            Assert.Equal(clip, failed.Canvas.DeviceClipBounds);
+            Assert.Equal(saves, failed.Canvas.SaveCount);
+            using var failedImage = failed.Snapshot();
+            using var failedPixels = SKBitmap.FromImage(failedImage);
+            Assert.All(failedPixels.Pixels, color => Assert.Equal(SKColors.Lime, color));
+            AssertDefaultRender(); // Gate released despite geometry failure; no fallback draw took place.
+        }
         using var after = SKSurface.Create(info);
         after.Canvas.Clear(SKColors.White);
         using (var target = SkiaRenderSurface.Borrow(after.Canvas, new SizeD(64, 64), new PhysicalPoint(0, 0)))

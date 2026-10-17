@@ -11,6 +11,53 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void TileLayerRasterAtZoom14MatchesIndependentDirectRendering()
+    {
+        var tile = new TileId(14, 8192, 8192);
+        var placement = new TilePlacement(tile, 0);
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[{"id":"red","type":"fill","source":"s","source-layer":"land",
+              "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), style, default);
+        var info = new SKImageInfo(512, 512);
+        using var image = SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 14, 1, info.ColorType);
+        Assert.Equal(512, image.Width);
+        Assert.Equal(512, image.Height);
+        Assert.Equal(info.ColorType, image.Info.ColorType);
+        Assert.Equal(SKAlphaType.Premul, image.Info.AlphaType);
+        using var outputSurface = SKSurface.Create(info);
+        outputSurface.Canvas.Clear(SKColors.White);
+        outputSurface.Canvas.DrawImage(image, 0, 0);
+        // This tile starts at world (0,0); its center is (+half span,-half span).
+        // Do not use the raster helper's TileLocalToWorld to construct its reference.
+        var halfSpan = WebMercator.WorldExtentMeters / 16384.0;
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(halfSpan, -halfSpan), 14, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(512, 512), 1));
+        using var directSurface = SKSurface.Create(info);
+        directSurface.Canvas.Clear(SKColors.White);
+        using (var surface = SkiaRenderSurface.Borrow(directSurface.Canvas, new SizeD(512, 512), new PhysicalPoint(0, 0)))
+        using (var frame = renderer.BeginFrame(surface, viewport))
+            renderer.DrawTileLayerSlice(frame, prepared, placement, 0);
+        using var outputImage = outputSurface.Snapshot();
+        using var directImage = directSurface.Snapshot();
+        using var actual = SKBitmap.FromImage(outputImage);
+        using var reference = SKBitmap.FromImage(directImage);
+        Assert.Equal(new SKColor(255, 127, 127, 255), actual.GetPixel(264, 168));
+        Assert.Equal(new SKColor(255, 127, 127, 255), actual.GetPixel(8, 248));
+        Assert.Equal(SKColors.White, actual.GetPixel(0, 0));
+        var differences = 0;
+        for (var y = 0; y < 512; y++)
+        for (var x = 0; x < 512; x++)
+            if (actual.GetPixel(x, y) != reference.GetPixel(x, y)) differences++;
+        output.WriteLine($"z14 raster: differentPixels={differences}/262144, size={image.Width}x{image.Height}, format={image.Info.ColorType}/{image.Info.AlphaType}");
+        Assert.Equal(0, differences);
+    }
+
+    [Fact]
     public void PanWithLateTileArrivalReusesVisibleAndReturningImages()
     {
         var a = new TileId(2, 1, 1);

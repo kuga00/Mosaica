@@ -5,7 +5,7 @@ using SkiaSharp;
 namespace Mosaica.Rendering.Skia;
 
 /// <summary>
-/// Internal extraction experiment: one tile/layer at zoom 2, DPI 1, north-up.
+/// Internal extraction experiment: one tile/layer at its data zoom, DPI 1, north-up.
 /// Does not cache, retain prepared data, or change the supplied style.
 /// </summary>
 internal static class SkiaTileLayerRaster
@@ -19,8 +19,8 @@ internal static class SkiaTileLayerRaster
     {
         ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(prepared);
-        if (zoom != 2 || deviceScale != 1 || placement.Tile.Z != 2)
-            throw new ArgumentOutOfRangeException(nameof(zoom), "Only zoom 2 tiles at zoom 2 / DPI 1 are supported.");
+        if (zoom != placement.Tile.Z || deviceScale != 1)
+            throw new ArgumentOutOfRangeException(nameof(zoom), "Only tiles at their data zoom / DPI 1 are supported.");
         if (colorType is not (SKColorType.Bgra8888 or SKColorType.Rgba8888))
             throw new ArgumentOutOfRangeException(nameof(colorType));
         if (placement.Tile != prepared.Key.Tile)

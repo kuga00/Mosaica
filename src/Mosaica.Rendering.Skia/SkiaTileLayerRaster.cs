@@ -10,6 +10,18 @@ namespace Mosaica.Rendering.Skia;
 /// </summary>
 internal static class SkiaTileLayerRaster
 {
+    internal static SKImage Create(
+        SkiaTileRenderer renderer, PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement,
+        int documentLayerIndex, double zoom, double deviceScale, SKColorType colorType,
+        SkiaRenderSurfaceDiagnostics? diagnostics = null,
+        Action<SkiaRenderFrame>? frameObserverForTesting = null)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        using var pin = lease.AcquireDrawPin();
+        return Create(renderer, pin.Raw, placement, documentLayerIndex, zoom, deviceScale, colorType,
+            diagnostics, frameObserverForTesting);
+    }
+
     // The caller owns the returned image and must keep prepared alive throughout this call.
     internal static SKImage Create(
         SkiaTileRenderer renderer, SkiaPreparedTile prepared, TilePlacement placement,

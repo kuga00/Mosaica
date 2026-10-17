@@ -11,6 +11,80 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void LeaseRasterKeepsPinDuringDrawAndReleasesOnSuccessAndFailure()
+    {
+        var renderer = new SkiaTileRenderer();
+        var tile = new TileId(2, 1, 1);
+        var placement = new TilePlacement(tile, 0);
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[{"id":"red","type":"fill","source":"s","source-layer":"land",
+              "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), style, default);
+        var active = 0;
+        var acquired = 0;
+        var released = 0;
+        var leaseReleases = 0;
+        using var lease = new PreparedTileLease<SkiaPreparedTile>(prepared.Key,
+            _ => { acquired++; active++; return new LeaseDrawPin<SkiaPreparedTile>(prepared, () => { active--; released++; }); },
+            _ => leaseReleases++);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        var previous = SkiaTileRenderer.GeometryResourceFaultForTesting;
+        var fail = false;
+        var draws = 0;
+        var expected = new InvalidOperationException("lease draw failure");
+        SkiaRenderFrame? failedFrame = null;
+        try
+        {
+            SkiaTileRenderer.GeometryResourceFaultForTesting = point =>
+            {
+                if (point != SkiaGeometryDrawResourceFaultPoint.PaintCreate) return null;
+                Assert.Equal(1, active);
+                draws++;
+                return fail ? expected : null;
+            };
+            using (var image = SkiaTileLayerRaster.Create(renderer, lease, placement, 0, 2, 1, SKColorType.Bgra8888, diagnostics))
+            using (var pixels = SKBitmap.FromImage(image))
+                Assert.Equal(new SKColor(255, 0, 0, 128), pixels.GetPixel(264, 168));
+            Assert.Equal(0, active);
+            Assert.Equal(1, acquired);
+            Assert.Equal(1, released);
+            fail = true;
+            Assert.Same(expected, Assert.Throws<InvalidOperationException>(() =>
+                SkiaTileLayerRaster.Create(renderer, lease, placement, 0, 2, 1, SKColorType.Bgra8888,
+                    diagnostics, frame => failedFrame = frame)));
+            Assert.Equal(0, active);
+            Assert.Equal(2, acquired);
+            Assert.Equal(2, released);
+            Assert.NotNull(failedFrame);
+            Assert.True(failedFrame.IsDisposed);
+            Assert.False(failedFrame.Surface.IsFrameActive);
+            Assert.Throws<ObjectDisposedException>(() => failedFrame.Surface.ThrowIfDisposed());
+            fail = false;
+            using var retry = SkiaTileLayerRaster.Create(renderer, lease, placement, 0, 2, 1, SKColorType.Bgra8888, diagnostics);
+            Assert.True(draws >= 3);
+        }
+        finally { SkiaTileRenderer.GeometryResourceFaultForTesting = previous; }
+        Assert.Equal(0, active);
+        Assert.Equal(3, acquired);
+        Assert.Equal(3, released);
+        Assert.Equal(0, leaseReleases);
+        Assert.False(lease.IsDisposed);
+        Assert.Equal(3, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(3, diagnostics.NativeSurfaceDisposeCount);
+        Assert.Equal(2, diagnostics.SnapshotCount);
+        lease.Dispose();
+        var rejected = new SkiaRenderSurfaceDiagnostics();
+        Assert.Throws<ObjectDisposedException>(() =>
+            SkiaTileLayerRaster.Create(renderer, lease, placement, 0, 2, 1, SKColorType.Bgra8888, rejected));
+        Assert.Equal(0, rejected.OwnedSurfaceCreateCount);
+        Assert.Equal(3, acquired);
+        Assert.Equal(1, leaseReleases);
+        prepared.ThrowIfDisposed();
+    }
+
+    [Fact]
     public void Zoom14RetainedLayersMatchDirectPanAndRejectMixedZoomBeforeDrawing()
     {
         var a = new TileId(14, 8192, 8192);

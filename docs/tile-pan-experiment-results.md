@@ -121,12 +121,21 @@ z14隣接2tile・輪郭透明2fillで初期→64px pan→復帰の全画素一�
 既存10件と合わせ11/11成功、review #5670で限定承認可・P1/P2なし。reviewerは読み取り確認のみ。
 selectionはz2限定のまま。全倍率/連続zoom/DPI/通常接続/実機性能を認定しない。
 
+## lease経由の同期画像生成
+
+SkiaTileLayerRasterへ内部lease版overloadを追加。AcquireDrawPinのusing内で既存raw生成を呼ぶ。
+成功・実draw例外のどちらでもpinを解放し、leaseは所有・破棄・保持しない。
+模擬leaseと実draw hookでpin有効期間、例外同一性、frame/surface解放、再試行、
+disposed leaseのsurface作成前拒否を確認。既存11件と合わせ12/12成功。
+review #5674で限定承認可、P1/P2なし。reviewerは読み取り確認のみ。
+coordinator退役競合やthread移送を証明したものではない。
+
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、
 任意style、実機性能、一般的な境界/輪郭処理は保証しない。
 
-通常接続候補は共通Hostingのgeometry分岐。次はprepared leaseの同期借用で安全に画像生成する境界を調査する。
+通常接続候補は共通Hostingのgeometry分岐。次は画像保持ownerの取得をlease経由にする最小工程を計画する。
 製品接続はthread/lease/容量等の条件を整理した別計画・承認後。
 通常アプリへの一括組み込みや全プラットフォーム展開は行わない。
 アプリへタイル管理を押し出さず、まず固定条件で共通Skia側の保持単位・所有権を決める。

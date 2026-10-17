@@ -11,6 +11,59 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void TileLayerSelectionUsesExplicitCoverageOrderAndOnlyBorrowsPrepared()
+    {
+        var a = new TileId(2, 1, 1);
+        var b = new TileId(2, 2, 1);
+        var c = new TileId(2, 3, 1); // Valid input, outside the requested viewport.
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[
+              {"id":"red","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+              {"id":"blue","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var pa = renderer.PrepareTile("s", a, Geometry(256), style, default);
+        using var pb = renderer.PrepareTile("s", b, Geometry(128), style, default);
+        using var pc = renderer.PrepareTile("s", c, Geometry(192), style, default);
+        var ready = new Dictionary<TileId, SkiaPreparedTile> { [a] = pa, [b] = pb, [c] = pc };
+        var viewport = Viewport(640, 640);
+        var draws = 0;
+        var previous = SkiaTileRenderer.LayerDrawObserverForTesting;
+        IReadOnlyList<SkiaTileLayerPresentationItem> items;
+        try
+        {
+            SkiaTileRenderer.LayerDrawObserverForTesting = _ => draws++;
+            items = SkiaTileLayerSelection.Select(viewport, [1, 0], ready);
+        }
+        finally { SkiaTileRenderer.LayerDrawObserverForTesting = previous; }
+        Assert.Equal(0, draws);
+        Assert.Equal(new[] {
+            (new TilePlacement(a, 0), 1), (new TilePlacement(b, 0), 1),
+            (new TilePlacement(a, 0), 0), (new TilePlacement(b, 0), 0),
+        }, items.Select(i => (i.Placement, i.DocumentLayerIndex)).ToArray());
+        foreach (var item in items) Assert.Same(ready[item.Placement.Tile], item.Prepared);
+        Assert.DoesNotContain(items, i => i.Placement.Tile == c);
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerSelection.Select(viewport, [0, 1],
+            new Dictionary<TileId, SkiaPreparedTile> { [a] = pa, [c] = pc }));
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerSelection.Select(viewport, [0],
+            new Dictionary<TileId, SkiaPreparedTile> { [a] = pb, [b] = pb }));
+        using var foreign = renderer.PrepareTile("other", c, Geometry(192), style, default);
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerSelection.Select(viewport, [0],
+            new Dictionary<TileId, SkiaPreparedTile> { [a] = pa, [b] = pb, [c] = foreign }));
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerSelection.Select(viewport, [9], ready));
+        pc.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => SkiaTileLayerSelection.Select(viewport, [0], ready));
+        pa.ThrowIfDisposed();
+        pb.ThrowIfDisposed();
+        using var image = SkiaTileLayerRaster.Create(renderer, pa, new TilePlacement(a, 0), 0, 2, 1, SKColorType.Bgra8888);
+        using var pixels = SKBitmap.FromImage(image);
+        Assert.Equal(new SKColor(255, 0, 0, 128), pixels.GetPixel(264, 168));
+    }
+
+    [Fact]
     public void TileLayerPresentationPreservesOrderAndBorrowedCanvas()
     {
         var tile = new TileId(2, 1, 1);
@@ -823,17 +876,13 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
             if (matchIntermediateFormat)
             {
                 _retainedLayers ??= new SkiaTileLayerImages(_renderer, outputInfo.ColorType);
-                var items = new List<SkiaTileLayerPresentationItem>();
-                foreach (var layer in Enumerable.Range(0, _style.Layers.Count))
-                foreach (var placement in placements)
+                foreach (var (tile, decoded) in content)
                 {
-                    if (!_layerPrepared.TryGetValue(placement.Tile, out var prepared))
-                    {
-                        prepared = _renderer.PrepareTile("s", placement.Tile, content[placement.Tile], _style, default);
-                        _layerPrepared.Add(placement.Tile, prepared);
-                    }
-                    items.Add(new(prepared, placement, layer));
+                    if (!_layerPrepared.ContainsKey(tile))
+                        _layerPrepared.Add(tile, _renderer.PrepareTile("s", tile, decoded, _style, default));
                 }
+                var items = SkiaTileLayerSelection.Select(viewport,
+                    Enumerable.Range(0, _style.Layers.Count).ToArray(), _layerPrepared);
                 SkiaTileLayerPresentation.Draw(output.Canvas, viewport, _retainedLayers, items);
                 var actualGenerationCount = _retainedLayers.GeneratedImageCount;
                 foreach (var item in items)

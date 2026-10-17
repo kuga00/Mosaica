@@ -11,6 +11,72 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void TileLayerImageOwnerRetriesSeparatesInputsAndOwnsOnlyImages()
+    {
+        var tile = new TileId(2, 1, 1);
+        var placement = new TilePlacement(tile, 1);
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[
+              {"id":"red","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+              {"id":"blue","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), style, default);
+        using var replacement = renderer.PrepareTile("s", tile, Geometry(128), style, default);
+        var diagnostics = new SkiaRenderSurfaceDiagnostics();
+        using var owner = new SkiaTileLayerImages(renderer, SKColorType.Bgra8888, diagnostics);
+        var failure = new InvalidOperationException("injected first generation failure");
+        var previous = SkiaTileRenderer.GeometryResourceFaultForTesting;
+        try
+        {
+            SkiaTileRenderer.GeometryResourceFaultForTesting = point =>
+                point == SkiaGeometryDrawResourceFaultPoint.PaintCreate ? failure : null;
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => owner.GetOrCreate(prepared, placement, 0)));
+        }
+        finally { SkiaTileRenderer.GeometryResourceFaultForTesting = previous; }
+        Assert.Equal(0, owner.GeneratedImageCount);
+        Assert.Equal(1, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
+        Assert.Equal(0, diagnostics.SnapshotCount);
+
+        var first = owner.GetOrCreate(prepared, placement, 0);
+        Assert.Same(first, owner.GetOrCreate(prepared, placement, 0));
+        Assert.Equal(1, owner.GeneratedImageCount);
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount); // failure + one success, not two gets
+        var second = owner.GetOrCreate(replacement, placement, 0);
+        Assert.NotSame(first, second); // Same TileId and revision, different prepared object/content.
+        using (var a = SKBitmap.FromImage(first))
+        using (var b = SKBitmap.FromImage(second))
+        {
+            Assert.Equal(128, a.GetPixel(264, 168).Alpha);
+            Assert.Equal(0, b.GetPixel(264, 168).Alpha);
+            Assert.Equal(128, b.GetPixel(136, 168).Alpha);
+        }
+        var blue = owner.GetOrCreate(prepared, placement, 1);
+        Assert.NotSame(first, blue);
+        using (var pixels = SKBitmap.FromImage(blue))
+            Assert.Equal(new SKColor(0, 0, 255, 128), pixels.GetPixel(264, 168));
+        var wrapped = owner.GetOrCreate(prepared, new TilePlacement(tile, 5), 0);
+        Assert.NotSame(first, wrapped);
+        Assert.Equal(4, owner.GeneratedImageCount);
+        Assert.Equal(5, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(5, diagnostics.NativeSurfaceDisposeCount);
+        Assert.Equal(4, diagnostics.SnapshotCount);
+        owner.Dispose();
+        foreach (var image in new[] { first, second, blue, wrapped }) Assert.Equal(IntPtr.Zero, image.Handle);
+        owner.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => owner.GetOrCreate(prepared, placement, 0));
+        prepared.ThrowIfDisposed();
+        replacement.ThrowIfDisposed();
+        using var afterOwner = SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 2, 1, SKColorType.Bgra8888);
+        using var afterPixels = SKBitmap.FromImage(afterOwner);
+        Assert.Equal(new SKColor(255, 0, 0, 128), afterPixels.GetPixel(264, 168));
+    }
+
+    [Fact]
     public void TileLayerRasterReleasesFailedDrawAndLeavesPreparedReusable()
     {
         var tile = new TileId(2, 1, 1);
@@ -661,6 +727,7 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
         private readonly Dictionary<TileId, (SkiaPreparedTile Prepared, SKImage Image)> _tiles = [];
         private readonly Dictionary<TileId, SkiaPreparedTile> _layerPrepared = [];
         private readonly Dictionary<(TileId, int), SKImage> _layerImages = [];
+        private SkiaTileLayerImages? _retainedLayers;
         internal Dictionary<(TileId, int), int> LayerRasterizations { get; } = [];
         internal SKImage LayerImage(TileId tile, int layer) => _layerImages[(tile, layer)];
         internal Dictionary<TileId, int> Rasterizations { get; } = [];
@@ -711,16 +778,16 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
                     prepared = _renderer.PrepareTile("s", placement.Tile, content[placement.Tile], _style, default);
                     _layerPrepared.Add(placement.Tile, prepared);
                 }
-                if (!_layerImages.ContainsKey(key))
+                if (matchIntermediateFormat)
                 {
-                    if (matchIntermediateFormat)
-                    {
+                    _retainedLayers ??= new SkiaTileLayerImages(_renderer, outputInfo.ColorType);
+                    var before = _retainedLayers.GeneratedImageCount;
+                    _layerImages[key] = _retainedLayers.GetOrCreate(prepared, placement, layer);
+                    if (_retainedLayers.GeneratedImageCount != before)
                         LayerRasterizations[key] = LayerRasterizations.GetValueOrDefault(key) + 1;
-                        _layerImages.Add(key, SkiaTileLayerRaster.Create(_renderer, prepared, placement, layer,
-                            2, 1, outputInfo.ColorType));
-                    }
-                    else
-                    {
+                }
+                else if (!_layerImages.ContainsKey(key))
+                {
                         using var surface = SkiaRenderSurface.CreateOwned(new SizeD(512, 512), 1);
                         surface.Canvas.Clear(SKColors.Transparent);
                         var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
@@ -733,7 +800,6 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
                             _renderer.DrawTileLayerSlice(frame, prepared, placement, layer);
                         }
                         _layerImages.Add(key, surface.OwnedSurface!.Snapshot());
-                    }
                 }
                 var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0),
                     new TileGeometryContext(placement, 512));
@@ -809,7 +875,9 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
 
         public void Dispose()
         {
-            foreach (var image in _layerImages.Values) image.Dispose();
+            _retainedLayers?.Dispose();
+            if (!matchIntermediateFormat)
+                foreach (var image in _layerImages.Values) image.Dispose();
             foreach (var prepared in _layerPrepared.Values) prepared.Dispose();
             _layerImages.Clear();
             _layerPrepared.Clear();

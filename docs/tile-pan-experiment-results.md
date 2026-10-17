@@ -49,12 +49,25 @@ review #5640で今回scope限定承認可、P1/P2なし。reviewerは読み取�
 直接描画対照と既存不成立判定は維持。形式一致layer別ケースは部品経由へ変わるが、
 既存不成立ケースは抽出後に再実行していない。全suite成功とは扱わない。
 
+## 画像保持ownerの共通Skia内部への抽出
+
+`SkiaTileLayerImages` を内部の短命・単一スレッドownerとして追加。
+prepared参照同一性・unwrappedを含むplacement・document layer indexをキーにし、
+成功した画像だけを保持する。camera変化はキーにせず、同入力なら同じ画像を借用で返す。
+画像はownerが解放し、preparedは解放しない。形式・rendererはowner内で固定。
+
+既存4件と新しい所有試験の計5/5成功。失敗未登録と再試行、hit時追加生成なし、
+同TileIdの別prepared/別layer/別unwrappedの非混同、画像Handle解放、二重Dispose、
+Dispose後取得拒否、preparedのowner終了後の実描画再利用を確認。
+review #5644で今回scope限定承認可、P1/P2なし。reviewerは読み取り確認のみ。
+通常画面には未接続。退役・eviction・長期利用の予算管理は未実装。
+
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、
 任意style、実機性能、一般的な境界/輪郭処理は保証しない。
 
-次は、生成済み画像の保持・再利用・破棄を共通Skia内部へ切り出す最小工程を計画する。
+次は、保持画像をviewport上の正しい位置・document layer順で提示する処理を共通Skia内部へ切り出す。
 通常アプリへの一括組み込みや全プラットフォーム展開は行わない。
 アプリへタイル管理を押し出さず、まず固定条件で共通Skia側の保持単位・所有権を決める。
 計画reviewと利用者承認の前に製品実装へ進まない。

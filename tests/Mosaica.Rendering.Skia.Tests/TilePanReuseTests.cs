@@ -1,0 +1,762 @@
+using Mosaica.Core;
+using Mosaica.Core.Mvt;
+using Mosaica.Rendering;
+using Mosaica.Style;
+using SkiaSharp;
+using Xunit.Abstractions;
+
+namespace Mosaica.Rendering.Skia.Tests;
+
+/// <summary>Test-only: one fill layer, fixed zoom 2/DPI 1, no symbols or I/O.</summary>
+public sealed class TilePanReuseTests(ITestOutputHelper output)
+{
+    [Fact]
+    public void SingleTranslucentRectangleMatchesThroughTransparentImage()
+    {
+        var info = new SKImageInfo(32, 32);
+        using var direct = SKSurface.Create(info);
+        using var intermediate = SKSurface.Create(info);
+        using var composed = SKSurface.Create(info);
+        using var paint = new SKPaint
+        {
+            Color = new SKColor(0, 0, 255, 128),
+            IsAntialias = false,
+            Style = SKPaintStyle.Fill,
+            BlendMode = SKBlendMode.SrcOver,
+        };
+        var rectangle = new SKRect(8, 8, 24, 24);
+        direct.Canvas.Clear(SKColors.White);
+        direct.Canvas.DrawRect(rectangle, paint);
+        intermediate.Canvas.Clear(SKColors.Transparent);
+        intermediate.Canvas.DrawRect(rectangle, paint);
+        using var image = intermediate.Snapshot();
+        composed.Canvas.Clear(SKColors.White);
+        composed.Canvas.DrawImage(image, 0, 0);
+        using var directImage = direct.Snapshot();
+        using var composedImage = composed.Snapshot();
+        using var reference = SKBitmap.FromImage(directImage);
+        using var actual = SKBitmap.FromImage(composedImage);
+        Assert.Equal(new SKColor(127, 127, 255, 255), reference.GetPixel(16, 16));
+        Assert.Equal(SKColors.White, reference.GetPixel(0, 0));
+        var differences = 0;
+        for (var y = 0; y < info.Height; y++)
+        for (var x = 0; x < info.Width; x++)
+            if (reference.GetPixel(x, y) != actual.GetPixel(x, y)) differences++;
+        output.WriteLine($"Single rectangle: direct={reference.GetPixel(16, 16)}, viaImage={actual.GetPixel(16, 16)}, differentPixels={differences}/1024; format={info.ColorType}/{info.AlphaType}");
+        Assert.Equal(0, differences);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TwoOverlappingTranslucentRectanglesMatchThroughTransparentImage(bool separateImages, bool rgbaIntermediate)
+    {
+        var info = new SKImageInfo(32, 32);
+        var intermediateInfo = rgbaIntermediate
+            ? new SKImageInfo(32, 32, SKColorType.Rgba8888, SKAlphaType.Premul)
+            : info;
+        using var direct = SKSurface.Create(info);
+        using var intermediate = SKSurface.Create(intermediateInfo);
+        using var composed = SKSurface.Create(info);
+        using var paint = new SKPaint
+        {
+            IsAntialias = false,
+            Style = SKPaintStyle.Fill,
+            BlendMode = SKBlendMode.SrcOver,
+        };
+        var rectangle = new SKRect(8, 8, 24, 24);
+        direct.Canvas.Clear(SKColors.White);
+        intermediate.Canvas.Clear(SKColors.Transparent);
+        composed.Canvas.Clear(SKColors.White);
+        foreach (var color in new[] { new SKColor(255, 0, 0, 128), new SKColor(0, 0, 255, 128) })
+        {
+            paint.Color = color;
+            direct.Canvas.DrawRect(rectangle, paint);
+            if (separateImages) intermediate.Canvas.Clear(SKColors.Transparent);
+            intermediate.Canvas.DrawRect(rectangle, paint);
+            if (separateImages)
+            {
+                using var layerImage = intermediate.Snapshot();
+                composed.Canvas.DrawImage(layerImage, 0, 0);
+            }
+        }
+        if (!separateImages)
+        {
+            using var image = intermediate.Snapshot();
+            composed.Canvas.DrawImage(image, 0, 0);
+        }
+        using var directImage = direct.Snapshot();
+        using var composedImage = composed.Snapshot();
+        using var reference = SKBitmap.FromImage(directImage);
+        using var actual = SKBitmap.FromImage(composedImage);
+        Assert.Equal(new SKColor(127, 63, 191, 255), reference.GetPixel(16, 16));
+        Assert.Equal(SKColors.White, reference.GetPixel(0, 0));
+        var differences = 0;
+        var maximum = 0;
+        for (var y = 0; y < info.Height; y++)
+        for (var x = 0; x < info.Width; x++)
+        {
+            var expected = reference.GetPixel(x, y);
+            var observed = actual.GetPixel(x, y);
+            if (expected == observed) continue;
+            differences++;
+            maximum = Math.Max(maximum, new[] {
+                Math.Abs(expected.Red - observed.Red), Math.Abs(expected.Green - observed.Green),
+                Math.Abs(expected.Blue - observed.Blue), Math.Abs(expected.Alpha - observed.Alpha),
+            }.Max());
+        }
+        output.WriteLine($"Two rectangles: separateImages={separateImages}, direct={reference.GetPixel(16, 16)}, viaImage={actual.GetPixel(16, 16)}, differentPixels={differences}/1024, maxChannel={maximum}; format={info.ColorType}/{info.AlphaType}, intermediate={intermediateInfo.ColorType}/{intermediateInfo.AlphaType}");
+        Assert.Equal(0, differences);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TwoLayerTileImagesMatchDocumentOrderedDirectRendering(bool matchIntermediateFormat)
+        => CompareTwoLayers(false, matchIntermediateFormat);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TileLayerImagesMatchDocumentOrderedDirectRendering(bool matchIntermediateFormat)
+        => CompareTwoLayers(true, matchIntermediateFormat);
+
+    [Fact]
+    public void TileLayerImagesWithoutOutlineMatchDocumentOrderedDirectRendering()
+        => CompareTwoLayers(true, true, transparentOutline: true);
+
+    private void CompareTwoLayers(bool separateLayers, bool matchIntermediateFormat, bool transparentOutline = false)
+    {
+        var a = new TileId(2, 1, 1);
+        var b = new TileId(2, 2, 1);
+        var styleJson = """
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[
+               {"id":"lower","type":"fill","source":"s","source-layer":"land",
+                "paint":{"fill-color":"#ff0000","fill-opacity":0.5}},
+               {"id":"upper","type":"fill","source":"s","source-layer":"land",
+                "paint":{"fill-color":"#0000ff","fill-opacity":0.5}}]}
+            """;
+        if (transparentOutline)
+            styleJson = styleJson.Replace("\"fill-opacity\":0.5",
+                "\"fill-opacity\":0.5,\"fill-outline-color\":\"rgba(0,0,0,0)\"");
+        var style = StyleCompiler.Compile(styleJson);
+        using var scene = new RetainedTiles(new Dictionary<TileId, DecodedVectorTile>
+        {
+            [a] = Geometry(256), [b] = Geometry(128),
+        }, style, matchIntermediateFormat);
+        SKImage? imageA = null;
+        SKImage? imageB = null;
+        var layerImages = new Dictionary<(TileId, int), SKImage>();
+        var total = 0;
+        foreach (var left in new[] { 640, 704, 640 })
+        {
+            var viewport = Viewport(left, 640);
+            using var retained = separateLayers ? scene.PresentLayers(viewport) : scene.Present(viewport);
+            using var direct = scene.DrawDocumentOrdered(viewport, separateLayers: separateLayers);
+            using var reverse = scene.DrawDocumentOrdered(viewport, reverse: true, separateLayers: separateLayers);
+            Assert.Equal(direct.Info.ColorType, retained.Info.ColorType);
+            Assert.Equal(direct.Info.AlphaType, retained.Info.AlphaType);
+            using var actual = SKBitmap.FromImage(retained);
+            using var reference = SKBitmap.FromImage(direct);
+            using var reversed = SKBitmap.FromImage(reverse);
+            foreach (var x in new[] { 768 - left, 1152 - left })
+            {
+                var color = reference.GetPixel(x + 8, 40);
+                Assert.True(color.Blue > color.Red && color.Red > color.Green,
+                    $"Both layers must contribute, blue above red: {color}");
+                var inverse = reversed.GetPixel(x + 8, 40);
+                Assert.True(inverse.Red > inverse.Blue && inverse.Blue > inverse.Green);
+                Assert.NotEqual(color, inverse);
+                Assert.Equal(SKColors.White, reference.GetPixel(x - 2, 40));
+                if (transparentOutline)
+                    Assert.Equal(SKColors.White, reference.GetPixel(x - 1, 40));
+                else
+                    Assert.NotEqual(SKColors.White, reference.GetPixel(x - 1, 40));
+                output.WriteLine($"left={left} marker={x}: inside direct={color} retained={actual.GetPixel(x + 8, 40)} reverse={inverse}; outline direct={reference.GetPixel(x - 1, 40)} retained={actual.GetPixel(x - 1, 40)}");
+            }
+            var seam = 1024 - left;
+            var different = 0;
+            var nearSeam = 0;
+            var maximum = 0;
+            var samples = new List<string>();
+            for (var y = 0; y < actual.Height; y++)
+            for (var x = 0; x < actual.Width; x++)
+            {
+                var expected = reference.GetPixel(x, y);
+                var observed = actual.GetPixel(x, y);
+                if (expected == observed) continue;
+                different++;
+                if (Math.Abs(x - seam) <= 1) nearSeam++;
+                maximum = Math.Max(maximum, new[] {
+                    Math.Abs(expected.Red - observed.Red), Math.Abs(expected.Green - observed.Green),
+                    Math.Abs(expected.Blue - observed.Blue), Math.Abs(expected.Alpha - observed.Alpha),
+                }.Max());
+                if (samples.Count < 8) samples.Add($"({x},{y}) direct={expected} retained={observed}");
+            }
+            foreach (var x in new[] { seam - 1, seam })
+            foreach (var y in new[] { 110, 111, 112, 128, 143, 144, 145 })
+                output.WriteLine($"left={left} seam({x},{y}) direct={reference.GetPixel(x, y)} retained={actual.GetPixel(x, y)}");
+            foreach (var point in new[] { (799 - left, 63), (1183 - left, 63), (1023 - left, 143) })
+                output.WriteLine($"known-difference ({point.Item1},{point.Item2}) direct={reference.GetPixel(point.Item1, point.Item2)} retained={actual.GetPixel(point.Item1, point.Item2)}");
+            output.WriteLine($"left={left} different={different} seamDifferences={nearSeam} outsideSeamDifferences={different - nearSeam} maxChannel={maximum}; {string.Join("; ", samples)}");
+            total += different;
+            if (separateLayers)
+            {
+                Assert.Empty(scene.Rasterizations); // no whole-tile image generated as a side effect
+                Assert.Equal(4, scene.LayerRasterizations.Count);
+                foreach (var tile in new[] { a, b })
+                foreach (var layer in new[] { 0, 1 })
+                {
+                    var key = (tile, layer);
+                    Assert.Equal(1, scene.LayerRasterizations[key]);
+                    layerImages.TryAdd(key, scene.LayerImage(tile, layer));
+                    Assert.Same(layerImages[key], scene.LayerImage(tile, layer));
+                }
+            }
+            else
+            {
+                AssertCounts(scene, a, b);
+                if (imageA is not null) Assert.Same(imageA, scene.Image(a));
+                if (imageB is not null) Assert.Same(imageB, scene.Image(b));
+                imageA ??= scene.Image(a);
+                imageB ??= scene.Image(b);
+            }
+        }
+        Assert.Equal(24, scene.DocumentSliceDraws); // 3 views * 2 orders * 2 layers * 2 tiles
+        Assert.Equal(0, total);
+    }
+
+    [Fact]
+    public void DefaultFillOutlineMatchesDirectRenderingAcrossRetainedTileBoundary()
+        => CompareDefaultOutline(1);
+
+    [Fact]
+    public void HalfOpacityFillOutlineMatchesDirectRenderingAcrossRetainedTileBoundary()
+        => CompareDefaultOutline(0.5);
+
+    private void CompareDefaultOutline(double opacity)
+    {
+        var a = new TileId(2, 1, 1);
+        var b = new TileId(2, 2, 1);
+        var style = StyleCompiler.Compile($$$"""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[{"id":"land","type":"fill","source":"s","source-layer":"land",
+                        "paint":{"fill-color":"#ff0000","fill-opacity":{{{opacity.ToString(System.Globalization.CultureInfo.InvariantCulture)}}}}}]}
+            """);
+        using var scene = new RetainedTiles(new Dictionary<TileId, DecodedVectorTile>
+        {
+            [a] = Geometry(256), [b] = Geometry(128),
+        }, style);
+        SKImage? imageA = null;
+        SKImage? imageB = null;
+        var totalDifferences = 0;
+        foreach (var left in new[] { 640, 704, 640 })
+        {
+            var viewport = Viewport(left, 640);
+            using var retained = scene.Present(viewport);
+            // Real DrawTile calls on the very same prepared objects, with
+            // the same order/viewport; no cached images or extra tile clips.
+            using var direct = scene.DrawDirect(viewport);
+            Assert.Equal(direct.Info.ColorType, retained.Info.ColorType);
+            Assert.Equal(direct.Info.AlphaType, retained.Info.AlphaType);
+            using var actual = SKBitmap.FromImage(retained);
+            using var reference = SKBitmap.FromImage(direct);
+            foreach (var marker in new[] { 768 - left, 1152 - left })
+            {
+                // Independent positions and existence of the omitted-default
+                // outline: outside fill but inside its 1px antialiased stroke.
+                Assert.Equal(SKColors.White, reference.GetPixel(marker - 2, 40));
+                Assert.NotEqual(SKColors.White, reference.GetPixel(marker - 1, 40));
+                if (opacity == 1)
+                {
+                    Assert.Equal(SKColors.Red, reference.GetPixel(marker + 8, 40));
+                    Assert.Equal(SKColors.Red, actual.GetPixel(marker + 8, 40));
+                }
+                else
+                {
+                    var interior = reference.GetPixel(marker + 8, 40);
+                    Assert.Equal((byte)255, interior.Red);
+                    Assert.Equal((byte)255, interior.Alpha);
+                    Assert.InRange(interior.Green, (byte)1, (byte)254);
+                    Assert.Equal(interior.Green, interior.Blue);
+                }
+                Assert.Equal(SKColors.White, actual.GetPixel(marker - 2, 40));
+                output.WriteLine($"opacity={opacity} left={left} marker={marker}: background direct={reference.GetPixel(marker - 2, 40)} retained={actual.GetPixel(marker - 2, 40)}; outline direct={reference.GetPixel(marker - 1, 40)} retained={actual.GetPixel(marker - 1, 40)}; interior direct={reference.GetPixel(marker + 8, 40)} retained={actual.GetPixel(marker + 8, 40)}");
+            }
+            var seam = 1024 - left;
+            var different = 0;
+            var seamDifferences = 0;
+            var maximum = 0;
+            var samples = new List<string>();
+            for (var y = 0; y < actual.Height; y++)
+            for (var x = 0; x < actual.Width; x++)
+            {
+                var expected = reference.GetPixel(x, y);
+                var observed = actual.GetPixel(x, y);
+                if (expected == observed) continue;
+                different++;
+                if (Math.Abs(x - seam) <= 1) seamDifferences++;
+                maximum = Math.Max(maximum, new[] {
+                    Math.Abs(expected.Red - observed.Red), Math.Abs(expected.Green - observed.Green),
+                    Math.Abs(expected.Blue - observed.Blue), Math.Abs(expected.Alpha - observed.Alpha),
+                }.Max());
+                if (samples.Count < 8) samples.Add($"({x},{y}) direct={expected} retained={observed}");
+            }
+            // Explicitly observe shared-edge inside, outside, and outline rows.
+            foreach (var x in new[] { seam - 1, seam })
+            foreach (var y in new[] { 110, 111, 112, 128, 143, 144, 145 })
+                output.WriteLine($"left={left} seam({x},{y}) direct={reference.GetPixel(x, y)} retained={actual.GetPixel(x, y)}");
+            output.WriteLine($"left={left} different={different} seamDifferences={seamDifferences} maxChannel={maximum}; {string.Join("; ", samples)}");
+            totalDifferences += different;
+            AssertCounts(scene, a, b);
+            if (imageA is not null) Assert.Same(imageA, scene.Image(a));
+            if (imageB is not null) Assert.Same(imageB, scene.Image(b));
+            imageA ??= scene.Image(a);
+            imageB ??= scene.Image(b);
+        }
+        Assert.Equal(6, scene.DirectDraws);
+        Assert.Equal(0, totalDifferences);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VerticalAndDiagonalPanAddOnlyNewRowsAndColumns(bool diagonal)
+    {
+        // These explicit expected sets do not use the production coverage
+        // function. The diagonal move shares one corner tile between views.
+        TileId[] initial = diagonal
+            ? [new(2, 1, 1), new(2, 2, 1), new(2, 1, 2), new(2, 2, 2)]
+            : [new(2, 1, 1), new(2, 1, 2)];
+        TileId[] advanced = diagonal
+            ? [new(2, 2, 2), new(2, 3, 2), new(2, 2, 3), new(2, 3, 3)]
+            : [new(2, 1, 2), new(2, 1, 3)];
+        var all = initial.Union(advanced).ToArray();
+        using var scene = new RetainedTiles(all.ToDictionary(t => t, GridGeometry));
+        var retained = new Dictionary<TileId, SKImage>();
+        var width = diagonal ? 768 : 256;
+        Check(640, 640, initial);
+        AssertCounts(scene, initial);
+        Check(diagonal ? 656 : 640, 656, initial); // 16px: no new row/column
+        AssertCounts(scene, initial);
+        Check(diagonal ? 1152 : 640, 1152, advanced); // new row and, if diagonal, column + corner
+        AssertCounts(scene, all);
+        Check(640, 640, initial); // upward / upper-left return, no regeneration
+        AssertCounts(scene, all);
+
+        void Check(int left, int top, TileId[] visible)
+        {
+            using var image = scene.Present(Viewport(left, top, width, 768));
+            using var pixels = SKBitmap.FromImage(image);
+            Assert.Equal(visible, scene.LastVisible);
+            foreach (var tile in visible)
+            {
+                var x = tile.X * 512 + 160 + tile.X * 8 - left;
+                var y = tile.Y * 512 + 160 + tile.Y * 8 - top;
+                // Both axes have their own expected marker and adjacent edges.
+                Assert.Equal(SKColors.White, pixels.GetPixel(x - 1, y + 8));
+                Assert.Equal(SKColors.Red, pixels.GetPixel(x, y + 8));
+                Assert.Equal(SKColors.Red, pixels.GetPixel(x + 31, y + 8));
+                Assert.Equal(SKColors.White, pixels.GetPixel(x + 32, y + 8));
+                Assert.Equal(SKColors.White, pixels.GetPixel(x + 8, y - 1));
+                Assert.Equal(SKColors.Red, pixels.GetPixel(x + 8, y));
+                Assert.Equal(SKColors.Red, pixels.GetPixel(x + 8, y + 31));
+                Assert.Equal(SKColors.White, pixels.GetPixel(x + 8, y + 32));
+                retained.TryAdd(tile, scene.Image(tile));
+            }
+            // Check every previously generated image, including the ones now
+            // offscreen. A correct return must not be rescued by rebuilding.
+            foreach (var (tile, oldImage) in retained) Assert.Same(oldImage, scene.Image(tile));
+
+            var firstX = visible[0].X;
+            var firstY = visible[0].Y;
+            var seamY = (firstY + 1) * 512 - top;
+            var bandX = firstX * 512 + 320 - left;
+            foreach (var y in new[] { seamY - 1, seamY })
+            {
+                Assert.Equal(SKColors.White, pixels.GetPixel(bandX - 1, y));
+                Assert.Equal(SKColors.Red, pixels.GetPixel(bandX, y));
+                Assert.Equal(SKColors.Red, pixels.GetPixel(bandX + 31, y));
+                Assert.Equal(SKColors.White, pixels.GetPixel(bandX + 32, y));
+            }
+            if (diagonal)
+            {
+                var seamX = (firstX + 1) * 512 - left;
+                var bandY = firstY * 512 + 320 - top;
+                foreach (var x in new[] { seamX - 1, seamX })
+                {
+                    Assert.Equal(SKColors.White, pixels.GetPixel(x, bandY - 1));
+                    Assert.Equal(SKColors.Red, pixels.GetPixel(x, bandY));
+                    Assert.Equal(SKColors.Red, pixels.GetPixel(x, bandY + 31));
+                    Assert.Equal(SKColors.White, pixels.GetPixel(x, bandY + 32));
+                    // The intersection of four tiles is background in this
+                    // fixture; bands and markers must not shift into it.
+                    Assert.Equal(SKColors.White, pixels.GetPixel(x, seamY - 1));
+                    Assert.Equal(SKColors.White, pixels.GetPixel(x, seamY));
+                }
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OutlineFreeLayerImagesRemainEquivalentDuringVerticalAndDiagonalPan(bool diagonal)
+    {
+        TileId[] initial = diagonal
+            ? [new(2, 1, 1), new(2, 2, 1), new(2, 1, 2), new(2, 2, 2)]
+            : [new(2, 1, 1), new(2, 1, 2)];
+        TileId[] advanced = diagonal
+            ? [new(2, 2, 2), new(2, 3, 2), new(2, 2, 3), new(2, 3, 3)]
+            : [new(2, 1, 2), new(2, 1, 3)];
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[
+               {"id":"lower","type":"fill","source":"s","source-layer":"land",
+                "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+               {"id":"upper","type":"fill","source":"s","source-layer":"land",
+                "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var scene = new RetainedTiles(initial.Union(advanced).ToDictionary(t => t, _ => Geometry(256)),
+            style, matchIntermediateFormat: true);
+        var retained = new Dictionary<(TileId, int), SKImage>();
+        var seen = new HashSet<TileId>();
+        var differences = 0;
+        Check(640, 640, initial);
+        Check(diagonal ? 656 : 640, 656, initial);
+        Check(diagonal ? 1152 : 640, 1152, advanced);
+        Check(640, 640, initial);
+        Assert.Equal(diagonal ? 32 : 16, scene.DocumentSliceDraws);
+        Assert.Equal(0, differences);
+
+        void Check(int left, int top, TileId[] visible)
+        {
+            var viewport = Viewport(left, top, diagonal ? 768 : 256, 768);
+            using var image = scene.PresentLayers(viewport);
+            using var direct = scene.DrawDocumentOrdered(viewport, separateLayers: true);
+            using var pixels = SKBitmap.FromImage(image);
+            using var reference = SKBitmap.FromImage(direct);
+            foreach (var tile in visible)
+            {
+                // Independent world-pixel expectations, not the production projector.
+                var x = tile.X * 512 + 256 - left;
+                var y = tile.Y * 512 + 160 - top;
+                Assert.Equal(new SKColor(127, 63, 191, 255), pixels.GetPixel(x + 8, y + 8));
+                Assert.Equal(SKColors.White, pixels.GetPixel(x - 1, y + 8));
+                Assert.Equal(SKColors.White, pixels.GetPixel(x + 32, y + 8));
+                Assert.Equal(SKColors.White, pixels.GetPixel(x + 8, y - 1));
+                Assert.Equal(SKColors.White, pixels.GetPixel(x + 8, y + 32));
+            }
+            var stateDifferences = 0;
+            for (var y = 0; y < pixels.Height; y++)
+            for (var x = 0; x < pixels.Width; x++)
+                if (pixels.GetPixel(x, y) != reference.GetPixel(x, y)) stateDifferences++;
+            differences += stateDifferences;
+            seen.UnionWith(visible);
+            Assert.Empty(scene.Rasterizations);
+            Assert.Equal(seen.Count * 2, scene.LayerRasterizations.Count);
+            foreach (var tile in seen)
+            foreach (var layer in new[] { 0, 1 })
+            {
+                var key = (tile, layer);
+                Assert.Equal(1, scene.LayerRasterizations[key]);
+                retained.TryAdd(key, scene.LayerImage(tile, layer));
+                Assert.Same(retained[key], scene.LayerImage(tile, layer));
+                Assert.Equal(direct.Info.ColorType, scene.LayerImage(tile, layer).Info.ColorType);
+            }
+            output.WriteLine($"diagonal={diagonal} left={left} top={top}: differentPixels={stateDifferences}, generatedImages={scene.LayerRasterizations.Count}");
+        }
+    }
+
+    private static DecodedVectorTile GridGeometry(TileId tile) => new([
+        new DecodedLayer("land", 2, 512, [
+            Rectangle(0, 320, 512, 352), Rectangle(320, 0, 352, 512),
+            Rectangle(160 + tile.X * 8, 160 + tile.Y * 8, 192 + tile.X * 8, 192 + tile.Y * 8),
+        ]),
+    ]);
+
+    [Fact]
+    public void SameScalePanAddsOnlyMissingTileAndReusesExistingImagesOnReturn()
+    {
+        var a = new TileId(2, 1, 1);
+        var b = new TileId(2, 2, 1);
+        var c = new TileId(2, 3, 1);
+        using var scene = new RetainedTiles(new Dictionary<TileId, DecodedVectorTile>
+        {
+            [a] = Geometry(256), [b] = Geometry(128), [c] = Geometry(192),
+        });
+
+        // Expectations below are in the zoom-2 global 2048px grid, not
+        // calculated by the production projector used for composition.
+        using (var first = scene.Present(Viewport(640, 640)))
+        using (var pixels = SKBitmap.FromImage(first))
+        {
+            Assert.Equal(new[] { a, b }, scene.LastVisible);
+            AssertMarker(pixels, 128); // A: 1*512 + 256 - 640
+            AssertMarker(pixels, 512); // B: 2*512 + 128 - 640
+            AssertSeam(pixels, 384);   // A/B: 2*512 - 640
+        }
+        AssertCounts(scene, a, b);
+        var imageA = scene.Image(a);
+        var imageB = scene.Image(b);
+
+        using (var moved = scene.Present(Viewport(704, 640)))
+        using (var pixels = SKBitmap.FromImage(moved))
+        {
+            AssertMarker(pixels, 64);
+            AssertMarker(pixels, 448);
+            AssertSeam(pixels, 320);
+            Assert.Same(imageA, scene.Image(a));
+            Assert.Same(imageB, scene.Image(b));
+        }
+        AssertCounts(scene, a, b);
+
+        using (var added = scene.Present(Viewport(1152, 640)))
+        using (var pixels = SKBitmap.FromImage(added))
+        {
+            Assert.Equal(new[] { b, c }, scene.LastVisible);
+            Assert.Equal(SKColors.Red, pixels.GetPixel(0, 40)); // B marker begins at left edge
+            Assert.Equal(SKColors.Red, pixels.GetPixel(31, 40));
+            Assert.Equal(SKColors.White, pixels.GetPixel(32, 40));
+            AssertMarker(pixels, 576); // C: 3*512 + 192 - 1152
+            AssertSeam(pixels, 384);
+        }
+        AssertCounts(scene, a, b, c);
+        Assert.Same(imageA, scene.Image(a)); // offscreen A is retained, not evicted
+        Assert.Same(imageB, scene.Image(b));
+        var imageC = scene.Image(c);
+
+        using (var returned = scene.Present(Viewport(640, 640)))
+        using (var pixels = SKBitmap.FromImage(returned))
+        {
+            Assert.Equal(new[] { a, b }, scene.LastVisible);
+            AssertMarker(pixels, 128);
+            AssertMarker(pixels, 512);
+            AssertSeam(pixels, 384);
+        }
+        AssertCounts(scene, a, b, c);
+        Assert.Same(imageA, scene.Image(a));
+        Assert.Same(imageB, scene.Image(b));
+        Assert.Same(imageC, scene.Image(c));
+    }
+
+    private static void AssertCounts(RetainedTiles scene, params TileId[] tiles)
+    {
+        Assert.Equal(tiles.Length, scene.Rasterizations.Count);
+        foreach (var tile in tiles) Assert.Equal(1, scene.Rasterizations[tile]);
+    }
+
+    private static void AssertMarker(SKBitmap pixels, int x)
+    {
+        Assert.Equal(SKColors.White, pixels.GetPixel(x - 1, 40));
+        Assert.Equal(SKColors.Red, pixels.GetPixel(x, 40));
+        Assert.Equal(SKColors.Red, pixels.GetPixel(x + 31, 40));
+        Assert.Equal(SKColors.White, pixels.GetPixel(x + 32, 40));
+        Assert.Equal(SKColors.White, pixels.GetPixel(x + 8, 31));
+        Assert.Equal(SKColors.Red, pixels.GetPixel(x + 8, 32));
+        Assert.Equal(SKColors.Red, pixels.GetPixel(x + 8, 63));
+        Assert.Equal(SKColors.White, pixels.GetPixel(x + 8, 64));
+    }
+
+    private static void AssertSeam(SKBitmap pixels, int seam)
+    {
+        foreach (var x in new[] { seam - 1, seam })
+        {
+            Assert.Equal(SKColors.White, pixels.GetPixel(x, 111));
+            Assert.Equal(SKColors.Red, pixels.GetPixel(x, 112));
+            Assert.Equal(SKColors.Red, pixels.GetPixel(x, 143));
+            Assert.Equal(SKColors.White, pixels.GetPixel(x, 144));
+        }
+    }
+
+    private static ViewportSnapshot Viewport(int left, int top, int width = 768, int height = 256) => new(
+        new CameraState(WorldAtPixel(left + width / 2.0, top + height / 2.0), 2, 0, Insets.Zero),
+        new ViewportMetrics(new SizeD(width, height), 1));
+
+    private static WorldXY WorldAtPixel(double x, double y) => new(
+        (x / 2048 - 0.5) * 2 * WebMercator.WorldExtentMeters,
+        (0.5 - y / 2048) * 2 * WebMercator.WorldExtentMeters);
+
+    private static DecodedVectorTile Geometry(int markerX) => new([
+        new DecodedLayer("land", 2, 512,
+            [Rectangle(0, 240, 512, 272), Rectangle(markerX, 160, markerX + 32, 192)]),
+    ]);
+
+    private static DecodedFeature Rectangle(int left, int top, int right, int bottom) => new(
+        null, new MvtPolygonGeometry([
+            new MvtPolygon([
+                new TileLocalPoint(left, top), new TileLocalPoint(right, top),
+                new TileLocalPoint(right, bottom), new TileLocalPoint(left, bottom),
+            ], MvtPolygon.NoHoles),
+        ]), new Dictionary<string, MvtValue>());
+
+    // Not a production cache. This small fixture has immutable source/content,
+    // style, zoom and DPI for its entire lifetime; TileId is the only
+    // varying input. Do not generalize this key to runtime style/LOD changes.
+    private sealed class RetainedTiles(
+        IReadOnlyDictionary<TileId, DecodedVectorTile> content, CompiledStyle? style = null,
+        bool matchIntermediateFormat = false) : IDisposable
+    {
+        private readonly SkiaTileRenderer _renderer = new();
+        // Fill-only input: the renderer also draws a default 1px outline
+        // when outline-color is omitted. Stroke seams are a separate question.
+        private readonly CompiledStyle _style = style ?? StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[{"id":"land","type":"fill","source":"s","source-layer":"land",
+                        "paint":{"fill-color":"#ff0000","fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        private readonly Dictionary<TileId, (SkiaPreparedTile Prepared, SKImage Image)> _tiles = [];
+        private readonly Dictionary<TileId, SkiaPreparedTile> _layerPrepared = [];
+        private readonly Dictionary<(TileId, int), SKImage> _layerImages = [];
+        internal Dictionary<(TileId, int), int> LayerRasterizations { get; } = [];
+        internal SKImage LayerImage(TileId tile, int layer) => _layerImages[(tile, layer)];
+        internal Dictionary<TileId, int> Rasterizations { get; } = [];
+        internal TileId[] LastVisible { get; private set; } = [];
+        internal SKImage Image(TileId tile) => _tiles[tile].Image;
+        internal int DirectDraws { get; private set; }
+        internal int DocumentSliceDraws { get; private set; }
+
+        internal SKImage DrawDocumentOrdered(ViewportSnapshot viewport, bool reverse = false, bool separateLayers = false)
+        {
+            var size = viewport.Metrics.PhysicalSize;
+            using var raster = SKSurface.Create(new SKImageInfo((int)size.Width, (int)size.Height))!;
+            raster.Canvas.Clear(SKColors.White);
+            using var surface = SkiaRenderSurface.Borrow(raster.Canvas, size, new PhysicalPoint(0, 0));
+            var placements = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld,
+                viewport.Camera.Zoom, viewport.Metrics, new TilePyramidSpec(2, 2, false));
+            var layers = Enumerable.Range(0, _style.Layers.Count);
+            if (reverse) layers = layers.Reverse();
+            using (var frame = _renderer.BeginFrame(surface, viewport))
+                foreach (var layer in layers)
+                foreach (var placement in placements)
+                {
+                    _renderer.DrawTileLayerSlice(frame,
+                        separateLayers ? _layerPrepared[placement.Tile] : _tiles[placement.Tile].Prepared, placement, layer);
+                    DocumentSliceDraws++;
+                }
+            return raster.Snapshot();
+        }
+
+        internal SKImage PresentLayers(ViewportSnapshot viewport)
+        {
+            if (viewport.Camera.Zoom != 2 || viewport.Camera.BearingDegrees != 0
+                || viewport.Camera.PaddingLogical != Insets.Zero || viewport.Metrics.DeviceScale != 1)
+                throw new ArgumentException("This fixture only admits its fixed north-up zoom/DPI.");
+            var placements = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld,
+                viewport.Camera.Zoom, viewport.Metrics, new TilePyramidSpec(2, 2, false));
+            var size = viewport.Metrics.PhysicalSize;
+            using var output = SKSurface.Create(new SKImageInfo((int)size.Width, (int)size.Height))!;
+            output.Canvas.Clear(SKColors.White);
+            var projector = new ScreenProjector(viewport);
+            foreach (var layer in Enumerable.Range(0, _style.Layers.Count))
+            foreach (var placement in placements)
+            {
+                var key = (placement.Tile, layer);
+                if (!_layerPrepared.TryGetValue(placement.Tile, out var prepared))
+                {
+                    prepared = _renderer.PrepareTile("s", placement.Tile, content[placement.Tile], _style, default);
+                    _layerPrepared.Add(placement.Tile, prepared);
+                }
+                if (!_layerImages.ContainsKey(key))
+                {
+                    using var matchingRaster = matchIntermediateFormat ? SKSurface.Create(new SKImageInfo(512, 512)) : null;
+                    using var surface = matchingRaster is null
+                        ? SkiaRenderSurface.CreateOwned(new SizeD(512, 512), 1)
+                        : SkiaRenderSurface.Borrow(matchingRaster.Canvas, new SizeD(512, 512), new PhysicalPoint(0, 0));
+                    surface.Canvas.Clear(SKColors.Transparent);
+                    var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
+                        new TileGeometryContext(placement, 512));
+                    var source = new ViewportSnapshot(new CameraState(center, 2, 0, Insets.Zero),
+                        new ViewportMetrics(new SizeD(512, 512), 1));
+                    using (var frame = _renderer.BeginFrame(surface, source))
+                    {
+                        LayerRasterizations[key] = LayerRasterizations.GetValueOrDefault(key) + 1;
+                        _renderer.DrawTileLayerSlice(frame, prepared, placement, layer);
+                    }
+                    _layerImages.Add(key, (matchingRaster ?? surface.OwnedSurface!).Snapshot());
+                }
+                var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0),
+                    new TileGeometryContext(placement, 512));
+                var position = projector.Project(new RenderInputPoint.World(world));
+                output.Canvas.DrawImage(LayerImage(placement.Tile, layer), (float)position.X, (float)position.Y);
+            }
+            return output.Snapshot();
+        }
+
+        internal SKImage DrawDirect(ViewportSnapshot viewport)
+        {
+            var size = viewport.Metrics.PhysicalSize;
+            using var raster = SKSurface.Create(new SKImageInfo((int)size.Width, (int)size.Height))!;
+            raster.Canvas.Clear(SKColors.White);
+            using var surface = SkiaRenderSurface.Borrow(raster.Canvas, size, new PhysicalPoint(0, 0));
+            var placements = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld,
+                viewport.Camera.Zoom, viewport.Metrics, new TilePyramidSpec(2, 2, false));
+            using (var frame = _renderer.BeginFrame(surface, viewport))
+                foreach (var placement in placements)
+                {
+                    _renderer.DrawTile(frame, _tiles[placement.Tile].Prepared, placement);
+                    DirectDraws++;
+                }
+            return raster.Snapshot();
+        }
+
+        internal SKImage Present(ViewportSnapshot viewport)
+        {
+            if (viewport.Camera.Zoom != 2 || viewport.Camera.BearingDegrees != 0
+                || viewport.Camera.PaddingLogical != Insets.Zero || viewport.Metrics.DeviceScale != 1)
+                throw new ArgumentException("This fixture only admits its fixed north-up zoom/DPI.");
+            var placements = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld,
+                viewport.Camera.Zoom, viewport.Metrics, new TilePyramidSpec(2, 2, false));
+            LastVisible = placements.Select(p => p.Tile).ToArray();
+            var size = viewport.Metrics.PhysicalSize;
+            using var output = SKSurface.Create(new SKImageInfo((int)size.Width, (int)size.Height))!;
+            output.Canvas.Clear(SKColors.White);
+            var projector = new ScreenProjector(viewport);
+            foreach (var placement in placements)
+            {
+                if (!_tiles.ContainsKey(placement.Tile)) Build(placement);
+                var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0),
+                    new TileGeometryContext(placement, 512));
+                var position = projector.Project(new RenderInputPoint.World(world));
+                output.Canvas.DrawImage(Image(placement.Tile), (float)position.X, (float)position.Y);
+            }
+            return output.Snapshot();
+        }
+
+        private void Build(TilePlacement placement)
+        {
+            var prepared = _renderer.PrepareTile("s", placement.Tile, content[placement.Tile], _style, default);
+            try
+            {
+                using var matchingRaster = matchIntermediateFormat ? SKSurface.Create(new SKImageInfo(512, 512)) : null;
+                using var surface = matchingRaster is null
+                    ? SkiaRenderSurface.CreateOwned(new SizeD(512, 512), 1)
+                    : SkiaRenderSurface.Borrow(matchingRaster.Canvas, new SizeD(512, 512), new PhysicalPoint(0, 0));
+                surface.Canvas.Clear(SKColors.Transparent);
+                var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
+                    new TileGeometryContext(placement, 512));
+                var viewport = new ViewportSnapshot(new CameraState(center, 2, 0, Insets.Zero),
+                    new ViewportMetrics(new SizeD(512, 512), 1));
+                using (var frame = _renderer.BeginFrame(surface, viewport))
+                {
+                    Rasterizations[placement.Tile] = Rasterizations.GetValueOrDefault(placement.Tile) + 1;
+                    _renderer.DrawTile(frame, prepared, placement);
+                }
+                _tiles.Add(placement.Tile, (prepared, (matchingRaster ?? surface.OwnedSurface!).Snapshot()));
+            }
+            catch { prepared.Dispose(); throw; }
+        }
+
+        public void Dispose()
+        {
+            foreach (var image in _layerImages.Values) image.Dispose();
+            foreach (var prepared in _layerPrepared.Values) prepared.Dispose();
+            _layerImages.Clear();
+            _layerPrepared.Clear();
+            foreach (var tile in _tiles.Values) { tile.Image.Dispose(); tile.Prepared.Dispose(); }
+            _tiles.Clear();
+        }
+    }
+}

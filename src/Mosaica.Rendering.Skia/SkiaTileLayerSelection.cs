@@ -3,6 +3,9 @@ using Mosaica.Rendering;
 
 namespace Mosaica.Rendering.Skia;
 
+internal sealed record SkiaTileLayerAvailableSelection(
+    IReadOnlyList<SkiaTileLayerPresentationItem> Items, IReadOnlyList<TilePlacement> MissingPlacements);
+
 /// <summary>Selection-only experiment for an already prepared, single-source zoom 2 scene.</summary>
 internal static class SkiaTileLayerSelection
 {
@@ -10,6 +13,16 @@ internal static class SkiaTileLayerSelection
     internal static IReadOnlyList<SkiaTileLayerPresentationItem> Select(
         ViewportSnapshot viewport, IReadOnlyList<int> documentLayerOrder,
         IReadOnlyDictionary<TileId, SkiaPreparedTile> preparedTiles)
+        => SelectCore(viewport, documentLayerOrder, preparedTiles, allowMissing: false).Items;
+
+    internal static SkiaTileLayerAvailableSelection SelectAvailable(
+        ViewportSnapshot viewport, IReadOnlyList<int> documentLayerOrder,
+        IReadOnlyDictionary<TileId, SkiaPreparedTile> preparedTiles)
+        => SelectCore(viewport, documentLayerOrder, preparedTiles, allowMissing: true);
+
+    private static SkiaTileLayerAvailableSelection SelectCore(
+        ViewportSnapshot viewport, IReadOnlyList<int> documentLayerOrder,
+        IReadOnlyDictionary<TileId, SkiaPreparedTile> preparedTiles, bool allowMissing)
     {
         ArgumentNullException.ThrowIfNull(viewport);
         ArgumentNullException.ThrowIfNull(documentLayerOrder);
@@ -36,15 +49,19 @@ internal static class SkiaTileLayerSelection
         var placements = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld, viewport.Camera.Zoom,
             viewport.Metrics, new TilePyramidSpec(2, 2, false));
         var items = new List<SkiaTileLayerPresentationItem>();
+        var missing = placements.Where(p => !preparedTiles.ContainsKey(p.Tile)).ToArray();
         foreach (var layer in documentLayerOrder)
         foreach (var placement in placements)
         {
             if (!preparedTiles.TryGetValue(placement.Tile, out var prepared))
+            {
+                if (allowMissing) continue;
                 throw new ArgumentException($"Required prepared tile is missing: {placement.Tile}.", nameof(preparedTiles));
+            }
             if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == layer))
                 throw new ArgumentException($"Required drawable layer is missing: {layer}.", nameof(documentLayerOrder));
             items.Add(new(prepared, placement, layer));
         }
-        return items.AsReadOnly();
+        return new(items.AsReadOnly(), Array.AsReadOnly(missing));
     }
 }

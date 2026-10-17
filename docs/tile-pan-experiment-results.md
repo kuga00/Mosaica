@@ -113,12 +113,20 @@ SkiaTileLayerRasterの倍率検査をtileZと同じcamera zoomへ広げた。DPI
 既存z2の9件と合わせ10/10成功。review #5666で限定承認可、P1/P2なし。
 reviewerは読み取り確認のみ。owner/presentation/selectionはまだz2限定。
 
+## 倍率14での保持・整数pan・復帰
+
+ownerの生成倍率をtileZへ合わせ、presentationで有限整数0..30と全item倍率一致を事前検査。
+z14隣接2tile・輪郭透明2fillで初期→64px pan→復帰の全画素一致、画像4→4→4/Sameを確認。
+後続item倍率不一致とcamera14.5は生成・描画前に拒否し、出力全画素不変を確認。
+既存10件と合わせ11/11成功、review #5670で限定承認可・P1/P2なし。reviewerは読み取り確認のみ。
+selectionはz2限定のまま。全倍率/連続zoom/DPI/通常接続/実機性能を認定しない。
+
 ## 未確認と次の工程
 
 共通Skia内部部品は追加したが通常MapControlには未接続。公開APIは変更していない。文字、自由zoom、DPI変更、
 任意style、実機性能、一般的な境界/輪郭処理は保証しない。
 
-通常接続候補は共通Hostingのgeometry分岐。次は保持・提示側の倍率14での再利用を限定確認する計画を作る。
+通常接続候補は共通Hostingのgeometry分岐。次はprepared leaseの同期借用で安全に画像生成する境界を調査する。
 製品接続はthread/lease/容量等の条件を整理した別計画・承認後。
 通常アプリへの一括組み込みや全プラットフォーム展開は行わない。
 アプリへタイル管理を押し出さず、まず固定条件で共通Skia側の保持単位・所有権を決める。

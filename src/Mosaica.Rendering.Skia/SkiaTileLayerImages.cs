@@ -6,7 +6,7 @@ using SkiaSharp;
 namespace Mosaica.Rendering.Skia;
 
 /// <summary>
-/// Short-lived, single-threaded image owner for the zoom 2 / DPI 1 extraction experiment.
+/// Short-lived, single-threaded image owner for the matching integer zoom / DPI 1 experiment.
 /// No eviction: not suitable for an unbounded production session.
 /// </summary>
 internal sealed class SkiaTileLayerImages : IDisposable
@@ -42,7 +42,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         var key = new Key(prepared, placement, documentLayerIndex);
         if (_images.TryGetValue(key, out var retained)) return retained;
         var image = SkiaTileLayerRaster.Create(_renderer, prepared, placement, documentLayerIndex,
-            2, 1, _colorType, _diagnostics);
+            placement.Tile.Z, 1, _colorType, _diagnostics);
         try
         {
             _images.Add(key, image);

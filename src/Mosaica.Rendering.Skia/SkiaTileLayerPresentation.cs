@@ -7,7 +7,7 @@ namespace Mosaica.Rendering.Skia;
 internal readonly record struct SkiaTileLayerPresentationItem(
     SkiaPreparedTile Prepared, TilePlacement Placement, int DocumentLayerIndex);
 
-/// <summary>Fixed zoom 2 / DPI 1 presentation experiment; no scene selection or resource ownership.</summary>
+/// <summary>Matching integer zoom / DPI 1 experiment; no scene selection or resource ownership.</summary>
 internal static class SkiaTileLayerPresentation
 {
     // Borrowed canvas must be identity-transformed, clipped to the viewport and have the owner's color type.
@@ -19,9 +19,13 @@ internal static class SkiaTileLayerPresentation
         ArgumentNullException.ThrowIfNull(viewport);
         ArgumentNullException.ThrowIfNull(owner);
         ArgumentNullException.ThrowIfNull(items);
-        if (viewport.Camera.Zoom != 2 || viewport.Camera.BearingDegrees != 0
+        var zoom = viewport.Camera.Zoom;
+        if (!double.IsFinite(zoom) || zoom < 0 || zoom > 30 || zoom != Math.Truncate(zoom)
+            || viewport.Camera.BearingDegrees != 0
             || viewport.Camera.PaddingLogical != Insets.Zero || viewport.Metrics.DeviceScale != 1)
-            throw new ArgumentException("Only zoom 2 / DPI 1 / north-up / zero padding is supported.", nameof(viewport));
+            throw new ArgumentException("Only integer zoom / DPI 1 / north-up / zero padding is supported.", nameof(viewport));
+        if (items.Any(item => item.Placement.Tile.Z != zoom))
+            throw new ArgumentException("Every tile must match the camera zoom.", nameof(items));
         var projector = new ScreenProjector(viewport);
         foreach (var item in items)
         {

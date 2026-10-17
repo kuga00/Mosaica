@@ -11,6 +11,85 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Fact]
+    public void Zoom14RetainedLayersMatchDirectPanAndRejectMixedZoomBeforeDrawing()
+    {
+        var a = new TileId(14, 8192, 8192);
+        var b = new TileId(14, 8193, 8192);
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[
+              {"id":"red","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+              {"id":"blue","type":"fill","source":"s","source-layer":"land",
+               "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        using var pa = renderer.PrepareTile("s", a, Geometry(256), style, default);
+        using var pb = renderer.PrepareTile("s", b, Geometry(128), style, default);
+        SkiaTileLayerPresentationItem[] items = [
+            new(pa, new(a, 0), 0), new(pb, new(b, 0), 0),
+            new(pa, new(a, 0), 1), new(pb, new(b, 0), 1),
+        ];
+        var info = new SKImageInfo(768, 256);
+        using var owner = new SkiaTileLayerImages(renderer, info.ColorType);
+        var retained = new Dictionary<(TileId, int), SKImage>();
+        var span = 2 * WebMercator.WorldExtentMeters / 16384;
+        ViewportSnapshot At(int left, double zoom = 14) => new(
+            new CameraState(new WorldXY((left + 384) / 512.0 * span, -256.0 / 512 * span), zoom, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(768, 256), 1));
+        foreach (var left in new[] { 128, 192, 128 })
+        {
+            var viewport = At(left);
+            using var result = SKSurface.Create(info);
+            result.Canvas.Clear(SKColors.White);
+            SkiaTileLayerPresentation.Draw(result.Canvas, viewport, owner, items);
+            Assert.Equal(4, owner.GeneratedImageCount);
+            foreach (var item in items)
+            {
+                var key = (item.Placement.Tile, item.DocumentLayerIndex);
+                var image = owner.GetOrCreate(item.Prepared, item.Placement, item.DocumentLayerIndex);
+                retained.TryAdd(key, image);
+                Assert.Same(retained[key], image);
+            }
+            Assert.Equal(4, owner.GeneratedImageCount);
+            using var direct = SKSurface.Create(info);
+            direct.Canvas.Clear(SKColors.White);
+            using (var surface = SkiaRenderSurface.Borrow(direct.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
+            using (var frame = renderer.BeginFrame(surface, viewport))
+                foreach (var layer in new[] { 0, 1 })
+                {
+                    renderer.DrawTileLayerSlice(frame, pa, new TilePlacement(a, 0), layer);
+                    renderer.DrawTileLayerSlice(frame, pb, new TilePlacement(b, 0), layer);
+                }
+            using var actualImage = result.Snapshot();
+            using var referenceImage = direct.Snapshot();
+            using var actual = SKBitmap.FromImage(actualImage);
+            using var reference = SKBitmap.FromImage(referenceImage);
+            foreach (var x in new[] { 256 + 8 - left, 512 + 128 + 8 - left })
+            {
+                Assert.Equal(new SKColor(127, 63, 191, 255), actual.GetPixel(x, 40));
+                Assert.Equal(SKColors.White, actual.GetPixel(x - 9, 40));
+            }
+            var differences = 0;
+            for (var y = 0; y < 256; y++)
+            for (var x = 0; x < 768; x++)
+                if (actual.GetPixel(x, y) != reference.GetPixel(x, y)) differences++;
+            output.WriteLine($"z14 retained left={left}: differentPixels={differences}, generated={owner.GeneratedImageCount}");
+            Assert.Equal(0, differences);
+        }
+        using var rejected = SKSurface.Create(info);
+        rejected.Canvas.Clear(SKColors.Lime);
+        using var freshOwner = new SkiaTileLayerImages(renderer, info.ColorType);
+        SkiaTileLayerPresentationItem[] mixed = [items[0], new(pa, new(new TileId(2, 1, 1), 0), 0)];
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, At(128), freshOwner, mixed));
+        Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, At(128, 14.5), freshOwner, items));
+        Assert.Equal(0, freshOwner.GeneratedImageCount);
+        using var rejectedImage = rejected.Snapshot();
+        using var rejectedPixels = SKBitmap.FromImage(rejectedImage);
+        Assert.All(rejectedPixels.Pixels, pixel => Assert.Equal(SKColors.Lime, pixel));
+    }
+
+    [Fact]
     public void TileLayerRasterAtZoom14MatchesIndependentDirectRendering()
     {
         var tile = new TileId(14, 8192, 8192);

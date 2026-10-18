@@ -1,0 +1,296 @@
+using System.Collections.Concurrent;
+using System.Text;
+using Mosaica.Core;
+using Mosaica.Core.Mvt;
+using Mosaica.Core.Sources;
+using Mosaica.Hosting.Skia;
+using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
+using Mosaica.Style;
+using SkiaSharp;
+
+namespace Mosaica.Hosting.Skia.Tests;
+
+[Collection("MultiSourceMapSessionSerial")]
+public sealed class SessionOverlapPanTests
+{
+    private static readonly TileId A = new(14, 8192, 8192), B = new(14, 8193, 8192), C = new(14, 8194, 8192);
+
+    [Fact]
+    public async Task OverlapPanAddsOnlyCAndItsMonitorDeliversAfterThePanEvent()
+    {
+        await using var fixture = await Fixture.Create();
+        var session = fixture.Session;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var releasePan = new ManualResetEventSlim();
+        MultiSourceMapFrame? initial = null, next = null;
+        try
+        {
+            initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+            var branch = Assert.Single(session.BranchesForTesting);
+            var old = branch.CurrentSubmission;
+            var runtime = session.RuntimeForTesting;
+            var preparer = session.PreparerForTesting;
+            var pass = session.LabelPassForTesting;
+            var generation = session.Generation;
+            var revision = session.SubmissionRevision;
+            object bRaw;
+            using (var pin = initial.Items.First(item => item.Placement.Tile == B).Lease.AcquireDrawPin()) bRaw = pin.Raw;
+            var first = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var second = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var eventCount = 0;
+            session.FrameInvalidated += (_, args) =>
+            {
+                if (args.Generation != generation + 1) return;
+                if (Interlocked.Increment(ref eventCount) == 1)
+                {
+                    first.TrySetResult(args.Sequence);
+                    if (!releasePan.Wait(TimeSpan.FromSeconds(10)))
+                        second.TrySetException(new TimeoutException("pan delivery barrier"));
+                }
+                else second.TrySetResult(args.Sequence);
+            };
+            session.SetViewport(At(640));
+            Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+            Assert.Same(runtime, session.RuntimeForTesting);
+            Assert.Same(preparer, session.PreparerForTesting);
+            Assert.Same(pass, session.LabelPassForTesting);
+            Assert.NotSame(old.Handle, branch.Handle);
+            Assert.Equal(generation + 1, session.Generation);
+            Assert.Equal(revision + 1, session.SubmissionRevision);
+            Assert.Equal(new[] { new TilePlacement(B, 0), new TilePlacement(C, 0) }, branch.Targets);
+            var acquired = branch.Handle!.TryAcquire(B);
+            try
+            {
+                Assert.Equal(TileLoadOutcomeKind.Ready, acquired.Outcome.Kind);
+                Assert.NotNull(acquired.Lease);
+                using var pin = acquired.Lease.AcquireDrawPin();
+                Assert.Same(bRaw, pin.Raw);
+            }
+            finally { acquired.Lease?.Dispose(); }
+            await fixture.CRequested.Task.WaitAsync(timeout.Token);
+            var panSequence = await first.Task.WaitAsync(timeout.Token);
+            fixture.ReleaseC.TrySetResult();
+            await fixture.Ready();
+            releasePan.Set();
+            Assert.True(await second.Task.WaitAsync(timeout.Token) > panSequence);
+            await session.BranchMonitoringCompletionForTesting.WaitAsync(timeout.Token);
+            next = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+            Assert.True(next.IsComplete);
+            Assert.Equal(At(640), next.Viewport);
+            Assert.Equal(new[] { (B, 0), (C, 0), (B, 1), (C, 1) },
+                next.Items.Select(item => (item.Placement.Tile, item.DocumentLayerIndex)));
+            var work = branch.Coordinator.CaptureWorkDiagnostics(branch.Handle!);
+            Assert.NotNull(work);
+            Assert.Equal(3, work.FetchStartCount);
+            Assert.Equal(3, work.DecodeStartCount);
+            Assert.Equal(3, work.PrepareStartCount);
+            Assert.Equal(3, fixture.Decodes);
+            Assert.Equal(3, fixture.Fetches.Count);
+            Assert.All(new[] { A, B, C }, tile => Assert.Equal(1, fixture.Fetches[tile]));
+
+            // All awaits finished. Short-lived image owner stays on this thread.
+            var renderer = new SkiaTileRenderer();
+            var info = new SKImageInfo(768, 256, SKColorType.Bgra8888, SKAlphaType.Premul);
+            using var owner = new SkiaTileLayerImages(renderer, info.ColorType);
+            SKImage? previousB = null;
+            foreach (var (frame, tiles, expectedCount) in new[] { (initial, new[] { A, B }, 4), (next, new[] { B, C }, 6) })
+            {
+                using var actual = SKSurface.Create(info);
+                actual.Canvas.Clear(SKColors.White);
+                using (var surface = SkiaRenderSurface.Borrow(actual.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
+                    frame.RenderWithRetainedTilesForTesting(surface, owner);
+                Assert.Equal(expectedCount, owner.GeneratedImageCount);
+                var bItem = frame.Items.First(item => item.Placement.Tile == B && item.DocumentLayerIndex == 0);
+                var bImage = owner.GetOrCreate(bItem.Lease, bItem.Placement, 0);
+                if (previousB is not null) Assert.Same(previousB, bImage);
+                previousB = bImage;
+                using var pa = renderer.PrepareTile("s", tiles[0], Geometry(), fixture.Context.Style, default);
+                using var pb = renderer.PrepareTile("s", tiles[1], Geometry(), fixture.Context.Style, default);
+                using var direct = SKSurface.Create(info);
+                direct.Canvas.Clear(SKColors.White);
+                using (var surface = SkiaRenderSurface.Borrow(direct.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
+                using (var render = renderer.BeginFrame(surface, frame.Viewport))
+                    foreach (var layer in new[] { 0, 1 })
+                    {
+                        renderer.DrawTileLayerSlice(render, pa, new(tiles[0], 0), layer);
+                        renderer.DrawTileLayerSlice(render, pb, new(tiles[1], 0), layer);
+                    }
+                using var actualImage = actual.Snapshot();
+                using var expectedImage = direct.Snapshot();
+                using var actualPixels = SKBitmap.FromImage(actualImage);
+                using var expectedPixels = SKBitmap.FromImage(expectedImage);
+                Assert.Equal(expectedPixels.Pixels, actualPixels.Pixels);
+                Assert.Equal(new SKColor(127, 63, 191, 255), actualPixels.GetPixel(136, 40));
+                Assert.Equal(SKColors.White, actualPixels.GetPixel(136, 0));
+            }
+            Assert.All(initial.Items, item => Assert.False(item.Lease.IsDisposed));
+        }
+        finally
+        {
+            releasePan.Set();
+            fixture.ReleaseC.TrySetResult();
+            next?.Dispose();
+            initial?.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OverlapFailureBeforeSubmitPreservesOldRequestAndRetries(bool afterCacheAdmission)
+    {
+        await using var fixture = await Fixture.Create();
+        var session = fixture.Session;
+        var branch = Assert.Single(session.BranchesForTesting);
+        var old = branch.CurrentSubmission;
+        var generation = session.Generation;
+        var revision = session.SubmissionRevision;
+        var failure = new InvalidOperationException("overlap preflight");
+        if (afterCacheAdmission) session.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = _ => throw failure;
+        else session.SubmissionFailureForTesting = () => failure;
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => session.SetViewport(At(640))));
+        Assert.Same(old, branch.CurrentSubmission);
+        Assert.Equal(At(128), session.ViewportForTesting);
+        Assert.Equal(generation, session.Generation);
+        Assert.Equal(revision, session.SubmissionRevision);
+        session.SubmissionFailureForTesting = null;
+        session.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = null;
+        fixture.ReleaseC.TrySetResult();
+        session.SetViewport(At(640));
+        Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+        Assert.NotSame(old, branch.CurrentSubmission);
+        await fixture.Ready();
+    }
+
+    [Fact]
+    public async Task OverlapPanRejectsBarrierStoppedOldCapture()
+    {
+        await using var fixture = await Fixture.Create();
+        var session = fixture.Session;
+        using var captured = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var calls = 0;
+        session.AfterBranchCaptureForTesting = () =>
+        {
+            if (Interlocked.Increment(ref calls) != 1) return;
+            captured.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("old capture");
+        };
+        var old = Task.Run(session.TryAcquireFrame);
+        try
+        {
+            Assert.True(captured.Wait(TimeSpan.FromSeconds(10)));
+            session.SetViewport(At(640));
+        }
+        finally { release.Set(); fixture.ReleaseC.TrySetResult(); }
+        using var rejected = await old.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(rejected);
+        await fixture.Ready();
+        using var current = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        Assert.Equal(At(640), current.Viewport);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingOrMultipleBranchesStillRecreate(bool multiple)
+    {
+        await using var fixture = await Fixture.Create(multiple: multiple, waitReady: multiple);
+        var oldRuntime = fixture.Session.RuntimeForTesting;
+        fixture.Session.SetViewport(At(640));
+        Assert.NotSame(oldRuntime, fixture.Session.RuntimeForTesting);
+        fixture.ReleaseC.TrySetResult();
+        fixture.ReleaseInitial.TrySetResult();
+        await fixture.Ready();
+    }
+
+    private static ViewportSnapshot At(int left)
+    {
+        var span = 2 * WebMercator.WorldExtentMeters / 16384;
+        return new(new CameraState(new WorldXY((left + 384.0) / 512 * span, -256.0 / 512 * span), 14, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(768, 256), 1));
+    }
+
+    private static DecodedVectorTile Geometry() => MvtDecoder.Decode(Convert.FromHexString(
+        "1A1E0A046C616E6412111803220D098004C0021A400000407F000F2880047802"));
+
+    private sealed class Fixture : IMvtTileSource, IStyleAssetResolver, IAsyncDisposable
+    {
+        public MultiSourceMapSession Session { get; private set; } = null!;
+        public StyleDocumentContext Context { get; private set; } = null!;
+        public TaskCompletionSource CRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseC { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseInitial { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ConcurrentDictionary<TileId, int> Fetches { get; } = new();
+        private int _decodes;
+        public int Decodes => Volatile.Read(ref _decodes);
+        public MvtTileSourceDescriptor Descriptor { get; } = new("s", new TilePyramidSpec(14, 14, false));
+
+        public static async Task<Fixture> Create(bool multiple = false, bool waitReady = true)
+        {
+            const string json = """
+                {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+                 {"id":"red","type":"fill","source":"s","source-layer":"land",
+                  "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+                 {"id":"blue","type":"fill","source":"s","source-layer":"land",
+                  "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+                """;
+            // Each binding must name a distinct declared source; duplicating "s" is not valid input.
+            var document = multiple
+                ? json.Replace("\"sources\":{", "\"sources\":{\"t\":{\"type\":\"vector\",\"tiles\":[\"unused\"]},", StringComparison.Ordinal)
+                    .Replace("\"layers\":[", "\"layers\":[{\"id\":\"tfill\",\"type\":\"fill\",\"source\":\"t\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#00ff00\"}},", StringComparison.Ordinal)
+                : json;
+            var fixture = new Fixture { Context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(document), new StyleBaseLocation("base")) };
+            fixture.Session = new MultiSourceMapSession(At(128), coordinatorOptions: new TileLoadCoordinatorOptions(1, 1, 4)
+            {
+                Decoder = _ => { Interlocked.Increment(ref fixture._decodes); return Geometry(); }
+            });
+            try
+            {
+                var bindings = new List<MultiSourceBranchBinding>
+                    { new(new CompositeSourceIdentity(Guid.NewGuid(), "s"), fixture) };
+                if (multiple) bindings.Add(new(new CompositeSourceIdentity(Guid.NewGuid(), "t"),
+                    new CapturedDescriptorTileSource(fixture, new MvtTileSourceDescriptor("t", fixture.Descriptor.Pyramid))));
+                fixture.Session.SetContent(fixture.Context.Style, new StyleRuntimeBinding(fixture.Context, fixture), bindings);
+                fixture.Session.Start();
+                if (waitReady)
+                {
+                    fixture.ReleaseInitial.TrySetResult();
+                    await fixture.Ready();
+                    await fixture.Session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                return fixture;
+            }
+            catch { await fixture.DisposeAsync(); throw; }
+        }
+
+        public async Task Ready()
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            foreach (var branch in Session.BranchesForTesting)
+            {
+                var submission = branch.CurrentSubmission;
+                foreach (var tile in submission.Targets.Select(item => item.Tile).Distinct())
+                    Assert.Equal(TileLoadOutcomeKind.Ready,
+                        (await submission.Handle!.WaitForOutcomeAsync(tile, timeout.Token)).Kind);
+            }
+        }
+        public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        {
+            Fetches.AddOrUpdate(tile, 1, static (_, count) => count + 1);
+            if (tile == C) { CRequested.TrySetResult(); await ReleaseC.Task.WaitAsync(cancellationToken); }
+            else await ReleaseInitial.Task.WaitAsync(cancellationToken);
+            return MvtFetchResult.FromData(tile, [1]);
+        }
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
+            => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken)
+            => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+        public async ValueTask DisposeAsync()
+        {
+            ReleaseC.TrySetResult(); ReleaseInitial.TrySetResult();
+            await Session.DisposeAsync();
+        }
+    }
+}

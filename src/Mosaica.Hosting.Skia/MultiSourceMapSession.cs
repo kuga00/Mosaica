@@ -450,7 +450,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 ThrowIfDisposedLocked();
                 if (_viewport == viewport) return;
                 var nextGeneration = checked(_generation + 1);
-                if (CanRetainReadyCoverageLocked(viewport))
+                if (CanRetainReadyCoverageLocked(viewport, out var resubmitBranch))
                 {
                     // Preflight all fallible arithmetic/injection before changing the current request.
                     var nextRevision = checked(_submissionRevision + 1);
@@ -458,6 +458,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     if (SubmissionFailureForTesting?.Invoke() is { } injectedFailure) throw injectedFailure;
                     geometryCacheCleanup = AdvanceGeometryRasterCacheForTransitionLocked(nextGeneration);
                     _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration);
+                    resubmitBranch?.Submit(viewport, _style!);
                     ResetLinePhaseStateLocked();
                     _viewport = viewport;
                     _generation = nextGeneration;
@@ -465,6 +466,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     _invalidationSequence = nextSequence;
                     _lastIssuedSequence = -1;
                     _currentR0Correlation = correlation;
+                    if (resubmitBranch is not null)
+                        _branchMonitorTasks = [MonitorBranchAsync(resubmitBranch,
+                            resubmitBranch.CurrentSubmission, _generation)];
                     QueueInvalidation(_generation);
                     if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var retainedCapture))
                         submittedEvent = retainedCapture;
@@ -530,8 +534,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
 
     internal void Start() => StartWithCorrelation(default);
 
-    private bool CanRetainReadyCoverageLocked(ViewportSnapshot viewport)
+    private bool CanRetainReadyCoverageLocked(ViewportSnapshot viewport, out SourceTileBranch? resubmitBranch)
     {
+        resubmitBranch = null;
         if (!_running || !_hasCurrentSubmission || _runtime is null || _runtimeBinding is null
             || _preparer is null || _labelPass is null || _style is null || _branches.Length == 0
             || _style.Layers.Any(layer => layer.Type == StyleLayerType.Symbol)
@@ -547,10 +552,19 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         if (!activeBindings.SequenceEqual(_branches.Select(branch => branch.Binding))) return false;
         foreach (var branch in _branches)
         {
+            var submission = branch.CurrentSubmission;
             var coverage = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld, viewport.Camera.Zoom,
-                viewport.Metrics, branch.Binding.Descriptor.Pyramid);
-            if (!coverage.SequenceEqual(branch.Targets) || branch.Handle is not { } handle) return false;
-            foreach (var placement in branch.Targets)
+                viewport.Metrics, branch.Binding.Descriptor.Pyramid).ToArray();
+            if (submission.Handle is not { } handle) return false;
+            if (!coverage.SequenceEqual(submission.Targets))
+            {
+                if (_bindings.Length != 1 || _branches.Length != 1 || coverage.Length == 0
+                    || _branchMonitorTasks.Length != 1 || !_branchMonitorTasks[0].IsCompletedSuccessfully
+                    || !coverage.Select(item => item.Tile).Intersect(submission.Targets.Select(item => item.Tile)).Any())
+                    return false;
+                resubmitBranch = branch;
+            }
+            foreach (var placement in submission.Targets)
             {
                 var acquired = handle.TryAcquire(placement.Tile);
                 try

@@ -90,7 +90,8 @@ public sealed class SameCoverageSessionTests
         var session = fixture.Session;
         var runtime = session.RuntimeForTesting;
         var branch = Assert.Single(session.BranchesForTesting);
-        var next = boundary == "coverage" ? At(640) : At(192);
+        // Overlapping ready coverage now has a dedicated reuse path; disjoint coverage stays outside it.
+        var next = boundary == "coverage" ? At(1280) : At(192);
         if (boundary == "zoom")
             next = new(new CameraState(next.Camera.CenterWorld, 13, 0, Insets.Zero), next.Metrics);
         session.SetViewport(next);
@@ -177,7 +178,7 @@ public sealed class SameCoverageSessionTests
                 releasePan.Set();
                 fixture.Session.FrameInvalidated -= handler;
             }
-            fixture.Session.SetViewport(At(640));
+            fixture.Session.SetViewport(At(1280)); // Disjoint coverage still replaces the runtime.
             Assert.Equal(2, callbacks.Count);
             Assert.False(first());
             Assert.True(callbacks[1]());

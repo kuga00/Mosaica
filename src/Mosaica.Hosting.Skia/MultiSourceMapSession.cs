@@ -28,6 +28,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private Task? _lastRetirementTrackingCompletionForTesting;
     private SourceTileBranch[] _branches = [];
     private Task[] _branchMonitorTasks = [];
+    private readonly HashSet<Task> _liveBranchMonitors = [];
+    private Exception? _firstBranchMonitorFault;
+    internal Action<long>? BeforeBranchMonitorAdmissionForTesting { get; set; }
     private StyleRuntimeBinding? _runtimeBinding;
     private SymbolPreparationRuntime? _runtime;
     private SkiaSymbolTilePreparer? _preparer;
@@ -119,6 +122,11 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     internal StyleRuntimeBinding? RuntimeBindingForTesting { get { lock (_gate) return _runtimeBinding; } }
     internal IReadOnlyList<SourceTileBranch> BranchesForTesting { get { lock (_gate) return _branches.ToArray(); } }
     internal Task BranchMonitoringCompletionForTesting { get { lock (_gate) return Task.WhenAll(_branchMonitorTasks); } }
+    internal int LiveBranchMonitorCountForTesting
+    {
+        get { lock (_gate) return _liveBranchMonitors.Count; }
+    }
+    internal Action<long>? AfterBranchMonitorTrackingForTesting { get; set; }
     internal Action? AfterBranchCaptureForTesting
     {
         get { lock (_gate) return _afterBranchCaptureForTesting; }
@@ -467,7 +475,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     _lastIssuedSequence = -1;
                     _currentR0Correlation = correlation;
                     if (resubmitBranch is not null)
-                        _branchMonitorTasks = [MonitorBranchAsync(resubmitBranch,
+                        _branchMonitorTasks = [StartBranchMonitorLocked(resubmitBranch,
                             resubmitBranch.CurrentSubmission, _generation)];
                     QueueInvalidation(_generation);
                     if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var retainedCapture))
@@ -1311,7 +1319,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         _invalidationSequence = checked(_invalidationSequence + 1);
         _lastIssuedSequence = -1;
         _branchMonitorTasks = _branches.Select(branch =>
-            MonitorBranchAsync(branch, branch.CurrentSubmission, _generation)).ToArray();
+            StartBranchMonitorLocked(branch, branch.CurrentSubmission, _generation)).ToArray();
         QueueInvalidation(_generation);
     }
 
@@ -1322,6 +1330,26 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SourceTileBranch[] Branches,
         R0SubmissionCorrelation Correlation);
 
+    private Task StartBranchMonitorLocked(SourceTileBranch branch,
+        SourceTileBranch.SubmissionSnapshot submission, long generation)
+    {
+        ThrowIfDisposedLocked();
+        var task = MonitorBranchAsync(branch, submission, generation);
+        _liveBranchMonitors.Add(task);
+        _ = task.ContinueWith(completed =>
+        {
+            lock (_gate) ObserveBranchMonitorCompletionLocked(completed);
+            AfterBranchMonitorTrackingForTesting?.Invoke(generation);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return task;
+    }
+
+    private void ObserveBranchMonitorCompletionLocked(Task task)
+    {
+        if (task.IsFaulted) _firstBranchMonitorFault ??= task.Exception!.InnerException ?? task.Exception;
+        _liveBranchMonitors.Remove(task);
+    }
+
     private async Task MonitorBranchAsync(SourceTileBranch branch,
         SourceTileBranch.SubmissionSnapshot submission, long generation)
     {
@@ -1329,6 +1357,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         {
             while (await branch.WaitForProgressAsync(submission, _lifetime.Token).ConfigureAwait(false))
             {
+                BeforeBranchMonitorAdmissionForTesting?.Invoke(generation);
                 lock (_gate)
                 {
                     if (_disposed || !_running || generation != _generation || !_branches.Contains(branch)) return;
@@ -1454,6 +1483,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SymbolPreparationRuntime? runtime;
         Task[] prior;
         Task[] linePhaseDrains;
+        Task[] monitors;
         lock (_gate)
         {
             if (_disposed) return new ValueTask(_disposeCompletion.Task);
@@ -1466,6 +1496,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             branches = _branches;
             runtime = _runtime;
             prior = _retirements.ToArray();
+            monitors = _liveBranchMonitors.ToArray();
             _branches = [];
             _branchMonitorTasks = [];
             _runtime = null;
@@ -1475,7 +1506,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             _currentR0Correlation = default;
         }
         _lifetime.Cancel();
-        _ = DisposeCoreAsync(branches, runtime, prior, linePhaseDrains);
+        _ = DisposeCoreAsync(branches, runtime, prior, linePhaseDrains, monitors);
         return new ValueTask(_disposeCompletion.Task);
     }
 
@@ -1483,15 +1514,26 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SourceTileBranch[] branches,
         SymbolPreparationRuntime? runtime,
         Task[] prior,
-        Task[] linePhaseDrains)
+        Task[] linePhaseDrains,
+        Task[] monitors)
     {
         Exception? firstFault = null;
+        Exception? monitorFault = null;
         try
         {
             foreach (var branch in branches)
             {
                 try { await branch.DisposeAsync().ConfigureAwait(false); }
                 catch (Exception exception) { firstFault ??= exception; }
+            }
+            // Cancellation/branch shutdown releases waiters. Do not retire the current runtime
+            // or dispose the lifetime source until even replaced monitors have exited.
+            try { await Task.WhenAll(monitors).ConfigureAwait(false); }
+            catch (Exception exception) { monitorFault = exception; }
+            lock (_gate)
+            {
+                foreach (var task in monitors) ObserveBranchMonitorCompletionLocked(task);
+                monitorFault = _firstBranchMonitorFault ?? monitorFault;
             }
             if (runtime is not null)
             {
@@ -1523,6 +1565,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             catch (Exception exception) { firstFault ??= exception; }
             try { _lifetime.Dispose(); }
             catch (Exception exception) { firstFault ??= exception; }
+            firstFault ??= monitorFault;
             if (firstFault is null) _disposeCompletion.TrySetResult();
             else _disposeCompletion.TrySetException(firstFault);
         }

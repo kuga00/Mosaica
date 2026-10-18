@@ -12,6 +12,130 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class BranchSubmissionSnapshotTests
 {
     [Fact]
+    public async Task PendingOverlapKeepsOneFetchWhileOldHandleIsSuperseded()
+    {
+        const string json = """
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+             {"id":"red","type":"fill","source":"s","source-layer":"land",
+              "paint":{"fill-color":"#ff0000","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}},
+             {"id":"blue","type":"fill","source":"s","source-layer":"land",
+              "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var a = new TileId(14, 8192, 8192);
+        var b = new TileId(14, 8193, 8192);
+        var c = new TileId(14, 8194, 8192);
+        var d = new TileId(14, 8195, 8192);
+        var span = 2 * WebMercator.WorldExtentMeters / 16384;
+        ViewportSnapshot At(int left) => new(
+            new CameraState(new WorldXY((left + 384.0) / 512 * span, -256.0 / 512 * span), 14, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(768, 256), 1));
+        var source = new Source(c);
+        var decodes = 0;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var runtime = new SymbolPreparationRuntime(context, new NoAssets(),
+            GlyphBitmapLayout.Create(0, 0), static () => { });
+        var preparer = new SkiaSymbolTilePreparer(new SkiaTileRenderer(), runtime);
+        await using var branch = new SourceTileBranch(new MultiSourceBranchSnapshot(
+            new CompositeSourceIdentity(Guid.NewGuid(), "s"), source, source, source.Descriptor),
+            preparer, new TileLoadCoordinatorOptions(1, 1, 4)
+            {
+                Decoder = _ =>
+                {
+                    Interlocked.Increment(ref decodes);
+                    return MvtDecoder.Decode(Convert.FromHexString(
+                        "1A1E0A046C616E6412111803220D098004C0021A400000407F000F2880047802"));
+                }
+            });
+        try
+        {
+            branch.Submit(At(128), context.Style);
+            var initial = branch.CurrentSubmission;
+            Assert.Equal(new[] { new TilePlacement(a, 0), new TilePlacement(b, 0) }, initial.Targets);
+            foreach (var tile in new[] { a, b })
+                Assert.Equal(TileLoadOutcomeKind.Ready,
+                    (await initial.Handle!.WaitForOutcomeAsync(tile, timeout.Token)).Kind);
+            var first = branch.Capture(initial);
+            try
+            {
+                Assert.True(first.IsComplete);
+                Assert.Equal(2, first.Items.Count);
+                Assert.Equal(2, first.Leases.Count);
+            }
+            finally { foreach (var lease in first.Leases) lease.Dispose(); }
+            Assert.All(first.Leases, lease => Assert.True(lease.IsDisposed));
+
+            branch.Submit(At(640), context.Style);
+            var middle = branch.CurrentSubmission;
+            Assert.NotSame(initial.Handle, middle.Handle);
+            Assert.Equal(new[] { new TilePlacement(b, 0), new TilePlacement(c, 0) }, middle.Targets);
+            var readyB = middle.Handle!.TryAcquire(b);
+            try
+            {
+                Assert.Equal(TileLoadOutcomeKind.Ready, readyB.Outcome.Kind);
+                Assert.NotNull(readyB.Lease);
+            }
+            finally { readyB.Lease?.Dispose(); }
+            // The token is published by the same TCS as entry into the blocked C fetch.
+            var cToken = await source.Requested.Task.WaitAsync(timeout.Token);
+            Assert.False(cToken.IsCancellationRequested);
+            var oldWait = middle.Handle.WaitForOutcomeAsync(c, timeout.Token).AsTask();
+            Assert.False(oldWait.IsCompleted);
+            branch.Submit(At(1152), context.Style);
+            var current = branch.CurrentSubmission;
+            Assert.NotSame(middle.Handle, current.Handle);
+            Assert.Equal(new[] { new TilePlacement(c, 0), new TilePlacement(d, 0) }, current.Targets);
+            Assert.Equal(TileLoadOutcomeKind.Superseded, (await oldWait.WaitAsync(timeout.Token)).Kind);
+            Assert.False(cToken.IsCancellationRequested);
+            Assert.Equal(1, source.Fetches[c]);
+            var pendingC = current.Handle!.TryAcquire(c);
+            try
+            {
+                Assert.False(pendingC.Outcome.IsTerminal);
+                Assert.Null(pendingC.Lease);
+            }
+            finally { pendingC.Lease?.Dispose(); }
+            var stale = branch.Capture(middle);
+            try
+            {
+                Assert.Equal(new[] { new TilePlacement(b, 0), new TilePlacement(c, 0) },
+                    stale.Outcomes.Select(item => item.Placement));
+                Assert.All(stale.Outcomes, item => Assert.Equal(TileLoadOutcomeKind.Superseded, item.Outcome));
+                Assert.Empty(stale.Items);
+                Assert.Empty(stale.Leases);
+            }
+            finally { foreach (var lease in stale.Leases) lease.Dispose(); }
+
+            source.Release.TrySetResult();
+            foreach (var tile in new[] { c, d })
+                Assert.Equal(TileLoadOutcomeKind.Ready,
+                    (await current.Handle.WaitForOutcomeAsync(tile, timeout.Token)).Kind);
+            var final = branch.Capture(current);
+            try
+            {
+                Assert.True(final.IsComplete);
+                Assert.True(final.HasDrawable);
+                Assert.Equal(2, final.Items.Count);
+                Assert.Equal(2, final.Leases.Count);
+                var expected = new[] { new TilePlacement(c, 0), new TilePlacement(d, 0) };
+                Assert.Equal(expected, final.Items.Select(item => item.Placement));
+                Assert.Equal(expected, final.Outcomes.Select(item => item.Placement));
+                Assert.All(final.Outcomes, item => Assert.Equal(TileLoadOutcomeKind.Ready, item.Outcome));
+                var work = branch.Coordinator.CaptureWorkDiagnostics(current.Handle);
+                Assert.NotNull(work);
+                Assert.Equal(4, work.FetchStartCount);
+                Assert.Equal(4, work.DecodeStartCount);
+                Assert.Equal(4, work.PrepareStartCount);
+                Assert.Equal(4, Volatile.Read(ref decodes));
+                Assert.Equal(4, source.Fetches.Count);
+                Assert.All(new[] { a, b, c, d }, tile => Assert.Equal(1, source.Fetches[tile]));
+            }
+            finally { foreach (var lease in final.Leases) lease.Dispose(); }
+        }
+        finally { source.Release.TrySetResult(); }
+    }
+
+    [Fact]
     public async Task CaptureAndProgressStayWithTheirSubmissionAcrossCoverageChange()
     {
         const string json = """
@@ -135,14 +259,16 @@ public sealed class BranchSubmissionSnapshotTests
 
     private sealed class Source(TileId blockedTile) : IMvtTileSource
     {
-        public TaskCompletionSource Requested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<CancellationToken> Requested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public System.Collections.Concurrent.ConcurrentDictionary<TileId, int> Fetches { get; } = new();
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public MvtTileSourceDescriptor Descriptor { get; } = new("s", new TilePyramidSpec(14, 14, false));
         public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
         {
+            Fetches.AddOrUpdate(tile, 1, static (_, count) => count + 1);
             if (tile == blockedTile)
             {
-                Requested.TrySetResult();
+                Requested.TrySetResult(cancellationToken);
                 await Release.Task.WaitAsync(cancellationToken);
             }
             return MvtFetchResult.FromData(tile, [1]);

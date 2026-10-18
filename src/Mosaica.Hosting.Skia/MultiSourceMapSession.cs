@@ -567,7 +567,6 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             if (!coverage.SequenceEqual(submission.Targets))
             {
                 if (_bindings.Length != 1 || _branches.Length != 1 || coverage.Length == 0
-                    || _branchMonitorTasks.Length != 1 || !_branchMonitorTasks[0].IsCompletedSuccessfully
                     || !coverage.Select(item => item.Tile).Intersect(submission.Targets.Select(item => item.Tile)).Any())
                     return false;
                 resubmitBranch = branch;
@@ -577,7 +576,11 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 var acquired = handle.TryAcquire(placement.Tile);
                 try
                 {
-                    if (!acquired.IsReady || acquired.Lease is null) return false;
+                    if (resubmitBranch is null)
+                    {
+                        if (!acquired.IsReady || acquired.Lease is null) return false;
+                    }
+                    else if (acquired.Outcome.IsTerminal && (!acquired.IsReady || acquired.Lease is null)) return false;
                 }
                 finally { acquired.Lease?.Dispose(); }
             }

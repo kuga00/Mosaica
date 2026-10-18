@@ -16,6 +16,85 @@ public sealed class SessionOverlapPanTests
 {
     private static readonly TileId A = new(14, 8192, 8192), B = new(14, 8193, 8192), C = new(14, 8194, 8192);
 
+    [Fact]
+    public async Task WorkingSetRetiresOnlyUnusedImagesWithinFourImageBudget()
+    {
+        await using var fixture = await Fixture.Create();
+        using var initial = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+        fixture.ReleaseC.TrySetResult();
+        fixture.Session.SetViewport(At(640));
+        await fixture.Ready();
+        using var final = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+        Assert.True(initial.IsComplete);
+        Assert.True(final.IsComplete);
+        VerifyWorkingSet(initial, final, fixture.Context);
+    }
+
+    private static void VerifyWorkingSet(MultiSourceMapFrame initial, MultiSourceMapFrame final,
+        StyleDocumentContext context)
+    {
+        const long bytes = 512L * 512 * 4;
+        var renderer = new SkiaTileRenderer();
+        var info = new SKImageInfo(768, 256, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using var owner = new SkiaTileLayerImages(renderer, info.ColorType, maxRetainedPixelBytes: 4 * bytes);
+        SKImage[]? oldA = null, sharedB = null, oldC = null;
+        foreach (var (frame, tiles, left, expectedGenerated) in new[]
+            { (initial, new[] { A, B }, 128, 4), (final, new[] { B, C }, 640, 6), (initial, new[] { A, B }, 128, 8) })
+        {
+            var items = frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
+                item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
+            owner.RetainOnly(items);
+            Assert.Equal(expectedGenerated == 4 ? 0 : 2 * bytes, owner.RetainedPixelBytes);
+            if (expectedGenerated == 6) Assert.All(oldA!, image => Assert.Equal(IntPtr.Zero, image.Handle));
+            if (expectedGenerated == 8) Assert.All(oldC!, image => Assert.Equal(IntPtr.Zero, image.Handle));
+            using var actual = SKSurface.Create(info);
+            actual.Canvas.Clear(SKColors.White);
+            using (var surface = SkiaRenderSurface.Borrow(actual.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
+                frame.RenderWithRetainedTilesForTesting(surface, owner);
+            Assert.Equal(expectedGenerated, owner.GeneratedImageCount);
+            Assert.Equal(4 * bytes, owner.RetainedPixelBytes);
+            SKImage[] Images(TileId tile) => new[] { 0, 1 }.Select(layer =>
+            {
+                var item = frame.Items.Single(item => item.Placement.Tile == tile && item.DocumentLayerIndex == layer);
+                return owner.GetOrCreate(item.Lease, item.Placement, layer);
+            }).ToArray();
+            var bImages = Images(B);
+            if (sharedB is null) sharedB = bImages;
+            else for (var layer = 0; layer < 2; layer++)
+            {
+                Assert.Same(sharedB[layer], bImages[layer]);
+                Assert.NotEqual(IntPtr.Zero, bImages[layer].Handle);
+            }
+            if (expectedGenerated == 4) oldA = Images(A);
+            if (expectedGenerated == 6) oldC = Images(C);
+            using var p0 = renderer.PrepareTile("s", tiles[0], Geometry(), context.Style, default);
+            using var p1 = renderer.PrepareTile("s", tiles[1], Geometry(), context.Style, default);
+            using var direct = SKSurface.Create(info);
+            direct.Canvas.Clear(SKColors.White);
+            using (var surface = SkiaRenderSurface.Borrow(direct.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
+            using (var render = renderer.BeginFrame(surface, At(left)))
+                foreach (var layer in new[] { 0, 1 })
+                {
+                    renderer.DrawTileLayerSlice(render, p0, new(tiles[0], 0), layer);
+                    renderer.DrawTileLayerSlice(render, p1, new(tiles[1], 0), layer);
+                }
+            using var ai = actual.Snapshot(); using var di = direct.Snapshot();
+            using var ap = SKBitmap.FromImage(ai); using var dp = SKBitmap.FromImage(di);
+            Assert.Equal(dp.Pixels, ap.Pixels);
+            Assert.Equal(new SKColor(127, 63, 191, 255), ap.GetPixel(136, 40));
+            Assert.Equal(SKColors.White, ap.GetPixel(136, 0));
+        }
+        owner.RetainOnly([]);
+        Assert.Equal(0, owner.RetainedPixelBytes);
+        Assert.All(sharedB!, image => Assert.Equal(IntPtr.Zero, image.Handle));
+        Assert.All(initial.Items.Concat(final.Items), item =>
+        {
+            Assert.False(item.Lease.IsDisposed);
+            using var pin = item.Lease.AcquireDrawPin();
+            pin.Raw.ThrowIfDisposed();
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

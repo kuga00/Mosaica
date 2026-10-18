@@ -7,7 +7,8 @@ namespace Mosaica.Rendering.Skia;
 
 /// <summary>
 /// Short-lived, single-threaded image owner for the matching integer zoom / DPI 1 experiment.
-/// Bounded retained pixel bytes, no eviction: not suitable for an unbounded production session.
+/// Bounded retained pixel bytes with explicit working-set retirement, not automatic eviction.
+/// Not suitable for an unbounded production session.
 /// </summary>
 internal sealed class SkiaTileLayerImages : IDisposable
 {
@@ -37,6 +38,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
     // Fixed-format image pixels only; excludes prepared references, native overhead and temporary surfaces.
     internal long RetainedPixelBytes { get; private set; }
 
+    // Borrowed until this image is explicitly retired or the owner is disposed; never Dispose it.
     internal SKImage GetOrCreate(PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement, int documentLayerIndex)
     {
         VerifyThread();
@@ -46,7 +48,8 @@ internal sealed class SkiaTileLayerImages : IDisposable
         return GetOrCreate(pin.Raw, placement, documentLayerIndex);
     }
 
-    // Borrowed image: callers must not Dispose it or use it after this owner is disposed.
+    // Borrowed image: valid only until explicit retirement of this image or owner disposal.
+    // Callers must not Dispose it.
     // The prepared object remains caller-owned and must be alive throughout this call.
     internal SKImage GetOrCreate(SkiaPreparedTile prepared, TilePlacement placement, int documentLayerIndex)
     {
@@ -72,6 +75,35 @@ internal sealed class SkiaTileLayerImages : IDisposable
         GeneratedImageCount++;
         RetainedPixelBytes += ImagePixelBytes;
         return image;
+    }
+
+    // Synchronous, creation-thread-only operation, never during a draw. Retired borrowed images
+    // immediately become invalid. Input validation completes before any existing image is changed.
+    internal void RetainOnly(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(items);
+        var required = new HashSet<Key>(new KeyComparer());
+        foreach (var item in items)
+        {
+            ArgumentNullException.ThrowIfNull(item.Lease);
+            using var pin = item.Lease.AcquireDrawPin();
+            var prepared = pin.Raw;
+            prepared.ThrowIfDisposed();
+            if (item.Placement.Tile != prepared.Key.Tile)
+                throw new ArgumentException("Placement must match the prepared tile.", nameof(items));
+            if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == item.DocumentLayerIndex))
+                throw new ArgumentException("The required layer must have a drawable.", nameof(items));
+            required.Add(new Key(prepared, item.Placement, item.DocumentLayerIndex));
+        }
+        var retired = _images.Keys.Where(key => !required.Contains(key)).ToArray();
+        foreach (var key in retired)
+        {
+            _images[key].Dispose();
+            _images.Remove(key);
+            RetainedPixelBytes -= ImagePixelBytes;
+        }
     }
 
     public void Dispose()

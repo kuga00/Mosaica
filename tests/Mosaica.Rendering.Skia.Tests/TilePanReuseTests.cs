@@ -12,6 +12,81 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Theory]
+    [InlineData("null")]
+    [InlineData("disposed")]
+    [InlineData("placement")]
+    [InlineData("layer")]
+    public void WorkingSetValidatesAllInputsBeforeRetirementAndReleasesOnlyImages(string invalid)
+    {
+        const long bytes = 512L * 512 * 4;
+        var renderer = new SkiaTileRenderer();
+        var tile = new TileId(2, 1, 1);
+        var placement = new TilePlacement(tile, 0);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), BudgetStyle(), default);
+        var acquired = 0;
+        var released = 0;
+        var leaseReleases = 0;
+        PreparedTileLease<SkiaPreparedTile> Lease() => new(prepared.Key,
+            _ => { acquired++; return new LeaseDrawPin<SkiaPreparedTile>(prepared, () => released++); },
+            _ => leaseReleases++);
+        using var lease = Lease();
+        using var disposed = Lease();
+        disposed.Dispose();
+        var priorReleases = leaseReleases;
+        using var owner = new SkiaTileLayerImages(renderer, SKColorType.Bgra8888);
+        var red = owner.GetOrCreate(lease, placement, 0);
+        var blue = owner.GetOrCreate(lease, placement, 1);
+        var bad = invalid switch
+        {
+            "null" => new SkiaTileLayerLeasePresentationItem(null!, placement, 0),
+            "disposed" => new(disposed, placement, 0),
+            "placement" => new(lease, new(new TileId(2, 2, 1), 0), 0),
+            _ => new(lease, placement, 999)
+        };
+        var failure = Record.Exception(() => owner.RetainOnly([new(lease, placement, 1), bad]));
+        if (invalid == "null") Assert.IsType<ArgumentNullException>(failure);
+        else if (invalid == "disposed") Assert.IsType<ObjectDisposedException>(failure);
+        else Assert.IsType<ArgumentException>(failure);
+        Assert.Equal(2 * bytes, owner.RetainedPixelBytes);
+        Assert.Equal(2, owner.GeneratedImageCount);
+        Assert.NotEqual(IntPtr.Zero, red.Handle);
+        Assert.NotEqual(IntPtr.Zero, blue.Handle);
+        Assert.Same(red, owner.GetOrCreate(lease, placement, 0));
+        Assert.Same(blue, owner.GetOrCreate(lease, placement, 1));
+        Assert.Equal(acquired, released);
+        Assert.Equal(priorReleases, leaseReleases);
+        Assert.False(lease.IsDisposed);
+        Assert.Throws<ArgumentNullException>(() => owner.RetainOnly(null!));
+        Exception? wrongThread = null;
+        var thread = new Thread(() =>
+        {
+            try { owner.RetainOnly([]); }
+            catch (Exception error) { wrongThread = error; }
+        });
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(10)));
+        Assert.IsType<InvalidOperationException>(wrongThread);
+        Assert.Equal(2 * bytes, owner.RetainedPixelBytes);
+        owner.RetainOnly([new(lease, placement, 1)]);
+        Assert.Equal(IntPtr.Zero, red.Handle);
+        Assert.NotEqual(IntPtr.Zero, blue.Handle);
+        Assert.Equal(bytes, owner.RetainedPixelBytes);
+        owner.RetainOnly([new(lease, placement, 1)]);
+        Assert.Same(blue, owner.GetOrCreate(lease, placement, 1));
+        Assert.Equal(2, owner.GeneratedImageCount);
+        owner.RetainOnly([]);
+        Assert.Equal(IntPtr.Zero, blue.Handle);
+        Assert.Equal(0, owner.RetainedPixelBytes);
+        Assert.Equal(2, owner.GeneratedImageCount);
+        prepared.ThrowIfDisposed();
+        Assert.False(lease.IsDisposed);
+        Assert.Equal(priorReleases, leaseReleases);
+        Assert.Equal(acquired, released);
+        owner.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => owner.RetainOnly([]));
+    }
+
+    [Theory]
     [InlineData(SKColorType.Bgra8888)]
     [InlineData(SKColorType.Rgba8888)]
     public void TileLayerImageBudgetRejectsNewImagesButPreservesRetainedPresentation(SKColorType colorType)

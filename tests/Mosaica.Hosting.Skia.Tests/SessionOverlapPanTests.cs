@@ -16,8 +16,10 @@ public sealed class SessionOverlapPanTests
 {
     private static readonly TileId A = new(14, 8192, 8192), B = new(14, 8193, 8192), C = new(14, 8194, 8192);
 
-    [Fact]
-    public async Task PendingOverlapKeepsCAndOnlyLatestMonitorPublishesItsCompletion()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingPanKeepsCAndOnlyLatestMonitorPublishesItsCompletion(bool sameCoverage)
     {
         await using var fixture = await Fixture.Create();
         var session = fixture.Session;
@@ -68,48 +70,66 @@ public sealed class SessionOverlapPanTests
             var cToken = await fixture.CToken.Task.WaitAsync(timeout.Token);
             var oldWait = middle.Handle!.WaitForOutcomeAsync(C, timeout.Token).AsTask();
             Assert.False(oldWait.IsCompleted);
-            session.SetViewport(At(1152));
+            var finalLeft = sameCoverage ? 704 : 1152;
+            session.SetViewport(At(finalLeft));
             var current = branch.CurrentSubmission;
             Assert.Same(branch, Assert.Single(session.BranchesForTesting));
             Assert.Same(runtime, session.RuntimeForTesting);
             Assert.Same(preparer, session.PreparerForTesting);
             Assert.Same(pass, session.LabelPassForTesting);
-            Assert.NotSame(middle.Handle, current.Handle);
+            if (sameCoverage)
+            {
+                Assert.Same(middle, current);
+                Assert.Same(middle.Handle, current.Handle);
+            }
+            else Assert.NotSame(middle.Handle, current.Handle);
             Assert.Equal(finalGeneration, session.Generation);
             Assert.Equal(revision + 2, session.SubmissionRevision);
             var d = new TileId(14, 8195, 8192);
-            Assert.Equal(new[] { new TilePlacement(C, 0), new TilePlacement(d, 0) }, current.Targets);
-            Assert.Equal(TileLoadOutcomeKind.Superseded, (await oldWait.WaitAsync(timeout.Token)).Kind);
+            var expectedTiles = sameCoverage ? new[] { B, C } : new[] { C, d };
+            Assert.Equal(expectedTiles.Select(tile => new TilePlacement(tile, 0)), current.Targets);
+            if (sameCoverage) Assert.False(oldWait.IsCompleted);
+            else Assert.Equal(TileLoadOutcomeKind.Superseded, (await oldWait.WaitAsync(timeout.Token)).Kind);
             Assert.False(cToken.IsCancellationRequested);
             Assert.Equal(1, fixture.Fetches[C]);
             var c = current.Handle!.TryAcquire(C);
             try { Assert.False(c.Outcome.IsTerminal); Assert.Null(c.Lease); }
             finally { c.Lease?.Dispose(); }
-            Assert.True(oldMonitorEntered.Wait(TimeSpan.FromSeconds(10)));
+            if (!sameCoverage) Assert.True(oldMonitorEntered.Wait(TimeSpan.FromSeconds(10)));
             Assert.True(session.LiveBranchMonitorCountForTesting >= 2);
             var panSequence = await pan.Task.WaitAsync(timeout.Token);
-            // Finish the old monitor while the latest pan delivery is blocked. It must not enqueue.
+            notifications.Clear(); // The final pan handler is blocked; later deliveries must be current.
+            // Different coverage wakes the old monitor as Superseded; same coverage wakes it only on C.
+            if (sameCoverage)
+            {
+                fixture.ReleaseC.TrySetResult();
+                Assert.True(oldMonitorEntered.Wait(TimeSpan.FromSeconds(10)));
+            }
             releaseOldMonitor.Set();
             await oldTracked.Task.WaitAsync(timeout.Token);
             fixture.ReleaseC.TrySetResult();
+            if (sameCoverage)
+                Assert.Equal(TileLoadOutcomeKind.Ready, (await oldWait.WaitAsync(timeout.Token)).Kind);
             await fixture.Ready();
             await session.BranchMonitoringCompletionForTesting.WaitAsync(timeout.Token);
             releasePan.Set();
             Assert.True(await completion.Task.WaitAsync(timeout.Token) > panSequence);
+            Assert.All(notifications, generation => Assert.Equal(finalGeneration, generation));
             latest = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
             Assert.True(latest.IsComplete);
-            Assert.Equal(At(1152), latest.Viewport);
-            Assert.Equal(new[] { (C, 0), (d, 0), (C, 1), (d, 1) },
+            Assert.Equal(At(finalLeft), latest.Viewport);
+            Assert.Equal(new[] { (expectedTiles[0], 0), (expectedTiles[1], 0), (expectedTiles[0], 1), (expectedTiles[1], 1) },
                 latest.Items.Select(item => (item.Placement.Tile, item.DocumentLayerIndex)));
             var work = branch.Coordinator.CaptureWorkDiagnostics(current.Handle);
             Assert.NotNull(work);
-            Assert.Equal(4, work.FetchStartCount);
-            Assert.Equal(4, work.DecodeStartCount);
-            Assert.Equal(4, work.PrepareStartCount);
-            Assert.Equal(4, fixture.Decodes);
-            Assert.Equal(4, fixture.Fetches.Count);
-            Assert.All(new[] { A, B, C, d }, tile => Assert.Equal(1, fixture.Fetches[tile]));
-            VerifyLatestPixels(latest, fixture.Context);
+            var allTiles = sameCoverage ? new[] { A, B, C } : new[] { A, B, C, d };
+            Assert.Equal(allTiles.Length, work.FetchStartCount);
+            Assert.Equal(allTiles.Length, work.DecodeStartCount);
+            Assert.Equal(allTiles.Length, work.PrepareStartCount);
+            Assert.Equal(allTiles.Length, fixture.Decodes);
+            Assert.Equal(allTiles.Length, fixture.Fetches.Count);
+            Assert.All(allTiles, tile => Assert.Equal(1, fixture.Fetches[tile]));
+            VerifyLatestPixels(latest, fixture.Context, sameCoverage);
         }
         finally
         {
@@ -117,7 +137,7 @@ public sealed class SessionOverlapPanTests
         }
     }
 
-    private static void VerifyLatestPixels(MultiSourceMapFrame frame, StyleDocumentContext context)
+    private static void VerifyLatestPixels(MultiSourceMapFrame frame, StyleDocumentContext context, bool sameCoverage)
     {
         var renderer = new SkiaTileRenderer();
         var info = new SKImageInfo(768, 256, SKColorType.Bgra8888, SKAlphaType.Premul);
@@ -128,28 +148,33 @@ public sealed class SessionOverlapPanTests
             frame.RenderWithRetainedTilesForTesting(surface, owner);
         Assert.Equal(4, owner.GeneratedImageCount);
         var d = new TileId(14, 8195, 8192);
-        using var pc = renderer.PrepareTile("s", C, Geometry(), context.Style, default);
-        using var pd = renderer.PrepareTile("s", d, Geometry(), context.Style, default);
+        var first = sameCoverage ? B : C;
+        var second = sameCoverage ? C : d;
+        using var pc = renderer.PrepareTile("s", first, Geometry(), context.Style, default);
+        using var pd = renderer.PrepareTile("s", second, Geometry(), context.Style, default);
         using var expected = SKSurface.Create(info);
         expected.Canvas.Clear(SKColors.White);
         using (var surface = SkiaRenderSurface.Borrow(expected.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
-        using (var render = renderer.BeginFrame(surface, At(1152)))
+        using (var render = renderer.BeginFrame(surface, At(sameCoverage ? 704 : 1152)))
             foreach (var layer in new[] { 0, 1 })
             {
-                renderer.DrawTileLayerSlice(render, pc, new(C, 0), layer);
-                renderer.DrawTileLayerSlice(render, pd, new(d, 0), layer);
+                renderer.DrawTileLayerSlice(render, pc, new(first, 0), layer);
+                renderer.DrawTileLayerSlice(render, pd, new(second, 0), layer);
             }
         using var ai = actual.Snapshot(); using var ei = expected.Snapshot();
         using var ap = SKBitmap.FromImage(ai); using var ep = SKBitmap.FromImage(ei);
         Assert.Equal(ep.Pixels, ap.Pixels);
-        Assert.Equal(new SKColor(127, 63, 191, 255), ap.GetPixel(136, 40));
-        Assert.Equal(SKColors.White, ap.GetPixel(136, 0));
+        var sampleX = sameCoverage ? 72 : 136;
+        Assert.Equal(new SKColor(127, 63, 191, 255), ap.GetPixel(sampleX, 40));
+        Assert.Equal(SKColors.White, ap.GetPixel(sampleX, 0));
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task PendingOverlapPreflightFailureKeepsMiddleRequest(bool cacheFailure)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PendingOverlapPreflightFailureKeepsMiddleRequest(bool cacheFailure, bool sameCoverage = false)
     {
         await using var fixture = await Fixture.Create();
         var session = fixture.Session;
@@ -162,15 +187,17 @@ public sealed class SessionOverlapPanTests
         var error = new InvalidOperationException("pending preflight");
         if (cacheFailure) session.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = _ => throw error;
         else session.SubmissionFailureForTesting = () => error;
-        Assert.Same(error, Assert.Throws<InvalidOperationException>(() => session.SetViewport(At(1152))));
+        var finalLeft = sameCoverage ? 704 : 1152;
+        Assert.Same(error, Assert.Throws<InvalidOperationException>(() => session.SetViewport(At(finalLeft))));
         Assert.Same(middle, branch.CurrentSubmission);
         Assert.Equal(At(640), session.ViewportForTesting);
         Assert.Equal(revision, session.SubmissionRevision);
         Assert.Equal(generation, session.Generation);
         session.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = null;
         session.SubmissionFailureForTesting = null;
-        session.SetViewport(At(1152));
+        session.SetViewport(At(finalLeft));
         Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+        if (sameCoverage) Assert.Same(middle, branch.CurrentSubmission);
         fixture.ReleaseC.TrySetResult();
         await fixture.Ready();
     }
@@ -178,14 +205,16 @@ public sealed class SessionOverlapPanTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task PendingOverlapStopOrDisposeDrainsAllMonitors(bool stop)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PendingOverlapStopOrDisposeDrainsAllMonitors(bool stop, bool sameCoverage = false)
     {
         var fixture = await Fixture.Create();
         try
         {
             fixture.Session.SetViewport(At(640));
             var token = await fixture.CToken.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            fixture.Session.SetViewport(At(1152));
+            fixture.Session.SetViewport(At(sameCoverage ? 704 : 1152));
             var currentMonitor = fixture.Session.BranchMonitoringCompletionForTesting;
             if (stop) fixture.Session.Stop();
             await fixture.Session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
@@ -196,8 +225,10 @@ public sealed class SessionOverlapPanTests
         finally { await fixture.DisposeAsync(); }
     }
 
-    [Fact]
-    public async Task TerminalNonReadyStillRecreatesBranch()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TerminalNonReadyStillRecreatesBranch(bool sameCoverage)
     {
         await using var fixture = await Fixture.Create(failC: true);
         fixture.Session.SetViewport(At(640));
@@ -206,7 +237,7 @@ public sealed class SessionOverlapPanTests
         var outcome = await branch.Handle!.WaitForOutcomeAsync(C).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.True(outcome.IsTerminal);
         Assert.NotEqual(TileLoadOutcomeKind.Ready, outcome.Kind);
-        fixture.Session.SetViewport(At(1152));
+        fixture.Session.SetViewport(At(sameCoverage ? 704 : 1152));
         Assert.NotSame(branch, Assert.Single(fixture.Session.BranchesForTesting));
     }
 
@@ -357,11 +388,19 @@ public sealed class SessionOverlapPanTests
         await fixture.Ready();
     }
 
-    [Fact]
-    public async Task OverlapPanRejectsBarrierStoppedOldCapture()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OverlapPanRejectsBarrierStoppedOldCapture(bool pendingSameCoverage)
     {
         await using var fixture = await Fixture.Create();
         var session = fixture.Session;
+        if (pendingSameCoverage)
+        {
+            session.SetViewport(At(640));
+            await fixture.CRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        var finalLeft = pendingSameCoverage ? 704 : 640;
         using var captured = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         var calls = 0;
@@ -375,24 +414,25 @@ public sealed class SessionOverlapPanTests
         try
         {
             Assert.True(captured.Wait(TimeSpan.FromSeconds(10)));
-            session.SetViewport(At(640));
+            session.SetViewport(At(finalLeft));
         }
         finally { release.Set(); fixture.ReleaseC.TrySetResult(); }
         using var rejected = await old.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Null(rejected);
         await fixture.Ready();
         using var current = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
-        Assert.Equal(At(640), current.Viewport);
+        Assert.Equal(At(finalLeft), current.Viewport);
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task PendingOrMultipleBranchesStillRecreate(bool multiple)
+    public async Task MultipleBranchesStillRecreate(bool pending)
     {
-        await using var fixture = await Fixture.Create(multiple: multiple, waitReady: multiple);
+        // Single-source pending same coverage is now covered by PendingPanKeepsC... above.
+        await using var fixture = await Fixture.Create(multiple: true, waitReady: !pending);
         var oldRuntime = fixture.Session.RuntimeForTesting;
-        fixture.Session.SetViewport(multiple ? At(640) : At(192)); // Pending same-coverage remains excluded.
+        fixture.Session.SetViewport(pending ? At(192) : At(640));
         Assert.NotSame(oldRuntime, fixture.Session.RuntimeForTesting);
         fixture.ReleaseC.TrySetResult();
         fixture.ReleaseInitial.TrySetResult();

@@ -458,7 +458,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 ThrowIfDisposedLocked();
                 if (_viewport == viewport) return;
                 var nextGeneration = checked(_generation + 1);
-                if (CanRetainReadyCoverageLocked(viewport, out var resubmitBranch))
+                if (CanRetainCoverageLocked(viewport, out var resubmitBranch, out var restartMonitor))
                 {
                     // Preflight all fallible arithmetic/injection before changing the current request.
                     var nextRevision = checked(_submissionRevision + 1);
@@ -474,9 +474,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     _invalidationSequence = nextSequence;
                     _lastIssuedSequence = -1;
                     _currentR0Correlation = correlation;
-                    if (resubmitBranch is not null)
-                        _branchMonitorTasks = [StartBranchMonitorLocked(resubmitBranch,
-                            resubmitBranch.CurrentSubmission, _generation)];
+                    if (restartMonitor)
+                        _branchMonitorTasks = [StartBranchMonitorLocked(_branches[0],
+                            _branches[0].CurrentSubmission, _generation)];
                     QueueInvalidation(_generation);
                     if (correlation.TryCaptureSubmission(_generation, _submissionRevision, out var retainedCapture))
                         submittedEvent = retainedCapture;
@@ -542,9 +542,11 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
 
     internal void Start() => StartWithCorrelation(default);
 
-    private bool CanRetainReadyCoverageLocked(ViewportSnapshot viewport, out SourceTileBranch? resubmitBranch)
+    private bool CanRetainCoverageLocked(ViewportSnapshot viewport, out SourceTileBranch? resubmitBranch,
+        out bool restartMonitor)
     {
         resubmitBranch = null;
+        restartMonitor = false;
         if (!_running || !_hasCurrentSubmission || _runtime is null || _runtimeBinding is null
             || _preparer is null || _labelPass is null || _style is null || _branches.Length == 0
             || _style.Layers.Any(layer => layer.Type == StyleLayerType.Symbol)
@@ -570,17 +572,20 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     || !coverage.Select(item => item.Tile).Intersect(submission.Targets.Select(item => item.Tile)).Any())
                     return false;
                 resubmitBranch = branch;
+                restartMonitor = true;
             }
             foreach (var placement in submission.Targets)
             {
                 var acquired = handle.TryAcquire(placement.Tile);
                 try
                 {
-                    if (resubmitBranch is null)
+                    if (!acquired.IsReady || acquired.Lease is null)
                     {
-                        if (!acquired.IsReady || acquired.Lease is null) return false;
+                        if (acquired.Outcome.IsTerminal || _bindings.Length != 1 || _branches.Length != 1
+                            || coverage.Length == 0) return false;
+                        // Same snapshot, but completion must invalidate the new session generation.
+                        restartMonitor = true;
                     }
-                    else if (acquired.Outcome.IsTerminal && (!acquired.IsReady || acquired.Lease is null)) return false;
                 }
                 finally { acquired.Lease?.Dispose(); }
             }

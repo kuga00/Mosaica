@@ -660,6 +660,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     internal MultiSourceMapFrame? TryAcquireFrame()
     {
         SourceTileBranch[] branches;
+        SourceTileBranch.SubmissionSnapshot[] branchSubmissions;
         CompiledStyle style;
         ViewportSnapshot viewport;
         long generation;
@@ -676,6 +677,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             ThrowIfDisposedLocked();
             if (!_running || !_hasCurrentSubmission || _style is null || _runtime is null) return null;
             branches = _branches;
+            branchSubmissions = branches.Select(branch => branch.CurrentSubmission).ToArray();
             style = _style;
             viewport = _viewport;
             generation = _generation;
@@ -709,9 +711,10 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         LineRepeatPhaseBuildContext? linePhaseContext = null;
         try
         {
-            foreach (var branch in branches)
+            for (var branchIndex = 0; branchIndex < branches.Length; branchIndex++)
             {
-                var capture = branch.Capture();
+                var branch = branches[branchIndex];
+                var capture = branch.Capture(branchSubmissions[branchIndex]);
                 captures.Add((branch, capture));
                 leases.AddRange(capture.Leases);
             }
@@ -1293,7 +1296,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         _hasCurrentSubmission = true;
         _invalidationSequence = checked(_invalidationSequence + 1);
         _lastIssuedSequence = -1;
-        _branchMonitorTasks = _branches.Select(branch => MonitorBranchAsync(branch, _generation)).ToArray();
+        _branchMonitorTasks = _branches.Select(branch =>
+            MonitorBranchAsync(branch, branch.CurrentSubmission, _generation)).ToArray();
         QueueInvalidation(_generation);
     }
 
@@ -1304,11 +1308,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SourceTileBranch[] Branches,
         R0SubmissionCorrelation Correlation);
 
-    private async Task MonitorBranchAsync(SourceTileBranch branch, long generation)
+    private async Task MonitorBranchAsync(SourceTileBranch branch,
+        SourceTileBranch.SubmissionSnapshot submission, long generation)
     {
         try
         {
-            while (await branch.WaitForProgressAsync(_lifetime.Token).ConfigureAwait(false))
+            while (await branch.WaitForProgressAsync(submission, _lifetime.Token).ConfigureAwait(false))
             {
                 lock (_gate)
                 {

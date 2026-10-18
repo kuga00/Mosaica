@@ -46,8 +46,7 @@ internal sealed class SourceTileBranch : IAsyncDisposable
 {
     private readonly TileLoadCoordinator<SkiaPreparedTile> _coordinator;
     private readonly SkiaSymbolTilePreparer _preparer;
-    private TileSnapshotHandle<SkiaPreparedTile>? _handle;
-    private TilePlacement[] _targets = [];
+    private SubmissionSnapshot _submission;
     private int _disposed;
 
     internal SourceTileBranch(
@@ -58,30 +57,38 @@ internal sealed class SourceTileBranch : IAsyncDisposable
         Binding = binding;
         _preparer = preparer ?? throw new ArgumentNullException(nameof(preparer));
         _coordinator = new TileLoadCoordinator<SkiaPreparedTile>(preparer, binding.StableSource, options);
+        _submission = new SubmissionSnapshot(this, null, []);
     }
 
     internal MultiSourceBranchSnapshot Binding { get; }
     internal TileLoadCoordinator<SkiaPreparedTile> Coordinator => _coordinator;
     internal SkiaSymbolTilePreparer Preparer => _preparer;
-    internal TileSnapshotHandle<SkiaPreparedTile>? Handle => _handle;
-    internal IReadOnlyList<TilePlacement> Targets => _targets;
+    internal SubmissionSnapshot CurrentSubmission => Volatile.Read(ref _submission);
+    // Read CurrentSubmission when both values must belong to the same submission.
+    internal TileSnapshotHandle<SkiaPreparedTile>? Handle => CurrentSubmission.Handle;
+    internal IReadOnlyList<TilePlacement> Targets => CurrentSubmission.Targets;
 
     internal void Submit(ViewportSnapshot viewport, CompiledStyle style)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        _targets = TileCoverage.ComputeNorthUp(
+        var targets = TileCoverage.ComputeNorthUp(
                 viewport.Camera.CenterWorld,
                 viewport.Camera.Zoom,
                 viewport.Metrics,
                 Binding.Descriptor.Pyramid)
             .ToArray();
-        _handle = _coordinator.SubmitSnapshot(_targets, style);
+        var handle = _coordinator.SubmitSnapshot(targets, style);
+        Volatile.Write(ref _submission, new SubmissionSnapshot(this, handle, targets));
     }
 
     internal BranchCapture Capture()
+        => Capture(CurrentSubmission);
+
+    internal BranchCapture Capture(SubmissionSnapshot submission)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (_handle is null) return new BranchCapture([], [], [], false, true);
+        ValidateSubmission(submission);
+        if (submission.Handle is not { } handle) return new BranchCapture([], [], [], false, true);
 
         var leases = new List<PreparedTileLease<SkiaPreparedTile>>();
         var items = new List<BranchReadyItem>();
@@ -90,9 +97,9 @@ internal sealed class SourceTileBranch : IAsyncDisposable
         var hasDrawable = false;
         try
         {
-            foreach (var placement in _targets)
+            foreach (var placement in submission.Targets)
             {
-                var acquired = _handle.TryAcquire(placement.Tile);
+                var acquired = handle.TryAcquire(placement.Tile);
                 outcomes.Add(new BranchTileOutcome(
                     placement,
                     acquired.Outcome.Kind,
@@ -123,12 +130,17 @@ internal sealed class SourceTileBranch : IAsyncDisposable
         }
     }
 
-    internal async Task<bool> WaitForProgressAsync(CancellationToken cancellationToken)
+    internal Task<bool> WaitForProgressAsync(CancellationToken cancellationToken)
+        => WaitForProgressAsync(CurrentSubmission, cancellationToken);
+
+    internal async Task<bool> WaitForProgressAsync(SubmissionSnapshot submission, CancellationToken cancellationToken)
     {
-        var handle = _handle;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ValidateSubmission(submission);
+        var handle = submission.Handle;
         if (handle is null) return false;
         var waits = new List<Task<TileLoadOutcome>>();
-        foreach (var tile in _targets.Select(static item => item.Tile).Distinct())
+        foreach (var tile in submission.Targets.Select(static item => item.Tile).Distinct())
         {
             var acquired = handle.TryAcquire(tile);
             if (acquired.Lease is { } lease)
@@ -152,6 +164,28 @@ internal sealed class SourceTileBranch : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         await _coordinator.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private void ValidateSubmission(SubmissionSnapshot submission)
+    {
+        ArgumentNullException.ThrowIfNull(submission);
+        if (!ReferenceEquals(submission.Owner, this))
+            throw new ArgumentException("The submission belongs to a different branch.", nameof(submission));
+    }
+
+    internal sealed class SubmissionSnapshot
+    {
+        internal SubmissionSnapshot(SourceTileBranch owner, TileSnapshotHandle<SkiaPreparedTile>? handle,
+            IEnumerable<TilePlacement> targets)
+        {
+            Owner = owner;
+            Handle = handle;
+            Targets = Array.AsReadOnly(targets.ToArray());
+        }
+
+        internal SourceTileBranch Owner { get; }
+        internal TileSnapshotHandle<SkiaPreparedTile>? Handle { get; }
+        internal IReadOnlyList<TilePlacement> Targets { get; }
     }
 
     internal readonly record struct BranchReadyItem(

@@ -170,6 +170,7 @@ public sealed partial class SessionOverlapPanTests
     [InlineData("zoom")]
     [InlineData("dpi")]
     [InlineData("origin")]
+    [InlineData("odd-width")]
     [InlineData("multiple")]
     [InlineData("symbol")]
     [InlineData("incomplete")]
@@ -179,7 +180,7 @@ public sealed partial class SessionOverlapPanTests
             retained: condition != "default", budget: condition == "budget" ? 0 : 4L * 1024 * 1024,
             symbol: condition == "symbol");
         var session = fixture.Session;
-        if (condition is "zoom" or "dpi" or "origin")
+        if (condition is "zoom" or "dpi" or "origin" or "odd-width")
         {
             var old = At(128);
             var span = 2 * WebMercator.WorldExtentMeters / 16384;
@@ -187,7 +188,8 @@ public sealed partial class SessionOverlapPanTests
                 ? new WorldXY(old.Camera.CenterWorld.X + span / 1024, old.Camera.CenterWorld.Y) : old.Camera.CenterWorld;
             session.SetViewport(new ViewportSnapshot(new CameraState(center,
                 condition == "zoom" ? 14.25 : 14, 0, Insets.Zero),
-                new ViewportMetrics(old.Metrics.LogicalSize, condition == "dpi" ? 1.25 : 1)));
+                new ViewportMetrics(condition == "odd-width" ? new SizeD(769, 256) : old.Metrics.LogicalSize,
+                    condition == "dpi" ? 1.25 : 1)));
             await fixture.Ready();
         }
         if (condition == "incomplete")
@@ -221,6 +223,24 @@ public sealed partial class SessionOverlapPanTests
             if (condition is not ("matrix" or "clip")) Assert.NotEmpty(legacyPaths);
             if (condition == "default") Assert.Null(session.TileLayerContextForTesting);
             else Assert.Equal((0, 0L), session.TileLayerContextForTesting!.DiagnosticsForTesting);
+            if (condition is not ("default" or "multiple" or "symbol"))
+            {
+                var reason = condition switch
+                {
+                    "budget" => "Budget", "borrowed" => "BorrowedSurface", "matrix" => "Matrix",
+                    "clip" => "ClipBounds", "zoom" => "Zoom", "dpi" => "Dpi",
+                    "incomplete" => "Incomplete", _ => "TileOrigin"
+                };
+                var diagnostic = session.TileLayerContextForTesting!.AdmissionDiagnosticForTesting;
+                Assert.Contains($"lastRejection={reason};", diagnostic);
+                Assert.Contains("admitted=0 fallback=1", diagnostic);
+                if (condition is "origin" or "odd-width")
+                {
+                    Assert.Contains("double=(", diagnostic);
+                    Assert.Contains("float=(", diagnostic);
+                    Assert.Contains(".5", diagnostic);
+                }
+            }
         }
         finally { MultiSourceMapFrame.GeometryRasterPathObserverForTesting = previous; }
     }

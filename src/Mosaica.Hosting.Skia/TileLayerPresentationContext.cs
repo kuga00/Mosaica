@@ -16,6 +16,17 @@ internal sealed class TileLayerPresentationContext : IDisposable
     private int _activeThreadId;
     private readonly SKColorType _colorType;
     private readonly long _maxRetainedPixelBytes;
+    private long _admittedPresentations;
+    private long _fallbackPresentations;
+    private string? _lastRejection;
+    internal string AdmissionDiagnosticForTesting
+    {
+        get { lock (_gate) return $"admitted={_admittedPresentations} fallback={_fallbackPresentations} lastRejection={_lastRejection ?? "none"}"; }
+    }
+    internal (long Admitted, long Fallback) PathCountsForTesting
+    {
+        get { lock (_gate) return (_admittedPresentations, _fallbackPresentations); }
+    }
     internal Action? ContentionForTesting { get; set; }
     internal Action? BeforeRetirementForTesting { get; set; }
 
@@ -40,7 +51,13 @@ internal sealed class TileLayerPresentationContext : IDisposable
         try
         {
             if (_active) throw new InvalidOperationException("Presentation cannot reenter this context.");
-            if (_disposed || !IsEligible(frame, surface)) return false;
+            if (_disposed) _lastRejection = "Disposed; inputs not evaluated";
+            if (_disposed || !IsEligible(frame, surface))
+            {
+                _fallbackPresentations++;
+                return false;
+            }
+            _admittedPresentations++; // Admission only, not successful completion or a performance claim.
             Present(frame, surface);
             return true;
         }
@@ -52,28 +69,43 @@ internal sealed class TileLayerPresentationContext : IDisposable
         var viewport = frame.Viewport;
         var camera = viewport.Camera;
         var size = viewport.Metrics.PhysicalSize;
-        if (!frame.IsComplete || frame.Items.Count == 0
-            || frame.Items.Count > _maxRetainedPixelBytes / SkiaTileLayerImages.ImagePixelBytes
-            || !double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30
-            || camera.Zoom != Math.Truncate(camera.Zoom) || camera.BearingDegrees != 0
-            || camera.PaddingLogical != Insets.Zero || viewport.Metrics.DeviceScale != 1
-            || surface.IsFaulted || surface.OwnedSurface is not { } owned
-            || surface.ViewportOriginPhysical != new PhysicalPoint(0, 0)
-            || surface.BackingSize != size || size.Width != Math.Truncate(size.Width)
-            || size.Height != Math.Truncate(size.Height) || size.Width <= 0 || size.Height <= 0
-            || surface.Canvas.TotalMatrix != SKMatrix.Identity || !surface.Canvas.IsClipRect
-            || surface.Canvas.DeviceClipBounds != new SKRectI(0, 0, (int)size.Width, (int)size.Height)) return false;
+        bool Reject(string reason, string? detail = null)
+        {
+            // Only managed frame inputs already evaluated above; never inspect canvas/pixels here.
+            _lastRejection = FormattableString.Invariant($"{reason}; logical={viewport.Metrics.LogicalSize.Width:R}x{viewport.Metrics.LogicalSize.Height:R} physical={size.Width:R}x{size.Height:R} dpi={viewport.Metrics.DeviceScale:R} zoom={camera.Zoom:R} center=({camera.CenterWorld.X:R},{camera.CenterWorld.Y:R}); {detail ?? "later inputs not evaluated"}");
+            return false;
+        }
+        if (!frame.IsComplete) return Reject("Incomplete");
+        if (frame.Items.Count == 0) return Reject("Empty");
+        if (frame.Items.Count > _maxRetainedPixelBytes / SkiaTileLayerImages.ImagePixelBytes) return Reject("Budget");
+        if (!double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30
+            || camera.Zoom != Math.Truncate(camera.Zoom)) return Reject("Zoom");
+        if (camera.BearingDegrees != 0) return Reject("Bearing");
+        if (camera.PaddingLogical != Insets.Zero) return Reject("Padding");
+        if (viewport.Metrics.DeviceScale != 1) return Reject("Dpi");
+        if (surface.IsFaulted) return Reject("FaultedSurface");
+        if (surface.OwnedSurface is not { } owned) return Reject("BorrowedSurface");
+        if (surface.ViewportOriginPhysical != new PhysicalPoint(0, 0)) return Reject("SurfaceOrigin", surface.ViewportOriginPhysical.ToString());
+        if (surface.BackingSize != size) return Reject("BackingSize", surface.BackingSize.ToString());
+        if (size.Width != Math.Truncate(size.Width) || size.Height != Math.Truncate(size.Height)
+            || size.Width <= 0 || size.Height <= 0) return Reject("PixelDimensions");
+        if (surface.Canvas.TotalMatrix != SKMatrix.Identity) return Reject("Matrix");
+        if (!surface.Canvas.IsClipRect) return Reject("NonRectangularClip");
+        if (surface.Canvas.DeviceClipBounds != new SKRectI(0, 0, (int)size.Width, (int)size.Height)) return Reject("ClipBounds");
         using var pixels = owned.PeekPixels();
-        if (pixels is null || pixels.Info.ColorType != _colorType || pixels.Info.AlphaType != SKAlphaType.Premul
-            || pixels.Info.ColorSpace is not null) return false;
+        if (pixels is null) return Reject("NoPixels");
+        if (pixels.Info.ColorType != _colorType) return Reject("ColorType", pixels.Info.ColorType.ToString());
+        if (pixels.Info.AlphaType != SKAlphaType.Premul) return Reject("AlphaType", pixels.Info.AlphaType.ToString());
+        if (pixels.Info.ColorSpace is not null) return Reject("ColorSpace");
         var projector = new ScreenProjector(viewport);
         foreach (var item in frame.Items)
         {
-            if (item.Placement.Tile.Z != camera.Zoom) return false;
+            if (item.Placement.Tile.Z != camera.Zoom) return Reject("TileZoom", item.Placement.ToString());
             var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512));
             var point = projector.Project(new RenderInputPoint.World(world));
             var x = (float)point.X; var y = (float)point.Y;
-            if (!float.IsFinite(x) || !float.IsFinite(y) || x != MathF.Truncate(x) || y != MathF.Truncate(y)) return false;
+            if (!float.IsFinite(x) || !float.IsFinite(y) || x != MathF.Truncate(x) || y != MathF.Truncate(y))
+                return Reject("TileOrigin", FormattableString.Invariant($"tile={item.Placement} double=({point.X:R},{point.Y:R}) float=({x:R},{y:R})"));
         }
         return true;
     }

@@ -11,6 +11,29 @@ namespace Mosaica.Rendering.Skia.Tests;
 /// <summary>Test-only: one fill layer, fixed zoom 2/DPI 1, no symbols or I/O.</summary>
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
+    [Fact]
+    public void SerializedImageOwnerRequiresItsGateEvenOnCreationThread()
+    {
+        var renderer = new SkiaTileRenderer();
+        var tile = new TileId(2, 1, 1);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), BudgetStyle(), default);
+        var gate = new object();
+        var owner = SkiaTileLayerImages.CreateForSerializedAccess(renderer, SKColorType.Bgra8888, gate, 2 * 1024 * 1024);
+        SKImage? image = null;
+        try
+        {
+            Assert.Throws<InvalidOperationException>(() => owner.GetOrCreate(prepared, new(tile, 0), 0));
+            Assert.Throws<InvalidOperationException>(() => owner.RetainOnly([]));
+            Assert.Throws<InvalidOperationException>(owner.Dispose);
+            lock (gate) image = owner.GetOrCreate(prepared, new(tile, 0), 0);
+            Assert.NotEqual(IntPtr.Zero, image.Handle);
+        }
+        finally { lock (gate) owner.Dispose(); }
+        Assert.NotNull(image);
+        Assert.Equal(IntPtr.Zero, image.Handle);
+        prepared.ThrowIfDisposed();
+    }
+
     [Theory]
     [InlineData("null")]
     [InlineData("disposed")]

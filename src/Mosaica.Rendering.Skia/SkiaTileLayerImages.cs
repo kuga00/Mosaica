@@ -18,11 +18,25 @@ internal sealed class SkiaTileLayerImages : IDisposable
     private readonly SKColorType _colorType;
     private readonly SkiaRenderSurfaceDiagnostics? _diagnostics;
     private readonly int _threadId = Environment.CurrentManagedThreadId;
+    private readonly object? _serializationGate;
     private readonly Dictionary<Key, SKImage> _images = new(new KeyComparer());
     private bool _disposed;
 
     internal SkiaTileLayerImages(SkiaTileRenderer renderer, SKColorType colorType,
         SkiaRenderSurfaceDiagnostics? diagnostics = null, long maxRetainedPixelBytes = 64L * 1024 * 1024)
+        : this(renderer, colorType, diagnostics, maxRetainedPixelBytes, null) { }
+
+    // The caller must hold this same gate throughout drawing borrowed images, retirement and disposal.
+    // CPU raster use only; this does not authorize GPU context migration between threads.
+    internal static SkiaTileLayerImages CreateForSerializedAccess(SkiaTileRenderer renderer,
+        SKColorType colorType, object gate, long maxRetainedPixelBytes)
+    {
+        ArgumentNullException.ThrowIfNull(gate);
+        return new(renderer, colorType, null, maxRetainedPixelBytes, gate);
+    }
+
+    private SkiaTileLayerImages(SkiaTileRenderer renderer, SKColorType colorType,
+        SkiaRenderSurfaceDiagnostics? diagnostics, long maxRetainedPixelBytes, object? serializationGate)
     {
         ArgumentNullException.ThrowIfNull(renderer);
         ArgumentOutOfRangeException.ThrowIfNegative(maxRetainedPixelBytes);
@@ -32,6 +46,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         _colorType = colorType;
         _diagnostics = diagnostics;
         _maxRetainedPixelBytes = maxRetainedPixelBytes;
+        _serializationGate = serializationGate;
     }
 
     internal int GeneratedImageCount { get; private set; }
@@ -77,7 +92,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         return image;
     }
 
-    // Synchronous, creation-thread-only operation, never during a draw. Retired borrowed images
+    // Synchronous, creation-thread-only (or serialized-gate-held) operation, never during a draw. Retired borrowed images
     // immediately become invalid. Input validation completes before any existing image is changed.
     internal void RetainOnly(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items)
     {
@@ -118,6 +133,12 @@ internal sealed class SkiaTileLayerImages : IDisposable
 
     private void VerifyThread()
     {
+        if (_serializationGate is not null)
+        {
+            if (!Monitor.IsEntered(_serializationGate))
+                throw new InvalidOperationException("The tile-layer owner requires its serialization gate.");
+            return;
+        }
         if (Environment.CurrentManagedThreadId != _threadId)
             throw new InvalidOperationException("The tile-layer image owner is bound to its creation thread.");
     }

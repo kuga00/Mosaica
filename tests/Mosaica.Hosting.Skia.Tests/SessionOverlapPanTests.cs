@@ -12,7 +12,7 @@ using SkiaSharp;
 namespace Mosaica.Hosting.Skia.Tests;
 
 [Collection("MultiSourceMapSessionSerial")]
-public sealed class SessionOverlapPanTests
+public sealed partial class SessionOverlapPanTests
 {
     private static readonly TileId A = new(14, 8192, 8192), B = new(14, 8193, 8192), C = new(14, 8194, 8192);
 

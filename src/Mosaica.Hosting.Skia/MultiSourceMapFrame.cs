@@ -23,6 +23,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
     internal static Action? AdoptPresentationObserverForTesting { get; set; }
     private readonly object _gate = new();
     private readonly SkiaTileRenderer _renderer;
+    private readonly TileLayerPresentationContext? _tileLayerContext;
     private readonly GeometryRasterCache _geometryRasterCache;
     private readonly GeometryRasterBuilder _geometryRasterBuilder;
     private readonly object _styleIdentity;
@@ -60,7 +61,8 @@ internal sealed class MultiSourceMapFrame : IDisposable
         R0SubmissionCapture? requestCorrelation,
         LabelPathDiagnosticCollector? diagnostics,
         LabelPathPresentationLease? presentationLease,
-        CompositePointFrameBuildAttempt attempt)
+        CompositePointFrameBuildAttempt attempt,
+        TileLayerPresentationContext? tileLayerContext = null)
     {
         ConstructorObserverForTesting?.Invoke();
         Generation = generation;
@@ -69,6 +71,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
         IsComplete = isComplete;
         Viewport = viewport ?? throw new ArgumentNullException(nameof(viewport));
         _renderer = renderer ?? throw new ArgumentNullException(nameof(renderer));
+        _tileLayerContext = tileLayerContext;
         _geometryRasterCache = geometryRasterCache ?? throw new ArgumentNullException(nameof(geometryRasterCache));
         _geometryRasterBuilder = geometryRasterBuilder ?? throw new ArgumentNullException(nameof(geometryRasterBuilder));
         _styleIdentity = styleIdentity ?? throw new ArgumentNullException(nameof(styleIdentity));
@@ -144,7 +147,10 @@ internal sealed class MultiSourceMapFrame : IDisposable
     }
 
     internal void Render(SkiaRenderSurface surface)
-        => RenderCore(surface, null);
+    {
+        if (surface is not null && _tileLayerContext?.TryPresent(this, surface) == true) return;
+        RenderCore(surface!, null);
+    }
 
     // Fixed identity/origin-zero/DPI-1 surface experiment only. Caller owns the owner;
     // no default path or session lifetime is changed by this explicit test entry point.

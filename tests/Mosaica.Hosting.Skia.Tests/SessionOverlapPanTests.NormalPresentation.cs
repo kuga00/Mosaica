@@ -1,0 +1,296 @@
+using Mosaica.Core;
+using Mosaica.Hosting.Skia;
+using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
+using SkiaSharp;
+
+namespace Mosaica.Hosting.Skia.Tests;
+
+public sealed partial class SessionOverlapPanTests
+{
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NormalRenderRejectsHoleClipOrColorSpaceBeforeRetiringExistingImages(bool colorSpace)
+    {
+        await using var fixture = await Fixture.Create(retained: true, budget: 4L * 1024 * 1024);
+        var session = fixture.Session;
+        var context = session.TileLayerContextForTesting!;
+        using var initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        CheckNormalPixels(initial, fixture.Context, 128, [A, B]);
+        fixture.ReleaseC.TrySetResult();
+        session.SetViewport(At(640));
+        await fixture.Ready();
+        using var final = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        var retirementEntries = 0;
+        context.BeforeRetirementForTesting = () => retirementEntries++;
+        using var linear = SKColorSpace.CreateSrgbLinear();
+        using var surface = colorSpace
+            ? SkiaRenderSurface.TryCreateOwnedRaster(768, 256, linear)!
+            : SkiaRenderSurface.CreateOwned(final.Viewport.Metrics);
+        Assert.NotNull(surface);
+        surface.Canvas.Clear(SKColors.White);
+        var previous = MultiSourceMapFrame.GeometryRasterPathObserverForTesting;
+        var legacy = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = legacy.Add;
+        try
+        {
+            if (colorSpace)
+            {
+                using var pixels = surface.OwnedSurface!.PeekPixels();
+                Assert.NotNull(pixels.Info.ColorSpace);
+                final.Render(surface);
+                Assert.NotEmpty(legacy);
+            }
+            else
+            {
+                surface.Canvas.ClipRect(new SKRect(100, 40, 200, 100), SKClipOperation.Difference);
+                Assert.False(surface.Canvas.IsClipRect);
+                Assert.Equal(new SKRectI(0, 0, 768, 256), surface.Canvas.DeviceClipBounds);
+                var error = Assert.Throws<InvalidOperationException>(() => final.Render(surface));
+                Assert.Equal("A borrowed canvas must start with a rectangular clip.", error.Message);
+            }
+            Assert.Equal(0, retirementEntries);
+            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        }
+        finally { MultiSourceMapFrame.GeometryRasterPathObserverForTesting = previous; }
+        CheckNormalPixels(initial, fixture.Context, 128, [A, B]);
+        Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+    }
+
+    [Fact]
+    public async Task NormalRenderConcurrentSessionDisposeWaitsForDrawAndDrainsImages()
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        var session = fixture.Session;
+        var context = session.TileLayerContextForTesting!;
+        using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var contended = new ManualResetEventSlim();
+        var previous = MultiSourceMapFrame.RenderStageObserverForTesting;
+        Exception? drawError = null;
+        Task? disposal = null;
+        context.ContentionForTesting = contended.Set;
+        MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+        {
+            if (stage != "BeginFrame") return;
+            entered.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("normal render disposal");
+        };
+        var draw = new Thread(() =>
+        {
+            try { CheckNormalPixels(frame, fixture.Context, 128, [A, B]); }
+            catch (Exception error) { drawError = error; }
+        });
+        draw.Start();
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            disposal = Task.Run(async () => await session.DisposeAsync());
+            Assert.True(contended.Wait(TimeSpan.FromSeconds(10)));
+            Assert.False(disposal.IsCompleted); // A real failed TryEnter proves disposal reached the context.
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(draw.Join(TimeSpan.FromSeconds(10)));
+            MultiSourceMapFrame.RenderStageObserverForTesting = previous;
+            if (disposal is not null) await disposal.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.Null(drawError);
+        Assert.Equal(0, context.DiagnosticsForTesting.RetainedBytes);
+        Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
+        Assert.Equal(0, session.BranchCount);
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+    }
+
+    [Fact]
+    public async Task NormalRenderAdmittedFaultDoesNotFallBackAndNextDrawRecovers()
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        using var frame = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        var previousStage = MultiSourceMapFrame.RenderStageObserverForTesting;
+        var previousPath = MultiSourceMapFrame.GeometryRasterPathObserverForTesting;
+        var legacy = new List<string>();
+        var injected = new InvalidOperationException("admitted draw fault");
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = legacy.Add;
+        MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+        {
+            if (stage == "DrawLabels") throw injected; // Geometry already drawn; fallback would draw it twice.
+        };
+        try
+        {
+            Assert.Same(injected, Assert.Throws<InvalidOperationException>(() =>
+                CheckNormalPixels(frame, fixture.Context, 128, [A, B])));
+            Assert.Empty(legacy);
+        }
+        finally
+        {
+            MultiSourceMapFrame.RenderStageObserverForTesting = previousStage;
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = previousPath;
+        }
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        Assert.Equal((4, 4L * 1024 * 1024), fixture.Session.TileLayerContextForTesting!.DiagnosticsForTesting);
+    }
+
+    [Fact]
+    public async Task NormalRenderOptInReusesSessionImagesAndOldFrameFallsBackAfterSessionEnds()
+    {
+        await using var fixture = await Fixture.Create(retained: true, budget: 4L * 1024 * 1024);
+        var session = fixture.Session;
+        var context = Assert.IsType<TileLayerPresentationContext>(session.TileLayerContextForTesting);
+        using var initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        CheckNormalPixels(initial, fixture.Context, 128, [A, B]);
+        Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        fixture.ReleaseC.TrySetResult();
+        session.SetViewport(At(640));
+        await fixture.Ready();
+        using var final = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        CheckNormalPixels(final, fixture.Context, 640, [B, C]);
+        Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        initial.Dispose();
+        CheckNormalPixels(final, fixture.Context, 640, [B, C]);
+        Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((6, 0L), context.DiagnosticsForTesting);
+        Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
+        CheckNormalPixels(final, fixture.Context, 640, [B, C]);
+        Assert.Equal((6, 0L), context.DiagnosticsForTesting);
+    }
+
+    [Theory]
+    [InlineData("default")]
+    [InlineData("budget")]
+    [InlineData("borrowed")]
+    [InlineData("matrix")]
+    [InlineData("clip")]
+    [InlineData("zoom")]
+    [InlineData("dpi")]
+    [InlineData("origin")]
+    [InlineData("multiple")]
+    [InlineData("symbol")]
+    [InlineData("incomplete")]
+    public async Task NormalRenderUnsupportedConditionsDoNotTouchTileImages(string condition)
+    {
+        await using var fixture = await Fixture.Create(multiple: condition == "multiple",
+            retained: condition != "default", budget: condition == "budget" ? 0 : 4L * 1024 * 1024,
+            symbol: condition == "symbol");
+        var session = fixture.Session;
+        if (condition is "zoom" or "dpi" or "origin")
+        {
+            var old = At(128);
+            var span = 2 * WebMercator.WorldExtentMeters / 16384;
+            var center = condition == "origin"
+                ? new WorldXY(old.Camera.CenterWorld.X + span / 1024, old.Camera.CenterWorld.Y) : old.Camera.CenterWorld;
+            session.SetViewport(new ViewportSnapshot(new CameraState(center,
+                condition == "zoom" ? 14.25 : 14, 0, Insets.Zero),
+                new ViewportMetrics(old.Metrics.LogicalSize, condition == "dpi" ? 1.25 : 1)));
+            await fixture.Ready();
+        }
+        if (condition == "incomplete")
+        {
+            session.SetViewport(At(640));
+            await fixture.CRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        var previous = MultiSourceMapFrame.GeometryRasterPathObserverForTesting;
+        var legacyPaths = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = legacyPaths.Add;
+        try
+        {
+            using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            surface.Canvas.Clear(SKColors.White);
+            if (condition == "matrix") surface.Canvas.Translate(1, 0);
+            if (condition == "clip") surface.Canvas.ClipRect(new SKRect(0, 0, 400, 200));
+            if (condition == "borrowed")
+            {
+                using var borrowed = SkiaRenderSurface.Borrow(surface.Canvas, surface.BackingSize, new PhysicalPoint(0, 0));
+                frame.Render(borrowed);
+            }
+            else if (condition is "matrix" or "clip")
+            {
+                // Existing BeginFrame rejects this surface before reaching geometry in either mode.
+                var error = Assert.Throws<InvalidOperationException>(() => frame.Render(surface));
+                Assert.Equal(condition == "matrix" ? "A borrowed canvas must start with an identity matrix."
+                    : "A borrowed canvas clip must cover the complete backing surface.", error.Message);
+            }
+            else frame.Render(surface);
+            if (condition is not ("matrix" or "clip")) Assert.NotEmpty(legacyPaths);
+            if (condition == "default") Assert.Null(session.TileLayerContextForTesting);
+            else Assert.Equal((0, 0L), session.TileLayerContextForTesting!.DiagnosticsForTesting);
+        }
+        finally { MultiSourceMapFrame.GeometryRasterPathObserverForTesting = previous; }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NormalRenderSessionDisposeReentryRejectsBeforeStateChangeAndRecovers(bool propagate)
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        var session = fixture.Session;
+        var context = session.TileLayerContextForTesting!;
+        using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        var generation = session.Generation;
+        var branch = Assert.Single(session.BranchesForTesting);
+        var previous = MultiSourceMapFrame.RenderStageObserverForTesting;
+        InvalidOperationException? rejection = null;
+        MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+        {
+            if (stage != "BeginFrame") return;
+            rejection = Assert.Throws<InvalidOperationException>(() => session.DisposeAsync());
+            Assert.True(session.IsRunningForTesting);
+            Assert.Equal(generation, session.Generation);
+            Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            if (propagate) throw rejection;
+        };
+        try
+        {
+            if (propagate)
+            {
+                var failure = Assert.Throws<InvalidOperationException>(() => CheckNormalPixels(frame, fixture.Context, 128, [A, B]));
+                Assert.Same(rejection, failure);
+            }
+            else CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = previous; }
+        Assert.NotNull(rejection);
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(session.IsRunningForTesting);
+        Assert.Equal(0, session.BranchCount);
+        Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
+        Assert.Equal(0, context.DiagnosticsForTesting.RetainedBytes);
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+    }
+
+    private static void CheckNormalPixels(MultiSourceMapFrame frame, Style.StyleDocumentContext style, int left, TileId[] tiles)
+    {
+        using var actual = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        actual.Canvas.Clear(SKColors.White);
+        frame.Render(actual);
+        var renderer = new SkiaTileRenderer();
+        using var expected = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        expected.Canvas.Clear(SKColors.White);
+        using var p0 = renderer.PrepareTile("s", tiles[0], Geometry(), style.Style, default);
+        using var p1 = renderer.PrepareTile("s", tiles[1], Geometry(), style.Style, default);
+        using (var render = renderer.BeginFrame(expected, At(left)))
+            foreach (var layer in new[] { 0, 1 })
+            {
+                renderer.DrawTileLayerSlice(render, p0, new(tiles[0], 0), layer);
+                renderer.DrawTileLayerSlice(render, p1, new(tiles[1], 0), layer);
+            }
+        using var ai = actual.OwnedSurface!.Snapshot(); using var ei = expected.OwnedSurface!.Snapshot();
+        using var ap = SKBitmap.FromImage(ai); using var ep = SKBitmap.FromImage(ei);
+        Assert.Equal(ep.Pixels, ap.Pixels);
+        // Independently observed by raw Skia ColorFormatProbeTests for RGBA/Premul SrcOver.
+        // Do not reuse the BGRA marker value; the full-image direct comparison above remains exact.
+        Assert.Equal(new SKColor(127, 64, 192, 255), ap.GetPixel(136, 40));
+        Assert.Equal(SKColors.White, ap.GetPixel(136, 0));
+    }
+}

@@ -11,6 +11,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
 {
     private readonly object _gate = new();
     private readonly SkiaTileRenderer _renderer;
+    private readonly TileLayerPresentationContext? _tileLayerContext;
+    internal TileLayerPresentationContext? TileLayerContextForTesting => _tileLayerContext;
     private readonly GeometryRasterCache _geometryRasterCache;
     private readonly GeometryRasterBuilder _geometryRasterBuilder;
     private readonly object _geometryCacheGenerationGate = new();
@@ -90,7 +92,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         GlyphAssetManagerOptions? glyphOptions = null,
         SpriteAssetManagerOptions? spriteOptions = null,
         GeometryRasterCache? geometryRasterCacheForTesting = null,
-        Func<SkiaTileRenderer, GeometryRasterCache, GeometryRasterBuilder>? geometryRasterBuilderFactoryForTesting = null)
+        Func<SkiaTileRenderer, GeometryRasterCache, GeometryRasterBuilder>? geometryRasterBuilderFactoryForTesting = null,
+        bool enableRetainedTilePresentation = false,
+        long retainedTilePixelBudget = 64L * 1024 * 1024)
     {
         _viewport = viewport ?? throw new ArgumentNullException(nameof(viewport));
         _renderer = renderer ?? new SkiaTileRenderer();
@@ -100,6 +104,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         _coordinatorOptions = coordinatorOptions;
         _glyphOptions = glyphOptions;
         _spriteOptions = spriteOptions;
+        if (enableRetainedTilePresentation)
+            _tileLayerContext = new TileLayerPresentationContext(_renderer, SkiaSharp.SKColorType.Rgba8888, retainedTilePixelBudget);
     }
 
     internal event EventHandler<MultiSourceFrameInvalidatedEventArgs>? FrameInvalidated;
@@ -936,7 +942,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     frameCorrelation,
                     runtime.LabelPathCollector,
                     presentationLease,
-                    attempt);
+                    attempt,
+                    bindingSnapshots.Length == 1 && !style.Layers.Any(layer => layer.Type == StyleLayerType.Symbol)
+                        ? _tileLayerContext : null);
             rollback.TransferPlanAndLeases();
 
             if (rollback.PresentationCapability is not null)
@@ -1520,6 +1528,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
 
     public ValueTask DisposeAsync()
     {
+        _tileLayerContext?.ThrowIfPresentationReentry();
         SourceTileBranch[] branches;
         SymbolPreparationRuntime? runtime;
         Task[] prior;
@@ -1562,6 +1571,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         Exception? monitorFault = null;
         try
         {
+            try { _tileLayerContext?.Dispose(); }
+            catch (Exception exception) { firstFault ??= exception; }
             foreach (var branch in branches)
             {
                 try { await branch.DisposeAsync().ConfigureAwait(false); }

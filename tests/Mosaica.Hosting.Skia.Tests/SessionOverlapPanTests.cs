@@ -644,7 +644,8 @@ public sealed partial class SessionOverlapPanTests
         public MvtTileSourceDescriptor Descriptor { get; } = new("s", new TilePyramidSpec(14, 14, false));
 
         private bool _failC;
-        public static async Task<Fixture> Create(bool multiple = false, bool waitReady = true, bool failC = false)
+        public static async Task<Fixture> Create(bool multiple = false, bool waitReady = true, bool failC = false,
+            bool retained = false, long budget = 64L * 1024 * 1024, bool symbol = false)
         {
             const string json = """
                 {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
@@ -658,11 +659,12 @@ public sealed partial class SessionOverlapPanTests
                 ? json.Replace("\"sources\":{", "\"sources\":{\"t\":{\"type\":\"vector\",\"tiles\":[\"unused\"]},", StringComparison.Ordinal)
                     .Replace("\"layers\":[", "\"layers\":[{\"id\":\"tfill\",\"type\":\"fill\",\"source\":\"t\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#00ff00\"}},", StringComparison.Ordinal)
                 : json;
+            if (symbol) document = document.Replace("\"layers\":[", "\"layers\":[{\"id\":\"label\",\"type\":\"symbol\",\"source\":\"s\",\"source-layer\":\"land\",\"layout\":{\"text-field\":\"\"}},", StringComparison.Ordinal);
             var fixture = new Fixture { Context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(document), new StyleBaseLocation("base")), _failC = failC };
             fixture.Session = new MultiSourceMapSession(At(128), coordinatorOptions: new TileLoadCoordinatorOptions(1, 1, 4)
             {
                 Decoder = _ => { Interlocked.Increment(ref fixture._decodes); return Geometry(); }
-            });
+            }, enableRetainedTilePresentation: retained, retainedTilePixelBudget: budget);
             try
             {
                 var bindings = new List<MultiSourceBranchBinding>

@@ -7,7 +7,7 @@ using Avalonia.Media.Imaging;
 
 namespace Mosaica.Demo.Avalonia;
 
-// Manual tests only. No timer or map operations. Replaces only image 0 of the preloaded PNGs.
+// Manual tests only. No timer or map operations. Replaces only image 0, using the given factory.
 internal sealed class FixedTextReplacementPanel : Border
 {
     private readonly TextBlock _status = new() { Text = "対象: 9枚の左上 / 現在: 千", Foreground = Brushes.Black };
@@ -24,7 +24,17 @@ internal sealed class FixedTextReplacementPanel : Border
     };
 
     internal FixedTextReplacementPanel(FixedLabelOnMapControl label, byte[] shortImage, byte[] longImage)
+        : this(label, text =>
+        {
+            using var stream = new MemoryStream(text == "千代田区" ? longImage : shortImage);
+            return new Bitmap(stream);
+        }, "生成済みPNG")
     {
+    }
+
+    internal FixedTextReplacementPanel(FixedLabelOnMapControl label, Func<string, Bitmap> createImage, string sourceDescription)
+    {
+        _status.Text = $"{sourceDescription} / 左上の現在: 千";
         HorizontalAlignment = HorizontalAlignment.Left;
         VerticalAlignment = VerticalAlignment.Top;
         Margin = new Thickness(12);
@@ -40,13 +50,9 @@ internal sealed class FixedTextReplacementPanel : Border
             var key = nextLong ? "千代田区" : "千";
             try
             {
-                label.ReplaceTextImage(0, key, () =>
-                {
-                    using var stream = new MemoryStream(nextLong ? longImage : shortImage);
-                    return new Bitmap(stream);
-                });
+                label.ReplaceTextImage(0, key, () => createImage(key));
                 _longText = nextLong;
-                _status.Text = $"対象: 9枚の左上 / 現在: {key}";
+                _status.Text = $"{sourceDescription} / 左上の現在: {key}";
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {

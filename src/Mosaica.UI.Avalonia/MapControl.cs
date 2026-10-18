@@ -219,6 +219,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     // Input state must survive retirement of a temporary display image.
     private LngLat? _panInputCenter;
     private bool _panPreviewHeldForBuffer;
+    private bool _panReleaseRequestInProgress;
+    private MapSnapshot? _panReleaseSnapshot;
+    private MapCamera? _panReleaseCamera;
     private PanPreviewImage? _panPreviewImage;
     private PanPreviewImage? _panPreviewRetainedBase;
     private PanPreviewDisplayEligibility? _panPreviewDisplayEligibility;
@@ -1736,21 +1739,28 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage)
     {
+        InvalidatePanBufferGeneration();
         var finalInputCenter = _panInputCenter;
         var hadPreview = _panPreviewImage is not null;
         if (_panPreviewImage is not null)
         {
-            var isTemporaryCandidatePreview = _panPreviewCandidateIdentity is not null;
             if ((finalInputCenter ?? _panPreviewCenter) is { } center)
             {
-                if (_presentationAdapter?.RequestCamera(new MapCamera(center, Zoom)) != true)
-                    ClearPanPreview();
+                var camera = new MapCamera(center, Zoom);
+                HoldVisiblePreviewForPanRelease(camera);
+                _panReleaseRequestInProgress = _panReleaseSnapshot is not null;
+                try
+                {
+                    if (_presentationAdapter?.RequestCamera(camera) != true)
+                        ClearPanPreview();
+                }
+                finally { _panReleaseRequestInProgress = false; }
             }
             else
             {
                 ClearPanPreview();
             }
-            if (isTemporaryCandidatePreview)
+            if (_panPreviewCandidateIdentity is not null)
                 ClearPanPreview();
         }
         if (!hadPreview && _presentationMode == MapPresentationMode.AdapterLive
@@ -1787,6 +1797,13 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     internal void RetireTemporaryPanPreviewForNewRequest()
     {
+        InvalidatePanBufferGeneration();
+        if (Dispatcher.UIThread.CheckAccess() && _panReleaseRequestInProgress) return;
+        if (Dispatcher.UIThread.CheckAccess() && _panReleaseSnapshot is not null)
+        {
+            ClearPanPreview();
+            return;
+        }
         if (global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
             && (_panPreviewCandidateIdentity is not null || _panPreviewHeldForBuffer))
         {
@@ -1794,6 +1811,53 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
         RevokeTemporaryPanPreviewForNewRequest();
+    }
+
+    internal void RetireTemporaryPanPreviewForAppliedSnapshot(MapSnapshot snapshot)
+    {
+        var prior = _panReleaseSnapshot;
+        if (prior is not null && snapshot.IsRunning && snapshot.Camera == _panReleaseCamera
+            && snapshot.Viewport == prior.Viewport && ReferenceEquals(snapshot.Content, prior.Content)
+            && ReferenceEquals(snapshot.Overlays, prior.Overlays)
+            && snapshot.VisibleSourceIds.SequenceEqual(prior.VisibleSourceIds)) return;
+        if (prior is not null)
+        {
+            ClearPanPreview();
+            return;
+        }
+        RetireTemporaryPanPreviewForNewRequest();
+    }
+
+    private void HoldVisiblePreviewForPanRelease(MapCamera camera)
+    {
+        if (_panPreviewImage is not { IsDisplayEligible: true } preview
+            || (!_panPreviewHeldForBuffer && _panPreviewCandidateIdentity is null)
+            || preview.Viewport.Camera.Zoom != camera.Zoom
+            || !PanPreviewIntersects(preview, _panPreviewVisualCenter ?? camera.Center)
+            || _presentationAdapter?.SnapshotForPanRelease is not { IsRunning: true } snapshot)
+            return;
+        if (_panPreviewCandidateIdentity is { } identity
+            && !CanRenderCandidatePreview(identity, preview.Viewport.Camera)) return;
+
+        try
+        {
+            // Keep pixels, not the old candidate's right to be accepted.
+            var eligibility = new PanPreviewDisplayEligibility();
+            var retained = preview.RetainPixels(eligibility);
+            Interlocked.Exchange(ref _panPreviewDisplayEligibility, eligibility)?.Invalidate();
+            preview.InvalidateDisplayEligibility();
+            _panPreviewImage = retained;
+            _panPreviewCandidateIdentity = null;
+            _panPreviewHeldForBuffer = true;
+            _panReleaseSnapshot = snapshot;
+            _panReleaseCamera = camera;
+            preview.Dispose();
+        }
+        catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+        {
+            _presentationAdapter.RecordRenderStageFault(exception);
+            ClearPanPreview();
+        }
     }
 
     internal void RetainTemporaryPanPreviewForPanBuffer()

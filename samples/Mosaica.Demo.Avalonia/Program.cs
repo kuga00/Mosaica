@@ -7,6 +7,12 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--retained-tiles-fixed")
+        {
+            AppBuilder.Configure(() => new App(null, null, retainedTileExperiment: true))
+                .UsePlatformDetect().StartWithClassicDesktopLifetime(args);
+            return;
+        }
         SampleOptions.TryParse(args, out var options, out var error);
         BuildAvaloniaApp(options, error)
             .StartWithClassicDesktopLifetime(args);

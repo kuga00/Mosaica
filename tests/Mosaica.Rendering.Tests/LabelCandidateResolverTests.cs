@@ -6,6 +6,35 @@ namespace Mosaica.Rendering.Tests;
 public sealed class LabelCandidateResolverTests
 {
     [Fact]
+    public void Diagnostic_FixedOverlappingCandidatesKeepTheSameWinner()
+    {
+        var first = Candidate("first", stable: 1);
+        var second = Candidate("second", stable: 2);
+        foreach (var input in new[] { new[] { first, second }, new[] { second, first }, new[] { first, second } })
+        {
+            var result = LabelCandidateResolver.Resolve(input, new LabelCollisionIndex());
+            var winner = Assert.Single(result);
+            Assert.Equal("first", winner.Candidate.GroupId);
+            Assert.Equal(first.ScreenAnchor, winner.ScreenPosition);
+        }
+    }
+
+    [Fact]
+    public void Diagnostic_NewHigherPriorityCandidateReplacesEarlierVisibleLabel()
+    {
+        // No camera motion, pixels, glyphs, icons or IO. Only candidate
+        // availability changes; the resolver starts afresh for each frame.
+        var first = Candidate("first", stable: 1);
+        var second = Candidate("second", stable: 2);
+        var before = LabelCandidateResolver.Resolve(new[] { second }, new LabelCollisionIndex());
+        var after = LabelCandidateResolver.Resolve(new[] { second, first }, new LabelCollisionIndex());
+        var repeated = LabelCandidateResolver.Resolve(new[] { first, second }, new LabelCollisionIndex());
+        Assert.Equal("second", Assert.Single(before).Candidate.GroupId);
+        Assert.Equal("first", Assert.Single(after).Candidate.GroupId);
+        Assert.Equal("first", Assert.Single(repeated).Candidate.GroupId);
+    }
+
+    [Fact]
     public void P94c_A6_CollisionDiagnosticsPreserveWinnerOrderAndDropLoserPayload()
     {
         var diagnostics = new LabelFrameDiagnostics();

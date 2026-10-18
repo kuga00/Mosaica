@@ -25,7 +25,10 @@ public sealed class RealTextImageReplacementTests
     [ExistingTextImagesFact]
     public Task ManualButtonChangesOneRealTextImageAndRestoresIt() => RunReplacement(true);
 
-    private static Task RunReplacement(bool manual) => SampleLifecycleTests.RunOnUiThread(async () =>
+    [ExistingTextImagesFact]
+    public Task ManualButtonGeneratesChangedTextFromLoadedFontOnly() => RunReplacement(true, true);
+
+    private static Task RunReplacement(bool manual, bool generate = false) => SampleLifecycleTests.RunOnUiThread(async () =>
     {
         var directory = Environment.GetEnvironmentVariable("MOSAICA_REAL_LABEL_PREVIEW_DIR")!;
         var paths = Enumerable.Range(0, 9).Select(i => Path.Combine(directory, $"text-{i}.png")).ToArray();
@@ -35,11 +38,16 @@ public sealed class RealTextImageReplacementTests
         string[] keys = ["千", "代", "田", "区", "千代", "代田", "田区", "千代田", "千代田区"];
         var anchor = new Mosaica.Core.LngLat(139.75, 35.68);
         var map = new Mosaica.UI.Avalonia.MapControl { Center = anchor, Zoom = 10 };
+        var rasterizer = generate ? new FixedGlyphTextRasterizer(directory) : null;
+        if (generate) keys[0] = "初期PNG:千";
         using var label = new FixedLabelOnMapControl(map, anchor, paths, 9, keys);
+        if (rasterizer is not null) Assert.True(label.ReplaceTextImage(0, "千", () => rasterizer.CreateBitmap("千")));
         var grid = new Grid();
         grid.Children.Add(map);
         grid.Children.Add(label);
-        var panel = manual ? new FixedTextReplacementPanel(label, bytes[0], bytes[8]) : null;
+        var panel = !manual ? null : rasterizer is null
+            ? new FixedTextReplacementPanel(label, bytes[0], bytes[8])
+            : new FixedTextReplacementPanel(label, rasterizer.CreateBitmap, "フォント(PBF)から生成");
         if (panel is not null) grid.Children.Add(panel);
         var window = new Window { Width = 600, Height = 400, Content = grid };
         try
@@ -59,6 +67,8 @@ public sealed class RealTextImageReplacementTests
                 return decoded.Pixels;
             }
             var initial = Capture();
+            var fontReads = rasterizer?.FontReadCount;
+            if (rasterizer is not null) Assert.Equal(1, rasterizer.BuildCount);
             var initialPanelBounds = panel?.Bounds ?? default;
             void ClickToggle()
             {
@@ -78,10 +88,12 @@ public sealed class RealTextImageReplacementTests
             }
             Assert.False(label.ReplaceTextImage(0, "千", () => LoadImage(0)));
             Assert.Equal(0, factoryCalls);
+            if (rasterizer is not null) Assert.Equal(1, rasterizer.BuildCount);
             Assert.Equal(initial, Capture());
             if (manual) ClickToggle();
             else Assert.True(label.ReplaceTextImage(0, "千代田区", () => LoadImage(8)));
             Assert.Equal(manual ? 0 : 1, factoryCalls);
+            if (rasterizer is not null) Assert.Equal(2, rasterizer.BuildCount);
             var changed = Capture();
             // Only the first cell changes. The other eight cells and the area around them match exactly.
             var changedPixelCount = 0;
@@ -99,10 +111,16 @@ public sealed class RealTextImageReplacementTests
             Assert.True(changedPixelCount > 0);
             Assert.False(label.ReplaceTextImage(0, "千代田区", () => LoadImage(8)));
             Assert.Equal(manual ? 0 : 1, factoryCalls);
+            if (rasterizer is not null) Assert.Equal(2, rasterizer.BuildCount);
             Assert.Equal(changed, Capture());
             if (manual) ClickToggle();
             else Assert.True(label.ReplaceTextImage(0, "千", () => LoadImage(0)));
             Assert.Equal(manual ? 0 : 2, factoryCalls);
+            if (rasterizer is not null)
+            {
+                Assert.Equal(3, rasterizer.BuildCount);
+                Assert.Equal(fontReads, rasterizer.FontReadCount);
+            }
             Assert.Equal(initial, Capture());
             Assert.Equal(anchor, map.Center);
             Assert.Equal(10, map.Zoom);

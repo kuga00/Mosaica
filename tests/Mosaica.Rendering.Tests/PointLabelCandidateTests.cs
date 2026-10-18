@@ -1458,8 +1458,16 @@ public sealed class PointLabelCandidateTests
 
             resolver.Complete("0-255");
             await WaitUntilAsync(() => resolver.RequestedRanges.Contains("768-1023", StringComparer.Ordinal));
+            var lowAfterFirstArrival = planner.PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))], lowView);
+            Assert.All(baselineGroups, group => Assert.Contains(group,
+                lowAfterFirstArrival.Candidates.Select(candidate => candidate.Candidate.GroupId)));
             resolver.Complete("512-767");
             await WaitUntilAsync(() => resolver.RequestedRanges.Contains("1024-1279", StringComparer.Ordinal));
+            var lowAfterSecondArrival = planner.PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))], lowView);
+            Assert.All(lowAfterFirstArrival.Candidates, candidate => Assert.Contains(candidate.Candidate.GroupId,
+                lowAfterSecondArrival.Candidates.Select(value => value.Candidate.GroupId)));
             resolver.Complete("1024-1279");
             await WaitUntilAsync(() => resolver.RequestedRanges.Contains("1280-1535", StringComparer.Ordinal));
             resolver.Complete("768-1023");
@@ -1501,6 +1509,19 @@ public sealed class PointLabelCandidateTests
                 .Select(static candidate => candidate.Candidate.GroupId)
                 .OrderBy(static value => value, StringComparer.Ordinal));
             Assert.Equal(6, resolver.RequestedRanges.Count);
+
+            // Fixed viewport, prepared tiles and ready assets: compare both
+            // candidate identity and position, not merely the final count.
+            var expectedStatic = settled.Candidates.Select(candidate =>
+                (candidate.Candidate.GroupId, candidate.Candidate.ScreenAnchor, candidate.Layout.Text)).ToArray();
+            for (var pass = 0; pass < 3; pass++)
+            {
+                var staticFrame = planner.PrepareFrame(
+                    [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))], highView);
+                Assert.Equal(expectedStatic, staticFrame.Candidates.Select(candidate =>
+                    (candidate.Candidate.GroupId, candidate.Candidate.ScreenAnchor, candidate.Layout.Text)));
+                Assert.Equal(6, resolver.RequestedRanges.Count);
+            }
 
             // A small drag changes screen coordinates but not the stable
             // identity set, and therefore must not refetch or replace labels.

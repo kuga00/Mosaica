@@ -102,18 +102,10 @@ internal sealed class AcceptedFrameLifetime
         {
             if (_bufferedImage is not null) return _bufferedImage;
             var viewport = Frame.Viewport;
-            var size = viewport.Metrics.PhysicalSize;
-            using var raster = SKSurface.Create(new SKImageInfo(
-                checked((int)Math.Ceiling(size.Width)),
-                checked((int)Math.Ceiling(size.Height)),
-                SKColorType.Rgba8888,
-                SKAlphaType.Premul)) ?? throw new InvalidOperationException("Buffered map surface could not be created.");
-            raster.Canvas.Scale((float)viewport.Metrics.DeviceScale);
-            using var surface = SkiaRenderSurface.Borrow(
-                raster.Canvas, size, new PhysicalPoint(0, 0), canvasHasDeviceScale: true);
+            using var surface = SkiaRenderSurface.CreateOwned(viewport.Metrics);
             Frame.Render(surface);
-            raster.Canvas.Flush();
-            return _bufferedImage = raster.Snapshot();
+            surface.Canvas.Flush();
+            return _bufferedImage = surface.OwnedSurface!.Snapshot();
         }
     }
 

@@ -8,16 +8,18 @@ public sealed partial class App : Application
 {
     private readonly SampleOptions? _options;
     private readonly string? _usageError;
+    private readonly bool _retainedTileExperiment;
 
     public App()
         : this(null, null)
     {
     }
 
-    internal App(SampleOptions? options, string? usageError)
+    internal App(SampleOptions? options, string? usageError, bool retainedTileExperiment = false)
     {
         _options = options;
         _usageError = usageError;
+        _retainedTileExperiment = retainedTileExperiment;
     }
 
     public override void Initialize() => AvaloniaXamlLoader.Load(this);
@@ -26,6 +28,12 @@ public sealed partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
+            if (_retainedTileExperiment)
+            {
+                desktop.MainWindow = new RetainedTileExperimentWindow();
+                base.OnFrameworkInitializationCompleted();
+                return;
+            }
             var fixedLabelImage = Environment.GetEnvironmentVariable("MOSAICA_FIXED_LABEL_IMAGE");
             var onMapImage = Environment.GetEnvironmentVariable("MOSAICA_FIXED_LABEL_ON_MAP");
             if (!string.IsNullOrWhiteSpace(onMapImage))
@@ -39,7 +47,8 @@ public sealed partial class App : Application
                 var window = new MainWindow(options with { NoSymbols = true, ShowOverlays = false }, null);
                 window.AddFixedLabelComparison(onMapImage, new Mosaica.Core.LngLat(options.Longitude, options.Latitude), count,
                     Environment.GetEnvironmentVariable("MOSAICA_FIXED_LABEL_DIFFERENT_TEXT") == "1",
-                    Environment.GetEnvironmentVariable("MOSAICA_FIXED_LABEL_MANUAL_REPLACEMENT") == "1");
+                    Environment.GetEnvironmentVariable("MOSAICA_FIXED_LABEL_MANUAL_REPLACEMENT") == "1",
+                    Environment.GetEnvironmentVariable("MOSAICA_FIXED_LABEL_FONT_DIRECTORY"));
                 desktop.MainWindow = window;
             }
             else

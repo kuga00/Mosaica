@@ -95,7 +95,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     {
         _control = control ?? throw new ArgumentNullException(nameof(control));
         _attached = attached;
-        _session = new MultiSourceMapSession(CreateViewport(new MapCamera(new LngLat(0, 0), 0), new MapViewport(0, 0, 1)));
+        _session = new MultiSourceMapSession(CreateViewport(new MapCamera(new LngLat(0, 0), 0), new MapViewport(0, 0, 1)),
+            enableRetainedTilePresentation: control.RetainedTileExperiment);
         _session.FrameInvalidated += OnFrameInvalidated;
     }
 
@@ -252,6 +253,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal Func<Task>? BeforeSessionDisposeForTesting { get; set; }
     internal Exception? FaultForTesting { get { lock (_gate) return _fault; } }
     internal MapSnapshot? SnapshotForTesting { get { lock (_gate) return _snapshot; } }
+    internal MapSnapshot? SnapshotForPanRelease { get { lock (_gate) return _snapshot; } }
     internal Action<MapSnapshot>? BeforeApplyOnUiForTesting { get; set; }
     internal Action<HostingInputOriginResult>? BeforeInputOriginResultForTesting { get; set; }
     internal ViewportSnapshot SessionViewportForTesting => _session.ViewportForTesting;
@@ -393,10 +395,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 && candidate.Identity.SnapshotRevision == _acceptedRevision;
     }
 
-    internal void CompletePanBufferCandidate()
+    internal void CompletePanBufferCandidate(long generation)
     {
-        lock (_gate) _panBufferGeneration = null;
+        lock (_gate)
+            if (_panBufferGeneration == generation) _panBufferGeneration = null;
     }
+
+    internal long? PanBufferGenerationForTesting { get { lock (_gate) return _panBufferGeneration; } }
 
     internal MultiSourceMapFrame? TryAcquireFrame() => TryAcquireFrameCandidate()?.Frame;
 
@@ -670,7 +675,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             return;
         }
 
-        _control.RetireTemporaryPanPreviewForNewRequest();
+        _control.RetireTemporaryPanPreviewForAppliedSnapshot(snapshot);
         if (!IsCurrentApply(applyAttempt)) return;
 
         var equal = false;
@@ -1633,6 +1638,14 @@ public sealed partial class MapControl
             return true;
         }
 
+        // An in-flight candidate belongs exclusively to the worker. Do not
+        // acquire more session frames or wait on its raster lock from the UI.
+        if (_panBufferWork is not null && _isPanning && _panPreviewImage is not null)
+        {
+            RenderPanPreview(context);
+            return true;
+        }
+
         var traceRequestIdentity = _frameTraceCollector is null
             ? default
             : _presentationAdapter!.GetFrameTraceRequestIdentity();
@@ -1688,34 +1701,7 @@ public sealed partial class MapControl
                         ? IsFrameCurrentWithTrace(candidate.Identity, currentTrace1)
                         : _presentationAdapter.IsFrameCurrent(candidate.Identity)))))
         {
-            var owned = false;
-            try
-            {
-                var previewLifetime = new AcceptedFrameLifetime(candidate.Frame);
-                using var previewOwner = previewLifetime.AcquireOwnerReference();
-                owned = true;
-                var replacement = PanPreviewImage.Capture(
-                    previewLifetime, candidate.Snapshot, candidateTraceContext);
-                var previous = _panPreviewImage;
-                _panPreviewImage = replacement;
-                if (_panPreviewHeldForBuffer)
-                {
-                    _panPreviewHeldForBuffer = false;
-                    System.Threading.Interlocked.Exchange(ref _panPreviewDisplayEligibility, null)?.Invalidate();
-                }
-                previous.Dispose();
-            }
-            catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
-            {
-                if (candidateTraceContext is { } failedCaptureTrace)
-                    RecordFrameTrace(failedCaptureTrace.Event(
-                        FrameTraceStage.Image,
-                        FrameTraceReason.ImageAbsent,
-                        error: FrameTraceClassification.Classify(exception)));
-                _presentationAdapter.RecordRenderStageFault(exception);
-                if (!owned) candidate.Frame.Dispose();
-            }
-            finally { _presentationAdapter.CompletePanBufferCandidate(); }
+            StartPanBufferGeneration(candidate, candidateTraceContext);
             RenderPanPreview(context);
             return true;
         }
@@ -1773,6 +1759,7 @@ public sealed partial class MapControl
 
         if (_panPreviewImage is { } retainedPreview
             && !_isPanning
+            && _panReleaseSnapshot is null
             && candidate is { Identity: { IsComplete: false } } progressCandidate)
         {
             candidateCurrentForDecision = candidateTraceContext is { } currentTrace2
@@ -2274,6 +2261,7 @@ public sealed partial class MapControl
 
     private void ClearPanPreview(bool suppressAcceptedFrame = true)
     {
+        InvalidatePanBufferGeneration();
         var preview = _panPreviewImage;
         var retainedBase = _panPreviewRetainedBase;
         var displayEligibility = System.Threading.Interlocked.Exchange(
@@ -2284,6 +2272,8 @@ public sealed partial class MapControl
         _panPreviewRetainedBase = null;
         _panPreviewCandidateIdentity = null;
         _panPreviewHeldForBuffer = false;
+        _panReleaseSnapshot = null;
+        _panReleaseCamera = null;
         _panPreviewCenter = null;
         _panPreviewVisualCenter = null;
         if (wasTemporaryCandidatePreview && suppressAcceptedFrame)

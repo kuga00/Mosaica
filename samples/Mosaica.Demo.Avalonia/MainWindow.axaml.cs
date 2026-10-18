@@ -63,16 +63,26 @@ public sealed partial class MainWindow : Window
     internal MapControl MapForTesting => Map;
 
     internal void AddFixedLabelComparison(string imagePath, Mosaica.Core.LngLat anchor, int labelCount = 1, bool differentText = false,
-        bool manualReplacement = false)
+        bool manualReplacement = false, string? fontDirectory = null)
     {
         if (manualReplacement && !differentText) throw new ArgumentException("手動差し替えは9種類の文字比較でのみ使用できます。", nameof(manualReplacement));
         if (differentText && labelCount != 9) throw new ArgumentException("異なる文字列の比較は9か所だけです。", nameof(labelCount));
+        if (fontDirectory is not null && !manualReplacement) throw new ArgumentException("フォント生成は手動差し替え比較でのみ使用できます。", nameof(fontDirectory));
         var paths = differentText
             ? Enumerable.Range(0, 9).Select(i => Path.Combine(Path.GetDirectoryName(imagePath)!, $"text-{i}.png")).ToArray()
             : new[] { imagePath };
-        var label = new FixedLabelOnMapControl(Map, anchor, paths, labelCount, differentText
+        var rasterizer = fontDirectory is null ? null : new FixedGlyphTextRasterizer(fontDirectory);
+        var keys = differentText
             ? new[] { "千", "代", "田", "区", "千代", "代田", "田区", "千代田", "千代田区" }
-            : null);
+            : null;
+        if (rasterizer is not null) keys![0] = "初期PNG:千";
+        var label = new FixedLabelOnMapControl(Map, anchor, paths, labelCount, keys);
+        // Create image 0 through the same path too, so a round trip does not mix in the quality difference of the PNG.
+        try
+        {
+            if (rasterizer is not null) label.ReplaceTextImage(0, "千", () => rasterizer.CreateBitmap("千"));
+        }
+        catch { label.Dispose(); throw; }
         ((Grid)Content!).Children.Add(label);
         Title = differentText
             ? "Mosaica — 文字なし地図＋異なる固定文字画像9種類（仮配置・地名ではない）"
@@ -80,8 +90,11 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) => label.Dispose();
         if (manualReplacement)
         {
-            var panel = new FixedTextReplacementPanel(label, File.ReadAllBytes(paths[0]), File.ReadAllBytes(paths[8]));
+            var panel = rasterizer is null
+                ? new FixedTextReplacementPanel(label, File.ReadAllBytes(paths[0]), File.ReadAllBytes(paths[8]))
+                : new FixedTextReplacementPanel(label, rasterizer.CreateBitmap, "フォント(PBF)から生成");
             ((Grid)Content!).Children.Add(panel);
+            if (rasterizer is not null) Title += " / 0番をPBFから生成";
         }
     }
 

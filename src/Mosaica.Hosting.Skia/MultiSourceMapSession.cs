@@ -28,7 +28,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private Task? _lastRetirementTrackingCompletionForTesting;
     private SourceTileBranch[] _branches = [];
     private Task[] _branchMonitorTasks = [];
-    private readonly HashSet<Task> _liveBranchMonitors = [];
+    private readonly Dictionary<Task, BranchMonitor> _liveBranchMonitors = [];
     private Exception? _firstBranchMonitorFault;
     internal Action<long>? BeforeBranchMonitorAdmissionForTesting { get; set; }
     private StyleRuntimeBinding? _runtimeBinding;
@@ -474,6 +474,11 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     _invalidationSequence = nextSequence;
                     _lastIssuedSequence = -1;
                     _currentR0Correlation = correlation;
+                    // A ready snapshot can still have a progress notification awaiting admission.
+                    foreach (var (task, monitor) in _liveBranchMonitors)
+                        if (!task.IsCompleted && _branches.Contains(monitor.Branch)
+                            && ReferenceEquals(monitor.Branch.CurrentSubmission, monitor.Submission))
+                            monitor.Generation = _generation;
                     if (restartMonitor)
                         _branchMonitorTasks = [StartBranchMonitorLocked(_branches[0],
                             _branches[0].CurrentSubmission, _generation)];
@@ -1342,14 +1347,38 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SourceTileBranch.SubmissionSnapshot submission, long generation)
     {
         ThrowIfDisposedLocked();
-        var task = MonitorBranchAsync(branch, submission, generation);
-        _liveBranchMonitors.Add(task);
+        foreach (var (existingTask, existing) in _liveBranchMonitors)
+        {
+            if (!existingTask.IsCompleted && ReferenceEquals(existing.Branch, branch)
+                && ReferenceEquals(existing.Submission, submission))
+            {
+                existing.Generation = generation;
+                return existingTask;
+            }
+        }
+        var monitor = new BranchMonitor(branch, submission, generation);
+        var task = MonitorBranchAsync(monitor);
+        _liveBranchMonitors.Add(task, monitor);
         _ = task.ContinueWith(completed =>
         {
-            lock (_gate) ObserveBranchMonitorCompletionLocked(completed);
-            AfterBranchMonitorTrackingForTesting?.Invoke(generation);
+            long completedGeneration;
+            lock (_gate)
+            {
+                completedGeneration = monitor.Generation;
+                ObserveBranchMonitorCompletionLocked(completed);
+            }
+            AfterBranchMonitorTrackingForTesting?.Invoke(completedGeneration);
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         return task;
+    }
+
+    private sealed class BranchMonitor(SourceTileBranch branch,
+        SourceTileBranch.SubmissionSnapshot submission, long generation)
+    {
+        internal SourceTileBranch Branch { get; } = branch;
+        internal SourceTileBranch.SubmissionSnapshot Submission { get; } = submission;
+        // Read and updated under the session gate; one task follows one immutable snapshot.
+        internal long Generation { get; set; } = generation;
     }
 
     private void ObserveBranchMonitorCompletionLocked(Task task)
@@ -1358,19 +1387,23 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         _liveBranchMonitors.Remove(task);
     }
 
-    private async Task MonitorBranchAsync(SourceTileBranch branch,
-        SourceTileBranch.SubmissionSnapshot submission, long generation)
+    private async Task MonitorBranchAsync(BranchMonitor monitor)
     {
         try
         {
-            while (await branch.WaitForProgressAsync(submission, _lifetime.Token).ConfigureAwait(false))
+            while (await monitor.Branch.WaitForProgressAsync(monitor.Submission, _lifetime.Token).ConfigureAwait(false))
             {
+                long generation;
+                lock (_gate) generation = monitor.Generation;
                 BeforeBranchMonitorAdmissionForTesting?.Invoke(generation);
                 lock (_gate)
                 {
-                    if (_disposed || !_running || generation != _generation || !_branches.Contains(branch)) return;
+                    generation = monitor.Generation;
+                    if (_disposed || !_running || generation != _generation
+                        || !_branches.Contains(monitor.Branch)
+                        || !ReferenceEquals(monitor.Branch.CurrentSubmission, monitor.Submission)) return;
+                    QueueInvalidation(generation);
                 }
-                QueueInvalidation(generation);
             }
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
@@ -1504,7 +1537,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             branches = _branches;
             runtime = _runtime;
             prior = _retirements.ToArray();
-            monitors = _liveBranchMonitors.ToArray();
+            monitors = _liveBranchMonitors.Keys.ToArray();
             _branches = [];
             _branchMonitorTasks = [];
             _runtime = null;

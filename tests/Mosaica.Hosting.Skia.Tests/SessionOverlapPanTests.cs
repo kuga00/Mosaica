@@ -29,7 +29,8 @@ public sealed class SessionOverlapPanTests
         using var releasePan = new ManualResetEventSlim();
         MultiSourceMapFrame? latest = null;
         var initialGeneration = session.Generation;
-        var finalGeneration = initialGeneration + 2;
+        var transitions = sameCoverage ? 34 : 2;
+        var finalGeneration = initialGeneration + transitions;
         var oldTracked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var notifications = new ConcurrentQueue<long>();
         var pan = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -37,13 +38,14 @@ public sealed class SessionOverlapPanTests
         var deliveries = 0;
         session.BeforeBranchMonitorAdmissionForTesting = generation =>
         {
+            if (sameCoverage) return; // Shared snapshot has one task, not a superseded middle task.
             if (generation != initialGeneration + 1) return;
             oldMonitorEntered.Set();
             if (!releaseOldMonitor.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("middle monitor");
         };
         session.AfterBranchMonitorTrackingForTesting = generation =>
         {
-            if (generation == initialGeneration + 1) oldTracked.TrySetResult();
+            if (generation == (sameCoverage ? finalGeneration : initialGeneration + 1)) oldTracked.TrySetResult();
         };
         session.FrameInvalidated += (_, args) =>
         {
@@ -70,6 +72,21 @@ public sealed class SessionOverlapPanTests
             var cToken = await fixture.CToken.Task.WaitAsync(timeout.Token);
             var oldWait = middle.Handle!.WaitForOutcomeAsync(C, timeout.Token).AsTask();
             Assert.False(oldWait.IsCompleted);
+            if (sameCoverage)
+                for (var index = 0; index < 32; index++)
+                {
+                    session.SetViewport(At(index % 2 == 0 ? 704 : 640));
+                    Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+                    Assert.Same(runtime, session.RuntimeForTesting);
+                    Assert.Same(preparer, session.PreparerForTesting);
+                    Assert.Same(pass, session.LabelPassForTesting);
+                    Assert.Same(middle, branch.CurrentSubmission);
+                    Assert.Same(middle.Handle, branch.CurrentSubmission.Handle);
+                    Assert.Equal(1, session.LiveBranchMonitorCountForTesting);
+                    Assert.Equal(1, fixture.Fetches[C]);
+                    Assert.False(cToken.IsCancellationRequested);
+                    Assert.False(oldWait.IsCompleted);
+                }
             var finalLeft = sameCoverage ? 704 : 1152;
             session.SetViewport(At(finalLeft));
             var current = branch.CurrentSubmission;
@@ -84,7 +101,7 @@ public sealed class SessionOverlapPanTests
             }
             else Assert.NotSame(middle.Handle, current.Handle);
             Assert.Equal(finalGeneration, session.Generation);
-            Assert.Equal(revision + 2, session.SubmissionRevision);
+            Assert.Equal(revision + transitions, session.SubmissionRevision);
             var d = new TileId(14, 8195, 8192);
             var expectedTiles = sameCoverage ? new[] { B, C } : new[] { C, d };
             Assert.Equal(expectedTiles.Select(tile => new TilePlacement(tile, 0)), current.Targets);
@@ -96,22 +113,26 @@ public sealed class SessionOverlapPanTests
             try { Assert.False(c.Outcome.IsTerminal); Assert.Null(c.Lease); }
             finally { c.Lease?.Dispose(); }
             if (!sameCoverage) Assert.True(oldMonitorEntered.Wait(TimeSpan.FromSeconds(10)));
-            Assert.True(session.LiveBranchMonitorCountForTesting >= 2);
+            if (sameCoverage) Assert.Equal(1, session.LiveBranchMonitorCountForTesting);
+            else Assert.True(session.LiveBranchMonitorCountForTesting >= 2);
             var panSequence = await pan.Task.WaitAsync(timeout.Token);
             notifications.Clear(); // The final pan handler is blocked; later deliveries must be current.
-            // Different coverage wakes the old monitor as Superseded; same coverage wakes it only on C.
-            if (sameCoverage)
+            // Only different coverage has an old snapshot/task to retire before C arrives.
+            if (!sameCoverage)
             {
-                fixture.ReleaseC.TrySetResult();
-                Assert.True(oldMonitorEntered.Wait(TimeSpan.FromSeconds(10)));
+                releaseOldMonitor.Set();
+                await oldTracked.Task.WaitAsync(timeout.Token);
             }
-            releaseOldMonitor.Set();
-            await oldTracked.Task.WaitAsync(timeout.Token);
             fixture.ReleaseC.TrySetResult();
             if (sameCoverage)
                 Assert.Equal(TileLoadOutcomeKind.Ready, (await oldWait.WaitAsync(timeout.Token)).Kind);
             await fixture.Ready();
             await session.BranchMonitoringCompletionForTesting.WaitAsync(timeout.Token);
+            if (sameCoverage)
+            {
+                await oldTracked.Task.WaitAsync(timeout.Token);
+                Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
+            }
             releasePan.Set();
             Assert.True(await completion.Task.WaitAsync(timeout.Token) > panSequence);
             Assert.All(notifications, generation => Assert.Equal(finalGeneration, generation));
@@ -172,6 +193,80 @@ public sealed class SessionOverlapPanTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task SharedMonitorRetargetsAfterProgressBeforeAdmission(bool failPreflight)
+    {
+        await using var fixture = await Fixture.Create();
+        var session = fixture.Session;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var releasePan = new ManualResetEventSlim();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var middleGeneration = session.Generation + 1;
+        var finalGeneration = middleGeneration + 1;
+        var pan = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tracked = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        session.BeforeBranchMonitorAdmissionForTesting = generation =>
+        {
+            if (generation != middleGeneration) return;
+            entered.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("shared admission");
+        };
+        session.AfterBranchMonitorTrackingForTesting = generation =>
+        {
+            if (generation == finalGeneration) tracked.TrySetResult(generation);
+        };
+        session.FrameInvalidated += (_, args) =>
+        {
+            if (args.Generation != finalGeneration) return;
+            if (Interlocked.Increment(ref count) == 1)
+            {
+                pan.TrySetResult(args.Sequence);
+                if (!releasePan.Wait(TimeSpan.FromSeconds(10)))
+                    completion.TrySetException(new TimeoutException("shared pan"));
+            }
+            else completion.TrySetResult(args.Sequence);
+        };
+        try
+        {
+            session.SetViewport(At(640));
+            await fixture.CRequested.Task.WaitAsync(timeout.Token);
+            var snapshot = Assert.Single(session.BranchesForTesting).CurrentSubmission;
+            var monitor = session.BranchMonitoringCompletionForTesting;
+            fixture.ReleaseC.TrySetResult();
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            await fixture.Ready(); // All tiles ready, but the one monitor has not admitted its notification.
+            if (failPreflight)
+            {
+                var error = new InvalidOperationException("shared preflight");
+                session.SubmissionFailureForTesting = () => error;
+                Assert.Same(error, Assert.Throws<InvalidOperationException>(() => session.SetViewport(At(704))));
+                Assert.Equal(middleGeneration, session.Generation);
+                Assert.Equal(At(640), session.ViewportForTesting);
+                session.SubmissionFailureForTesting = null;
+            }
+            session.SetViewport(At(704));
+            Assert.Same(snapshot, Assert.Single(session.BranchesForTesting).CurrentSubmission);
+            Assert.False(monitor.IsCompleted);
+            Assert.Equal(1, session.LiveBranchMonitorCountForTesting);
+            var panSequence = await pan.Task.WaitAsync(timeout.Token);
+            release.Set();
+            await monitor.WaitAsync(timeout.Token);
+            Assert.Equal(finalGeneration, await tracked.Task.WaitAsync(timeout.Token));
+            Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
+            releasePan.Set();
+            Assert.True(await completion.Task.WaitAsync(timeout.Token) > panSequence);
+            using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+            Assert.True(frame.IsComplete);
+            Assert.Equal(At(704), frame.Viewport);
+        }
+        finally { release.Set(); releasePan.Set(); fixture.ReleaseC.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [InlineData(false, true)]
     [InlineData(true, true)]
     public async Task PendingOverlapPreflightFailureKeepsMiddleRequest(bool cacheFailure, bool sameCoverage = false)
@@ -193,6 +288,7 @@ public sealed class SessionOverlapPanTests
         Assert.Equal(At(640), session.ViewportForTesting);
         Assert.Equal(revision, session.SubmissionRevision);
         Assert.Equal(generation, session.Generation);
+        if (sameCoverage) Assert.Equal(1, session.LiveBranchMonitorCountForTesting);
         session.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = null;
         session.SubmissionFailureForTesting = null;
         session.SetViewport(At(finalLeft));
@@ -214,6 +310,12 @@ public sealed class SessionOverlapPanTests
         {
             fixture.Session.SetViewport(At(640));
             var token = await fixture.CToken.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (sameCoverage)
+                for (var index = 0; index < 32; index++)
+                {
+                    fixture.Session.SetViewport(At(index % 2 == 0 ? 704 : 640));
+                    Assert.Equal(1, fixture.Session.LiveBranchMonitorCountForTesting);
+                }
             fixture.Session.SetViewport(At(sameCoverage ? 704 : 1152));
             var currentMonitor = fixture.Session.BranchMonitoringCompletionForTesting;
             if (stop) fixture.Session.Stop();

@@ -759,6 +759,19 @@ internal sealed class PointLabelCandidatePlanner
             presentationLease);
     }
 
+    internal PointLabelFrameResult PrepareFrameWithAssetReadiness(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible,
+        ViewportSnapshot viewport,
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease,
+        FrameBuildPermit permit,
+        Func<FrameAssetDemandReadiness, IDisposable?> afterAssetsPrepared)
+    {
+        if (!_runtime.ValidateFrameBuildPermit(permit)) throw new ObjectDisposedException(nameof(FrameBuildPermit));
+        using var scope = _runtime.EnterFrameBuildPermit(permit);
+        return PrepareFrameCoreUnscoped(visible, viewport, permit, 32, hostingFrame, presentationLease, afterAssetsPrepared);
+    }
+
     private PointLabelFrameResult PrepareFrameCore(
         IReadOnlyList<VisiblePreparedSymbolTile> visible,
         ViewportSnapshot viewport,
@@ -786,7 +799,8 @@ internal sealed class PointLabelCandidatePlanner
         FrameBuildPermit? permit,
         int maxRetryAttempts,
         HostingFrameId? hostingFrame,
-        LabelPathPresentationLease? presentationLease)
+        LabelPathPresentationLease? presentationLease,
+        Func<FrameAssetDemandReadiness, IDisposable?>? afterAssetsPrepared = null)
     {
         ArgumentNullException.ThrowIfNull(visible);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -1016,6 +1030,11 @@ internal sealed class PointLabelCandidatePlanner
                 }
             }
         }
+
+        // The live locals are the frame-local selection snapshot. Keep the
+        // same paths, demands, icon intents, draw pins and diagnostic scope.
+        using var assetPhaseScope = afterAssetsPrepared?.Invoke(
+            _runtime.GetSelectedFrameAssetReadiness(textWorkingSet.Demands, spriteRatio));
 
         foreach (var item in visible)
         {

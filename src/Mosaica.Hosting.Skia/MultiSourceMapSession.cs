@@ -763,56 +763,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             Volatile.Write(ref _lastCapturedLeaseCountForTesting, leases.Count);
             AfterBranchCaptureForTesting?.Invoke();
 
-            var preparedSymbols = new List<PreparedSymbolTileData>();
-            foreach (var lease in leases)
-            {
-                using var pin = lease.AcquireDrawPin();
-                if (pin.Raw.PreparedSymbols is { } prepared) preparedSymbols.Add(prepared);
-            }
-            var assetReadiness = runtime.EnsureFrameAssetDemands(preparedSymbols, viewport.Metrics.DeviceScale);
-
-            var complete = captures.All(static item => item.Capture.IsComplete)
-                && assetReadiness.IsResolved;
-            if (!complete && captures.All(static item => !item.Capture.HasDrawable))
-            {
-                rollback.ThrowIfFailed(rollback.Rollback(null, LabelPresentationTerminalReason.FrameBuildAborted));
-                return null;
-            }
-
-            var linePromotionDigest = ComputeLinePhasePromotionInputDigest(captures, runtime);
+            var complete = false;
+            ulong linePromotionDigest = 0;
             LinePhasePresentationToken? linePhaseToken = null;
-            lock (_gate)
-            {
-                if (!_disposed && _running && generation == _generation
-                    && revision == _submissionRevision && sequence == _invalidationSequence
-                    && ReferenceEquals(runtime, _runtime) && ReferenceEquals(branches, _branches))
-                {
-                    linePhaseToken = EnsureLinePhaseTokenLocked(
-                        runtime,
-                        generation,
-                        sequence,
-                        linePromotionDigest);
-                }
-            }
-            if (complete && linePhaseToken is not null)
-            {
-                if (!linePhaseToken.TryAcquireBuildAttempt(
-                        out var lineBuildOwner,
-                        out var buildAttemptSequence)
-                    || lineBuildOwner is null)
-                {
-                    rollback.ThrowIfFailed(rollback.Rollback(
-                        null,
-                        LabelPresentationTerminalReason.FrameBuildAborted));
-                    return null;
-                }
-
-                linePhaseContext = new LineRepeatPhaseBuildContext(
-                    linePhaseToken,
-                    lineBuildOwner,
-                    buildAttemptSequence,
-                    runtime.LineLabelPrerequisiteRevision);
-            }
 
             var items = new List<SourceLayerFrameItem<SkiaPreparedTile>>();
             var layerIndexes = style.Layers
@@ -878,7 +831,27 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         presentationLease,
                         hostingFrame,
                         permit,
-                        CancellationToken.None);
+                        CancellationToken.None,
+                        readiness =>
+                        {
+                            complete = captures.All(static item => item.Capture.IsComplete) && readiness.IsResolved;
+                            if (!complete && captures.All(static item => !item.Capture.HasDrawable))
+                                throw new FrameAssetsUnavailableException();
+                            linePromotionDigest = ComputeLinePhasePromotionInputDigest(captures, runtime);
+                            lock (_gate)
+                            {
+                                if (!_disposed && _running && generation == _generation
+                                    && revision == _submissionRevision && sequence == _invalidationSequence
+                                    && ReferenceEquals(runtime, _runtime) && ReferenceEquals(branches, _branches))
+                                    linePhaseToken = EnsureLinePhaseTokenLocked(runtime, generation, sequence, linePromotionDigest);
+                            }
+                            if (!complete || linePhaseToken is null) return null;
+                            if (!linePhaseToken.TryAcquireBuildAttempt(out var owner, out var attemptSequence) || owner is null)
+                                throw new FrameAssetsUnavailableException();
+                            linePhaseContext = new LineRepeatPhaseBuildContext(linePhaseToken, owner,
+                                attemptSequence, runtime.LineLabelPrerequisiteRevision);
+                            return runtime.EnterLineRepeatPhaseBuildContext(linePhaseContext);
+                        });
                 }
                 finally
                 {
@@ -956,6 +929,11 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 acquiredCapture.TryWriteFrameAcquired(sequence, hostingFrame);
             return frame;
         }
+        catch (FrameAssetsUnavailableException)
+        {
+            rollback.ThrowIfFailed(rollback.Rollback(null, LabelPresentationTerminalReason.FrameBuildAborted));
+            return null;
+        }
         catch (Exception exception)
         {
             var primary = ExceptionDispatchInfo.Capture(exception);
@@ -980,6 +958,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             }
         }
     }
+
+    private sealed class FrameAssetsUnavailableException : Exception;
 
     private LinePhasePresentationToken? EnsureLinePhaseTokenLocked(
         SymbolPreparationRuntime runtime,

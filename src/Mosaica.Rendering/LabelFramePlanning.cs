@@ -563,13 +563,28 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             presentationLease);
     }
 
+    internal ResolvedLabelFramePlan<TPrepared> PrepareFrameWithAssetReadiness(
+        IReadOnlyList<LabelFrameItem<TPrepared>> items,
+        ViewportSnapshot viewport,
+        HostingFrameId hostingFrame,
+        LabelPathPresentationLease? presentationLease,
+        FrameBuildPermit permit,
+        CancellationToken cancellationToken,
+        Func<FrameAssetDemandReadiness, IDisposable?> afterAssetsPrepared)
+    {
+        if (!_candidatePlanner.Runtime.ValidateFrameBuildPermit(permit)) throw new ObjectDisposedException(nameof(FrameBuildPermit));
+        using var scope = _candidatePlanner.Runtime.EnterFrameBuildPermit(permit);
+        return PrepareFrameCore(items, viewport, cancellationToken, permit, hostingFrame, presentationLease, afterAssetsPrepared);
+    }
+
     private ResolvedLabelFramePlan<TPrepared> PrepareFrameCore(
         IReadOnlyList<LabelFrameItem<TPrepared>> items,
         ViewportSnapshot viewport,
         CancellationToken cancellationToken,
         FrameBuildPermit? permit,
         HostingFrameId? hostingFrame,
-        LabelPathPresentationLease? presentationLease)
+        LabelPathPresentationLease? presentationLease,
+        Func<FrameAssetDemandReadiness, IDisposable?>? afterAssetsPrepared = null)
     {
         ArgumentNullException.ThrowIfNull(items);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -608,6 +623,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         cancellationToken.ThrowIfCancellationRequested();
         if (itemSnapshot.Length == 0)
         {
+            using var assetScope = afterAssetsPrepared?.Invoke(new FrameAssetDemandReadiness(true, true));
             return new ResolvedLabelFramePlan<TPrepared>(
                 Array.Empty<LabelPlacementResult>(),
                 Array.Empty<LeaseDrawPin<TPrepared>>());
@@ -655,6 +671,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             cancellationToken.ThrowIfCancellationRequested();
             if (visible.Count == 0)
             {
+                using var assetScope = afterAssetsPrepared?.Invoke(new FrameAssetDemandReadiness(true, true));
                 // The plan still owns all acquired pins, but neither frame
                 // stage has work to perform for an all-null extraction.
                 return new ResolvedLabelFramePlan<TPrepared>(
@@ -664,7 +681,10 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
 
             _testHooks?.BeforeCandidatePlanner?.Invoke();
             cancellationToken.ThrowIfCancellationRequested();
-            var frame = frameResult = _testHooks?.CandidateFrameFactory?.Invoke(visible, viewport)
+            var frame = frameResult = afterAssetsPrepared is not null
+                ? _candidatePlanner.PrepareFrameWithAssetReadiness(visible, viewport, hostingFrame, presentationLease,
+                    permit!, afterAssetsPrepared)
+                : _testHooks?.CandidateFrameFactory?.Invoke(visible, viewport)
                 ?? (permit is null
                     ? presentationLease is not null
                         ? _candidatePlanner.PrepareFrame(visible, viewport, presentationLease)

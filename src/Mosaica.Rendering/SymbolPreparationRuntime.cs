@@ -321,6 +321,19 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         return new FrameAssetDemandReadiness(glyphsResolved, spritesResolved);
     }
 
+    // This reads only the frame's already-selected demands. It must not seed
+    // work from all prepared requests or perform a second working-set selection.
+    internal FrameAssetDemandReadiness GetSelectedFrameAssetReadiness(
+        IReadOnlyList<VisibleGlyphDemand> selectedDemands,
+        SpritePixelRatio? spriteRatio)
+    {
+        var glyphsResolved = selectedDemands.All(demand => _glyphManager.IsDemandResolved(
+            demand.Request.FontStack, demand.Request.RepresentativeCodePoint));
+        var spritesResolved = spriteRatio is null || _spriteManager is null
+            || _spriteManager.IsDemandResolved(spriteRatio.Value);
+        return new FrameAssetDemandReadiness(glyphsResolved, spritesResolved);
+    }
+
     private void InvalidateLineLabelPrerequisites()
     {
         lock (_gate)

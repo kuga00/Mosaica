@@ -48,7 +48,8 @@ internal sealed class SkiaLabelFramePass
         LabelPathPresentationLease? presentationLease,
         HostingFrameId hostingFrame,
         FrameBuildPermit permit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<FrameAssetDemandReadiness, IDisposable?>? afterAssetsPrepared = null)
     {
         ArgumentNullException.ThrowIfNull(attempt);
         Interlocked.Increment(ref attempt.PlannerCalls);
@@ -56,7 +57,10 @@ internal sealed class SkiaLabelFramePass
         _activeAttempt.Value = attempt;
         try
         {
-            var plan = presentationLease is not null
+            var plan = afterAssetsPrepared is not null
+                ? Planner.PrepareFrameWithAssetReadiness(items, viewport, hostingFrame, presentationLease,
+                    permit, cancellationToken, afterAssetsPrepared)
+                : presentationLease is not null
                 ? Planner.PrepareFrame(items, viewport, presentationLease, permit, cancellationToken)
                 : Planner.PrepareFrame(items, viewport, hostingFrame, permit, cancellationToken);
             _attemptCounts.Add(plan, attempt);

@@ -1,0 +1,442 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using Mosaica.Core;
+using Mosaica.Core.Sources;
+using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
+using Mosaica.Style;
+using SkiaSharp;
+using Xunit.Abstractions;
+
+namespace Mosaica.Hosting.Skia.Tests;
+
+[Collection("MultiSourceMapSessionSerial")]
+public sealed class NormalMapCompletionTests(ITestOutputHelper output)
+{
+    [Fact]
+    public async Task PointTextAndIconCompleteRenderAndStopFetchingThroughRealSession()
+    {
+        const string json = """
+            {"version":8,"glyphs":"glyph/{fontstack}/{range}","sprite":"sprite","sources":{"a":{"type":"vector","tiles":["tile"]}},"layers":[
+            {"id":"land","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#ff0000"}},
+            {"id":"letter-a","type":"symbol","source":"a","source-layer":"points","layout":{"text-field":"A","text-font":["Test"],"text-size":24,"text-offset":[-3,0]},"paint":{"text-color":"#00ff00"}},
+            {"id":"letter-b","type":"symbol","source":"a","source-layer":"points","layout":{"text-field":"Ā","text-font":["Test"],"text-size":24,"text-offset":[3,0]},"paint":{"text-color":"#0000ff"}},
+            {"id":"marker","type":"symbol","source":"a","source-layer":"points","layout":{"icon-image":"marker","icon-offset":[0,50]}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        Assert.Empty(context.Style.Diagnostics);
+        var resolver = new ControlledAssets();
+        var source = new FixedSource();
+        var sink = new DiagnosticSink();
+        var view = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        await using var session = new MultiSourceMapSession(view);
+        var delivered = new ConcurrentQueue<(long Generation, long Submission, long Sequence)>();
+        session.FrameInvalidated += (_, e) => delivered.Enqueue((e.Generation, e.SubmissionRevision, e.Sequence));
+        var collector = new LabelPathDiagnosticCollector();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        try
+        {
+            session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver, 0, 0, sink),
+                [MultiSourceBranchBinding.Create(Guid.NewGuid(), "a", source)]);
+            session.Start();
+            await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+            await Until(() => !session.IsInvalidationDispatcherRunningForTesting, "tile notifications drained");
+            var branch = Assert.Single(session.BranchesForTesting);
+            var submission = branch.CurrentSubmission;
+            var target = Assert.Single(submission.Targets);
+            var acquired = submission.Handle!.TryAcquire(target.Tile);
+            using var lease = acquired.Lease;
+            Assert.True(acquired.IsReady);
+            Assert.NotNull(lease);
+            using var pin = lease.AcquireDrawPin();
+            var prepared = Assert.IsType<PreparedSymbolTileData>(pin.Raw.PreparedSymbols);
+            Assert.Equal(2, prepared.RequestCount);
+            Assert.Equal(1, source.Calls);
+            output.WriteLine("tile: 1/1 Ready, actual MVT decode and prepare reached");
+            using (var waiting = session.TryAcquireFrame())
+            {
+                Assert.NotNull(waiting);
+                Assert.False(waiting.IsComplete);
+            }
+            await Until(() => resolver.Calls.Count == 3, "two glyph ranges and sprite JSON requested");
+            Assert.Equal(new[] { "glyph:0-255", "glyph:256-511", "sprite:Json" }, resolver.Calls.Order());
+            var runtime = session.RuntimeForTesting!;
+            var generation = session.Generation;
+            var revision = session.SubmissionRevision;
+            foreach (var cp in new[] { 65, 256 })
+            {
+                var before = session.InvalidationSequence;
+                resolver.Release($"glyph:{GlyphAssetManager.GenerateRange(cp)}", GlyphPbf((uint)cp));
+                await Until(() => runtime.TryGetGlyph(prepared, ["Test"], cp, out _)
+                    && delivered.Any(e => e.Generation == generation && e.Submission == revision && e.Sequence > before)
+                    && !session.IsInvalidationDispatcherRunningForTesting, $"glyph {cp} Ready and notification delivered");
+                Assert.False(runtime.TryGetGlyphFailure(prepared.GetRequest(cp == 65 ? 0 : 1), out _));
+                output.WriteLine($"glyph {cp}: Ready, completion notification delivered");
+            }
+            resolver.Release("sprite:Json", Encoding.UTF8.GetBytes(
+                "{\"marker\":{\"x\":0,\"y\":0,\"width\":8,\"height\":8,\"pixelRatio\":1}}"));
+            await Until(() => resolver.Calls.Count == 4, "sprite PNG requested");
+            Assert.Equal("sprite:Png", resolver.Calls.Last());
+            var spriteBefore = session.InvalidationSequence;
+            resolver.Release("sprite:Png", SpritePng());
+            await Until(() => runtime.TryGetSprite(prepared, SpritePixelRatio.OneX, "marker", out _)
+                && delivered.Any(e => e.Generation == generation && e.Submission == revision && e.Sequence > spriteBefore)
+                && !session.IsInvalidationDispatcherRunningForTesting, "atlas Ready and completion notification delivered");
+            Assert.False(runtime.TryGetSpriteFailure(SpritePixelRatio.OneX, out _));
+            Assert.False(runtime.HasAssetWorkInFlight);
+            Assert.Empty(sink.Events);
+            output.WriteLine("sprite: marker Ready; all known completion notifications drained; failure=0");
+
+            using var frame = session.TryAcquireFrame();
+            Assert.NotNull(frame);
+            Assert.True(frame.IsComplete);
+            Assert.Equal(generation, frame.Generation);
+            Assert.Equal(revision, frame.SubmissionRevision);
+            var placements = frame.LabelPlanForTesting.Placements;
+            Assert.Equal(3, placements.Count);
+            Assert.Equal(new[] { 65, 256 }, placements.SelectMany(p => p.Glyphs).Select(g => g.CodePoint).Order());
+            Assert.Single(placements, p => p.Icon is not null);
+            Assert.Equal(2, placements.Count(p => p.Glyphs.Count == 1));
+            var letterA = Assert.Single(placements, p => p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == "letter-a"));
+            var letterB = Assert.Single(placements, p => p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == "letter-b"));
+            var marker = Assert.Single(placements, p => p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == "marker"));
+            Assert.Equal(LabelRole.Text, Assert.Single(letterA.DiagnosticLabels).Role);
+            Assert.Equal(LabelRole.Text, Assert.Single(letterB.DiagnosticLabels).Role);
+            Assert.Equal(65, Assert.Single(letterA.Glyphs).CodePoint);
+            Assert.Equal(256, Assert.Single(letterB.Glyphs).CodePoint);
+            Assert.Null(letterA.Icon);
+            Assert.Null(letterB.Icon);
+            Assert.Equal(LabelRole.Icon, Assert.Single(marker.DiagnosticLabels).Role);
+            Assert.Empty(marker.Glyphs);
+            Assert.NotNull(marker.Icon);
+            Assert.Equal("marker", marker.Icon.Name);
+            Assert.Equal(SpritePixelRatio.OneX, marker.Icon.PixelRatio);
+            Assert.Equal(8, marker.Icon.WidthLogical);
+            Assert.Equal(8, marker.Icon.HeightLogical);
+            Assert.False(session.IsInvalidationDispatcherRunningForTesting);
+            Assert.False(runtime.HasAssetWorkInFlight);
+            Assert.Equal(4, resolver.Calls.Count);
+            var baseline = session.InvalidationSequence;
+            var pixels = Render(frame);
+            Assert.Contains(pixels, p => p.Red > 240 && p.Green < 15 && p.Blue < 15);
+            Assert.Contains(pixels, p => p.Green > 240 && p.Red < 15 && p.Blue < 15);
+            Assert.Contains(pixels, p => p.Blue > 240 && p.Red < 15 && p.Green < 15);
+            Assert.Contains(pixels, p => p.Red > 240 && p.Blue > 240 && p.Green < 15);
+            // Fixed anchor is (128,128), offsets are -72/+72 X and +50 Y.
+            AssertRegion(pixels, 40, 100, 75, 150, p => p.Green > 240 && p.Red < 15 && p.Blue < 15);
+            AssertRegion(pixels, 180, 100, 220, 150, p => p.Blue > 240 && p.Red < 15 && p.Green < 15);
+            AssertRegion(pixels, 120, 170, 136, 186, p => p.Red > 240 && p.Blue > 240 && p.Green < 15);
+            Assert.InRange(letterA.ScreenPosition.X + Assert.Single(letterA.Glyphs).BaselineX, 40, 75);
+            Assert.InRange(letterB.ScreenPosition.X + Assert.Single(letterB.Glyphs).BaselineX, 180, 220);
+            Assert.InRange(marker.ScreenPosition.Y + marker.Icon.DrawTop, 170, 186);
+            for (var index = 0; index < 10; index++)
+            {
+                using var next = session.TryAcquireFrame();
+                Assert.Null(next);
+                Assert.Equal(pixels, Render(frame));
+                Assert.Equal(baseline, session.InvalidationSequence);
+                Assert.False(runtime.HasAssetWorkInFlight);
+                Assert.Equal(4, resolver.Calls.Count);
+                Assert.Equal(1, source.Calls);
+            }
+            Assert.Empty(sink.Events);
+            output.WriteLine("complete=true; plan=A/Ā/marker; geometry/text/icon pixels verified; 10 idle repetitions: no new fetch/invalidation/candidate");
+        }
+        finally
+        {
+            resolver.CancelAll();
+            try { await session.DisposeAsync(); }
+            finally
+            {
+                Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+                collector.Retire();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SessionDoesNotRequestCapacityExcludedPointText()
+    {
+        // Same one-tile geometry/icon fixture; only point text demand is expanded.
+        var layers = new List<object>
+        {
+            new Dictionary<string, object> { ["id"] = "land", ["type"] = "fill", ["source"] = "a",
+                ["source-layer"] = "land", ["paint"] = new Dictionary<string, object> { ["fill-color"] = "#ff0000" } },
+        };
+        for (var index = 0; index < 65; index++)
+            layers.Add(new Dictionary<string, object>
+            {
+                ["id"] = $"letter-{index}", ["type"] = "symbol", ["source"] = "a", ["source-layer"] = "points",
+                ["layout"] = new Dictionary<string, object>
+                {
+                    ["text-field"] = char.ConvertFromUtf32(65 + index * 256), ["text-font"] = new[] { "Test" },
+                    ["text-size"] = 12, ["symbol-z-order"] = "source",
+                    ["text-offset"] = new[] { (-100.0 + index % 9 * 24) / 12, (-100.0 + index / 9 * 24) / 12 },
+                },
+                ["paint"] = new Dictionary<string, object> { ["text-color"] = "#00ff00" },
+            });
+        layers.Add(new Dictionary<string, object> { ["id"] = "marker", ["type"] = "symbol", ["source"] = "a",
+            ["source-layer"] = "points", ["layout"] = new Dictionary<string, object> { ["icon-image"] = "marker", ["icon-offset"] = new[] { 0, 100 } } });
+        var json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            version = 8, glyphs = "glyph/{fontstack}/{range}", sprite = "sprite",
+            sources = new { a = new { type = "vector", tiles = new[] { "tile" } } }, layers,
+        });
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        Assert.Empty(context.Style.Diagnostics);
+        var resolver = new ControlledAssets();
+        var source = new FixedSource();
+        var sink = new DiagnosticSink();
+        var collector = new LabelPathDiagnosticCollector();
+        Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+        var view = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        await using var session = new MultiSourceMapSession(view);
+        var delivered = new ConcurrentQueue<(long Generation, long Submission, long Sequence)>();
+        session.FrameInvalidated += (_, e) => delivered.Enqueue((e.Generation, e.SubmissionRevision, e.Sequence));
+        try
+        {
+            session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver, 0, 0, sink),
+                [MultiSourceBranchBinding.Create(Guid.NewGuid(), "a", source)]);
+            session.Start();
+            await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+            await Until(() => !session.IsInvalidationDispatcherRunningForTesting, "tile notifications drained");
+            var submission = Assert.Single(session.BranchesForTesting).CurrentSubmission;
+            var acquired = submission.Handle!.TryAcquire(Assert.Single(submission.Targets).Tile);
+            using var lease = acquired.Lease;
+            Assert.True(acquired.IsReady);
+            Assert.NotNull(lease);
+            using var pin = lease.AcquireDrawPin();
+            Assert.Equal(65, pin.Raw.PreparedSymbols!.RequestCount);
+            Assert.Equal(64, session.RuntimeForTesting!.GlyphReadyCapacity);
+            using (var first = session.TryAcquireFrame())
+            {
+                Assert.NotNull(first);
+                Assert.False(first.IsComplete);
+            }
+            var excluded = collector.GetSnapshot().SelectMany(p => p.Events)
+                .Where(e => e.Reason == LabelDiagnosticReason.TextWorkingSetCapacityExcluded).ToArray();
+            var exclusion = Assert.Single(excluded);
+            Assert.Equal("letter-0", exclusion.Label!.Value.Prepared.StyleLayerId);
+            Assert.Equal(LabelRole.Text, exclusion.Label.Value.Role);
+            output.WriteLine("tile Ready; prepared ranges=65/capacity=64; stable selection excludes letter-0 (U+0041, range 0-255)");
+            // All responses remain blocked. Observe the first forbidden admission directly,
+            // rather than waiting for a full frame or manufacturing a cache-thrash loop.
+            await Until(() => resolver.Calls.Contains("glyph:0-255")
+                || resolver.Calls.Count(c => c.StartsWith("glyph:", StringComparison.Ordinal)) == 64,
+                "initial glyph flights arrived");
+            output.WriteLine($"initial resolver requests={string.Join(',', resolver.Calls.Order())}");
+            Assert.Empty(sink.Events);
+            Assert.DoesNotContain("glyph:0-255", resolver.Calls);
+            await Until(() => resolver.Calls.Count == 65, "64 selected glyphs and sprite JSON arrived");
+            var expectedKeys = Enumerable.Range(1, 64).Select(index =>
+                $"glyph:{GlyphAssetManager.GenerateRange(65 + index * 256)}").Append("sprite:Json").Order().ToArray();
+            Assert.Equal(expectedKeys, resolver.Calls.Order());
+            var runtime = session.RuntimeForTesting!;
+            var generation = session.Generation;
+            var revision = session.SubmissionRevision;
+            foreach (var index in Enumerable.Range(1, 64))
+            {
+                var cp = 65 + index * 256;
+                var before = session.InvalidationSequence;
+                resolver.Release($"glyph:{GlyphAssetManager.GenerateRange(cp)}", GlyphPbf((uint)cp));
+                await Until(() => runtime.TryGetGlyph(pin.Raw.PreparedSymbols!, ["Test"], cp, out _)
+                    && delivered.Any(e => e.Generation == generation && e.Submission == revision && e.Sequence > before)
+                    && !session.IsInvalidationDispatcherRunningForTesting, $"selected glyph {cp} notification delivered");
+            }
+            resolver.Release("sprite:Json", Encoding.UTF8.GetBytes(
+                "{\"marker\":{\"x\":0,\"y\":0,\"width\":8,\"height\":8,\"pixelRatio\":1}}"));
+            await Until(() => resolver.Calls.Contains("sprite:Png"), "PNG requested");
+            var spriteBefore = session.InvalidationSequence;
+            resolver.Release("sprite:Png", SpritePng());
+            await Until(() => runtime.TryGetSprite(pin.Raw.PreparedSymbols!, SpritePixelRatio.OneX, "marker", out _)
+                && delivered.Any(e => e.Generation == generation && e.Submission == revision && e.Sequence > spriteBefore)
+                && !session.IsInvalidationDispatcherRunningForTesting, "selected frame asset notifications drained");
+            Assert.False(runtime.HasAssetWorkInFlight);
+            Assert.Empty(sink.Events);
+            using var complete = session.TryAcquireFrame();
+            Assert.NotNull(complete);
+            Assert.True(complete.IsComplete);
+            var placements = complete.LabelPlanForTesting.Placements;
+            // Complete the ordinary diagnostic presentation scope before reading
+            // its immutable snapshot. No collision or frame state is substituted.
+            _ = Render(complete);
+            var currentEvents = collector.GetSnapshot().SelectMany(p => p.Events)
+                .Where(e => e.HostingFrame == complete.HostingFrame).ToArray();
+            Assert.DoesNotContain(currentEvents, e => e.Reason == LabelDiagnosticReason.CollisionBlocked);
+            foreach (var e in currentEvents.Where(e => e.Reason == LabelDiagnosticReason.CollisionBlocked))
+                output.WriteLine($"collision label={e.Label?.Prepared.StyleLayerId}/{e.Label?.Role} blocker={e.BlockingLabel?.Prepared.StyleLayerId}/{e.BlockingLabel?.Role}");
+            foreach (var index in Enumerable.Range(1, 64).Where(index => !placements.Any(p =>
+                         p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == $"letter-{index}"))))
+            {
+                var reasons = currentEvents.Where(e => e.Label?.Prepared.StyleLayerId == $"letter-{index}")
+                    .Select(e => e.Reason).Distinct();
+                output.WriteLine($"missing=letter-{index}; anchor=({28 + index % 9 * 24},{28 + index / 9 * 24}); reasons={string.Join(',', reasons)}");
+            }
+            Assert.Equal(65, placements.Count);
+            var pixels = Render(complete);
+            foreach (var index in Enumerable.Range(1, 64))
+            {
+                var label = Assert.Single(placements, p => p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == $"letter-{index}"));
+                Assert.Equal(LabelRole.Text, Assert.Single(label.DiagnosticLabels).Role);
+                Assert.Equal(65 + index * 256, Assert.Single(label.Glyphs).CodePoint);
+                Assert.Null(label.Icon);
+                var anchorX = 28 + index % 9 * 24;
+                var anchorY = 28 + index / 9 * 24;
+                var command = Assert.Single(label.Glyphs);
+                var scale = label.TextSizeLogical / 24.0;
+                var left = label.ScreenPosition.X + command.BaselineX + command.Left * scale;
+                var top = label.ScreenPosition.Y + command.BaselineY - command.Top * scale;
+                var right = left + command.BitmapWidth * scale;
+                var bottom = top + command.BitmapHeight * scale;
+                Assert.InRange(left, anchorX - 8, anchorX + 8);
+                Assert.InRange(right, anchorX - 8, anchorX + 8);
+                Assert.InRange(top, anchorY, anchorY + 16);
+                Assert.InRange(bottom, anchorY, anchorY + 16);
+                var greenPixels = Enumerable.Range(anchorY, 16).SelectMany(y =>
+                    Enumerable.Range(anchorX - 8, 16).Select(x => (X: x, Y: y, Color: pixels[y * 256 + x])))
+                    .Where(p => p.Color.Green > 0).ToArray();
+                Assert.NotEmpty(greenPixels);
+                foreach (var pixel in greenPixels)
+                {
+                    // Support is the set of pixel cells intersecting the destination rect,
+                    // confined to this glyph's independent, non-overlapping fixture region.
+                    Assert.True(pixel.X < right && pixel.X + 1 > left && pixel.Y < bottom && pixel.Y + 1 > top);
+                    Assert.Equal(0, pixel.Color.Blue);
+                    Assert.Equal(255, pixel.Color.Red + pixel.Color.Green);
+                    Assert.Equal(255, pixel.Color.Alpha);
+                }
+            }
+            Assert.DoesNotContain(placements, p => p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == "letter-0"));
+            var marker = Assert.Single(placements, p => p.Icon is not null);
+            Assert.Equal("marker", Assert.Single(marker.DiagnosticLabels).Prepared.StyleLayerId);
+            Assert.Equal("marker", marker.Icon!.Name);
+            AssertRegion(pixels, 120, 220, 136, 236, p => p.Red > 240 && p.Blue > 240 && p.Green < 15);
+            AssertRegion(pixels, 0, 0, 16, 16, p => p.Red > 240 && p.Blue < 15 && p.Green < 15);
+            Assert.False(session.IsInvalidationDispatcherRunningForTesting);
+            var baseline = session.InvalidationSequence;
+            for (var index = 0; index < 10; index++)
+            {
+                using var next = session.TryAcquireFrame();
+                Assert.Null(next);
+                Assert.Equal(pixels, Render(complete));
+                Assert.Equal(baseline, session.InvalidationSequence);
+                Assert.Equal(66, resolver.Calls.Count);
+                Assert.DoesNotContain("glyph:0-255", resolver.Calls);
+                Assert.False(runtime.HasAssetWorkInFlight);
+            }
+            Assert.Empty(sink.Events);
+            output.WriteLine("selected 64: Ready/identity-codepoint/region pixels/complete verified; excluded 1 never fetched; 10 idle repetitions stable");
+        }
+        finally
+        {
+            resolver.CancelAll();
+            try { await session.DisposeAsync(); }
+            finally
+            {
+                Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
+                collector.Retire();
+            }
+        }
+    }
+
+    private static async Task Until(Func<bool> condition, string stage)
+    {
+        var watch = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (watch.Elapsed > TimeSpan.FromSeconds(5)) throw new TimeoutException(stage);
+            await Task.Delay(5);
+        }
+    }
+
+    private static SKColor[] Render(MultiSourceMapFrame frame)
+    {
+        using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        surface.Canvas.Clear(SKColors.White);
+        frame.Render(surface);
+        Assert.False(surface.IsFaulted);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var pixels = image.PeekPixels();
+        return Enumerable.Range(0, image.Height).SelectMany(y =>
+            Enumerable.Range(0, image.Width).Select(x => pixels!.GetPixelColor(x, y))).ToArray();
+    }
+
+    private static void AssertRegion(SKColor[] pixels, int left, int top, int right, int bottom, Func<SKColor, bool> matches) =>
+        Assert.Contains(Enumerable.Range(top, bottom - top).SelectMany(y =>
+            Enumerable.Range(left, right - left).Select(x => pixels[y * 256 + x])), color => matches(color));
+
+    private sealed class DiagnosticSink : IRuntimeDiagnosticSink
+    {
+        internal ConcurrentQueue<RuntimeDiagnosticEvent> Events { get; } = new();
+        public void Report(RuntimeDiagnosticEvent value) => Events.Enqueue(value);
+    }
+
+    private sealed class ControlledAssets : IStyleAssetResolver
+    {
+        internal ConcurrentQueue<string> Calls { get; } = new();
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<StyleAssetResult>> _pending = new();
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken token)
+        {
+            Assert.Equal(new[] { "Test" }, request.FontStack);
+            return Request($"glyph:{request.Range}", token);
+        }
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken token)
+        {
+            Assert.Equal(SpritePixelRatio.OneX, request.PixelRatio);
+            return Request($"sprite:{request.ArtifactKind}", token);
+        }
+        private ValueTask<StyleAssetResult> Request(string key, CancellationToken token)
+        {
+            var completion = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(_pending.TryAdd(key, completion), $"unexpected repeated request: {key}");
+            Calls.Enqueue(key);
+            return new(completion.Task.WaitAsync(token));
+        }
+        internal void Release(string key, byte[] bytes) => Assert.True(_pending[key].TrySetResult(StyleAssetResult.FromFound(bytes)));
+        internal void CancelAll() { foreach (var pending in _pending.Values) pending.TrySetCanceled(); }
+    }
+
+    private sealed class FixedSource : IMvtTileSource
+    {
+        internal int Calls;
+        public MvtTileSourceDescriptor Descriptor { get; } = new("a", new TilePyramidSpec(0, 0, wrapX: true));
+        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken token)
+        {
+            Interlocked.Increment(ref Calls);
+            var polygon = Message((3, 0, V(3)), (4, 2, new uint[] { 9, 0, 0, 26, 1024, 0, 0, 1024, 1023, 0, 15 }.SelectMany(V).ToArray()));
+            var point = Message((3, 0, V(1)), (4, 2, new uint[] { 9, 512, 512 }.SelectMany(V).ToArray()));
+            var layer = Message((1, 2, Encoding.UTF8.GetBytes("land")), (2, 2, polygon), (5, 0, V(512)), (15, 0, V(2)));
+            var points = Message((1, 2, Encoding.UTF8.GetBytes("points")), (2, 2, point), (5, 0, V(512)), (15, 0, V(2)));
+            return ValueTask.FromResult<MvtFetchResult>(MvtFetchResult.FromData(tile, Message((3, 2, layer), (3, 2, points))));
+        }
+    }
+
+    private static byte[] GlyphPbf(uint cp)
+    {
+        var glyph = Message((1, 0, V(cp)), (2, 2, new byte[] { 255, 255, 255, 255 }),
+            (3, 0, V(2)), (4, 0, V(2)), (7, 0, V(8)));
+        return Message((1, 2, Message((1, 2, Encoding.UTF8.GetBytes("Test")), (3, 2, glyph))));
+    }
+
+    private static byte[] SpritePng()
+    {
+        using var bitmap = new SKBitmap(8, 8);
+        bitmap.Erase(SKColors.Magenta);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+
+    private static byte[] Message(params (uint Field, uint Wire, byte[] Bytes)[] fields) => fields
+        .SelectMany(f => V((f.Field << 3) | f.Wire).Concat(f.Wire == 2 ? V((uint)f.Bytes.Length) : []).Concat(f.Bytes)).ToArray();
+    private static byte[] V(uint value)
+    {
+        var bytes = new List<byte>();
+        while (value >= 128) { bytes.Add((byte)(value | 128)); value >>= 7; }
+        bytes.Add((byte)value);
+        return bytes.ToArray();
+    }
+}

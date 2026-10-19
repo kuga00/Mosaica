@@ -701,7 +701,12 @@ public sealed partial class SkiaTileRenderer
     public void DrawLabels(
         SkiaRenderFrame frame,
         ResolvedLabelFramePlan<SkiaPreparedTile> plan)
-        => DrawLabelsCore(frame, plan, diagnostics: null, presentationLease: null);
+        => DrawLabelsCore(frame, plan, diagnostics: null, presentationLease: null, shareLookupsWithinCall: true);
+
+    // Explicit reference/experiment modes; production uses call-local sharing.
+    internal void DrawLabelsWithLookupSharingForTesting(SkiaRenderFrame frame,
+        ResolvedLabelFramePlan<SkiaPreparedTile> plan, bool shareLookupsWithinCall)
+        => DrawLabelsCore(frame, plan, null, null, shareLookupsWithinCall);
 
     /// <summary>
     /// Hosting-only diagnostic seam.  The public ILabelRenderer contract stays
@@ -713,13 +718,14 @@ public sealed partial class SkiaTileRenderer
         ResolvedLabelFramePlan<SkiaPreparedTile> plan,
         LabelPathDiagnosticCollector? diagnostics,
         LabelPathPresentationLease? presentationLease)
-        => DrawLabelsCore(frame, plan, diagnostics, presentationLease);
+        => DrawLabelsCore(frame, plan, diagnostics, presentationLease, shareLookupsWithinCall: true);
 
     private void DrawLabelsCore(
         SkiaRenderFrame frame,
         ResolvedLabelFramePlan<SkiaPreparedTile> plan,
         LabelPathDiagnosticCollector? diagnostics,
-        LabelPathPresentationLease? presentationLease)
+        LabelPathPresentationLease? presentationLease,
+        bool shareLookupsWithinCall)
     {
         ArgumentNullException.ThrowIfNull(frame);
         ArgumentNullException.ThrowIfNull(plan);
@@ -770,7 +776,9 @@ public sealed partial class SkiaTileRenderer
             List<SkiaValidatedPlacement> validated;
             try
             {
-                validated = ValidatePlacements(plan, frame, profile, diagnosticLabelsEnabled);
+                validated = shareLookupsWithinCall
+                    ? ValidatePlacementsCore(plan, frame, profile, diagnosticLabelsEnabled, true)
+                    : ValidatePlacements(plan, frame, profile, diagnosticLabelsEnabled);
             }
             catch
             {
@@ -1054,14 +1062,26 @@ public sealed partial class SkiaTileRenderer
         firstNonFatal?.Throw();
     }
 
+    private readonly record struct LookupKey(double TextSize, double DeviceScale, StyleColor Fill,
+        StyleColor Halo, double Opacity, double HaloWidth, double HaloBlur, SkiaSdfTextProfile Profile);
+
     private static List<SkiaValidatedPlacement> ValidatePlacements(
         ResolvedLabelFramePlan<SkiaPreparedTile> plan,
         SkiaRenderFrame frame,
         SkiaSdfTextProfile profile,
         bool diagnosticLabelsEnabled)
+        => ValidatePlacementsCore(plan, frame, profile, diagnosticLabelsEnabled, false);
+
+    private static List<SkiaValidatedPlacement> ValidatePlacementsCore(
+        ResolvedLabelFramePlan<SkiaPreparedTile> plan,
+        SkiaRenderFrame frame,
+        SkiaSdfTextProfile profile,
+        bool diagnosticLabelsEnabled,
+        bool shareLookupsWithinCall)
     {
         var deviceScale = frame.Viewport.Metrics.DeviceScale;
         var validated = new List<SkiaValidatedPlacement>(plan.Placements.Count);
+        var lookups = shareLookupsWithinCall ? new Dictionary<LookupKey, SkiaSdfLookupSnapshot>() : null;
         foreach (var placement in plan.Placements)
         {
             if (!double.IsFinite(placement.ScreenPosition.X)
@@ -1079,7 +1099,12 @@ public sealed partial class SkiaTileRenderer
             RequireFiniteFloat(placement.ScreenPosition.Y, nameof(placement.ScreenPosition));
             RequireFiniteFloat(placement.RotationDegreesScreen, nameof(placement.RotationDegreesScreen));
 
-            var lookup = BuildLookup(
+            var key = new LookupKey(placement.TextSizeLogical, deviceScale, placement.Color,
+                placement.HaloColor, placement.Opacity, placement.HaloWidth, placement.HaloBlur, profile);
+            SkiaSdfLookupSnapshot lookup;
+            if (lookups is null || !lookups.TryGetValue(key, out lookup!))
+            {
+                lookup = BuildLookup(
                 placement.TextSizeLogical,
                 deviceScale,
                 placement.Color,
@@ -1088,6 +1113,8 @@ public sealed partial class SkiaTileRenderer
                 placement.HaloWidth,
                 placement.HaloBlur,
                 profile);
+                lookups?.Add(key, lookup);
+            }
             var glyphs = new List<SkiaLabelGlyphWork>(placement.Glyphs.Count);
             for (var glyphIndex = 0; glyphIndex < placement.Glyphs.Count; glyphIndex++)
             {

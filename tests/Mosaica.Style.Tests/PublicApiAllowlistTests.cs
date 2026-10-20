@@ -16,7 +16,7 @@ public sealed class PublicApiAllowlistTests
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
 
-        Assert.Equal(["Mosaica.Control", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style.Tests"], friends);
+        Assert.Equal(["Mosaica.Control", "Mosaica.Hosting.Skia", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style.Tests"], friends);
     }
 
     [Fact]

@@ -768,9 +768,6 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             LinePhasePresentationToken? linePhaseToken = null;
 
             var items = new List<SourceLayerFrameItem<SkiaPreparedTile>>();
-            var layerIndexes = style.Layers
-                .Select((layer, index) => (layer, index))
-                .ToDictionary(static item => item.layer, static item => item.index);
             foreach (var (branch, capture) in captures)
             {
                 foreach (var ready in capture.Items)
@@ -781,7 +778,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         if (!string.Equals(drawable.Layer.SourceId, branch.Binding.Identity.SourceId, StringComparison.Ordinal)) continue;
                         items.Add(new SourceLayerFrameItem<SkiaPreparedTile>(
                             new CompositePreparedTileKey(branch.Binding.Identity, ready.Lease.Key),
-                            layerIndexes[drawable.Layer],
+                            drawable.Layer.DocumentLayerIndex,
                             ready.Placement,
                             ready.Lease));
                     }

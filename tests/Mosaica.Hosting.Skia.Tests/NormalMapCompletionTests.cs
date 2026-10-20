@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using Mosaica.Control;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using Mosaica.Style;
@@ -14,8 +15,15 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class NormalMapCompletionTests(ITestOutputHelper output)
 {
-    [Fact]
-    public async Task PointTextAndIconCompleteRenderAndStopFetchingThroughRealSession()
+    [Theory]
+    [InlineData("normal")]
+    [InlineData("separated-success")]
+    [InlineData("BeginLabelFrame")]
+    [InlineData("DrawLabels")]
+    [InlineData("geometry-dispose")]
+    [InlineData("label-dispose")]
+    [InlineData("draw-and-dispose")]
+    public async Task PointTextAndIconCompleteRenderAndStopFetchingThroughRealSession(string renderCase)
     {
         const string json = """
             {"version":8,"glyphs":"glyph/{fontstack}/{range}","sprite":"sprite","sources":{"a":{"type":"vector","tiles":["tile"]}},"layers":[
@@ -35,12 +43,15 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
         var delivered = new ConcurrentQueue<(long Generation, long Submission, long Sequence)>();
         session.FrameInvalidated += (_, e) => delivered.Enqueue((e.Generation, e.SubmissionRevision, e.Sequence));
         var collector = new LabelPathDiagnosticCollector();
+        var queue = new DrawQueue();
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
         try
         {
             session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver, 0, 0, sink),
                 [MultiSourceBranchBinding.Create(Guid.NewGuid(), "a", source)]);
-            session.Start();
+            session.StartWithCorrelation(new R0SubmissionCorrelation(
+                new R0RequestKey(1, new MapCamera(new LngLat(0, 0), 0), new MapViewport(256, 256, 1)),
+                queue, new R0SubmissionOrigin(1, 1)));
             await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
             await Until(() => !session.IsInvalidationDispatcherRunningForTesting, "tile notifications drained");
             var branch = Assert.Single(session.BranchesForTesting);
@@ -94,6 +105,11 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
             Assert.True(frame.IsComplete);
             Assert.Equal(generation, frame.Generation);
             Assert.Equal(revision, frame.SubmissionRevision);
+            if (renderCase != "normal")
+            {
+                VerifyFreshSeparatedTerminal(frame, renderCase, collector, queue);
+                return;
+            }
             var placements = frame.LabelPlanForTesting.Placements;
             Assert.Equal(3, placements.Count);
             Assert.Equal(new[] { 65, 256 }, placements.SelectMany(p => p.Glyphs).Select(g => g.CodePoint).Order());
@@ -131,6 +147,7 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
             Assert.InRange(letterA.ScreenPosition.X + Assert.Single(letterA.Glyphs).BaselineX, 40, 75);
             Assert.InRange(letterB.ScreenPosition.X + Assert.Single(letterB.Glyphs).BaselineX, 180, 220);
             Assert.InRange(marker.ScreenPosition.Y + marker.Icon.DrawTop, 170, 186);
+            VerifySeparatedRendering(frame, pixels);
             for (var index = 0; index < 10; index++)
             {
                 using var next = session.TryAcquireFrame();
@@ -350,6 +367,184 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
             if (watch.Elapsed > TimeSpan.FromSeconds(5)) throw new TimeoutException(stage);
             await Task.Delay(5);
         }
+    }
+
+    private static void VerifyFreshSeparatedTerminal(MultiSourceMapFrame frame, string renderCase,
+        LabelPathDiagnosticCollector collector, DrawQueue queue)
+    {
+        var primary = new InvalidOperationException("primary draw");
+        var cleanup = new InvalidOperationException("restore failure");
+        RestoreFaultAdapter? geometryAdapter = null, labelAdapter = null;
+        using var geometry = SkiaRenderSurface.CreateOwnedForTesting(
+            SKSurface.Create(new SKImageInfo(256, 256, SKColorType.Rgba8888, SKAlphaType.Premul))!,
+            canvas => geometryAdapter = new RestoreFaultAdapter(canvas, cleanup));
+        using var labels = SkiaRenderSurface.CreateOwnedForTesting(
+            SKSurface.Create(new SKImageInfo(256, 256, SKColorType.Rgba8888, SKAlphaType.Premul))!,
+            canvas => labelAdapter = new RestoreFaultAdapter(canvas, cleanup));
+        geometry.OwnedSurface!.Canvas.Clear(SKColors.Transparent);
+        labels.OwnedSurface!.Canvas.Clear(SKColors.Transparent);
+        // The wrapper retains real pixels but the public Canvas getter intentionally does not
+        // unwrap it. Geometry uses the canonical fallback, not the normal raster-cache hit path.
+        geometryAdapter!.FailFrameRestore = renderCase == "geometry-dispose";
+        labelAdapter!.FailFrameRestore = renderCase is "label-dispose" or "draw-and-dispose";
+        var prior = MultiSourceMapFrame.RenderStageObserverForTesting;
+        try
+        {
+            MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+            {
+                if (stage == renderCase || (renderCase == "draw-and-dispose" && stage == "DrawLabels")) throw primary;
+            };
+            if (renderCase == "separated-success") frame.RenderSeparated(geometry, labels);
+            else
+            {
+                var expected = renderCase is "geometry-dispose" or "label-dispose" ? cleanup : primary;
+                Assert.Same(expected, Assert.Throws<InvalidOperationException>(() => frame.RenderSeparated(geometry, labels)));
+            }
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = prior; }
+        Assert.False(geometry.IsFrameActive); Assert.False(labels.IsFrameActive);
+        Assert.Equal(renderCase == "geometry-dispose", geometry.IsFaulted);
+        Assert.Equal(renderCase is "label-dispose" or "draw-and-dispose", labels.IsFaulted);
+        var events = queue.Events.Where(e => e.HostingFrame == frame.HostingFrame).ToArray();
+        Assert.Single(events, e => e.Kind == R0InternalEventKind.SkiaDrawStarted);
+        var terminal = Assert.Single(events, e => e.Kind is R0InternalEventKind.SkiaDrawCompleted or R0InternalEventKind.DrawFault);
+        Assert.Equal(renderCase == "separated-success" ? R0InternalEventKind.SkiaDrawCompleted : R0InternalEventKind.DrawFault, terminal.Kind);
+        var expectedReason = renderCase switch
+        {
+            "separated-success" => LabelPresentationTerminalReason.RenderCompleted,
+            "BeginLabelFrame" or "geometry-dispose" => LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels,
+            _ => LabelPresentationTerminalReason.LabelDrawFailed,
+        };
+        var bundle = Assert.Single(collector.GetExport().PresentationFrameBundles, b => b.HostingFrame == frame.HostingFrame);
+        Assert.Equal(expectedReason, bundle.PresentationSnapshot.TerminalReason);
+        // Failed output targets are never reused. Verify frame gate recovery on fresh normal target.
+        var pixels = Render(frame);
+        Assert.Contains(pixels, p => p.Green > 240 && p.Red < 15);
+    }
+
+    private sealed class DrawQueue : IR0InternalEventQueue
+    {
+        internal ConcurrentQueue<R0InternalEvent> Events { get; } = new();
+        public bool TryWrite(in R0InternalEvent value) { Events.Enqueue(value); return true; }
+        public void RecordProducerFailure(Exception exception) => throw new InvalidOperationException("Unexpected diagnostic producer failure", exception);
+        public void RecordRequestCorrelationLoss(long count) => throw new InvalidOperationException("Unexpected correlation loss");
+    }
+
+    private sealed class RestoreFaultAdapter(SKCanvas canvas, Exception failure) : ICanvasAdapter
+    {
+        private readonly ICanvasAdapter _inner = new SkiaCanvasAdapter(canvas);
+        internal bool FailFrameRestore { get; set; }
+        public int Save() => _inner.Save();
+        public void RestoreToCount(int count)
+        {
+            if (FailFrameRestore && count == 1)
+            {
+                FailFrameRestore = false;
+                throw failure;
+            }
+            _inner.RestoreToCount(count);
+        }
+        public void Translate(float x, float y) => _inner.Translate(x, y);
+        public void Scale(float scale) => _inner.Scale(scale);
+        public void RotateDegrees(float degrees) => _inner.RotateDegrees(degrees);
+        public void ClipRect(float left, float top, float right, float bottom) => _inner.ClipRect(left, top, right, bottom);
+        public void DrawPath(SKPath path, SKPaint paint) => _inner.DrawPath(path, paint);
+        public void Clear(SKColor color) => _inner.Clear(color);
+        public void DrawImage(SKImage image, SKRect source, SKRect destination, SKSamplingOptions sampling, SKPaint paint) => _inner.DrawImage(image, source, destination, sampling, paint);
+        public void Concat(SKMatrix matrix) => _inner.Concat(matrix);
+        public SKMatrix TotalMatrix => _inner.TotalMatrix;
+        public bool IsClipRect => _inner.IsClipRect;
+        public SKRectI DeviceClipBounds => _inner.DeviceClipBounds;
+        public int SaveCount => _inner.SaveCount;
+    }
+
+    private void VerifySeparatedRendering(MultiSourceMapFrame frame, SKColor[] normal)
+    {
+        using var geometry = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        using var labels = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        using var wrongSize = SkiaRenderSurface.CreateOwned(32, 32);
+        geometry.Canvas.Clear(SKColors.Transparent); labels.Canvas.Clear(SKColors.Transparent);
+        Assert.Throws<ArgumentException>(() => frame.RenderSeparated(geometry, geometry));
+        Assert.Throws<ArgumentException>(() => frame.RenderSeparated(geometry, wrongSize));
+        labels.Canvas.Translate(1, 0);
+        Assert.Throws<ArgumentException>(() => frame.RenderSeparated(geometry, labels));
+        labels.Canvas.ResetMatrix();
+        var stages = new List<string>();
+        var previous = MultiSourceMapFrame.RenderStageObserverForTesting;
+        try
+        {
+            MultiSourceMapFrame.RenderStageObserverForTesting = stages.Add;
+            using (var hole = new SKPath { FillType = SKPathFillType.EvenOdd })
+            {
+                hole.AddRect(SKRect.Create(256, 256));
+                hole.AddCircle(128, 128, 16);
+                var save = labels.Canvas.Save();
+                try
+                {
+                    labels.Canvas.ClipPath(hole);
+                    Assert.Equal(SKRectI.Create(256, 256), labels.Canvas.DeviceClipBounds);
+                    Assert.False(labels.Canvas.IsClipRect);
+                    Assert.Throws<ArgumentException>(() => frame.RenderSeparated(geometry, labels));
+                    Assert.Empty(stages);
+                    using var untouched = geometry.OwnedSurface!.Snapshot();
+                    using var pixels = untouched.PeekPixels(); Assert.NotNull(pixels);
+                    for (var y = 0; y < 256; y++) for (var x = 0; x < 256; x++)
+                        Assert.Equal((byte)0, pixels.GetPixelColor(x, y).Alpha);
+                }
+                finally { labels.Canvas.RestoreToCount(save); }
+            }
+            frame.RenderSeparated(geometry, labels);
+            Assert.Equal(1, stages.Count(s => s == "BeginFrame"));
+            Assert.Equal(1, stages.Count(s => s == "BeginLabelFrame"));
+            Assert.Equal(1, stages.Count(s => s == "DrawLabels"));
+            using var gi = geometry.OwnedSurface!.Snapshot();
+            using var li = labels.OwnedSurface!.Snapshot();
+            using var gp = gi.PeekPixels(); using var lp = li.PeekPixels();
+            Assert.NotNull(gp); Assert.NotNull(lp);
+            var geometryPixels = new SKColor[256 * 256]; var labelPixels = new SKColor[256 * 256];
+            for (var y = 0; y < 256; y++) for (var x = 0; x < 256; x++)
+            {
+                geometryPixels[y * 256 + x] = gp.GetPixelColor(x, y);
+                labelPixels[y * 256 + x] = lp.GetPixelColor(x, y);
+            }
+            Assert.Contains(geometryPixels, p => p.Red > 240 && p.Green < 15 && p.Blue < 15);
+            Assert.DoesNotContain(geometryPixels, p => p.Green > 240 || p.Blue > 240);
+            Assert.DoesNotContain(labelPixels, p => p.Red > 240 && p.Green < 15 && p.Blue < 15);
+            AssertRegion(labelPixels, 40, 100, 75, 150, p => p.Green > 240 && p.Red < 15);
+            AssertRegion(labelPixels, 180, 100, 220, 150, p => p.Blue > 240 && p.Red < 15);
+            AssertRegion(labelPixels, 120, 170, 136, 186, p => p.Red > 240 && p.Blue > 240 && p.Green < 15);
+            using var composed = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            composed.Canvas.Clear(SKColors.White); composed.Canvas.DrawImage(gi, 0, 0); composed.Canvas.DrawImage(li, 0, 0);
+            composed.Canvas.Flush();
+            using var ci = composed.OwnedSurface!.Snapshot(); using var cp = ci.PeekPixels(); Assert.NotNull(cp);
+            var changed = 0; var max = 0;
+            for (var y = 0; y < 256; y++) for (var x = 0; x < 256; x++)
+            {
+                var a = normal[y * 256 + x]; var b = cp.GetPixelColor(x, y);
+                if (a != b) changed++;
+                max = Math.Max(max, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+            }
+            output.WriteLine($"SEPARATED_RENDER composition_changed_pixels={changed} max_RGB_delta={max}; component presence/position verified, not generic quality equivalence");
+
+            foreach (var failureStage in new[] { "BeginLabelFrame", "DrawLabels" })
+            {
+                var injected = new InvalidOperationException(failureStage);
+                MultiSourceMapFrame.RenderStageObserverForTesting = stage => { if (stage == failureStage) throw injected; };
+                Assert.Same(injected, Assert.Throws<InvalidOperationException>(() => frame.RenderSeparated(geometry, labels)));
+                // Both active frame boundaries must be released even when the pair is unusable.
+                Assert.False(geometry.IsFrameActive); Assert.False(labels.IsFrameActive);
+                MultiSourceMapFrame.RenderStageObserverForTesting = null;
+                Assert.Equal(normal, Render(frame));
+            }
+            MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+            {
+                if (stage == "BeginLabelFrame")
+                    Assert.Throws<InvalidOperationException>(() => frame.RenderSeparated(geometry, labels));
+            };
+            geometry.Canvas.Clear(SKColors.Transparent); labels.Canvas.Clear(SKColors.Transparent);
+            frame.RenderSeparated(geometry, labels);
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = previous; }
     }
 
     private static SKColor[] Render(MultiSourceMapFrame frame)

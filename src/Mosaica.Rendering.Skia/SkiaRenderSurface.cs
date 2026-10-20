@@ -209,6 +209,21 @@ public sealed class SkiaRenderSurface : IRenderSurface
         new(canvas, null, false, backingSize, viewportOriginPhysical, canvasHasDeviceScale);
 
     internal ICanvasAdapter Adapter => _canvas;
+    // Test-only owned target. Ownership transfers on entry; failures also dispose the native target.
+    // Construct the adapter from THIS target's canvas so fault fixtures preserve real raster metadata.
+    internal static SkiaRenderSurface CreateOwnedForTesting(SKSurface owned,
+        Func<SKCanvas, ICanvasAdapter> adapterFactory)
+    {
+        ArgumentNullException.ThrowIfNull(owned);
+        try
+        {
+            using var pixels = owned.PeekPixels()
+                ?? throw new ArgumentException("A CPU raster is required.", nameof(owned));
+            return new SkiaRenderSurface(adapterFactory(owned.Canvas), owned, true,
+                new SizeD(pixels.Width, pixels.Height), new PhysicalPoint(0, 0), false);
+        }
+        catch { owned.Dispose(); throw; }
+    }
     internal bool CanvasHasDeviceScale => _canvasHasDeviceScale;
     internal bool IsFrameActive => Volatile.Read(ref _activeThreadId) != 0;
 

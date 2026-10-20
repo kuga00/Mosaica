@@ -152,6 +152,40 @@ internal sealed class MultiSourceMapFrame : IDisposable
         RenderCore(surface!, null);
     }
 
+    /// <summary>
+    /// Draws geometry and labels/icons in one frame transaction to distinct owned CPU targets.
+    /// The caller clears both targets to transparent and discards BOTH outputs on any failure.
+    /// This method does not create, retain, or publish presentation images.
+    /// </summary>
+    internal void RenderSeparated(SkiaRenderSurface geometrySurface, SkiaRenderSurface labelSurface)
+    {
+        ArgumentNullException.ThrowIfNull(geometrySurface);
+        ArgumentNullException.ThrowIfNull(labelSurface);
+        if (ReferenceEquals(geometrySurface, labelSurface))
+            throw new ArgumentException("Separated rendering requires distinct targets.", nameof(labelSurface));
+        ValidateSeparatedTarget(geometrySurface);
+        ValidateSeparatedTarget(labelSurface);
+        RenderCore(geometrySurface, null, labelSurface);
+    }
+
+    private void ValidateSeparatedTarget(SkiaRenderSurface surface)
+    {
+        surface.ThrowIfDisposed();
+        var physical = Viewport.Metrics.PhysicalSize;
+        if (!surface.IsOwned || surface.OwnedSurface is not { } owned
+            || surface.IsFrameActive || surface.IsFaulted || surface.CanvasHasDeviceScale
+            || surface.ViewportOriginPhysical != new PhysicalPoint(0, 0)
+            || surface.BackingSize != physical || !surface.Adapter.TotalMatrix.Equals(SKMatrix.Identity)
+            || !surface.Adapter.IsClipRect)
+            throw new ArgumentException("Separated targets must be inactive, origin-zero, identity owned rasters.", nameof(surface));
+        using var pixels = owned.PeekPixels();
+        if (pixels is null || pixels.Info.ColorType != SKColorType.Rgba8888
+            || pixels.Info.AlphaType != SKAlphaType.Premul || pixels.Info.ColorSpace is not null
+            || pixels.Width != (int)physical.Width || pixels.Height != (int)physical.Height
+            || surface.Adapter.DeviceClipBounds != SKRectI.Create(pixels.Width, pixels.Height))
+            throw new ArgumentException("Separated targets require unclipped RGBA premultiplied CPU pixels without a color space.", nameof(surface));
+    }
+
     // Fixed identity/origin-zero/DPI-1 surface experiment only. Caller owns the owner;
     // no default path or session lifetime is changed by this explicit test entry point.
     internal void RenderWithRetainedTilesForTesting(SkiaRenderSurface surface, SkiaTileLayerImages owner)
@@ -160,7 +194,8 @@ internal sealed class MultiSourceMapFrame : IDisposable
         RenderCore(surface, owner);
     }
 
-    private void RenderCore(SkiaRenderSurface surface, SkiaTileLayerImages? retainedTiles)
+    private void RenderCore(SkiaRenderSurface surface, SkiaTileLayerImages? retainedTiles,
+        SkiaRenderSurface? labelSurface = null)
     {
         if (surface is null)
         {
@@ -225,6 +260,16 @@ internal sealed class MultiSourceMapFrame : IDisposable
                 geometryStart = null;
 
                 labelsStart = clock.Read();
+                if (labelSurface is not null)
+                {
+                    // Charge geometry disposal and the second BeginFrame to the labels stage.
+                    // Clear before disposing so a throwing Dispose is never retried.
+                    var geometryFrame = frame;
+                    frame = null;
+                    geometryFrame.Dispose();
+                    RenderStageObserverForTesting?.Invoke("BeginLabelFrame");
+                    frame = _renderer.BeginFrame(labelSurface, Viewport);
+                }
                 labelsStarted = true;
                 RenderStageObserverForTesting?.Invoke("DrawLabels");
                 if (_presentationLease is { } presentationLease)
@@ -267,6 +312,11 @@ internal sealed class MultiSourceMapFrame : IDisposable
                 try { frame.Dispose(); }
                 catch (Exception exception) { primary ??= ExceptionDispatchInfo.Capture(exception); }
             }
+            // Preserve the legacy single-target terminal semantics. A separated pair is successful
+            // only after BOTH frame boundaries have disposed successfully.
+            if (labelSurface is not null && primary is not null)
+                terminal = labelsStarted ? LabelPresentationTerminalReason.LabelDrawFailed
+                    : LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels;
             if (terminal != LabelPresentationTerminalReason.None)
             {
                 try

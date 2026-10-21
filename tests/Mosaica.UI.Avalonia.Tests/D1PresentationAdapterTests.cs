@@ -1955,35 +1955,468 @@ public sealed class D1PresentationAdapterTests
             {
                 model.SetContent(setup.Content);
                 await model.StartAsync();
-                await Eventually(() => adapter.BranchCount == 2);
+                await Eventually(() => adapter.BranchCount == 2
+                    && adapter.AcceptedRevision == model.Snapshot.Revision
+                    && control.Center == model.Snapshot.Camera.Center
+                    && control.Zoom == model.Snapshot.Camera.Zoom);
 
-                var ownedSession = (object)adapter.SessionForTesting;
-                var directSession = CloneDirectMultiSourceSession(ownedSession);
-                try
-                {
-                    var owned = await CaptureNormalizedFrameAsync(ownedSession);
-                    var direct = await CaptureNormalizedFrameAsync(directSession);
-                    Assert.True(owned.IsComplete);
-                    Assert.True(owned.HasSharedLinePhase);
-                    Assert.Equal(direct.IsComplete, owned.IsComplete);
-                    Assert.Equal(direct.Items, owned.Items);
-                    Assert.Equal(direct.PointWinners, owned.PointWinners);
-                    Assert.True(owned.PointWinners.Count > 0, "Expected a non-empty global collision winner set.");
-                    Assert.Contains(owned.PointWinners, static identity => identity.StartsWith("b:b-point:", StringComparison.Ordinal));
-                    Assert.DoesNotContain(owned.PointWinners, static identity => identity.StartsWith("a:a-point:", StringComparison.Ordinal));
-                    Assert.Contains(owned.PointWinners, static identity => identity.StartsWith("a:a-line:", StringComparison.Ordinal));
-                    Assert.False(string.IsNullOrWhiteSpace(owned.LinePhaseIdentity));
-                }
-                finally
-                {
-                    await DisposeReflectedAsync(directSession);
-                }
+                var ownedSession = adapter.SessionForTesting;
+                var viewport = ownedSession.ViewportForTesting;
+                Assert.Equal(new CameraState(WebMercator.Project(model.Snapshot.Camera.Center),
+                    model.Snapshot.Camera.Zoom, 0, Insets.Zero), viewport.Camera);
+                Assert.Equal(new ViewportMetrics(new SizeD(128, 128), 1), viewport.Metrics);
+                await using var directSession = new MultiSourceMapSession(viewport);
+                directSession.SetContent(setup.Content.Style.Style, setup.Content.RuntimeBinding,
+                    setup.Content.Sources.Select(source => new MultiSourceBranchBinding(
+                        new CompositeSourceIdentity(source.ResourceKey.BindingId, source.StyleSourceId), source.Source)).ToArray());
+                directSession.Start();
+                var owned = await CaptureNormalizedFrameAsync(ownedSession);
+                var direct = await CaptureNormalizedFrameAsync(directSession);
+                Assert.True(owned.IsComplete);
+                Assert.True(owned.LineDescriptorCount > 0 && direct.LineDescriptorCount > 0,
+                    $"owned: {owned.DiagnosticSnapshot}\ndirect: {direct.DiagnosticSnapshot}");
+                Assert.Equal("Committed", owned.LineOutcome);
+                Assert.Equal("Committed", direct.LineOutcome);
+                Assert.Equal(direct.IsComplete, owned.IsComplete);
+                Assert.Equal(direct.Items, owned.Items);
+                Assert.Empty(owned.Items);
+                Assert.Equal(direct.PointWinners, owned.PointWinners);
+                Assert.True(owned.PointWinners.Count > 0, "Expected a non-empty global collision winner set.");
+                Assert.Contains(owned.PointWinners, static identity => identity.StartsWith("b:b-point:", StringComparison.Ordinal));
+                Assert.DoesNotContain(owned.PointWinners, static identity => identity.StartsWith("a:a-point:", StringComparison.Ordinal));
+                Assert.Contains(owned.PointWinners, static identity => identity.StartsWith("a:a-line:", StringComparison.Ordinal));
             }
             finally
             {
                 Assert.True(LabelPathDiagnosticRegistry.Detach(registration));
                 collector.Retire();
                 await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A4_AdapterAndDirectSessionsRenderPointAndLineTextInExpectedRegions()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var collector = new LabelPathDiagnosticCollector();
+            var sink = new DiagnosticSink();
+            Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
+            try
+            {
+            // Public 256px viewport has 64px margins: the session renders 384px.
+            // At z0 the world is 512 logical pixels. In the centered 384px buffer,
+            // MVT extent 512 has origin (-64,-64): point=(192,256), line midpoint=(192,128).
+            // Top-left anchor, size 24, line-height 1, glyph left/top 0 and 2x2 bitmap:
+            // baseline Y=24, so ink is [192,194)x[280,282) and [192,194)x[152,154).
+            // The support boxes below allow one pixel for sampling/rounding on each side.
+            var content = CreatePointLinePixelContent(sink);
+            var control = new MapControl();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0),
+                new MapViewport(256, 256, 1));
+            try
+            {
+                model.SetContent(content);
+                await model.StartAsync();
+                await Eventually(() => adapter.BranchCount == 1
+                    && adapter.AcceptedRevision == model.Snapshot.Revision
+                    && control.Center == model.Snapshot.Camera.Center
+                    && control.Zoom == model.Snapshot.Camera.Zoom);
+                var ownedSession = adapter.SessionForTesting;
+                var viewport = ownedSession.ViewportForTesting;
+                Assert.Equal(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero), viewport.Camera);
+                Assert.Equal(new MapViewport(256, 256, 1), model.Snapshot.Viewport);
+                Assert.Equal(new ViewportMetrics(new SizeD(384, 384), 1), viewport.Metrics);
+                await using var directSession = new MultiSourceMapSession(viewport);
+                directSession.SetContent(content.Style.Style, content.RuntimeBinding,
+                    content.Sources.Select(binding => new MultiSourceBranchBinding(
+                        new CompositeSourceIdentity(binding.ResourceKey.BindingId, binding.StyleSourceId), binding.Source)).ToArray());
+                directSession.Start();
+                SKColor[]? ownedPixels = null;
+                SKColor[]? directPixels = null;
+                var owned = await CaptureNormalizedFrameAsync(ownedSession, frame => ownedPixels = RenderPixels(frame));
+                var direct = await CaptureNormalizedFrameAsync(directSession, frame => directPixels = RenderPixels(frame));
+                Assert.True(owned.LineDescriptorCount > 0 && direct.LineDescriptorCount > 0);
+                Assert.Equal(new[] { "a:line-b:0", "a:point-a:0" }, owned.PointWinners);
+                Assert.Equal(owned.PointWinners, direct.PointWinners);
+                Assert.NotNull(ownedPixels);
+                Assert.NotNull(directPixels);
+                Assert.Equal(ownedPixels, directPixels);
+                AssertSupport(ownedPixels, red: true, new SKRectI(191, 279, 195, 283));
+                AssertSupport(ownedPixels, red: false, new SKRectI(191, 151, 195, 155));
+            }
+            finally { await control.DisposeAsync(); }
+            }
+            finally
+            {
+                try { Assert.True(LabelPathDiagnosticRegistry.Detach(registration)); }
+                finally { collector.Retire(); }
+            }
+
+            static SKColor[] RenderPixels(MultiSourceMapFrame frame)
+            {
+                var placements = frame.LabelPlanForTesting.Placements;
+                Assert.Equal(new[] { 65, 66 }, placements.SelectMany(p => p.Glyphs)
+                    .Select(g => g.CodePoint).Order().ToArray());
+                using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+                surface.Canvas.Clear(SKColors.White);
+                frame.Render(surface);
+                surface.Canvas.Flush();
+                using var image = surface.OwnedSurface!.Snapshot();
+                using var pixels = image.PeekPixels();
+                Assert.NotNull(pixels);
+                Assert.Equal(384, image.Width);
+                Assert.Equal(384, image.Height);
+                return Enumerable.Range(0, 384 * 384)
+                    .Select(i => pixels.GetPixelColor(i % 384, i / 384)).ToArray();
+            }
+
+            static void AssertSupport(SKColor[] pixels, bool red, SKRectI expected)
+            {
+                var supported = 0;
+                for (var i = 0; i < pixels.Length; i++)
+                {
+                    var pixel = pixels[i];
+                    // SDF/AA may blend with white: pure-channel dominance, not a pure-color threshold.
+                    var isSupport = red
+                        ? pixel.Red > pixel.Green && pixel.Green == pixel.Blue
+                        : pixel.Blue > pixel.Green && pixel.Green == pixel.Red;
+                    if (isSupport)
+                    {
+                        Assert.True(expected.Contains(i % 384, i / 384),
+                            $"Unexpected {(red ? "red" : "blue")} ink at ({i % 384},{i / 384}).");
+                        supported++;
+                    }
+                    if (!expected.Contains(i % 384, i / 384)
+                        && !new SKRectI(191, red ? 151 : 279, 195, red ? 155 : 283).Contains(i % 384, i / 384))
+                        Assert.Equal(SKColors.White, pixel);
+                }
+                Assert.True(supported > 0, $"Expected {(red ? "point A" : "line B")} ink in {expected}.");
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A4_NormalPresentationCropsPointAndLineLabelsToExpectedWindowPositions(bool diagnosticsEnabled)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var collector = diagnosticsEnabled ? new LabelPathDiagnosticCollector() : null;
+            var sink = diagnosticsEnabled ? new DiagnosticSink() : null;
+            LabelPathDiagnosticRegistrationToken? registration = null;
+            if (collector is not null)
+                Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink!, collector, out registration));
+            try
+            {
+                var control = new MapControl { Width = 256, Height = 256 };
+                var window = new Window { Width = 256, Height = 256, Content = control, Background = Brushes.White };
+                var previous = FrameDrawOperation.RenderOperationObserverForTesting;
+                var rendered = new HashSet<(long Generation, long Submission, long Sequence)>();
+                FrameDrawOperation.RenderOperationObserverForTesting = operation =>
+                {
+                    var frame = operation.AcceptedFrameReferenceForTesting?.Frame;
+                    if (frame is not null)
+                        rendered.Add((frame.Generation, frame.SubmissionRevision, frame.InvalidationSequence));
+                };
+                try
+                {
+                    window.Show();
+                    var adapter = control.CreatePresentationAdapterForTesting();
+                    await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0),
+                        new MapViewport(256, 256, 1));
+                    model.SetContent(CreatePointLinePixelContent(sink));
+                    await model.StartAsync();
+                    var presented = await CaptureStablePresentationAsync(model.Snapshot.Revision);
+                    // Buffer384 -> visible256 crops 64px on each side; expected ink minus (64,64).
+                    AssertWindowInk(presented, true, new SKRectI(127, 215, 131, 219));
+                    AssertWindowInk(presented, false, new SKRectI(127, 87, 131, 91));
+
+                    // z0 world512: 11.25/360*512 = 16px east; fixed features move 16px left.
+                    var movedCamera = new MapCamera(new LngLat(11.25, 0), 0);
+                    var movedRevision = model.SetCamera(movedCamera);
+                    var moved = await CaptureStablePresentationAsync(movedRevision);
+                    Assert.Equal(movedCamera.Center, control.Center);
+                    Assert.Equal(movedCamera.Zoom, control.Zoom);
+                    AssertWindowInk(moved, true, new SKRectI(111, 215, 115, 219));
+                    AssertWindowInk(moved, false, new SKRectI(111, 87, 115, 91));
+
+                    // Same data zoom 0; world512 * 1.125 = 576. Center is 18px east.
+                    // Anchors: X110, pointY200, lineY56; baseline adds 24 logical px.
+                    // These support boxes check position, not exact glyph bitmap dimensions.
+                    var zoomedCamera = new MapCamera(movedCamera.Center, Math.Log2(1.125));
+                    var zoomedRevision = model.SetCamera(zoomedCamera);
+                    var zoomed = await CaptureStablePresentationAsync(zoomedRevision);
+                    Assert.Equal(zoomedCamera.Center, control.Center);
+                    Assert.Equal(zoomedCamera.Zoom, control.Zoom);
+                    var zoomedViewport = adapter.SessionForTesting.ViewportForTesting;
+                    Assert.Equal(new CameraState(WebMercator.Project(zoomedCamera.Center),
+                        zoomedCamera.Zoom, 0, Insets.Zero), zoomedViewport.Camera);
+                    AssertWindowInk(zoomed, true, new SKRectI(109, 223, 113, 227));
+                    AssertWindowInk(zoomed, false, new SKRectI(109, 79, 113, 83));
+
+                    // After zoom: 10/360*576 = another 16px east, so fixed labels move left16.
+                    var afterZoomCamera = new MapCamera(new LngLat(21.25, 0), zoomedCamera.Zoom);
+                    var afterZoomRevision = model.SetCamera(afterZoomCamera);
+                    var afterZoom = await CaptureStablePresentationAsync(afterZoomRevision);
+                    Assert.Equal(afterZoomCamera.Center, control.Center);
+                    Assert.Equal(afterZoomCamera.Zoom, control.Zoom);
+                    Assert.Equal(new CameraState(WebMercator.Project(afterZoomCamera.Center),
+                        afterZoomCamera.Zoom, 0, Insets.Zero), adapter.SessionForTesting.ViewportForTesting.Camera);
+                    AssertWindowInk(afterZoom, true, new SKRectI(93, 223, 97, 227));
+                    AssertWindowInk(afterZoom, false, new SKRectI(93, 79, 97, 83));
+
+                    var beforeDragRevision = model.Snapshot.Revision;
+                    var beforeDragSequence = adapter.InputSequenceForTesting;
+                    var pointerDown = false;
+                    try
+                    {
+                        window.MouseDown(new Point(128, 128), MouseButton.Left);
+                        pointerDown = true;
+                        window.MouseMove(new Point(144, 128));
+                        // One immediate capture. Headless capture pumps rendering; no pixel polling.
+                        using (var draggingCapture = window.CaptureRenderedFrame())
+                        using (var draggingBitmap = Decode(draggingCapture))
+                        {
+                            Assert.Equal(256, draggingBitmap.Width);
+                            Assert.Equal(256, draggingBitmap.Height);
+                            Assert.Equal(1, window.RenderScaling);
+                            Assert.True(control.PanPreviewActiveForTesting);
+                            Assert.Null(adapter.FaultForTesting);
+                            Assert.Equal(beforeDragRevision, model.Snapshot.Revision);
+                            Assert.Equal(beforeDragSequence, adapter.InputSequenceForTesting);
+                            var draggingPixels = Enumerable.Range(0, 256 * 256)
+                                .Select(i => draggingBitmap.GetPixel(i % 256, i / 256)).ToArray();
+                            AssertWindowInk(draggingPixels, true, new SKRectI(109, 223, 113, 227));
+                            AssertWindowInk(draggingPixels, false, new SKRectI(109, 79, 113, 83));
+                        }
+                        window.MouseUp(new Point(144, 128), MouseButton.Left);
+                        pointerDown = false;
+                        await Eventually(() => model.Snapshot.Revision > beforeDragRevision
+                            && adapter.InputSequenceForTesting > beforeDragSequence);
+                        var releasedSnapshot = model.Snapshot;
+                        // world576: right16 pointer movement moves the camera west10 degrees.
+                        Assert.InRange(Math.Abs(releasedSnapshot.Camera.Center.Longitude - 11.25), 0, 1e-9);
+                        Assert.InRange(Math.Abs(releasedSnapshot.Camera.Center.Latitude), 0, 1e-9);
+                        Assert.Equal(afterZoomCamera.Zoom, releasedSnapshot.Camera.Zoom);
+                        var released = await CaptureStablePresentationAsync(releasedSnapshot.Revision);
+                        AssertWindowInk(released, true, new SKRectI(109, 223, 113, 227));
+                        AssertWindowInk(released, false, new SKRectI(109, 79, 113, 83));
+                    }
+                    finally
+                    {
+                        if (pointerDown)
+                        {
+                            try { window.MouseUp(new Point(144, 128), MouseButton.Left); }
+                            catch { /* Preserve the primary failure; outer cleanup still disposes the control. */ }
+                        }
+                    }
+
+                    var bufferRevision = model.Snapshot.Revision;
+                    var bufferSequence = adapter.InputSequenceForTesting;
+                    var bufferCamera = model.Snapshot.Camera;
+                    var acceptedBeforeBuffer = control.AdapterFrameIdentityForTesting;
+                    var attributionBeforeBuffer = control.CurrentAttribution;
+                    pointerDown = false;
+                    try
+                    {
+                        window.MouseDown(new Point(128, 128), MouseButton.Left);
+                        pointerDown = true;
+                        window.MouseMove(new Point(144, 128));
+                        var oldPreview = control.PanPreviewImageForTesting;
+                        Assert.NotNull(oldPreview); // Borrowed identity only; never read pixels/dispose it.
+                        var beforeBufferGeneration = adapter.SessionForTesting.Generation;
+                        window.MouseMove(new Point(176, 128));
+                        var requestGeneration = adapter.SessionForTesting.Generation;
+                        var requestViewport = adapter.SessionForTesting.ViewportForTesting;
+                        Assert.True(requestGeneration > beforeBufferGeneration);
+                        var requestedCenter = WebMercator.Unproject(requestViewport.Camera.CenterWorld);
+                        Assert.InRange(Math.Abs(requestedCenter.Longitude + 18.75), 0, 1e-9);
+                        Assert.InRange(Math.Abs(requestedCenter.Latitude), 0, 1e-9);
+                        Assert.Equal(bufferCamera.Zoom, requestViewport.Camera.Zoom);
+                        Assert.Equal(new ViewportMetrics(new SizeD(384, 384), 1), requestViewport.Metrics);
+                        // The immediate capture may already contain the new image: it is not proof of pre-swap pixels.
+                        var immediateWasStableReplacement = InspectBufferCapture(immediate: true);
+                        if (!immediateWasStableReplacement)
+                            await Eventually(() => InspectBufferCapture(immediate: false));
+                        Assert.Equal(bufferRevision, model.Snapshot.Revision);
+                        Assert.Equal(bufferSequence, adapter.InputSequenceForTesting);
+                        Assert.Equal(bufferCamera, model.Snapshot.Camera);
+                        Assert.Equal(acceptedBeforeBuffer, control.AdapterFrameIdentityForTesting);
+                        Assert.Same(attributionBeforeBuffer, control.CurrentAttribution);
+
+                        // Reverse within the replenished source, then return, without a new buffer request.
+                        window.MouseMove(new Point(160, 128));
+                        AssertFirstReversalCapture(141, 145);
+                        window.MouseMove(new Point(176, 128));
+                        AssertFirstReversalCapture(157, 161);
+
+                        window.MouseUp(new Point(176, 128), MouseButton.Left);
+                        pointerDown = false;
+                        await Eventually(() => model.Snapshot.Revision > bufferRevision
+                            && adapter.InputSequenceForTesting > bufferSequence);
+                        var bufferReleased = model.Snapshot;
+                        Assert.InRange(Math.Abs(bufferReleased.Camera.Center.Longitude + 18.75), 0, 1e-9);
+                        Assert.InRange(Math.Abs(bufferReleased.Camera.Center.Latitude), 0, 1e-9);
+                        Assert.Equal(bufferCamera.Zoom, bufferReleased.Camera.Zoom);
+                        var bufferReleasedPixels = await CaptureStablePresentationAsync(bufferReleased.Revision);
+                        AssertWindowInk(bufferReleasedPixels, true, new SKRectI(157, 223, 161, 227));
+                        AssertWindowInk(bufferReleasedPixels, false, new SKRectI(157, 79, 161, 83));
+
+                        void AssertFirstReversalCapture(int left, int right)
+                        {
+                            // Capture pumps rendering; never poll for a better image or require object identity.
+                            using var capture = window.CaptureRenderedFrame();
+                            using var bitmap = Decode(capture);
+                            Assert.Equal(256, bitmap.Width);
+                            Assert.Equal(256, bitmap.Height);
+                            var pixels = Enumerable.Range(0, 256 * 256)
+                                .Select(i => bitmap.GetPixel(i % 256, i / 256)).ToArray();
+                            Assert.True(control.PanPreviewActiveForTesting);
+                            Assert.Null(adapter.FaultForTesting);
+                            Assert.Equal(requestGeneration, adapter.SessionForTesting.Generation);
+                            Assert.Equal(requestViewport, adapter.SessionForTesting.ViewportForTesting);
+                            Assert.Equal(bufferRevision, model.Snapshot.Revision);
+                            Assert.Equal(bufferSequence, adapter.InputSequenceForTesting);
+                            Assert.Equal(bufferCamera, model.Snapshot.Camera);
+                            Assert.Equal(acceptedBeforeBuffer, control.AdapterFrameIdentityForTesting);
+                            Assert.Same(attributionBeforeBuffer, control.CurrentAttribution);
+                            AssertWindowInk(pixels, true, new SKRectI(left, 223, right, 227));
+                            AssertWindowInk(pixels, false, new SKRectI(left, 79, right, 83));
+                        }
+
+                        bool InspectBufferCapture(bool immediate)
+                        {
+                            var beforeImage = control.PanPreviewImageForTesting;
+                            var beforeViewport = control.PanPreviewViewportForTesting;
+                            Assert.Equal(requestGeneration, adapter.SessionForTesting.Generation);
+                            Assert.Equal(requestViewport, adapter.SessionForTesting.ViewportForTesting);
+                            var readyBeforeCapture = beforeImage is not null
+                                && !ReferenceEquals(oldPreview, beforeImage)
+                                && beforeViewport == requestViewport
+                                && !control.PanBufferGenerationPendingForTesting;
+                            control.InvalidateVisual();
+                            using var capture = window.CaptureRenderedFrame();
+                            var afterImage = control.PanPreviewImageForTesting;
+                            var afterViewport = control.PanPreviewViewportForTesting;
+                            using var bitmap = Decode(capture);
+                            Assert.Equal(256, bitmap.Width);
+                            Assert.Equal(256, bitmap.Height);
+                            var pixels = Enumerable.Range(0, 256 * 256)
+                                .Select(i => bitmap.GetPixel(i % 256, i / 256)).ToArray();
+                            var copiedImage = control.PanPreviewImageForTesting;
+                            var copiedViewport = control.PanPreviewViewportForTesting;
+                            Assert.Null(adapter.FaultForTesting);
+                            Assert.Equal(requestGeneration, adapter.SessionForTesting.Generation);
+                            Assert.Equal(requestViewport, adapter.SessionForTesting.ViewportForTesting);
+                            Assert.NotNull(afterImage);
+                            var replaced = !ReferenceEquals(oldPreview, afterImage);
+                            if (replaced)
+                                Assert.Equal(requestViewport, afterViewport);
+                            var unchanged = ReferenceEquals(beforeImage, afterImage)
+                                && ReferenceEquals(afterImage, copiedImage)
+                                && beforeViewport == afterViewport && afterViewport == copiedViewport;
+                            if (immediate)
+                            {
+                                Console.WriteLine($"Immediate buffer capture: source={(unchanged ? (replaced ? "replacement" : "old") : "changed during capture")}; readyBeforeCapture={readyBeforeCapture}");
+                            }
+                            // The immediate image proves pixels even if capture pumps an exchange.
+                            // Later, fix the first ready source BEFORE capture; never retry it after an exchange.
+                            if (readyBeforeCapture && !immediate)
+                            {
+                                Assert.Same(beforeImage, afterImage);
+                                Assert.Same(afterImage, copiedImage);
+                                Assert.Equal(beforeViewport, afterViewport);
+                                Assert.Equal(afterViewport, copiedViewport);
+                                Assert.False(control.PanBufferGenerationPendingForTesting);
+                            }
+                            var ready = readyBeforeCapture && (!immediate || unchanged
+                                && !control.PanBufferGenerationPendingForTesting);
+                            if (immediate || ready)
+                            {
+                                AssertWindowInk(pixels, true, new SKRectI(157, 223, 161, 227));
+                                AssertWindowInk(pixels, false, new SKRectI(157, 79, 161, 83));
+                            }
+                            return ready;
+                        }
+                    }
+                    finally
+                    {
+                        if (pointerDown)
+                        {
+                            try { window.MouseUp(new Point(176, 128), MouseButton.Left); }
+                            catch { /* Preserve the primary failure; outer cleanup disposes the control. */ }
+                        }
+                    }
+
+                    async Task<SKColor[]> CaptureStablePresentationAsync(ulong expectedRevision)
+                    {
+                    SKColor[]? presented = null;
+                    await Eventually(() =>
+                    {
+                        // Observe only this capture's Render entry, never historical execution.
+                        rendered.Clear();
+                        var before = control.AdapterFrameIdentityForTesting;
+                        control.InvalidateVisual();
+                        using var capture = window.CaptureRenderedFrame();
+                        var identity = control.AdapterFrameIdentityForTesting;
+                        Assert.Null(adapter.FaultForTesting);
+                        if (identity is not { IsComplete: true } current
+                            || before != identity
+                            || current.SnapshotRevision != expectedRevision
+                            || !rendered.Contains((current.SessionGeneration, current.SubmissionRevision, current.InvalidationSequence)))
+                            return false;
+                        using var bitmap = Decode(capture);
+                        Assert.Equal(256, bitmap.Width);
+                        Assert.Equal(256, bitmap.Height);
+                        presented = Enumerable.Range(0, 256 * 256)
+                            .Select(i => bitmap.GetPixel(i % 256, i / 256)).ToArray();
+                        Assert.Equal(identity, control.AdapterFrameIdentityForTesting);
+                        return true;
+                    });
+                    Assert.Equal(new Size(256, 256), control.Bounds.Size);
+                    Assert.Equal(1, window.RenderScaling);
+                    Assert.Equal(new MapViewport(256, 256, 1), model.Snapshot.Viewport);
+                    Assert.Equal(new ViewportMetrics(new SizeD(384, 384), 1), adapter.SessionForTesting.ViewportForTesting.Metrics);
+                    Assert.Null(adapter.FaultForTesting);
+                    Assert.NotNull(presented);
+                    return presented;
+                    }
+                }
+                finally
+                {
+                    FrameDrawOperation.RenderOperationObserverForTesting = previous;
+                    window.Close();
+                    await control.DisposeAsync();
+                }
+            }
+            finally
+            {
+                if (collector is not null)
+                {
+                    try { Assert.True(LabelPathDiagnosticRegistry.Detach(registration)); }
+                    finally { collector.Retire(); }
+                }
+            }
+
+            static void AssertWindowInk(SKColor[] pixels, bool red, SKRectI expected)
+            {
+                var count = 0;
+                for (var i = 0; i < pixels.Length; i++)
+                {
+                    var pixel = pixels[i];
+                    // White/black attribution and neutral background cannot satisfy these predicates.
+                    var ink = red ? pixel.Red > pixel.Green && pixel.Green == pixel.Blue
+                        : pixel.Blue > pixel.Green && pixel.Green == pixel.Red;
+                    if (!ink) continue;
+                    Assert.True(expected.Contains(i % 256, i / 256),
+                        $"Unexpected {(red ? "point" : "line")} ink at ({i % 256},{i / 256}).");
+                    count++;
+                }
+                Assert.True(count > 0, $"Expected {(red ? "point A" : "line B")} ink in {expected}.");
             }
         });
     }
@@ -7028,6 +7461,30 @@ public sealed class D1PresentationAdapterTests
         });
     }
 
+    private static MapContent CreatePointLinePixelContent(IRuntimeDiagnosticSink? sink)
+    {
+        const string json = """
+            {"version":8,"glyphs":"opaque/{fontstack}/{range}.pbf","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"point-a","type":"symbol","source":"a","source-layer":"points","layout":{"symbol-placement":"point","text-field":"A","text-font":["Test"],"text-size":24,"text-line-height":1,"text-anchor":"top-left"},"paint":{"text-color":"#ff0000"}},
+              {"id":"line-b","type":"symbol","source":"a","source-layer":"roads","layout":{"symbol-placement":"line","symbol-spacing":512,"text-field":"B","text-font":["Test"],"text-size":24,"text-line-height":1,"text-anchor":"top-left"},"paint":{"text-color":"#0000ff"}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        Assert.Empty(context.Style.Diagnostics);
+        var runtime = new StyleRuntimeBinding(context, new FoundGlyphResolver(), diagnosticSink: sink);
+        var payload = MvtTile("points", 512,
+                MvtFeature(1, [MoveTo(1), ZigZag(256), ZigZag(320)]))
+            .Concat(MvtTile("roads", 512,
+                MvtFeature(2, [MoveTo(1), ZigZag(192), ZigZag(192),
+                    LineTo(1), ZigZag(128), ZigZag(0)]))).ToArray();
+        var source = new Source("a", payload);
+        var binding = MapSourceBinding.CreateCaller(source, context.Style, "a", "pixel-a",
+            AttributionResourceOriginKind.Caller, Inputs());
+        return new MapContent([binding], MapStyleBinding.Create(context.Style, Inputs()), runtime,
+            [MapAssetBinding.CreateCaller(AttributionResourceKind.Glyphs,
+                "opaque/{fontstack}/{range}.pbf", "opaque/{fontstack}/{range}.pbf",
+                AttributionResourceOriginKind.Caller, Inputs())], AttributionPolicy.RequireResolved);
+    }
+
     private static Setup CreateLabelContent(IRuntimeDiagnosticSink? diagnosticSink = null)
     {
         const string json = """
@@ -7539,37 +7996,8 @@ public sealed class D1PresentationAdapterTests
         return false;
     }
 
-    private static object CloneDirectMultiSourceSession(object template)
-    {
-        var type = template.GetType();
-        var flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-        object Field(string name) => type.GetField(name, flags)!.GetValue(template)!;
-        var direct = Activator.CreateInstance(
-            type,
-            flags,
-            binder: null,
-            args: [Field("_viewport"), null, null, null, null],
-            culture: null)!;
-        var snapshots = (Array)Field("_bindings");
-        var setContent = type.GetMethod("SetContent", flags)!;
-        var bindingType = setContent.GetParameters()[2].ParameterType.GetGenericArguments()[0];
-        var bindings = Array.CreateInstance(bindingType, snapshots.Length);
-        for (var index = 0; index < snapshots.Length; index++)
-        {
-            var snapshot = snapshots.GetValue(index)!;
-            var snapshotType = snapshot.GetType();
-            var identity = snapshotType.GetProperty("Identity", flags)!.GetValue(snapshot);
-            var source = snapshotType.GetProperty("OriginalSource", flags)!.GetValue(snapshot);
-            bindings.SetValue(Activator.CreateInstance(bindingType, [identity, source]), index);
-        }
-        setContent.Invoke(
-            direct,
-            [Field("_style"), Field("_runtimeBinding"), bindings]);
-        type.GetMethod("Start", flags)!.Invoke(direct, null);
-        return direct;
-    }
-
-    private static async Task<NormalizedFrame> CaptureNormalizedFrameAsync(object session)
+    private static async Task<NormalizedFrame> CaptureNormalizedFrameAsync(
+        object session, Action<MultiSourceMapFrame>? inspectAcceptedFrame = null)
     {
         var type = session.GetType();
         var flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
@@ -7577,13 +8005,28 @@ public sealed class D1PresentationAdapterTests
         await monitoring.WaitAsync(TimeSpan.FromSeconds(5));
         var acquire = type.GetMethod("TryAcquireFrame", flags)!;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var acquireCount = 0;
+        string? firstAttempt = null;
+        string? lastAttempt = null;
+        TimeoutException AcquisitionTimeout() => new(
+            $"No complete committed frame within 5 seconds; acquireCount={acquireCount}; " +
+            $"first={firstAttempt ?? "no frame"}; last={lastAttempt ?? "no frame"}");
+        async Task WaitForNextFrameAsync()
+        {
+            try { await Task.Delay(10, timeout.Token); }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+            {
+                throw AcquisitionTimeout();
+            }
+        }
         while (true)
         {
-            timeout.Token.ThrowIfCancellationRequested();
+            if (timeout.IsCancellationRequested) throw AcquisitionTimeout();
+            acquireCount++;
             var frame = acquire.Invoke(session, null);
             if (frame is null)
             {
-                await Task.Delay(10, timeout.Token);
+                await WaitForNextFrameAsync();
                 continue;
             }
             try
@@ -7620,28 +8063,54 @@ public sealed class D1PresentationAdapterTests
                     .Distinct(StringComparer.Ordinal)
                     .Order(StringComparer.Ordinal)
                     .ToArray();
-                var lineToken = type.GetProperty("CurrentLinePhaseTokenForTesting", flags)!.GetValue(session);
+                object? ReadProperty(object owner, string name) =>
+                    (owner.GetType().GetProperty(name, flags)
+                        ?? throw new MissingMemberException(owner.GetType().FullName, name)).GetValue(owner);
+
+                var attempt = ReadProperty(plan, "LinePhaseAttempt")
+                    ?? throw new InvalidOperationException("Frame plan has no LinePhaseAttempt value.");
+                var descriptorCount = (int)(ReadProperty(attempt, "DescriptorCount")
+                    ?? throw new InvalidOperationException("LinePhaseAttempt has no descriptor count."));
+                var lineOutcome = ReadProperty(attempt, "Outcome")?.ToString()
+                    ?? throw new InvalidOperationException("LinePhaseAttempt has no outcome.");
+                var lineDisplayIds = placements.Cast<object>()
+                    .Select(placement => ReadProperty(placement, "LineRepeatDisplayIdentity"))
+                    .Where(static identity => identity is not null)
+                    .Select(static identity => identity!.ToString())
+                    .ToArray();
+                var frameIdentity = $"generation={ReadProperty(frame, "Generation")}, " +
+                    $"submission={ReadProperty(frame, "SubmissionRevision")}, " +
+                    $"invalidation={ReadProperty(frame, "InvalidationSequence")}";
+                // These session getters are sequential reference observations, not an atomic snapshot.
+                var sessionGeneration = ReadProperty(session, "Generation");
+                var sessionSubmission = ReadProperty(session, "SubmissionRevision");
+                var sessionInvalidation = ReadProperty(session, "InvalidationSequence");
+                var lineToken = ReadProperty(session, "CurrentLinePhaseTokenForTesting");
                 var lineTokenIdentity = lineToken is null
                     ? null
-                    : Convert.ToString(lineToken.GetType().GetProperty("Identity", flags)?.GetValue(lineToken), System.Globalization.CultureInfo.InvariantCulture)
-                        ?? lineToken.ToString();
-                if (isComplete)
+                    : Convert.ToString(ReadProperty(lineToken, "Identity"), System.Globalization.CultureInfo.InvariantCulture);
+                var diagnosticSnapshot = $"complete={isComplete}; frame({frameIdentity}); " +
+                        $"lineAttempt(count={descriptorCount}, outcome={lineOutcome}); " +
+                        $"linePlacements={lineDisplayIds.Length}[{string.Join(";", lineDisplayIds)}]; " +
+                        $"diagnosticWinners=[{string.Join(";", winners)}]; " +
+                        $"sessionSequentialReference(generation={sessionGeneration}, " +
+                        $"submission={sessionSubmission}, invalidation={sessionInvalidation}, " +
+                        $"currentToken={lineTokenIdentity ?? "null"})";
+                firstAttempt ??= diagnosticSnapshot;
+                lastAttempt = diagnosticSnapshot;
+                if (isComplete && lineOutcome == "Committed")
                 {
-                    return new NormalizedFrame(isComplete, items, winners, lineToken is not null, lineTokenIdentity);
+                    inspectAcceptedFrame?.Invoke((MultiSourceMapFrame)frame);
+                    return new NormalizedFrame(isComplete, items, winners, descriptorCount,
+                        lineOutcome, diagnosticSnapshot);
                 }
             }
             finally
             {
                 ((IDisposable)frame).Dispose();
             }
-            await Task.Delay(10, timeout.Token);
+            await WaitForNextFrameAsync();
         }
-    }
-
-    private static async Task DisposeReflectedAsync(object session)
-    {
-        var method = session.GetType().GetMethod("DisposeAsync", BindingFlags.Instance | BindingFlags.Public)!;
-        await (ValueTask)method.Invoke(session, null)!;
     }
 
     private static byte[] MixedMvtTile() => MvtTile(
@@ -7879,8 +8348,9 @@ public sealed class D1PresentationAdapterTests
         bool IsComplete,
         IReadOnlyList<string> Items,
         IReadOnlyList<string> PointWinners,
-        bool HasSharedLinePhase,
-        string? LinePhaseIdentity);
+        int LineDescriptorCount,
+        string LineOutcome,
+        string DiagnosticSnapshot);
 
     private sealed class CapturingCustomSink
     {

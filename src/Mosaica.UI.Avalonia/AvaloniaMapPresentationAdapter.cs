@@ -1896,34 +1896,8 @@ public sealed partial class MapControl
                         basis.Viewport, progressCandidate.Frame.Viewport,
                         out metricsMatchForDecision, out previewZoomMatchesForDecision,
                         out bearingMatchesForDecision, out paddingMatchesForDecision));
-                if (ShouldReplaceIncompatibleProgressPreview(
-                        _isPanning, candidateCurrentForDecision.Value,
-                        progressCandidate.Identity.Richness, canComposite))
-                {
-                    if (candidateTraceContext is { } replacementTrace)
-                        RecordFrameTracePreviewDecision(replacementTrace, new FrameTracePreviewDecision(
-                            FrameTracePreviewSelection.CandidateFallback,
-                            DetermineIncompletePreviewReason(candidateCurrentForDecision,
-                                holdSuppressedForDecision, previewIntersectsForDecision,
-                                centerMatchesForDecision, requestZoomMatchesForDecision,
-                                metricsMatchForDecision, previewZoomMatchesForDecision,
-                                bearingMatchesForDecision, paddingMatchesForDecision),
-                            traceRequestZoom, traceCandidateZoom, tracePreviewZoom,
-                            previewIntersectsForDecision, holdSuppressedForDecision,
-                            centerMatchesForDecision, requestZoomMatchesForDecision,
-                            metricsMatchForDecision, previewZoomMatchesForDecision,
-                            bearingMatchesForDecision, paddingMatchesForDecision,
-                            candidateCurrentForDecision));
-                    // No old raster is blended across incompatible camera/metrics.
-                    // The existing temporary-preview path rechecks currentness,
-                    // owns the candidate, revokes eligibility, and retires old images.
-                    _panPreviewCenter = progressCandidate.Snapshot.Camera.Center;
-                    _panPreviewVisualCenter = progressCandidate.Snapshot.Camera.Center;
-                    System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
-                    if (TryCaptureCurrentCandidatePreview(progressCandidate)) RenderPanPreview(context);
-                    else ClearPanPreview();
-                    return true;
-                }
+                // A visible incompatible preview stays intact until a complete frame can be adopted.
+                // Offscreen/suppressed fallback is handled above; same-coordinate progress may composite below.
                 if (previewMatches)
                 {
                     if (canComposite)
@@ -2408,10 +2382,6 @@ public sealed partial class MapControl
         preview?.Dispose();
         retainedBase?.Dispose();
     }
-
-    internal static bool ShouldReplaceIncompatibleProgressPreview(
-        bool isPanning, bool candidateCurrent, int richness, bool canComposite) =>
-        !isPanning && candidateCurrent && richness > 0 && !canComposite;
 
     private bool TryCaptureCurrentCandidatePreview(AdapterFrameCandidate candidate)
     {

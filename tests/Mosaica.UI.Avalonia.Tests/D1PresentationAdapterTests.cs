@@ -6707,7 +6707,12 @@ public sealed class D1PresentationAdapterTests
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
-                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5),
+                // The buffered north edge starts 10px south of row 1; dragging down 20px requests row 0.
+                var tilePixels = 512 * Math.Sqrt(2);
+                var tileWorld = 2 * WebMercator.WorldExtentMeters / 4;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 250 / tilePixels) * tileWorld;
+                var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
+                model = new MapModel(adapter, new MapCamera(initialCenter, 2.5),
                     new MapViewport(320, 320, 1));
                 model.SetContent(setup.Content);
                 await model.StartAsync();
@@ -6717,11 +6722,42 @@ public sealed class D1PresentationAdapterTests
                     return control.AdapterFrameIdentityForTesting?.IsComplete == true;
                 });
 
+                var initialBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
+                var initialSubmission = initialBranch.CurrentSubmission;
+                Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                    initialSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                Assert.NotNull(initialSubmission.Handle);
+                var initialWork = initialBranch.Coordinator.CaptureWorkDiagnostics(initialSubmission.Handle);
+                Assert.NotNull(initialWork);
+                Assert.All(initialWork.Items.Values, item => Assert.Equal(TileLoadOutcomeKind.Ready, item.Outcome?.Kind));
+                var initialRevision = model.Snapshot.Revision;
                 setup.Sources[0].HoldAllTiles();
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 window.MouseMove(new Point(160, 180));
                 window.MouseUp(new Point(160, 180), MouseButton.Left);
+                var expectedY = initialWorldY + 20 / tilePixels * tileWorld;
+                await Eventually(() => model.Snapshot.Revision > initialRevision
+                    && adapter.SnapshotForTesting?.Revision == model.Snapshot.Revision
+                    && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.X) < 1e-6
+                    && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.Y - expectedY) < 1e-6
+                    && adapter.SessionForTesting.ViewportForTesting.Camera.Zoom == 2.5
+                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(480, 480), 1));
                 await Eventually(() => setup.Sources[0].GatedFetches > 0);
+                var pendingBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
+                var pendingSubmission = pendingBranch.CurrentSubmission;
+                Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                    pendingSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                Assert.NotNull(pendingSubmission.Handle);
+                foreach (var tile in new[] { new TileId(2, 1, 0), new TileId(2, 2, 0) })
+                {
+                    var acquired = pendingSubmission.Handle.TryAcquire(tile);
+                    try
+                    {
+                        Assert.Equal(TileLoadOutcomeKind.Pending, acquired.Outcome.Kind);
+                        Assert.Null(acquired.Lease);
+                    }
+                    finally { acquired.Lease?.Dispose(); }
+                }
                 Assert.True(control.ApplyWheelForTesting(-1, new Point(230, 40)));
                 using (var frame = window.CaptureRenderedFrame()) { }
                 var preview = Assert.IsType<PanPreviewImage>(control.PanPreviewImageForTesting);
@@ -6759,6 +6795,7 @@ public sealed class D1PresentationAdapterTests
                     try { _ = preview.Image; return false; }
                     catch (ObjectDisposedException) { return true; }
                 });
+
             }
             finally
             {

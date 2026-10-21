@@ -90,6 +90,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private R0RequestKey? _retainedR0RequestKey;
     private IR0InternalEventQueue? _retainedR0EventQueue;
     private long? _panBufferGeneration;
+    private enum ImageInputState { Suppressed, Pending, Changed }
+    private ImageInputState _imageInputState;
+    private HostingInputOriginResult? _imageInputResult;
+    private MapSnapshot? _imageAppliedSnapshot;
+    private PanPreviewDisplayEligibility? _imageEligibility;
 
     internal AvaloniaMapPresentationAdapter(MapControl control, bool attached)
     {
@@ -100,11 +105,93 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         _session.FrameInvalidated += OnFrameInvalidated;
     }
 
-    protected override bool IsInputOriginTrackingEnabled => _control.IsR0CorrelationEnabled;
+    // Origin acknowledgement is required for presentation correctness even
+    // when R0 instrumentation (queues, predicted cameras and events) is off.
+    protected override bool IsInputOriginTrackingEnabled => true;
+
+    private void RevokeImageDisplayLocked()
+    {
+        _imageEligibility?.Invalidate();
+        _imageEligibility = null;
+    }
+
+    private void SuppressImageInputLocked()
+    {
+        RevokeImageDisplayLocked();
+        _imageInputState = ImageInputState.Suppressed;
+        _imageInputResult = null;
+        _imageAppliedSnapshot = null;
+    }
+
+    internal void RevokeRetainedImageDisplay()
+    {
+        lock (_gate) RevokeImageDisplayLocked();
+    }
+
+    private static bool ImageOriginMatches(MapSnapshot snapshot, HostingInputOriginResult result) =>
+        TryReadOrigin(snapshot, out var origin) && origin.InputSequence == result.InputSequence
+        && snapshot.Revision == result.Revision && snapshot.Camera == result.Camera
+        && snapshot.Viewport == result.Viewport;
+
+    private void HandleImageInputResult(HostingInputOriginResult result)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _unavailable || !_attached || _stopped
+                || result.InputSequence != _inputSequence || _imageInputState == ImageInputState.Suppressed)
+                return;
+            if (result.Outcome != HostingInputOriginOutcome.Changed
+                || (_imageInputResult is { } prior && prior != result)
+                || (_imageAppliedSnapshot is { } applied && applied.Revision >= result.Revision
+                    && !ImageOriginMatches(applied, result)))
+                SuppressImageInputLocked();
+            else
+            {
+                _imageInputResult = result;
+                _imageInputState = ImageInputState.Changed;
+            }
+        }
+        Dispatcher.UIThread.Post(() =>
+        {
+            lock (_gate)
+            {
+                if (_disposed || _unavailable || !_attached || _stopped) return;
+            }
+            _control.RequestAdapterInvalidate();
+        });
+    }
+
+    internal FrameDrawOperation? TryCreateRetainedImagePresentation(
+        AcceptedFrameReference reference, MapSnapshot? accepted, Size visible,
+        FrameTraceContext? trace, Action<FrameTraceRecord>? sink)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _unavailable || !_attached || _stopped
+                || _imageInputState != ImageInputState.Changed
+                || _imageInputResult is not { } result || result.InputSequence != _inputSequence
+                || _imageAppliedSnapshot is not { } target || !ReferenceEquals(target, _snapshot)
+                || !ImageOriginMatches(target, result) || accepted is null
+                || !ReferenceEquals(accepted.Content, target.Content)
+                || accepted.Overlays.Count != 0 || target.Overlays.Count != 0
+                || accepted.Viewport != target.Viewport
+                || !accepted.VisibleSourceIds.SequenceEqual(target.VisibleSourceIds)
+                || target.Viewport.Width != visible.Width || target.Viewport.Height != visible.Height
+                || !reference.TryGetAlreadyBufferedImage(out var image))
+                return null;
+            var viewport = CreateViewport(target.Camera, target.Viewport);
+            if (!RetainedImageTransform.TryCreate(reference.Frame.Viewport, viewport, out var transform)
+                || !transform.Intersects(visible)) return null;
+            _imageEligibility ??= new PanPreviewDisplayEligibility();
+            return new FrameDrawOperation(reference, new SizeD(visible.Width, visible.Height), trace, sink,
+                image, transform, _imageEligibility);
+        }
+    }
 
     protected override void OnHostingInputOriginResult(HostingInputOriginResult result)
     {
         BeforeInputOriginResultForTesting?.Invoke(result);
+        HandleImageInputResult(result);
         var lossCount = 0L;
         lock (_gate)
         {
@@ -178,6 +265,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         var lossCount = 0L;
         lock (_gate)
         {
+            if (inputSequence == _inputSequence) SuppressImageInputLocked();
             if (!_control.IsR0CorrelationEnabled) return;
             var index = FindPendingR0InputLocked(inputSequence);
             if (index >= 0)
@@ -261,6 +349,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal void DeliverInputOriginResultForTesting(HostingInputOriginResult result) =>
         OnHostingInputOriginResult(result);
 
+    internal void DeliverInputOriginCallbackFailureForTesting(ulong sequence) =>
+        OnHostingInputOriginCallbackFailure(sequence);
+
     internal void SetInputSequenceForTesting(ulong value)
     {
         lock (_gate)
@@ -300,6 +391,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             lock (_gate)
             {
                 _stopped = true;
+                SuppressImageInputLocked();
                 _sessionContentRetired = true;
                 AdvanceApplyAttemptLocked();
                 ClearSessionContentReuseLocked();
@@ -326,6 +418,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             if (_disposed || _unavailable) return;
             _attached = attached;
+            if (!attached) SuppressImageInputLocked();
             if (attached && !_stopped)
                 acceptedSnapshot = _control.AdapterAcceptedSnapshotForTesting;
         }
@@ -556,6 +649,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         lock (_gate)
         {
             _unavailable = true;
+            SuppressImageInputLocked();
             _stopped = true;
             _attached = false;
             AdvanceApplyAttemptLocked();
@@ -589,6 +683,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                     lock (_gate)
                     {
                         _disposed = true;
+                        SuppressImageInputLocked();
                         _stopped = true;
                         _attached = false;
                         AdvanceApplyAttemptLocked();
@@ -632,6 +727,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         }
         catch (Exception exception) when (!IsProcessFatal(exception))
         {
+            lock (_gate)
+            {
+                if (IsCurrentApplyLocked(applyAttempt)) SuppressImageInputLocked();
+            }
             InvalidateContentReuseAfterFailure(applyAttempt);
             var lossCount = RetireOriginForFailedApply(snapshot);
             if (lossCount > 0) _control.RecordR0RequestCorrelationLoss(lossCount);
@@ -697,6 +796,12 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             panBufferActive = _panBufferGeneration is not null || _hasOutstandingPanBufferSubmission;
             requestKey = TakePendingR0RequestKeyLocked(snapshot, out originLoss);
             correlation = ResolveR0SubmissionCorrelationLocked(snapshot, requestKey);
+            RevokeImageDisplayLocked();
+            _imageAppliedSnapshot = null;
+            if (!TryReadOrigin(snapshot, out var imageOrigin)
+                || (_imageInputResult is { } imageResult && snapshot.Revision >= imageResult.Revision
+                    && !ImageOriginMatches(snapshot, imageResult)))
+                SuppressImageInputLocked();
             _acceptedRevision = snapshot.Revision;
             _snapshot = snapshot;
             _content = snapshot.Content;
@@ -830,6 +935,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                     _forceSetContentAfterFailedApply = false;
                     _hasOutstandingPanBufferSubmission = false;
                 }
+                // Publish only after camera/property/session callbacks completed.
+                // A reentrant newer Apply/input cannot revive an old target.
+                if (ReferenceEquals(_snapshot, snapshot) && _attached && !_stopped
+                    && TryReadOrigin(snapshot, out var imageOrigin)
+                    && imageOrigin.InputSequence == _inputSequence
+                    && _imageInputState != ImageInputState.Suppressed)
+                    _imageAppliedSnapshot = snapshot;
             }
         }
         else
@@ -964,6 +1076,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             if (!sequenceExhausted)
             {
                 sequence = ++_inputSequence;
+                RevokeImageDisplayLocked();
+                _imageInputState = ImageInputState.Pending;
+                _imageInputResult = null;
+                _imageAppliedSnapshot = null;
 
                 if (_control.IsR0CorrelationEnabled)
                     originLoss = TrackR0InputLocked(camera, viewport, relativeZoom, sequence);
@@ -2036,6 +2152,7 @@ public sealed partial class MapControl
             // This is the accepted linearization point.  No external
             // callback is placed between these assignments and the sink
             // handoff, so a sink observes one coherent B tuple.
+            _presentationAdapter?.RevokeRetainedImageDisplay();
             _adapterDrawOperation = owner;
             _adapterFrameOwner = lifetime;
             _adapterFrameIdentity = candidate.Identity;
@@ -2157,8 +2274,6 @@ public sealed partial class MapControl
             return;
         }
 
-        if (System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) != 0) return;
-
         if (_adapterFrameOwner is { } lifetime)
         {
             var presentationReference = lifetime.TryAcquirePresentationReference();
@@ -2169,7 +2284,14 @@ public sealed partial class MapControl
             FrameDrawOperation presentation;
             try
             {
-                presentation = new FrameDrawOperation(
+                var transformed = _presentationAdapter?.TryCreateRetainedImagePresentation(
+                    presentationReference, _adapterAcceptedSnapshot, Bounds.Size, traceContext, FrameTraceSink);
+                if (transformed is null && System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) != 0)
+                {
+                    presentationReference.Dispose();
+                    return;
+                }
+                presentation = transformed ?? new FrameDrawOperation(
                     presentationReference,
                     new SizeD(Bounds.Width, Bounds.Height),
                     traceContext,
@@ -2185,7 +2307,8 @@ public sealed partial class MapControl
                     FrameTraceStage.Image,
                     FrameTraceReason.ImagePresent,
                     imagePresent: true,
-                    intersects: TraceRectIntersects(
+                    intersects: presentation.ImageTransformForTesting is { } imageTransform
+                        ? imageTransform.Intersects(Bounds.Size) : TraceRectIntersects(
                         new Size(
                             lifetime.Frame.Viewport.Metrics.LogicalSize.Width,
                             lifetime.Frame.Viewport.Metrics.LogicalSize.Height),
@@ -2216,7 +2339,8 @@ public sealed partial class MapControl
         // The deterministic adapter seam installs an operation directly.  It
         // is not backed by a compositor-owned frame and remains compatible
         // with the existing state-machine tests.
-        if (_adapterDrawOperation is { } retained)
+        if (System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) == 0
+            && _adapterDrawOperation is { } retained)
         {
             try
             {
@@ -2769,6 +2893,7 @@ public sealed partial class MapControl
 
     internal void CommitAdapterOverlay(MapSnapshot snapshot)
     {
+        _presentationAdapter?.RevokeRetainedImageDisplay();
         EnsureUiThread();
         ArgumentNullException.ThrowIfNull(snapshot);
         if (_adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active })
@@ -2912,6 +3037,7 @@ public sealed partial class MapControl
     internal void RetireAdapterFrame()
     {
         EnsureUiThread();
+        _presentationAdapter?.RevokeRetainedImageDisplay();
         ClearPanPreview();
         if (_adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active } transaction)
         {

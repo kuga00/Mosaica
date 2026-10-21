@@ -18,6 +18,43 @@ internal readonly record struct FrameDrawItem(
     TilePlacement Placement,
     PreparedTileLease<SkiaPreparedTile> Lease);
 
+/// <summary>Maps the whole captured raster into logical display coordinates.</summary>
+internal readonly record struct RetainedImageTransform(Rect Destination)
+{
+    internal static bool TryCreate(
+        ViewportSnapshot source, ViewportSnapshot target, out RetainedImageTransform transform)
+    {
+        transform = default;
+        var scale = Math.Pow(2, target.Camera.Zoom - source.Camera.Zoom);
+        if (scale < 0.5 || scale > 2
+            || source.Camera.BearingDegrees != target.Camera.BearingDegrees
+            || source.Metrics.DeviceScale != target.Metrics.DeviceScale)
+            return false;
+
+        // Project the same world anchor in both viewports. This accounts for
+        // buffered margins and padding without treating either as a DPI scale.
+        var center = source.Camera.CenterWorld;
+        var worldWidth = 2 * WebMercator.WorldExtentMeters;
+        var turns = Math.Round((target.Camera.CenterWorld.X - center.X) / worldWidth);
+        var original = new ScreenProjector(source).Project(new RenderInputPoint.World(center));
+        var moved = new ScreenProjector(target).Project(new RenderInputPoint.World(
+            new WorldXY(center.X + turns * worldWidth, center.Y)));
+        var destination = new Rect(
+            moved.X - scale * original.X, moved.Y - scale * original.Y,
+            scale * source.Metrics.LogicalSize.Width,
+            scale * source.Metrics.LogicalSize.Height);
+        if (!double.IsFinite(destination.X) || !double.IsFinite(destination.Y)
+            || !double.IsFinite(destination.Width) || !double.IsFinite(destination.Height)
+            || destination.Width <= 0 || destination.Height <= 0)
+            return false;
+        transform = new RetainedImageTransform(destination);
+        return true;
+    }
+
+    internal bool Intersects(Size visible) => Destination.Right > 0 && Destination.Bottom > 0
+        && Destination.X < visible.Width && Destination.Y < visible.Height;
+}
+
 /// <summary>
 /// Lifetime shared by the accepted-frame owner and every compositor
 /// presentation operation.  The owner and presentation references are
@@ -109,6 +146,16 @@ internal sealed class AcceptedFrameLifetime
         }
     }
 
+    // Caller must keep an AcceptedFrameReference alive while using the returned image.
+    // Never wait for generation and never initiate it from the input/retained-image path.
+    internal bool TryGetAlreadyBufferedImage(out SKImage? image)
+    {
+        image = null;
+        if (!Monitor.TryEnter(_renderGate, 0)) return false;
+        try { image = _bufferedImage; return image is not null; }
+        finally { Monitor.Exit(_renderGate); }
+    }
+
     internal void ReleaseOwnerReference() => Release(isOwner: true);
 
     internal void ReleasePresentationReference() => Release(isOwner: false);
@@ -165,6 +212,9 @@ internal sealed class AcceptedFrameReference : IDisposable
     internal SKImage GetBufferedImage() =>
         (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).GetBufferedImage();
 
+    internal bool TryGetAlreadyBufferedImage(out SKImage? image) =>
+        (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).TryGetAlreadyBufferedImage(out image);
+
     internal AcceptedFrameLifetime LifetimeForTesting =>
         _lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference));
 
@@ -197,6 +247,9 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly MapFrame? _mapFrame;
     private readonly AcceptedFrameReference? _acceptedFrameReference;
     private readonly SizeD? _acceptedVisibleSize;
+    private readonly SKImage? _readyImage;
+    private readonly RetainedImageTransform? _imageTransform;
+    private readonly PanPreviewDisplayEligibility? _imageEligibility;
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
     private bool _disposed;
@@ -327,9 +380,18 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         AcceptedFrameReference frameReference,
         SizeD? visibleSize = null,
         FrameTraceContext? traceContext = null,
-        Action<FrameTraceRecord>? trace = null)
+        Action<FrameTraceRecord>? trace = null,
+        SKImage? readyImage = null,
+        RetainedImageTransform? imageTransform = null,
+        PanPreviewDisplayEligibility? imageEligibility = null)
     {
         _acceptedFrameReference = frameReference ?? throw new ArgumentNullException(nameof(frameReference));
+        if ((readyImage is not null || imageTransform is not null || imageEligibility is not null)
+            && (readyImage is null || imageTransform is null || imageEligibility is null || visibleSize is null))
+            throw new ArgumentException("Retained image presentation requires pixels, transform, eligibility and visible size.");
+        _readyImage = readyImage;
+        _imageTransform = imageTransform;
+        _imageEligibility = imageEligibility;
         _acceptedVisibleSize = visibleSize;
         _traceContext = traceContext;
         _trace = trace;
@@ -346,7 +408,9 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Width),
             Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Height));
         _viewportOriginPhysical = new PhysicalPoint(0, 0);
-        Bounds = new Rect(0, 0, frame.Viewport.Metrics.LogicalSize.Width, frame.Viewport.Metrics.LogicalSize.Height);
+        Bounds = imageTransform is not null && visibleSize is { } visible
+            ? new Rect(0, 0, visible.Width, visible.Height)
+            : new Rect(0, 0, frame.Viewport.Metrics.LogicalSize.Width, frame.Viewport.Metrics.LogicalSize.Height);
     }
 
     public Rect Bounds { get; }
@@ -359,6 +423,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
     internal bool ExecutionStartedForTesting => Volatile.Read(ref _executionStarted) != 0;
     internal AcceptedFrameReference? AcceptedFrameReferenceForTesting => _acceptedFrameReference;
+    internal RetainedImageTransform? ImageTransformForTesting => _imageTransform;
     internal AcceptedFrameLifetime? AcceptedFrameLifetimeForTesting =>
         _acceptedFrameReference?.LifetimeForTesting;
     internal HostingFrameId? HostingFrameForTesting => _hostingFrame;
@@ -569,6 +634,38 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         }
 
         var multiSourceFrame = _acceptedFrameReference?.Frame;
+        if (_imageTransform is { } transform)
+        {
+            using var apiLease = feature.Lease();
+            // Pixels are borrowed from the accepted reference, not regenerated.
+            // Revocation and the draw share the token gate (no check/draw race).
+            var drawAttempted = false;
+            try
+            {
+                var drawn = _imageEligibility!.TryDraw(() =>
+                {
+                    var canvas = apiLease.SkCanvas;
+                    var checkpoint = canvas.Save();
+                    try
+                    {
+                        canvas.ClipRect(SKRect.Create(0, 0, (float)Bounds.Width, (float)Bounds.Height));
+                        var rect = transform.Destination;
+                        drawAttempted = true;
+                        canvas.DrawImage(_readyImage!, SKRect.Create(
+                            (float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height));
+                    }
+                    finally { canvas.RestoreToCount(checkpoint); }
+                });
+                if (!drawn && tracing) Trace(FrameTraceStage.Skip, FrameTraceReason.Stale);
+            }
+            finally
+            {
+                // Record the decision made inside the token, but never call an
+                // external trace sink while holding its gate (adapter reentry).
+                if (drawAttempted && tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
+            }
+            return;
+        }
         if (_mapFrame is not null || multiSourceFrame is not null)
         {
             if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);

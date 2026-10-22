@@ -4974,7 +4974,8 @@ public sealed class D1PresentationAdapterTests
         Assert.Equal(disabled.PreviewVisualCenter, enabled.PreviewVisualCenter);
         Assert.NotNull(enabled.AcceptedRevision);
         Assert.NotNull(enabled.IdentitySnapshotRevision);
-        Assert.Equal(0.5, enabled.AcceptedCamera!.Value.Zoom);
+        Assert.Equal(scenario is "same-zoom-composite" or "different-zoom-retained" ? 3.5 : 0.5,
+            enabled.AcceptedCamera!.Value.Zoom);
         Assert.NotEmpty(enabled.CurrentCredits);
         Assert.NotEmpty(enabled.AcceptedCredits);
         Assert.DoesNotContain("FRAME_TRACE", disabled.TraceOutput, StringComparison.Ordinal);
@@ -4986,16 +4987,16 @@ public sealed class D1PresentationAdapterTests
             case "same-zoom-composite":
                 Assert.Contains(events, static item => item["st"] == "Dec"
                     && item["sel"] == "comp" && item["r"] == "composite");
-                Assert.Equal(0.5, enabled.RequestCamera.Zoom);
-                Assert.Equal(0.5, enabled.PreviewZoom);
+                Assert.Equal(3.5, enabled.RequestCamera.Zoom);
+                Assert.Equal(3.5, enabled.PreviewZoom);
                 Assert.True(enabled.DisplayHasRed);
                 Assert.True(enabled.DisplayHasBlue);
                 break;
             case "different-zoom-retained":
                 Assert.Contains(events, static item => item["st"] == "Dec"
                     && item["sel"] == "keep" && item["r"] == "prevzoom");
-                Assert.Equal(0.25, enabled.RequestCamera.Zoom);
-                Assert.Equal(0.5, enabled.AcceptedCamera!.Value.Zoom);
+                Assert.Equal(2.25, enabled.RequestCamera.Zoom);
+                Assert.Equal(3.5, enabled.AcceptedCamera!.Value.Zoom);
                 Assert.True(enabled.DisplayHasRed);
                 Assert.True(enabled.DisplayHasBlue);
                 break;
@@ -5008,6 +5009,28 @@ public sealed class D1PresentationAdapterTests
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
+        if (scenario is "same-zoom-composite" or "different-zoom-retained")
+        {
+            var selection = scenario == "same-zoom-composite" ? "comp" : "keep";
+            var reason = scenario == "same-zoom-composite" ? "composite" : "prevzoom";
+            var zoom = scenario == "same-zoom-composite" ? "3.5" : "2.25";
+            var operation = events.GroupBy(item => (item["s"], item["o"]))
+                .First(group => group.Any(item => item["st"] == "Request" && item["rev"] == enabled.RequestRevision.ToString())
+                    && group.Any(item => item["st"] == "Candidate" && item["r"] == "CandidateAcquired"
+                        && item["rev"] == enabled.RequestRevision.ToString() && item["c"] == "0" && int.Parse(item["n"]) > 0)
+                    && group.Any(item => item["st"] == "Dec" && item["sel"] == selection && item["r"] == reason));
+            var candidate = Assert.Single(operation, item => item["st"] == "Candidate");
+            var decision = Assert.Single(operation, item => item["st"] == "Dec");
+            Assert.Equal(candidate["rev"], decision["rev"]);
+            Assert.Equal(zoom, decision["rq"]);
+            Assert.Equal(zoom, decision["cz"]);
+            Assert.Equal("3.5", decision["pv"]);
+            Assert.Contains("cm1", decision["f"], StringComparison.Ordinal);
+            Assert.Contains("qz1", decision["f"], StringComparison.Ordinal);
+            Assert.Contains("mt1", decision["f"], StringComparison.Ordinal);
+            Assert.Contains(scenario == "same-zoom-composite" ? "pz1" : "pz0", decision["f"], StringComparison.Ordinal);
+            Assert.Contains("cu1", decision["f"], StringComparison.Ordinal);
         }
     }
 
@@ -6338,11 +6361,15 @@ public sealed class D1PresentationAdapterTests
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
-                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5),
+                var tilePixels = 512 * Math.Sqrt(2);
+                var tileWorld = 2 * WebMercator.WorldExtentMeters / 4;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 250 / tilePixels) * tileWorld;
+                var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
+                model = new MapModel(adapter, new MapCamera(initialCenter, 2.5),
                     new MapViewport(320, 320, 1));
                 model.SetContent(setup.Content);
                 model.AddOverlay(new MapMarker(
-                    "preview-marker", new LngLat(20, 0),
+                    "preview-marker", new LngLat(5, initialCenter.Latitude),
                     new MapOverlayColor(0, 220, 0, 255), diameter: 10));
                 await model.StartAsync();
                 await Eventually(() =>
@@ -6354,11 +6381,42 @@ public sealed class D1PresentationAdapterTests
                             .Any(y => IsRed(pixels.GetPixel(160, y)));
                 });
 
+                var initialBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
+                var initialSubmission = initialBranch.CurrentSubmission;
+                Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                    initialSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                Assert.NotNull(initialSubmission.Handle);
+                var initialWork = initialBranch.Coordinator.CaptureWorkDiagnostics(initialSubmission.Handle);
+                Assert.NotNull(initialWork);
+                Assert.All(initialWork.Items.Values, item => Assert.Equal(TileLoadOutcomeKind.Ready, item.Outcome?.Kind));
+                var initialRevision = model.Snapshot.Revision;
                 setup.Sources[0].HoldAllTiles();
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 window.MouseMove(new Point(160, 180));
                 window.MouseUp(new Point(160, 180), MouseButton.Left);
+                var expectedY = initialWorldY + 20 / tilePixels * tileWorld;
+                await Eventually(() => model.Snapshot.Revision > initialRevision
+                    && adapter.SnapshotForTesting?.Revision == model.Snapshot.Revision
+                    && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.X) < 1e-6
+                    && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.Y - expectedY) < 1e-6
+                    && adapter.SessionForTesting.ViewportForTesting.Camera.Zoom == 2.5
+                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(480, 480), 1));
                 await Eventually(() => setup.Sources[0].GatedFetches > 0);
+                var pendingBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
+                var pendingSubmission = pendingBranch.CurrentSubmission;
+                Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                    pendingSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                Assert.NotNull(pendingSubmission.Handle);
+                foreach (var tile in new[] { new TileId(2, 1, 0), new TileId(2, 2, 0) })
+                {
+                    var acquired = pendingSubmission.Handle.TryAcquire(tile);
+                    try
+                    {
+                        Assert.Equal(TileLoadOutcomeKind.Pending, acquired.Outcome.Kind);
+                        Assert.Null(acquired.Lease);
+                    }
+                    finally { acquired.Lease?.Dispose(); }
+                }
                 using var movedFrame = window.CaptureRenderedFrame();
                 using var moved = Decode(movedFrame);
                 var movedRow = RedRowCenterAtX(moved, 160);
@@ -6367,7 +6425,7 @@ public sealed class D1PresentationAdapterTests
                 Assert.Equal("preview-credit", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
 
                 var before = model.Snapshot.Revision;
-                window.MouseWheel(new Point(230, 40), new Vector(0, -2));
+                window.MouseWheel(new Point(230, 40), new Vector(0, -10));
                 await Eventually(() => model.Snapshot.Revision > before);
                 Assert.Equal(0, model.Snapshot.Camera.Zoom);
                 using var waitingFrame = window.CaptureRenderedFrame();
@@ -6424,10 +6482,15 @@ public sealed class D1PresentationAdapterTests
             window.Show();
             MapModel? model = null;
             var setup = CreateTwoSourcePixelContent();
+            ulong returnRevision = 0;
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
-                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5),
+                var tilePixels = 512 * Math.Sqrt(2);
+                var tileWorld = 2 * WebMercator.WorldExtentMeters / 8;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 420 / tilePixels) * tileWorld;
+                var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
+                model = new MapModel(adapter, new MapCamera(initialCenter, 3.5),
                     new MapViewport(320, 320, 1));
                 model.SetContent(setup.Content);
                 await model.StartAsync();
@@ -6441,19 +6504,82 @@ public sealed class D1PresentationAdapterTests
                 using var initialFrame = window.CaptureRenderedFrame();
                 using var initial = Decode(initialFrame);
                 var initialRedRows = RedRowsAtX(initial, 160);
+                Assert.InRange(RedRowCenterAtX(initial, 160), 101, 103);
+                Assert.Equal(2, adapter.SessionForTesting.BranchesForTesting.Count);
+                foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
+                {
+                    var submission = branch.CurrentSubmission;
+                    Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                        submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                    Assert.NotNull(submission.Handle);
+                    var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
+                    Assert.NotNull(work);
+                    Assert.All(work.Items.Values, item => Assert.Equal(TileLoadOutcomeKind.Ready, item.Outcome?.Kind));
+                }
+
+                bool RequestApplied(double zoom)
+                {
+                    var expectedCenter = WebMercator.Project(model.Snapshot.Camera.Center);
+                    var viewport = adapter.SessionForTesting.ViewportForTesting;
+                    return adapter.SnapshotForTesting?.Revision == model.Snapshot.Revision
+                        && viewport.Camera.Zoom == zoom
+                        && Math.Abs(viewport.Camera.CenterWorld.X - expectedCenter.X) < 1e-6
+                        && Math.Abs(viewport.Camera.CenterWorld.Y - expectedCenter.Y) < 1e-6;
+                }
+
+                bool BlueReady()
+                {
+                    var branch = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                        branch => branch.Binding.Identity.SourceId == "blue");
+                    var submission = branch.CurrentSubmission;
+                    if (submission.Targets.Count == 0 || submission.Handle is null) return false;
+                    var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
+                    return work is not null && submission.Targets.All(target =>
+                        work.Items.TryGetValue(target.Tile, out var item)
+                        && item.Outcome?.Kind == TileLoadOutcomeKind.Ready);
+                }
+
+                void AssertRedPending(int zoom, bool onlyNewRow)
+                {
+                    var branch = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                        branch => branch.Binding.Identity.SourceId == "red");
+                    var submission = branch.CurrentSubmission;
+                    Assert.NotEmpty(submission.Targets);
+                    Assert.All(submission.Targets, target => Assert.Equal(zoom, target.Tile.Z));
+                    Assert.NotNull(submission.Handle);
+                    var pendingTiles = submission.Targets.Select(target => target.Tile)
+                        .Where(tile => !onlyNewRow || tile.Y == 0).ToArray();
+                    Assert.NotEmpty(pendingTiles);
+                    foreach (var tile in pendingTiles)
+                    {
+                        var acquired = submission.Handle.TryAcquire(tile);
+                        try
+                        {
+                            Assert.Equal(TileLoadOutcomeKind.Pending, acquired.Outcome.Kind);
+                            Assert.Null(acquired.Lease);
+                        }
+                        finally { acquired.Lease?.Dispose(); }
+                    }
+                }
 
                 setup.Sources[1].HoldAllTiles();
                 var beforeZoomOut = model.Snapshot.Revision;
-                window.MouseWheel(new Point(160, 160), new Vector(0, -2));
-                await Eventually(() => model.Snapshot.Revision > beforeZoomOut && control.Zoom == 0);
+                window.MouseWheel(new Point(160, 160), new Vector(0, -6));
+                await Eventually(() => model.Snapshot.Revision > beforeZoomOut && control.Zoom == 2
+                    && RequestApplied(2) && BlueReady());
                 Assert.True(setup.Sources[1].GatedFetches > 0);
+                AssertRedPending(2, onlyNewRow: false);
 
                 var beforePan = model.Snapshot.Revision;
+                var expectedPanCenter = CenterAfterPointerMove(model.Snapshot.Camera,
+                    new Point(160, 160), new Point(160, 260));
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 window.MouseMove(new Point(160, 260));
                 Assert.True(control.PanPreviewActiveForTesting);
                 window.MouseUp(new Point(160, 260), MouseButton.Left);
-                await Eventually(() => model.Snapshot.Revision > beforePan);
+                await Eventually(() => model.Snapshot.Revision > beforePan && RequestApplied(2) && BlueReady());
+                AssertCameraNear(expectedPanCenter, 2, model.Snapshot.Camera);
+                AssertRedPending(2, onlyNewRow: false);
                 using var movedFrame = window.CaptureRenderedFrame();
                 using var moved = Decode(movedFrame);
                 var movedRedRows = RedRowsAtX(moved, 160);
@@ -6464,8 +6590,14 @@ public sealed class D1PresentationAdapterTests
 
                 var compositesBeforeReturn = control.PanPreviewCompositedIncompleteForTesting;
                 var beforeZoomReturn = model.Snapshot.Revision;
-                window.MouseWheel(new Point(160, 160), new Vector(0, 2));
-                await Eventually(() => model.Snapshot.Revision > beforeZoomReturn && control.Zoom == 0.5);
+                window.MouseWheel(new Point(160, 160), new Vector(0, 6));
+                await Eventually(() => model.Snapshot.Revision > beforeZoomReturn && control.Zoom == 3.5
+                    && RequestApplied(3.5) && BlueReady());
+                returnRevision = model.Snapshot.Revision;
+                foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
+                    Assert.Equal(new[] { new TileId(3, 3, 0), new TileId(3, 4, 0), new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                        branch.CurrentSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                AssertRedPending(3, onlyNewRow: true);
                 await Eventually(() => control.PanPreviewCompositedIncompleteForTesting > compositesBeforeReturn);
 
                 using var incompleteFrame = window.CaptureRenderedFrame();
@@ -6473,7 +6605,7 @@ public sealed class D1PresentationAdapterTests
                 var incompleteRedRows = RedRowsAtX(incomplete, 160);
                 Assert.Equal(movedRedRows, incompleteRedRows);
                 Assert.Equal(1, CountContiguousRuns(incompleteRedRows));
-                Assert.Equal(0.5, model.Snapshot.Camera.Zoom);
+                Assert.Equal(3.5, model.Snapshot.Camera.Zoom);
 
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>
@@ -6483,7 +6615,7 @@ public sealed class D1PresentationAdapterTests
                         && control.AdapterFrameIdentityForTesting is { IsComplete: true } identity
                         && identity.SnapshotRevision == model.Snapshot.Revision;
                 });
-                Assert.Equal(0.5, control.AdapterAcceptedSnapshotForTesting!.Camera.Zoom);
+                Assert.Equal(3.5, control.AdapterAcceptedSnapshotForTesting!.Camera.Zoom);
             }
             finally
             {
@@ -6496,11 +6628,17 @@ public sealed class D1PresentationAdapterTests
             }
 
             var traceEvents = ParseFrameTraceEvents(traceOutput.ToString());
-            var compositeDecision = traceEvents.Last(static item => item["st"] == "Dec"
-                && item["sel"] == "comp" && item["r"] == "composite");
-            Assert.Equal("0.5", compositeDecision["rq"]);
-            Assert.Equal("0.5", compositeDecision["cz"]);
-            Assert.Equal("0.5", compositeDecision["pv"]);
+            var operation = traceEvents.GroupBy(item => (item["s"], item["o"]))
+                .First(group => group.Any(item => item["st"] == "Request" && item["rev"] == returnRevision.ToString())
+                    && group.Any(item => item["st"] == "Candidate" && item["r"] == "CandidateAcquired"
+                        && item["rev"] == returnRevision.ToString() && item["c"] == "0" && int.Parse(item["n"]) > 0)
+                    && group.Any(item => item["st"] == "Dec" && item["sel"] == "comp" && item["r"] == "composite"));
+            var candidate = Assert.Single(operation, item => item["st"] == "Candidate");
+            var compositeDecision = Assert.Single(operation, item => item["st"] == "Dec");
+            Assert.Equal(candidate["rev"], compositeDecision["rev"]);
+            Assert.Equal("3.5", compositeDecision["rq"]);
+            Assert.Equal("3.5", compositeDecision["cz"]);
+            Assert.Equal("3.5", compositeDecision["pv"]);
             Assert.Contains("cm1", compositeDecision["f"], StringComparison.Ordinal);
             Assert.Contains("qz1", compositeDecision["f"], StringComparison.Ordinal);
             Assert.Contains("mt1", compositeDecision["f"], StringComparison.Ordinal);
@@ -6527,10 +6665,16 @@ public sealed class D1PresentationAdapterTests
             window.Show();
             MapModel? model = null;
             var setup = CreateTwoSourcePixelContent();
+            ulong panRevision = 0;
+            ulong nextZoomRevision = 0;
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
-                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5),
+                var tilePixels = 512 * Math.Sqrt(2);
+                var tileWorld = 2 * WebMercator.WorldExtentMeters / 8;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 250 / tilePixels) * tileWorld;
+                var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
+                model = new MapModel(adapter, new MapCamera(initialCenter, 3.5),
                     new MapViewport(320, 320, 1));
                 model.SetContent(setup.Content);
                 await model.StartAsync();
@@ -6542,16 +6686,77 @@ public sealed class D1PresentationAdapterTests
                         && Enumerable.Range(0, pixels.Height).Any(y => IsRed(pixels.GetPixel(160, y)));
                 });
 
+                Assert.Equal(2, adapter.SessionForTesting.BranchesForTesting.Count);
+                foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
+                {
+                    var submission = branch.CurrentSubmission;
+                    Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                        submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                    Assert.NotNull(submission.Handle);
+                    var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
+                    Assert.NotNull(work);
+                    Assert.All(work.Items.Values, item => Assert.Equal(TileLoadOutcomeKind.Ready, item.Outcome?.Kind));
+                }
+
+                bool RequestApplied(double zoom)
+                {
+                    var expectedCenter = WebMercator.Project(model.Snapshot.Camera.Center);
+                    var viewport = adapter.SessionForTesting.ViewportForTesting;
+                    return adapter.SnapshotForTesting?.Revision == model.Snapshot.Revision
+                        && viewport.Camera.Zoom == zoom
+                        && Math.Abs(viewport.Camera.CenterWorld.X - expectedCenter.X) < 1e-6
+                        && Math.Abs(viewport.Camera.CenterWorld.Y - expectedCenter.Y) < 1e-6;
+                }
+
+                bool BlueReady()
+                {
+                    var blue = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                        branch => branch.Binding.Identity.SourceId == "blue");
+                    var submission = blue.CurrentSubmission;
+                    if (submission.Targets.Count == 0 || submission.Handle is null) return false;
+                    var work = blue.Coordinator.CaptureWorkDiagnostics(submission.Handle);
+                    return work is not null && submission.Targets.All(target =>
+                        work.Items.TryGetValue(target.Tile, out var item)
+                        && item.Outcome?.Kind == TileLoadOutcomeKind.Ready);
+                }
+
+                void AssertRedPending()
+                {
+                    var red = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                        branch => branch.Binding.Identity.SourceId == "red");
+                    var submission = red.CurrentSubmission;
+                    Assert.NotEmpty(submission.Targets);
+                    Assert.NotNull(submission.Handle);
+                    foreach (var target in submission.Targets)
+                    {
+                        Assert.Equal(2, target.Tile.Z);
+                        var acquired = submission.Handle.TryAcquire(target.Tile);
+                        try
+                        {
+                            Assert.Equal(TileLoadOutcomeKind.Pending, acquired.Outcome.Kind);
+                            Assert.Null(acquired.Lease);
+                        }
+                        finally { acquired.Lease?.Dispose(); }
+                    }
+                    var blue = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                        branch => branch.Binding.Identity.SourceId == "blue");
+                    Assert.NotEmpty(blue.CurrentSubmission.Targets);
+                    Assert.All(blue.CurrentSubmission.Targets, target => Assert.Equal(2, target.Tile.Z));
+                    Assert.True(BlueReady());
+                }
+
                 setup.Sources[1].HoldAllTiles();
                 var beforeZoom = model.Snapshot.Revision;
-                window.MouseWheel(new Point(230, 105), new Vector(0, -2));
-                await Eventually(() => model.Snapshot.Revision > beforeZoom && control.Zoom == 0);
-                Assert.Equal(0.5, control.AdapterAcceptedSnapshotForTesting!.Camera.Zoom);
+                window.MouseWheel(new Point(230, 105), new Vector(0, -6));
+                await Eventually(() => model.Snapshot.Revision > beforeZoom && control.Zoom == 2
+                    && RequestApplied(2) && setup.Sources[1].GatedFetches > 0 && BlueReady());
+                AssertRedPending();
+                Assert.Equal(3.5, control.AdapterAcceptedSnapshotForTesting!.Camera.Zoom);
 
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 window.MouseMove(new Point(160, 180));
                 Assert.True(control.PanPreviewActiveForTesting);
-                Assert.Equal(0.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
+                Assert.Equal(3.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
                 using var draggedFrame = window.CaptureRenderedFrame();
                 using var dragged = Decode(draggedFrame);
                 window.MouseUp(new Point(160, 180), MouseButton.Left);
@@ -6559,10 +6764,12 @@ public sealed class D1PresentationAdapterTests
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
-                    return setup.Sources[1].GatedFetches > 0
+                    return RequestApplied(2) && BlueReady() && setup.Sources[1].GatedFetches > 0
                         && (control.PanPreviewCompositedIncompleteForTesting > 0
                             || control.PanPreviewSkippedIncompleteForTesting > 0);
                 });
+                panRevision = model.Snapshot.Revision;
+                AssertRedPending();
                 Assert.Equal(0, control.PanPreviewCompositedIncompleteForTesting);
                 Assert.True(control.PanPreviewSkippedIncompleteForTesting > 0);
                 using var waitingFrame = window.CaptureRenderedFrame();
@@ -6572,7 +6779,10 @@ public sealed class D1PresentationAdapterTests
                 var skippedBeforeNextZoom = control.PanPreviewSkippedIncompleteForTesting;
                 var beforeNextZoom = model.Snapshot.Revision;
                 window.MouseWheel(new Point(160, 160), new Vector(0, 1));
-                await Eventually(() => model.Snapshot.Revision > beforeNextZoom && control.Zoom == 0.25);
+                await Eventually(() => model.Snapshot.Revision > beforeNextZoom && control.Zoom == 2.25
+                    && RequestApplied(2.25) && BlueReady());
+                nextZoomRevision = model.Snapshot.Revision;
+                AssertRedPending();
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
@@ -6590,7 +6800,7 @@ public sealed class D1PresentationAdapterTests
                     return !control.PanPreviewActiveForTesting
                         && control.AdapterFrameIdentityForTesting?.SnapshotRevision == model.Snapshot.Revision;
                 });
-                Assert.Equal(0.25, control.AdapterAcceptedSnapshotForTesting!.Camera.Zoom);
+                Assert.Equal(2.25, control.AdapterAcceptedSnapshotForTesting!.Camera.Zoom);
             }
             finally
             {
@@ -6603,17 +6813,26 @@ public sealed class D1PresentationAdapterTests
             }
 
             var traceEvents = ParseFrameTraceEvents(traceOutput.ToString());
-            var retainedDecision = traceEvents.First(static item => item["st"] == "Dec"
-                && item["sel"] == "keep" && item["r"] == "prevzoom"
-                && item["rq"] == "0");
-            Assert.Equal("0", retainedDecision["rq"]);
-            Assert.Equal("0", retainedDecision["cz"]);
-            Assert.Equal("0.5", retainedDecision["pv"]);
-            Assert.Contains("cm1", retainedDecision["f"], StringComparison.Ordinal);
-            Assert.Contains("qz1", retainedDecision["f"], StringComparison.Ordinal);
-            Assert.Contains("mt1", retainedDecision["f"], StringComparison.Ordinal);
-            Assert.Contains("pz0", retainedDecision["f"], StringComparison.Ordinal);
-            Assert.Contains("cu1", retainedDecision["f"], StringComparison.Ordinal);
+            foreach (var (revision, zoom) in new[] { (panRevision, "2"), (nextZoomRevision, "2.25") })
+            {
+                var operation = traceEvents.GroupBy(item => (item["s"], item["o"]))
+                    .First(group => group.Any(item => item["st"] == "Request" && item["rev"] == revision.ToString())
+                        && group.Any(item => item["st"] == "Candidate" && item["r"] == "CandidateAcquired"
+                            && item["rev"] == revision.ToString() && item["c"] == "0" && int.Parse(item["n"]) > 0)
+                        && group.Any(item => item["st"] == "Dec" && item["sel"] == "keep"
+                            && item["r"] == "prevzoom" && item["rq"] == zoom));
+                var candidate = Assert.Single(operation, item => item["st"] == "Candidate");
+                var retainedDecision = Assert.Single(operation, item => item["st"] == "Dec");
+                Assert.Equal(candidate["rev"], retainedDecision["rev"]);
+                Assert.Equal(zoom, retainedDecision["rq"]);
+                Assert.Equal(zoom, retainedDecision["cz"]);
+                Assert.Equal("3.5", retainedDecision["pv"]);
+                Assert.Contains("cm1", retainedDecision["f"], StringComparison.Ordinal);
+                Assert.Contains("qz1", retainedDecision["f"], StringComparison.Ordinal);
+                Assert.Contains("mt1", retainedDecision["f"], StringComparison.Ordinal);
+                Assert.Contains("pz0", retainedDecision["f"], StringComparison.Ordinal);
+                Assert.Contains("cu1", retainedDecision["f"], StringComparison.Ordinal);
+            }
             Assert.All(traceOutput.ToString().Replace("\r\n", "\n", StringComparison.Ordinal)
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries),
                 static line => Assert.True(line.Length <= 256, $"trace line length {line.Length}"));
@@ -6633,7 +6852,11 @@ public sealed class D1PresentationAdapterTests
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
-                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5),
+                var tilePixels = 512 * Math.Sqrt(2);
+                var tileWorld = 2 * WebMercator.WorldExtentMeters / 8;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 420 / tilePixels) * tileWorld;
+                var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
+                model = new MapModel(adapter, new MapCamera(initialCenter, 3.5),
                     new MapViewport(320, 320, 1));
                 model.SetContent(setup.Content);
                 await model.StartAsync();
@@ -6645,10 +6868,74 @@ public sealed class D1PresentationAdapterTests
                         && Enumerable.Range(0, pixels.Height).Any(y => IsRed(pixels.GetPixel(160, y)));
                 });
 
+                Assert.Equal(2, adapter.SessionForTesting.BranchesForTesting.Count);
+                foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
+                {
+                    var submission = branch.CurrentSubmission;
+                    Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                        submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                    Assert.NotNull(submission.Handle);
+                    var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
+                    Assert.NotNull(work);
+                    Assert.All(work.Items.Values, item => Assert.Equal(TileLoadOutcomeKind.Ready, item.Outcome?.Kind));
+                }
+                using var initialFrame = window.CaptureRenderedFrame();
+                using var initialPixels = Decode(initialFrame);
+                Assert.InRange(RedRowCenterAtX(initialPixels, 160), 101, 103);
+
+                bool RequestApplied(double zoom)
+                {
+                    var expectedCenter = WebMercator.Project(model.Snapshot.Camera.Center);
+                    var viewport = adapter.SessionForTesting.ViewportForTesting;
+                    return adapter.SnapshotForTesting?.Revision == model.Snapshot.Revision
+                        && viewport.Camera.Zoom == zoom
+                        && Math.Abs(viewport.Camera.CenterWorld.X - expectedCenter.X) < 1e-6
+                        && Math.Abs(viewport.Camera.CenterWorld.Y - expectedCenter.Y) < 1e-6;
+                }
+
+                bool BlueReady()
+                {
+                    var blue = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                        branch => branch.Binding.Identity.SourceId == "blue");
+                    var submission = blue.CurrentSubmission;
+                    if (submission.Targets.Count == 0 || submission.Handle is null) return false;
+                    var work = blue.Coordinator.CaptureWorkDiagnostics(submission.Handle);
+                    return work is not null && submission.Targets.All(target =>
+                        work.Items.TryGetValue(target.Tile, out var item)
+                        && item.Outcome?.Kind == TileLoadOutcomeKind.Ready);
+                }
+
+                void AssertPendingSources()
+                {
+                    var red = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                        branch => branch.Binding.Identity.SourceId == "red");
+                    var submission = red.CurrentSubmission;
+                    Assert.NotEmpty(submission.Targets);
+                    Assert.NotNull(submission.Handle);
+                    foreach (var target in submission.Targets)
+                    {
+                        Assert.Equal(2, target.Tile.Z);
+                        var acquired = submission.Handle.TryAcquire(target.Tile);
+                        try
+                        {
+                            Assert.Equal(TileLoadOutcomeKind.Pending, acquired.Outcome.Kind);
+                            Assert.Null(acquired.Lease);
+                        }
+                        finally { acquired.Lease?.Dispose(); }
+                    }
+                    var blue = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                        branch => branch.Binding.Identity.SourceId == "blue");
+                    Assert.NotEmpty(blue.CurrentSubmission.Targets);
+                    Assert.All(blue.CurrentSubmission.Targets, target => Assert.Equal(2, target.Tile.Z));
+                    Assert.True(BlueReady());
+                }
+
                 setup.Sources[1].HoldAllTiles();
                 var beforeZoom = model.Snapshot.Revision;
-                window.MouseWheel(new Point(160, 160), new Vector(0, -2));
-                await Eventually(() => model.Snapshot.Revision > beforeZoom && control.Zoom == 0);
+                window.MouseWheel(new Point(160, 160), new Vector(0, -6));
+                await Eventually(() => model.Snapshot.Revision > beforeZoom && control.Zoom == 2
+                    && RequestApplied(2) && setup.Sources[1].GatedFetches > 0 && BlueReady());
+                AssertPendingSources();
                 using var beforeDragFrame = window.CaptureRenderedFrame();
                 using var beforeDrag = Decode(beforeDragFrame);
                 var initialRow = RedRowCenterAtX(beforeDrag, 160);
@@ -6661,20 +6948,23 @@ public sealed class D1PresentationAdapterTests
                 using var draggedFrame = window.CaptureRenderedFrame();
                 using var dragged = Decode(draggedFrame);
                 Assert.True(control.PanPreviewActiveForTesting);
-                Assert.Equal(0.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
+                Assert.Equal(3.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
                 Assert.InRange(RedRowCenterAtX(dragged, 160) - initialRow, 99, 101);
 
                 var beforeRelease = model.Snapshot.Revision;
                 window.MouseUp(new Point(160, 260), MouseButton.Left);
-                await Eventually(() => model.Snapshot.Revision > beforeRelease);
-                AssertCameraNear(expectedFirstCenter, 0, model.Snapshot.Camera);
+                await Eventually(() => model.Snapshot.Revision > beforeRelease && RequestApplied(2) && BlueReady());
+                AssertPendingSources();
+                AssertCameraNear(expectedFirstCenter, 2, model.Snapshot.Camera);
                 using var releasedFrame = window.CaptureRenderedFrame();
                 using var released = Decode(releasedFrame);
                 Assert.InRange(RedRowCenterAtX(released, 160) - initialRow, 99, 101);
 
                 var beforeSecondWheel = model.Snapshot.Revision;
                 window.MouseWheel(new Point(160, 160), new Vector(0, 1));
-                await Eventually(() => model.Snapshot.Revision > beforeSecondWheel && control.Zoom == 0.25);
+                await Eventually(() => model.Snapshot.Revision > beforeSecondWheel && control.Zoom == 2.25
+                    && RequestApplied(2.25) && BlueReady());
+                AssertPendingSources();
                 using var wheelOnlyFrame = window.CaptureRenderedFrame();
                 using var wheelOnly = Decode(wheelOnlyFrame);
                 Assert.Equal(released.Pixels, wheelOnly.Pixels);
@@ -6690,8 +6980,9 @@ public sealed class D1PresentationAdapterTests
                     - RedRowCenterAtX(wheelOnly, 160), 19, 21);
                 var beforeSecondRelease = model.Snapshot.Revision;
                 window.MouseUp(new Point(160, 180), MouseButton.Left);
-                await Eventually(() => model.Snapshot.Revision > beforeSecondRelease);
-                AssertCameraNear(expectedSecondCenter, 0.25, model.Snapshot.Camera);
+                await Eventually(() => model.Snapshot.Revision > beforeSecondRelease && RequestApplied(2.25) && BlueReady());
+                AssertPendingSources();
+                AssertCameraNear(expectedSecondCenter, 2.25, model.Snapshot.Camera);
 
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>
@@ -6700,7 +6991,7 @@ public sealed class D1PresentationAdapterTests
                     return !control.PanPreviewActiveForTesting
                         && control.AdapterFrameIdentityForTesting?.SnapshotRevision == model.Snapshot.Revision;
                 });
-                AssertCameraNear(expectedSecondCenter, 0.25,
+                AssertCameraNear(expectedSecondCenter, 2.25,
                     control.AdapterAcceptedSnapshotForTesting!.Camera);
             }
             finally
@@ -6865,7 +7156,11 @@ public sealed class D1PresentationAdapterTests
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
-                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5),
+                var tilePixels = 512 * Math.Sqrt(2);
+                var tileWorld = 2 * WebMercator.WorldExtentMeters / 4;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 250 / tilePixels) * tileWorld;
+                var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
+                model = new MapModel(adapter, new MapCamera(initialCenter, 2.5),
                     new MapViewport(320, 320, 1));
                 model.SetContent(setup.Content);
                 await model.StartAsync();
@@ -6875,22 +7170,62 @@ public sealed class D1PresentationAdapterTests
                     return control.AdapterFrameIdentityForTesting?.IsComplete == true;
                 });
 
+                Assert.Equal(2, adapter.SessionForTesting.BranchesForTesting.Count);
+                foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
+                {
+                    var submission = branch.CurrentSubmission;
+                    Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                        submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                    Assert.NotNull(submission.Handle);
+                    var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
+                    Assert.NotNull(work);
+                    Assert.All(work.Items.Values, item => Assert.Equal(TileLoadOutcomeKind.Ready, item.Outcome?.Kind));
+                }
+                var initialRevision = model.Snapshot.Revision;
                 setup.Sources[1].HoldAllTiles();
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 window.MouseMove(new Point(160, 180));
                 window.MouseUp(new Point(160, 180), MouseButton.Left);
+                var expectedY = initialWorldY + 20 / tilePixels * tileWorld;
+                await Eventually(() => model.Snapshot.Revision > initialRevision
+                    && adapter.SnapshotForTesting?.Revision == model.Snapshot.Revision
+                    && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.X) < 1e-6
+                    && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.Y - expectedY) < 1e-6
+                    && adapter.SessionForTesting.ViewportForTesting.Camera.Zoom == 2.5
+                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(480, 480), 1));
                 await Eventually(() => setup.Sources[1].GatedFetches > 0);
+                foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
+                {
+                    Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                        branch.CurrentSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                }
+                var redBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                    branch => branch.Binding.Identity.SourceId == "red");
+                var redSubmission = redBranch.CurrentSubmission;
+                Assert.NotNull(redSubmission.Handle);
+                foreach (var tile in new[] { new TileId(2, 1, 0), new TileId(2, 2, 0) })
+                {
+                    var acquired = redSubmission.Handle.TryAcquire(tile);
+                    try
+                    {
+                        Assert.Equal(TileLoadOutcomeKind.Pending, acquired.Outcome.Kind);
+                        Assert.Null(acquired.Lease);
+                    }
+                    finally { acquired.Lease?.Dispose(); }
+                }
                 Assert.True(control.ApplyWheelForTesting(-2, new Point(230, 40)));
                 using var movedFrame = window.CaptureRenderedFrame();
                 using var moved = Decode(movedFrame);
                 Assert.True(control.PanPreviewActiveForTesting);
 
                 var hookCalls = 0;
+                var gatedBeforeStaleRequest = -1;
                 control.TransferPresentationInjectionForTesting = _ =>
                 {
                     if (hookCalls++ != 0) return;
+                    gatedBeforeStaleRequest = Volatile.Read(ref setup.Sources[1].GatedFetches);
                     setup.Sources[1].HoldAllTiles();
-                    model.SetCamera(new MapCamera(new LngLat(0.01, 0), 0.25));
+                    model.SetCamera(new MapCamera(model.Snapshot.Camera.Center, 3));
                     adapter.ApplyAsync(model.Snapshot, CancellationToken.None)
                         .AsTask().GetAwaiter().GetResult();
                     control.TransferPresentationInjectionForTesting = null;
@@ -6899,8 +7234,26 @@ public sealed class D1PresentationAdapterTests
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
-                    return hookCalls > 0 && setup.Sources[1].GatedFetches > 1;
+                    return hookCalls > 0 && setup.Sources[1].GatedFetches > gatedBeforeStaleRequest
+                        && adapter.SnapshotForTesting?.Revision == model.Snapshot.Revision
+                        && adapter.SessionForTesting.ViewportForTesting.Camera.Zoom == 3;
                 });
+                var latestRedBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                    branch => branch.Binding.Identity.SourceId == "red");
+                var latestRedSubmission = latestRedBranch.CurrentSubmission;
+                Assert.NotEmpty(latestRedSubmission.Targets);
+                Assert.NotNull(latestRedSubmission.Handle);
+                foreach (var target in latestRedSubmission.Targets)
+                {
+                    Assert.Equal(3, target.Tile.Z);
+                    var acquired = latestRedSubmission.Handle.TryAcquire(target.Tile);
+                    try
+                    {
+                        Assert.Equal(TileLoadOutcomeKind.Pending, acquired.Outcome.Kind);
+                        Assert.Null(acquired.Lease);
+                    }
+                    finally { acquired.Lease?.Dispose(); }
+                }
                 using var staleFrame = window.CaptureRenderedFrame();
                 using var stale = Decode(staleFrame);
                 Assert.True(control.PanPreviewActiveForTesting);
@@ -7639,9 +7992,18 @@ public sealed class D1PresentationAdapterTests
                 {
                     var adapter = control.CreatePresentationAdapterForTesting();
                     setup = CreateTwoSourcePixelContent(includeCredits: true);
+                    var pendingZoomScenario = scenario is "same-zoom-composite" or "different-zoom-retained";
+                    var initialCamera = new MapCamera(new LngLat(0, 0), 0.5);
+                    if (pendingZoomScenario)
+                    {
+                        var tilePixels = 512 * Math.Sqrt(2);
+                        var tileWorld = 2 * WebMercator.WorldExtentMeters / 8;
+                        var worldY = WebMercator.WorldExtentMeters - (1 + 420 / tilePixels) * tileWorld;
+                        initialCamera = new MapCamera(WebMercator.Unproject(new WorldXY(0, worldY)), 3.5);
+                    }
                     model = new MapModel(
                         adapter,
-                        new MapCamera(new LngLat(0, 0), 0.5),
+                        initialCamera,
                         new MapViewport(320, 320, 1));
                     model.SetContent(setup.Content);
                     await model.StartAsync();
@@ -7654,16 +8016,80 @@ public sealed class D1PresentationAdapterTests
                             && ContainsColor(pixels, IsRed);
                     });
 
+                    if (pendingZoomScenario)
+                    {
+                        Assert.Equal(2, adapter.SessionForTesting.BranchesForTesting.Count);
+                        foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
+                        {
+                            var submission = branch.CurrentSubmission;
+                            Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                                submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                            Assert.NotNull(submission.Handle);
+                            var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
+                            Assert.NotNull(work);
+                            Assert.All(work.Items.Values, item => Assert.Equal(TileLoadOutcomeKind.Ready, item.Outcome?.Kind));
+                        }
+                        using var initialFrame = window.CaptureRenderedFrame();
+                        using var initialPixels = Decode(initialFrame);
+                        Assert.InRange(RedRowCenterAtX(initialPixels, 160), 101, 103);
+                    }
+
+                    bool RequestApplied(double zoom)
+                    {
+                        var center = WebMercator.Project(model.Snapshot.Camera.Center);
+                        var viewport = adapter.SessionForTesting.ViewportForTesting;
+                        return adapter.SnapshotForTesting?.Revision == model.Snapshot.Revision
+                            && viewport.Camera.Zoom == zoom
+                            && Math.Abs(viewport.Camera.CenterWorld.X - center.X) < 1e-6
+                            && Math.Abs(viewport.Camera.CenterWorld.Y - center.Y) < 1e-6;
+                    }
+
+                    bool BlueReady()
+                    {
+                        var branch = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                            branch => branch.Binding.Identity.SourceId == "blue");
+                        var submission = branch.CurrentSubmission;
+                        if (submission.Targets.Count == 0 || submission.Handle is null) return false;
+                        var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
+                        return work is not null && submission.Targets.All(target =>
+                            work.Items.TryGetValue(target.Tile, out var item)
+                            && item.Outcome?.Kind == TileLoadOutcomeKind.Ready);
+                    }
+
+                    void AssertRedPending(int zoom, bool onlyNewRow = false)
+                    {
+                        var branch = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
+                            branch => branch.Binding.Identity.SourceId == "red");
+                        var submission = branch.CurrentSubmission;
+                        Assert.NotEmpty(submission.Targets);
+                        Assert.All(submission.Targets, target => Assert.Equal(zoom, target.Tile.Z));
+                        Assert.NotNull(submission.Handle);
+                        var pendingTiles = submission.Targets.Select(target => target.Tile)
+                            .Where(tile => !onlyNewRow || tile.Y == 0).ToArray();
+                        Assert.NotEmpty(pendingTiles);
+                        foreach (var tile in pendingTiles)
+                        {
+                            var acquired = submission.Handle.TryAcquire(tile);
+                            try
+                            {
+                                Assert.Equal(TileLoadOutcomeKind.Pending, acquired.Outcome.Kind);
+                                Assert.Null(acquired.Lease);
+                            }
+                            finally { acquired.Lease?.Dispose(); }
+                        }
+                    }
+
                     switch (scenario)
                     {
                         case "same-zoom-composite":
                         {
                             setup.Sources[1].HoldAllTiles();
                             var beforeZoomOut = model.Snapshot.Revision;
-                            window.MouseWheel(new Point(160, 160), new Vector(0, -2));
+                            window.MouseWheel(new Point(160, 160), new Vector(0, -6));
                             await Eventually(() => model.Snapshot.Revision > beforeZoomOut
-                                && model.Snapshot.Camera.Zoom == 0
+                                && model.Snapshot.Camera.Zoom == 2 && RequestApplied(2) && BlueReady()
                                 && setup.Sources[1].GatedFetches > 0);
+                            AssertRedPending(2);
 
                             var beforePan = model.Snapshot.Revision;
                             window.MouseDown(new Point(160, 160), MouseButton.Left);
@@ -7672,45 +8098,55 @@ public sealed class D1PresentationAdapterTests
                             window.MouseUp(new Point(160, 260), MouseButton.Left);
                             pointerDown = false;
                             await Eventually(() => model.Snapshot.Revision > beforePan
-                                && control.PanPreviewActiveForTesting);
+                                && control.PanPreviewActiveForTesting && RequestApplied(2) && BlueReady());
+                            AssertRedPending(2);
 
                             var beforeZoomReturn = model.Snapshot.Revision;
                             var compositesBeforeReturn = control.PanPreviewCompositedIncompleteForTesting;
-                            window.MouseWheel(new Point(160, 160), new Vector(0, 2));
+                            window.MouseWheel(new Point(160, 160), new Vector(0, 6));
                             await Eventually(() => model.Snapshot.Revision > beforeZoomReturn
-                                && model.Snapshot.Camera.Zoom == 0.5
+                                && model.Snapshot.Camera.Zoom == 3.5 && RequestApplied(3.5) && BlueReady()
                                 && control.PanPreviewCompositedIncompleteForTesting > compositesBeforeReturn);
-                            Assert.Equal(0.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
+                            foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
+                                Assert.Equal(new[] { new TileId(3, 3, 0), new TileId(3, 4, 0), new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                                    branch.CurrentSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
+                            AssertRedPending(3, onlyNewRow: true);
+                            Assert.Equal(3.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
                             break;
                         }
                         case "different-zoom-retained":
                         {
                             setup.Sources[1].HoldAllTiles();
                             var beforeZoomOut = model.Snapshot.Revision;
-                            window.MouseWheel(new Point(230, 105), new Vector(0, -2));
+                            window.MouseWheel(new Point(230, 105), new Vector(0, -6));
                             await Eventually(() => model.Snapshot.Revision > beforeZoomOut
-                                && model.Snapshot.Camera.Zoom == 0
+                                && model.Snapshot.Camera.Zoom == 2 && RequestApplied(2) && BlueReady()
                                 && setup.Sources[1].GatedFetches > 0);
+                            AssertRedPending(2);
 
+                            var beforePan = model.Snapshot.Revision;
                             window.MouseDown(new Point(160, 160), MouseButton.Left);
                             pointerDown = true;
                             window.MouseMove(new Point(160, 180));
                             Assert.True(control.PanPreviewActiveForTesting);
-                            Assert.Equal(0.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
+                            Assert.Equal(3.5, control.PanPreviewViewportForTesting!.Camera.Zoom);
                             window.MouseUp(new Point(160, 180), MouseButton.Left);
                             pointerDown = false;
 
-                            await Eventually(() => setup.Sources[1].GatedFetches > 0
+                            await Eventually(() => model.Snapshot.Revision > beforePan && RequestApplied(2) && BlueReady()
+                                && setup.Sources[1].GatedFetches > 0
                                 && (control.PanPreviewSkippedIncompleteForTesting > 0
                                     || control.PanPreviewCompositedIncompleteForTesting > 0));
                             Assert.True(control.PanPreviewSkippedIncompleteForTesting > 0);
                             Assert.Equal(0, control.PanPreviewCompositedIncompleteForTesting);
+                            AssertRedPending(2);
                             var skippedBeforeNextZoom = control.PanPreviewSkippedIncompleteForTesting;
                             var beforeNextZoom = model.Snapshot.Revision;
                             window.MouseWheel(new Point(160, 160), new Vector(0, 1));
                             await Eventually(() => model.Snapshot.Revision > beforeNextZoom
-                                && model.Snapshot.Camera.Zoom == 0.25
+                                && model.Snapshot.Camera.Zoom == 2.25 && RequestApplied(2.25) && BlueReady()
                                 && control.PanPreviewSkippedIncompleteForTesting > skippedBeforeNextZoom);
+                            AssertRedPending(2);
                             break;
                         }
                         case "offscreen-current-candidate":

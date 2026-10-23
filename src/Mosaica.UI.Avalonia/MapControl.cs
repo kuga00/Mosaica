@@ -648,6 +648,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     internal bool IsAnimationFramePendingForTesting => _interactiveRefresh.IsFramePending;
     internal Exception? DisposeFaultForTesting => _disposeFault;
     internal Action? FrameTraceRecordFailureForTesting { get; set; }
+    internal FrameTraceRecord[] FrameTraceRecordsForTesting => _frameTraceCollector?.Snapshot() ?? [];
 
     internal void RecordFrameTraceForTesting(int count)
     {
@@ -1144,6 +1145,18 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             try { Interlocked.Increment(ref _dropped); }
             catch { }
+        }
+
+        internal FrameTraceRecord[] Snapshot()
+        {
+            lock (_gate)
+            {
+                var result = new FrameTraceRecord[_count];
+                var start = (_next - _count + Capacity) % Capacity;
+                for (var index = 0; index < _count; index++)
+                    result[index] = _ring[(start + index) % Capacity];
+                return result;
+            }
         }
 
         internal void Dump()

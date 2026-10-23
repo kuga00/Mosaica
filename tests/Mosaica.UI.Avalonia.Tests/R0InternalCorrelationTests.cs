@@ -267,6 +267,10 @@ public sealed class R0InternalCorrelationTests
             var adapter = harness.Adapter;
             var control = harness.Control;
             var attributionBefore = control.CurrentAttribution;
+            // This test covers the legacy late-render strategy, not worker
+            // image generation. The small viewport also prevents pan cropping.
+            harness.Model.AddOverlay(new MapMarker("single-strategy", new LngLat(0, 0),
+                new MapOverlayColor(0, 0, 0, 255), diameter: 4));
             control.CustomSinkForTesting = presentations.Enqueue;
 
             var cameraA = new MapCamera(new LngLat(18, 31), 4.25);
@@ -305,6 +309,10 @@ public sealed class R0InternalCorrelationTests
             Assert.Equal(keyA,
                 operationA.AcceptedFrameReferenceForTesting.Frame.RequestCorrelationForTesting?.RequestKey);
             Assert.Same(control.AdapterFrameLifetimeForTesting, operationA.AcceptedFrameLifetimeForTesting);
+            Assert.False(operationA.AcceptedFrameLifetimeForTesting!.IsSeparated);
+            Assert.Equal(new SizeD(128, 96), operationA.AcceptedFrameReferenceForTesting.Frame.Viewport.Metrics.LogicalSize);
+            Assert.Equal(128, operationA.Bounds.Width);
+            Assert.Equal(96, operationA.Bounds.Height);
 
             var cameraB = new MapCamera(new LngLat(21, 35), 4.75);
             Assert.True(adapter.RequestCamera(cameraB));
@@ -336,6 +344,7 @@ public sealed class R0InternalCorrelationTests
             var operationB = presentations.First(operation =>
                 operation.HostingFrameForTesting == acceptedB.HostingFrame);
             Assert.Same(control.AdapterFrameLifetimeForTesting, operationB.AcceptedFrameLifetimeForTesting);
+            Assert.False(operationB.AcceptedFrameLifetimeForTesting!.IsSeparated);
             var attributionAfter = Assert.IsType<AttributionSnapshot>(control.CurrentAttribution);
             Assert.Equal(attributionBefore!.ComplianceState, attributionAfter.ComplianceState);
             Assert.Equal(attributionBefore.CoveredResources, attributionAfter.CoveredResources);
@@ -393,6 +402,124 @@ public sealed class R0InternalCorrelationTests
         {
             foreach (var operation in presentations.ToArray()) operation.Dispose();
         }
+    }
+
+    [Fact]
+    public async Task Pair_generation_acceptance_and_late_presentation_have_distinct_diagnostics()
+    {
+        var observed = new ConcurrentQueue<R0InternalEvent>();
+        var queued = new List<FrameDrawOperation>();
+        var source = new SingleSourceMvtSource("r0", CreateRenderableLineMvt());
+        try
+        {
+            await Stage1AcceptanceTests.RunOnUiThread(async () =>
+            {
+                var previousTrace = Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE");
+                MapControl control;
+                try
+                {
+                    Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", "1");
+                    control = new MapControl();
+                }
+                finally { Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", previousTrace); }
+                var window = new Window { Width = 128, Height = 96, Content = control };
+                window.Show();
+                var adapter = control.CreatePresentationAdapterForTesting();
+                await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0), new MapViewport(128, 96, 1));
+                try
+                {
+                    control.EnableR0Correlation(observed.Enqueue);
+                    var collector = control.R0CorrelationCollectorForTesting!;
+                    model.SetContent(CreateRenderableContent(source));
+                    await model.StartAsync();
+                    await EventuallyAsync(() => control.AdapterFrameIdentityForTesting?.IsComplete == true
+                        && !control.SeparatedFramePendingForTesting);
+                    control.CustomSinkForTesting = submitted =>
+                    {
+                        var lifetime = submitted.AcceptedFrameLifetimeForTesting!;
+                        if (!lifetime.IsSeparated) { submitted.Dispose(); return; }
+                        // Keep the operation exactly as wired by production.
+                        queued.Add(submitted);
+                    };
+                    var cameraA = new MapCamera(new LngLat(0.1, 0.1), 0.25);
+                    Assert.True(adapter.RequestCamera(cameraA));
+                    await EventuallyAsync(() => control.AdapterAcceptedSnapshotForTesting?.Camera == cameraA
+                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                        && !control.SeparatedFramePendingForTesting);
+                    var lifetimeA = control.AdapterFrameLifetimeForTesting!;
+                    var a = queued.Last(item => ReferenceEquals(item.AcceptedFrameLifetimeForTesting, lifetimeA));
+                    var traceA = Assert.IsType<FrameTraceContext>(a.FrameTraceContextForTesting);
+                    var frameA = lifetimeA.Frame;
+                    var cameraB = new MapCamera(new LngLat(0.2, 0.2), 0.5);
+                    Assert.True(adapter.RequestCamera(cameraB));
+                    await EventuallyAsync(() => control.AdapterAcceptedSnapshotForTesting?.Camera == cameraB
+                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                        && !control.SeparatedFramePendingForTesting);
+                    var lifetimeB = control.AdapterFrameLifetimeForTesting!;
+                    var b = queued.Last(item => ReferenceEquals(item.AcceptedFrameLifetimeForTesting, lifetimeB));
+                    var traceB = Assert.IsType<FrameTraceContext>(b.FrameTraceContextForTesting);
+                    var frameB = lifetimeB.Frame;
+                    await EventuallyAsync(() => observed.Any(value => value.Kind == R0InternalEventKind.AdapterAccepted
+                        && value.HostingFrame == frameB.HostingFrame));
+                    // Both worker and transaction have completed. Drain the
+                    // asynchronous observer before asserting absence of events.
+                    await collector.DisposeAsync();
+                    await collector.ReaderCompletion;
+                    foreach (var frame in new[] { frameA, frameB })
+                    {
+                        var events = observed.Where(value => value.HostingFrame == frame.HostingFrame).ToArray();
+                        var acquired = Assert.Single(events, e => e.Kind == R0InternalEventKind.FrameAcquired);
+                        var started = Assert.Single(events, e => e.Kind == R0InternalEventKind.SkiaDrawStarted);
+                        var completed = Assert.Single(events, e => e.Kind == R0InternalEventKind.SkiaDrawCompleted);
+                        var accepted = Assert.Single(events, e => e.Kind == R0InternalEventKind.AdapterAccepted);
+                        Assert.True(acquired.StopwatchTicks <= started.StopwatchTicks);
+                        Assert.True(started.StopwatchTicks <= completed.StopwatchTicks);
+                        Assert.True(completed.StopwatchTicks <= accepted.StopwatchTicks);
+                        Assert.All(events, e => Assert.Equal(frame.RequestCorrelationForTesting!.Value.RequestKey, e.RequestKey));
+                        Assert.DoesNotContain(events, e => e.Kind == R0InternalEventKind.DrawFault);
+                    }
+                    FrameTraceRecord[] PresentationTrace(FrameTraceContext context) =>
+                        control.FrameTraceRecordsForTesting.Where(e => e.Context == context
+                            && e.Stage is FrameTraceStage.RenderStart or FrameTraceStage.Draw
+                                or FrameTraceStage.RenderEnd or FrameTraceStage.RenderException).ToArray();
+                    Assert.Empty(PresentationTrace(traceA));
+                    Assert.Empty(PresentationTrace(traceB));
+                    var eventCount = observed.Count;
+                    using var feature = new CorrelationSkiaFeature(128, 96);
+                    var before = feature.SnapshotPixels();
+                    a.RenderForTesting(feature);
+                    Assert.NotEqual(before, feature.SnapshotPixels());
+                    Assert.Same(frameA, a.AcceptedFrameReferenceForTesting!.Frame);
+                    Assert.Equal(frameA.HostingFrame.Generation, traceA.Generation);
+                    Assert.Equal(frameA.HostingFrame.SubmissionRevision, traceA.SubmissionRevision);
+                    Assert.Equal(frameA.InvalidationSequence, traceA.InvalidationSequence);
+                    Assert.Equal(cameraA, frameA.RequestCorrelationForTesting!.Value.RequestKey.Camera);
+                    Assert.Equal(new[] { FrameTraceStage.RenderStart, FrameTraceStage.Draw, FrameTraceStage.RenderEnd },
+                        PresentationTrace(traceA).Select(e => e.Stage).ToArray());
+                    Assert.Equal(FrameTraceReason.Completed, PresentationTrace(traceA).Last().Reason);
+                    var expected = new InvalidOperationException("Injected presentation lease failure");
+                    using var failedFeature = new CorrelationSkiaFeature(128, 96) { LeaseFailure = expected };
+                    Assert.Same(expected, Assert.Throws<InvalidOperationException>(() => b.RenderForTesting(failedFeature)));
+                    Assert.Single(PresentationTrace(traceB), e => e.Stage == FrameTraceStage.RenderException);
+                    Assert.Equal(FrameTraceReason.Failed, PresentationTrace(traceB).Last(e => e.Stage == FrameTraceStage.RenderEnd).Reason);
+                    Assert.Equal(frameB.HostingFrame.Generation, traceB.Generation);
+                    Assert.Equal(frameB.HostingFrame.SubmissionRevision, traceB.SubmissionRevision);
+                    Assert.Equal(frameB.InvalidationSequence, traceB.InvalidationSequence);
+                    Assert.Equal(cameraB, frameB.RequestCorrelationForTesting!.Value.RequestKey.Camera);
+                    Assert.Same(lifetimeB, control.AdapterFrameLifetimeForTesting);
+                    Assert.Equal(eventCount, observed.Count);
+                    // A second hosting Render would attempt to write to the
+                    // closed collector and invalidate this ledger.
+                    Assert.True(collector.Ledger.IsValid);
+                }
+                finally
+                {
+                    foreach (var item in queued) item.Dispose();
+                    window.Close(); await control.DisposeAsync();
+                }
+            });
+        }
+        finally { await source.DisposeAsync(); }
     }
 
     [Fact]
@@ -2296,9 +2423,12 @@ public sealed class R0InternalCorrelationTests
             Assert.True(adapter.RequestCamera(requestedCamera));
             await EventuallyAsync(() => adapter.AcceptedRevision == model.Snapshot.Revision
                 && control.AdapterAcceptedSnapshotForTesting?.Camera == requestedCamera
-                && control.AdapterFrameLifetimeForTesting is not null);
+                && control.AdapterFrameIdentityForTesting?.IsComplete == true
+                && control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                && !control.SeparatedFramePendingForTesting);
 
             var frameOwner = Assert.IsType<AcceptedFrameLifetime>(control.AdapterFrameLifetimeForTesting);
+            Assert.True(frameOwner.IsSeparated);
             var frame = frameOwner.Frame;
             if (enableCorrelation)
             {
@@ -2309,11 +2439,17 @@ public sealed class R0InternalCorrelationTests
                     value.Kind == R0InternalEventKind.AdapterAccepted
                     && value.RequestKey == key
                     && value.HostingFrame == frame.HostingFrame));
+                var collector = control.R0CorrelationCollectorForTesting!;
+                await collector.DisposeAsync();
+                await collector.ReaderCompletion;
+                Assert.Single(observed, e => e.HostingFrame == frame.HostingFrame
+                    && e.Kind == R0InternalEventKind.SkiaDrawCompleted);
             }
             else
             {
                 Assert.Empty(observed);
                 Assert.Null(frame.RequestCorrelationForTesting);
+                Assert.Null(control.R0CorrelationCollectorForTesting);
             }
 
             var identity = Assert.IsType<AdapterFrameIdentity>(control.AdapterFrameIdentityForTesting);
@@ -2325,11 +2461,13 @@ public sealed class R0InternalCorrelationTests
                 Math.Max(1, checked((int)Math.Ceiling(physical.Width))),
                 Math.Max(1, checked((int)Math.Ceiling(physical.Height))));
             var initialPixels = feature.SnapshotPixels();
+            var eventCount = observed.Count;
             operation.RenderForTesting(feature);
             if (enableCorrelation)
-                await EventuallyAsync(() => observed.Any(value =>
-                    value.Kind == R0InternalEventKind.SkiaDrawCompleted
-                    && value.HostingFrame == frame.HostingFrame));
+            {
+                Assert.Equal(eventCount, observed.Count);
+                Assert.True(control.R0CorrelationCollectorForTesting!.Ledger.IsValid);
+            }
 
             return new AdapterParitySnapshot(
                 feature.SnapshotPixels(),
@@ -2596,6 +2734,7 @@ public sealed class R0InternalCorrelationTests
     {
         private readonly SKSurface _surface;
         private int _disposed;
+        internal Exception? LeaseFailure { get; init; }
 
         internal CorrelationSkiaFeature(int width, int height)
         {
@@ -2610,6 +2749,7 @@ public sealed class R0InternalCorrelationTests
 
         public ISkiaSharpApiLease Lease()
         {
+            if (LeaseFailure is { } failure) throw failure;
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             return new CorrelationSkiaLease(_surface);
         }

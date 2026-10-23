@@ -177,14 +177,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 || accepted.Viewport != target.Viewport
                 || !accepted.VisibleSourceIds.SequenceEqual(target.VisibleSourceIds)
                 || target.Viewport.Width != visible.Width || target.Viewport.Height != visible.Height
-                || !reference.TryGetAlreadyBufferedImage(out var image))
+                || !reference.TryGetReadyImages(out var image, out var labels))
                 return null;
             var viewport = CreateViewport(target.Camera, target.Viewport);
             if (!RetainedImageTransform.TryCreate(reference.Frame.Viewport, viewport, out var transform)
                 || !transform.Intersects(visible)) return null;
             _imageEligibility ??= new PanPreviewDisplayEligibility();
             return new FrameDrawOperation(reference, new SizeD(visible.Width, visible.Height), trace, sink,
-                image, transform, _imageEligibility);
+                image, transform, _imageEligibility, labels);
         }
     }
 
@@ -597,6 +597,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             return IsFrameCurrentLocked(identity);
         }
+    }
+
+    internal bool IsSeparatedFrameCurrent(AdapterFrameIdentity identity)
+    {
+        lock (_gate)
+            return IsFrameCurrentLocked(identity)
+                && _session.InvalidationSequence == identity.InvalidationSequence;
     }
 
     internal bool IsFrameCurrentForPreview(AdapterFrameIdentity identity, CameraState viewportCamera)
@@ -1754,6 +1761,23 @@ public sealed partial class MapControl
             return true;
         }
 
+        if (TryResumeCapacityCandidate(context)) return true;
+
+        if (_separatedFrameWork is { } separated)
+        {
+            if (!separated.Ready)
+            {
+                RenderRetainedOrPanPreview(context);
+                return true;
+            }
+            if (IsSeparatedWorkCurrent(separated))
+            {
+                var trace = CreateFrameTraceContext(separated.Candidate.Identity);
+                return AdoptAdapterFrame(context, separated.Candidate, trace, separated);
+            }
+            FinishSeparatedFrame(separated);
+        }
+
         // An in-flight candidate belongs exclusively to the worker. Do not
         // acquire more session frames or wait on its raster lock from the UI.
         if (_panBufferWork is not null && _isPanning && _panPreviewImage is not null)
@@ -2034,6 +2058,17 @@ public sealed partial class MapControl
             return true;
         }
 
+        if (TryStartSeparatedFrame(candidate))
+        {
+            RenderRetainedOrPanPreview(context);
+            return true;
+        }
+        return AdoptAdapterFrame(context, candidate, candidateTraceContext);
+    }
+
+    private bool AdoptAdapterFrame(DrawingContext context, AdapterFrameCandidate candidate,
+        FrameTraceContext? candidateTraceContext, SeparatedFrameWork? separated = null)
+    {
         AcceptedFrameLifetime? lifetime = null;
         FrameDrawOperation? owner = null;
         FrameDrawOperation? presentation = null;
@@ -2043,9 +2078,10 @@ public sealed partial class MapControl
         var transferSucceeded = false;
         try
         {
-            lifetime = new AcceptedFrameLifetime(candidate.Frame);
-            owner = new FrameDrawOperation(lifetime.AcquireOwnerReference());
-            if (!CanAdmitAdapterFrame(candidate, candidateTraceContext))
+            lifetime = separated?.Lifetime ?? new AcceptedFrameLifetime(candidate.Frame);
+            owner = new FrameDrawOperation(separated?.TakeOwner() ?? lifetime.AcquireOwnerReference());
+            if (!CanAdmitAdapterFrame(candidate, candidateTraceContext)
+                || separated is not null && !IsSeparatedWorkCurrent(separated))
             {
                 owner.Dispose();
                 owner = null;
@@ -2087,7 +2123,8 @@ public sealed partial class MapControl
             {
                 _adapterTransferInProgress = priorTransferState;
             }
-            if (!CanAdmitAdapterFrame(candidate, candidateTraceContext))
+            if (!CanAdmitAdapterFrame(candidate, candidateTraceContext)
+                || separated is not null && !IsSeparatedWorkCurrent(separated))
             {
                 presentationOperation.Dispose();
                 owner.Dispose();
@@ -2176,6 +2213,8 @@ public sealed partial class MapControl
         }
         catch (Exception exception)
         {
+            if (separated is not null && _pairRequest == separated.Request)
+                _pairFaultSuppressed = true;
             // A Custom transfer failure is part of the adapter boundary. Keep
             // the first non-fatal fault for diagnostics.  The compositor
             // callback boundary absorbs recoverable callback faults; the
@@ -2225,6 +2264,10 @@ public sealed partial class MapControl
             }
             if (!processFatal) return true;
             throw;
+        }
+        finally
+        {
+            if (separated is not null) FinishSeparatedFrame(separated);
         }
         return true;
     }

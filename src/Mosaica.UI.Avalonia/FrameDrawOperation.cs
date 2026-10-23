@@ -68,6 +68,10 @@ internal sealed class AcceptedFrameLifetime
     private readonly object _renderGate = new();
     private MultiSourceMapFrame? _frame;
     private SKImage? _bufferedImage;
+    private SKImage? _labelImage;
+    private readonly RetainedImageBudget? _imageBudget;
+    private RetainedImageBudget.Reservation? _imageReservation;
+    private bool _separatedGenerationStarted;
     private int _referenceCount = 1;
     private bool _ownerReferenceCreated;
     private bool _ownerReferenceReleased;
@@ -75,6 +79,64 @@ internal sealed class AcceptedFrameLifetime
 
     internal AcceptedFrameLifetime(MultiSourceMapFrame frame) =>
         _frame = frame ?? throw new ArgumentNullException(nameof(frame));
+
+    internal AcceptedFrameLifetime(MultiSourceMapFrame frame, RetainedImageBudget budget,
+        RetainedImageBudget.Reservation reservation) : this(frame)
+    {
+        _imageBudget = budget;
+        _imageReservation = reservation;
+    }
+
+    internal bool IsSeparated => _imageBudget is not null;
+    // Borrowed resources, for instance-local boundary tests only. Callbacks
+    // must not dispose them; normal generation has no callback installed.
+    internal Action<SkiaRenderSurface, SkiaRenderSurface>? BeforeSeparatedSnapshotsForTesting { get; set; }
+    internal Action<SKImage>? AfterGeometrySnapshotForTesting { get; set; }
+
+    internal RetainedImageBudget.Reservation? ReservePanCapture(long pixels) =>
+        _imageBudget is null ? null : _imageBudget.TryReserve(checked(2 * pixels))
+            ?? throw new InvalidOperationException("Separated pan capture capacity is unavailable.");
+
+    // Called once by a worker which owns an accepted-frame reference. Nothing
+    // is published until both snapshots exist and their surfaces are disposed.
+    internal void GenerateSeparatedImages()
+    {
+        lock (_renderGate)
+        {
+            if (!IsSeparated || _separatedGenerationStarted)
+                throw new InvalidOperationException("Separated generation is a single attempt.");
+            _separatedGenerationStarted = true;
+            SKImage? geometry = null;
+            SKImage? labels = null;
+            try
+            {
+                var metrics = Frame.Viewport.Metrics;
+                using (var geometrySurface = SkiaRenderSurface.CreateOwned(metrics))
+                using (var labelSurface = SkiaRenderSurface.CreateOwned(metrics))
+                {
+                    geometrySurface.Canvas.Clear(SKColors.Transparent);
+                    labelSurface.Canvas.Clear(SKColors.Transparent);
+                    Frame.RenderSeparated(geometrySurface, labelSurface);
+                    BeforeSeparatedSnapshotsForTesting?.Invoke(geometrySurface, labelSurface);
+                    geometrySurface.Canvas.Flush();
+                    labelSurface.Canvas.Flush();
+                    geometry = geometrySurface.OwnedSurface!.Snapshot();
+                    AfterGeometrySnapshotForTesting?.Invoke(geometry);
+                    labels = labelSurface.OwnedSurface!.Snapshot();
+                }
+                _imageReservation!.ReduceTo(checked(2L * geometry.Width * geometry.Height));
+                _bufferedImage = geometry;
+                _labelImage = labels;
+                geometry = null;
+                labels = null;
+            }
+            finally
+            {
+                try { geometry?.Dispose(); }
+                finally { labels?.Dispose(); }
+            }
+        }
+    }
 
     internal MultiSourceMapFrame Frame
     {
@@ -129,6 +191,8 @@ internal sealed class AcceptedFrameLifetime
     {
         lock (_renderGate)
         {
+            if (IsSeparated)
+                throw new InvalidOperationException("Separated frames must display their prepared images.");
             Frame.Render(surface);
         }
     }
@@ -137,6 +201,8 @@ internal sealed class AcceptedFrameLifetime
     {
         lock (_renderGate)
         {
+            if (IsSeparated)
+                throw new InvalidOperationException("Separated frames cannot generate a single raster.");
             if (_bufferedImage is not null) return _bufferedImage;
             var viewport = Frame.Viewport;
             using var surface = SkiaRenderSurface.CreateOwned(viewport.Metrics);
@@ -152,8 +218,37 @@ internal sealed class AcceptedFrameLifetime
     {
         image = null;
         if (!Monitor.TryEnter(_renderGate, 0)) return false;
-        try { image = _bufferedImage; return image is not null; }
+        try { image = IsSeparated ? null : _bufferedImage; return image is not null; }
         finally { Monitor.Exit(_renderGate); }
+    }
+
+    internal bool TryGetReadyImages(out SKImage? geometry, out SKImage? labels)
+    {
+        geometry = labels = null;
+        if (!Monitor.TryEnter(_renderGate, 0)) return false;
+        try
+        {
+            if (_bufferedImage is null || IsSeparated && _labelImage is null) return false;
+            geometry = _bufferedImage;
+            labels = _labelImage;
+            return true;
+        }
+        finally { Monitor.Exit(_renderGate); }
+    }
+
+    internal void DrawBuffered(SKCanvas canvas, SKRect source, SKRect destination)
+    {
+        lock (_renderGate)
+        {
+            if (!IsSeparated) canvas.DrawImage(GetBufferedImage(), source, destination);
+            else
+            {
+                if (_bufferedImage is null || _labelImage is null)
+                    throw new InvalidOperationException("Separated images are not ready.");
+                canvas.DrawImage(_bufferedImage, source, destination);
+                canvas.DrawImage(_labelImage, source, destination);
+            }
+        }
     }
 
     internal void ReleaseOwnerReference() => Release(isOwner: true);
@@ -164,6 +259,8 @@ internal sealed class AcceptedFrameLifetime
     {
         MultiSourceMapFrame? frameToDispose = null;
         SKImage? imageToDispose = null;
+        SKImage? labelsToDispose = null;
+        RetainedImageBudget.Reservation? reservation = null;
         lock (_gate)
         {
             if (isOwner)
@@ -180,13 +277,25 @@ internal sealed class AcceptedFrameLifetime
                 _frame = null;
                 imageToDispose = _bufferedImage;
                 _bufferedImage = null;
+                labelsToDispose = _labelImage;
+                _labelImage = null;
+                reservation = _imageReservation;
+                _imageReservation = null;
                 Interlocked.Increment(ref _baseDisposeCount);
             }
         }
 
         // Never invoke user/hosting cleanup while holding the holder gate.
-        frameToDispose?.Dispose();
-        imageToDispose?.Dispose();
+        try { frameToDispose?.Dispose(); }
+        finally
+        {
+            try { imageToDispose?.Dispose(); }
+            finally
+            {
+                try { labelsToDispose?.Dispose(); }
+                finally { reservation?.Dispose(); }
+            }
+        }
     }
 }
 
@@ -214,6 +323,14 @@ internal sealed class AcceptedFrameReference : IDisposable
 
     internal bool TryGetAlreadyBufferedImage(out SKImage? image) =>
         (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).TryGetAlreadyBufferedImage(out image);
+
+    internal bool TryGetReadyImages(out SKImage? geometry, out SKImage? labels) =>
+        (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).TryGetReadyImages(out geometry, out labels);
+
+    internal bool IsSeparated => (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).IsSeparated;
+
+    internal void DrawBuffered(SKCanvas canvas, SKRect source, SKRect destination) =>
+        (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).DrawBuffered(canvas, source, destination);
 
     internal AcceptedFrameLifetime LifetimeForTesting =>
         _lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference));
@@ -248,6 +365,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly AcceptedFrameReference? _acceptedFrameReference;
     private readonly SizeD? _acceptedVisibleSize;
     private readonly SKImage? _readyImage;
+    private readonly SKImage? _readyLabels;
     private readonly RetainedImageTransform? _imageTransform;
     private readonly PanPreviewDisplayEligibility? _imageEligibility;
     private readonly SizeD _backingSize;
@@ -383,13 +501,15 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         Action<FrameTraceRecord>? trace = null,
         SKImage? readyImage = null,
         RetainedImageTransform? imageTransform = null,
-        PanPreviewDisplayEligibility? imageEligibility = null)
+        PanPreviewDisplayEligibility? imageEligibility = null,
+        SKImage? readyLabels = null)
     {
         _acceptedFrameReference = frameReference ?? throw new ArgumentNullException(nameof(frameReference));
         if ((readyImage is not null || imageTransform is not null || imageEligibility is not null)
             && (readyImage is null || imageTransform is null || imageEligibility is null || visibleSize is null))
             throw new ArgumentException("Retained image presentation requires pixels, transform, eligibility and visible size.");
         _readyImage = readyImage;
+        _readyLabels = readyLabels;
         _imageTransform = imageTransform;
         _imageEligibility = imageEligibility;
         _acceptedVisibleSize = visibleSize;
@@ -480,11 +600,21 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
 
     public void Render(global::Avalonia.Media.ImmediateDrawingContext context)
     {
-        lock (_gate)
+        lock (_gate) RenderLocked(() =>
+        {
+            ArgumentNullException.ThrowIfNull(context);
+            return ResolveFeature(context);
+        });
+    }
+
+    // Both production and the feature-injection seam use the same diagnostics,
+    // exception propagation, disposed gate and idempotent UI-scope completion.
+    private void RenderLocked(Func<ISkiaSharpApiLeaseFeature?> resolveFeature)
+    {
         {
             if (_traceContext is null || _trace is null)
             {
-                RenderUntracedLocked(context);
+                RenderUntracedLocked(resolveFeature);
                 return;
             }
 
@@ -509,8 +639,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 RunRenderBodyLocked(() =>
                 {
                     RenderOperationObserverForTesting?.Invoke(this);
-                    ArgumentNullException.ThrowIfNull(context);
-                    RenderCore(ResolveFeature(context));
+                    RenderCore(resolveFeature());
                 });
                 if (_hostingFrame is { } completedFrame && _renderAttempt is { } completedAttempt)
                 {
@@ -565,7 +694,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         }
     }
 
-    private void RenderUntracedLocked(global::Avalonia.Media.ImmediateDrawingContext context)
+    private void RenderUntracedLocked(Func<ISkiaSharpApiLeaseFeature?> resolveFeature)
     {
         Interlocked.Exchange(ref _executionStarted, 1);
         if (_hostingFrame is { } startedFrame && _renderAttempt is { } startedAttempt)
@@ -583,8 +712,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             RunRenderBodyLocked(() =>
             {
                 RenderOperationObserverForTesting?.Invoke(this);
-                ArgumentNullException.ThrowIfNull(context);
-                RenderCore(ResolveFeature(context));
+                RenderCore(resolveFeature());
             });
             if (_hostingFrame is { } completedFrame && _renderAttempt is { } completedAttempt)
             {
@@ -653,6 +781,9 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                         drawAttempted = true;
                         canvas.DrawImage(_readyImage!, SKRect.Create(
                             (float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height));
+                        if (_readyLabels is not null)
+                            canvas.DrawImage(_readyLabels, SKRect.Create(
+                                (float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height));
                     }
                     finally { canvas.RestoreToCount(checkpoint); }
                 });
@@ -670,12 +801,12 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         {
             if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
             if (multiSourceFrame is not null
-                && _acceptedVisibleSize is { } visible
-                && (visible.Width < _viewport.Metrics.LogicalSize.Width
-                    || visible.Height < _viewport.Metrics.LogicalSize.Height))
+                && (_acceptedFrameReference!.IsSeparated || _acceptedVisibleSize is { } crop
+                    && (crop.Width < _viewport.Metrics.LogicalSize.Width
+                        || crop.Height < _viewport.Metrics.LogicalSize.Height)))
             {
+                var visible = _acceptedVisibleSize ?? _viewport.Metrics.LogicalSize;
                 using var apiLease = feature.Lease();
-                var sourceImage = _acceptedFrameReference!.GetBufferedImage();
                 var dx = (_viewport.Metrics.LogicalSize.Width - visible.Width) / 2;
                 var dy = (_viewport.Metrics.LogicalSize.Height - visible.Height) / 2;
                 var canvas = apiLease.SkCanvas;
@@ -683,7 +814,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 try
                 {
                     canvas.ClipRect(SKRect.Create(0, 0, (float)visible.Width, (float)visible.Height));
-                    canvas.DrawImage(sourceImage,
+                    _acceptedFrameReference!.DrawBuffered(canvas,
                         SKRect.Create(
                             (float)(dx * _viewport.Metrics.DeviceScale),
                             (float)(dy * _viewport.Metrics.DeviceScale),
@@ -951,15 +1082,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         ArgumentNullException.ThrowIfNull(feature);
         lock (_gate)
         {
-            Interlocked.Exchange(ref _executionStarted, 1);
-            try
-            {
-                RunRenderBodyLocked(() => RenderCore(feature));
-            }
-            finally
-            {
-                _uiScope?.Complete();
-            }
+            RenderLocked(() => feature);
         }
     }
 
@@ -969,6 +1092,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     /// Avalonia ImmediateDrawingContext.
     /// </summary>
     internal Action? BeforeRenderForTesting { get; set; }
+    internal FrameTraceContext? FrameTraceContextForTesting => _traceContext;
 
     /// <summary>
     /// Test-only observation of the leased canvas matrix and device clip immediately before

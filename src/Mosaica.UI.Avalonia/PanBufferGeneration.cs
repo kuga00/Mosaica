@@ -66,8 +66,11 @@ public sealed partial class MapControl
         internal void OnDispatcherShutdown(object? sender, EventArgs args) => Invalidate();
     }
 
-    private void InvalidatePanBufferGeneration() =>
+    private void InvalidatePanBufferGeneration()
+    {
         Volatile.Read(ref _panBufferWork)?.Invalidate();
+        InvalidateSeparatedFrameGeneration();
+    }
 
     private void StartPanBufferGeneration(AdapterFrameCandidate candidate, FrameTraceContext? trace)
     {

@@ -59,19 +59,22 @@ internal sealed class PanPreviewImage : IDisposable
     private int _references = 1;
     private readonly PanPreviewDisplayEligibility? _displayEligibility;
     private readonly PanPreviewImage? _pixelOwner;
+    private readonly RetainedImageBudget.Reservation? _imageReservation;
 
     private PanPreviewImage(
         SKImage image,
         ViewportSnapshot viewport,
         FrameTraceContext? traceContext,
         PanPreviewDisplayEligibility? displayEligibility = null,
-        PanPreviewImage? pixelOwner = null)
+        PanPreviewImage? pixelOwner = null,
+        RetainedImageBudget.Reservation? imageReservation = null)
     {
         _image = image;
         Viewport = viewport;
         TraceContext = traceContext;
         _displayEligibility = displayEligibility;
         _pixelOwner = pixelOwner;
+        _imageReservation = imageReservation;
     }
 
     internal static PanPreviewImage CreateForTesting(SKImage image, ViewportSnapshot viewport) =>
@@ -123,16 +126,27 @@ internal sealed class PanPreviewImage : IDisposable
             || size.Width > int.MaxValue || size.Height > int.MaxValue
             || size.Width * size.Height > 64_000_000)
             throw new ArgumentOutOfRangeException(nameof(viewport), "Pan preview backing is too large.");
-        using var raster = SKSurface.Create(new SKImageInfo(
+        var pixels = checked((long)Math.Ceiling(size.Width) * (long)Math.Ceiling(size.Height));
+        var reservation = lifetime.ReservePanCapture(pixels);
+        SKImage? result = null;
+        try
+        {
+        using (var raster = SKSurface.Create(new SKImageInfo(
             Math.Max(1, (int)Math.Ceiling(size.Width)),
             Math.Max(1, (int)Math.Ceiling(size.Height)),
             SKColorType.Rgba8888,
-            SKAlphaType.Premul)) ?? throw new InvalidOperationException("Pan preview surface could not be created.");
+            SKAlphaType.Premul)) ?? throw new InvalidOperationException("Pan preview surface could not be created."))
+        {
         raster.Canvas.Scale((float)viewport.Metrics.DeviceScale);
-        raster.Canvas.DrawImage(
-            reference.GetBufferedImage(),
-            SKRect.Create(0, 0, (float)viewport.Metrics.LogicalSize.Width,
-                (float)viewport.Metrics.LogicalSize.Height));
+        var destination = SKRect.Create(0, 0, (float)viewport.Metrics.LogicalSize.Width,
+            (float)viewport.Metrics.LogicalSize.Height);
+        if (reference.IsSeparated)
+            reference.DrawBuffered(raster.Canvas,
+                SKRect.Create(0, 0, (float)size.Width, (float)size.Height), destination);
+        else
+            // Preserve the single-image mapping: the owned raster includes the
+            // ceil physical extent, unlike the pair's raw-physical crop contract.
+            raster.Canvas.DrawImage(reference.GetBufferedImage(), destination);
         using var surface = SkiaRenderSurface.Borrow(
             raster.Canvas,
             size,
@@ -143,12 +157,24 @@ internal sealed class PanPreviewImage : IDisposable
             SkiaOverlayRenderer.Render(surface, viewport, snapshot);
         }
         raster.Canvas.Flush();
-
-        return new PanPreviewImage(
-            raster.Snapshot(),
+        result = raster.Snapshot();
+        }
+        reservation?.ReduceTo(pixels);
+        var preview = new PanPreviewImage(
+            result,
             viewport,
             traceContext,
-            displayEligibility);
+            displayEligibility,
+            imageReservation: reservation);
+        result = null;
+        reservation = null;
+        return preview;
+        }
+        finally
+        {
+            try { result?.Dispose(); }
+            finally { reservation?.Dispose(); }
+        }
     }
 
     internal static PanPreviewImage CaptureProgress(
@@ -243,7 +269,11 @@ internal sealed class PanPreviewImage : IDisposable
         if (image is not null)
         {
             if (_pixelOwner is { } owner) owner.Dispose();
-            else image.Dispose();
+            else
+            {
+                try { image.Dispose(); }
+                finally { _imageReservation?.Dispose(); }
+            }
         }
     }
 }

@@ -172,16 +172,24 @@ internal sealed class MultiSourceMapFrame : IDisposable
     {
         surface.ThrowIfDisposed();
         var physical = Viewport.Metrics.PhysicalSize;
+        // PhysicalSize is the unrounded projection extent, whereas owned CPU
+        // rasters use CreateOwned's ceil-and-minimum-one allocation contract.
+        if (!double.IsFinite(physical.Width) || !double.IsFinite(physical.Height)
+            || physical.Width < 0 || physical.Height < 0
+            || physical.Width > int.MaxValue || physical.Height > int.MaxValue)
+            throw new ArgumentException("Separated target dimensions must fit an owned CPU raster.", nameof(surface));
+        var width = Math.Max(1, checked((int)Math.Ceiling(physical.Width)));
+        var height = Math.Max(1, checked((int)Math.Ceiling(physical.Height)));
         if (!surface.IsOwned || surface.OwnedSurface is not { } owned
             || surface.IsFrameActive || surface.IsFaulted || surface.CanvasHasDeviceScale
             || surface.ViewportOriginPhysical != new PhysicalPoint(0, 0)
-            || surface.BackingSize != physical || !surface.Adapter.TotalMatrix.Equals(SKMatrix.Identity)
+            || surface.BackingSize != new SizeD(width, height) || !surface.Adapter.TotalMatrix.Equals(SKMatrix.Identity)
             || !surface.Adapter.IsClipRect)
             throw new ArgumentException("Separated targets must be inactive, origin-zero, identity owned rasters.", nameof(surface));
         using var pixels = owned.PeekPixels();
         if (pixels is null || pixels.Info.ColorType != SKColorType.Rgba8888
             || pixels.Info.AlphaType != SKAlphaType.Premul || pixels.Info.ColorSpace is not null
-            || pixels.Width != (int)physical.Width || pixels.Height != (int)physical.Height
+            || pixels.Width != width || pixels.Height != height
             || surface.Adapter.DeviceClipBounds != SKRectI.Create(pixels.Width, pixels.Height))
             throw new ArgumentException("Separated targets require unclipped RGBA premultiplied CPU pixels without a color space.", nameof(surface));
     }

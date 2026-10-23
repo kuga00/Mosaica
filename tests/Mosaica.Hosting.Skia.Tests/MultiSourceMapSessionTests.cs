@@ -18,6 +18,44 @@ public sealed class MultiSourceMapSessionTests
     private const int RequiredReadinessRepetitions = 10;
 
     [Theory]
+    [InlineData(81, 79, 1.75)]
+    [InlineData(80, 76, 1.75)]
+    [InlineData(81, 79, 1)]
+    public async Task SeparatedTargetsUseOwnedCeilingDimensionsAndRejectEitherWrongSide(
+        int logicalWidth, int logicalHeight, double dpi)
+    {
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(logicalWidth, logicalHeight), dpi));
+        var context = PixelParityContext();
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using var frame = await AcquireAsync(session, static candidate => candidate.IsComplete && candidate.Items.Count > 0);
+        var width = (int)Math.Ceiling(logicalWidth * dpi);
+        var height = (int)Math.Ceiling(logicalHeight * dpi);
+        using var geometry = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        using var labels = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        Assert.Equal(new SizeD(width, height), geometry.BackingSize);
+        foreach (var (badWidth, badHeight) in new[]
+            { (width - 1, height), (width + 1, height), (width, height - 1), (width, height + 1), (width - 1, height - 1) })
+        {
+            using var wrong = SkiaRenderSurface.CreateOwned(badWidth, badHeight);
+            Assert.Throws<ArgumentException>(() => frame.RenderSeparated(geometry, wrong));
+            Assert.Throws<ArgumentException>(() => frame.RenderSeparated(wrong, labels));
+        }
+        geometry.Canvas.Clear(SKColors.Transparent);
+        labels.Canvas.Clear(SKColors.Transparent);
+        frame.RenderSeparated(geometry, labels);
+        Assert.False(geometry.IsFrameActive);
+        Assert.False(labels.IsFrameActive);
+        using var pixels = geometry.OwnedSurface!.PeekPixels();
+        Assert.Equal(width, pixels.Width);
+        Assert.Equal(height, pixels.Height);
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("BeginFrame")]
     [InlineData("DrawTileLayerSlice")]

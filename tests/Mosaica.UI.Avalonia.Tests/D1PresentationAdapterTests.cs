@@ -27,6 +27,255 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class D1PresentationAdapterTests
 {
     [Fact]
+    public async Task SeparatedImages_AdoptedReplacementResetsLargeZoomLabelPolicy()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 321, Height = 317, Content = control };
+            window.Show();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 1),
+                new MapViewport(321, 317, 1));
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var block = false;
+            control.BeforeSeparatedGenerationForTesting = lifetime =>
+            {
+                lifetime.BeforeSeparatedSnapshotsForTesting = (geometry, labels) =>
+                    DrawTwoPlanePattern(geometry, labels, lifetime.Frame.Viewport.Metrics);
+                if (!Volatile.Read(ref block)) return;
+                entered.Set();
+                if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+            };
+            FrameDrawOperation? old = null;
+            try
+            {
+                model.SetContent(CreatePixelContent("adopted-large-zoom", "#ff0000", "credit", PixelLineTileAtY(0)).Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true && !control.SeparatedFramePendingForTesting;
+                });
+                model.SetCamera(new MapCamera(new LngLat(0, 0), 1.1));
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                        && control.AdapterAcceptedSnapshotForTesting?.Camera.Zoom == 1.1
+                        && !control.SeparatedFramePendingForTesting;
+                });
+                var first = control.AdapterFrameLifetimeForTesting!;
+                var firstSnapshot = control.AdapterAcceptedSnapshotForTesting!;
+                using var firstPin = first.TryAcquirePresentationReference()!;
+                // Generation admission deliberately retains its 2x limit.
+                // Adopt an intermediate pair, while an old submitted source
+                // remains pinned, before requesting the final replacement.
+                model.SetCamera(new MapCamera(new LngLat(0, 0), 2.1));
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterAcceptedSnapshotForTesting?.Camera.Zoom == 2.1
+                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                        && !control.SeparatedFramePendingForTesting;
+                });
+                var intermediate = control.AdapterFrameLifetimeForTesting;
+                Volatile.Write(ref block, true);
+                Assert.True(adapter.RequestCamera(new MapCamera(new LngLat(0, 0), 3.1)));
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return entered.IsSet;
+                });
+                Assert.Same(intermediate, control.AdapterFrameLifetimeForTesting);
+                FrameDrawOperation Create(AcceptedFrameLifetime source, MapSnapshot snapshot)
+                {
+                    var reference = ReferenceEquals(source, first) ? firstPin : source.TryAcquirePresentationReference()!;
+                    var operation = adapter.TryCreateRetainedImagePresentation(reference, snapshot, control.Bounds.Size, null, null);
+                    if (operation is null) reference.Dispose();
+                    return Assert.IsType<FrameDrawOperation>(operation);
+                }
+                old = Create(first, firstSnapshot);
+                using (var feature = new InjectedSkiaFeature(321, 317, 1))
+                {
+                    old.RenderForTesting(feature);
+                    using var bitmap = feature.Snapshot();
+                    Assert.Contains(bitmap.Pixels, IsRed);
+                    Assert.DoesNotContain(bitmap.Pixels, p => p == SKColors.Blue);
+                }
+                release.Set();
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterAcceptedSnapshotForTesting?.Camera.Zoom == 3.1
+                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                        && !control.SeparatedFramePendingForTesting;
+                });
+                var replacement = control.AdapterFrameLifetimeForTesting!;
+                Assert.NotSame(first, replacement);
+                using var reset = Create(replacement, control.AdapterAcceptedSnapshotForTesting!);
+                using (var feature = new InjectedSkiaFeature(321, 317, 1))
+                {
+                    reset.RenderForTesting(feature);
+                    using var bitmap = feature.Snapshot();
+                    AssertTwoPlanePattern(bitmap, 160.5, 158.5, 1, 1);
+                }
+                using (var stale = new InjectedSkiaFeature(321, 317, 1))
+                {
+                    old.RenderForTesting(stale);
+                    using var bitmap = stale.Snapshot();
+                    Assert.All(bitmap.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                }
+            }
+            finally { release.Set(); old?.Dispose(); window.Close(); await control.DisposeAsync(); }
+        });
+    }
+
+    [Theory]
+    [InlineData(1.0)]
+    [InlineData(1.75)]
+    public async Task SeparatedImages_ReadyZoomOmitsOnlyLabelsAboveTwoAndResetsWithNewSource(double dpi)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            var deferred = new A1DeferredAdapter(adapter);
+            adapter.SetAttached(true);
+            await using var model = new MapModel(deferred, new MapCamera(new LngLat(0, 0), 1),
+                new MapViewport(321, 317, dpi));
+            var lifetimes = new List<AcceptedFrameLifetime>();
+            var generations = 0;
+            try
+            {
+                model.SetContent(CreatePixelContent("ready-large-zoom", "#ff0000", "credit", PixelLineTileAtY(0)).Content);
+                await model.StartAsync();
+                var initial = model.Snapshot;
+                await adapter.ApplyAsync(initial, CancellationToken.None);
+                var budget = new RetainedImageBudget();
+                async Task<AcceptedFrameLifetime> AcquirePair()
+                {
+                    AdapterFrameCandidate? candidate = null;
+                    await Eventually(() =>
+                    {
+                        var next = adapter.TryAcquireFrameCandidate();
+                        if (next is null) return false;
+                        if (!next.Identity.IsComplete) { next.Frame.Dispose(); return false; }
+                        candidate = next; return true;
+                    });
+                    var metrics = candidate!.Frame.Viewport.Metrics;
+                    Assert.True(RetainedImageBudget.TryCountPixels(metrics.LogicalSize.Width,
+                        metrics.LogicalSize.Height, dpi, out var pixels));
+                    var lifetime = new AcceptedFrameLifetime(candidate.Frame, budget, budget.TryReserve(4 * pixels)!);
+                    lifetime.AcquireOwnerReference();
+                    lifetimes.Add(lifetime);
+                    lifetime.BeforeSeparatedSnapshotsForTesting = (geometry, labels) =>
+                    {
+                        Interlocked.Increment(ref generations);
+                        DrawTwoPlanePattern(geometry, labels, metrics);
+                    };
+                    await Task.Run(lifetime.GenerateSeparatedImages);
+                    return lifetime;
+                }
+                async Task ChangeZoom(double zoom)
+                {
+                    Assert.True(adapter.RequestCamera(new MapCamera(new LngLat(0, 0), zoom)));
+                    adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
+                    await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                }
+                FrameDrawOperation? Create(AcceptedFrameLifetime source, MapSnapshot snapshot)
+                {
+                    var reference = source.TryAcquirePresentationReference()!;
+                    var operation = adapter.TryCreateRetainedImagePresentation(reference, snapshot,
+                        new Size(321, 317), null, null);
+                    if (operation is null) reference.Dispose();
+                    return operation;
+                }
+                void Check(FrameDrawOperation operation, AcceptedFrameLifetime source, double scale, bool labels)
+                {
+                    using var feature = new InjectedSkiaFeature(321, 317, dpi);
+                    operation.RenderForTesting(feature);
+                    using var bitmap = feature.Snapshot();
+                    if (labels)
+                    {
+                        AssertTwoPlanePattern(bitmap, 321 / 2.0, 317 / 2.0, dpi, scale);
+                        AssertBlueCoverage(bitmap, source.Frame.Viewport.Metrics, 321, 317, scale, wholeImage: true);
+                    }
+                    else
+                    {
+                        // Fixed world offsets about the unchanged camera centre;
+                        // at 4x these detect a clamped or untransformed geometry plane.
+                        Assert.Equal(SKColors.Red, bitmap.GetPixel((int)((321 / 2.0 - 7 * scale) * dpi),
+                            (int)((317 / 2.0 - 5 * scale) * dpi)));
+                        Assert.Equal(InjectedSkiaFeature.Sentinel, bitmap.GetPixel((int)((321 / 2.0 + 9 * scale) * dpi),
+                            (int)(317 / 2.0 * dpi)));
+                        Assert.All(bitmap.Pixels, p => Assert.True(p == SKColors.Red || p == SKColors.Lime
+                            || p == InjectedSkiaFeature.Sentinel));
+                    }
+                }
+                var first = await AcquirePair();
+                var used = budget.Used;
+                FrameDrawOperation? previous = null;
+                try
+                {
+                    foreach (var delta in new[] { 0.999, 1.0, 1.001, 2.0, 1.0 })
+                    {
+                        await ChangeZoom(1 + delta);
+                        if (previous is not null)
+                        {
+                            using var stale = new InjectedSkiaFeature(321, 317, dpi);
+                            previous.RenderForTesting(stale);
+                            using var bitmap = stale.Snapshot();
+                            Assert.All(bitmap.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                            previous.Dispose();
+                        }
+                        previous = Create(first, initial);
+                        Assert.NotNull(previous);
+                        Check(previous, first, Math.Pow(2, delta), delta <= 1);
+                        Assert.Equal(1, generations);
+                        Assert.Equal(used, budget.Used);
+                    }
+                    await ChangeZoom(3);
+                    previous!.Dispose();
+                    previous = Create(first, initial);
+                    Assert.NotNull(previous);
+                    Check(previous, first, 4, labels: false);
+                    var replacementSnapshot = model.Snapshot;
+                    var replacement = await AcquirePair();
+                    // Applying the acquired replacement's source at the next input
+                    // uses its own zoom, not the previous pair's base zoom.
+                    await ChangeZoom(3.001);
+                    using (var stale = new InjectedSkiaFeature(321, 317, dpi))
+                    {
+                        previous.RenderForTesting(stale);
+                        using var bitmap = stale.Snapshot();
+                        Assert.All(bitmap.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                    }
+                    using var reset = Create(replacement, replacementSnapshot);
+                    Assert.NotNull(reset);
+                    Check(reset, replacement, Math.Pow(2, 0.001), labels: true);
+                    Assert.Equal(2, generations);
+                    var singleSnapshot = model.Snapshot;
+                    AcceptedFrameLifetime? single = null;
+                    await Eventually(() => (single = adapter.TryCreateFrameLifetimeForTesting()) is not null);
+                    using var singleOwner = single!.AcquireOwnerReference();
+                    Assert.False(single.IsSeparated);
+                    using (var reference = single.TryAcquirePresentationReference()!) _ = reference.GetBufferedImage();
+                    await ChangeZoom(5.001);
+                    Assert.Null(Create(single, singleSnapshot));
+                }
+                finally { previous?.Dispose(); }
+            }
+            finally
+            {
+                foreach (var lifetime in lifetimes) lifetime.ReleaseOwnerReference();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
     public async Task PanCapture_SingleFractionalExtentPreservesFullImageSampling()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>

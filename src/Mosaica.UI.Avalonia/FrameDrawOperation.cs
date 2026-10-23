@@ -22,11 +22,12 @@ internal readonly record struct FrameDrawItem(
 internal readonly record struct RetainedImageTransform(Rect Destination)
 {
     internal static bool TryCreate(
-        ViewportSnapshot source, ViewportSnapshot target, out RetainedImageTransform transform)
+        ViewportSnapshot source, ViewportSnapshot target, out RetainedImageTransform transform,
+        bool allowLargerZoomIn = false)
     {
         transform = default;
         var scale = Math.Pow(2, target.Camera.Zoom - source.Camera.Zoom);
-        if (scale < 0.5 || scale > 2
+        if (!double.IsFinite(scale) || scale < 0.5 || !allowLargerZoomIn && scale > 2
             || source.Camera.BearingDegrees != target.Camera.BearingDegrees
             || source.Metrics.DeviceScale != target.Metrics.DeviceScale)
             return false;
@@ -502,14 +503,16 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         SKImage? readyImage = null,
         RetainedImageTransform? imageTransform = null,
         PanPreviewDisplayEligibility? imageEligibility = null,
-        SKImage? readyLabels = null)
+        SKImage? readyLabels = null,
+        bool showReadyLabels = true)
     {
         _acceptedFrameReference = frameReference ?? throw new ArgumentNullException(nameof(frameReference));
         if ((readyImage is not null || imageTransform is not null || imageEligibility is not null)
             && (readyImage is null || imageTransform is null || imageEligibility is null || visibleSize is null))
             throw new ArgumentException("Retained image presentation requires pixels, transform, eligibility and visible size.");
         _readyImage = readyImage;
-        _readyLabels = readyLabels;
+        // The reference still pins both planes even when labels are omitted.
+        _readyLabels = showReadyLabels ? readyLabels : null;
         _imageTransform = imageTransform;
         _imageEligibility = imageEligibility;
         _acceptedVisibleSize = visibleSize;

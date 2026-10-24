@@ -888,6 +888,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
+        _presentationAdapter?.ClearDrawnMappingForPan();
         _panPreviewMovementDisabled = !TryPrepareRetainedPreviewForPress();
         _isPanning = true;
         _panInputCenter = null;

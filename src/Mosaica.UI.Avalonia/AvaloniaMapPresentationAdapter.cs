@@ -107,6 +107,42 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private HostingInputOriginResult? _imageInputResult;
     private MapSnapshot? _imageAppliedSnapshot;
     private PanPreviewDisplayEligibility? _imageEligibility;
+    private sealed record DrawnMapping(AcceptedFrameLifetime Source, MapSnapshot Accepted,
+        ViewportSnapshot Target, Size Visible, RetainedImageTransform Transform, long Ordinal);
+    private AcceptedFrameLifetime? _mappingSource;
+    private DrawnMapping? _drawnMapping;
+    private PanPreviewDisplayEligibility? _heldMappingEligibility;
+    private long _mappingOrdinal;
+
+    private void ClearDrawnMappingLocked()
+    {
+        _heldMappingEligibility?.Invalidate();
+        _heldMappingEligibility = null;
+        _drawnMapping = null;
+        _mappingSource = null;
+        _mappingOrdinal = 0;
+    }
+
+    internal void ClearDrawnMappingForPan()
+    {
+        lock (_gate) ClearDrawnMappingLocked();
+    }
+
+    private static bool SameMappingInputs(MapSnapshot a, MapSnapshot b) =>
+        a.IsRunning && b.IsRunning && ReferenceEquals(a.Content, b.Content)
+        && a.Viewport == b.Viewport && a.Overlays.Count == 0 && b.Overlays.Count == 0
+        && a.VisibleSourceIds.SequenceEqual(b.VisibleSourceIds);
+
+    private void RetireHeldMappingIfAlignedLocked()
+    {
+        if (_imageInputState == ImageInputState.Changed && _imageInputResult is { } result
+            && _imageAppliedSnapshot is { } applied && result.InputSequence == _inputSequence
+            && ReferenceEquals(applied, _snapshot) && ImageOriginMatches(applied, result))
+        {
+            _heldMappingEligibility?.Invalidate();
+            _heldMappingEligibility = null;
+        }
+    }
 
     internal AvaloniaMapPresentationAdapter(MapControl control, bool attached)
     {
@@ -129,6 +165,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     private void SuppressImageInputLocked()
     {
+        ClearDrawnMappingLocked();
         RevokeImageDisplayLocked();
         _imageInputState = ImageInputState.Suppressed;
         _imageInputResult = null;
@@ -137,7 +174,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     internal void RevokeRetainedImageDisplay()
     {
-        lock (_gate) RevokeImageDisplayLocked();
+        lock (_gate) { RevokeImageDisplayLocked(); ClearDrawnMappingLocked(); }
     }
 
     private static bool ImageOriginMatches(MapSnapshot snapshot, HostingInputOriginResult result) =>
@@ -161,6 +198,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             {
                 _imageInputResult = result;
                 _imageInputState = ImageInputState.Changed;
+                RetireHeldMappingIfAlignedLocked();
             }
         }
         Dispatcher.UIThread.Post(() =>
@@ -177,9 +215,51 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         AcceptedFrameReference reference, MapSnapshot? accepted, Size visible,
         FrameTraceContext? trace, Action<FrameTraceRecord>? sink)
     {
-        var display = TryGetReadyImageDisplay(reference, accepted, visible);
-        return display is null ? null : new FrameDrawOperation(reference, new SizeD(visible.Width, visible.Height),
-            trace, sink, display.Geometry, display.Transform, display.Eligibility, display.Labels);
+        lock (_gate)
+        {
+            var display = TryGetReadyImageDisplay(reference, accepted, visible);
+            if (display is not null)
+            {
+                _heldMappingEligibility?.Invalidate();
+                _heldMappingEligibility = null;
+                Action? succeeded = null;
+                if (!reference.IsSeparated && _mappingOrdinal < long.MaxValue)
+                {
+                    var source = reference.Lifetime;
+                    if (!ReferenceEquals(_mappingSource, source))
+                    {
+                        ClearDrawnMappingLocked();
+                        _mappingSource = source;
+                    }
+                    var ordinal = ++_mappingOrdinal;
+                    var sequence = _inputSequence;
+                    var targetSnapshot = display.Snapshot;
+                    var token = display.Eligibility;
+                    var mapping = new DrawnMapping(source, accepted!, display.Target, visible, display.Transform, ordinal);
+                    succeeded = () =>
+                    {
+                        lock (_gate)
+                        {
+                            if (ReferenceEquals(_mappingSource, source) && sequence == _inputSequence
+                                && IsImageTargetCurrent(targetSnapshot, token)
+                                && (_drawnMapping is null || ordinal > _drawnMapping.Ordinal))
+                                _drawnMapping = mapping;
+                        }
+                    };
+                }
+                return new FrameDrawOperation(reference, new SizeD(visible.Width, visible.Height),
+                    trace, sink, display.Geometry, display.Transform, display.Eligibility, display.Labels,
+                    imageDrawSucceeded: succeeded);
+            }
+            if (_drawnMapping is not { } held || _heldMappingEligibility is not { } eligibility
+                || !eligibility.IsEligible || !ReferenceEquals(held.Source, reference.Lifetime)
+                || _disposed || _unavailable || !_attached || _stopped || _snapshot is null || accepted is null
+                || _imageInputState == ImageInputState.Suppressed || held.Visible != visible
+                || !SameMappingInputs(held.Accepted, accepted) || !SameMappingInputs(held.Accepted, _snapshot)
+                || !reference.TryGetReadyImages(out var image, out _)) return null;
+            return new FrameDrawOperation(reference, new SizeD(visible.Width, visible.Height),
+                trace, sink, image, held.Transform, eligibility);
+        }
     }
 
     internal ReadyImageDisplay? TryGetReadyImageDisplay(
@@ -871,6 +951,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             correlation = ResolveR0SubmissionCorrelationLocked(snapshot, requestKey);
             RevokeImageDisplayLocked();
             _imageAppliedSnapshot = null;
+            if (_drawnMapping is { } held && (!SameMappingInputs(held.Accepted, snapshot)
+                || !TryReadOrigin(snapshot, out var heldOrigin) || heldOrigin.InputSequence != _inputSequence))
+                ClearDrawnMappingLocked();
             if (!TryReadOrigin(snapshot, out var imageOrigin)
                 || (_imageInputResult is { } imageResult && snapshot.Revision >= imageResult.Revision
                     && !ImageOriginMatches(snapshot, imageResult)))
@@ -1015,6 +1098,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                     && imageOrigin.InputSequence == _inputSequence
                     && _imageInputState != ImageInputState.Suppressed)
                     _imageAppliedSnapshot = snapshot;
+                RetireHeldMappingIfAlignedLocked();
             }
         }
         else
@@ -1150,6 +1234,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             {
                 sequence = ++_inputSequence;
                 RevokeImageDisplayLocked();
+                _heldMappingEligibility?.Invalidate();
+                _heldMappingEligibility = null;
+                if (viewport is not null) ClearDrawnMappingLocked();
+                else if (_drawnMapping is not null) _heldMappingEligibility = new PanPreviewDisplayEligibility();
                 _imageInputState = ImageInputState.Pending;
                 _imageInputResult = null;
                 _imageAppliedSnapshot = null;

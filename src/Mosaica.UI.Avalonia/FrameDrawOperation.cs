@@ -336,8 +336,9 @@ internal sealed class AcceptedFrameReference : IDisposable
     internal void DrawBuffered(SKCanvas canvas, SKRect source, SKRect destination) =>
         (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).DrawBuffered(canvas, source, destination);
 
-    internal AcceptedFrameLifetime LifetimeForTesting =>
+    internal AcceptedFrameLifetime Lifetime =>
         _lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference));
+    internal AcceptedFrameLifetime LifetimeForTesting => Lifetime;
 
     internal bool IsOwnerForTesting => _isOwner;
     internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
@@ -372,6 +373,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly SKImage? _readyLabels;
     private readonly RetainedImageTransform? _imageTransform;
     private readonly PanPreviewDisplayEligibility? _imageEligibility;
+    private Action? _imageDrawSucceeded;
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
     private bool _disposed;
@@ -507,7 +509,8 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         RetainedImageTransform? imageTransform = null,
         PanPreviewDisplayEligibility? imageEligibility = null,
         SKImage? readyLabels = null,
-        bool showReadyLabels = true)
+        bool showReadyLabels = true,
+        Action? imageDrawSucceeded = null)
     {
         _acceptedFrameReference = frameReference ?? throw new ArgumentNullException(nameof(frameReference));
         if ((readyImage is not null || imageTransform is not null || imageEligibility is not null)
@@ -518,6 +521,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         _readyLabels = showReadyLabels ? readyLabels : null;
         _imageTransform = imageTransform;
         _imageEligibility = imageEligibility;
+        _imageDrawSucceeded = imageDrawSucceeded;
         _acceptedVisibleSize = visibleSize;
         _traceContext = traceContext;
         _trace = trace;
@@ -770,7 +774,9 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         var multiSourceFrame = _acceptedFrameReference?.Frame;
         if (_imageTransform is { } transform)
         {
-            using var apiLease = feature.Lease();
+            var drawSucceeded = false;
+            using (var apiLease = feature.Lease())
+            {
             // Pixels are borrowed from the accepted reference, not regenerated.
             // Revocation and the draw share the token gate (no check/draw race).
             var drawAttempted = false;
@@ -793,6 +799,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                     }
                     finally { canvas.RestoreToCount(checkpoint); }
                 });
+                drawSucceeded = drawn;
                 if (!drawn && tracing) Trace(FrameTraceStage.Skip, FrameTraceReason.Stale);
             }
             finally
@@ -801,6 +808,10 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 // external trace sink while holding its gate (adapter reentry).
                 if (drawAttempted && tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
             }
+            }
+            // After DrawImage, canvas restoration and lease cleanup succeeded,
+            // outside the eligibility lock. Missing/stale/failed draws cannot commit.
+            if (drawSucceeded) Interlocked.Exchange(ref _imageDrawSucceeded, null)?.Invoke();
             return;
         }
         if (_mapFrame is not null || multiSourceFrame is not null)

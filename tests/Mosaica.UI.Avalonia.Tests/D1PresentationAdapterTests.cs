@@ -27,6 +27,226 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class D1PresentationAdapterTests
 {
     [Theory]
+    [InlineData(false, "draw")]
+    [InlineData(true, "draw")]
+    [InlineData(false, "undrawn")]
+    [InlineData(false, "fault")]
+    [InlineData(false, "missing")]
+    [InlineData(false, "race")]
+    [InlineData(false, "reverse")]
+    [InlineData(false, "overflow")]
+    [InlineData(false, "viewport")]
+    [InlineData(false, "overlay")]
+    [InlineData(false, "content")]
+    [InlineData(false, "source")]
+    public async Task ReadyZoom_NextInputPendingKeepsLastDrawnMapping(bool resultFirst, string drawMode)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            // Prepare source tiles before compositor adoption: this test requires
+            // the initial single raster, not a later separated refresh.
+            var adapter = control.CreatePresentationAdapterForTesting();
+            adapter.SetAttached(true);
+            var deferred = new A1DeferredAdapter(adapter);
+            await using var model = new MapModel(deferred, new MapCamera(new LngLat(0, 0), 0.5),
+                new MapViewport(320, 320, 1));
+            var setup = CreatePixelContent("pending-fallback", "#ff0000", "credit", PixelLineTileAtY(220));
+            var operations = new List<FrameDrawOperation>();
+            try
+            {
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                var initial = model.Snapshot;
+                await adapter.ApplyAsync(initial, CancellationToken.None);
+                await Eventually(() => adapter.SessionForTesting.BranchesForTesting.Count > 0
+                    && adapter.SessionForTesting.BranchesForTesting.All(branch =>
+                    {
+                        var submission = branch.CurrentSubmission;
+                        if (submission.Handle is null || submission.Targets.Count == 0) return false;
+                        return submission.Targets.All(target =>
+                        {
+                            var acquired = submission.Handle.TryAcquire(target.Tile);
+                            try { return acquired.Outcome.Kind == TileLoadOutcomeKind.Ready; }
+                            finally { acquired.Lease?.Dispose(); }
+                        });
+                    }));
+                window.Show();
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true
+                        && !control.SeparatedFramePendingForTesting
+                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == false
+                        && control.AdapterFrameLifetimeForTesting?.TryGetReadyImages(out _, out _) == true;
+                });
+                var source = control.AdapterFrameLifetimeForTesting!;
+                var identity = control.AdapterFrameIdentityForTesting;
+                var accepted = control.AdapterAcceptedSnapshotForTesting!;
+                using var pin = source.TryAcquirePresentationReference()!;
+                var image = pin.GetBufferedImage();
+                Assert.False(source.IsSeparated); // This case isolates the initial single raster.
+                setup.Sources[0].HoldAllTiles();
+                control.CustomSinkForTesting = operations.Add;
+
+                void CheckSource()
+                {
+                    Assert.Same(source, control.AdapterFrameLifetimeForTesting);
+                    Assert.Equal(identity, control.AdapterFrameIdentityForTesting);
+                    Assert.Same(accepted, control.AdapterAcceptedSnapshotForTesting);
+                    Assert.Same(image, pin.GetBufferedImage());
+                    Assert.False(control.PanPreviewActiveForTesting);
+                    Assert.Equal(0, (int)typeof(MapControl).GetField("_suppressRetainedFrameForPanPreview",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!);
+                    Assert.Equal(MapPresentationMode.AdapterLive, control.PresentationModeForTesting);
+                    Assert.False(control.SeparatedFramePendingForTesting);
+                }
+                FrameDrawOperation Submit()
+                {
+                    CheckSource();
+                    var before = operations.Count;
+                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
+                    using (var context = target.CreateDrawingContext()) control.Render(context);
+                    Assert.Equal(before + 1, operations.Count);
+                    CheckSource();
+                    return operations.Last();
+                }
+                SKBitmap Draw(FrameDrawOperation operation)
+                {
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    operation.RenderForTesting(feature);
+                    return feature.Snapshot();
+                }
+                void CheckPixels(FrameDrawOperation operation, double scale)
+                {
+                    using var actual = Draw(operation);
+                    using var expectedFeature = new InjectedSkiaFeature(320, 320, 1);
+                    var size = source.Frame.Viewport.Metrics.LogicalSize;
+                    using (var lease = expectedFeature.Lease()) lease.SkCanvas.DrawImage(image, SKRect.Create(
+                        (float)(160 - size.Width * scale / 2), (float)(160 - size.Height * scale / 2),
+                        (float)(size.Width * scale), (float)(size.Height * scale)));
+                    using var expected = expectedFeature.Snapshot();
+                    Assert.Equal(expected.Pixels, actual.Pixels);
+                    // The red line is deliberately away from the centre.
+                    var row = 160 + (220 - 256) * Math.Pow(2, 0.5) * scale;
+                    Assert.InRange(RedRowCenterAtX(actual, 80), row - 2, row + 2);
+                    Assert.InRange(RedRowCenterAtX(actual, 240), row - 2, row + 2);
+                }
+
+                Assert.True(adapter.RequestCamera(new MapCamera(initial.Camera.Center, 1.25)));
+                adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                var first = Submit();
+                Assert.NotNull(first.ImageTransformForTesting);
+                FrameDrawOperation? older = null;
+                if (drawMode == "reverse") { older = first; first = Submit(); }
+                var shouldHold = drawMode is not ("undrawn" or "fault" or "missing" or "race");
+                var countsBeforeDraw = source.ReferenceCountForTesting;
+                var pixelsBeforeDraw = control.SeparatedPixelsForTesting;
+                if (shouldHold) CheckPixels(first, Math.Pow(2, 0.75));
+                if (drawMode == "reverse")
+                {
+                    using var olderPixels = Draw(older!);
+                    var mapping = typeof(AvaloniaMapPresentationAdapter).GetField("_drawnMapping",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(adapter)!;
+                    Assert.Equal(2L, mapping.GetType().GetProperty("Ordinal")!.GetValue(mapping));
+                }
+                if (drawMode == "overflow") typeof(AvaloniaMapPresentationAdapter).GetField("_mappingOrdinal",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(adapter, long.MaxValue);
+                if (drawMode == "fault")
+                {
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    feature.BeforeCanvas = () => throw new InvalidOperationException("draw fault");
+                    Assert.Throws<InvalidOperationException>(() => first.RenderForTesting(feature));
+                }
+                if (drawMode == "missing")
+                {
+                    var lookup = FrameDrawOperation.FeatureLookupForTesting;
+                    try
+                    {
+                        FrameDrawOperation.FeatureLookupForTesting = _ => null;
+                        using var target = new RenderTargetBitmap(new PixelSize(320, 320));
+                        using var context = target.CreateDrawingContext();
+                        context.Custom(first);
+                    }
+                    finally { FrameDrawOperation.FeatureLookupForTesting = lookup; }
+                }
+                if (drawMode == "race")
+                {
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    var injected = false;
+                    feature.BeforeCanvas = () =>
+                    {
+                        if (injected) return;
+                        injected = true;
+                        Assert.True(adapter.RequestCamera(new MapCamera(initial.Camera.Center, 1.5)));
+                    };
+                    first.RenderForTesting(feature);
+                }
+                Assert.Equal(countsBeforeDraw, source.ReferenceCountForTesting);
+                Assert.Equal(pixelsBeforeDraw, control.SeparatedPixelsForTesting);
+
+                if (drawMode != "race") Assert.True(adapter.RequestCamera(new MapCamera(initial.Camera.Center, 1.5)));
+                var secondSnapshot = model.Snapshot;
+                var secondResult = deferred.Results.Last();
+                using (var revoked = Draw(first)) Assert.All(revoked.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                var pending = Submit();
+                if (shouldHold) Assert.NotNull(pending.ImageTransformForTesting);
+                else Assert.Null(pending.ImageTransformForTesting);
+                CheckPixels(pending, shouldHold ? Math.Pow(2, 0.75) : 1);
+                if (resultFirst) adapter.DeliverInputOriginResultForTesting(secondResult);
+                else await adapter.ApplyAsync(secondSnapshot, CancellationToken.None);
+                var half = Submit();
+                if (shouldHold) Assert.NotNull(half.ImageTransformForTesting);
+                else Assert.Null(half.ImageTransformForTesting);
+                CheckPixels(half, shouldHold ? Math.Pow(2, 0.75) : 1);
+                if (resultFirst) await adapter.ApplyAsync(secondSnapshot, CancellationToken.None);
+                else adapter.DeliverInputOriginResultForTesting(secondResult);
+                var aligned = Submit();
+                Assert.NotNull(aligned.ImageTransformForTesting);
+                CheckPixels(aligned, 2);
+                if (shouldHold) using (var staleHeld = Draw(pending))
+                    Assert.All(staleHeld.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                // Successful later drawing can establish a new mapping even if
+                // the first op was never drawn, failed, or lost a race.
+                if (drawMode != "overflow")
+                {
+                    Assert.True(adapter.RequestCamera(new MapCamera(initial.Camera.Center, 1.75)));
+                    var terminalHeld = Submit();
+                    CheckPixels(terminalHeld, 2);
+                    if (drawMode == "source") control.RetireAdapterFrame();
+                    else if (drawMode == "viewport")
+                        Assert.True(adapter.RequestViewport(new MapViewport(321, 320, 1)));
+                    else if (drawMode == "overlay")
+                    {
+                        model.ReplaceOverlays([new MapMarker("clear-held", initial.Camera.Center, new MapOverlayColor(255, 0, 0, 255), 10)]);
+                        await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                    }
+                    else if (drawMode == "content")
+                    {
+                        model.SetContent(CreatePixelContent("replacement", "#0000ff", "other", PixelLineTileAtY(220)).Content);
+                        await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                    }
+                    else adapter.SetAttached(false);
+                    using var terminalPixels = Draw(terminalHeld);
+                    Assert.All(terminalPixels.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                    Assert.Null(typeof(AvaloniaMapPresentationAdapter).GetField("_drawnMapping",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(adapter));
+                }
+            }
+            finally
+            {
+                control.CustomSinkForTesting = null;
+                foreach (var operation in operations) operation.Dispose();
+                setup.Sources[0].ReleaseHeldTile();
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task DisplayedPanCapture_RejectsCompletedUnpublishedImageOnNewInputOrFault(bool fault)

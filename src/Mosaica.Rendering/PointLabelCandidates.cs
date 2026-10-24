@@ -577,6 +577,7 @@ internal sealed class PointLabelCandidatePlanner
 
     private sealed class TextGlyphBundle
     {
+        private string? _groupId;
         private readonly HashSet<PreparedGlyphRequest> _requestSet = [];
         private readonly List<VisibleGlyphDemand> _demands = [];
         private readonly List<PreparedGlyphRequest> _requests = [];
@@ -584,18 +585,16 @@ internal sealed class PointLabelCandidatePlanner
         internal TextGlyphBundle(
             TextBundleKey key,
             StableGroupOrderKey stableGroupOrderKey,
-            string groupId,
             double? sortKey)
         {
             Key = key;
             StableGroupOrderKey = stableGroupOrderKey;
-            GroupId = groupId;
             SortKey = sortKey;
         }
 
         internal TextBundleKey Key { get; }
         internal StableGroupOrderKey StableGroupOrderKey { get; }
-        internal string GroupId { get; }
+        internal string GroupId => _groupId ??= GroupIdEncoder.Encode(Key.Label.Identity, Key.Placement);
         internal double? SortKey { get; }
         internal IReadOnlyList<PreparedGlyphRequest> Requests => _requests;
         internal IReadOnlyList<VisibleGlyphDemand> Demands => _demands;
@@ -3238,7 +3237,6 @@ internal sealed class PointLabelCandidatePlanner
         bundle = new TextGlyphBundle(
             key,
             stableGroupOrderKey,
-            GroupIdEncoder.Encode(label.Identity, placement),
             sortKey);
 
         foreach (var request in text.GlyphRequests)

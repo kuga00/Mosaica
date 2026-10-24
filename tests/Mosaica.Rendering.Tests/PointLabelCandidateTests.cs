@@ -14,6 +14,62 @@ namespace Mosaica.Rendering.Tests;
 public sealed class PointLabelCandidateTests
 {
     [Fact]
+    public async Task GlyphBundleGroupId_IsDeferredUntilOrdinalTieAndCachedWithoutChangingOrder()
+    {
+        await using var runtime = CreateRuntimeFromStyle(LayeredStyle(("one", "A"), ("two", "A")));
+        using var prepared = Prepare(runtime, "A");
+        using var revised = Prepare(runtime, "A", contentRevision: new TileContentRevision(2));
+        var planner = typeof(PointLabelCandidatePlanner);
+        var bundleType = planner.GetNestedType("TextGlyphBundle", BindingFlags.NonPublic)!;
+        var keyType = planner.GetNestedType("TextBundleKey", BindingFlags.NonPublic)!;
+        var comparerType = planner.GetNestedType("TextGlyphBundleComparer", BindingFlags.NonPublic)!;
+        var encoderType = planner.GetNestedType("GroupIdEncoder", BindingFlags.NonPublic)!;
+        var encode = encoderType.GetMethod("Encode", BindingFlags.Static | BindingFlags.NonPublic,
+            null, [typeof(PreparedLabelIdentity), typeof(TilePlacement)], null)!;
+        var comparer = comparerType.GetProperty("Instance", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null);
+        var compare = comparerType.GetMethod("Compare")!;
+        var groupId = bundleType.GetProperty("GroupId", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var cached = Assert.Single(bundleType.GetFields(BindingFlags.Instance | BindingFlags.NonPublic),
+            f => f.FieldType == typeof(string));
+        object Bundle(PreparedSymbolTileData tile, int labelIndex, double? sort, int wrap = 0)
+        {
+            var label = tile.Labels[labelIndex];
+            var placement = new TilePlacement(tile.Tile, wrap);
+            var key = Activator.CreateInstance(keyType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null, [tile, label, placement], null)!;
+            var stable = new StableGroupOrderKey(label.Identity.SourceId, label.Identity.StyleLayerId,
+                placement, label.Identity.FeatureStableOrdinal, label.Identity.LabelInstanceOrdinal);
+            var ctor = Assert.Single(bundleType.GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic));
+            return ctor.Invoke([key, stable, sort]);
+        }
+        int Compare(object? a, object? b) => (int)compare.Invoke(comparer, [a, b])!;
+        var a = Bundle(prepared, 0, 0);
+        var layer = Bundle(prepared, 1, 0);
+        var sort = Bundle(prepared, 0, 1);
+        var stable = Bundle(prepared, 0, 0, 1);
+        Assert.Equal(0, Compare(a, a));
+        Assert.True(Compare(null, a) < 0);
+        Assert.True(Compare(a, null) > 0);
+        Assert.True(Compare(a, layer) > 0);
+        Assert.True(Compare(a, sort) < 0);
+        Assert.NotEqual(0, Compare(a, stable));
+        foreach (var bundle in new[] { a, layer, sort, stable }) Assert.Null(cached.GetValue(bundle));
+        var tie = Bundle(revised, 0, 0);
+        var placement0 = new TilePlacement(prepared.Tile, 0);
+        var expectedA = (string)encode.Invoke(null, [prepared.Labels[0].Identity, placement0])!;
+        var expectedB = (string)encode.Invoke(null, [revised.Labels[0].Identity, placement0])!;
+        Assert.NotEqual(expectedA, expectedB);
+        Assert.Equal(Math.Sign(StringComparer.Ordinal.Compare(expectedA, expectedB)), Math.Sign(Compare(a, tie)));
+        Assert.Equal(expectedA, groupId.GetValue(a));
+        Assert.Equal(expectedB, groupId.GetValue(tie));
+        var first = groupId.GetValue(a);
+        var second = groupId.GetValue(tie);
+        Compare(a, tie);
+        Assert.Same(first, groupId.GetValue(a));
+        Assert.Same(second, groupId.GetValue(tie));
+    }
+
+    [Fact]
     public async Task FrameStyleEvaluation_IsSharedWithinInvocationAndReevaluatedForNextFrameAndZoom()
     {
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(StyleJson("A", "", textSizeJson:

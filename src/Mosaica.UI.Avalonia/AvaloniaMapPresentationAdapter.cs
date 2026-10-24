@@ -28,6 +28,9 @@ internal sealed record ReadyImageDisplay(AcceptedFrameReference Source, SKImage 
 internal sealed record ReadyPreviewDisplay(PanPreviewImage Source, ViewportSnapshot Target,
     Rect Destination, MapSnapshot Snapshot, PanPreviewDisplayEligibility Eligibility);
 
+internal sealed record PreviewRenderMapping(Rect Destination, PanPreviewDisplayEligibility Eligibility,
+    PanPreviewDisplayEligibility SourceEligibility, Action? DrawSucceeded);
+
 internal readonly record struct CandidatePreviewCaptureResult(
     AdapterFrameIdentity Identity, bool? Current, bool? Intersects, bool Published);
 
@@ -113,6 +116,29 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private DrawnMapping? _drawnMapping;
     private PanPreviewDisplayEligibility? _heldMappingEligibility;
     private long _mappingOrdinal;
+    private sealed record PreviewContext(PanPreviewImage Source, MapSnapshot Accepted, Size Visible, LngLat? VisualCenter);
+    private sealed record PreviewDrawnMapping(PreviewContext Context, Rect Destination, long Ordinal);
+    private PreviewContext? _previewContext;
+    private PreviewDrawnMapping? _previewDrawnMapping;
+    private PanPreviewDisplayEligibility? _previewSourceEligibility;
+    private PanPreviewDisplayEligibility? _previewHeldEligibility;
+    private long _previewOrdinal;
+
+    private void ClearPreviewDrawnMappingLocked()
+    {
+        _previewSourceEligibility?.Invalidate();
+        _previewHeldEligibility?.Invalidate();
+        _previewSourceEligibility = null;
+        _previewHeldEligibility = null;
+        _previewContext = null;
+        _previewDrawnMapping = null;
+        _previewOrdinal = 0;
+    }
+
+    internal void ClearPreviewDrawnMapping()
+    {
+        lock (_gate) ClearPreviewDrawnMappingLocked();
+    }
 
     private void ClearDrawnMappingLocked()
     {
@@ -125,7 +151,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     internal void ClearDrawnMappingForPan()
     {
-        lock (_gate) ClearDrawnMappingLocked();
+        lock (_gate) { ClearDrawnMappingLocked(); ClearPreviewDrawnMappingLocked(); }
     }
 
     private static bool SameMappingInputs(MapSnapshot a, MapSnapshot b) =>
@@ -141,6 +167,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             _heldMappingEligibility?.Invalidate();
             _heldMappingEligibility = null;
+            _previewHeldEligibility?.Invalidate();
+            _previewHeldEligibility = null;
         }
     }
 
@@ -166,6 +194,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private void SuppressImageInputLocked()
     {
         ClearDrawnMappingLocked();
+        ClearPreviewDrawnMappingLocked();
         RevokeImageDisplayLocked();
         _imageInputState = ImageInputState.Suppressed;
         _imageInputResult = null;
@@ -174,7 +203,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     internal void RevokeRetainedImageDisplay()
     {
-        lock (_gate) { RevokeImageDisplayLocked(); ClearDrawnMappingLocked(); }
+        lock (_gate) { RevokeImageDisplayLocked(); ClearDrawnMappingLocked(); ClearPreviewDrawnMappingLocked(); }
     }
 
     private static bool ImageOriginMatches(MapSnapshot snapshot, HostingInputOriginResult result) =>
@@ -314,6 +343,57 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             if (!new RetainedImageTransform(rect).Intersects(visible)) return null;
             _imageEligibility ??= new PanPreviewDisplayEligibility();
             return new ReadyPreviewDisplay(preview, viewport, rect, target, _imageEligibility);
+        }
+    }
+
+    // Render-only: a held rectangle never masquerades as a current capture target.
+    internal PreviewRenderMapping? TryGetPreviewRenderMapping(PanPreviewImage preview, MapSnapshot? accepted,
+        Size visible, LngLat? visualCenter)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _unavailable || !_attached || _stopped || accepted is null
+                || _snapshot is null || !SameMappingInputs(accepted, _snapshot) || !preview.IsDisplayEligible)
+                return null;
+            if (_previewContext is not { } context || !ReferenceEquals(context.Source, preview)
+                || !ReferenceEquals(context.Accepted, accepted) || context.Visible != visible || context.VisualCenter != visualCenter)
+            {
+                ClearPreviewDrawnMappingLocked();
+                _previewContext = context = new PreviewContext(preview, accepted, visible, visualCenter);
+                _previewSourceEligibility = new PanPreviewDisplayEligibility();
+            }
+            var sourceToken = _previewSourceEligibility!;
+            var display = TryGetPreviewDisplay(preview, accepted, visible, visualCenter);
+            if (display is not null)
+            {
+                _previewHeldEligibility?.Invalidate();
+                _previewHeldEligibility = null;
+                Action? succeeded = null;
+                if (_previewOrdinal < long.MaxValue)
+                {
+                    var ordinal = ++_previewOrdinal;
+                    var sequence = _inputSequence;
+                    var snapshot = display.Snapshot;
+                    var targetToken = display.Eligibility;
+                    var destination = display.Destination;
+                    succeeded = () =>
+                    {
+                        lock (_gate)
+                        {
+                            if (ReferenceEquals(_previewContext, context) && sourceToken.IsEligible
+                                && sequence == _inputSequence && IsImageTargetCurrent(snapshot, targetToken)
+                                && (_previewDrawnMapping is null || ordinal > _previewDrawnMapping.Ordinal))
+                                _previewDrawnMapping = new PreviewDrawnMapping(context, destination, ordinal);
+                        }
+                    };
+                }
+                return new PreviewRenderMapping(display.Destination, display.Eligibility, sourceToken, succeeded);
+            }
+            if (_previewDrawnMapping is { } held && ReferenceEquals(held.Context, context)
+                && _previewHeldEligibility is { IsEligible: true } heldToken
+                && _imageInputState != ImageInputState.Suppressed)
+                return new PreviewRenderMapping(held.Destination, heldToken, sourceToken, null);
+            return null;
         }
     }
 
@@ -954,6 +1034,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             if (_drawnMapping is { } held && (!SameMappingInputs(held.Accepted, snapshot)
                 || !TryReadOrigin(snapshot, out var heldOrigin) || heldOrigin.InputSequence != _inputSequence))
                 ClearDrawnMappingLocked();
+            if (_previewContext is { } previewContext && (!SameMappingInputs(previewContext.Accepted, snapshot)
+                || !TryReadOrigin(snapshot, out var previewOrigin) || previewOrigin.InputSequence != _inputSequence))
+                ClearPreviewDrawnMappingLocked();
             if (!TryReadOrigin(snapshot, out var imageOrigin)
                 || (_imageInputResult is { } imageResult && snapshot.Revision >= imageResult.Revision
                     && !ImageOriginMatches(snapshot, imageResult)))
@@ -1236,8 +1319,12 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 RevokeImageDisplayLocked();
                 _heldMappingEligibility?.Invalidate();
                 _heldMappingEligibility = null;
+                _previewHeldEligibility?.Invalidate();
+                _previewHeldEligibility = null;
                 if (viewport is not null) ClearDrawnMappingLocked();
                 else if (_drawnMapping is not null) _heldMappingEligibility = new PanPreviewDisplayEligibility();
+                if (viewport is not null) ClearPreviewDrawnMappingLocked();
+                else if (_previewDrawnMapping is not null) _previewHeldEligibility = new PanPreviewDisplayEligibility();
                 _imageInputState = ImageInputState.Pending;
                 _imageInputResult = null;
                 _imageAppliedSnapshot = null;
@@ -1782,7 +1869,7 @@ public sealed partial class MapControl
     {
         ArgumentNullException.ThrowIfNull(image);
         ClearPanPreview();
-        _panPreviewImage = PanPreviewImage.CreateForTesting(image, viewport);
+        SetPanPreviewImage(PanPreviewImage.CreateForTesting(image, viewport));
         _panPreviewCenter = requestedCenter ?? visualCenter;
         _panPreviewVisualCenter = visualCenter;
     }
@@ -2121,7 +2208,7 @@ public sealed partial class MapControl
                                 if (!basis.TryAcquire()) throw new ObjectDisposedException(nameof(PanPreviewImage));
                                 _panPreviewRetainedBase = basis;
                             }
-                            _panPreviewImage = replacement;
+                            SetPanPreviewImage(replacement);
                             retainedPreview.Dispose();
                             PanPreviewCompositedIncompleteForTesting++;
                         }
@@ -2579,9 +2666,9 @@ public sealed partial class MapControl
             _panReleaseSnapshot = null;
             _panReleaseCamera = null;
             _panPreviewCenter = null;
-            _panPreviewImage = captured;
+            SetPanPreviewImage(captured);
             captured = null;
-            _panPreviewVisualCenter = WebMercator.Unproject(_panPreviewImage.Viewport.Camera.CenterWorld);
+            _panPreviewVisualCenter = WebMercator.Unproject(_panPreviewImage!.Viewport.Camera.CenterWorld);
             previousEligibility?.Invalidate();
             if (previousWasTemporary) previous?.InvalidateDisplayEligibility();
             previous?.Dispose();
@@ -2608,7 +2695,7 @@ public sealed partial class MapControl
             ref _panPreviewDisplayEligibility, null);
         var wasTemporaryCandidatePreview = _panPreviewCandidateIdentity is not null
             || displayEligibility is not null;
-        _panPreviewImage = null;
+        SetPanPreviewImage(null);
         _panPreviewRetainedBase = null;
         _panPreviewCandidateIdentity = null;
         _panPreviewHeldForBuffer = false;
@@ -2679,7 +2766,7 @@ public sealed partial class MapControl
             var previousBase = _panPreviewRetainedBase;
             if (_panPreviewCandidateIdentity is not null)
                 previous?.InvalidateDisplayEligibility();
-            _panPreviewImage = captured;
+            SetPanPreviewImage(captured);
             _panPreviewRetainedBase = null;
             _panPreviewCandidateIdentity = candidate.Identity;
             _panPreviewHeldForBuffer = false;
@@ -2817,6 +2904,7 @@ public sealed partial class MapControl
     private void MovePanPreviewVisualCenter(Point previous, Point current)
     {
         if (_panPreviewImage is not { } preview) return;
+        _presentationAdapter?.ClearPreviewDrawnMapping();
         var visualCenter = _panPreviewVisualCenter
             ?? WebMercator.Unproject(preview.Viewport.Camera.CenterWorld);
         var viewport = new ViewportSnapshot(
@@ -2864,7 +2952,7 @@ public sealed partial class MapControl
             AfterDisplayedPanCaptureForTesting?.Invoke(captured);
             if (!ReferenceEquals(preview, _panPreviewImage) || _disposed
                 || _presentationAdapter?.IsPreviewDisplayCurrent(display) != true) return false;
-            _panPreviewImage = captured;
+            SetPanPreviewImage(captured);
             captured = null;
             _panPreviewVisualCenter = WebMercator.Unproject(_panPreviewImage.Viewport.Camera.CenterWorld);
             _panPreviewCenter = _panPreviewVisualCenter;
@@ -2918,8 +3006,13 @@ public sealed partial class MapControl
         var display = (!_isPanning || _panPreviewMovementDisabled) && _panPreviewCandidateIdentity is null
             ? _presentationAdapter?.TryGetPreviewDisplay(preview, _adapterAcceptedSnapshot, Bounds.Size, _panPreviewVisualCenter)
             : null;
+        var ordinaryPreview = !_isPanning && !_panPreviewMovementDisabled
+            && _panPreviewCandidateIdentity is null && !_panPreviewHeldForBuffer && _panReleaseSnapshot is null;
+        if (!ordinaryPreview) _presentationAdapter?.ClearPreviewDrawnMapping();
+        var mapping = ordinaryPreview ? _presentationAdapter?.TryGetPreviewRenderMapping(
+            preview, _adapterAcceptedSnapshot, Bounds.Size, _panPreviewVisualCenter) : null;
         if (_panPreviewMovementDisabled && display is null) return;
-        var imageRect = display?.Destination ?? PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
+        var imageRect = mapping?.Destination ?? display?.Destination ?? PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
         var intersects = imageRect.Right > 0 && imageRect.Bottom > 0
             && imageRect.X < Bounds.Width && imageRect.Y < Bounds.Height;
         if (traceContext is { } imageTrace)
@@ -2959,7 +3052,8 @@ public sealed partial class MapControl
             Bounds.Size,
             traceContext,
             FrameTraceSink,
-            display);
+            display,
+            mapping);
         var isTemporaryCandidatePreview = _panPreviewCandidateIdentity is not null;
         if (traceContext is { } transferTrace)
             RecordFrameTrace(transferTrace.Event(FrameTraceStage.Transfer, FrameTraceReason.Started));

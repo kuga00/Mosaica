@@ -153,7 +153,7 @@ public sealed partial class MapControl
                     && PanPreviewIntersects(replacement, _panPreviewVisualCenter ?? Center), replacement =>
                 {
                     previous = _panPreviewImage;
-                    _panPreviewImage = replacement;
+                    SetPanPreviewImage(replacement);
                 })) return;
             if (_panPreviewHeldForBuffer)
             {

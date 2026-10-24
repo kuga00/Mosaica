@@ -30,6 +30,236 @@ public sealed class D1PresentationAdapterTests
     [InlineData(false, "draw")]
     [InlineData(true, "draw")]
     [InlineData(false, "undrawn")]
+    [InlineData(false, "missing")]
+    [InlineData(false, "fault")]
+    [InlineData(false, "race")]
+    [InlineData(false, "reverse")]
+    [InlineData(false, "overflow")]
+    [InlineData(false, "wrapper")]
+    [InlineData(false, "move")]
+    [InlineData(false, "press")]
+    public async Task PreviewZoom_NextInputPendingKeepsDrawnPixelMapping(bool resultFirst, string mode)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var oldTrace = Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE");
+            Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", resultFirst ? "1" : null);
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            var adapter = control.CreatePresentationAdapterForTesting();
+            adapter.SetAttached(true);
+            var deferred = new A1DeferredAdapter(adapter);
+            await using var model = new MapModel(deferred, new MapCamera(new LngLat(0, 0), 0.5),
+                new MapViewport(320, 320, 1));
+            var setup = CreatePixelContent("preview-pending", "#ff0000", "credit", PixelLineTileAtY(220));
+            var operations = new List<PanPreviewDrawOperation>();
+            try
+            {
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                await Eventually(() => adapter.SessionForTesting.BranchesForTesting.Count > 0
+                    && adapter.SessionForTesting.BranchesForTesting.All(branch =>
+                    {
+                        var submission = branch.CurrentSubmission;
+                        if (submission.Handle is null || submission.Targets.Count == 0) return false;
+                        return submission.Targets.All(target =>
+                        {
+                            var acquired = submission.Handle.TryAcquire(target.Tile);
+                            try { return acquired.Outcome.Kind == TileLoadOutcomeKind.Ready; }
+                            finally { acquired.Lease?.Dispose(); }
+                        });
+                    }));
+                window.Show();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true
+                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == false
+                        && !control.SeparatedFramePendingForTesting;
+                });
+                var owner = control.AdapterFrameLifetimeForTesting!;
+                var identity = control.AdapterFrameIdentityForTesting;
+                var accepted = control.AdapterAcceptedSnapshotForTesting!;
+                setup.Sources[0].HoldAllTiles();
+                // Real captured pixels; this fixture does not simulate a drag.
+                var preview = PanPreviewImage.Capture(owner, accepted);
+                var viewport = preview.Viewport;
+                var bounds = preview.RasterBounds;
+                var image = preview.Image;
+                var visualCenter = WebMercator.Unproject(viewport.Camera.CenterWorld);
+                void SetField(string name, object? value) => typeof(MapControl).GetField(name,
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(control, value);
+                object? Field(string name) => typeof(MapControl).GetField(name,
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control);
+                SetField("_panPreviewImage", preview); // control owns and disposes the capture.
+                SetField("_panPreviewVisualCenter", visualCenter);
+                control.PanPreviewCustomSinkForTesting = operations.Add;
+                void CheckSource()
+                {
+                    Assert.Same(owner, control.AdapterFrameLifetimeForTesting);
+                    Assert.Equal(identity, control.AdapterFrameIdentityForTesting);
+                    Assert.Same(accepted, control.AdapterAcceptedSnapshotForTesting);
+                    Assert.Same(preview, control.PanPreviewImageForTesting);
+                    Assert.Same(image, preview.Image);
+                    Assert.Equal(viewport, preview.Viewport);
+                    Assert.Equal(bounds, preview.RasterBounds);
+                    Assert.Equal(visualCenter, control.PanPreviewVisualCenterForTesting);
+                    Assert.Null(control.PanPreviewCandidateIdentityForTesting);
+                    Assert.False((bool)Field("_panPreviewHeldForBuffer")!);
+                    Assert.False((bool)Field("_panPreviewMovementDisabled")!);
+                    Assert.False((bool)Field("_isPanning")!);
+                    Assert.Equal(0, (int)Field("_suppressRetainedFrameForPanPreview")!);
+                    Assert.True(preview.IsDisplayEligible);
+                    Assert.Empty(accepted.Overlays);
+                    Assert.Equal(MapPresentationMode.AdapterLive, control.PresentationModeForTesting);
+                    Assert.False(control.SeparatedFramePendingForTesting);
+                }
+                PanPreviewDrawOperation Submit()
+                {
+                    CheckSource();
+                    var count = operations.Count;
+                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
+                    using (var context = target.CreateDrawingContext()) control.Render(context);
+                    Assert.Equal(count + 1, operations.Count);
+                    CheckSource();
+                    return operations.Last();
+                }
+                SKBitmap Draw(PanPreviewDrawOperation operation)
+                {
+                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
+                    using (var context = target.CreateDrawingContext()) context.Custom(operation);
+                    using var stream = new MemoryStream();
+                    target.Save(stream, PngBitmapEncoderOptions.Default); stream.Position = 0;
+                    return SKBitmap.Decode(stream)!;
+                }
+                void CheckPixels(PanPreviewDrawOperation operation, double scale)
+                {
+                    using var actual = Draw(operation);
+                    using var surface = SKSurface.Create(new SKImageInfo(320, 320))!;
+                    surface.Canvas.Clear(SKColors.Transparent);
+                    // Independent central crop of the entire owned preview raster.
+                    // Visual centre is unchanged, so its offset is exactly zero.
+                    var size = viewport.Metrics.LogicalSize;
+                    surface.Canvas.DrawImage(image, SKRect.Create(
+                        (float)(160 - size.Width * scale / 2 + bounds.X * scale),
+                        (float)(160 - size.Height * scale / 2 + bounds.Y * scale),
+                        (float)(bounds.Width * scale), (float)(bounds.Height * scale)));
+                    using var expectedImage = surface.Snapshot();
+                    using var expected = SKBitmap.FromImage(expectedImage);
+                    Assert.Equal(expected.Pixels, actual.Pixels);
+                    var row = 160 + (220 - 256) * Math.Sqrt(2) * scale;
+                    Assert.InRange(RedRowCenterAtX(actual, 80), row - 2, row + 2);
+                    Assert.InRange(RedRowCenterAtX(actual, 240), row - 2, row + 2);
+                }
+                Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, 1.25)));
+                adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                var first = Submit();
+                var holds = mode is not ("undrawn" or "missing" or "fault" or "race");
+                if (mode == "reverse")
+                {
+                    CheckPixels(Submit(), Math.Pow(2, 0.75));
+                    CheckPixels(first, Math.Pow(2, 0.75));
+                    var saved = typeof(AvaloniaMapPresentationAdapter).GetField("_previewDrawnMapping",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(adapter)!;
+                    Assert.Equal(2L, saved.GetType().GetProperty("Ordinal")!.GetValue(saved));
+                }
+                else if (holds) CheckPixels(first, Math.Pow(2, 0.75));
+                if (mode == "overflow") typeof(AvaloniaMapPresentationAdapter).GetField("_previewOrdinal",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(adapter, long.MaxValue);
+                if (mode is "missing" or "fault" or "race")
+                {
+                    var previousLookup = PanPreviewDrawOperation.FeatureLookupForTesting;
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    var injected = false;
+                    feature.BeforeCanvas = () =>
+                    {
+                        if (mode == "fault")
+                        {
+                            injected = true;
+                            throw new InvalidOperationException("preview draw failure");
+                        }
+                        if (mode != "race" || injected) return;
+                        injected = true;
+                        Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, 1.5)));
+                    };
+                    try
+                    {
+                        PanPreviewDrawOperation.FeatureLookupForTesting = _ => mode == "missing" ? null : feature;
+                        using var pixels = Draw(first); // Avalonia's raster target contains custom-op exceptions.
+                        if (mode is "fault" or "race") Assert.True(injected);
+                    }
+                    finally { PanPreviewDrawOperation.FeatureLookupForTesting = previousLookup; }
+                }
+                if (mode != "race") Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, 1.5)));
+                var second = model.Snapshot;
+                var result = deferred.Results.Last();
+                using (var stale = Draw(first)) Assert.All(stale.Pixels, p => Assert.Equal(0, p.Alpha));
+                var pending = Submit();
+                CheckPixels(pending, holds ? Math.Pow(2, 0.75) : 1);
+                if (resultFirst) adapter.DeliverInputOriginResultForTesting(result);
+                else await adapter.ApplyAsync(second, CancellationToken.None);
+                CheckPixels(Submit(), holds ? Math.Pow(2, 0.75) : 1);
+                if (resultFirst) await adapter.ApplyAsync(second, CancellationToken.None);
+                else adapter.DeliverInputOriginResultForTesting(result);
+                CheckPixels(Submit(), 2);
+                if (holds) using (var staleHeld = Draw(pending)) Assert.All(staleHeld.Pixels, p => Assert.Equal(0, p.Alpha));
+                if (mode != "overflow")
+                {
+                    var late = Submit(); // No successful draw of this op yet.
+                    Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, 1.75)));
+                    var held = Submit();
+                    CheckPixels(held, 2);
+                    if (mode == "wrapper")
+                    {
+                        var original = preview;
+                        var used = control.SeparatedPixelsForTesting;
+                        var replacement = original.RetainPixels(new PanPreviewDisplayEligibility());
+                        typeof(MapControl).GetMethod("SetPanPreviewImage", BindingFlags.Instance | BindingFlags.NonPublic)!
+                            .Invoke(control, [replacement]);
+                        original.Dispose();
+                        preview = replacement;
+                        Assert.Equal(used, control.SeparatedPixelsForTesting);
+                        using (var stale = Draw(held)) Assert.All(stale.Pixels, p => Assert.Equal(0, p.Alpha));
+                        using (var stale = Draw(late)) Assert.All(stale.Pixels, p => Assert.Equal(0, p.Alpha));
+                        Assert.Null(typeof(AvaloniaMapPresentationAdapter).GetField("_previewDrawnMapping",
+                            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(adapter));
+                        adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
+                        await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                        CheckPixels(Submit(), Math.Pow(2, 1.25));
+                        Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, 2)));
+                        CheckPixels(Submit(), Math.Pow(2, 1.25));
+                    }
+                    else
+                    {
+                        if (mode == "move") typeof(MapControl).GetMethod("MovePanPreviewVisualCenter",
+                            BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [new Point(160, 160), new Point(170, 160)]);
+                        else if (mode == "press") window.MouseDown(new Point(160, 160), MouseButton.Left);
+                        else adapter.SetAttached(false);
+                        using var stale = Draw(held);
+                        Assert.All(stale.Pixels, p => Assert.Equal(0, p.Alpha));
+                        using var latePixels = Draw(late);
+                        Assert.All(latePixels.Pixels, p => Assert.Equal(0, p.Alpha));
+                    }
+                }
+            }
+            finally
+            {
+                control.PanPreviewCustomSinkForTesting = null;
+                foreach (var operation in operations) operation.Dispose();
+                setup.Sources[0].ReleaseHeldTile();
+                window.Close();
+                await control.DisposeAsync();
+                Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", oldTrace);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false, "draw")]
+    [InlineData(true, "draw")]
+    [InlineData(false, "undrawn")]
     [InlineData(false, "fault")]
     [InlineData(false, "missing")]
     [InlineData(false, "race")]

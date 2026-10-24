@@ -223,6 +223,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private MapSnapshot? _panReleaseSnapshot;
     private MapCamera? _panReleaseCamera;
     private PanPreviewImage? _panPreviewImage;
+    private void SetPanPreviewImage(PanPreviewImage? value)
+    {
+        if (!ReferenceEquals(_panPreviewImage, value)) _presentationAdapter?.ClearPreviewDrawnMapping();
+        _panPreviewImage = value;
+    }
     private PanPreviewImage? _panPreviewRetainedBase;
     private PanPreviewDisplayEligibility? _panPreviewDisplayEligibility;
     private AdapterFrameIdentity? _panPreviewCandidateIdentity;
@@ -1864,7 +1869,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             var retained = preview.RetainPixels(eligibility);
             Interlocked.Exchange(ref _panPreviewDisplayEligibility, eligibility)?.Invalidate();
             preview.InvalidateDisplayEligibility();
-            _panPreviewImage = retained;
+            SetPanPreviewImage(retained);
             _panPreviewCandidateIdentity = null;
             _panPreviewHeldForBuffer = true;
             _panReleaseSnapshot = snapshot;
@@ -1914,7 +1919,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
                 ref _panPreviewDisplayEligibility, eligibility);
             previousEligibility?.Invalidate();
             preview.InvalidateDisplayEligibility();
-            _panPreviewImage = retained;
+            SetPanPreviewImage(retained);
             retained = null;
             _panPreviewCandidateIdentity = null;
             _panPreviewHeldForBuffer = true;

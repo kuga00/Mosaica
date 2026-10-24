@@ -399,6 +399,8 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
     private readonly PanPreviewImage _preview;
     private readonly Point _offset;
     private readonly ReadyPreviewDisplay? _display;
+    private readonly PreviewRenderMapping? _mapping;
+    private Action? _drawSucceeded;
     private readonly FrameTraceContext? _traceContext;
     private readonly Action<FrameTraceRecord>? _trace;
     private int _disposed;
@@ -415,7 +417,8 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
         Size visibleSize,
         FrameTraceContext? traceContext = null,
         Action<FrameTraceRecord>? trace = null,
-        ReadyPreviewDisplay? display = null)
+        ReadyPreviewDisplay? display = null,
+        PreviewRenderMapping? mapping = null)
     {
         _preview = preview ?? throw new ArgumentNullException(nameof(preview));
         if (!preview.TryAcquire()) throw new ObjectDisposedException(nameof(preview));
@@ -423,6 +426,8 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
         _traceContext = traceContext;
         _trace = trace;
         _display = display;
+        _mapping = mapping;
+        _drawSucceeded = mapping?.DrawSucceeded;
         Bounds = new Rect(0, 0, visibleSize.Width, visibleSize.Height);
     }
 
@@ -456,38 +461,7 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
                     Trace(FrameTraceStage.Skip, FrameTraceReason.Stale);
                     return;
                 }
-                var featureLookup = FeatureLookupForTesting;
-                var feature = featureLookup is null
-                    ? context.TryGetFeature<ISkiaSharpApiLeaseFeature>()
-                    : featureLookup(context);
-                if (feature is null)
-                {
-                    Trace(FrameTraceStage.Skip, FrameTraceReason.MissingSkia);
-                    return;
-                }
-                using var lease = feature.Lease();
-                var canvas = lease.SkCanvas;
-                var save = canvas.Save();
-                var drawn = false;
-                try
-                {
-                    canvas.ClipRect(SKRect.Create(0, 0, (float)Bounds.Width, (float)Bounds.Height));
-                    drawn = TryDraw(() =>
-                    {
-                        Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
-                        var imageRect = _display?.Destination ?? ImageRect(_preview, _offset, Bounds.Size);
-                        canvas.DrawImage(
-                            _preview.Image,
-                            SKRect.Create(
-                                (float)imageRect.X, (float)imageRect.Y,
-                                (float)imageRect.Width, (float)imageRect.Height));
-                    });
-                    if (!drawn) Trace(FrameTraceStage.Skip, FrameTraceReason.Stale);
-                }
-                finally
-                {
-                    canvas.RestoreToCount(save);
-                }
+                RenderPixelsLocked(context, tracing: true);
             }
             catch (Exception exception)
             {
@@ -512,27 +486,46 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
     private void RenderUntracedLocked(ImmediateDrawingContext context)
     {
         if (_disposed != 0 || !_preview.IsDisplayEligible) return;
-        var feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
-        if (feature is null) return;
-        using var lease = feature.Lease();
+        RenderPixelsLocked(context, tracing: false);
+    }
+
+    private void RenderPixelsLocked(ImmediateDrawingContext context, bool tracing)
+    {
+        var feature = FeatureLookupForTesting is { } lookup ? lookup(context)
+            : context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+        if (feature is null)
+        {
+            if (tracing) Trace(FrameTraceStage.Skip, FrameTraceReason.MissingSkia);
+            return;
+        }
+        bool drawn;
+        using (var lease = feature.Lease())
+        {
         var canvas = lease.SkCanvas;
         var save = canvas.Save();
         try
         {
             canvas.ClipRect(SKRect.Create(0, 0, (float)Bounds.Width, (float)Bounds.Height));
-            var imageRect = _display?.Destination ?? ImageRect(_preview, _offset, Bounds.Size);
-            TryDraw(() => canvas.DrawImage(
+            var imageRect = _mapping?.Destination ?? _display?.Destination ?? ImageRect(_preview, _offset, Bounds.Size);
+            drawn = TryDraw(() =>
+            {
+                if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
+                canvas.DrawImage(
                     _preview.Image,
                     SKRect.Create(
                         (float)imageRect.X,
                         (float)imageRect.Y,
                         (float)imageRect.Width,
-                        (float)imageRect.Height)));
+                        (float)imageRect.Height));
+            });
         }
         finally
         {
             canvas.RestoreToCount(save);
         }
+        }
+        if (drawn) Interlocked.Exchange(ref _drawSucceeded, null)?.Invoke();
+        else if (tracing) Trace(FrameTraceStage.Skip, FrameTraceReason.Stale);
     }
 
     internal static Rect ImageRect(PanPreviewImage preview, Point offset, Size visibleSize) =>
@@ -542,7 +535,9 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
             preview.RasterBounds.Width,
             preview.RasterBounds.Height);
 
-    private bool TryDraw(Action draw) => _display is { } display
+    private bool TryDraw(Action draw) => _mapping is { } mapping
+        ? mapping.Eligibility.TryDraw(() => mapping.SourceEligibility.TryDraw(() => _preview.TryDrawIfEligible(draw)))
+        : _display is { } display
         ? display.Eligibility.TryDraw(() => _preview.TryDrawIfEligible(draw))
         : _preview.TryDrawIfEligible(draw);
 

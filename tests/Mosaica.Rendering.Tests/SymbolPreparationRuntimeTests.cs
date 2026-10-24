@@ -11,6 +11,109 @@ namespace Mosaica.Rendering.Tests;
 public sealed class SymbolPreparationRuntimeTests
 {
     [Fact]
+    public async Task VisibleGlyphCapture_RepeatedSuccessfulOwnerIsReadOncePerInvocation()
+    {
+        var captures = 0;
+        var ensures = 0;
+        var diagnostics = new AssetDemandDiagnostics();
+        await using var runtime = new SymbolPreparationRuntime(
+            Style("A", ""), new FakeResolver(), GlyphBitmapLayout.Create(0, 0), static () => { },
+            testHooks: new SymbolPreparationRuntimeTestHooks
+            {
+                BeforeVisibleGlyphStateCapture = () => captures++,
+                EnsureRangeRequested = (_, _) => { ensures++; return GlyphEnsureResult.Accepted; },
+                DemandDiagnostics = diagnostics,
+            });
+        using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0),
+            Tile(Feature("name", "A")), new TileContentRevision(1));
+        captures = ensures = 0;
+        var request = prepared.GetRequest(0);
+        var equalRequest = new PreparedGlyphRequest(request.FontStack, request.Range, request.RepresentativeCodePoint);
+        var demands = Enumerable.Range(0, 40).Select(i =>
+            new VisibleGlyphDemand(prepared, i % 2 == 0 ? request : equalRequest, 0)).ToArray();
+        Assert.Equal(0, runtime.EnsureVisibleGlyphDemands(demands));
+        Assert.Equal(1, captures);
+        Assert.Equal(1, ensures);
+        var after = diagnostics.GetSnapshot();
+        Assert.Equal(40, after.GlyphInputDemandCount);
+        Assert.Equal(1, after.GlyphDistinctIdentityCount);
+        runtime.EnsureVisibleGlyphDemands(demands);
+        Assert.Equal(2, captures);
+        Assert.Equal(2, ensures);
+    }
+
+    [Fact]
+    public async Task VisibleGlyphCapture_FailedCapturesDoNotSuppressValidOrDistinctOwnersAndValidation()
+    {
+        var captures = 0;
+        var ensures = 0;
+        await using var runtime = new SymbolPreparationRuntime(
+            Style("A", ""), new FakeResolver(), GlyphBitmapLayout.Create(0, 0), static () => { },
+            testHooks: new SymbolPreparationRuntimeTestHooks
+            {
+                BeforeVisibleGlyphStateCapture = () => captures++,
+                EnsureRangeRequested = (_, _) => { ensures++; return GlyphEnsureResult.Accepted; },
+            });
+        using var first = runtime.PrepareTile("src", new TileId(0, 0, 0), Tile(Feature("name", "A")), new TileContentRevision(1));
+        using var second = runtime.PrepareTile("src", new TileId(0, 0, 0), Tile(Feature("name", "A")), new TileContentRevision(2));
+        var request = first.GetRequest(0);
+        var mismatch = new PreparedGlyphRequest(request.FontStack, "256-511", 256);
+        captures = ensures = 0;
+        runtime.EnsureVisibleGlyphDemands([
+            new(first, request, -1), new(first, mismatch, 0), new(first, request, 0),
+            new(first, request, 0), new(second, second.GetRequest(0), 0), new(second, request, 0)]);
+        Assert.Equal(4, captures); // Two failed captures, two successful owners.
+        Assert.Equal(1, ensures);
+        Assert.Throws<ArgumentNullException>(() => runtime.EnsureVisibleGlyphDemands(
+            [new(first, request, 0), new(first, null!, 0)]));
+        Assert.Throws<ArgumentNullException>(() => runtime.EnsureVisibleGlyphDemands(
+            [new(first, request, 0), new(null!, request, 0)]));
+        await using var foreignRuntime = new SymbolPreparationRuntime(
+            Style("A", ""), new FakeResolver(), GlyphBitmapLayout.Create(0, 0), static () => { });
+        using var foreign = foreignRuntime.PrepareTile("src", new TileId(0, 0, 0),
+            Tile(Feature("name", "A")), new TileContentRevision(1));
+        Assert.Throws<ArgumentException>(() => runtime.EnsureVisibleGlyphDemands(
+            [new(first, request, 0), new(foreign, request, 0)]));
+    }
+
+    [Fact]
+    public async Task VisibleGlyphCapture_DisposalBetweenDuplicatesKeepsFirstOwnerWithoutRecapture()
+    {
+        var captures = 0;
+        var ensures = 0;
+        await using var runtime = new SymbolPreparationRuntime(
+            Style("A", ""), new FakeResolver(), GlyphBitmapLayout.Create(0, 0), static () => { },
+            testHooks: new SymbolPreparationRuntimeTestHooks
+            {
+                BeforeVisibleGlyphStateCapture = () => captures++,
+                EnsureRangeRequested = (_, _) => { ensures++; return GlyphEnsureResult.Accepted; },
+            });
+        using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0),
+            Tile(Feature("name", "A")), new TileContentRevision(1));
+        var request = prepared.GetRequest(0);
+        captures = ensures = 0;
+        var demands = new DisposeBetweenDemands(prepared, request);
+        Assert.Equal(0, runtime.EnsureVisibleGlyphDemands(demands));
+        Assert.True(prepared.IsDisposed);
+        Assert.Equal(1, captures);
+        Assert.Equal(1, ensures); // The first owner was retained before, too.
+    }
+
+    private sealed class DisposeBetweenDemands(PreparedSymbolTileData prepared, PreparedGlyphRequest request)
+        : IReadOnlyList<VisibleGlyphDemand>
+    {
+        public int Count => 2;
+        public VisibleGlyphDemand this[int index] => new(prepared, request, 0);
+        public IEnumerator<VisibleGlyphDemand> GetEnumerator()
+        {
+            yield return this[0];
+            prepared.Dispose();
+            yield return this[1];
+        }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    [Fact]
     public async Task A1_PointAndLinePreparationCountersAreSemanticAndDiagnosticsOffMatches()
     {
         var context = Style("{name}", "marker", includeFilter: true);

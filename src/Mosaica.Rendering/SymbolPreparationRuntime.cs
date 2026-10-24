@@ -13,6 +13,7 @@ internal sealed class SymbolPreparationRuntimeTestHooks
     internal LineRepeatPhaseRegistryOptions? LineRepeatPhaseRegistryOptions { get; init; }
     internal Action? BeforeCommitPermit { get; init; }
     internal Action<int>? BeforeEnsureCommit { get; init; }
+    internal Action? BeforeVisibleGlyphStateCapture { get; init; }
     internal Action? BeforeRegistration { get; init; }
     internal Action<PreparedSymbolTileData>? AfterRegistration { get; init; }
     internal Action<PreparedSymbolTileData>? AfterPreparedDisposed { get; init; }
@@ -1081,6 +1082,14 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 }
 
                 var capturedIndex = demand.RequestIndex;
+                if (groups.TryGetValue(demand.Request, out var group)
+                    && group.ContainsOwner(demand.Prepared, capturedIndex))
+                {
+                    // Add already keeps the first successful state for this
+                    // owner. Do not recapture state which it would discard.
+                    continue;
+                }
+                _testHooks?.BeforeVisibleGlyphStateCapture?.Invoke();
                 if (!demand.Prepared.TryCaptureRequestStateAtIndex(
                         demand.Request,
                         capturedIndex,
@@ -1089,7 +1098,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     continue;
                 }
 
-                if (!groups.TryGetValue(demand.Request, out var group))
+                if (group is null)
                 {
                     group = new VisibleDemandGroup(demand.Request);
                     groups.Add(demand.Request, group);
@@ -1328,6 +1337,9 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         internal bool HasRetryOwner => _owners.Any(static owner => owner.RetryState != PreparedRequestRetryState.None);
         internal bool HasRetryInFlightOwner => _owners.Any(static owner =>
             owner.RetryState == PreparedRequestRetryState.RetryInFlight);
+
+        internal bool ContainsOwner(PreparedSymbolTileData prepared, int requestIndex) =>
+            _ownerKeys.Contains(new PreparedGlyphRequestOwnerKey(prepared, requestIndex));
 
         internal void Add(
             PreparedSymbolTileData prepared,

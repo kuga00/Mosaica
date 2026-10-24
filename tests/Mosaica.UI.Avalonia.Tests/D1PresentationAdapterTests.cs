@@ -26,6 +26,108 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class D1PresentationAdapterTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadyZoom_WheelAcrossScaleBoundaryKeepsActualSubmittedTransform(bool zoomIn)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            var setup = CreatePixelContent("wheel-scale-boundary", "#ff0000", "credit", PixelLineTileAtY(0));
+            var adapter = control.CreatePresentationAdapterForTesting();
+            await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 4), new MapViewport(320, 320, 1));
+            var operations = new List<FrameDrawOperation>();
+            var generations = 0;
+            control.BeforeSeparatedGenerationForTesting = lifetime =>
+            {
+                lifetime.BeforeSeparatedSnapshotsForTesting = (geometry, labels) =>
+                {
+                    Interlocked.Increment(ref generations);
+                    DrawTwoPlanePattern(geometry, labels, lifetime.Frame.Viewport.Metrics);
+                };
+            };
+            try
+            {
+                model.SetContent(setup.Content); await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true && !control.SeparatedFramePendingForTesting;
+                });
+                model.SetCamera(new MapCamera(new LngLat(0, 0), 4.25));
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                        && control.AdapterAcceptedSnapshotForTesting?.Camera.Zoom == 4.25
+                        && !control.SeparatedFramePendingForTesting;
+                });
+                var original = control.AdapterFrameLifetimeForTesting!;
+                var originalIdentity = control.AdapterFrameIdentityForTesting;
+                var sourceZoom = original.Frame.Viewport.Camera.Zoom;
+                var sourceWidth = original.Frame.Viewport.Metrics.LogicalSize.Width;
+                var generatedBeforeInput = Volatile.Read(ref generations);
+                var pixelsBeforeInput = control.SeparatedPixelsForTesting;
+                setup.Sources[0].HoldAllTiles();
+                control.CustomSinkForTesting = operation => operations.Add(operation);
+                FrameDrawOperation? previousSubmitted = null;
+                foreach (var wheel in zoomIn ? new[] { 4, 1, 1, -1, -1 } : new[] { -3, -1, -1, -1, 1, 1 })
+                {
+                    var count = operations.Count;
+                    var revision = model.Snapshot.Revision;
+                    window.MouseWheel(new Point(160, 160), new Vector(0, wheel));
+                    await Eventually(() =>
+                    {
+                        using var capture = window.CaptureRenderedFrame();
+                        return model.Snapshot.Revision > revision && operations.Count > count
+                            && adapter.SnapshotForTesting?.Camera == model.Snapshot.Camera;
+                    });
+                    var operation = operations.Last();
+                    Assert.Same(original, control.AdapterFrameLifetimeForTesting);
+                    Assert.Equal(originalIdentity, control.AdapterFrameIdentityForTesting);
+                    var expectedScale = Math.Pow(2, model.Snapshot.Camera.Zoom - sourceZoom);
+                    Assert.True(operation.ImageTransformForTesting is not null,
+                        $"requested={model.Snapshot.Camera.Zoom}, source={sourceZoom}, scale={expectedScale}, " +
+                        $"pair={original.IsSeparated}: actual submitted operation fell back to untransformed drawing");
+                    Assert.Equal(sourceWidth * expectedScale, operation.ImageTransformForTesting!.Value.Destination.Width, 7);
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    operation.RenderForTesting(feature);
+                    using var bitmap = feature.Snapshot();
+                    Assert.Equal(SKColors.Red, bitmap.GetPixel((int)(160 - 7 * expectedScale),
+                        (int)(160 - 5 * expectedScale)));
+                    if (expectedScale >= 0.5 && expectedScale <= 2)
+                        AssertTwoPlanePattern(bitmap, 160, 160, 1, expectedScale);
+                    else
+                    {
+                        Assert.Equal(InjectedSkiaFeature.Sentinel,
+                            bitmap.GetPixel((int)(160 + 9 * expectedScale), 160));
+                        Assert.All(bitmap.Pixels, p => Assert.True(p == SKColors.Red || p == SKColors.Lime
+                            || p == InjectedSkiaFeature.Sentinel));
+                    }
+                    Assert.Equal(generatedBeforeInput, Volatile.Read(ref generations));
+                    Assert.Equal(pixelsBeforeInput, control.SeparatedPixelsForTesting);
+                    if (previousSubmitted is not null)
+                    {
+                        using var stale = new InjectedSkiaFeature(320, 320, 1);
+                        previousSubmitted.RenderForTesting(stale);
+                        using var staleBitmap = stale.Snapshot();
+                        Assert.All(staleBitmap.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                    }
+                    previousSubmitted = operation;
+                }
+            }
+            finally
+            {
+                control.CustomSinkForTesting = null;
+                foreach (var operation in operations) operation.Dispose();
+                setup.Sources[0].ReleaseHeldTile(); window.Close(); await control.DisposeAsync();
+            }
+        });
+    }
+
     [Fact]
     public async Task SeparatedImages_AdoptedReplacementResetsLargeZoomLabelPolicy()
     {
@@ -2013,6 +2115,15 @@ public sealed class D1PresentationAdapterTests
             new ViewportSnapshot(new CameraState(target.Camera.CenterWorld, 2, 15, Insets.Zero), metrics), out _));
         Assert.False(RetainedImageTransform.TryCreate(source, target.WithMetrics(
             new ViewportMetrics(new SizeD(120, 90), 1.75)), out _));
+        foreach (var zoom in new[] { 0.99, 3.01 })
+            Assert.True(RetainedImageTransform.TryCreate(source,
+                new ViewportSnapshot(new CameraState(target.Camera.CenterWorld, zoom, 0, Insets.Zero), metrics),
+                out _, allowExtendedZoom: true));
+        Assert.False(RetainedImageTransform.TryCreate(source,
+            new ViewportSnapshot(new CameraState(target.Camera.CenterWorld, 2, 15, Insets.Zero), metrics),
+            out _, allowExtendedZoom: true));
+        Assert.False(RetainedImageTransform.TryCreate(source, target.WithMetrics(
+            new ViewportMetrics(new SizeD(120, 90), 1.75)), out _, allowExtendedZoom: true));
     }
 
     [Fact]

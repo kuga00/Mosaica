@@ -23,11 +23,11 @@ internal readonly record struct RetainedImageTransform(Rect Destination)
 {
     internal static bool TryCreate(
         ViewportSnapshot source, ViewportSnapshot target, out RetainedImageTransform transform,
-        bool allowLargerZoomIn = false)
+        bool allowExtendedZoom = false)
     {
         transform = default;
         var scale = Math.Pow(2, target.Camera.Zoom - source.Camera.Zoom);
-        if (!double.IsFinite(scale) || scale < 0.5 || !allowLargerZoomIn && scale > 2
+        if (!double.IsFinite(scale) || scale <= 0 || !allowExtendedZoom && (scale < 0.5 || scale > 2)
             || source.Camera.BearingDegrees != target.Camera.BearingDegrees
             || source.Metrics.DeviceScale != target.Metrics.DeviceScale)
             return false;

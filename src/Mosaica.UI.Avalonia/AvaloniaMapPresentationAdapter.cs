@@ -181,12 +181,12 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 return null;
             var viewport = CreateViewport(target.Camera, target.Viewport);
             if (!RetainedImageTransform.TryCreate(reference.Frame.Viewport, viewport, out var transform,
-                    allowLargerZoomIn: reference.IsSeparated)
+                    allowExtendedZoom: reference.IsSeparated)
                 || !transform.Intersects(visible)) return null;
             _imageEligibility ??= new PanPreviewDisplayEligibility();
             return new FrameDrawOperation(reference, new SizeD(visible.Width, visible.Height), trace, sink,
                 image, transform, _imageEligibility, labels,
-                showReadyLabels: viewport.Camera.Zoom - reference.Frame.Viewport.Camera.Zoom <= 1);
+                showReadyLabels: Math.Abs(viewport.Camera.Zoom - reference.Frame.Viewport.Camera.Zoom) <= 1);
         }
     }
 

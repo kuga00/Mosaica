@@ -7471,6 +7471,7 @@ public sealed class D1PresentationAdapterTests
                 await Eventually(() => model.Snapshot.Revision > beforeCandidateRequest
                     && setup.Sources[0].GatedFetches > 0);
                 var requestedCamera = model.Snapshot.Camera;
+                var expectedRequestIdentity = adapter.CreateFrameIdentityForTesting(false, 0, 0, 0);
 
                 SKBitmap? candidatePixels = null;
                 try
@@ -7493,13 +7494,26 @@ public sealed class D1PresentationAdapterTests
                     Assert.False(ContainsColor(candidatePixels!, IsBlue));
                     var diagnostics = $"capture count={candidateCaptureCalls}; captures={string.Join("; ", captures)}; "
                         + $"outcomes={string.Join("; ", outcomes)}";
-                    if (!invalidateDuringCapture) Assert.True(candidateCaptureCalls == 1, diagnostics);
-                    else
+                    Assert.NotEmpty(captures);
+                    Assert.Equal(candidateCaptureCalls, captures.Count);
+                    Assert.All(captures, identity =>
                     {
-                        Assert.True(captures[1].InvalidationSequence > captures[0].InvalidationSequence, diagnostics);
-                        Assert.Equal(captures[0].SnapshotRevision, captures[1].SnapshotRevision);
-                        Assert.Equal(captures[0].SessionGeneration, captures[1].SessionGeneration);
-                        Assert.Equal(captures[0].SubmissionRevision, captures[1].SubmissionRevision);
+                        Assert.Equal(expectedRequestIdentity.SnapshotRevision, identity.SnapshotRevision);
+                        Assert.Equal(expectedRequestIdentity.SessionGeneration, identity.SessionGeneration);
+                        Assert.Equal(expectedRequestIdentity.SubmissionRevision, identity.SubmissionRevision);
+                        Assert.Equal(expectedRequestIdentity.BindingIds.ToArray(), identity.BindingIds.ToArray());
+                        Assert.Equal(captures[0].SnapshotRevision, identity.SnapshotRevision);
+                        Assert.Equal(captures[0].SessionGeneration, identity.SessionGeneration);
+                        Assert.Equal(captures[0].SubmissionRevision, identity.SubmissionRevision);
+                        Assert.Equal(captures[0].BindingIds.ToArray(), identity.BindingIds.ToArray());
+                        Assert.False(identity.IsComplete);
+                        Assert.True(identity.ItemCount > 0, diagnostics);
+                    });
+                    for (var i = 1; i < captures.Count; i++)
+                        Assert.True(captures[i].InvalidationSequence > captures[i - 1].InvalidationSequence,
+                            $"Capture sequences must strictly increase. {diagnostics}");
+                    if (invalidateDuringCapture)
+                    {
                         Assert.True(captures[1].InvalidationSequence > injectedAfterSequence, diagnostics);
                     }
                     Assert.Equal(captures.Count, outcomes.Count);

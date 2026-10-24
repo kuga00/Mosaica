@@ -330,6 +330,9 @@ internal sealed class AcceptedFrameReference : IDisposable
 
     internal bool IsSeparated => (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).IsSeparated;
 
+    internal RetainedImageBudget.Reservation? ReservePanCapture(long pixels) =>
+        (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).ReservePanCapture(pixels);
+
     internal void DrawBuffered(SKCanvas canvas, SKRect source, SKRect destination) =>
         (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).DrawBuffered(canvas, source, destination);
 

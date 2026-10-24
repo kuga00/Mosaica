@@ -67,7 +67,8 @@ internal sealed class PanPreviewImage : IDisposable
         FrameTraceContext? traceContext,
         PanPreviewDisplayEligibility? displayEligibility = null,
         PanPreviewImage? pixelOwner = null,
-        RetainedImageBudget.Reservation? imageReservation = null)
+        RetainedImageBudget.Reservation? imageReservation = null,
+        Rect? rasterBounds = null)
     {
         _image = image;
         Viewport = viewport;
@@ -75,12 +76,14 @@ internal sealed class PanPreviewImage : IDisposable
         _displayEligibility = displayEligibility;
         _pixelOwner = pixelOwner;
         _imageReservation = imageReservation;
+        RasterBounds = rasterBounds ?? new Rect(0, 0, viewport.Metrics.LogicalSize.Width, viewport.Metrics.LogicalSize.Height);
     }
 
     internal static PanPreviewImage CreateForTesting(SKImage image, ViewportSnapshot viewport) =>
         new(image, viewport, traceContext: null);
 
     internal ViewportSnapshot Viewport { get; }
+    internal Rect RasterBounds { get; }
     internal FrameTraceContext? TraceContext { get; }
     internal bool HasImage { get { lock (_gate) return _image is not null; } }
     internal bool IsDisplayEligible => _displayEligibility?.IsEligible ?? true;
@@ -105,7 +108,7 @@ internal sealed class PanPreviewImage : IDisposable
         lock (_gate)
         {
             var image = _image ?? throw new ObjectDisposedException(nameof(PanPreviewImage));
-            var retained = new PanPreviewImage(image, Viewport, TraceContext, eligibility, this);
+            var retained = new PanPreviewImage(image, Viewport, TraceContext, eligibility, this, rasterBounds: RasterBounds);
             checked { _references++; }
             return retained;
         }
@@ -177,6 +180,53 @@ internal sealed class PanPreviewImage : IDisposable
         }
     }
 
+    internal static PanPreviewImage CaptureDisplayed(ReadyImageDisplay display, FrameTraceContext? traceContext)
+    {
+        var source = display.Source.Frame.Viewport;
+        var output = new ViewportSnapshot(display.Target.Camera, source.Metrics);
+        if (!RetainedImageTransform.TryCreate(source, output, out var transform, allowExtendedZoom: true))
+            throw new InvalidOperationException("The displayed image cannot be captured at its target camera.");
+        var size = output.Metrics.LogicalSize;
+        if (!RetainedImageBudget.TryCountPixels(size.Width, size.Height, output.Metrics.DeviceScale, out var pixels)
+            || pixels > 64_000_000)
+            throw new InvalidOperationException("Displayed pan preview backing is too large.");
+        var reservation = display.Source.ReservePanCapture(pixels);
+        var dpi = output.Metrics.DeviceScale;
+        var marginX = (size.Width - display.Target.Metrics.LogicalSize.Width) / 2;
+        var marginY = (size.Height - display.Target.Metrics.LogicalSize.Height) / 2;
+        var rasterBounds = new Rect(marginX - Math.Floor(marginX * dpi) / dpi,
+            marginY - Math.Floor(marginY * dpi) / dpi,
+            Math.Ceiling(size.Width * dpi) / dpi, Math.Ceiling(size.Height * dpi) / dpi);
+        SKImage? image = null;
+        try
+        {
+            using (var raster = SKSurface.Create(new SKImageInfo(
+                (int)Math.Ceiling(output.Metrics.PhysicalSize.Width), (int)Math.Ceiling(output.Metrics.PhysicalSize.Height),
+                SKColorType.Rgba8888, SKAlphaType.Premul))
+                ?? throw new InvalidOperationException("Displayed pan preview allocation failed."))
+            {
+                raster.Canvas.Clear(SKColors.Transparent);
+                raster.Canvas.Scale((float)output.Metrics.DeviceScale);
+                raster.Canvas.Translate((float)-rasterBounds.X, (float)-rasterBounds.Y);
+                if (!display.Eligibility.TryDraw(() =>
+                {
+                    var rect = transform.Destination;
+                    var destination = SKRect.Create((float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height);
+                    raster.Canvas.DrawImage(display.Geometry, destination);
+                    if (display.Labels is not null) raster.Canvas.DrawImage(display.Labels, destination);
+                })) throw new InvalidOperationException("The displayed image was revoked during capture.");
+                raster.Canvas.Flush();
+                image = raster.Snapshot();
+            }
+            if (!display.Eligibility.IsEligible) throw new InvalidOperationException("The displayed image was revoked after capture.");
+            reservation?.ReduceTo(pixels);
+            var result = new PanPreviewImage(image, output, traceContext, imageReservation: reservation, rasterBounds: rasterBounds);
+            image = null; reservation = null;
+            return result;
+        }
+        finally { try { image?.Dispose(); } finally { reservation?.Dispose(); } }
+    }
+
     internal static PanPreviewImage CaptureProgress(
         AcceptedFrameLifetime lifetime,
         PanPreviewImage previous,
@@ -203,13 +253,16 @@ internal sealed class PanPreviewImage : IDisposable
             SKColorType.Rgba8888,
             SKAlphaType.Premul)) ?? throw new InvalidOperationException("Pan progress surface could not be created.");
         raster.Canvas.Scale((float)outputViewport.Metrics.DeviceScale);
+        var layout = previous.RasterBounds;
+        raster.Canvas.Translate((float)-layout.X, (float)-layout.Y);
         var width = (float)outputViewport.Metrics.LogicalSize.Width;
         var height = (float)outputViewport.Metrics.LogicalSize.Height;
         CompositeProgress(raster.Canvas, previous.Image, reference.GetBufferedImage(),
-            SKRect.Create((float)previousOffset.X, (float)previousOffset.Y, width, height),
+            SKRect.Create((float)(previousOffset.X + layout.X), (float)(previousOffset.Y + layout.Y),
+                (float)layout.Width, (float)layout.Height),
             SKRect.Create((float)candidateOffset.X, (float)candidateOffset.Y, width, height));
         raster.Canvas.Flush();
-        return new PanPreviewImage(raster.Snapshot(), outputViewport, traceContext);
+        return new PanPreviewImage(raster.Snapshot(), outputViewport, traceContext, rasterBounds: layout);
     }
 
     internal static bool CanCompositeProgress(ViewportSnapshot previous, ViewportSnapshot candidate) =>
@@ -359,13 +412,12 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
                     drawn = _preview.TryDrawIfEligible(() =>
                     {
                         Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
+                        var imageRect = ImageRect(_preview, _offset, Bounds.Size);
                         canvas.DrawImage(
                             _preview.Image,
                             SKRect.Create(
-                                (float)(_offset.X - (_preview.Viewport.Metrics.LogicalSize.Width - Bounds.Width) / 2),
-                                (float)(_offset.Y - (_preview.Viewport.Metrics.LogicalSize.Height - Bounds.Height) / 2),
-                                (float)_preview.Viewport.Metrics.LogicalSize.Width,
-                                (float)_preview.Viewport.Metrics.LogicalSize.Height));
+                                (float)imageRect.X, (float)imageRect.Y,
+                                (float)imageRect.Width, (float)imageRect.Height));
                     });
                     if (!drawn) Trace(FrameTraceStage.Skip, FrameTraceReason.Stale);
                 }
@@ -422,10 +474,10 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
 
     internal static Rect ImageRect(PanPreviewImage preview, Point offset, Size visibleSize) =>
         new(
-            offset.X - (preview.Viewport.Metrics.LogicalSize.Width - visibleSize.Width) / 2,
-            offset.Y - (preview.Viewport.Metrics.LogicalSize.Height - visibleSize.Height) / 2,
-            preview.Viewport.Metrics.LogicalSize.Width,
-            preview.Viewport.Metrics.LogicalSize.Height);
+            offset.X - (preview.Viewport.Metrics.LogicalSize.Width - visibleSize.Width) / 2 + preview.RasterBounds.X,
+            offset.Y - (preview.Viewport.Metrics.LogicalSize.Height - visibleSize.Height) / 2 + preview.RasterBounds.Y,
+            preview.RasterBounds.Width,
+            preview.RasterBounds.Height);
 
     private void Trace(
         FrameTraceStage stage,

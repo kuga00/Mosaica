@@ -6,6 +6,7 @@ using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
+using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia;
 
@@ -18,6 +19,11 @@ internal enum MapPresentationMode
     Unavailable,
     Disposed,
 }
+
+// Borrowed pixels: the caller must pin Source for the entire lookup/capture.
+internal sealed record ReadyImageDisplay(AcceptedFrameReference Source, SKImage Geometry, SKImage? Labels,
+    ViewportSnapshot Target, RetainedImageTransform Transform, MapSnapshot Snapshot,
+    PanPreviewDisplayEligibility Eligibility);
 
 internal readonly record struct AdapterFrameIdentity(
     ulong SnapshotRevision,
@@ -165,6 +171,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         AcceptedFrameReference reference, MapSnapshot? accepted, Size visible,
         FrameTraceContext? trace, Action<FrameTraceRecord>? sink)
     {
+        var display = TryGetReadyImageDisplay(reference, accepted, visible);
+        return display is null ? null : new FrameDrawOperation(reference, new SizeD(visible.Width, visible.Height),
+            trace, sink, display.Geometry, display.Transform, display.Eligibility, display.Labels);
+    }
+
+    internal ReadyImageDisplay? TryGetReadyImageDisplay(
+        AcceptedFrameReference reference, MapSnapshot? accepted, Size visible)
+    {
         lock (_gate)
         {
             if (_disposed || _unavailable || !_attached || _stopped
@@ -181,13 +195,24 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 return null;
             var viewport = CreateViewport(target.Camera, target.Viewport);
             if (!RetainedImageTransform.TryCreate(reference.Frame.Viewport, viewport, out var transform,
-                    allowExtendedZoom: reference.IsSeparated)
+                    allowExtendedZoom: true)
                 || !transform.Intersects(visible)) return null;
             _imageEligibility ??= new PanPreviewDisplayEligibility();
-            return new FrameDrawOperation(reference, new SizeD(visible.Width, visible.Height), trace, sink,
-                image, transform, _imageEligibility, labels,
-                showReadyLabels: Math.Abs(viewport.Camera.Zoom - reference.Frame.Viewport.Camera.Zoom) <= 1);
+            return new ReadyImageDisplay(reference, image!,
+                Math.Abs(viewport.Camera.Zoom - reference.Frame.Viewport.Camera.Zoom) <= 1 ? labels : null,
+                viewport, transform, target, _imageEligibility);
         }
+    }
+
+    internal bool IsReadyImageDisplayCurrent(ReadyImageDisplay display)
+    {
+        lock (_gate)
+            return !_disposed && !_unavailable && !_stopped && _attached
+                && ReferenceEquals(display.Snapshot, _snapshot)
+                && ReferenceEquals(display.Snapshot, _imageAppliedSnapshot)
+                && _imageInputState == ImageInputState.Changed
+                && _imageInputResult is { } result && result.InputSequence == _inputSequence
+                && ImageOriginMatches(display.Snapshot, result) && display.Eligibility.IsEligible;
     }
 
     protected override void OnHostingInputOriginResult(HostingInputOriginResult result)
@@ -2374,22 +2399,66 @@ public sealed partial class MapControl
         }
     }
 
+    // Borrowed completed image; tests must not dispose or retain ownership.
+    internal Action<PanPreviewImage>? AfterDisplayedPanCaptureForTesting { get; set; }
+
     private void TryCapturePanPreview()
     {
         if (_presentationMode != MapPresentationMode.AdapterLive
             || _adapterFrameOwner is not { } lifetime)
             return;
 
-        ClearPanPreview();
         FrameTraceContext? traceContext = null;
+        PanPreviewImage? captured = null;
         try
         {
             traceContext = _frameTraceCollector is not null && _adapterFrameIdentity is { } identity
                 ? CreateFrameTraceContext(identity, kind: FrameTraceKind.Preview)
                 : null;
-            _panPreviewImage = PanPreviewImage.Capture(
-                lifetime, _adapterAcceptedSnapshot, traceContext);
+            using var reference = lifetime.TryAcquirePresentationReference();
+            if (reference is null) return;
+            InvalidatePanBufferGeneration();
+            var display = _presentationAdapter?.TryGetReadyImageDisplay(reference, _adapterAcceptedSnapshot, Bounds.Size);
+            if (display is not null)
+            {
+                captured = PanPreviewImage.CaptureDisplayed(display, traceContext);
+                AfterDisplayedPanCaptureForTesting?.Invoke(captured);
+                if (!ReferenceEquals(lifetime, _adapterFrameOwner)
+                    || _disposed || _presentationMode != MapPresentationMode.AdapterLive
+                    || _presentationAdapter?.IsReadyImageDisplayCurrent(display) != true) return;
+            }
+            else
+            {
+                // Never turn a pending scaled presentation back into an
+                // unscaled capture merely because its ready gate is closed.
+                if (_adapterAcceptedSnapshot is not { } accepted || accepted.Camera.Center != Center
+                    || accepted.Camera.Zoom != Zoom) return;
+                captured = PanPreviewImage.Capture(lifetime, accepted, traceContext);
+                if (!ReferenceEquals(lifetime, _adapterFrameOwner) || _disposed
+                    || _presentationMode != MapPresentationMode.AdapterLive
+                    || !ReferenceEquals(accepted, _adapterAcceptedSnapshot)
+                    || accepted.Camera.Center != Center || accepted.Camera.Zoom != Zoom) return;
+            }
+            // Publish without an external callback between the final check and
+            // exchange. Retire the old pixels/tokens only after the new tuple.
+            var previous = _panPreviewImage;
+            var retainedBase = _panPreviewRetainedBase;
+            var previousEligibility = _panPreviewDisplayEligibility;
+            var previousWasTemporary = _panPreviewCandidateIdentity is not null || previousEligibility is not null;
+            _panPreviewRetainedBase = null;
+            _panPreviewDisplayEligibility = null;
+            _panPreviewCandidateIdentity = null;
+            _panPreviewHeldForBuffer = false;
+            _panReleaseSnapshot = null;
+            _panReleaseCamera = null;
+            _panPreviewCenter = null;
+            _panPreviewImage = captured;
+            captured = null;
             _panPreviewVisualCenter = WebMercator.Unproject(_panPreviewImage.Viewport.Camera.CenterWorld);
+            previousEligibility?.Invalidate();
+            if (previousWasTemporary) previous?.InvalidateDisplayEligibility();
+            previous?.Dispose();
+            retainedBase?.Dispose();
         }
         catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
         {
@@ -2400,6 +2469,7 @@ public sealed partial class MapControl
                     error: FrameTraceClassification.Classify(exception)));
             _presentationAdapter?.RecordRenderStageFault(exception);
         }
+        finally { captured?.Dispose(); }
     }
 
     private void ClearPanPreview(bool suppressAcceptedFrame = true)

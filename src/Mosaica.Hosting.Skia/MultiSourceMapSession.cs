@@ -34,6 +34,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private Exception? _firstBranchMonitorFault;
     internal Action<long>? BeforeBranchMonitorAdmissionForTesting { get; set; }
     private StyleRuntimeBinding? _runtimeBinding;
+    private StyleAssetSnapshotResolver? _assetSnapshot;
+    internal Action<StyleAssetSnapshotResolver>? StartAssetSnapshotCreatedForTesting { get; set; }
     private SymbolPreparationRuntime? _runtime;
     private SkiaSymbolTilePreparer? _preparer;
     private SkiaLabelFramePass? _labelPass;
@@ -376,16 +378,20 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         R0SubmissionCapture? submittedEvent = null;
         var candidateCommitted = false;
         Action? geometryCacheCleanup = null;
+        StyleAssetSnapshotResolver? candidateSnapshot = null;
+        var snapshotCommitted = false;
         lock (_gate)
         {
             try
             {
                 ThrowIfDisposedLocked();
                 var nextGeneration = checked(_generation + 1);
+                candidateSnapshot = new StyleAssetSnapshotResolver(runtimeBinding.AssetResolver);
                 candidate = _running
                     ? CreateSubmission(
                         style,
                         runtimeBinding,
+                        candidateSnapshot,
                         snapshot,
                         _viewport,
                         nextGeneration,
@@ -402,6 +408,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 _labelPass = null;
                 _style = style;
                 _runtimeBinding = runtimeBinding;
+                // Content replacement linearizes here. Failures while constructing
+                // the candidate above leave the existing snapshot untouched.
+                var retiredSnapshot = _assetSnapshot;
+                _assetSnapshot = candidateSnapshot;
+                snapshotCommitted = true;
+                retiredSnapshot?.Retire();
                 if (_geometrySourceBindingIdentity is null || !SameGeometryBindings(_bindings, snapshot))
                 {
                     _geometrySourceBindingIdentity = new GeometryRasterSourceBindingIdentity(
@@ -424,6 +436,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             }
             catch (Exception exception)
             {
+                if (!snapshotCommitted) candidateSnapshot?.Retire();
                 if (candidate is not null && !candidateCommitted)
                 {
                     rollback ??= RegisterRetirementLocked(candidate.Branches, candidate.Runtime);
@@ -498,6 +511,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         ? CreateSubmission(
                             _style,
                             _runtimeBinding,
+                            _assetSnapshot!,
                             _bindings,
                             viewport,
                             nextGeneration,
@@ -612,6 +626,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         R0SubmissionCapture? submittedEvent = null;
         var candidateCommitted = false;
         Action? geometryCacheCleanup = null;
+        StyleAssetSnapshotResolver? candidateSnapshot = null;
+        var snapshotCommitted = false;
         lock (_gate)
         {
             try
@@ -619,10 +635,16 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 ThrowIfDisposedLocked();
                 if (_running) return;
                 var nextGeneration = checked(_generation + 1);
+                if (_runtimeBinding is not null)
+                {
+                    candidateSnapshot = new StyleAssetSnapshotResolver(_runtimeBinding.AssetResolver);
+                    StartAssetSnapshotCreatedForTesting?.Invoke(candidateSnapshot);
+                }
                 candidate = _style is not null && _runtimeBinding is not null
                     ? CreateSubmission(
                         _style,
                         _runtimeBinding,
+                        candidateSnapshot!,
                         _bindings,
                         _viewport,
                         nextGeneration,
@@ -631,6 +653,10 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     : null;
                 geometryCacheCleanup = AdvanceGeometryRasterCacheForTransitionLocked(nextGeneration);
                 _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration);
+                var retiredSnapshot = _assetSnapshot;
+                _assetSnapshot = candidateSnapshot;
+                snapshotCommitted = true;
+                retiredSnapshot?.Retire();
                 _running = true;
                 _generation = nextGeneration;
                 _hasCurrentSubmission = false;
@@ -644,6 +670,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             }
             catch (Exception exception)
             {
+                if (!snapshotCommitted) candidateSnapshot?.Retire();
                 if (candidate is not null && !candidateCommitted)
                 {
                     rollback ??= RegisterRetirementLocked(candidate.Branches, candidate.Runtime);
@@ -678,6 +705,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             try { _afterGeometryCacheAdmissionBeforeSessionGenerationForTesting?.Invoke(nextGeneration); }
             catch (Exception exception) { transitionFailure = ExceptionDispatchInfo.Capture(exception); }
             _running = false;
+            _assetSnapshot?.Retire();
+            _assetSnapshot = null;
             var retired = _branches;
             var runtime = _runtime;
             ResetLinePhaseStateLocked();
@@ -1261,6 +1290,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private Submission CreateSubmission(
         CompiledStyle style,
         StyleRuntimeBinding runtimeBinding,
+        IStyleAssetResolver assetResolver,
         MultiSourceBranchSnapshot[] bindings,
         ViewportSnapshot viewport,
         long generation,
@@ -1275,7 +1305,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             Func<bool> invalidate = () => QueueRuntimeInvalidation(runtime);
             runtime = new SymbolPreparationRuntime(
                 runtimeBinding.Context,
-                runtimeBinding.AssetResolver,
+                assetResolver,
                 GlyphBitmapLayout.Create(runtimeBinding.GlyphPaddingX, runtimeBinding.GlyphPaddingY),
                 () => invalidate(),
                 runtimeBinding.DiagnosticSink,
@@ -1515,6 +1545,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         {
             if (_disposed) return new ValueTask(_disposeCompletion.Task);
             _disposed = true;
+            _assetSnapshot?.Retire();
+            _assetSnapshot = null;
             _running = false;
             ResetLinePhaseStateLocked();
             linePhaseDrains = _retainedLinePhaseTokens

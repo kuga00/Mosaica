@@ -15,6 +15,131 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class NormalMapCompletionTests(ITestOutputHelper output)
 {
+    // Real session/decode/pixel regression for the resident asset snapshot boundary.
+    [Theory]
+    [InlineData("camera")]
+    [InlineData("style")]
+    [InlineData("resolver")]
+    [InlineData("reload")]
+    [InlineData("restart")]
+    [InlineData("failed-start")]
+    [InlineData("failed-content")]
+    public async Task CompletedGlyphSnapshotSurvivesCameraButNotContentEpoch(string change)
+    {
+        const string json = """
+            {"version":8,"glyphs":"glyph/{fontstack}/{range}","sources":{"a":{"type":"vector","tiles":["tile"]}},"layers":[
+            {"id":"land","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#ff0000"}},
+            {"id":"place","type":"symbol","source":"a","source-layer":"points","layout":{"text-field":"A","text-font":["Test"],"text-size":24},"paint":{"text-color":"#00ff00"}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var resolver = new CountingGlyphAssets();
+        var binding = new StyleRuntimeBinding(context, resolver);
+        var branch = MultiSourceBranchBinding.Create(Guid.NewGuid(), "a", new FixedSource());
+        var view = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        await using var session = new MultiSourceMapSession(view);
+        session.SetContent(context.Style, binding, [branch]);
+        session.Start();
+        async Task<MultiSourceMapFrame> Complete()
+        {
+            MultiSourceMapFrame? completed = null;
+            await Until(() =>
+            {
+                var frame = session.TryAcquireFrame();
+                if (frame?.IsComplete == true) { completed = frame; return true; }
+                frame?.Dispose();
+                return false;
+            }, "one-glyph complete frame");
+            return completed!;
+        }
+        using var first = await Complete();
+        Assert.Single(first.LabelPlanForTesting.Placements);
+        Assert.Contains(Render(first), p => p.Green > 240 && p.Red < 15);
+        Assert.Single(resolver.Calls);
+        var runtime = session.RuntimeForTesting;
+        CountingGlyphAssets targetResolver = resolver;
+        if (change == "camera")
+            session.SetViewport(new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0.25, 0, Insets.Zero), view.Metrics));
+        else if (change == "failed-content")
+        {
+            var failure = new InvalidOperationException("candidate failure");
+            session.SubmissionFailureForTesting = () => failure;
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => session.SetContent(context.Style, binding, [branch])));
+            Assert.Same(runtime, session.RuntimeForTesting);
+            session.SubmissionFailureForTesting = null;
+            session.SetViewport(new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0.25, 0, Insets.Zero), view.Metrics));
+        }
+        else if (change == "restart") { session.Stop(); session.Start(); }
+        else if (change == "failed-start")
+        {
+            session.Stop();
+            var late = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pending = default(Task<StyleAssetResult>);
+            StyleAssetSnapshotResolver? failedSnapshot = null;
+            resolver.Fetch = () => new ValueTask<StyleAssetResult>(late.Task);
+            session.StartAssetSnapshotCreatedForTesting = snapshot =>
+            {
+                failedSnapshot = snapshot;
+                pending = snapshot.ResolveAsync(context.CreateGlyphAssetBindingRequest(["Test"], "0-255"), default).AsTask();
+            };
+            var failure = new InvalidOperationException("start candidate failure");
+            session.SubmissionFailureForTesting = () => failure;
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => session.Start()));
+            Assert.NotNull(failedSnapshot);
+            Assert.Null(session.RuntimeForTesting);
+            session.SubmissionFailureForTesting = null;
+            session.StartAssetSnapshotCreatedForTesting = snapshot => Assert.NotSame(failedSnapshot, snapshot);
+            resolver.Fetch = null;
+            session.Start();
+            late.SetResult(StyleAssetResult.FromFound(GlyphPbf(65)));
+            Assert.IsType<StyleAssetResult.Found>(await pending!);
+            Assert.Equal((0, 0L), failedSnapshot!.RetainedForTesting);
+            session.StartAssetSnapshotCreatedForTesting = null;
+        }
+        else if (change == "reload") session.SetContent(context.Style, binding, [branch]);
+        else if (change == "style")
+        {
+            var changed = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json.Replace("\"place\"", "\"renamed-place\"")), new StyleBaseLocation("base"));
+            session.SetContent(changed.Style, new StyleRuntimeBinding(changed, resolver), [branch]);
+        }
+        else
+        {
+            targetResolver = new CountingGlyphAssets();
+            session.SetContent(context.Style, new StyleRuntimeBinding(context, targetResolver), [branch]);
+        }
+        using var second = await Complete();
+        Assert.NotSame(runtime, session.RuntimeForTesting);
+        Assert.Single(second.LabelPlanForTesting.Placements);
+        Assert.Contains(Render(second), p => p.Green > 240 && p.Red < 15);
+        var allCalls = ReferenceEquals(resolver, targetResolver) ? resolver.Calls.ToArray()
+            : resolver.Calls.Concat(targetResolver.Calls).ToArray();
+        Assert.Equal(change is "camera" or "failed-content" ? 1 : change == "failed-start" ? 3 : 2, allCalls.Length);
+        Assert.All(allCalls, call =>
+        {
+            Assert.Equal("glyph/{fontstack}/{range}", call.OriginalReference);
+            Assert.Equal("base", call.Base.Value);
+            Assert.Equal(new[] { "Test" }, call.FontStack);
+            Assert.Equal("0-255", call.Range);
+        });
+        Assert.Equal(GlyphPbf(65), resolver.Bytes);
+        output.WriteLine($"change={change}; runtimeChanged=true; completedGlyphFetches={allCalls.Length}; real glyph pixels verified before/after; network=0");
+    }
+
+    private sealed class CountingGlyphAssets : IStyleAssetResolver
+    {
+        internal readonly byte[] Bytes = GlyphPbf(65);
+        internal readonly ConcurrentQueue<GlyphAssetBindingRequest> Calls = new();
+        internal Func<ValueTask<StyleAssetResult>>? Fetch;
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Calls.Enqueue(request);
+            return Fetch?.Invoke() ?? ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromFound(Bytes));
+        }
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken token)
+            => throw new InvalidOperationException("No sprite in the one-glyph reproduction.");
+    }
+
     [Theory]
     [InlineData("normal")]
     [InlineData("separated-success")]

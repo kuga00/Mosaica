@@ -60,6 +60,8 @@ internal sealed class PanPreviewImage : IDisposable
     private readonly PanPreviewDisplayEligibility? _displayEligibility;
     private readonly PanPreviewImage? _pixelOwner;
     private readonly RetainedImageBudget.Reservation? _imageReservation;
+    // Budget affiliation survives pixel-owner retirement and progress composition.
+    private readonly RetainedImageBudget? _imageBudget;
 
     private PanPreviewImage(
         SKImage image,
@@ -76,6 +78,7 @@ internal sealed class PanPreviewImage : IDisposable
         _displayEligibility = displayEligibility;
         _pixelOwner = pixelOwner;
         _imageReservation = imageReservation;
+        _imageBudget = imageReservation?.Budget ?? pixelOwner?._imageBudget;
         RasterBounds = rasterBounds ?? new Rect(0, 0, viewport.Metrics.LogicalSize.Width, viewport.Metrics.LogicalSize.Height);
     }
 
@@ -227,6 +230,50 @@ internal sealed class PanPreviewImage : IDisposable
         finally { try { image?.Dispose(); } finally { reservation?.Dispose(); } }
     }
 
+    internal PanPreviewImage CaptureTransformed(ReadyPreviewDisplay display, FrameTraceContext? traceContext)
+    {
+        var output = new ViewportSnapshot(display.Target.Camera, Viewport.Metrics);
+        var dpi = output.Metrics.DeviceScale;
+        var size = output.Metrics.LogicalSize;
+        if (!RetainedImageBudget.TryCountPixels(size.Width, size.Height, dpi, out var pixels) || pixels > 64_000_000)
+            throw new InvalidOperationException("Transformed preview backing is too large.");
+        var reservation = ReserveCapture(pixels);
+        var marginX = (size.Width - display.Target.Metrics.LogicalSize.Width) / 2;
+        var marginY = (size.Height - display.Target.Metrics.LogicalSize.Height) / 2;
+        var bounds = new Rect(marginX - Math.Floor(marginX * dpi) / dpi,
+            marginY - Math.Floor(marginY * dpi) / dpi,
+            Math.Ceiling(size.Width * dpi) / dpi, Math.Ceiling(size.Height * dpi) / dpi);
+        SKImage? image = null;
+        try
+        {
+            using (var raster = SKSurface.Create(new SKImageInfo((int)Math.Ceiling(size.Width * dpi),
+                (int)Math.Ceiling(size.Height * dpi), SKColorType.Rgba8888, SKAlphaType.Premul))
+                ?? throw new InvalidOperationException("Transformed preview allocation failed."))
+            {
+                raster.Canvas.Clear(SKColors.Transparent);
+                raster.Canvas.Scale((float)dpi);
+                var rect = display.Destination;
+                if (!display.Eligibility.TryDraw(() =>
+                    TryDrawIfEligible(() => raster.Canvas.DrawImage(Image, SKRect.Create(
+                        (float)(rect.X + marginX - bounds.X), (float)(rect.Y + marginY - bounds.Y),
+                        (float)rect.Width, (float)rect.Height)))))
+                    throw new InvalidOperationException("Transformed preview was revoked.");
+                image = raster.Snapshot();
+            }
+            if (!display.Eligibility.IsEligible || !IsDisplayEligible)
+                throw new InvalidOperationException("Transformed preview was revoked after capture.");
+            reservation?.ReduceTo(pixels);
+            var captured = new PanPreviewImage(image, output, traceContext, imageReservation: reservation, rasterBounds: bounds);
+            image = null; reservation = null;
+            return captured;
+        }
+        finally { try { image?.Dispose(); } finally { reservation?.Dispose(); } }
+    }
+
+    private RetainedImageBudget.Reservation? ReserveCapture(long pixels) =>
+        _imageBudget is null ? null : _imageBudget.TryReserve(checked(2 * pixels))
+            ?? throw new InvalidOperationException("Pan capture capacity is unavailable.");
+
     internal static PanPreviewImage CaptureProgress(
         AcceptedFrameLifetime lifetime,
         PanPreviewImage previous,
@@ -247,13 +294,19 @@ internal sealed class PanPreviewImage : IDisposable
             || size.Width < 1 || size.Height < 1
             || size.Width * size.Height > 64_000_000)
             throw new ArgumentOutOfRangeException(nameof(outputViewport), "Pan progress backing is too large.");
-        using var raster = SKSurface.Create(new SKImageInfo(
+        var pixels = checked((long)Math.Ceiling(size.Width) * (long)Math.Ceiling(size.Height));
+        var reservation = previous.ReserveCapture(pixels) ?? lifetime.ReservePanCapture(pixels);
+        SKImage? image = null;
+        try
+        {
+        var layout = previous.RasterBounds;
+        using (var raster = SKSurface.Create(new SKImageInfo(
             checked((int)Math.Ceiling(size.Width)),
             checked((int)Math.Ceiling(size.Height)),
             SKColorType.Rgba8888,
-            SKAlphaType.Premul)) ?? throw new InvalidOperationException("Pan progress surface could not be created.");
+            SKAlphaType.Premul)) ?? throw new InvalidOperationException("Pan progress surface could not be created."))
+        {
         raster.Canvas.Scale((float)outputViewport.Metrics.DeviceScale);
-        var layout = previous.RasterBounds;
         raster.Canvas.Translate((float)-layout.X, (float)-layout.Y);
         var width = (float)outputViewport.Metrics.LogicalSize.Width;
         var height = (float)outputViewport.Metrics.LogicalSize.Height;
@@ -262,7 +315,14 @@ internal sealed class PanPreviewImage : IDisposable
                 (float)layout.Width, (float)layout.Height),
             SKRect.Create((float)candidateOffset.X, (float)candidateOffset.Y, width, height));
         raster.Canvas.Flush();
-        return new PanPreviewImage(raster.Snapshot(), outputViewport, traceContext, rasterBounds: layout);
+        image = raster.Snapshot();
+        }
+        reservation?.ReduceTo(pixels);
+        var result = new PanPreviewImage(image, outputViewport, traceContext, imageReservation: reservation, rasterBounds: layout);
+        image = null; reservation = null;
+        return result;
+        }
+        finally { try { image?.Dispose(); } finally { reservation?.Dispose(); } }
     }
 
     internal static bool CanCompositeProgress(ViewportSnapshot previous, ViewportSnapshot candidate) =>
@@ -338,6 +398,7 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
     private readonly object _gate = new();
     private readonly PanPreviewImage _preview;
     private readonly Point _offset;
+    private readonly ReadyPreviewDisplay? _display;
     private readonly FrameTraceContext? _traceContext;
     private readonly Action<FrameTraceRecord>? _trace;
     private int _disposed;
@@ -353,13 +414,15 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
         Point offset,
         Size visibleSize,
         FrameTraceContext? traceContext = null,
-        Action<FrameTraceRecord>? trace = null)
+        Action<FrameTraceRecord>? trace = null,
+        ReadyPreviewDisplay? display = null)
     {
         _preview = preview ?? throw new ArgumentNullException(nameof(preview));
         if (!preview.TryAcquire()) throw new ObjectDisposedException(nameof(preview));
         _offset = offset;
         _traceContext = traceContext;
         _trace = trace;
+        _display = display;
         Bounds = new Rect(0, 0, visibleSize.Width, visibleSize.Height);
     }
 
@@ -409,10 +472,10 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
                 try
                 {
                     canvas.ClipRect(SKRect.Create(0, 0, (float)Bounds.Width, (float)Bounds.Height));
-                    drawn = _preview.TryDrawIfEligible(() =>
+                    drawn = TryDraw(() =>
                     {
                         Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
-                        var imageRect = ImageRect(_preview, _offset, Bounds.Size);
+                        var imageRect = _display?.Destination ?? ImageRect(_preview, _offset, Bounds.Size);
                         canvas.DrawImage(
                             _preview.Image,
                             SKRect.Create(
@@ -457,8 +520,8 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
         try
         {
             canvas.ClipRect(SKRect.Create(0, 0, (float)Bounds.Width, (float)Bounds.Height));
-            var imageRect = ImageRect(_preview, _offset, Bounds.Size);
-            _preview.TryDrawIfEligible(() => canvas.DrawImage(
+            var imageRect = _display?.Destination ?? ImageRect(_preview, _offset, Bounds.Size);
+            TryDraw(() => canvas.DrawImage(
                     _preview.Image,
                     SKRect.Create(
                         (float)imageRect.X,
@@ -478,6 +541,10 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
             offset.Y - (preview.Viewport.Metrics.LogicalSize.Height - visibleSize.Height) / 2 + preview.RasterBounds.Y,
             preview.RasterBounds.Width,
             preview.RasterBounds.Height);
+
+    private bool TryDraw(Action draw) => _display is { } display
+        ? display.Eligibility.TryDraw(() => _preview.TryDrawIfEligible(draw))
+        : _preview.TryDrawIfEligible(draw);
 
     private void Trace(
         FrameTraceStage stage,

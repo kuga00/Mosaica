@@ -881,6 +881,7 @@ public sealed class D1PresentationAdapterTests
                     using var composited = PanPreviewImage.CaptureProgress(progressLifetime, retained,
                         normalized.Viewport, default, default);
                     Assert.Equal(normalized.RasterBounds, composited.RasterBounds);
+                    Assert.Equal(beforeCapture + 2 * pixels, budget.Used); // normalized + composed rasters
                     foreach (var traced in new[] { false, true })
                     {
                         using var compositedPixels = RenderPreviewForRasterTest(composited, dpi, traced);
@@ -900,6 +901,31 @@ public sealed class D1PresentationAdapterTests
                     using var bitmap = feature.Snapshot();
                     AssertTwoPlanePattern(bitmap, 321 / 2.0, 317 / 2.0, dpi, Math.Pow(2, zoomDelta));
                     AssertBlueCoverage(bitmap, metrics, 321, 317, Math.Pow(2, zoomDelta), wholeImage: true);
+                    // A real progress composition must keep its budget affiliation
+                    // when it is normalized again for the next gesture.
+                    Assert.True(adapter.RequestCamera(new MapCamera(new LngLat(0, 0), 1 + zoomDelta + 0.25)));
+                    adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
+                    await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                    var progressDisplay = adapter.TryGetPreviewDisplay(composited, initial, new Size(321, 317), null);
+                    Assert.NotNull(progressDisplay);
+                    var beforeNormalize = budget.Used;
+                    var oldImage = composited.Image;
+                    using (var occupied = budget.TryReserve(budget.Limit - beforeNormalize - 2 * pixels + 1)!)
+                    {
+                        Assert.NotNull(occupied);
+                        Assert.Throws<InvalidOperationException>(() => composited.CaptureTransformed(progressDisplay, null));
+                        Assert.Same(oldImage, composited.Image);
+                        Assert.True(composited.IsDisplayEligible);
+                        Assert.Equal(budget.Limit - 2 * pixels + 1, budget.Used);
+                    }
+                    Assert.Equal(beforeNormalize, budget.Used);
+                    using (var transformedProgress = composited.CaptureTransformed(progressDisplay, null))
+                    {
+                        Assert.Equal(beforeNormalize + pixels, budget.Used);
+                        Assert.Equal(progressDisplay.Target.Camera, transformedProgress.Viewport.Camera);
+                        Assert.True(transformedProgress.RasterBounds.X > 0);
+                    }
+                    Assert.Equal(beforeNormalize, budget.Used);
                     var beforeRevokedCapture = budget.Used;
                     display.Eligibility.Invalidate();
                     Assert.Throws<InvalidOperationException>(() => PanPreviewImage.CaptureDisplayed(display, null));
@@ -927,6 +953,36 @@ public sealed class D1PresentationAdapterTests
                 await control.DisposeAsync();
             }
         });
+    }
+
+    private static void AssertPreviewAtRequestedCamera(MapControl control, MapCamera target, SKBitmap actual)
+    {
+        var preview = Assert.IsType<PanPreviewImage>(control.PanPreviewImageForTesting);
+        var size = preview.Viewport.Metrics.LogicalSize;
+        var dpi = preview.Viewport.Metrics.DeviceScale;
+        var visual = control.PanPreviewVisualCenterForTesting
+            ?? WebMercator.Unproject(preview.Viewport.Camera.CenterWorld);
+        var source = new ViewportSnapshot(new CameraState(WebMercator.Project(visual),
+            preview.Viewport.Camera.Zoom, 0, Insets.Zero), preview.Viewport.Metrics);
+        // Project the requested centre into the captured pixel viewport, then
+        // position that point at the visible centre. No production transform helper.
+        var anchor = new ScreenProjector(source).Project(new RenderInputPoint.World(WebMercator.Project(target.Center)));
+        var scale = Math.Pow(2, target.Zoom - source.Camera.Zoom);
+        var raster = preview.RasterBounds;
+        using var expectedSurface = SKSurface.Create(new SKImageInfo(actual.Width, actual.Height))!;
+        expectedSurface.Canvas.Clear(SKColors.White);
+        expectedSurface.Canvas.Scale((float)dpi);
+        expectedSurface.Canvas.DrawImage(preview.Image, SKRect.Create(
+            (float)(control.Bounds.Width / 2 - anchor.X * scale + raster.X * scale),
+            (float)(control.Bounds.Height / 2 - anchor.Y * scale + raster.Y * scale),
+            (float)(raster.Width * scale), (float)(raster.Height * scale)));
+        using var expectedImage = expectedSurface.Snapshot();
+        using var expected = SKBitmap.FromImage(expectedImage);
+        // Attribution occupies the bottom-right corner of the actual window.
+        // Compare the map-only top 3/4 of the visible area, every pixel, tolerance 0.
+        for (var y = 0; y < actual.Height * 3 / 4; y++)
+        for (var x = 0; x < actual.Width; x++)
+            Assert.Equal(expected.GetPixel(x, y), actual.GetPixel(x, y));
     }
 
     private static SKBitmap RenderPreviewForRasterTest(PanPreviewImage preview, double dpi, bool traced)
@@ -2089,6 +2145,10 @@ public sealed class D1PresentationAdapterTests
                 });
                 using var owner = lifetime!.AcquireOwnerReference();
                 using var reference = lifetime.TryAcquirePresentationReference()!;
+                using var previewSurface = SKSurface.Create(new SKImageInfo(2, 2))!;
+                previewSurface.Canvas.Clear(SKColors.Red);
+                using var preview = PanPreviewImage.CreateForTesting(previewSurface.Snapshot(), lifetime.Frame.Viewport);
+                ReadyPreviewDisplay? PreviewDisplay() => adapter.TryGetPreviewDisplay(preview, initial, new Size(80, 80), null);
                 var traceRecords = new List<FrameTraceRecord>();
                 FrameDrawOperation? Create(bool tracing = false)
                 {
@@ -2102,16 +2162,20 @@ public sealed class D1PresentationAdapterTests
                     return operation;
                 }
                 Assert.Null(Create());
+                Assert.Null(PreviewDisplay());
 
                 adapter.RequestCamera(new MapCamera(new LngLat(0, 0), 1.25));
                 var first = model.Snapshot;
                 var result1 = deferred.Results.Last();
                 Assert.Null(Create());
+                Assert.Null(PreviewDisplay());
                 if (resultFirst) adapter.DeliverInputOriginResultForTesting(result1);
                 else await adapter.ApplyAsync(first, CancellationToken.None);
                 Assert.Null(Create());
+                Assert.Null(PreviewDisplay());
                 if (resultFirst) await adapter.ApplyAsync(first, CancellationToken.None);
                 else adapter.DeliverInputOriginResultForTesting(result1);
+                Assert.NotNull(PreviewDisplay());
                 Assert.Null(Create()); // No ready image: ordinary rendering remains available.
                 using (var fallbackReference = lifetime.TryAcquirePresentationReference()!)
                 using (var fallbackOperation = new FrameDrawOperation(fallbackReference, new SizeD(80, 80)))
@@ -2201,7 +2265,25 @@ public sealed class D1PresentationAdapterTests
                 }
 
                 // New input revokes already queued work before its next draw.
+                var previewTarget = Assert.IsType<ReadyPreviewDisplay>(PreviewDisplay());
+                var previewTrace = new FrameTraceContext(1, 1, FrameTraceKind.Preview, initial.Revision, 0, 0, 0, 1, true);
+                using var queuedPreview = new PanPreviewDrawOperation(preview, default, new Size(80, 80), display: previewTarget);
+                using var queuedTracedPreview = new PanPreviewDrawOperation(preview, default, new Size(80, 80),
+                    previewTrace, _ => { }, previewTarget);
+                SKBitmap DrawPreview(PanPreviewDrawOperation operation)
+                {
+                    using var target = new RenderTargetBitmap(new PixelSize(80, 80));
+                    using (var context = target.CreateDrawingContext()) context.Custom(operation);
+                    using var stream = new MemoryStream();
+                    target.Save(stream, PngBitmapEncoderOptions.Default); stream.Position = 0;
+                    return SKBitmap.Decode(stream)!;
+                }
+                using (var pixels = DrawPreview(queuedPreview)) Assert.Contains(pixels.Pixels, IsRed);
+                using (var pixels = DrawPreview(queuedTracedPreview)) Assert.Contains(pixels.Pixels, IsRed);
                 adapter.RequestCamera(new MapCamera(new LngLat(0, 0), 1.5));
+                Assert.Null(PreviewDisplay());
+                using (var pixels = DrawPreview(queuedPreview)) Assert.All(pixels.Pixels, p => Assert.Equal(0, p.Alpha));
+                using (var pixels = DrawPreview(queuedTracedPreview)) Assert.All(pixels.Pixels, p => Assert.Equal(0, p.Alpha));
                 var second = model.Snapshot;
                 var result2 = deferred.Results.Last();
                 using (var feature = new InjectedSkiaFeature(80, 80, 1))
@@ -7099,8 +7181,10 @@ public sealed class D1PresentationAdapterTests
         });
     }
 
-    [Fact]
-    public async Task PanBuffer_UsesCurrentIncompleteCandidateWhenAcceptedPreviewIsOffscreen()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PanBuffer_UsesCurrentIncompleteCandidateWhenAcceptedPreviewIsOffscreen(bool invalidateDuringCapture)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -7114,6 +7198,8 @@ public sealed class D1PresentationAdapterTests
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
+                Func<bool>? invalidateRuntime = null;
+                adapter.SessionForTesting.RuntimeInvalidationCreatedForTesting = callback => invalidateRuntime = callback;
                 model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5),
                     new MapViewport(320, 320, 1));
                 model.SetContent(setup.Content);
@@ -7132,7 +7218,23 @@ public sealed class D1PresentationAdapterTests
                 var attribution = control.CurrentAttribution;
                 var sequenceBeforePan = adapter.InputSequenceForTesting;
                 var candidateCaptureCalls = 0;
-                control.AfterCandidatePreviewCaptureForTesting = () => candidateCaptureCalls++;
+                var captures = new List<AdapterFrameIdentity>();
+                var outcomes = new List<CandidatePreviewCaptureResult>();
+                long injectedAfterSequence = -1;
+                control.CandidatePreviewCaptureResultForTesting = outcomes.Add;
+                control.AfterCandidatePreviewCaptureForTesting = identity =>
+                {
+                    candidateCaptureCalls++;
+                    captures.Add(identity);
+                    if (invalidateDuringCapture && candidateCaptureCalls == 1)
+                    {
+                        injectedAfterSequence = adapter.SessionForTesting.InvalidationSequence;
+                        Assert.NotNull(invalidateRuntime);
+                        Assert.True(invalidateRuntime!());
+                        Assert.True(SpinWait.SpinUntil(() => adapter.SessionForTesting.InvalidationSequence
+                            > injectedAfterSequence, TimeSpan.FromSeconds(5)));
+                    }
+                };
                 setup.Sources[0].HoldAllTiles();
 
                 // The old blue preview is deliberately positioned wholly
@@ -7157,6 +7259,7 @@ public sealed class D1PresentationAdapterTests
                     {
                         using var frame = window.CaptureRenderedFrame();
                         using var pixels = Decode(frame);
+                        if (invalidateDuringCapture && candidateCaptureCalls < 2) return false;
                         if (control.PanPreviewCandidateIdentityForTesting is not
                                 { IsComplete: false, ItemCount: > 0 })
                             return false;
@@ -7168,7 +7271,27 @@ public sealed class D1PresentationAdapterTests
                     Assert.NotNull(candidatePixels);
                     Assert.True(ContainsColor(candidatePixels!, IsRed));
                     Assert.False(ContainsColor(candidatePixels!, IsBlue));
-                    Assert.Equal(1, candidateCaptureCalls);
+                    var diagnostics = $"capture count={candidateCaptureCalls}; captures={string.Join("; ", captures)}; "
+                        + $"outcomes={string.Join("; ", outcomes)}";
+                    if (!invalidateDuringCapture) Assert.True(candidateCaptureCalls == 1, diagnostics);
+                    else
+                    {
+                        Assert.True(captures[1].InvalidationSequence > captures[0].InvalidationSequence, diagnostics);
+                        Assert.Equal(captures[0].SnapshotRevision, captures[1].SnapshotRevision);
+                        Assert.Equal(captures[0].SessionGeneration, captures[1].SessionGeneration);
+                        Assert.Equal(captures[0].SubmissionRevision, captures[1].SubmissionRevision);
+                        Assert.True(captures[1].InvalidationSequence > injectedAfterSequence, diagnostics);
+                    }
+                    Assert.Equal(captures.Count, outcomes.Count);
+                    Assert.Equal(captures, outcomes.Select(outcome => outcome.Identity));
+                    Assert.Equal(captures.Count, captures.Select(identity => (identity.SnapshotRevision,
+                        identity.SessionGeneration, identity.SubmissionRevision, identity.InvalidationSequence)).Distinct().Count());
+                    Assert.All(outcomes, outcome =>
+                    {
+                        Assert.True(outcome.Current, diagnostics);
+                        Assert.True(outcome.Intersects, diagnostics);
+                        Assert.True(outcome.Published, diagnostics);
+                    });
                     Assert.Equal(acceptedIdentity, control.AdapterFrameIdentityForTesting);
                     Assert.Same(acceptedSnapshot, control.AdapterAcceptedSnapshotForTesting);
                     Assert.Same(attribution, control.CurrentAttribution);
@@ -7626,6 +7749,8 @@ public sealed class D1PresentationAdapterTests
             var adapter = control.CreatePresentationAdapterForTesting();
             var boundaryCalls = 0;
             var sinkThrowObserved = false;
+            var captureOutcomes = new List<CandidatePreviewCaptureResult>();
+            control.CandidatePreviewCaptureResultForTesting = captureOutcomes.Add;
             var acceptedIdentity = (AdapterFrameIdentity?)null;
             MapSnapshot? acceptedSnapshot = null;
             var attribution = (AttributionSnapshot?)null;
@@ -7653,7 +7778,7 @@ public sealed class D1PresentationAdapterTests
 
                 if (boundary == 0)
                 {
-                    control.AfterCandidatePreviewCaptureForTesting = () =>
+                    control.AfterCandidatePreviewCaptureForTesting = _ =>
                     {
                         boundaryCalls++;
                         adapter.RetireAcceptedContentForTesting();
@@ -7693,6 +7818,16 @@ public sealed class D1PresentationAdapterTests
                 Assert.Equal(acceptedIdentity, control.AdapterFrameIdentityForTesting);
                 Assert.Same(acceptedSnapshot, control.AdapterAcceptedSnapshotForTesting);
                 Assert.Same(attribution, control.CurrentAttribution);
+                if (boundary == 0)
+                {
+                    Assert.NotEmpty(captureOutcomes);
+                    Assert.All(captureOutcomes, outcome =>
+                    {
+                        Assert.False(outcome.Current);
+                        Assert.Null(outcome.Intersects); // Short-circuited after stale check.
+                        Assert.False(outcome.Published);
+                    });
+                }
                 if (boundary == 2)
                 {
                     Assert.NotNull(control.PanPreviewCandidateIdentityForTesting);
@@ -8134,7 +8269,7 @@ public sealed class D1PresentationAdapterTests
                 using var zoomedOut = window.CaptureRenderedFrame();
                 using var zoomedOutPixels = Decode(zoomedOut);
                 Assert.True(control.PanPreviewActiveForTesting);
-                Assert.Equal(pannedPixels.Pixels, zoomedOutPixels.Pixels);
+                AssertPreviewAtRequestedCamera(control, model.Snapshot.Camera, zoomedOutPixels);
 
                 window.MouseWheel(anchor, new Vector(0, 1));
                 await Eventually(() => model.Snapshot.Revision > zoomOutRevision);
@@ -8457,8 +8592,7 @@ public sealed class D1PresentationAdapterTests
                 using var incompleteFrame = window.CaptureRenderedFrame();
                 using var incomplete = Decode(incompleteFrame);
                 var incompleteRedRows = RedRowsAtX(incomplete, 160);
-                Assert.Equal(movedRedRows, incompleteRedRows);
-                Assert.Equal(1, CountContiguousRuns(incompleteRedRows));
+                AssertPreviewAtRequestedCamera(control, model.Snapshot.Camera, incomplete);
                 Assert.Equal(3.5, model.Snapshot.Camera.Zoom);
 
                 setup.Sources[1].ReleaseHeldTile();
@@ -8645,7 +8779,7 @@ public sealed class D1PresentationAdapterTests
                 Assert.Equal(compositesBeforeNextInput, control.PanPreviewCompositedIncompleteForTesting);
                 using var waitingAgainFrame = window.CaptureRenderedFrame();
                 using var waitingAgain = Decode(waitingAgainFrame);
-                Assert.Equal(waiting.Pixels, waitingAgain.Pixels);
+                AssertPreviewAtRequestedCamera(control, model.Snapshot.Camera, waitingAgain);
 
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>
@@ -8693,8 +8827,11 @@ public sealed class D1PresentationAdapterTests
         });
     }
 
-    [Fact]
-    public async Task PanDuringPendingZoom_UsesPointerDistanceWithoutChangingRequestedCamera()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task PanDuringPendingZoom_UsesPointerDistanceWithoutChangingRequestedCamera(bool failPress, bool sameZoom)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -8822,18 +8959,96 @@ public sealed class D1PresentationAdapterTests
                 Assert.InRange(RedRowCenterAtX(released, 160) - initialRow, 99, 101);
 
                 var beforeSecondWheel = model.Snapshot.Revision;
-                window.MouseWheel(new Point(160, 160), new Vector(0, 1));
-                await Eventually(() => model.Snapshot.Revision > beforeSecondWheel && control.Zoom == 2.25
-                    && RequestApplied(2.25) && BlueReady());
+                var ownerBeforeSecondWheel = control.AdapterFrameLifetimeForTesting;
+                var previewBeforeSecondWheel = control.PanPreviewImageForTesting;
+                var acceptedBeforeSecondWheel = control.AdapterAcceptedSnapshotForTesting;
+                var secondZoom = sameZoom ? 2 : 2.25;
+                if (sameZoom)
+                    Assert.True(adapter.RequestCamera(new MapCamera(CenterAfterPointerMove(model.Snapshot.Camera,
+                        new Point(160, 160), new Point(180, 185)), secondZoom)));
+                else window.MouseWheel(new Point(230, 105), new Vector(0, 1));
+                await Eventually(() => model.Snapshot.Revision > beforeSecondWheel && control.Zoom == secondZoom
+                    && RequestApplied(secondZoom) && BlueReady());
                 AssertPendingSources();
                 using var wheelOnlyFrame = window.CaptureRenderedFrame();
                 using var wheelOnly = Decode(wheelOnlyFrame);
-                Assert.Equal(released.Pixels, wheelOnly.Pixels);
+                Assert.Equal(secondZoom, model.Snapshot.Camera.Zoom);
+                Assert.Equal(2, control.PanPreviewViewportForTesting!.Camera.Zoom);
+                Assert.Same(ownerBeforeSecondWheel, control.AdapterFrameLifetimeForTesting);
+                Assert.Same(previewBeforeSecondWheel, control.PanPreviewImageForTesting);
+                Assert.Same(acceptedBeforeSecondWheel, control.AdapterAcceptedSnapshotForTesting);
+                Assert.False(released.Pixels.SequenceEqual(wheelOnly.Pixels));
+                var expectedZoomedRow = sameZoom ? RedRowCenterAtX(released, 160) + 25
+                    : 105 + (RedRowCenterAtX(released, 160) - 105) * Math.Pow(2, 0.25);
+                Assert.InRange(RedRowCenterAtX(wheelOnly, 160), expectedZoomedRow - 1, expectedZoomedRow + 1);
                 var secondInputCamera = model.Snapshot.Camera;
                 var expectedSecondCenter = CenterAfterPointerMove(secondInputCamera,
                     new Point(160, 160), new Point(160, 180));
 
+                if (failPress)
+                {
+                    var oldPreview = control.PanPreviewImageForTesting;
+                    var oldOwner = control.AdapterFrameLifetimeForTesting;
+                    var used = control.SeparatedPixelsForTesting;
+                    SKImage? rejectedImage = null;
+                    var fault = new InvalidOperationException("press normalization failed");
+                    control.AfterDisplayedPanCaptureForTesting = completed =>
+                    {
+                        control.AfterDisplayedPanCaptureForTesting = null;
+                        rejectedImage = completed.Image;
+                        throw fault;
+                    };
+                    // Failure without any movement must not commit the old
+                    // visual centre on release or capture loss.
+                    foreach (var lost in new[] { false, true })
+                    {
+                        var revisionBeforePress = model.Snapshot.Revision;
+                        control.AfterDisplayedPanCaptureForTesting = _ => throw fault;
+                        window.MouseDown(new Point(160, 160), MouseButton.Left);
+                        Assert.Same(oldPreview, control.PanPreviewImageForTesting);
+                        if (lost)
+                        {
+                            var pointer = (IPointer)typeof(MapControl).GetField("_activePointer",
+                                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!;
+                            pointer.Capture(null);
+                        }
+                        else window.MouseUp(new Point(160, 160), MouseButton.Left);
+                        Assert.Equal(revisionBeforePress, model.Snapshot.Revision);
+                        Assert.Equal(secondInputCamera, model.Snapshot.Camera);
+                        Assert.Same(oldPreview, control.PanPreviewImageForTesting);
+                        Assert.Same(oldOwner, control.AdapterFrameLifetimeForTesting);
+                        Assert.Equal(used, control.SeparatedPixelsForTesting);
+                        Assert.False((bool)typeof(MapControl).GetField("_panPreviewMovementDisabled",
+                            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!);
+                    }
+                    control.AfterDisplayedPanCaptureForTesting = completed =>
+                    {
+                        control.AfterDisplayedPanCaptureForTesting = null;
+                        rejectedImage = completed.Image;
+                        throw fault;
+                    };
+                    window.MouseDown(new Point(160, 160), MouseButton.Left);
+                    Assert.NotNull(rejectedImage);
+                    Assert.Equal(IntPtr.Zero, rejectedImage.Handle);
+                    Assert.Same(oldPreview, control.PanPreviewImageForTesting);
+                    Assert.Same(oldOwner, control.AdapterFrameLifetimeForTesting);
+                    Assert.Equal(used, control.SeparatedPixelsForTesting);
+                    Assert.Equal(secondInputCamera, model.Snapshot.Camera);
+                    var visualBefore = control.PanPreviewVisualCenterForTesting;
+                    window.MouseMove(new Point(160, 180));
+                    AssertCameraNear(expectedSecondCenter, secondZoom, model.Snapshot.Camera);
+                    Assert.Equal(visualBefore, control.PanPreviewVisualCenterForTesting);
+                    Assert.Same(oldPreview, control.PanPreviewImageForTesting);
+                    window.MouseUp(new Point(160, 180), MouseButton.Left);
+                    AssertCameraNear(expectedSecondCenter, secondZoom, model.Snapshot.Camera);
+                    Assert.Same(oldPreview, control.PanPreviewImageForTesting);
+                    Assert.Equal(used, control.SeparatedPixelsForTesting);
+                    return;
+                }
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
+                using (var downFrame = window.CaptureRenderedFrame())
+                using (var downPixels = Decode(downFrame))
+                    Assert.InRange(RedRowCenterAtX(downPixels, 160), expectedZoomedRow - 1, expectedZoomedRow + 1);
                 window.MouseMove(new Point(160, 180));
                 using var secondDragFrame = window.CaptureRenderedFrame();
                 using var secondDrag = Decode(secondDragFrame);
@@ -8841,9 +9056,9 @@ public sealed class D1PresentationAdapterTests
                     - RedRowCenterAtX(wheelOnly, 160), 19, 21);
                 var beforeSecondRelease = model.Snapshot.Revision;
                 window.MouseUp(new Point(160, 180), MouseButton.Left);
-                await Eventually(() => model.Snapshot.Revision > beforeSecondRelease && RequestApplied(2.25) && BlueReady());
+                await Eventually(() => model.Snapshot.Revision > beforeSecondRelease && RequestApplied(secondZoom) && BlueReady());
                 AssertPendingSources();
-                AssertCameraNear(expectedSecondCenter, 2.25, model.Snapshot.Camera);
+                AssertCameraNear(expectedSecondCenter, secondZoom, model.Snapshot.Camera);
 
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>
@@ -8852,7 +9067,7 @@ public sealed class D1PresentationAdapterTests
                     return !control.PanPreviewActiveForTesting
                         && control.AdapterFrameIdentityForTesting?.SnapshotRevision == model.Snapshot.Revision;
                 });
-                AssertCameraNear(expectedSecondCenter, 2.25,
+                AssertCameraNear(expectedSecondCenter, secondZoom,
                     control.AdapterAcceptedSnapshotForTesting!.Camera);
             }
             finally
@@ -9118,7 +9333,7 @@ public sealed class D1PresentationAdapterTests
                 using var staleFrame = window.CaptureRenderedFrame();
                 using var stale = Decode(staleFrame);
                 Assert.True(control.PanPreviewActiveForTesting);
-                Assert.Equal(moved.Pixels, stale.Pixels);
+                AssertPreviewAtRequestedCamera(control, model.Snapshot.Camera, stale);
 
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>

@@ -56,7 +56,8 @@ internal sealed class RetainedImageBudget(long limit = 96_000_000)
         private readonly object _gate = new();
         private RetainedImageBudget? _budget;
         private long _pixels;
-        internal Reservation(RetainedImageBudget budget, long pixels) { _budget = budget; _pixels = pixels; }
+        internal RetainedImageBudget Budget { get; }
+        internal Reservation(RetainedImageBudget budget, long pixels) { Budget = budget; _budget = budget; _pixels = pixels; }
         internal void ReduceTo(long pixels)
         {
             RetainedImageBudget? budget;

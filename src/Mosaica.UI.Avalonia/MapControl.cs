@@ -230,10 +230,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private LngLat? _panPreviewVisualCenter;
     private int _suppressRetainedFrameForPanPreview;
     private bool _panPreviewCaptureAttempted;
+    private bool _panPreviewMovementDisabled;
     private int _invalidateRequestCount;
     private int _renderPassCount;
 
-    internal Action? AfterCandidatePreviewCaptureForTesting { get; set; }
+    internal Action<AdapterFrameIdentity>? AfterCandidatePreviewCaptureForTesting { get; set; }
+    internal Action<CandidatePreviewCaptureResult>? CandidatePreviewCaptureResultForTesting { get; set; }
     internal Action? BeforeCandidatePreviewHandoffForTesting { get; set; }
 
     private const double WheelZoomStep = 0.25;
@@ -886,6 +888,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
+        _panPreviewMovementDisabled = !TryPrepareRetainedPreviewForPress();
         _isPanning = true;
         _panInputCenter = null;
         _activePointer = e.Pointer;
@@ -924,12 +927,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         if (_presentationMode == MapPresentationMode.AdapterLive
             && _panPreviewImage is null
             && System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) == 0
-            && !_panPreviewCaptureAttempted)
+            && !_panPreviewCaptureAttempted && !_panPreviewMovementDisabled)
         {
             _panPreviewCaptureAttempted = true;
             TryCapturePanPreview();
         }
-        if (_panPreviewImage is not null)
+        if (_panPreviewImage is not null && !_panPreviewMovementDisabled)
         {
             MovePanPreviewVisualCenter(_previousPointer, current);
             _panPreviewCenter = requestedCenter;
@@ -1754,8 +1757,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         InvalidatePanBufferGeneration();
         var finalInputCenter = _panInputCenter;
-        var hadPreview = _panPreviewImage is not null;
-        if (_panPreviewImage is not null)
+        var hadPreview = _panPreviewImage is not null && !_panPreviewMovementDisabled;
+        if (hadPreview)
         {
             if ((finalInputCenter ?? _panPreviewCenter) is { } center)
             {
@@ -1781,6 +1784,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             _presentationAdapter?.RequestCamera(new MapCamera(finalCenter, Zoom));
         var pointer = _activePointer;
         _isPanning = false;
+        _panPreviewMovementDisabled = false;
         _panInputCenter = null;
         _activePointer = null;
         _previousPointer = default;

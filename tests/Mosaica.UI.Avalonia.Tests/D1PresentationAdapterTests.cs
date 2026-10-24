@@ -27,6 +27,204 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class D1PresentationAdapterTests
 {
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task StartupZoom_CompareSingleAndWorkerPairPendingPixels(bool pair, bool resultFirst)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            var adapter = control.CreatePresentationAdapterForTesting();
+            adapter.SetAttached(true);
+            var deferred = new A1DeferredAdapter(adapter);
+            await using var model = new MapModel(deferred, new MapCamera(new LngLat(0, 0), 1), new MapViewport(320, 320, 1));
+            var setup = CreatePixelContent("startup-planes", "#ff0000", "credit", PixelLineTileAtY(220));
+            var operations = new List<FrameDrawOperation>();
+            using var release = new ManualResetEventSlim();
+            var generations = 0;
+            Task? worker = null;
+            try
+            {
+                control.BeforeSeparatedGenerationForTesting = lifetime =>
+                {
+                    Interlocked.Increment(ref generations);
+                    lifetime.BeforeSeparatedSnapshotsForTesting = (geometry, labels) =>
+                        DrawTwoPlanePattern(geometry, labels, lifetime.Frame.Viewport.Metrics);
+                };
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                await Eventually(() => adapter.SessionForTesting.BranchesForTesting.Count > 0
+                    && adapter.SessionForTesting.BranchesForTesting.All(branch =>
+                    {
+                        var submission = branch.CurrentSubmission;
+                        return submission.Handle is not null && submission.Targets.Count > 0 && submission.Targets.All(target =>
+                        {
+                            var acquired = submission.Handle.TryAcquire(target.Tile);
+                            try { return acquired.Outcome.Kind == TileLoadOutcomeKind.Ready; }
+                            finally { acquired.Lease?.Dispose(); }
+                        });
+                    }));
+                window.Show();
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true
+                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == false
+                        && !control.SeparatedFramePendingForTesting;
+                });
+                if (pair)
+                {
+                    model.SetCamera(new MapCamera(new LngLat(0, 0), 1.1));
+                    await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                    await Eventually(() =>
+                    {
+                        using var capture = window.CaptureRenderedFrame();
+                        return control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                            && control.AdapterAcceptedSnapshotForTesting?.Camera.Zoom == 1.1
+                            && !control.SeparatedFramePendingForTesting;
+                    });
+                    Assert.True(Volatile.Read(ref generations) > 0);
+                }
+                var source = control.AdapterFrameLifetimeForTesting!;
+                Assert.Equal(pair, source.IsSeparated);
+                var identity = control.AdapterFrameIdentityForTesting;
+                var accepted = control.AdapterAcceptedSnapshotForTesting!;
+                var viewport = source.Frame.Viewport;
+                using var pin = source.TryAcquirePresentationReference()!;
+                if (!pair) _ = pin.GetBufferedImage();
+                Assert.True(pin.TryGetReadyImages(out var geometry, out var labels));
+                Assert.Equal(pair, labels is not null);
+                setup.Sources[0].HoldAllTiles();
+                control.BeforeSeparatedGenerationForTesting = _ =>
+                {
+                    if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                };
+                control.CustomSinkForTesting = operations.Add;
+                FrameDrawOperation Submit()
+                {
+                    var count = operations.Count;
+                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
+                    using (var context = target.CreateDrawingContext()) control.Render(context);
+                    Assert.Equal(count + 1, operations.Count);
+                    Assert.Same(source, control.AdapterFrameLifetimeForTesting);
+                    Assert.Equal(identity, control.AdapterFrameIdentityForTesting);
+                    Assert.Same(accepted, control.AdapterAcceptedSnapshotForTesting);
+                    Assert.Equal(viewport, source.Frame.Viewport);
+                    Assert.Equal(pair, source.IsSeparated);
+                    Assert.True(pin.TryGetReadyImages(out var sameGeometry, out var sameLabels));
+                    Assert.Same(geometry, sameGeometry);
+                    Assert.Same(labels, sameLabels);
+                    Assert.False(control.PanPreviewActiveForTesting);
+                    return operations.Last();
+                }
+                void Check(FrameDrawOperation op, double scale, string stage, bool showLabels = true)
+                {
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    op.RenderForTesting(feature);
+                    using var pixels = feature.Snapshot();
+                    using var expectedFeature = new InjectedSkiaFeature(320, 320, 1);
+                    var size = viewport.Metrics.LogicalSize;
+                    using (var lease = expectedFeature.Lease())
+                    {
+                        var rect = SKRect.Create((float)(160 - size.Width * scale / 2),
+                            (float)(160 - size.Height * scale / 2), (float)(size.Width * scale), (float)(size.Height * scale));
+                        lease.SkCanvas.DrawImage(geometry!, rect);
+                        if (showLabels && labels is not null) lease.SkCanvas.DrawImage(labels, rect);
+                    }
+                    using var expected = expectedFeature.Snapshot();
+                    Assert.True(expected.Pixels.SequenceEqual(pixels.Pixels),
+                        $"stage={stage} pair={pair} sequence={adapter.InputSequenceForTesting} source={viewport.Camera.Zoom} "
+                        + $"requested={model.Snapshot.Camera.Zoom} transform={op.ImageTransformForTesting} scale={scale}");
+                    if (pair && showLabels) AssertTwoPlanePattern(pixels, 160, 160, 1, scale);
+                }
+                var sourceZoom = accepted.Camera.Zoom;
+                Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, sourceZoom + 0.5)));
+                adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                Check(Submit(), Math.Sqrt(2), "first-aligned");
+                Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, sourceZoom + 0.75)));
+                var second = model.Snapshot;
+                var result = deferred.Results.Last();
+                Check(Submit(), Math.Sqrt(2), "second-pending");
+                if (resultFirst) adapter.DeliverInputOriginResultForTesting(result);
+                else await adapter.ApplyAsync(second, CancellationToken.None);
+                Check(Submit(), Math.Sqrt(2), "one-side");
+                if (resultFirst) await adapter.ApplyAsync(second, CancellationToken.None);
+                else adapter.DeliverInputOriginResultForTesting(result);
+                Check(Submit(), Math.Pow(2, 0.75), "second-aligned");
+                if (pair)
+                {
+                    var pixelsBefore = control.SeparatedPixelsForTesting;
+                    var referencesBefore = source.ReferenceCountForTesting;
+                    var operationsBefore = operations.Count;
+                    Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, sourceZoom + 0.9)));
+                    adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
+                    await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                    var failed = Submit();
+                    var reachedLabels = false;
+                    failed.BeforeReadyLabelsDrawForTesting = () =>
+                    {
+                        reachedLabels = true;
+                        throw new InvalidOperationException("labels draw fault");
+                    };
+                    using (var feature = new InjectedSkiaFeature(320, 320, 1))
+                    {
+                        Assert.Throws<InvalidOperationException>(() => failed.RenderForTesting(feature));
+                        using var partial = feature.Snapshot();
+                        Assert.Contains(partial.Pixels, IsRed);
+                        Assert.DoesNotContain(partial.Pixels, p => p == SKColors.Blue);
+                    }
+                    Assert.True(reachedLabels);
+                    Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, sourceZoom + 1.25)));
+                    var outside = model.Snapshot;
+                    var outsideResult = deferred.Results.Last();
+                    Check(Submit(), Math.Pow(2, 0.75), "failed-labels-not-committed");
+                    if (resultFirst) adapter.DeliverInputOriginResultForTesting(outsideResult);
+                    else await adapter.ApplyAsync(outside, CancellationToken.None);
+                    Check(Submit(), Math.Pow(2, 0.75), "outside-one-side-keeps-labels");
+                    if (resultFirst) await adapter.ApplyAsync(outside, CancellationToken.None);
+                    else adapter.DeliverInputOriginResultForTesting(outsideResult);
+                    Check(Submit(), Math.Pow(2, 1.25), "outside-aligned-hides-labels", false);
+                    var heldGeometryOnly = Submit();
+                    Check(heldGeometryOnly, Math.Pow(2, 1.25), "outside-drawn", false);
+                    Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, sourceZoom + 0.5)));
+                    var inside = model.Snapshot;
+                    var insideResult = deferred.Results.Last();
+                    using (var stale = new InjectedSkiaFeature(320, 320, 1))
+                    {
+                        heldGeometryOnly.RenderForTesting(stale);
+                        using var bitmap = stale.Snapshot();
+                        Assert.All(bitmap.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                    }
+                    Check(Submit(), Math.Pow(2, 1.25), "inside-pending-no-label-revival", false);
+                    if (resultFirst) adapter.DeliverInputOriginResultForTesting(insideResult);
+                    else await adapter.ApplyAsync(inside, CancellationToken.None);
+                    Check(Submit(), Math.Pow(2, 1.25), "inside-one-side-no-label-revival", false);
+                    if (resultFirst) await adapter.ApplyAsync(inside, CancellationToken.None);
+                    else adapter.DeliverInputOriginResultForTesting(insideResult);
+                    Check(Submit(), Math.Sqrt(2), "inside-aligned-restores-labels");
+                    Assert.Equal(pixelsBefore, control.SeparatedPixelsForTesting);
+                    Assert.Equal(referencesBefore + operations.Count - operationsBefore, source.ReferenceCountForTesting);
+                }
+                worker = control.SeparatedFrameTaskForTesting;
+            }
+            finally
+            {
+                release.Set();
+                control.CustomSinkForTesting = null;
+                foreach (var operation in operations) operation.Dispose();
+                setup.Sources[0].ReleaseHeldTile();
+                if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(5));
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Theory]
     [InlineData(false, true)]
     [InlineData(true, true)]
     public async Task PanRelease_PreservesPointerTranslationAtEveryInputBoundary(bool resultFirst, bool zoomFirst)

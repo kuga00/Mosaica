@@ -374,6 +374,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly RetainedImageTransform? _imageTransform;
     private readonly PanPreviewDisplayEligibility? _imageEligibility;
     private Action? _imageDrawSucceeded;
+    internal Action? BeforeReadyLabelsDrawForTesting { get; set; }
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
     private bool _disposed;
@@ -794,8 +795,11 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                         canvas.DrawImage(_readyImage!, SKRect.Create(
                             (float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height));
                         if (_readyLabels is not null)
+                        {
+                            BeforeReadyLabelsDrawForTesting?.Invoke();
                             canvas.DrawImage(_readyLabels, SKRect.Create(
                                 (float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height));
+                        }
                     }
                     finally { canvas.RestoreToCount(checkpoint); }
                 });

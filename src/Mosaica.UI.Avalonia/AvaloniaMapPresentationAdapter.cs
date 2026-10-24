@@ -111,7 +111,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private MapSnapshot? _imageAppliedSnapshot;
     private PanPreviewDisplayEligibility? _imageEligibility;
     private sealed record DrawnMapping(AcceptedFrameLifetime Source, MapSnapshot Accepted,
-        ViewportSnapshot Target, Size Visible, RetainedImageTransform Transform, long Ordinal);
+        ViewportSnapshot Target, Size Visible, RetainedImageTransform Transform, bool ShowLabels, long Ordinal);
     private AcceptedFrameLifetime? _mappingSource;
     private DrawnMapping? _drawnMapping;
     private PanPreviewDisplayEligibility? _heldMappingEligibility;
@@ -252,7 +252,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 _heldMappingEligibility?.Invalidate();
                 _heldMappingEligibility = null;
                 Action? succeeded = null;
-                if (!reference.IsSeparated && _mappingOrdinal < long.MaxValue)
+                if (_mappingOrdinal < long.MaxValue)
                 {
                     var source = reference.Lifetime;
                     if (!ReferenceEquals(_mappingSource, source))
@@ -264,7 +264,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                     var sequence = _inputSequence;
                     var targetSnapshot = display.Snapshot;
                     var token = display.Eligibility;
-                    var mapping = new DrawnMapping(source, accepted!, display.Target, visible, display.Transform, ordinal);
+                    var mapping = new DrawnMapping(source, accepted!, display.Target, visible, display.Transform,
+                        display.Labels is not null, ordinal);
                     succeeded = () =>
                     {
                         lock (_gate)
@@ -285,9 +286,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 || _disposed || _unavailable || !_attached || _stopped || _snapshot is null || accepted is null
                 || _imageInputState == ImageInputState.Suppressed || held.Visible != visible
                 || !SameMappingInputs(held.Accepted, accepted) || !SameMappingInputs(held.Accepted, _snapshot)
-                || !reference.TryGetReadyImages(out var image, out _)) return null;
+                || !reference.TryGetReadyImages(out var image, out var labels)
+                || (held.ShowLabels && labels is null)) return null;
             return new FrameDrawOperation(reference, new SizeD(visible.Width, visible.Height),
-                trace, sink, image, held.Transform, eligibility);
+                trace, sink, image, held.Transform, eligibility, held.ShowLabels ? labels : null);
         }
     }
 

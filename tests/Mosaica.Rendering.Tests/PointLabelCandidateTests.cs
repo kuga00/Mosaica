@@ -14,6 +14,66 @@ namespace Mosaica.Rendering.Tests;
 public sealed class PointLabelCandidateTests
 {
     [Fact]
+    public async Task FrameStyleEvaluation_IsSharedWithinInvocationAndReevaluatedForNextFrameAndZoom()
+    {
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(StyleJson("A", "", textSizeJson:
+            "{\"stops\":[[0,16],[1,32]]}")), new StyleBaseLocation("base"));
+        await using var runtime = CreateRuntimeFromContext(context);
+        using var prepared = PreparePoints(runtime,
+            new TileLocalPoint(1024, 2048), new TileLocalPoint(2048, 2048), new TileLocalPoint(3072, 2048));
+        var evaluations = new List<int>();
+        var planner = new PointLabelCandidatePlanner(runtime, new PointLabelCandidatePlannerTestHooks
+        {
+            BeforeFrameStyleEvaluation = () => evaluations.Add(1),
+        });
+        var visible = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
+        var first = planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0)));
+        Assert.Equal(3, first.Candidates.Count);
+        Assert.Single(evaluations);
+        Assert.All(first.Candidates, c => Assert.Equal(16, c.Layout.TextSizeLogical));
+        evaluations.Clear();
+        var same = planner.PrepareFrame(visible, Viewport(0, new WorldXY(0, 0)));
+        Assert.Single(evaluations);
+        Assert.Equal(first.AllCandidates.Select(ProjectCandidate), same.AllCandidates.Select(ProjectCandidate));
+        for (var i = 0; i < first.Candidates.Count; i++)
+        {
+            var a = first.Candidates[i].Layout;
+            var b = same.Candidates[i].Layout;
+            Assert.Equal(
+                a.Glyphs.Select(g => (g.CodePoint, g.BaselineX, g.BaselineY, g.LineIndex, g.LogicalCell)),
+                b.Glyphs.Select(g => (g.CodePoint, g.BaselineX, g.BaselineY, g.LineIndex, g.LogicalCell)));
+            Assert.Equal(a.Color, b.Color);
+            Assert.Equal(a.HaloColor, b.HaloColor);
+            Assert.Equal(a.HaloWidth, b.HaloWidth);
+            Assert.Equal(a.HaloBlur, b.HaloBlur);
+            Assert.Equal(a.Opacity, b.Opacity);
+        }
+        evaluations.Clear();
+        var zoomed = planner.PrepareFrame(visible, Viewport(1, new WorldXY(0, 0)));
+        Assert.Single(evaluations);
+        Assert.Equal(3, zoomed.Candidates.Count);
+        Assert.All(zoomed.Candidates, c => Assert.Equal(32, c.Layout.TextSizeLogical));
+    }
+
+    [Fact]
+    public async Task FrameStyleEvaluation_DistinctSymbolReferencesAreNotMerged()
+    {
+        await using var runtime = CreateRuntimeFromStyle(LayeredStyle(("one", "A"), ("two", "A")));
+        using var prepared = PreparePoints(runtime, new TileLocalPoint(2048, 2048), new TileLocalPoint(2400, 2048));
+        var evaluations = 0;
+        var planner = new PointLabelCandidatePlanner(runtime, new PointLabelCandidatePlannerTestHooks
+        {
+            BeforeFrameStyleEvaluation = () => evaluations++,
+        });
+        var frame = planner.PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0, new WorldXY(0, 0)));
+        Assert.Equal(4, frame.Candidates.Count);
+        Assert.Equal(2, evaluations);
+        Assert.Equal(2, frame.Candidates.Select(c => c.Layout.LabelIdentity.StyleLayerId).Distinct().Count());
+    }
+
+    [Fact]
     public async Task P94c_A1_FrameDiagnosticsSeparateCandidateAndCollisionStagesAndDiagnosticsOffIsEquivalent()
     {
         var style = string.Concat(
@@ -97,9 +157,14 @@ public sealed class PointLabelCandidateTests
             {
                 new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)),
             };
-            var frame = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            var frameStyleEvaluations = 0;
+            var frame = new PointLabelCandidatePlanner(runtime, new PointLabelCandidatePlannerTestHooks
+            {
+                BeforeFrameStyleEvaluation = () => frameStyleEvaluations++,
+            }).PrepareFrame(
                 visible,
                 Viewport(0, new WorldXY(0, 0)));
+            Assert.Equal(2, frameStyleEvaluations);
             var winners = LabelCandidateResolver.Resolve(
                 frame.AllCandidates,
                 new LabelCollisionIndex(),

@@ -484,6 +484,7 @@ internal sealed class PositionedGlyph
 /// <summary>Optional deterministic seams used by the acceptance tests.</summary>
 internal sealed class PointLabelCandidatePlannerTestHooks
 {
+    internal Action? BeforeFrameStyleEvaluation { get; init; }
     internal Action? BeforeRetry { get; init; }
     internal Action<PreparedSymbolTileData>? BeforePreparedCandidateCommit { get; init; }
     internal Action<PreparedLabelData>? BeforeCandidateCommit { get; init; }
@@ -846,6 +847,17 @@ internal sealed class PointLabelCandidatePlanner
 
         _testHooks?.BeforeRetry?.Invoke();
         var projector = new ScreenProjector(viewport);
+        var frameStyles = new Dictionary<CompiledSymbolStyle, FrameSymbolStyle?>(
+            ReferenceComparer<CompiledSymbolStyle>.Instance);
+        FrameSymbolStyle? EvaluateStyle(CompiledSymbolStyle symbol)
+        {
+            if (!frameStyles.TryGetValue(symbol, out var style))
+            {
+                style = TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var evaluated) ? evaluated : null;
+                frameStyles.Add(symbol, style);
+            }
+            return style;
+        }
         var textBundles = new List<TextGlyphBundle>();
         // A line path is frame-local.  Build and sample it exactly once for
         // each visible line label/placement, then reuse the immutable result
@@ -899,7 +911,7 @@ internal sealed class PointLabelCandidatePlanner
                 {
                     FrameSymbolStyle? frameStyle = null;
                     if (label.Layer.Symbol is { } lineSymbol
-                        && TryEvaluateFrameStyle(lineSymbol, viewport.Camera.Zoom, out var evaluatedStyle))
+                        && EvaluateStyle(lineSymbol) is { } evaluatedStyle)
                     {
                         frameStyle = evaluatedStyle;
                     }
@@ -967,6 +979,7 @@ internal sealed class PointLabelCandidatePlanner
                             viewport,
                             projector,
                             lineSelection,
+                            EvaluateStyle,
                             out var bundle))
                     {
                         textBundles.Add(bundle);
@@ -1111,6 +1124,7 @@ internal sealed class PointLabelCandidatePlanner
                 // required label-level round-robin order.
                 if (label.Geometry.IsLine && candidateLineSelection is { } repeatSelection)
                 {
+                    var repeatStyle = label.Layer.Symbol is { } repeatSymbol ? EvaluateStyle(repeatSymbol) : null;
                     var repeatBatch = BuildLineRepeatCandidateBatch(
                         item.Prepared,
                         label,
@@ -1124,24 +1138,14 @@ internal sealed class PointLabelCandidatePlanner
                         item.Origin,
                         hostingFrame,
                         presentationLease,
+                        repeatStyle,
                         out var labelPrerequisitesSettled);
                     linePhaseInputSettled &= labelPrerequisitesSettled;
                     if (repeatBatch is not null)
                     {
-                        repeatBatch.Rebuild = () =>
-                        {
-                            var rebuilt = RebuildLineRepeatCandidateBatch(
-                                repeatBatch,
-                                viewport,
-                                projector,
-                                textAdmission,
-                                spriteRatio,
-                                lineIconIntent,
-                                hostingFrame,
-                                presentationLease,
-                                out var rebuiltSettled);
-                            return new LineRepeatCandidateBuildResult(rebuilt, rebuiltSettled);
-                        };
+                        repeatBatch.Rebuild = CreateLineRepeatRebuild(
+                            repeatBatch, viewport, projector, textAdmission, spriteRatio,
+                            lineIconIntent, hostingFrame, presentationLease, repeatStyle);
                         lineBatches.Add(repeatBatch);
                     }
 
@@ -1160,7 +1164,8 @@ internal sealed class PointLabelCandidatePlanner
                     textAdmission,
                     item.Origin,
                     hostingFrame,
-                    presentationLease);
+                    presentationLease,
+                    EvaluateStyle);
                 candidate = AttachCompositeIdentity(candidate, item.CompositeSource, label.Identity);
                 if (candidate is not null && hostingFrame is { } candidateFrame)
                 {
@@ -1458,6 +1463,7 @@ internal sealed class PointLabelCandidatePlanner
         MapPresentationOrigin origin,
         HostingFrameId? hostingFrame,
         LabelPathPresentationLease? presentationLease,
+        FrameSymbolStyle? style,
         out bool prerequisitesSettled)
     {
         prerequisitesSettled = true;
@@ -1484,9 +1490,7 @@ internal sealed class PointLabelCandidatePlanner
 
         }
 
-        var symbol = label.Layer.Symbol;
-        if (symbol is null
-            || !TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)
+        if (style is null
             || style.Placement is not (SymbolPlacement.Line or SymbolPlacement.LineCenter))
         {
             return null;
@@ -1756,6 +1760,25 @@ internal sealed class PointLabelCandidatePlanner
         return batch;
     }
 
+    // Create this closure outside PrepareFrame's scope so it cannot retain the
+    // invocation-local style dictionary through a compiler-generated display class.
+    private Func<LineRepeatCandidateBuildResult> CreateLineRepeatRebuild(
+        LineRepeatCandidateBatch seed,
+        ViewportSnapshot viewport,
+        ScreenProjector projector,
+        TextWorkingSetAdmission textAdmission,
+        SpritePixelRatio? spriteRatio,
+        FrameIconIntent? iconIntent,
+        HostingFrameId? hostingFrame,
+        LabelPathPresentationLease? presentationLease,
+        FrameSymbolStyle? style) => () =>
+        {
+            var rebuilt = RebuildLineRepeatCandidateBatch(
+                seed, viewport, projector, textAdmission, spriteRatio, iconIntent,
+                hostingFrame, presentationLease, style, out var settled);
+            return new LineRepeatCandidateBuildResult(rebuilt, settled);
+        };
+
     private LineRepeatCandidateBatch? RebuildLineRepeatCandidateBatch(
         LineRepeatCandidateBatch seed,
         ViewportSnapshot viewport,
@@ -1765,12 +1788,12 @@ internal sealed class PointLabelCandidatePlanner
         FrameIconIntent? iconIntent,
         HostingFrameId? hostingFrame,
         LabelPathPresentationLease? presentationLease,
+        FrameSymbolStyle? style,
         out bool prerequisitesSettled)
     {
         prerequisitesSettled = true;
         if (seed.Prepared.IsDisposed
-            || seed.Label.Layer.Symbol is not { } symbol
-            || !TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)
+            || style is null
             || style.Placement != SymbolPlacement.Line)
         {
             return null;
@@ -1801,6 +1824,7 @@ internal sealed class PointLabelCandidatePlanner
             seed.Origin,
             hostingFrame,
             presentationLease,
+            style,
             out prerequisitesSettled);
         if (rebuilt is not null) rebuilt.Rebuild = seed.Rebuild;
         return rebuilt;
@@ -3175,6 +3199,7 @@ internal sealed class PointLabelCandidatePlanner
         ViewportSnapshot viewport,
         ScreenProjector projector,
         LineFrameSelection? lineSelection,
+        Func<CompiledSymbolStyle, FrameSymbolStyle?> evaluateStyle,
         out TextGlyphBundle bundle)
     {
         bundle = null!;
@@ -3187,7 +3212,7 @@ internal sealed class PointLabelCandidatePlanner
 
         var symbol = label.Layer.Symbol;
         if (symbol is null
-            || !TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style)
+            || evaluateStyle(symbol) is not { } style
             || (label.Geometry.IsPoint && style.Placement != SymbolPlacement.Point)
             || (label.Geometry.IsLine
                 && ((label.Geometry.IsPolygon
@@ -3384,11 +3409,12 @@ internal sealed class PointLabelCandidatePlanner
         TextWorkingSetAdmission textAdmission,
         MapPresentationOrigin origin,
         HostingFrameId? hostingFrame,
-        LabelPathPresentationLease? presentationLease)
+        LabelPathPresentationLease? presentationLease,
+        Func<CompiledSymbolStyle, FrameSymbolStyle?> evaluateStyle)
     {
         var symbol = label.Layer.Symbol;
         if (symbol is null) return null;
-        if (!TryEvaluateFrameStyle(symbol, viewport.Camera.Zoom, out var style))
+        if (evaluateStyle(symbol) is not { } style)
         {
             if (hostingFrame is { } styleFrame)
             {
@@ -4133,11 +4159,12 @@ internal sealed class PointLabelCandidatePlanner
         return result.IsSuccess ? result.Value : SymbolPlacement.Point;
     }
 
-    private static bool TryEvaluateFrameStyle(
+    private bool TryEvaluateFrameStyle(
         CompiledSymbolStyle symbol,
         double zoom,
         out FrameSymbolStyle style)
     {
+        _testHooks?.BeforeFrameStyleEvaluation?.Invoke();
         var context = new StyleEvaluationContext(zoom, null);
         if (!Try(symbol.Placement, context, out var placement)
             || !Try(symbol.Spacing, context, out var spacing)

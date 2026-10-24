@@ -27,6 +27,135 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class D1PresentationAdapterTests
 {
     [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PanRelease_PreservesPointerTranslationAtEveryInputBoundary(bool resultFirst, bool zoomFirst)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            var adapter = control.CreatePresentationAdapterForTesting();
+            adapter.SetAttached(true);
+            var deferred = new A1DeferredAdapter(adapter);
+            var tile = new TilePlacement(new TileId(3, 4, 4), 0);
+            var world = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256), new TileGeometryContext(tile, 512));
+            await using var model = new MapModel(deferred, new MapCamera(WebMercator.Unproject(world), 3), new MapViewport(320, 320, 1));
+            var setup = CreatePixelContent("release-boundaries", "#ff0000", "credit", PixelLineTileAtY(220));
+            var operations = new List<PanPreviewDrawOperation>();
+            try
+            {
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                await Eventually(() => adapter.SessionForTesting.BranchesForTesting.All(branch =>
+                {
+                    var submission = branch.CurrentSubmission;
+                    return submission.Handle is not null && submission.Targets.Count > 0 && submission.Targets.All(target =>
+                    {
+                        var acquired = submission.Handle.TryAcquire(target.Tile);
+                        try { return acquired.Outcome.Kind == TileLoadOutcomeKind.Ready; }
+                        finally { acquired.Lease?.Dispose(); }
+                    });
+                }) && adapter.SessionForTesting.BranchesForTesting.Count > 0);
+                window.Show();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true;
+                });
+                setup.Sources[0].HoldAllTiles();
+                if (zoomFirst)
+                {
+                    Assert.True(adapter.RequestCamera(new MapCamera(model.Snapshot.Camera.Center, 3.25)));
+                    adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
+                    await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                }
+                var beforeCamera = model.Snapshot.Camera;
+                window.MouseDown(new Point(160, 160), MouseButton.Left);
+                window.MouseMove(new Point(160, 180));
+                var preview = Assert.IsType<PanPreviewImage>(control.PanPreviewImageForTesting);
+                var pixelViewport = preview.Viewport;
+                var owner = control.AdapterFrameLifetimeForTesting;
+                var accepted = control.AdapterAcceptedSnapshotForTesting;
+                var visual = control.PanPreviewVisualCenterForTesting;
+                Assert.False(control.PanBufferGenerationPendingForTesting);
+                control.PanPreviewCustomSinkForTesting = operations.Add;
+                SKBitmap DrawBoundary(string boundary)
+                {
+                    var count = operations.Count;
+                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
+                    using (var context = target.CreateDrawingContext()) control.Render(context);
+                    Assert.Equal(count + 1, operations.Count);
+                    Assert.Same(preview, control.PanPreviewImageForTesting);
+                    Assert.Equal(pixelViewport, preview.Viewport);
+                    Assert.Equal(visual, control.PanPreviewVisualCenterForTesting);
+                    Assert.Same(owner, control.AdapterFrameLifetimeForTesting);
+                    Assert.Same(accepted, control.AdapterAcceptedSnapshotForTesting);
+                    using var pixelsTarget = new RenderTargetBitmap(new PixelSize(320, 320));
+                    using (var context = pixelsTarget.CreateDrawingContext()) context.Custom(operations.Last());
+                    using var stream = new MemoryStream();
+                    pixelsTarget.Save(stream, PngBitmapEncoderOptions.Default); stream.Position = 0;
+                    var pixels = SKBitmap.Decode(stream)!;
+                    var expectedRow = 160 - 36 * Math.Pow(2, beforeCamera.Zoom - 3) + 20;
+                    Assert.True(Math.Abs(RedRowCenterAtX(pixels, 160) - expectedRow) <= 2,
+                        $"boundary={boundary} row={RedRowCenterAtX(pixels, 160)} expected={expectedRow}; "
+                        + $"request={model.Snapshot.Revision}/{model.Snapshot.Camera} applied={adapter.SnapshotForTesting?.Revision}; "
+                        + $"previewCamera={pixelViewport.Camera} visual={visual}");
+                    return pixels;
+                }
+                using var dragged = DrawBoundary("dragging");
+                window.MouseUp(new Point(160, 180), MouseButton.Left);
+                var releaseSnapshot = model.Snapshot;
+                var releaseResult = deferred.Results.Last();
+                AssertCameraNear(CenterAfterPointerMove(beforeCamera, new Point(160, 160), new Point(160, 180)),
+                    beforeCamera.Zoom, releaseSnapshot.Camera);
+                using var pending = DrawBoundary("up-pending");
+                if (resultFirst) adapter.DeliverInputOriginResultForTesting(releaseResult);
+                else await adapter.ApplyAsync(releaseSnapshot, CancellationToken.None);
+                using var half = DrawBoundary(resultFirst ? "result-only" : "apply-only");
+                if (resultFirst) await adapter.ApplyAsync(releaseSnapshot, CancellationToken.None);
+                else adapter.DeliverInputOriginResultForTesting(releaseResult);
+                using var aligned = DrawBoundary("aligned");
+                var releasedRow = RedRowCenterAtX(aligned, 160);
+                Assert.True(adapter.RequestCamera(new MapCamera(releaseSnapshot.Camera.Center, beforeCamera.Zoom + 0.25)));
+                adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                // Independent zoom about visible centre; the preceding 20px pan
+                // must scale once, not disappear or be added a second time.
+                using var zoomTarget = new RenderTargetBitmap(new PixelSize(320, 320));
+                using (var context = zoomTarget.CreateDrawingContext()) control.Render(context);
+                var zoomOperation = operations.Last();
+                using var zoomPixelsTarget = new RenderTargetBitmap(new PixelSize(320, 320));
+                using (var context = zoomPixelsTarget.CreateDrawingContext()) context.Custom(zoomOperation);
+                using var zoomStream = new MemoryStream();
+                zoomPixelsTarget.Save(zoomStream, PngBitmapEncoderOptions.Default); zoomStream.Position = 0;
+                using var zoomPixels = SKBitmap.Decode(zoomStream)!;
+                Assert.InRange(RedRowCenterAtX(zoomPixels, 160),
+                    160 + (releasedRow - 160) * Math.Pow(2, 0.25) - 2,
+                    160 + (releasedRow - 160) * Math.Pow(2, 0.25) + 2);
+                window.MouseDown(new Point(160, 160), MouseButton.Left);
+                using var downTarget = new RenderTargetBitmap(new PixelSize(320, 320));
+                using (var context = downTarget.CreateDrawingContext()) control.Render(context);
+                using var downPixelsTarget = new RenderTargetBitmap(new PixelSize(320, 320));
+                using (var context = downPixelsTarget.CreateDrawingContext()) context.Custom(operations.Last());
+                using var downStream = new MemoryStream();
+                downPixelsTarget.Save(downStream, PngBitmapEncoderOptions.Default); downStream.Position = 0;
+                using var downPixels = SKBitmap.Decode(downStream)!;
+                Assert.InRange(RedRowCenterAtX(downPixels, 160) - RedRowCenterAtX(zoomPixels, 160), -2, 2);
+            }
+            finally
+            {
+                control.PanPreviewCustomSinkForTesting = null;
+                foreach (var operation in operations) operation.Dispose();
+                setup.Sources[0].ReleaseHeldTile();
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Theory]
     [InlineData(false, "draw")]
     [InlineData(true, "draw")]
     [InlineData(false, "undrawn")]
@@ -1410,10 +1539,7 @@ public sealed class D1PresentationAdapterTests
         var preview = Assert.IsType<PanPreviewImage>(control.PanPreviewImageForTesting);
         var size = preview.Viewport.Metrics.LogicalSize;
         var dpi = preview.Viewport.Metrics.DeviceScale;
-        var visual = control.PanPreviewVisualCenterForTesting
-            ?? WebMercator.Unproject(preview.Viewport.Camera.CenterWorld);
-        var source = new ViewportSnapshot(new CameraState(WebMercator.Project(visual),
-            preview.Viewport.Camera.Zoom, 0, Insets.Zero), preview.Viewport.Metrics);
+        var source = preview.Viewport;
         // Project the requested centre into the captured pixel viewport, then
         // position that point at the visible centre. No production transform helper.
         var anchor = new ScreenProjector(source).Project(new RenderInputPoint.World(WebMercator.Project(target.Center)));

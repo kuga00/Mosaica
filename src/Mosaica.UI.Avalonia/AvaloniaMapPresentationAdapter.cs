@@ -331,10 +331,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             if (!TryGetImageTargetLocked(accepted, visible, out var target) || !preview.IsDisplayEligible) return null;
             var viewport = CreateViewport(target!.Camera, target.Viewport);
-            var source = visualCenter is { } center ? new ViewportSnapshot(
-                new CameraState(WebMercator.Project(center), preview.Viewport.Camera.Zoom,
-                    preview.Viewport.Camera.BearingDegrees, preview.Viewport.Camera.PaddingLogical), preview.Viewport.Metrics)
-                : preview.Viewport;
+            // Pixels keep their captured world origin. The target camera already
+            // includes the pan, so replacing this origin with visualCenter would
+            // cancel that translation when the pointer is released.
+            var source = preview.Viewport;
             if (!RetainedImageTransform.TryCreate(source, viewport, out var transform, allowExtendedZoom: true)) return null;
             var scale = transform.Destination.Width / preview.Viewport.Metrics.LogicalSize.Width;
             var pixels = preview.RasterBounds;

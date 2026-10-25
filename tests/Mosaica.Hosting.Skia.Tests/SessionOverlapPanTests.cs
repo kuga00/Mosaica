@@ -17,6 +17,113 @@ public sealed partial class SessionOverlapPanTests
     private static readonly TileId A = new(14, 8192, 8192), B = new(14, 8193, 8192), C = new(14, 8194, 8192);
 
     [Theory]
+    [InlineData("off")]
+    [InlineData("multi")]
+    [InlineData("zoom")]
+    public async Task SymbolPanOutsideOptInSingleSourceConditionsStillRecreates(string condition)
+    {
+        await using var fixture = await Fixture.Create(retained: condition != "off", multiple: condition == "multi",
+            visibleText: true, pointPayload: true);
+        var runtime = fixture.Session.RuntimeForTesting;
+        var branches = fixture.Session.BranchesForTesting.ToArray();
+        var requested = At(192);
+        if (condition == "zoom") requested = new ViewportSnapshot(new CameraState(
+            requested.Camera.CenterWorld, 14.25, 0, Insets.Zero), requested.Metrics);
+        fixture.Session.SetViewport(requested);
+        Assert.NotSame(runtime, fixture.Session.RuntimeForTesting);
+        Assert.All(fixture.Session.BranchesForTesting, branch => Assert.DoesNotContain(branch, branches));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task VisibleTextReversePreservesTilesAndReplansCurrentLabels(bool visibleText, bool holdInitial)
+    {
+        await using var fixture = await Fixture.Create(retained: true, budget: 16L * 1024 * 1024,
+            residencyClock: new ReverseClock(), visibleText: visibleText, pointPayload: true);
+        var session = fixture.Session;
+        using var changed = new SemaphoreSlim(0);
+        session.FrameInvalidated += (_, _) => changed.Release();
+        SourceTileBranch? originalBranch = null;
+        object? originalCoordinator = null;
+        SkiaPreparedTile? originalRaw = null;
+        MultiSourceMapFrame? saved = null;
+        object? priorPlan = null;
+        var stage = 0;
+        try
+        {
+        foreach (var left in new[] { 128, 640, 128 })
+        {
+            fixture.ReleaseC.TrySetResult();
+            session.SetViewport(At(left));
+            await fixture.Ready();
+            await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            MultiSourceMapFrame? ready = null;
+            while (ready is null)
+            {
+                var candidate = session.TryAcquireFrame();
+                if (candidate is not null)
+                {
+                    if (candidate.IsComplete && candidate.Viewport == At(left)
+                        && (!visibleText || candidate.LabelPlanForTesting.Placements.Count > 0)) ready = candidate;
+                    else candidate.Dispose();
+                }
+                if (ready is null) await changed.WaitAsync(timeout.Token);
+            }
+            var frame = ready;
+            try
+            {
+            var branch = Assert.Single(session.BranchesForTesting);
+            originalBranch ??= branch; originalCoordinator ??= branch.Coordinator;
+            var item = frame.Items.First(item => item.Placement.Tile == (left == 128 ? A : B));
+            using var pin = item.Lease.AcquireDrawPin();
+            if (left == 128 && originalRaw is not null) Assert.Same(originalRaw, pin.Raw);
+            originalRaw ??= pin.Raw;
+            Assert.Same(originalBranch, branch);
+            Assert.Same(originalCoordinator, branch.Coordinator);
+            if (priorPlan is not null) Assert.NotSame(priorPlan, frame.LabelPlanForTesting);
+            priorPlan = frame.LabelPlanForTesting;
+            using var geometry = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            using var labels = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            geometry.Canvas.Clear(SKColors.Transparent); labels.Canvas.Clear(SKColors.Transparent);
+            frame.RenderSeparated(geometry, labels);
+            using var labelImage = labels.OwnedSurface!.Snapshot();
+            using var labelPixels = SKBitmap.FromImage(labelImage);
+            Assert.Equal(visibleText, labelPixels.Pixels.Any(pixel => pixel.Alpha > 0));
+            using var geometryImage = geometry.OwnedSurface!.Snapshot();
+            using var geometryPixels = SKBitmap.FromImage(geometryImage);
+            Assert.Equal(new SKColor(85, 0, 170, 192), geometryPixels.GetPixel(136, 40));
+            Assert.Equal(1, fixture.Fetches[A]);
+            Assert.Equal(stage == 0 ? 2 : 3, fixture.Decodes);
+            Assert.Equal(stage == 0 ? 4 : 6, session.TileLayerContextForTesting!.DiagnosticsForTesting.GeneratedImages);
+            if (visibleText)
+            {
+                Assert.Equal(2, frame.LabelPlanForTesting.Placements.Count);
+                // Point anchors are local(272,176), viewport top=128.
+                Assert.Contains(frame.LabelPlanForTesting.Placements, placement =>
+                    Math.Abs(placement.ScreenPosition.X - (512 + 272 - left)) < 1e-6);
+                if (saved is not null)
+                {
+                    Assert.Equal(At(128), saved.Viewport);
+                    Assert.Contains(saved.LabelPlanForTesting.Placements, placement =>
+                        Math.Abs(placement.ScreenPosition.X - 656) < 1e-6);
+                }
+                var expectedX = 512 + 272 - left;
+                Assert.Contains(Enumerable.Range(Math.Max(0, expectedX - 24), 48)
+                    .SelectMany(x => Enumerable.Range(24, 48).Select(y => labelPixels.GetPixel(x, y))), color => color.Alpha > 0);
+            }
+            if (stage == 0 && holdInitial) saved = frame;
+            stage++;
+            }
+            finally { if (!ReferenceEquals(saved, frame)) frame.Dispose(); }
+        }
+        }
+        finally { saved?.Dispose(); }
+    }
+
+    [Theory]
     [InlineData(false, false, false)]
     [InlineData(false, true, false)]
     [InlineData(true, false, false)]
@@ -763,9 +870,12 @@ public sealed partial class SessionOverlapPanTests
 
         private bool _failC;
         private bool _varyingPayload;
+        private bool _visibleText;
+        private bool _pointPayload;
         public static async Task<Fixture> Create(bool multiple = false, bool waitReady = true, bool failC = false,
             bool retained = false, long budget = 64L * 1024 * 1024, bool symbol = false,
-            TimeProvider? residencyClock = null, bool varyingPayload = false)
+            TimeProvider? residencyClock = null, bool varyingPayload = false, bool visibleText = false,
+            bool pointPayload = false)
         {
             const string json = """
                 {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
@@ -780,10 +890,12 @@ public sealed partial class SessionOverlapPanTests
                     .Replace("\"layers\":[", "\"layers\":[{\"id\":\"tfill\",\"type\":\"fill\",\"source\":\"t\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#00ff00\"}},", StringComparison.Ordinal)
                 : json;
             if (symbol) document = document.Replace("\"layers\":[", "\"layers\":[{\"id\":\"label\",\"type\":\"symbol\",\"source\":\"s\",\"source-layer\":\"land\",\"layout\":{\"text-field\":\"\"}},", StringComparison.Ordinal);
-            var fixture = new Fixture { Context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(document), new StyleBaseLocation("base")), _failC = failC, _varyingPayload = varyingPayload };
+            if (visibleText) document = document.Replace("\"version\":8,", "\"version\":8,\"glyphs\":\"offline/{fontstack}/{range}.pbf\",", StringComparison.Ordinal)
+                .Replace("\"layers\":[", "\"layers\":[{\"id\":\"place\",\"type\":\"symbol\",\"source\":\"s\",\"source-layer\":\"places\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"Test\"],\"text-size\":24,\"text-allow-overlap\":true}},", StringComparison.Ordinal);
+            var fixture = new Fixture { Context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(document), new StyleBaseLocation("base")), _failC = failC, _varyingPayload = varyingPayload, _visibleText = visibleText, _pointPayload = pointPayload };
             fixture.Session = new MultiSourceMapSession(At(128), coordinatorOptions: new TileLoadCoordinatorOptions(1, 1, 4)
             {
-                Decoder = payload => { Interlocked.Increment(ref fixture._decodes); return varyingPayload ? MvtDecoder.Decode(payload) : Geometry(); },
+                Decoder = payload => { Interlocked.Increment(ref fixture._decodes); return varyingPayload || pointPayload ? MvtDecoder.Decode(payload) : Geometry(); },
                 MaxOffscreenReadyTiles = residencyClock is null ? 0 : 2,
                 OffscreenReadyLifetime = TimeSpan.FromSeconds(5),
                 ReadyTimeProvider = residencyClock ?? TimeProvider.System
@@ -829,6 +941,9 @@ public sealed partial class SessionOverlapPanTests
                 if (_failC) throw new InvalidOperationException("C source failure");
             }
             else await ReleaseInitial.Task.WaitAsync(cancellationToken);
+            if (_pointPayload) return MvtFetchResult.FromData(tile, Convert.FromHexString(
+                "1A1E0A046C616E6412111803220D098004C0021A400000407F000F2880047802"
+                + "1A180A06706C6163657312091801220509A004E0022880047802"));
             if (!_varyingPayload) return MvtFetchResult.FromData(tile, [1]);
             // Public MVT: extent512, rectangle32x32 at y160. Zigzag x values
             // encode known, non-overlapping A128/A-new192/B256/C320 marker regions.
@@ -837,7 +952,8 @@ public sealed partial class SessionOverlapPanTests
                 "1A1E0A046C616E6412111803220D09" + x + "C0021A400000407F000F2880047802"));
         }
         public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
-            => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
+            => ValueTask.FromResult<StyleAssetResult>(_visibleText
+                ? StyleAssetResult.FromFound(MultiSourceMapSessionTests.GlyphPbf(65)) : StyleAssetResult.FromNotFound());
         public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken)
             => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
         public async ValueTask DisposeAsync()

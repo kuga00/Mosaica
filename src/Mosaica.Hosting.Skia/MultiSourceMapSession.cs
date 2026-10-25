@@ -574,7 +574,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         restartMonitor = false;
         if (!_running || !_hasCurrentSubmission || _runtime is null || _runtimeBinding is null
             || _preparer is null || _labelPass is null || _style is null || _branches.Length == 0
-            || _style.Layers.Any(layer => layer.Type == StyleLayerType.Symbol)
+            || (_style.Layers.Any(layer => layer.Type == StyleLayerType.Symbol)
+                && (_tileLayerContext is null || _bindings.Length != 1 || _branches.Length != 1))
             || viewport.Metrics != _viewport.Metrics
             || viewport.Camera.Zoom != _viewport.Camera.Zoom
             || viewport.Camera.BearingDegrees != _viewport.Camera.BearingDegrees

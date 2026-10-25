@@ -18,6 +18,78 @@ public sealed class MultiSourceMapSessionTests
     private const int RequiredReadinessRepetitions = 10;
 
     [Fact]
+    public async Task OptInPanKeepsRuntimeWhilePendingGlyphUsesLatestViewport()
+    {
+        var start = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        var context = GlobalMixedLabelContext(); var resolver = new BlockingResolver();
+        await using var session = new MultiSourceMapSession(start, enableRetainedTilePresentation: true);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using var partial = await AcquireAsync(session, f => !f.IsComplete && f.Items.Count > 0);
+        await resolver.GlyphStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var runtime = session.RuntimeForTesting;
+        var branch = Assert.Single(session.BranchesForTesting);
+        // A quarter logical pixel pan; canonical tile and zoom remain unchanged.
+        var meters = 2 * WebMercator.WorldExtentMeters / 512;
+        var moved = new ViewportSnapshot(new CameraState(new WorldXY(.25 * meters, 0), 0, 0, Insets.Zero), start.Metrics);
+        session.SetViewport(moved);
+        Assert.Same(runtime, session.RuntimeForTesting);
+        Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+        resolver.ReleaseGlyph.TrySetResult(StyleAssetResult.FromFound(GlyphPbf(65, 66)));
+        using var final = await AcquireAsync(session, f => f.IsComplete && f.Viewport == moved && f.LabelPlanForTesting.Placements.Count > 0);
+        Assert.Contains(final.LabelPlanForTesting.Placements, p => Math.Abs(p.ScreenPosition.X - 127.75) < 1e-6);
+        using var g = SkiaRenderSurface.CreateOwned(moved.Metrics);
+        using var l = SkiaRenderSurface.CreateOwned(moved.Metrics);
+        g.Canvas.Clear(SKColors.Transparent); l.Canvas.Clear(SKColors.Transparent);
+        final.RenderSeparated(g, l);
+        using var image = l.OwnedSurface!.Snapshot(); using var pixels = SKBitmap.FromImage(image);
+        Assert.Contains(pixels.Pixels, p => p.Alpha > 0);
+        Assert.Equal(start, partial.Viewport);
+        Assert.False(partial.IsComplete);
+    }
+
+    [Fact]
+    public async Task OptInLinePanRetiresOldPhaseAndRejectsStaleBuild()
+    {
+        var start = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        var context = GlobalLineContext(singleSource: true);
+        await using var session = new MultiSourceMapSession(start, enableRetainedTilePresentation: true);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new LineGeometrySource("a"))]);
+        session.Start();
+        using var old = await AcquireAsync(session, f => f.IsComplete && f.LabelPlanForTesting.Placements.Count > 0);
+        var token = Assert.IsType<LinePhasePresentationToken>(session.CurrentLinePhaseTokenForTesting);
+        var runtime = session.RuntimeForTesting;
+        var branch = Assert.Single(session.BranchesForTesting);
+        var meters = 2 * WebMercator.WorldExtentMeters / 512;
+        ViewportSnapshot At(double dx) => new(new CameraState(new WorldXY(dx * meters, 0), 0, 0, Insets.Zero), start.Metrics);
+        session.SetViewport(At(.25));
+        Assert.Same(runtime, session.RuntimeForTesting);
+        Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+        var invoked = false;
+        session.BeforeCompositePointPlanForTesting = () =>
+        {
+            if (invoked) return;
+            invoked = true;
+            session.SetViewport(At(.5));
+        };
+        try { Assert.Null(session.TryAcquireFrame()); }
+        finally { session.BeforeCompositePointPlanForTesting = null; }
+        Assert.True(invoked);
+        using var current = await AcquireAsync(session, f => f.IsComplete && f.Viewport == At(.5) && f.LabelPlanForTesting.Placements.Count > 0);
+        Assert.NotSame(token, session.CurrentLinePhaseTokenForTesting);
+        Assert.NotSame(old.LabelPlanForTesting, current.LabelPlanForTesting);
+        Assert.Equal(start, old.Viewport);
+        old.Dispose();
+        Assert.True(old.LabelPlanForTesting.IsDisposed);
+        await token.DrainCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, token.BuildPermitCount);
+    }
+
+    [Fact]
     public async Task RetainedGeometryRendersWhileGlyphsArePendingWithoutCompletingFrame()
     {
         var viewport = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
@@ -9019,7 +9091,7 @@ public sealed class MultiSourceMapSessionTests
         return SKImage.FromBitmap(bitmap);
     }
 
-    private static byte[] GlyphPbf(params uint[] ids)
+    internal static byte[] GlyphPbf(params uint[] ids)
     {
         var stack = new List<byte>();
         Tag(stack, 1, 2);

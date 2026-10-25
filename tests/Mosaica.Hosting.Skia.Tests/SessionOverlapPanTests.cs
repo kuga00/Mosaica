@@ -197,7 +197,7 @@ public sealed partial class SessionOverlapPanTests
             const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
             var owner = typeof(TileLayerPresentationContext).GetField("_images", flags)!.GetValue(context)!;
             var images = (System.Collections.IDictionary)owner.GetType().GetField("_images", flags)!.GetValue(owner)!;
-            return images.Values.Cast<SKImage>().ToArray();
+            return images.Values.Cast<SharedTileImage>().Select(image => image.Image).ToArray();
         }
         static void Draw(MultiSourceMapFrame frame, int left, params (TileId Tile, int Marker)[] markers)
         {

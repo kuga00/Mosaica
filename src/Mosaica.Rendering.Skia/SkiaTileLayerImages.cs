@@ -19,7 +19,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
     private readonly SkiaRenderSurfaceDiagnostics? _diagnostics;
     private readonly int _threadId = Environment.CurrentManagedThreadId;
     private readonly object? _serializationGate;
-    private readonly Dictionary<Key, SKImage> _images = new(new KeyComparer());
+    private readonly Dictionary<Key, SharedTileImage> _images = new(new KeyComparer());
     private HashSet<Key>? _boundedSelection;
     // Newest prepared working set first; canonical order breaks ties. No clock/counter wrap.
     private List<Key> _recency = [];
@@ -89,14 +89,14 @@ internal sealed class SkiaTileLayerImages : IDisposable
         ArgumentNullException.ThrowIfNull(prepared);
         prepared.ThrowIfDisposed();
         var key = new Key(prepared, placement, documentLayerIndex);
-        if (_images.TryGetValue(key, out var retained)) return retained;
+        if (_images.TryGetValue(key, out var retained)) return retained.Image;
         if (_maxRetainedPixelBytes - RetainedPixelBytes < ImagePixelBytes)
             throw new InvalidOperationException("The retained tile-layer pixel budget is exhausted.");
         var image = SkiaTileLayerRaster.Create(_renderer, prepared, placement, documentLayerIndex,
             placement.Tile.Z, 1, _colorType, _diagnostics);
         try
         {
-            _images.Add(key, image);
+            _images.Add(key, new SharedTileImage(image));
         }
         catch
         {
@@ -114,6 +114,51 @@ internal sealed class SkiaTileLayerImages : IDisposable
     internal void RetainOnly(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items)
     {
         SetWorkingSet(items, bounded: false, null);
+    }
+
+    // Cache gate/creation thread only. Never creates pixels or changes the working set.
+    internal SkiaTileImageScene? TryAcquireScene(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items,
+        TileSceneBudget budget)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(items);
+        ArgumentNullException.ThrowIfNull(budget);
+        var keys = new List<Key>();
+        var seen = new HashSet<Key>(new KeyComparer());
+        var previousLayer = -1;
+        foreach (var item in items)
+        {
+            if (item.DocumentLayerIndex < previousLayer) throw new ArgumentException("Items must be in document order.", nameof(items));
+            previousLayer = item.DocumentLayerIndex;
+            using var pin = item.Lease.AcquireDrawPin();
+            var key = new Key(pin.Raw, item.Placement, item.DocumentLayerIndex);
+            if (item.Placement.Tile != pin.Raw.Key.Tile) throw new ArgumentException("Placement must match prepared tile.", nameof(items));
+            if (seen.Add(key)) keys.Add(key);
+        }
+        if (keys.Count == 0) return null;
+        var reservation = budget.TryReserve(checked(keys.Count * ImagePixelBytes));
+        if (reservation is null) return null;
+        var acquired = new List<SkiaTileImageScene.Item>();
+        try
+        {
+            foreach (var key in keys)
+            {
+                if (!_images.TryGetValue(key, out var cached)) return null;
+                var reference = cached.Acquire();
+                try { acquired.Add(new(reference, key.Placement, key.Layer)); }
+                catch { reference.Dispose(); throw; }
+            }
+            var scene = new SkiaTileImageScene(acquired.ToArray(), reservation);
+            acquired.Clear();
+            reservation = null;
+            return scene;
+        }
+        finally
+        {
+            foreach (var item in acquired) item.Reference.Dispose();
+            reservation?.Dispose();
+        }
     }
 
     // Selection is fixed before drawing. Validate every input before changing

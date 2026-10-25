@@ -9,6 +9,68 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed partial class SessionOverlapPanTests
 {
+    [Fact]
+    public async Task TileSceneSharesPixelsWithinBoundAndSurvivesCacheRetirement()
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        using var frame = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+        var items = frame.Items.Select(i => new SkiaTileLayerLeasePresentationItem(
+            i.Lease, i.Placement, i.DocumentLayerIndex)).ToArray();
+        using var images = new SkiaTileLayerImages(new SkiaTileRenderer(), SKColorType.Rgba8888);
+        var budget = new TileSceneBudget(8 * SkiaTileLayerImages.ImagePixelBytes, 2);
+        foreach (var item in items) images.GetOrCreate(item.Lease, item.Placement, item.DocumentLayerIndex);
+        var generated = images.GeneratedImageCount;
+        using var scene = Assert.IsType<SkiaTileImageScene>(images.TryAcquireScene(items, budget));
+        using var second = Assert.IsType<SkiaTileImageScene>(images.TryAcquireScene(items, budget));
+        Assert.Equal((8L * SkiaTileLayerImages.ImagePixelBytes, 2), budget.Used);
+        Assert.Null(images.TryAcquireScene(items, budget));
+        Assert.Equal(generated, images.GeneratedImageCount);
+        var borrowed = images.GetOrCreate(items[0].Lease, items[0].Placement, items[0].DocumentLayerIndex);
+        images.RetainOnly([]);
+        Assert.Equal(0, images.RetainedPixelBytes);
+        images.Dispose();
+        Assert.NotEqual(IntPtr.Zero, borrowed.Handle);
+        using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        surface.Canvas.Clear(SKColors.White);
+        scene.Draw(surface.Canvas, frame.Viewport);
+        using var snapshot = surface.OwnedSurface!.Snapshot();
+        using var pixels = SKBitmap.FromImage(snapshot);
+        Assert.Equal(new SKColor(127, 64, 192, 255), pixels.GetPixel(136, 40));
+        Assert.Equal(SKColors.White, pixels.GetPixel(136, 0));
+        using var queued = scene.AcquireReference();
+        scene.Dispose(); scene.Dispose();
+        Assert.NotEqual(IntPtr.Zero, borrowed.Handle);
+        second.Dispose(); second.Dispose();
+        Assert.Equal((4L * SkiaTileLayerImages.ImagePixelBytes, 1), budget.Used);
+        surface.Canvas.Clear(SKColors.White);
+        queued.Draw(surface.Canvas, frame.Viewport);
+        using (var queuedPixels = SKBitmap.FromImage(surface.OwnedSurface!.Snapshot()))
+            Assert.Equal(new SKColor(127, 64, 192, 255), queuedPixels.GetPixel(136, 40));
+        queued.Dispose(); queued.Dispose();
+        Assert.Equal(IntPtr.Zero, borrowed.Handle);
+        Assert.Equal((0L, 0), budget.Used);
+        Assert.Throws<ObjectDisposedException>(() => scene.Draw(surface.Canvas, frame.Viewport));
+    }
+
+    [Fact]
+    public async Task TileSceneMissingImageRollsBackEveryReferenceAndReservation()
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        using var frame = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+        var items = frame.Items.Select(i => new SkiaTileLayerLeasePresentationItem(
+            i.Lease, i.Placement, i.DocumentLayerIndex)).ToArray();
+        using var images = new SkiaTileLayerImages(new SkiaTileRenderer(), SKColorType.Rgba8888);
+        var borrowed = images.GetOrCreate(items[0].Lease, items[0].Placement, items[0].DocumentLayerIndex);
+        var budget = new TileSceneBudget();
+        Assert.Null(images.TryAcquireScene(items, budget));
+        Assert.Equal((0L, 0), budget.Used);
+        Assert.Equal(1, images.GeneratedImageCount);
+        images.Dispose();
+        Assert.Equal(IntPtr.Zero, borrowed.Handle);
+        using var tiny = new SkiaTileLayerImages(new SkiaTileRenderer(), SKColorType.Rgba8888);
+        Assert.Null(tiny.TryAcquireScene(items, new TileSceneBudget(1, 2)));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -3,6 +3,7 @@ namespace Mosaica.UI.Avalonia;
 public sealed partial class MapControl
 {
     private bool _retainedTileExperiment;
+    private string _lastRetainedTileSummary = "tiles=on 診断待ち";
 
     // Internal, instance-scoped, fixed before the presentation adapter is created.
     internal bool RetainedTileExperiment
@@ -24,4 +25,16 @@ public sealed partial class MapControl
     internal string RetainedTileAdmissionDiagnostic
         => _presentationAdapter?.SessionForTesting.TileLayerContextForTesting?.AdmissionDiagnosticForTesting
             ?? "context not connected (not an admission result)";
+
+    internal string RetainedTileSummary
+    {
+        get
+        {
+            if (!RetainedTileExperiment) return "tiles=off";
+            var context = _presentationAdapter?.SessionForTesting.TileLayerContextForTesting;
+            if (context is null) return "tiles=on 未接続";
+            _lastRetainedTileSummary = context.TryGetComparisonSummary() ?? _lastRetainedTileSummary;
+            return _lastRetainedTileSummary;
+        }
+    }
 }

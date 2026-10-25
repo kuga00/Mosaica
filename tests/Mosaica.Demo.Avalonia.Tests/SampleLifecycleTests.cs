@@ -18,6 +18,23 @@ namespace Mosaica.Demo.Avalonia.Tests;
 
 public sealed class SampleLifecycleTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task RetainedTileOptionIsSetBeforeMainWindowAdapterCreation(bool enabled) => RunOnUiThread(async () =>
+    {
+        var options = new SampleOptions("unused", "unused", "s", 139.75, 35.68, 14, RetainedTiles: enabled);
+        var window = new MainWindow(options, null);
+        try
+        {
+            Assert.Equal(enabled, window.MapForTesting.RetainedTileExperiment);
+            await using var adapter = window.MapForTesting.CreatePresentationAdapterForTesting();
+            Assert.Equal(enabled, window.MapForTesting.RetainedTileDiagnostics is not null);
+            Assert.Contains(enabled ? "tiles=on" : "tiles=off", window.MapForTesting.RetainedTileSummary);
+        }
+        finally { window.Close(); await window.MapForTesting.DisposeAsync(); }
+    });
+
     [Fact]
     public void SymbolFreeComparisonRetainsNonSymbolLayersAndOriginalBytes()
     {

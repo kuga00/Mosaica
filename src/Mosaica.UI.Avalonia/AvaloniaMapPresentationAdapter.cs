@@ -177,6 +177,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         _control = control ?? throw new ArgumentNullException(nameof(control));
         _attached = attached;
         _session = new MultiSourceMapSession(CreateViewport(new MapCamera(new LngLat(0, 0), 0), new MapViewport(0, 0, 1)),
+            coordinatorOptions: control.RetainedTileExperiment ? new TileLoadCoordinatorOptions
+            {
+                MaxOffscreenReadyTiles = 16,
+                OffscreenReadyLifetime = TimeSpan.FromSeconds(5)
+            } : null,
             enableRetainedTilePresentation: control.RetainedTileExperiment);
         _session.FrameInvalidated += OnFrameInvalidated;
     }

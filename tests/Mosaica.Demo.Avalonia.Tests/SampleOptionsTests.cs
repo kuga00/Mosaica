@@ -20,6 +20,21 @@ public sealed class SampleOptionsTests
         Assert.Equal(files.AttributionPath, options.AttributionManifestPath);
         Assert.False(options.ShowOverlays);
         Assert.False(options.NoSymbols);
+        Assert.False(options.RetainedTiles);
+    }
+
+    [Fact]
+    public void RetainedTilesRequiresExplicitUniqueFlag()
+    {
+        using var files = FixtureFiles.Create();
+        var args = files.Args("source", "135.5", "34.8", "14");
+        Assert.True(SampleOptions.TryParse(args.Concat([SampleOptions.RetainedTilesOption]).ToArray(),
+            out var options, out var error), error);
+        Assert.True(options!.RetainedTiles);
+        Assert.False(options.NoSymbols);
+        Assert.False(SampleOptions.TryParse(args.Concat([SampleOptions.RetainedTilesOption,
+            SampleOptions.RetainedTilesOption]).ToArray(), out _, out var duplicate));
+        Assert.Equal("Duplicate option '--retained-tiles'.", duplicate);
     }
 
     [Fact]

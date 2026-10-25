@@ -31,6 +31,8 @@ public sealed partial class MainWindow : Window
     private int _closeStartCount;
     private int _allowClose;
     private int _statusPostPending;
+    private DispatcherTimer? _tileStatusTimer;
+    private string? _lastTileSummary;
 
     public MainWindow()
         : this(null, null)
@@ -53,6 +55,21 @@ public sealed partial class MainWindow : Window
         _hitTestObserver = hitTestObserver;
         _rawCaptureFactory = rawCaptureFactory;
         InitializeComponent();
+        Map.RetainedTileExperiment = options?.RetainedTiles == true;
+        if (options?.RetainedTiles == true)
+        {
+            // Comparison mode only: pick up worker completion after the last snapshot notification.
+            _tileStatusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+            _tileStatusTimer.Tick += (_, _) =>
+            {
+                var summary = Map.RetainedTileSummary;
+                if (_lastTileSummary == summary) return;
+                _lastTileSummary = summary;
+                PostStatusUpdate();
+            };
+            Opened += (_, _) => _tileStatusTimer.Start();
+            Closed += (_, _) => { _tileStatusTimer.Stop(); _tileStatusTimer = null; };
+        }
         Opened += OnOpened;
         Closing += OnClosing;
         Status.Text = options is null
@@ -232,6 +249,7 @@ public sealed partial class MainWindow : Window
         e.Cancel = true;
         if (Interlocked.Exchange(ref _closing, 1) == 0)
         {
+            _tileStatusTimer?.Stop();
             Interlocked.Increment(ref _closeStartCount);
             if (_rawCapture is { } rawCapture)
             {
@@ -390,7 +408,8 @@ public sealed partial class MainWindow : Window
                         Status.Text =
                             $"Ready revision={snapshot.Revision} camera=({snapshot.Camera.Center.Longitude:F6}, {snapshot.Camera.Center.Latitude:F6}) z={snapshot.Camera.Zoom:F2} "
                             + $"source={source} attribution={snapshot.Attribution.ComplianceState} hit={_lastHitId} "
-                            + (_resources?.DiagnosticSink.FormatSummary() ?? string.Empty);
+                            + (_resources?.DiagnosticSink.FormatSummary() ?? string.Empty)
+                            + " " + Map.RetainedTileSummary;
                     }
                 }
                 catch

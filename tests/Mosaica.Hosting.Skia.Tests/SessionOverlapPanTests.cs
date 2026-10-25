@@ -17,6 +17,112 @@ public sealed partial class SessionOverlapPanTests
     private static readonly TileId A = new(14, 8192, 8192), B = new(14, 8193, 8192), C = new(14, 8194, 8192);
 
     [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public async Task NewlyRequestedReverseFrameReusesResidentImagesAndExpiresUpdatedPayload(
+        bool residency, bool holdInitial, bool expire)
+    {
+        var clock = new ReverseClock();
+        await using var fixture = await Fixture.Create(retained: true, budget: 16L * 1024 * 1024,
+            residencyClock: residency ? clock : null, varyingPayload: true);
+        var session = fixture.Session;
+        MultiSourceMapFrame? initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        try
+        {
+            var first = Capture(initial);
+            Draw(initial, 128, (A, 128), (B, 256));
+            var context = session.TileLayerContextForTesting!;
+            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            var oldImages = ResidentImages(context);
+            Assert.Equal(4, oldImages.Length);
+            Assert.Equal(1, fixture.Fetches[A]);
+            Assert.Equal(2, fixture.Decodes);
+            if (!holdInitial) { initial.Dispose(); initial = null; }
+            fixture.ReleaseC.TrySetResult();
+            session.SetViewport(At(640));
+            await fixture.Ready();
+            await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
+            using (var middle = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame()))
+            {
+                Assert.True(middle.IsComplete);
+                Draw(middle, 640, (B, 256), (C, 320));
+                Assert.Equal((6, 6L * 1024 * 1024), context.DiagnosticsForTesting);
+                Assert.Equal(3, fixture.Decodes);
+            }
+            clock.Advance(expire ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(4));
+            Assert.All(oldImages, image => Assert.NotEqual(IntPtr.Zero, image.Handle));
+            session.SetViewport(At(128));
+            await fixture.Ready();
+            await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
+            using var returned = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+            Assert.True(returned.IsComplete);
+            Assert.Equal(At(128), returned.Viewport);
+            Assert.NotSame(initial, returned);
+            var last = Capture(returned);
+            var hit = residency && !expire;
+            Assert.Equal(hit ? 1 : 2, fixture.Fetches[A]);
+            Assert.Equal(hit ? 3 : 4, fixture.Decodes);
+            Assert.Equal(hit, first.Key == last.Key);
+            Assert.Equal(hit, ReferenceEquals(first.Raw, last.Raw));
+            // Initial images must still exist when the new payload is presented.
+            Assert.All(oldImages, image => Assert.NotEqual(IntPtr.Zero, image.Handle));
+            Draw(returned, 128, (A, hit ? 128 : 192), (B, 256));
+            Assert.Equal((hit ? 6 : 8, (hit ? 6L : 8L) * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.All(oldImages, image => Assert.NotEqual(IntPtr.Zero, image.Handle));
+            Assert.True(context.PathCountsForTesting.Admitted >= 3);
+            Assert.Equal(0, context.PathCountsForTesting.Fallback);
+        }
+        finally { initial?.Dispose(); }
+
+        static (PreparedTileKey Key, SkiaPreparedTile Raw) Capture(MultiSourceMapFrame frame)
+        {
+            var item = frame.Items.Single(item => item.Placement.Tile == A && item.DocumentLayerIndex == 0);
+            using var pin = item.Lease.AcquireDrawPin();
+            return (pin.Raw.Key, pin.Raw);
+        }
+        static SKImage[] ResidentImages(TileLayerPresentationContext context)
+        {
+            // Read existing images only; do not acquire old leases or generate images to observe retention.
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var owner = typeof(TileLayerPresentationContext).GetField("_images", flags)!.GetValue(context)!;
+            var images = (System.Collections.IDictionary)owner.GetType().GetField("_images", flags)!.GetValue(owner)!;
+            return images.Values.Cast<SKImage>().ToArray();
+        }
+        static void Draw(MultiSourceMapFrame frame, int left, params (TileId Tile, int Marker)[] markers)
+        {
+            using var geometry = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            using var labels = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            geometry.Canvas.Clear(SKColors.Transparent);
+            labels.Canvas.Clear(SKColors.Transparent);
+            frame.RenderSeparated(geometry, labels);
+            using var image = geometry.OwnedSurface!.Snapshot();
+            using var pixels = SKBitmap.FromImage(image);
+            // Same transparent RGBA oracle as the existing separated-frame fixture:
+            // red128 then blue128 -> premul(64,0,128,192), SKColor(85,0,170,192).
+            foreach (var (tile, marker) in markers)
+            {
+                var origin = (tile.X - A.X) * 512 - left;
+                Assert.Equal(new SKColor(85, 0, 170, 192), pixels.GetPixel(origin + marker + 8, 40));
+                Assert.Equal(0, pixels.GetPixel(origin + marker + 8, 0).Alpha);
+                // The two A payloads have disjoint known marker regions.
+                if (tile == A) Assert.Equal(0, pixels.GetPixel(origin + (marker == 128 ? 192 : 128) + 8, 40).Alpha);
+            }
+        }
+    }
+
+    private sealed class ReverseClock : TimeProvider
+    {
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
+        internal void Advance(TimeSpan duration) => Interlocked.Add(ref _timestamp, duration.Ticks);
+    }
+
+    [Theory]
     [InlineData(4, false)]
     [InlineData(4, true)]
     [InlineData(6, true)]
@@ -656,8 +762,10 @@ public sealed partial class SessionOverlapPanTests
         public MvtTileSourceDescriptor Descriptor { get; } = new("s", new TilePyramidSpec(14, 14, false));
 
         private bool _failC;
+        private bool _varyingPayload;
         public static async Task<Fixture> Create(bool multiple = false, bool waitReady = true, bool failC = false,
-            bool retained = false, long budget = 64L * 1024 * 1024, bool symbol = false)
+            bool retained = false, long budget = 64L * 1024 * 1024, bool symbol = false,
+            TimeProvider? residencyClock = null, bool varyingPayload = false)
         {
             const string json = """
                 {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
@@ -672,10 +780,13 @@ public sealed partial class SessionOverlapPanTests
                     .Replace("\"layers\":[", "\"layers\":[{\"id\":\"tfill\",\"type\":\"fill\",\"source\":\"t\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"#00ff00\"}},", StringComparison.Ordinal)
                 : json;
             if (symbol) document = document.Replace("\"layers\":[", "\"layers\":[{\"id\":\"label\",\"type\":\"symbol\",\"source\":\"s\",\"source-layer\":\"land\",\"layout\":{\"text-field\":\"\"}},", StringComparison.Ordinal);
-            var fixture = new Fixture { Context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(document), new StyleBaseLocation("base")), _failC = failC };
+            var fixture = new Fixture { Context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(document), new StyleBaseLocation("base")), _failC = failC, _varyingPayload = varyingPayload };
             fixture.Session = new MultiSourceMapSession(At(128), coordinatorOptions: new TileLoadCoordinatorOptions(1, 1, 4)
             {
-                Decoder = _ => { Interlocked.Increment(ref fixture._decodes); return Geometry(); }
+                Decoder = payload => { Interlocked.Increment(ref fixture._decodes); return varyingPayload ? MvtDecoder.Decode(payload) : Geometry(); },
+                MaxOffscreenReadyTiles = residencyClock is null ? 0 : 2,
+                OffscreenReadyLifetime = TimeSpan.FromSeconds(5),
+                ReadyTimeProvider = residencyClock ?? TimeProvider.System
             }, enableRetainedTilePresentation: retained, retainedTilePixelBudget: budget);
             try
             {
@@ -709,7 +820,7 @@ public sealed partial class SessionOverlapPanTests
         }
         public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
         {
-            Fetches.AddOrUpdate(tile, 1, static (_, count) => count + 1);
+            var fetch = Fetches.AddOrUpdate(tile, 1, static (_, count) => count + 1);
             if (tile == C)
             {
                 CToken.TrySetResult(cancellationToken);
@@ -718,7 +829,12 @@ public sealed partial class SessionOverlapPanTests
                 if (_failC) throw new InvalidOperationException("C source failure");
             }
             else await ReleaseInitial.Task.WaitAsync(cancellationToken);
-            return MvtFetchResult.FromData(tile, [1]);
+            if (!_varyingPayload) return MvtFetchResult.FromData(tile, [1]);
+            // Public MVT: extent512, rectangle32x32 at y160. Zigzag x values
+            // encode known, non-overlapping A128/A-new192/B256/C320 marker regions.
+            var x = tile == A ? (fetch == 1 ? "8002" : "8003") : tile == B ? "8004" : "8005";
+            return MvtFetchResult.FromData(tile, Convert.FromHexString(
+                "1A1E0A046C616E6412111803220D09" + x + "C0021A400000407F000F2880047802"));
         }
         public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
             => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());

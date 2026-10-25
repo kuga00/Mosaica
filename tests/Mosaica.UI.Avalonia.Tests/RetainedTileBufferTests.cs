@@ -77,10 +77,30 @@ public sealed class RetainedTileBufferTests
             await using var control = new MapControl { RetainedTileExperiment = true };
             await using var adapter = control.CreatePresentationAdapterForTesting();
             Assert.NotNull(adapter.SessionForTesting.TileLayerContextForTesting);
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var options = Assert.IsType<TileLoadCoordinatorOptions>(typeof(MultiSourceMapSession)
+                .GetField("_coordinatorOptions", flags)!.GetValue(adapter.SessionForTesting));
+            Assert.Equal(16, options.MaxOffscreenReadyTiles);
+            Assert.Equal(TimeSpan.FromSeconds(5), options.OffscreenReadyLifetime);
+            Assert.Contains("累積", control.RetainedTileSummary);
+            var context = adapter.SessionForTesting.TileLayerContextForTesting!;
+            var gate = typeof(TileLayerPresentationContext).GetField("_gate", flags)!.GetValue(context)!;
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var blocked = Task.Run(() => { lock (gate) { entered.Set(); release.Wait(); } });
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+                Assert.Null(context.TryGetComparisonSummary()); // Not a blocking lock on the UI thread.
+                Assert.Contains("tiles=on", control.RetainedTileSummary);
+            }
+            finally { release.Set(); await blocked; }
             Assert.Throws<InvalidOperationException>(() => control.RetainedTileExperiment = false);
             await using var standard = new MapControl();
             await using var defaultAdapter = standard.CreatePresentationAdapterForTesting();
             Assert.Null(defaultAdapter.SessionForTesting.TileLayerContextForTesting);
+            Assert.Null(typeof(MultiSourceMapSession).GetField("_coordinatorOptions", flags)!.GetValue(defaultAdapter.SessionForTesting));
+            Assert.Equal("tiles=off", standard.RetainedTileSummary);
         });
 
     private sealed class Source : IMvtTileSource, IStyleAssetResolver

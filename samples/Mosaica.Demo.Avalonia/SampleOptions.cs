@@ -14,7 +14,8 @@ internal sealed record SampleOptions(
     string? AttributionManifestPath = null,
     bool ShowOverlays = false,
     bool NoSymbols = false,
-    string? RawCapturePath = null)
+    string? RawCapturePath = null,
+    bool RetainedTiles = false)
 {
     internal const string StyleOption = "--style";
     internal const string PmTilesOption = "--pmtiles";
@@ -26,6 +27,7 @@ internal sealed record SampleOptions(
     internal const string ShowOverlaysOption = "--show-overlays";
     internal const string NoSymbolsOption = "--no-symbols";
     internal const string RawCaptureOption = "--r0-raw";
+    internal const string RetainedTilesOption = "--retained-tiles";
 
     internal static bool TryParse(
         IReadOnlyList<string> args,
@@ -39,9 +41,16 @@ internal sealed record SampleOptions(
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         var showOverlays = false;
         var noSymbols = false;
+        var retainedTiles = false;
         for (var index = 0; index < args.Count; index++)
         {
             var name = args[index];
+            if (name == RetainedTilesOption)
+            {
+                if (retainedTiles) { error = $"Duplicate option '{name}'."; return false; }
+                retainedTiles = true;
+                continue;
+            }
             if (name == ShowOverlaysOption)
             {
                 if (showOverlays)
@@ -165,7 +174,8 @@ internal sealed record SampleOptions(
             attributionManifestPath,
             showOverlays,
             noSymbols,
-            rawCapturePath);
+            rawCapturePath,
+            retainedTiles);
         return true;
     }
 

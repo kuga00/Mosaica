@@ -122,6 +122,19 @@ internal sealed class TileLayerPresentationContext : IDisposable
         get { lock (_gate) return (_images.GeneratedImageCount, _images.RetainedPixelBytes); }
     }
 
+    // UI diagnostics must never wait behind raster generation holding this gate.
+    internal string? TryGetComparisonSummary()
+    {
+        if (!Monitor.TryEnter(_gate)) return null;
+        try
+        {
+            return $"tiles=on 累積:採用={_admittedPresentations}/fallback={_fallbackPresentations} "
+                + $"生成={_images.GeneratedImageCount}/一時={_images.TemporaryImageCount} "
+                + $"保持={_images.RetainedPixelBytes / 1048576.0:F1}MiB 拒否={_lastRejection ?? "none"}";
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     internal void Present(MultiSourceMapFrame frame, SkiaRenderSurface surface,
         SkiaRenderSurface? labelSurface = null, Func<bool>? isObsolete = null)
     {

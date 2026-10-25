@@ -46,6 +46,14 @@ internal sealed class TileLayerPresentationContext : IDisposable
     }
 
     internal bool TryPresent(MultiSourceMapFrame frame, SkiaRenderSurface surface)
+        => TryPresentCore(frame, surface, null, null);
+
+    internal bool TryPresentSeparated(MultiSourceMapFrame frame, SkiaRenderSurface geometrySurface,
+        SkiaRenderSurface labelSurface, Func<bool>? isObsolete)
+        => TryPresentCore(frame, geometrySurface, labelSurface, isObsolete);
+
+    private bool TryPresentCore(MultiSourceMapFrame frame, SkiaRenderSurface surface,
+        SkiaRenderSurface? labelSurface, Func<bool>? isObsolete)
     {
         EnterGate();
         try
@@ -58,7 +66,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 return false;
             }
             _admittedPresentations++; // Admission only, not successful completion or a performance claim.
-            Present(frame, surface);
+            Present(frame, surface, labelSurface, isObsolete);
             return true;
         }
         finally { Monitor.Exit(_gate); }
@@ -115,7 +123,8 @@ internal sealed class TileLayerPresentationContext : IDisposable
         get { lock (_gate) return (_images.GeneratedImageCount, _images.RetainedPixelBytes); }
     }
 
-    internal void Present(MultiSourceMapFrame frame, SkiaRenderSurface surface)
+    internal void Present(MultiSourceMapFrame frame, SkiaRenderSurface surface,
+        SkiaRenderSurface? labelSurface = null, Func<bool>? isObsolete = null)
     {
         EnterGate();
         try
@@ -130,9 +139,12 @@ internal sealed class TileLayerPresentationContext : IDisposable
             {
                 var items = frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
                     item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
+                FrameRenderObsolescence.Check(isObsolete);
                 BeforeRetirementForTesting?.Invoke();
+                FrameRenderObsolescence.Check(isObsolete);
                 _images.RetainOnly(items);
-                frame.RenderWithRetainedTilesForTesting(surface, _images);
+                if (labelSurface is null) frame.RenderWithRetainedTilesForTesting(surface, _images);
+                else frame.RenderSeparatedWithRetainedTiles(surface, labelSurface, _images, isObsolete);
             }
             finally { Volatile.Write(ref _activeThreadId, 0); _active = false; }
         }

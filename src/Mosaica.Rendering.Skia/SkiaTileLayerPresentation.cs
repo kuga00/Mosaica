@@ -16,7 +16,7 @@ internal static class SkiaTileLayerPresentation
     // Borrowed canvas must be identity-transformed, clipped to the viewport and have the owner's color type.
     // Items must already be in document order. No clear, save/restore, clipping or resource disposal here.
     internal static void Draw(SKCanvas canvas, ViewportSnapshot viewport, SkiaTileLayerImages owner,
-        IReadOnlyList<SkiaTileLayerPresentationItem> items)
+        IReadOnlyList<SkiaTileLayerPresentationItem> items, Action? checkCurrent = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -27,8 +27,10 @@ internal static class SkiaTileLayerPresentation
         var projector = new ScreenProjector(viewport);
         foreach (var item in items)
         {
+            checkCurrent?.Invoke();
             var (x, y) = ProjectOrigin(projector, item.Placement);
             var image = owner.GetOrCreate(item.Prepared, item.Placement, item.DocumentLayerIndex);
+            checkCurrent?.Invoke();
             canvas.DrawImage(image, x, y);
         }
     }
@@ -36,7 +38,7 @@ internal static class SkiaTileLayerPresentation
     // Lease pins are held only by GetOrCreate; the returned independent image belongs to owner.
     // Failure on a later item does not roll back already drawn items.
     internal static void Draw(SKCanvas canvas, ViewportSnapshot viewport, SkiaTileLayerImages owner,
-        IReadOnlyList<SkiaTileLayerLeasePresentationItem> items)
+        IReadOnlyList<SkiaTileLayerLeasePresentationItem> items, Action? checkCurrent = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -47,8 +49,10 @@ internal static class SkiaTileLayerPresentation
         var projector = new ScreenProjector(viewport);
         foreach (var item in items)
         {
+            checkCurrent?.Invoke();
             var (x, y) = ProjectOrigin(projector, item.Placement);
             var image = owner.GetOrCreate(item.Lease, item.Placement, item.DocumentLayerIndex);
+            checkCurrent?.Invoke();
             canvas.DrawImage(image, x, y);
         }
     }

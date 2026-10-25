@@ -1,4 +1,5 @@
 using Mosaica.Core;
+using Mosaica.Control;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
@@ -8,6 +9,170 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed partial class SessionOverlapPanTests
 {
+    [Theory]
+    [InlineData("budget")]
+    [InlineData("zoom")]
+    [InlineData("dpi")]
+    public async Task SeparatedRenderFallsBackBeforeGeneratingTileImages(string condition)
+    {
+        await using var fixture = await Fixture.Create(retained: true,
+            budget: condition == "budget" ? 0 : 64L * 1024 * 1024);
+        if (condition != "budget")
+        {
+            var original = At(128);
+            fixture.Session.SetViewport(new ViewportSnapshot(new CameraState(original.Camera.CenterWorld,
+                condition == "zoom" ? 14.25 : 14, 0, Insets.Zero),
+                new ViewportMetrics(original.Metrics.LogicalSize, condition == "dpi" ? 1.25 : 1)));
+            await fixture.Ready();
+        }
+        using var frame = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+        using var geometry = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        using var labels = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        geometry.Canvas.Clear(SKColors.White);
+        labels.Canvas.Clear(SKColors.Transparent);
+        frame.RenderSeparated(geometry, labels);
+        var context = fixture.Session.TileLayerContextForTesting!;
+        Assert.Equal((0L, 1L), context.PathCountsForTesting);
+        Assert.Equal((0, 0L), context.DiagnosticsForTesting);
+        using var image = geometry.OwnedSurface!.Snapshot();
+        using var pixels = SKBitmap.FromImage(image);
+        Assert.Contains(pixels.Pixels, color => color != SKColors.White);
+        using var labelImage = labels.OwnedSurface!.Snapshot();
+        using var labelPixels = SKBitmap.FromImage(labelImage);
+        Assert.All(labelPixels.Pixels, color => Assert.Equal(0, color.Alpha));
+    }
+
+    [Fact]
+    public async Task SeparatedRenderReusesOverlappingTilesAndKeepsLabelTargetTransparent()
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        var session = fixture.Session;
+        var context = session.TileLayerContextForTesting!;
+        Check();
+        var original = At(128);
+        var metersPerPixel = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0);
+        foreach (var delta in new[] { .25, -.75, 0 })
+        {
+            session.SetViewport(new ViewportSnapshot(new CameraState(
+                new WorldXY(original.Camera.CenterWorld.X + delta * metersPerPixel,
+                    original.Camera.CenterWorld.Y), 14, 0, Insets.Zero), original.Metrics));
+            await fixture.Ready();
+            Check();
+            Assert.Equal(4, context.DiagnosticsForTesting.GeneratedImages);
+        }
+        fixture.ReleaseC.TrySetResult();
+        session.SetViewport(At(640));
+        await fixture.Ready();
+        Check();
+        Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+
+        void Check()
+        {
+            using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+            using var geometry = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            using var labels = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            geometry.Canvas.Clear(SKColors.White);
+            labels.Canvas.Clear(SKColors.Transparent);
+            var before = context.PathCountsForTesting;
+            frame.RenderSeparated(geometry, labels);
+            Assert.Equal(before.Admitted + 1, context.PathCountsForTesting.Admitted);
+            Assert.Equal(0, context.PathCountsForTesting.Fallback);
+            using var gi = geometry.OwnedSurface!.Snapshot();
+            using var gp = SKBitmap.FromImage(gi);
+            Assert.Equal(new SKColor(127, 64, 192, 255), gp.GetPixel(136, 40));
+            Assert.Equal(SKColors.White, gp.GetPixel(136, 0));
+            // This Hosting fixture contains only interior markers; its common
+            // edge is independently background (the filled-edge oracle is in Skia tests).
+            var projector = new ScreenProjector(frame.Viewport);
+            var rightTile = frame.Items.Select(item => item.Placement).Distinct().OrderBy(p => p.UnwrappedX).Last();
+            var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(rightTile, 512));
+            var edge = (int)Math.Floor(projector.Project(new RenderInputPoint.World(world)).X);
+            Assert.Equal(SKColors.White, gp.GetPixel(edge - 1, 128));
+            Assert.Equal(SKColors.White, gp.GetPixel(edge, 128));
+            using var li = labels.OwnedSurface!.Snapshot();
+            using var lp = SKBitmap.FromImage(li);
+            Assert.All(lp.Pixels, pixel => Assert.Equal(0, pixel.Alpha));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SeparatedRetainedRenderRestoresContextAfterObsolescenceOrFault(bool fault)
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        var context = fixture.Session.TileLayerContextForTesting!;
+        var events = new RetainedRenderEventQueue();
+        var start = At(128);
+        var shift = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0) / 8;
+        var correlated = new ViewportSnapshot(new CameraState(
+            new WorldXY(start.Camera.CenterWorld.X + shift, start.Camera.CenterWorld.Y), 14, 0, Insets.Zero), start.Metrics);
+        fixture.Session.SetViewportWithCorrelation(correlated, new R0SubmissionCorrelation(
+            new R0RequestKey(1, new MapCamera(WebMercator.Unproject(correlated.Camera.CenterWorld), 14),
+                new MapViewport(768, 256, 1)), events, new R0SubmissionOrigin(1, 1)));
+        await fixture.Ready();
+        var prior = MultiSourceMapFrame.RenderStageObserverForTesting;
+        var labelsStarted = 0;
+        MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+        {
+            if (stage == "DrawLabels") labelsStarted++;
+        };
+        try
+        {
+            using var frame = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+            using var geometry = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            using var labels = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            geometry.Canvas.Clear(SKColors.Transparent);
+            labels.Canvas.Clear(SKColors.Transparent);
+            // The probe observes the first completed independent tile image,
+            // so cancellation/fault occurs before its DrawImage and before the next tile.
+            bool Probe()
+            {
+                if (context.DiagnosticsForTesting.GeneratedImages == 0) return false;
+                if (fault) throw new InvalidOperationException("retained probe fault");
+                return true;
+            }
+            if (fault)
+                Assert.Equal("retained probe fault", Assert.Throws<InvalidOperationException>(() =>
+                    frame.RenderSeparated(geometry, labels, Probe)).Message);
+            else Assert.Throws<ObsoleteFrameRenderException>(() => frame.RenderSeparated(geometry, labels, Probe));
+            Assert.Equal(1, context.DiagnosticsForTesting.GeneratedImages);
+            Assert.Equal(0, labelsStarted);
+            Assert.Single(events.Values, item => item.Kind == (fault ? R0InternalEventKind.DrawFault : R0InternalEventKind.SkiaDrawAborted));
+            Assert.DoesNotContain(events.Values, item => item.Kind == R0InternalEventKind.SkiaDrawCompleted);
+            Assert.Empty(events.Errors);
+            // TryAcquireFrame consumes a presentation attempt; request a new
+            // camera frame instead of pretending the consumed one is reissued.
+            var original = At(128);
+            var quarterPixel = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0) / 4;
+            fixture.Session.SetViewport(new ViewportSnapshot(new CameraState(
+                new WorldXY(original.Camera.CenterWorld.X + quarterPixel, original.Camera.CenterWorld.Y),
+                14, 0, Insets.Zero), original.Metrics));
+            await fixture.Ready();
+            using var fresh = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+            using var nextGeometry = SkiaRenderSurface.CreateOwned(fresh.Viewport.Metrics);
+            using var nextLabels = SkiaRenderSurface.CreateOwned(fresh.Viewport.Metrics);
+            nextGeometry.Canvas.Clear(SKColors.White);
+            nextLabels.Canvas.Clear(SKColors.Transparent);
+            fresh.RenderSeparated(nextGeometry, nextLabels);
+            Assert.Equal(4, context.DiagnosticsForTesting.GeneratedImages);
+            Assert.Equal(1, labelsStarted);
+            using var image = nextGeometry.OwnedSurface!.Snapshot();
+            using var pixels = SKBitmap.FromImage(image);
+            Assert.Equal(new SKColor(127, 64, 192, 255), pixels.GetPixel(136, 40));
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = prior; }
+    }
+
+    private sealed class RetainedRenderEventQueue : IR0InternalEventQueue
+    {
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<R0InternalEvent> Values = new();
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<Exception> Errors = new();
+        public bool TryWrite(in R0InternalEvent value) { Values.Enqueue(value); return true; }
+        public void RecordProducerFailure(Exception exception) => Errors.Enqueue(exception);
+        public void RecordRequestCorrelationLoss(long count) => Errors.Enqueue(new InvalidOperationException($"Correlation loss: {count}"));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

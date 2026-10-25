@@ -69,10 +69,15 @@ internal static class CompositeLabelIdentityContext
     {
         var prior = Current.Value;
         if (prior is null || item.CompositeSource is not { } source) return new Scope(prior);
+        if (!prior.PreparedIdentities.TryGetValue(item.Prepared, out var identities))
+        {
+            identities = item.Prepared.Labels.Select(static label => label.Identity).ToHashSet();
+            prior.PreparedIdentities.Add(item.Prepared, identities);
+        }
         Current.Value = prior with
         {
             Active = new ActiveIdentity(
-                item.Prepared.Labels.Select(static label => label.Identity).ToHashSet(),
+                identities,
                 item.Placement,
                 source),
         };
@@ -81,7 +86,12 @@ internal static class CompositeLabelIdentityContext
 
     private sealed record State(
         IReadOnlyDictionary<Key, CompositeSourceIdentity> Identities,
-        ActiveIdentity? Active = null);
+        ActiveIdentity? Active = null)
+    {
+        // Shared only by item scopes of this synchronous frame; each Enter owns a new cache.
+        internal Dictionary<PreparedSymbolTileData, HashSet<PreparedLabelIdentity>> PreparedIdentities { get; } =
+            new(ReferenceEqualityComparer.Instance);
+    }
     private readonly record struct ActiveIdentity(
         IReadOnlySet<PreparedLabelIdentity> Prepared,
         TilePlacement Placement,

@@ -385,7 +385,7 @@ internal sealed class SampleRawCapture
         writer.WritePropertyName("renderTiming");
         if (value.RenderTiming is { } timing)
         {
-            if (value.Kind is not ("SkiaDrawCompleted" or "DrawFault")
+            if (value.Kind is not ("SkiaDrawCompleted" or "DrawFault" or "SkiaDrawAborted")
                 || timing.Fault != (value.Kind == "DrawFault"))
                 throw new ArgumentException("Invalid terminal render timing.");
             writer.WriteStartObject();

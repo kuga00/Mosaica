@@ -355,7 +355,7 @@ function Invoke-Inspector {
     )
     $allowedKinds = @(
         'CameraCommitted', 'SessionSubmitted', 'FrameAcquired', 'SkiaDrawStarted',
-        'SkiaDrawCompleted', 'AdapterAccepted', 'DrawFault'
+        'SkiaDrawCompleted', 'AdapterAccepted', 'DrawFault', 'SkiaDrawAborted'
     )
 
     $header = $records[0]
@@ -439,7 +439,7 @@ function Invoke-Inspector {
         $timing = $null
         if ($version -ge 2) {
             $timing = Get-ExactField -Object $record -Name 'renderTiming'
-            $isTerminal = $kind -cin @('SkiaDrawCompleted', 'DrawFault')
+            $isTerminal = $kind -cin @('SkiaDrawCompleted', 'DrawFault', 'SkiaDrawAborted')
             # Legacy single-source MapFrame is not instrumented by C1. Keep its events readable,
             # but report missing stage coverage instead of treating them as zero-duration samples.
             if (-not $isTerminal -and $null -ne $timing) { Stop-InvalidRun 'render-timing-event-shape' }
@@ -476,7 +476,7 @@ function Invoke-Inspector {
                 if ($noOp -eq $true -and ($null -ne $timing.geometryTicks -or $null -ne $timing.labelsTicks)) {
                     Stop-InvalidRun 'render-timing-noop'
                 }
-                if (-not $fault -and ($null -eq $noOp -or
+                if ($kind -ceq 'SkiaDrawCompleted' -and ($null -eq $noOp -or
                     ($noOp -eq $false -and ($null -eq $timing.geometryTicks -or $null -eq $timing.labelsTicks)))) {
                     Stop-InvalidRun 'render-timing-success-shape'
                 }
@@ -604,7 +604,7 @@ function Invoke-Inspector {
         $_.Kind -ceq 'SessionSubmitted' -or $_.Kind -ceq 'FrameAcquired'
     } | Group-Object -Property SubmissionKey -CaseSensitive)
     $drawGroups = @($events | Where-Object {
-        $_.Kind -ceq 'SkiaDrawStarted' -or $_.Kind -ceq 'SkiaDrawCompleted' -or $_.Kind -ceq 'DrawFault'
+        $_.Kind -cin @('SkiaDrawStarted', 'SkiaDrawCompleted', 'DrawFault', 'SkiaDrawAborted')
     } | Group-Object -Property DrawKey -CaseSensitive)
 
     $cameraSubmission = Get-GroupedIntervalSummary -Groups $cameraSubmissionGroups `
@@ -656,7 +656,7 @@ function Invoke-Inspector {
     if ($version -ge 2) {
         $terminalEvents = @($events | Where-Object { $null -ne $_.Timing })
         $missingTiming = @($events | Where-Object {
-            $_.Kind -cin @('SkiaDrawCompleted', 'DrawFault') -and $null -eq $_.Timing
+            $_.Kind -cin @('SkiaDrawCompleted', 'DrawFault', 'SkiaDrawAborted') -and $null -eq $_.Timing
         }).Count
         $summary.Add(('render_coverage measured={0} missing={1}' -f $terminalEvents.Count, $missingTiming))
         foreach ($event in $terminalEvents) {
@@ -669,8 +669,9 @@ function Invoke-Inspector {
                     $event.Timing.geometryPrepareCount, $event.Timing.geometryDrawCount, $event.Timing.geometryCleanupCount))
             }
         }
-        # Do not mix faults, incomplete frames or NoOp draws with successful complete draws.
-        foreach ($group in @($terminalEvents | Group-Object {
+        $summary.Add(('draw_aborted n={0}' -f @($events | Where-Object { $_.Kind -ceq 'SkiaDrawAborted' }).Count))
+        # Partial obsolete work is not a successful complete-draw performance sample.
+        foreach ($group in @($terminalEvents | Where-Object { $_.Kind -cne 'SkiaDrawAborted' } | Group-Object {
             '{0}/{1}/{2}' -f $_.Timing.isComplete, $_.Timing.noOp, $_.Timing.fault
         })) {
             $metricEvents = @($group.Group)

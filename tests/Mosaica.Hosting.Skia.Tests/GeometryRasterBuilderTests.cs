@@ -10,6 +10,193 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed class GeometryRasterBuilderTests(ITestOutputHelper output)
 {
+    [Fact]
+    public void NonObsoleteProbeMatchesAllPixelsAndRetainsCompleteCacheImage()
+    {
+        using var fixture = CreateFixture(1.75);
+        using var originalCache = new GeometryRasterCache(fixture.Snapshot.Generation);
+        using var probedCache = new GeometryRasterCache(fixture.Snapshot.Generation);
+        using var original = new GeometryRasterBuilder(fixture.Renderer, originalCache).TryBuild(fixture.Snapshot)!;
+        using var probed = new GeometryRasterBuilder(fixture.Renderer, probedCache)
+            .TryBuild(fixture.Snapshot, isObsolete: () => false)!;
+        using var originalPixels = SKBitmap.FromImage(original.Image);
+        using var probedPixels = SKBitmap.FromImage(probed.Image);
+        Assert.Equal(originalPixels.Pixels, probedPixels.Pixels);
+        Assert.Contains(probedPixels.Pixels, p => p.Alpha is > 0 and < 255);
+        Assert.True(probed.TryTransferToCache());
+        using (var cached = probedCache.Borrow(fixture.Snapshot.CreateKey()))
+        {
+            Assert.NotNull(cached);
+            using var cachedPixels = SKBitmap.FromImage(cached.Image);
+            Assert.Equal(originalPixels.Pixels, cachedPixels.Pixels);
+        }
+        probedCache.Dispose(); original.Dispose();
+        Assert.Equal(0, probedCache.Snapshot.AccountedBytes);
+        Assert.Equal(0, originalCache.Snapshot.AccountedBytes);
+    }
+
+    [Fact]
+    public void ObsoleteAtSlicePinReleaseWithRealFaultStillReleasesSurfaceAndReservations()
+    {
+        using var fixture = CreateFixture(1);
+        using var cache = new GeometryRasterCache(fixture.Snapshot.Generation);
+        var obsolete = false;
+        var releasedPins = 0;
+        var releasedSurfaces = 0;
+        var drawn = 0;
+        var fault = new InvalidOperationException("draw pin release");
+        using var faultLease = new PreparedTileLease<SkiaPreparedTile>(fixture.Prepared.Key,
+            _ => new LeaseDrawPin<SkiaPreparedTile>(fixture.Prepared, () =>
+            {
+                releasedPins++;
+                Assert.True(obsolete);
+                throw fault;
+            }), _ => { });
+        var slices = fixture.Snapshot.Slices.ToArray();
+        slices[0] = slices[0] with { Item = slices[0].Item with { Lease = faultLease } };
+        var snapshot = CreateSnapshot(fixture.Snapshot.Generation, fixture.Snapshot.SubmissionRevision,
+            fixture.Snapshot.StyleIdentity, fixture.Snapshot.SourceBindingIdentity,
+            fixture.Viewport, fixture.Descriptor, slices);
+        var builder = new GeometryRasterBuilder(fixture.Renderer, cache,
+            surfaceDisposer: surface => { surface.Dispose(); releasedSurfaces++; });
+        SkiaTileRenderer.LayerDrawObserverForTesting = _ => { drawn++; obsolete = true; };
+        try
+        {
+            Assert.Same(fault, Assert.Throws<InvalidOperationException>(() =>
+                builder.TryBuild(snapshot, isObsolete: () => obsolete)));
+        }
+        finally { SkiaTileRenderer.LayerDrawObserverForTesting = null; }
+        Assert.Equal(1, drawn); Assert.Equal(1, releasedPins); Assert.Equal(1, releasedSurfaces);
+        Assert.Equal(0, cache.Snapshot.AccountedBytes);
+        Assert.Null(cache.Borrow(snapshot.CreateKey()));
+    }
+
+    [Fact]
+    public void ObsoleteWithFrameCleanupFaultStillReleasesSurfaceAndBudget()
+    {
+        using var fixture = CreateFixture(1);
+        using var cache = new GeometryRasterCache(fixture.Snapshot.Generation);
+        using var native = SKSurface.Create(new SKImageInfo(fixture.Descriptor.PixelWidth,
+            fixture.Descriptor.PixelHeight, SKColorType.Rgba8888, SKAlphaType.Premul))!;
+        var fault = new InvalidOperationException("frame restore");
+        var obsolete = false;
+        var releases = 0;
+        var builder = new GeometryRasterBuilder(fixture.Renderer, cache,
+            surfaceFactory: (_, _, _) => SkiaRenderSurface.ForTesting(
+                new ThrowingRestoreAdapter(native.Canvas, fault),
+                new SizeD(fixture.Descriptor.PixelWidth, fixture.Descriptor.PixelHeight), new PhysicalPoint(0, 0)),
+            surfaceDisposer: surface => { surface.Dispose(); releases++; });
+        SkiaTileRenderer.LayerDrawObserverForTesting = _ => obsolete = true;
+        try
+        {
+            Assert.Same(fault, Assert.Throws<InvalidOperationException>(() =>
+                builder.TryBuild(fixture.Snapshot, isObsolete: () => obsolete)));
+        }
+        finally { SkiaTileRenderer.LayerDrawObserverForTesting = null; }
+        Assert.Equal(1, releases);
+        Assert.Equal(0, cache.Snapshot.AccountedBytes);
+        cache.RetryPendingCleanups();
+        Assert.Equal(1, releases);
+    }
+
+    [Fact]
+    public void CleanupContinuesAndFirstRealFaultReplacesObsolescence()
+    {
+        var obsolete = new ObsoleteFrameRenderException();
+        var first = new InvalidOperationException("first cleanup");
+        var second = new InvalidOperationException("second cleanup");
+        var primary = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(obsolete);
+        var visited = new List<int>();
+        FrameRenderObsolescence.Cleanup(ref primary, () => { visited.Add(1); throw first; });
+        FrameRenderObsolescence.Cleanup(ref primary, () => { visited.Add(2); throw second; });
+        FrameRenderObsolescence.Cleanup(ref primary, () => visited.Add(3));
+        Assert.Equal(new[] { 1, 2, 3 }, visited);
+        Assert.Same(first, primary!.SourceException);
+    }
+
+    [Fact]
+    public void ObsoleteBeforeAllocationDoesNotBecomeBudgetMissOrAllocate()
+    {
+        using var fixture = CreateFixture(1);
+        using var cache = new GeometryRasterCache(fixture.Snapshot.Generation);
+        var allocations = 0;
+        var builder = new GeometryRasterBuilder(fixture.Renderer, cache,
+            surfaceFactory: (_, _, _) => { allocations++; return null; });
+        Assert.Throws<ObsoleteFrameRenderException>(() => builder.TryBuild(fixture.Snapshot, isObsolete: () => true));
+        Assert.Equal(0, allocations);
+        Assert.Equal(0, cache.Snapshot.AccountedBytes);
+    }
+
+    [Fact]
+    public void ObsoleteAfterSnapshotDiscardsImageAndImageCleanupFaultWins()
+    {
+        using var fixture = CreateFixture(1);
+        using var cache = new GeometryRasterCache(fixture.Snapshot.Generation);
+        var obsolete = false;
+        SKImage? partial = null;
+        var imageDisposals = 0;
+        var expected = new InvalidOperationException("image cleanup");
+        var builder = new GeometryRasterBuilder(fixture.Renderer, cache,
+            afterSnapshot: image => { partial = image; obsolete = true; },
+            imageDisposer: image =>
+            {
+                image.Dispose();
+                if (++imageDisposals == 1) throw expected;
+            });
+        Assert.Same(expected, Assert.Throws<InvalidOperationException>(() =>
+            builder.TryBuild(fixture.Snapshot, isObsolete: () => obsolete)));
+        Assert.NotNull(partial);
+        Assert.Equal(IntPtr.Zero, partial.Handle);
+        Assert.Null(cache.Borrow(fixture.Snapshot.CreateKey()));
+        Assert.True(cache.Snapshot.AccountedBytes > 0);
+        cache.RetryPendingCleanups();
+        Assert.Equal(0, cache.Snapshot.AccountedBytes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ObsoleteBetweenSlicesStopsBeforeNextSliceAndReleasesReservations(bool cleanupFault)
+    {
+        using var fixture = CreateFixture(1);
+        using var cache = new GeometryRasterCache(fixture.Snapshot.Generation);
+        var layers = new List<string>();
+        var obsolete = false;
+        var snapshots = 0;
+        var released = 0;
+        var expectedFault = new InvalidOperationException("surface cleanup after dispose");
+        var builder = new GeometryRasterBuilder(fixture.Renderer, cache,
+            snapshotter: surface => { snapshots++; return surface.OwnedSurface!.Snapshot(); },
+            surfaceDisposer: surface =>
+            {
+                surface.Dispose();
+                released++;
+                if (cleanupFault && released == 1) throw expectedFault;
+            });
+        SkiaTileRenderer.LayerDrawObserverForTesting = layer => { layers.Add(layer); obsolete = true; };
+        try
+        {
+            if (cleanupFault)
+                Assert.Same(expectedFault, Assert.Throws<InvalidOperationException>(() =>
+                    builder.TryBuild(fixture.Snapshot, isObsolete: () => obsolete)));
+            else
+                Assert.Throws<ObsoleteFrameRenderException>(() =>
+                    builder.TryBuild(fixture.Snapshot, isObsolete: () => obsolete));
+        }
+        finally { SkiaTileRenderer.LayerDrawObserverForTesting = null; }
+        Assert.Equal(new[] { "land" }, layers);
+        Assert.Equal(0, snapshots);
+        Assert.Equal(1, released);
+        Assert.Null(cache.Borrow(fixture.Snapshot.CreateKey()));
+        if (cleanupFault)
+        {
+            Assert.True(cache.Snapshot.AccountedBytes > 0);
+            // Failed surface cleanup retains its reservation until the existing retry.
+            cache.Dispose();
+        }
+        Assert.Equal(0, cache.Snapshot.AccountedBytes);
+    }
+
     [Theory]
     [InlineData(1.0)]
     [InlineData(1.75)]

@@ -2376,10 +2376,12 @@ public sealed class R0InternalCorrelationTests
         }
     }
 
-    [Fact]
-    public void Draw_fault_is_not_fabricated_as_a_clock_event()
+    [Theory]
+    [InlineData((int)R0InternalEventKind.DrawFault)]
+    [InlineData((int)R0InternalEventKind.SkiaDrawAborted)]
+    public void Draw_fault_is_not_fabricated_as_a_clock_event(int kind)
     {
-        var value = CreateInternalEvent(R0InternalEventKind.DrawFault);
+        var value = CreateInternalEvent((R0InternalEventKind)kind);
 
         Assert.Throws<ArgumentOutOfRangeException>(() => ToClockEvent(value, "r0-b1-test"));
         Assert.Equal(5, value.HostingFrame?.PresentationRevision);
@@ -3001,7 +3003,8 @@ public sealed class R0InternalCorrelationTests
                 or R0InternalEventKind.SkiaDrawStarted
                 or R0InternalEventKind.SkiaDrawCompleted
                 or R0InternalEventKind.AdapterAccepted
-                or R0InternalEventKind.DrawFault =>
+                or R0InternalEventKind.DrawFault
+                or R0InternalEventKind.SkiaDrawAborted =>
                 new R0InternalEvent(
                     kind,
                     123_456,

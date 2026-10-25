@@ -7,6 +7,30 @@ namespace Mosaica.Demo.Avalonia.Tests;
 
 public sealed class R0RenderTimingRawTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AbortedDrawRoundTripsWithoutBecomingSuccessfulTiming(bool wrongFault)
+    {
+        var (directory, path, records) = await CreateRaw("SkiaDrawAborted");
+        try
+        {
+            Assert.Equal("SkiaDrawAborted", records[1]["kind"]!.GetValue<string>());
+            Assert.False(records[1]["renderTiming"]!["fault"]!.GetValue<bool>());
+            records[1]["renderTiming"]!["labelsTicks"] = null;
+            records[1]["renderTiming"]!["fault"] = wrongFault;
+            File.WriteAllLines(path, records.Select(r => r.ToJsonString()));
+            var result = await Inspect(path);
+            Assert.Contains(wrongFault ? "status=invalid" : "status=valid", result);
+            if (!wrongFault)
+            {
+                Assert.Contains("draw_aborted n=1", result);
+                Assert.DoesNotContain("render_stage", result);
+            }
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     [Fact]
     public async Task R0_C1_UninstrumentedLegacyTerminalReportsMissingNotZero()
     {
@@ -199,13 +223,13 @@ public sealed class R0RenderTimingRawTests
         finally { Directory.Delete(directory, true); }
     }
 
-    private static async Task<(string Directory, string Path, JsonNode[] Records)> CreateRaw()
+    private static async Task<(string Directory, string Path, JsonNode[] Records)> CreateRaw(string terminal = "SkiaDrawCompleted")
     {
         var directory = Directory.CreateTempSubdirectory("mosaica-r0-c1-").FullName;
         var path = Path.Combine(directory, "raw.jsonl");
         var capture = new SampleRawCapture(path, 100);
         capture.SetCollectionStartTick(110);
-        capture.Record(new SampleRawEvent("SkiaDrawCompleted", 119, 1, 1, 2, 3, 40, 30, 1,
+        capture.Record(new SampleRawEvent(terminal, 119, 1, 1, 2, 3, 40, 30, 1,
             1, 2, 3, "camera", "viewport", new SampleRenderTiming(1, 2, 3, 4, 15, 2, 7, true, false, false)));
         capture.MarkStopped(120);
         var result = await capture.FinalizeForTestingAsync(Task.CompletedTask,

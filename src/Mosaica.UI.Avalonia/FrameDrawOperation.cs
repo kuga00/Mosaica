@@ -73,6 +73,7 @@ internal sealed class AcceptedFrameLifetime
     private readonly RetainedImageBudget? _imageBudget;
     private RetainedImageBudget.Reservation? _imageReservation;
     private bool _separatedGenerationStarted;
+    private bool _preferCleanupFault;
     private int _referenceCount = 1;
     private bool _ownerReferenceCreated;
     private bool _ownerReferenceReleased;
@@ -93,6 +94,7 @@ internal sealed class AcceptedFrameLifetime
     // must not dispose them; normal generation has no callback installed.
     internal Action<SkiaRenderSurface, SkiaRenderSurface>? BeforeSeparatedSnapshotsForTesting { get; set; }
     internal Action<SKImage>? AfterGeometrySnapshotForTesting { get; set; }
+    internal Action<string>? AfterSeparatedCleanupForTesting { get; set; }
 
     internal RetainedImageBudget.Reservation? ReservePanCapture(long pixels) =>
         _imageBudget is null ? null : _imageBudget.TryReserve(checked(2 * pixels))
@@ -102,6 +104,7 @@ internal sealed class AcceptedFrameLifetime
     // is published until both snapshots exist and their surfaces are disposed.
     internal void GenerateSeparatedImages()
     {
+        // Keep the original no-probe execution and exception contract unchanged.
         lock (_renderGate)
         {
             if (!IsSeparated || _separatedGenerationStarted)
@@ -136,6 +139,83 @@ internal sealed class AcceptedFrameLifetime
                 try { geometry?.Dispose(); }
                 finally { labels?.Dispose(); }
             }
+        }
+    }
+
+    internal void GenerateSeparatedImages(Func<bool>? isObsolete)
+    {
+        if (isObsolete is null) { GenerateSeparatedImages(); return; }
+        lock (_renderGate)
+        {
+            if (!IsSeparated || _separatedGenerationStarted)
+                throw new InvalidOperationException("Separated generation is a single attempt.");
+            _separatedGenerationStarted = true;
+            _preferCleanupFault = isObsolete is not null;
+            SKImage? geometry = null;
+            SKImage? labels = null;
+            SkiaRenderSurface? geometrySurface = null;
+            SkiaRenderSurface? labelSurface = null;
+            ExceptionDispatchInfo? failure = null;
+            try
+            {
+                FrameRenderObsolescence.Check(isObsolete);
+                var metrics = Frame.Viewport.Metrics;
+                geometrySurface = SkiaRenderSurface.CreateOwned(metrics);
+                labelSurface = SkiaRenderSurface.CreateOwned(metrics);
+                geometrySurface.Canvas.Clear(SKColors.Transparent);
+                labelSurface.Canvas.Clear(SKColors.Transparent);
+                FrameRenderObsolescence.Check(isObsolete);
+                Frame.RenderSeparated(geometrySurface, labelSurface, isObsolete);
+                BeforeSeparatedSnapshotsForTesting?.Invoke(geometrySurface, labelSurface);
+                FrameRenderObsolescence.Check(isObsolete);
+                geometrySurface.Canvas.Flush();
+                labelSurface.Canvas.Flush();
+                geometry = geometrySurface.OwnedSurface!.Snapshot();
+                AfterGeometrySnapshotForTesting?.Invoke(geometry);
+                FrameRenderObsolescence.Check(isObsolete);
+                labels = labelSurface.OwnedSurface!.Snapshot();
+            }
+            catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); }
+            finally
+            {
+                FrameRenderObsolescence.Cleanup(ref failure, () =>
+                {
+                    labelSurface?.Dispose();
+                    AfterSeparatedCleanupForTesting?.Invoke("label-surface");
+                });
+                FrameRenderObsolescence.Cleanup(ref failure, () =>
+                {
+                    geometrySurface?.Dispose();
+                    AfterSeparatedCleanupForTesting?.Invoke("geometry-surface");
+                });
+            }
+            try
+            {
+                failure?.Throw();
+                FrameRenderObsolescence.Check(isObsolete);
+                _imageReservation!.ReduceTo(checked(2L * geometry!.Width * geometry.Height));
+                _bufferedImage = geometry;
+                _labelImage = labels;
+                geometry = null;
+                labels = null;
+            }
+            catch (Exception error) { FrameRenderObsolescence.Capture(ref failure, error, true); }
+            finally
+            {
+                FrameRenderObsolescence.Cleanup(ref failure, () =>
+                {
+                    if (geometry is null) return;
+                    geometry.Dispose();
+                    AfterSeparatedCleanupForTesting?.Invoke("geometry-image");
+                });
+                FrameRenderObsolescence.Cleanup(ref failure, () =>
+                {
+                    if (labels is null) return;
+                    labels.Dispose();
+                    AfterSeparatedCleanupForTesting?.Invoke("label-image");
+                });
+            }
+            failure?.Throw();
         }
     }
 
@@ -287,6 +367,16 @@ internal sealed class AcceptedFrameLifetime
         }
 
         // Never invoke user/hosting cleanup while holding the holder gate.
+        if (_preferCleanupFault)
+        {
+            ExceptionDispatchInfo? failure = null;
+            FrameRenderObsolescence.Cleanup(ref failure, () => frameToDispose?.Dispose());
+            FrameRenderObsolescence.Cleanup(ref failure, () => imageToDispose?.Dispose());
+            FrameRenderObsolescence.Cleanup(ref failure, () => labelsToDispose?.Dispose());
+            FrameRenderObsolescence.Cleanup(ref failure, () => reservation?.Dispose());
+            failure?.Throw();
+            return;
+        }
         try { frameToDispose?.Dispose(); }
         finally
         {

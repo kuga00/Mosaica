@@ -13,6 +13,7 @@ internal enum R0InternalEventKind
     SkiaDrawCompleted = 5,
     AdapterAccepted = 6,
     DrawFault = 7,
+    SkiaDrawAborted = 8,
 }
 
 /// <summary>A request's run-local sequence and immutable camera/viewport at issue time.</summary>
@@ -192,7 +193,8 @@ internal readonly record struct R0InternalEvent
             or R0InternalEventKind.SkiaDrawStarted
             or R0InternalEventKind.SkiaDrawCompleted
             or R0InternalEventKind.AdapterAccepted
-            or R0InternalEventKind.DrawFault;
+            or R0InternalEventKind.DrawFault
+            or R0InternalEventKind.SkiaDrawAborted;
         var hasFrame = hasPresentation;
         if (hasSubmission != (generation.HasValue && submissionRevision.HasValue)
             || generation.HasValue != submissionRevision.HasValue
@@ -207,7 +209,7 @@ internal readonly record struct R0InternalEvent
             throw new ArgumentException("Hosting frame identity must match event revisions.", nameof(hostingFrame));
 
         if (renderTiming is { } timing
-            && (kind is not (R0InternalEventKind.SkiaDrawCompleted or R0InternalEventKind.DrawFault)
+            && (kind is not (R0InternalEventKind.SkiaDrawCompleted or R0InternalEventKind.DrawFault or R0InternalEventKind.SkiaDrawAborted)
                 || timing.Fault != (kind == R0InternalEventKind.DrawFault)))
             throw new ArgumentException("Render timing belongs only to its terminal draw event.");
         RenderTiming = renderTiming;

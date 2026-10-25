@@ -2449,8 +2449,16 @@ public sealed class D1PresentationAdapterTests
         });
     }
 
-    [Fact]
-    public async Task SeparatedImages_ChangedRequestDuringGenerationRetiresOldJobAndWakesLatest()
+    [Theory]
+    [InlineData("before")]
+    [InlineData("core")]
+    [InlineData("snapshot")]
+    [InlineData("partial-snapshot")]
+    [InlineData("core-owner-fault")]
+    [InlineData("snapshot-label-surface-fault")]
+    [InlineData("snapshot-geometry-surface-fault")]
+    [InlineData("partial-snapshot-image-fault")]
+    public async Task SeparatedImages_ChangedRequestDuringGenerationRetiresOldJobAndWakesLatest(string boundary)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -2459,11 +2467,19 @@ public sealed class D1PresentationAdapterTests
             window.Show();
             var adapter = control.CreatePresentationAdapterForTesting();
             var setup = CreatePixelContent("separated-superseded", "#ff0000", "credit", PixelLineTileAtY(0));
+            var observed = new ConcurrentQueue<R0InternalEvent>();
+            control.EnableR0Correlation(observed.Enqueue);
             await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 1), new MapViewport(320, 320, 1));
             using var entered = new ManualResetEventSlim();
             using var release = new ManualResetEventSlim();
             AcceptedFrameLifetime? obsolete = null;
             var acceptedCameras = new List<CameraState>();
+            var priorStage = MultiSourceMapFrame.RenderStageObserverForTesting;
+            var priorCleanup = MultiSourceMapFrame.CleanupStageObserverForTesting;
+            var ownerFault = new InvalidOperationException("obsolete owner cleanup");
+            var cleanupStages = new ConcurrentQueue<string>();
+            var cleanupFault = new InvalidOperationException("obsolete snapshot cleanup");
+            MultiSourceMapFrame? obsoleteFrame = null;
             try
             {
                 model.SetContent(setup.Content); await model.StartAsync();
@@ -2482,10 +2498,38 @@ public sealed class D1PresentationAdapterTests
                 {
                     if (lifetime.Frame.Viewport.Camera != oldViewport.Camera) return;
                     obsolete = lifetime;
-                    entered.Set();
-                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                    obsoleteFrame = lifetime.Frame;
+                    void Pause()
+                    {
+                        entered.Set();
+                        if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                    }
+                    if (boundary == "before") Pause();
+                    if (boundary.StartsWith("core", StringComparison.Ordinal))
+                        MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+                        {
+                            if (stage == "BeginFrame") Pause();
+                        };
+                    if (boundary == "core-owner-fault")
+                        MultiSourceMapFrame.CleanupStageObserverForTesting = stage =>
+                        {
+                            if (stage == "DisposeLabelPlan") throw ownerFault;
+                        };
+                    if (boundary.StartsWith("snapshot", StringComparison.Ordinal))
+                        lifetime.BeforeSeparatedSnapshotsForTesting = (_, _) => Pause();
+                    if (boundary.StartsWith("partial-snapshot", StringComparison.Ordinal))
+                        lifetime.AfterGeometrySnapshotForTesting = _ => Pause();
+                    if (boundary is "snapshot-label-surface-fault" or "snapshot-geometry-surface-fault" or "partial-snapshot-image-fault")
+                        lifetime.AfterSeparatedCleanupForTesting = stage =>
+                        {
+                            cleanupStages.Enqueue(stage);
+                            if (boundary == "snapshot-label-surface-fault" && stage == "label-surface"
+                                || boundary == "snapshot-geometry-surface-fault" && stage == "geometry-surface"
+                                || boundary == "partial-snapshot-image-fault" && stage == "geometry-image")
+                                throw cleanupFault;
+                        };
                 };
-                model.SetCamera(oldTarget);
+                Assert.True(adapter.RequestCamera(oldTarget));
                 await Eventually(() =>
                 {
                     using var capture = window.CaptureRenderedFrame();
@@ -2500,7 +2544,7 @@ public sealed class D1PresentationAdapterTests
                     if (operation.AcceptedFrameLifetimeForTesting!.IsSeparated)
                         acceptedCameras.Add(operation.AcceptedFrameReferenceForTesting!.Frame.Viewport.Camera);
                 };
-                model.SetCamera(latestTarget);
+                Assert.True(adapter.RequestCamera(latestTarget));
                 await Eventually(() =>
                 {
                     using var capture = window.CaptureRenderedFrame();
@@ -2514,9 +2558,22 @@ public sealed class D1PresentationAdapterTests
                 using (var capture = window.CaptureRenderedFrame()) { }
                 Assert.Same(oldTask, control.SeparatedFrameTaskForTesting);
                 Assert.Same(original, control.AdapterFrameLifetimeForTesting);
+                using (var retained = window.CaptureRenderedFrame())
+                using (var pixels = Decode(retained)) Assert.Contains(pixels.Pixels, IsRed);
                 var beforeCompletion = control.InvalidateRequestCount;
                 release.Set();
                 await oldTask.WaitAsync(TimeSpan.FromSeconds(5));
+                MultiSourceMapFrame.RenderStageObserverForTesting = priorStage;
+                MultiSourceMapFrame.CleanupStageObserverForTesting = priorCleanup;
+                if (boundary == "core-owner-fault") Assert.Same(ownerFault, adapter.FaultForTesting);
+                if (!cleanupStages.IsEmpty)
+                {
+                    Assert.Same(cleanupFault, adapter.FaultForTesting);
+                    Assert.Contains("label-surface", cleanupStages);
+                    Assert.Contains("geometry-surface", cleanupStages);
+                    if (boundary == "partial-snapshot-image-fault") Assert.Contains("geometry-image", cleanupStages);
+                    Assert.False(obsolete.TryGetReadyImages(out _, out _));
+                }
                 Assert.True(obsolete.IsFrameDisposedForTesting);
                 Assert.Equal(1, obsolete.BaseDisposeCountForTesting);
                 Assert.False(control.SeparatedFramePendingForTesting);
@@ -2531,8 +2588,31 @@ public sealed class D1PresentationAdapterTests
                         && !control.SeparatedFramePendingForTesting;
                 });
                 Assert.DoesNotContain(oldViewport.Camera, acceptedCameras);
+                var collector = control.R0CorrelationCollectorForTesting!;
+                await collector.DisposeAsync();
+                await collector.ReaderCompletion;
+                var events = observed.Where(e => e.HostingFrame == obsoleteFrame!.HostingFrame).ToArray();
+                Assert.DoesNotContain(events, e => e.Kind == R0InternalEventKind.AdapterAccepted);
+                Assert.DoesNotContain(events, e => e.Kind == R0InternalEventKind.DrawFault);
+                if (boundary == "before") Assert.DoesNotContain(events, e => e.Kind == R0InternalEventKind.SkiaDrawStarted);
+                else
+                {
+                    Assert.Single(events, e => e.Kind == R0InternalEventKind.SkiaDrawStarted);
+                    var terminal = Assert.Single(events, e => e.Kind is R0InternalEventKind.SkiaDrawCompleted
+                        or R0InternalEventKind.SkiaDrawAborted or R0InternalEventKind.DrawFault);
+                    Assert.Equal(boundary.StartsWith("core", StringComparison.Ordinal) ? R0InternalEventKind.SkiaDrawAborted
+                        : R0InternalEventKind.SkiaDrawCompleted, terminal.Kind);
+                    if (terminal.RenderTiming is { } timing) Assert.False(timing.Fault);
+                }
+                Assert.True(collector.Ledger.IsValid);
             }
-            finally { release.Set(); window.Close(); await control.DisposeAsync(); }
+            finally
+            {
+                release.Set();
+                MultiSourceMapFrame.RenderStageObserverForTesting = priorStage;
+                MultiSourceMapFrame.CleanupStageObserverForTesting = priorCleanup;
+                window.Close(); await control.DisposeAsync();
+            }
         });
     }
 
@@ -2557,6 +2637,105 @@ public sealed class D1PresentationAdapterTests
         second.Dispose(); second.Dispose();
         Assert.Equal(0, budget.Used);
         Assert.Equal(3, releases);
+    }
+
+    [Theory]
+    [InlineData(1.0)]
+    [InlineData(1.75)]
+    public async Task SeparatedImages_NeverObsoleteProbeMatchesOriginalGeometryAndLabels(double dpi)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            var observed = new ConcurrentQueue<R0InternalEvent>();
+            control.EnableR0Correlation(observed.Enqueue);
+            var setup = CreateLabelContent(includeGeometry: true);
+            adapter.SetAttached(true);
+            Func<bool>? invalidateRuntime = null;
+            adapter.SessionForTesting.RuntimeInvalidationCreatedForTesting = callback => invalidateRuntime = callback;
+            await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0), new MapViewport(320, 320, dpi));
+            AcceptedFrameLifetime? lifetime = null;
+            AcceptedFrameReference? owner = null;
+            try
+            {
+                model.SetContent(setup.Content); await model.StartAsync();
+                adapter.SetAttached(true);
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                var target = new MapCamera(new LngLat(0.01, 0), 0);
+                Assert.True(adapter.RequestCamera(target));
+                MultiSourceMapFrame? frame = null;
+                await Eventually(() =>
+                {
+                    var candidate = adapter.TryAcquireFrameCandidate();
+                    if (candidate is null) return false;
+                    if (!candidate.Identity.IsComplete) { candidate.Frame.Dispose(); return false; }
+                    frame = candidate.Frame; return true;
+                });
+                Assert.NotEmpty(frame!.LabelPlanForTesting.Placements);
+                var metrics = frame.Viewport.Metrics;
+                var budget = new RetainedImageBudget();
+                Assert.True(RetainedImageBudget.TryCountPixels(metrics.LogicalSize.Width,
+                    metrics.LogicalSize.Height, dpi, out var pixels));
+                lifetime = new AcceptedFrameLifetime(frame, budget, budget.TryReserve(4 * pixels)!);
+                owner = lifetime.AcquireOwnerReference();
+                Assert.NotNull(invalidateRuntime);
+                Assert.True(invalidateRuntime());
+                MultiSourceMapFrame? comparisonFrame = null;
+                await Eventually(() =>
+                {
+                    var candidate = adapter.TryAcquireFrameCandidate();
+                    if (candidate is null) return false;
+                    if (!candidate.Identity.IsComplete) { candidate.Frame.Dispose(); return false; }
+                    comparisonFrame = candidate.Frame; return true;
+                });
+                Assert.Equal(frame.Viewport, comparisonFrame!.Viewport);
+                Assert.Equal(frame.LabelPlanForTesting.Placements.Count, comparisonFrame.LabelPlanForTesting.Placements.Count);
+                using var expectedLifetime = new ParityLifetimeOwner(comparisonFrame, pixels);
+                await Task.Run(expectedLifetime.Lifetime.GenerateSeparatedImages);
+                Assert.True(expectedLifetime.Lifetime.TryGetReadyImages(out var expectedGeometry, out var expectedLabels));
+                var collector = control.R0CorrelationCollectorForTesting!;
+                await Task.Run(() => lifetime.GenerateSeparatedImages(() => false));
+                Assert.True(lifetime.TryGetReadyImages(out var geometry, out var labels));
+                using var a = SKBitmap.FromImage(expectedGeometry!);
+                using var b = SKBitmap.FromImage(geometry!);
+                using var c = SKBitmap.FromImage(expectedLabels!);
+                using var d = SKBitmap.FromImage(labels!);
+                Assert.Equal(a.Pixels, b.Pixels); Assert.Equal(c.Pixels, d.Pixels);
+                Assert.Contains(b.Pixels, p => p.Alpha is > 0 and < 255);
+                Assert.Contains(d.Pixels, p => p.Alpha > 0);
+                Assert.Equal(2 * pixels, budget.Used);
+                Assert.Equal(2 * pixels, expectedLifetime.Budget.Used);
+                await collector.DisposeAsync(); await collector.ReaderCompletion;
+                var draws = observed.Where(e => e.HostingFrame == frame.HostingFrame || e.HostingFrame == comparisonFrame.HostingFrame).ToArray();
+                Assert.Single(draws, e => e.HostingFrame == frame.HostingFrame && e.Kind == R0InternalEventKind.SkiaDrawCompleted);
+                Assert.Single(draws, e => e.HostingFrame == comparisonFrame.HostingFrame && e.Kind == R0InternalEventKind.SkiaDrawCompleted);
+                Assert.DoesNotContain(draws, e => e.Kind is R0InternalEventKind.DrawFault or R0InternalEventKind.SkiaDrawAborted);
+                Assert.True(collector.Ledger.IsValid);
+                owner.Dispose(); owner = null;
+                Assert.Equal(0, budget.Used);
+                Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+                Assert.Equal(IntPtr.Zero, geometry!.Handle); Assert.Equal(IntPtr.Zero, labels!.Handle);
+                expectedLifetime.Dispose();
+                Assert.Equal(0, expectedLifetime.Budget.Used);
+                Assert.Equal(1, expectedLifetime.Lifetime.BaseDisposeCountForTesting);
+                Assert.Equal(IntPtr.Zero, expectedGeometry!.Handle); Assert.Equal(IntPtr.Zero, expectedLabels!.Handle);
+            }
+            finally { owner?.Dispose(); await control.DisposeAsync(); }
+        });
+    }
+
+    private sealed class ParityLifetimeOwner : IDisposable
+    {
+        internal AcceptedFrameLifetime Lifetime { get; }
+        internal RetainedImageBudget Budget { get; } = new();
+        private readonly AcceptedFrameReference _owner;
+        internal ParityLifetimeOwner(MultiSourceMapFrame frame, long pixels)
+        {
+            Lifetime = new AcceptedFrameLifetime(frame, Budget, Budget.TryReserve(4 * pixels)!);
+            _owner = Lifetime.AcquireOwnerReference();
+        }
+        public void Dispose() => _owner.Dispose();
     }
 
     [Theory]
@@ -10783,18 +10962,24 @@ public sealed class D1PresentationAdapterTests
                 AttributionResourceOriginKind.Caller, Inputs())], AttributionPolicy.RequireResolved);
     }
 
-    private static Setup CreateLabelContent(IRuntimeDiagnosticSink? diagnosticSink = null)
+    private static Setup CreateLabelContent(IRuntimeDiagnosticSink? diagnosticSink = null, bool includeGeometry = false)
     {
-        const string json = """
+        var json = """
             {"version":8,"glyphs":"opaque/{fontstack}/{range}.pbf","sources":{"a":{"type":"vector","tiles":["x"]},"b":{"type":"vector","tiles":["x"]}},"layers":[
               {"id":"a-point","type":"symbol","source":"a","source-layer":"land","layout":{"symbol-placement":"point","text-field":"A","text-font":["Test"],"text-size":24}},
               {"id":"b-line","type":"symbol","source":"b","source-layer":"land","layout":{"symbol-placement":"line","symbol-spacing":250,"text-field":"B","text-font":["Test"],"text-size":24}},
               {"id":"b-point","type":"symbol","source":"b","source-layer":"land","layout":{"symbol-placement":"point","text-field":"B","text-font":["Test"],"text-size":24}},
               {"id":"a-line","type":"symbol","source":"a","source-layer":"land","layout":{"symbol-placement":"line","symbol-spacing":250,"text-field":"A","text-font":["Test"],"text-size":24}}]}
             """;
+        if (includeGeometry)
+            json = json.Replace("\"layers\":[", "\"layers\":[{\"id\":\"parity-line\",\"type\":\"line\",\"source\":\"a\",\"source-layer\":\"land\",\"paint\":{\"line-color\":\"#ff0000\",\"line-opacity\":0.5,\"line-width\":4}},", StringComparison.Ordinal);
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
-        var runtime = new StyleRuntimeBinding(context, new FoundGlyphResolver(), diagnosticSink: diagnosticSink);
-        var payload = MixedMvtTile();
+        var runtime = new StyleRuntimeBinding(context, new FoundGlyphResolver(includeGeometry), diagnosticSink: diagnosticSink);
+        var payload = includeGeometry
+            ? MvtTile("land", 512,
+                MvtFeature(2, [MoveTo(1), ZigZag(10), ZigZag(256), LineTo(1), ZigZag(492), ZigZag(0)]),
+                MvtFeature(1, [MoveTo(1), ZigZag(256), ZigZag(256)]))
+            : MixedMvtTile();
         var sources = new[] { new Source("a", payload), new Source("b", payload) };
         var bindings = sources.Select(source => MapSourceBinding.CreateCaller(
             source,
@@ -11529,7 +11714,9 @@ public sealed class D1PresentationAdapterTests
         return feature.ToArray();
     }
 
-    private static byte[] GlyphPbf(params uint[] ids)
+    private static byte[] GlyphPbf(params uint[] ids) => GlyphPbfSized(2, ids);
+
+    private static byte[] GlyphPbfSized(int side, params uint[] ids)
     {
         var stack = new List<byte>();
         Tag(stack, 1, 2); Bytes(stack, Encoding.UTF8.GetBytes("Test"));
@@ -11537,10 +11724,10 @@ public sealed class D1PresentationAdapterTests
         {
             var glyph = new List<byte>();
             Tag(glyph, 1, 0); Varint(glyph, id);
-            Tag(glyph, 2, 2); Bytes(glyph, [255, 255, 255, 255]);
-            Tag(glyph, 3, 0); Varint(glyph, 2);
-            Tag(glyph, 4, 0); Varint(glyph, 2);
-            Tag(glyph, 7, 0); Varint(glyph, 2);
+            Tag(glyph, 2, 2); Bytes(glyph, Enumerable.Repeat((byte)255, side * side).ToArray());
+            Tag(glyph, 3, 0); Varint(glyph, (ulong)side);
+            Tag(glyph, 4, 0); Varint(glyph, (ulong)side);
+            Tag(glyph, 7, 0); Varint(glyph, (ulong)side);
             Tag(stack, 3, 2); Bytes(stack, glyph.ToArray());
         }
         var root = new List<byte>(); Tag(root, 1, 2); Bytes(root, stack.ToArray());
@@ -11970,12 +12157,13 @@ public sealed class D1PresentationAdapterTests
             ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
     }
 
-    private sealed class FoundGlyphResolver : IStyleAssetResolver
+    private sealed class FoundGlyphResolver(bool drawableGlyph = false) : IStyleAssetResolver
     {
         public ValueTask<StyleAssetResult> ResolveAsync(
             GlyphAssetBindingRequest request,
             CancellationToken cancellationToken) =>
-            ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromFound(GlyphPbf(65, 66)));
+            ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromFound(
+                drawableGlyph ? GlyphPbfSized(16, 65, 66) : GlyphPbf(65, 66)));
 
         public ValueTask<StyleAssetResult> ResolveAsync(
             SpriteAssetBindingRequest request,

@@ -148,6 +148,13 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
     [InlineData("geometry-dispose")]
     [InlineData("label-dispose")]
     [InlineData("draw-and-dispose")]
+    [InlineData("obsolete")]
+    [InlineData("obsolete-cleanup-fault")]
+    [InlineData("obsolete-cache-hit")]
+    [InlineData("obsolete-after-cache-publish")]
+    [InlineData("obsolete-before-begin")]
+    [InlineData("obsolete-presentation-fault")]
+    [InlineData("obsolete-deferred-cleanup-fault")]
     public async Task PointTextAndIconCompleteRenderAndStopFetchingThroughRealSession(string renderCase)
     {
         const string json = """
@@ -497,6 +504,37 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
     private static void VerifyFreshSeparatedTerminal(MultiSourceMapFrame frame, string renderCase,
         LabelPathDiagnosticCollector collector, DrawQueue queue)
     {
+        if (renderCase is "obsolete-cache-hit" or "obsolete-after-cache-publish" or "obsolete-before-begin")
+        {
+            using var cachedGeometry = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            using var cachedLabels = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            if (renderCase == "obsolete-cache-hit") frame.RenderSeparated(cachedGeometry, cachedLabels);
+            var oldObserver = MultiSourceMapFrame.GeometryRasterPathObserverForTesting;
+            var stages = new List<string>();
+            var cacheObsolete = renderCase == "obsolete-before-begin";
+            try
+            {
+                MultiSourceMapFrame.GeometryRasterPathObserverForTesting = stage =>
+                {
+                    stages.Add(stage);
+                    if (stage == (renderCase == "obsolete-cache-hit" ? "Hit" : "Published")) cacheObsolete = true;
+                };
+                var before = queue.Events.Count;
+                Assert.Throws<ObsoleteFrameRenderException>(() => frame.RenderSeparated(cachedGeometry, cachedLabels, () => cacheObsolete));
+                var attempt = queue.Events.Skip(before).ToArray();
+                Assert.Single(attempt, e => e.Kind == R0InternalEventKind.SkiaDrawStarted);
+                Assert.Single(attempt, e => e.Kind == R0InternalEventKind.SkiaDrawAborted);
+                Assert.DoesNotContain(attempt, e => e.Kind is R0InternalEventKind.DrawFault or R0InternalEventKind.SkiaDrawCompleted);
+                Assert.False(cachedGeometry.IsFrameActive); Assert.False(cachedLabels.IsFrameActive);
+                stages.Clear();
+                MultiSourceMapFrame.GeometryRasterPathObserverForTesting = stages.Add;
+                frame.RenderSeparated(cachedGeometry, cachedLabels);
+                Assert.Contains(renderCase == "obsolete-before-begin" ? "Published" : "Hit", stages);
+                Assert.DoesNotContain("StaleRegistrationRejected", stages);
+            }
+            finally { MultiSourceMapFrame.GeometryRasterPathObserverForTesting = oldObserver; }
+            return;
+        }
         var primary = new InvalidOperationException("primary draw");
         var cleanup = new InvalidOperationException("restore failure");
         RestoreFaultAdapter? geometryAdapter = null, labelAdapter = null;
@@ -510,38 +548,84 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
         labels.OwnedSurface!.Canvas.Clear(SKColors.Transparent);
         // The wrapper retains real pixels but the public Canvas getter intentionally does not
         // unwrap it. Geometry uses the canonical fallback, not the normal raster-cache hit path.
-        geometryAdapter!.FailFrameRestore = renderCase == "geometry-dispose";
+        geometryAdapter!.FailFrameRestore = renderCase is "geometry-dispose" or "obsolete-cleanup-fault";
         labelAdapter!.FailFrameRestore = renderCase is "label-dispose" or "draw-and-dispose";
         var prior = MultiSourceMapFrame.RenderStageObserverForTesting;
+        var priorCleanup = MultiSourceMapFrame.CleanupStageObserverForTesting;
+        var cleanupStages = new List<string>();
+        var presentationCalls = 0;
+        var obsolete = false;
         try
         {
+            if (renderCase == "obsolete-presentation-fault")
+                frame.AfterPresentationTerminalForTesting = () => { presentationCalls++; throw primary; };
+            if (renderCase is "obsolete-presentation-fault" or "obsolete-deferred-cleanup-fault")
+                MultiSourceMapFrame.CleanupStageObserverForTesting = stage =>
+                {
+                    cleanupStages.Add(stage);
+                    if (renderCase == "obsolete-deferred-cleanup-fault" && stage == "DisposeLabelPlan") throw cleanup;
+                };
             MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
             {
                 if (stage == renderCase || (renderCase == "draw-and-dispose" && stage == "DrawLabels")) throw primary;
+                if (renderCase.StartsWith("obsolete", StringComparison.Ordinal) && stage == "DrawTileLayerSlice") obsolete = true;
+                if (obsolete && renderCase is "obsolete-presentation-fault" or "obsolete-deferred-cleanup-fault")
+                    frame.Dispose(); // Same render thread: requests deferred ownership cleanup, not a wait.
             };
-            if (renderCase == "separated-success") frame.RenderSeparated(geometry, labels);
+            if (renderCase is "obsolete-presentation-fault" or "obsolete-deferred-cleanup-fault")
+                Assert.Same(renderCase == "obsolete-presentation-fault" ? primary : cleanup,
+                    Assert.Throws<InvalidOperationException>(() => frame.RenderSeparated(geometry, labels, () => obsolete)));
+            else if (renderCase == "obsolete")
+                Assert.Throws<ObsoleteFrameRenderException>(() => frame.RenderSeparated(geometry, labels, () => obsolete));
+            else if (renderCase == "obsolete-cleanup-fault")
+                Assert.Same(cleanup, Assert.Throws<InvalidOperationException>(() => frame.RenderSeparated(geometry, labels, () => obsolete)));
+            else if (renderCase == "separated-success") frame.RenderSeparated(geometry, labels);
             else
             {
                 var expected = renderCase is "geometry-dispose" or "label-dispose" ? cleanup : primary;
                 Assert.Same(expected, Assert.Throws<InvalidOperationException>(() => frame.RenderSeparated(geometry, labels)));
             }
         }
-        finally { MultiSourceMapFrame.RenderStageObserverForTesting = prior; }
+        finally
+        {
+            MultiSourceMapFrame.RenderStageObserverForTesting = prior;
+            MultiSourceMapFrame.CleanupStageObserverForTesting = priorCleanup;
+            frame.AfterPresentationTerminalForTesting = null;
+        }
         Assert.False(geometry.IsFrameActive); Assert.False(labels.IsFrameActive);
-        Assert.Equal(renderCase == "geometry-dispose", geometry.IsFaulted);
+        Assert.Equal(renderCase is "geometry-dispose" or "obsolete-cleanup-fault", geometry.IsFaulted);
         Assert.Equal(renderCase is "label-dispose" or "draw-and-dispose", labels.IsFaulted);
         var events = queue.Events.Where(e => e.HostingFrame == frame.HostingFrame).ToArray();
         Assert.Single(events, e => e.Kind == R0InternalEventKind.SkiaDrawStarted);
-        var terminal = Assert.Single(events, e => e.Kind is R0InternalEventKind.SkiaDrawCompleted or R0InternalEventKind.DrawFault);
-        Assert.Equal(renderCase == "separated-success" ? R0InternalEventKind.SkiaDrawCompleted : R0InternalEventKind.DrawFault, terminal.Kind);
+        var terminal = Assert.Single(events, e => e.Kind is R0InternalEventKind.SkiaDrawCompleted
+            or R0InternalEventKind.DrawFault or R0InternalEventKind.SkiaDrawAborted);
+        Assert.Equal(renderCase == "separated-success" ? R0InternalEventKind.SkiaDrawCompleted
+            : renderCase == "obsolete" ? R0InternalEventKind.SkiaDrawAborted : R0InternalEventKind.DrawFault, terminal.Kind);
         var expectedReason = renderCase switch
         {
             "separated-success" => LabelPresentationTerminalReason.RenderCompleted,
-            "BeginLabelFrame" or "geometry-dispose" => LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels,
+            "BeginLabelFrame" or "geometry-dispose" or "obsolete" or "obsolete-cleanup-fault"
+                or "obsolete-presentation-fault" or "obsolete-deferred-cleanup-fault"
+                => LabelPresentationTerminalReason.FrameRenderAbortedBeforeLabels,
             _ => LabelPresentationTerminalReason.LabelDrawFailed,
         };
         var bundle = Assert.Single(collector.GetExport().PresentationFrameBundles, b => b.HostingFrame == frame.HostingFrame);
         Assert.Equal(expectedReason, bundle.PresentationSnapshot.TerminalReason);
+        if (renderCase is "obsolete-presentation-fault" or "obsolete-deferred-cleanup-fault")
+        {
+            Assert.Equal(renderCase == "obsolete-presentation-fault" ? 1 : 0, presentationCalls);
+            Assert.Contains("DisposeLabelPlan", cleanupStages);
+            Assert.Contains("DisposeTileLease", cleanupStages);
+            Assert.Contains("CompletePresentation", cleanupStages);
+            var gate = typeof(MultiSourceMapFrame).GetField("_renderActive",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            Assert.False((bool)gate.GetValue(frame)!);
+            Assert.Throws<ObjectDisposedException>(() => frame.RenderSeparated(geometry, labels));
+            var completed = cleanupStages.ToArray();
+            frame.Dispose();
+            Assert.Equal(completed, cleanupStages);
+            return;
+        }
         // Failed output targets are never reused. Verify frame gate recovery on fresh normal target.
         var pixels = Render(frame);
         Assert.Contains(pixels, p => p.Green > 240 && p.Red < 15);

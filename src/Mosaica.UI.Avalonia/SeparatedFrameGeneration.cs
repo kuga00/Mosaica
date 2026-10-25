@@ -3,6 +3,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Mosaica.Control;
 using Mosaica.Core;
+using Mosaica.Hosting.Skia;
 
 namespace Mosaica.UI.Avalonia;
 
@@ -41,6 +42,7 @@ public sealed partial class MapControl
         internal Task? Task;
         internal volatile bool Invalid;
         internal volatile bool Ready;
+        internal bool Aborted;
         internal Exception? Error;
         internal AcceptedFrameReference TakeOwner() => Interlocked.Exchange(ref Owner, null)
             ?? throw new InvalidOperationException("Separated frame ownership was already transferred.");
@@ -252,9 +254,10 @@ public sealed partial class MapControl
                 await Task.Run(() =>
                 {
                     BeforeSeparatedGenerationForTesting?.Invoke(work.Lifetime);
-                    if (!work.Invalid) work.Lifetime.GenerateSeparatedImages();
+                    work.Lifetime.GenerateSeparatedImages(() => work.Invalid);
                 }).ConfigureAwait(false);
             }
+            catch (ObsoleteFrameRenderException) { work.Aborted = true; }
             catch (Exception e) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(e)) { work.Error = e; }
             await SeparatedDispatcher.InvokeAsync(() =>
             {
@@ -265,7 +268,7 @@ public sealed partial class MapControl
                     if (_pairRequest == work.Request) _pairFaultSuppressed = true;
                     work.Adapter.RecordRenderStageFault(error);
                 }
-                if (work.Error is null && IsSeparatedWorkCurrent(work))
+                if (!work.Aborted && work.Error is null && IsSeparatedWorkCurrent(work))
                 {
                     lock (_pairLifecycleGate)
                     {
@@ -290,6 +293,12 @@ public sealed partial class MapControl
             if (!published)
             {
                 try { work.ReleaseOwner(); }
+                catch (Exception e) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(e))
+                {
+                    work.Error ??= e;
+                    if (_pairRequest == work.Request) _pairFaultSuppressed = true;
+                    work.Adapter.RecordRenderStageFault(work.Error);
+                }
                 finally
                 {
                     bool removed;

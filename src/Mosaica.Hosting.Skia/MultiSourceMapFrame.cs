@@ -21,6 +21,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
     internal static Action<string>? CleanupStageObserverForTesting { get; set; }
     internal static Action? ConstructorObserverForTesting { get; set; }
     internal static Action? AdoptPresentationObserverForTesting { get; set; }
+    internal Action? AfterPresentationTerminalForTesting { get; set; }
     private readonly object _gate = new();
     private readonly SkiaTileRenderer _renderer;
     private readonly TileLayerPresentationContext? _tileLayerContext;
@@ -157,7 +158,8 @@ internal sealed class MultiSourceMapFrame : IDisposable
     /// The caller clears both targets to transparent and discards BOTH outputs on any failure.
     /// This method does not create, retain, or publish presentation images.
     /// </summary>
-    internal void RenderSeparated(SkiaRenderSurface geometrySurface, SkiaRenderSurface labelSurface)
+    internal void RenderSeparated(SkiaRenderSurface geometrySurface, SkiaRenderSurface labelSurface,
+        Func<bool>? isObsolete = null)
     {
         ArgumentNullException.ThrowIfNull(geometrySurface);
         ArgumentNullException.ThrowIfNull(labelSurface);
@@ -165,7 +167,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
             throw new ArgumentException("Separated rendering requires distinct targets.", nameof(labelSurface));
         ValidateSeparatedTarget(geometrySurface);
         ValidateSeparatedTarget(labelSurface);
-        RenderCore(geometrySurface, null, labelSurface);
+        RenderCore(geometrySurface, null, labelSurface, isObsolete);
     }
 
     private void ValidateSeparatedTarget(SkiaRenderSurface surface)
@@ -203,7 +205,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
     }
 
     private void RenderCore(SkiaRenderSurface surface, SkiaTileLayerImages? retainedTiles,
-        SkiaRenderSurface? labelSurface = null)
+        SkiaRenderSurface? labelSurface = null, Func<bool>? isObsolete = null)
     {
         if (surface is null)
         {
@@ -247,6 +249,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
         var startMatrix = default(SKMatrix);
         try
         {
+            FrameRenderObsolescence.Check(isObsolete);
             startMatrix = surface.Adapter.TotalMatrix;
             RenderStageObserverForTesting?.Invoke("BeginFrame");
             frame = _renderer.BeginFrame(surface, Viewport);
@@ -262,12 +265,13 @@ internal sealed class MultiSourceMapFrame : IDisposable
                         item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
                     SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles, items);
                 }
-                else if (!TryRenderGeometryRaster(surface, startMatrix, geometryTiming))
-                    DrawCanonicalGeometry(frame, geometryTiming);
+                else if (!TryRenderGeometryRaster(surface, startMatrix, geometryTiming, isObsolete))
+                    DrawCanonicalGeometry(frame, geometryTiming, isObsolete);
                 geometryTicks = clock.Elapsed(geometryStart);
                 geometryStart = null;
 
                 labelsStart = clock.Read();
+                FrameRenderObsolescence.Check(isObsolete);
                 if (labelSurface is not null)
                 {
                     // Charge geometry disposal and the second BeginFrame to the labels stage.
@@ -318,7 +322,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
             if (frame is not null)
             {
                 try { frame.Dispose(); }
-                catch (Exception exception) { primary ??= ExceptionDispatchInfo.Capture(exception); }
+                catch (Exception exception) { FrameRenderObsolescence.Capture(ref primary, exception, isObsolete is not null); }
             }
             // Preserve the legacy single-target terminal semantics. A separated pair is successful
             // only after BOTH frame boundaries have disposed successfully.
@@ -338,10 +342,11 @@ internal sealed class MultiSourceMapFrame : IDisposable
                     {
                         presentationScope?.CompletePresentation(terminal);
                     }
+                    AfterPresentationTerminalForTesting?.Invoke();
                 }
                 catch (Exception exception)
                 {
-                    primary ??= ExceptionDispatchInfo.Capture(exception);
+                    FrameRenderObsolescence.Capture(ref primary, exception, isObsolete is not null);
                 }
             }
 
@@ -358,7 +363,13 @@ internal sealed class MultiSourceMapFrame : IDisposable
             }
             if (ownsCleanup)
             {
-                primary ??= RunCleanupAndPublish();
+                if (isObsolete is null) primary ??= RunCleanupAndPublish();
+                else
+                {
+                    var cleanupFailure = RunCleanupAndPublish();
+                    if (cleanupFailure is not null)
+                        FrameRenderObsolescence.Capture(ref primary, cleanupFailure.SourceException, true);
+                }
             }
             terminalTicks = clock.Elapsed(terminalStart);
         }
@@ -367,22 +378,25 @@ internal sealed class MultiSourceMapFrame : IDisposable
         var geometrySnapshot = geometryTiming?.Snapshot(geometryTicks, _items.Length);
         R0RenderTiming? timing = totalTicks is { } total
             ? new R0RenderTiming(beginTicks, geometryTicks, labelsTicks, terminalTicks,
-                total, _items.Length, placementCount, IsComplete, noOp, primary is not null,
+                total, _items.Length, placementCount, IsComplete, noOp,
+                primary is not null && primary.SourceException is not ObsoleteFrameRenderException,
                 geometrySnapshot?.Valid ?? false, geometrySnapshot?.PrepareTicks,
                 geometrySnapshot?.DrawTicks, geometrySnapshot?.CleanupTicks,
                 geometrySnapshot?.PrepareCount ?? 0, geometrySnapshot?.DrawCount ?? 0, geometrySnapshot?.CleanupCount ?? 0)
             : null;
         RecordDrawEvent(primary is null
             ? R0InternalEventKind.SkiaDrawCompleted
-            : R0InternalEventKind.DrawFault, timing);
+            : primary.SourceException is ObsoleteFrameRenderException
+                ? R0InternalEventKind.SkiaDrawAborted : R0InternalEventKind.DrawFault, timing);
         primary?.Throw();
     }
 
     private bool TryRenderGeometryRaster(
         SkiaRenderSurface surface,
         SKMatrix startMatrix,
-        GeometryTimingCapture? geometryTiming)
+        GeometryTimingCapture? geometryTiming, Func<bool>? isObsolete)
     {
+        FrameRenderObsolescence.Check(isObsolete);
         var logicalSize = Viewport.Metrics.LogicalSize;
         var physicalSize = Viewport.Metrics.PhysicalSize;
         if (!TryPixelDimension(physicalSize.Width, out var pixelWidth)
@@ -425,6 +439,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
             try
             {
                 GeometryRasterPathObserverForTesting?.Invoke("Hit");
+                FrameRenderObsolescence.Check(isObsolete);
                 SkiaGeometryRasterCompositor.Compose(surface, borrowed.Image, logicalSize, pixelWidth, pixelHeight);
                 GeometryRasterPathObserverForTesting?.Invoke("Composite");
             }
@@ -433,15 +448,15 @@ internal sealed class MultiSourceMapFrame : IDisposable
                 failure = ExceptionDispatchInfo.Capture(exception);
             }
             try { GeometryRasterLeaseCleanupObserverForTesting?.Invoke(); }
-            catch (Exception exception) { failure ??= ExceptionDispatchInfo.Capture(exception); }
+            catch (Exception exception) { FrameRenderObsolescence.Capture(ref failure, exception, isObsolete is not null); }
             try { borrowed.Dispose(); }
-            catch (Exception exception) { failure ??= ExceptionDispatchInfo.Capture(exception); }
+            catch (Exception exception) { FrameRenderObsolescence.Capture(ref failure, exception, isObsolete is not null); }
             failure?.Throw();
             return true;
         }
 
         GeometryRasterPathObserverForTesting?.Invoke("Miss");
-        var built = _geometryRasterBuilder.TryBuild(snapshot, geometryTiming);
+        var built = _geometryRasterBuilder.TryBuild(snapshot, geometryTiming, isObsolete);
         if (built is null)
         {
             GeometryRasterPathObserverForTesting?.Invoke("BuildRefused");
@@ -451,8 +466,10 @@ internal sealed class MultiSourceMapFrame : IDisposable
         ExceptionDispatchInfo? buildFailure = null;
         try
         {
+            FrameRenderObsolescence.Check(isObsolete);
             SkiaGeometryRasterCompositor.Compose(surface, built.Image, logicalSize, pixelWidth, pixelHeight);
             GeometryRasterPathObserverForTesting?.Invoke("Composite");
+            FrameRenderObsolescence.Check(isObsolete);
             var published = built.TryTransferToCache();
             GeometryRasterPathObserverForTesting?.Invoke(published ? "Published" : "StaleRegistrationRejected");
         }
@@ -464,18 +481,20 @@ internal sealed class MultiSourceMapFrame : IDisposable
         try { built.Dispose(); }
         catch (Exception cleanupFailure)
         {
-            buildFailure ??= ExceptionDispatchInfo.Capture(cleanupFailure);
+            FrameRenderObsolescence.Capture(ref buildFailure, cleanupFailure, isObsolete is not null);
             built.RetainFailedCleanupForRetry();
         }
         buildFailure?.Throw();
         return true;
     }
 
-    private void DrawCanonicalGeometry(SkiaRenderFrame frame, GeometryTimingCapture? geometryTiming)
+    private void DrawCanonicalGeometry(SkiaRenderFrame frame, GeometryTimingCapture? geometryTiming,
+        Func<bool>? isObsolete)
     {
         CanonicalGeometryFallbackObserverForTesting?.Invoke();
         foreach (var item in _items)
         {
+            FrameRenderObsolescence.Check(isObsolete);
             RenderStageObserverForTesting?.Invoke("DrawTileLayerSlice");
             _renderer.DrawTileLayerSlice(
                 frame,

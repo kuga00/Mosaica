@@ -193,10 +193,11 @@ internal sealed class GeometryRasterBuilder
     /// <summary>Returns null for a safe pre-draw miss, budget rejection, or raster-allocation rejection.</summary>
     internal GeometryRasterBuildResult? TryBuild(
         GeometryRasterBuildSnapshot snapshot,
-        GeometryTimingCapture? geometryTiming = null)
+        GeometryTimingCapture? geometryTiming = null, Func<bool>? isObsolete = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         snapshot.Validate();
+        FrameRenderObsolescence.Check(isObsolete);
         if (snapshot.IsNoOp) return null;
 
         var key = snapshot.CreateKey();
@@ -234,16 +235,20 @@ internal sealed class GeometryRasterBuilder
 
         try
         {
+            FrameRenderObsolescence.Check(isObsolete);
             surface.Adapter.Clear(SKColors.Transparent);
             frame = _beginFrame(surface, snapshot.Viewport);
             if (frame.IsNoOp)
             {
-                frame.Dispose();
+                var completedFrame = frame;
+                if (isObsolete is not null) frame = null;
+                completedFrame.Dispose();
                 frame = null;
                 noOp = true;
             }
             else foreach (var slice in snapshot.Slices)
             {
+                FrameRenderObsolescence.Check(isObsolete);
                 using var pin = slice.Item.Lease.AcquireDrawPin();
                 if (pin.Raw.Key != slice.Item.Key.Prepared || pin.Raw.Key != slice.Item.Lease.Key)
                     throw new InvalidOperationException("The pinned prepared tile no longer matches the captured raster slice key.");
@@ -257,13 +262,17 @@ internal sealed class GeometryRasterBuilder
 
             if (!noOp)
             {
-                frame!.Dispose();
+                FrameRenderObsolescence.Check(isObsolete);
+                var completedFrame = frame;
+                if (isObsolete is not null) frame = null;
+                completedFrame!.Dispose();
                 frame = null;
                 image = _snapshotter(surface);
                 if (image is null) throw new InvalidOperationException("Skia failed to snapshot the completed geometry raster.");
                 _afterSnapshot?.Invoke(image);
                 if (!snapshot.Descriptor.MatchesImage(image, snapshot.Descriptor.PixelWidth, snapshot.Descriptor.PixelHeight))
                     throw new InvalidOperationException("The geometry raster snapshot did not retain the requested sRGB RGBA profile.");
+                FrameRenderObsolescence.Check(isObsolete);
             }
         }
         catch (Exception exception)
@@ -276,8 +285,31 @@ internal sealed class GeometryRasterBuilder
             {
                 var surfaceToRelease = surface;
                 var frameToRelease = frame;
+                var surfaceCleanupPending = true;
                 Action cleanupSurface = () =>
                 {
+                    if (isObsolete is not null)
+                    {
+                        ExceptionDispatchInfo? cleanupFailure = null;
+                        var frameToDispose = frameToRelease;
+                        frameToRelease = null;
+                        FrameRenderObsolescence.Cleanup(ref cleanupFailure, () => frameToDispose?.Dispose());
+                        try
+                        {
+                            if (surfaceCleanupPending)
+                            {
+                                _surfaceDisposer(surfaceToRelease);
+                                surfaceCleanupPending = false;
+                                surfaceReservation.Dispose();
+                            }
+                        }
+                        catch (Exception error)
+                        {
+                            FrameRenderObsolescence.Capture(ref cleanupFailure, error, true);
+                        }
+                        cleanupFailure?.Throw();
+                        return;
+                    }
                     if (frameToRelease is not null)
                     {
                         frameToRelease.Dispose();
@@ -294,8 +326,9 @@ internal sealed class GeometryRasterBuilder
                 }
                 catch (Exception cleanupException)
                 {
-                    primaryFailure ??= ExceptionDispatchInfo.Capture(cleanupException);
-                    _cache.RetainPendingCleanup(cleanupSurface, surfaceReservation);
+                    FrameRenderObsolescence.Capture(ref primaryFailure, cleanupException, isObsolete is not null);
+                    if (isObsolete is null || surfaceCleanupPending)
+                        _cache.RetainPendingCleanup(cleanupSurface, surfaceReservation);
                     surface = null;
                     frame = null;
                 }
@@ -312,10 +345,14 @@ internal sealed class GeometryRasterBuilder
                     imageReservation.Dispose();
                 };
                 try { cleanupImage(); }
-                catch (Exception) { _cache.RetainPendingCleanup(cleanupImage, imageReservation); }
+                catch (Exception error)
+                {
+                    FrameRenderObsolescence.Capture(ref primaryFailure, error, isObsolete is not null);
+                    _cache.RetainPendingCleanup(cleanupImage, imageReservation);
+                }
             }
             else imageReservation.Dispose();
-            primaryFailure.Throw();
+            primaryFailure!.Throw();
         }
 
         if (noOp)

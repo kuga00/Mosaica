@@ -11,6 +11,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
 {
     private readonly object _gate = new();
     private readonly SkiaTileLayerImages _images;
+    private readonly TileSceneBudget _sceneBudget = new();
     private bool _active;
     private bool _disposed;
     private int _activeThreadId;
@@ -29,6 +30,36 @@ internal sealed class TileLayerPresentationContext : IDisposable
     }
     internal Action? ContentionForTesting { get; set; }
     internal Action? BeforeRetirementForTesting { get; set; }
+    internal (long Bytes, int Scenes) SceneProtectionForTesting => _sceneBudget.Used;
+
+    // The caller holds the frame lifetime, checks content/identity and owns the
+    // returned scene. Never wait behind raster generation or create pixels here.
+    internal SkiaTileImageScene? TryAcquireCompleteScene(MultiSourceMapFrame frame)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        if (!Monitor.TryEnter(_gate)) return null;
+        try
+        {
+            if (_disposed || _active || !frame.IsComplete || frame.Items.Count == 0) return null;
+            var view = frame.Viewport;
+            var camera = view.Camera;
+            if (_colorType != SKColorType.Rgba8888 || !double.IsFinite(camera.Zoom)
+                || camera.Zoom < 0 || camera.Zoom > 30 || camera.Zoom != Math.Truncate(camera.Zoom)
+                || camera.BearingDegrees != 0 || camera.PaddingLogical != Insets.Zero
+                || view.Metrics.DeviceScale != 1) return null;
+            var projector = new ScreenProjector(view);
+            foreach (var item in frame.Items)
+            {
+                if (item.Placement.Tile.Z != camera.Zoom) return null;
+                var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512));
+                var point = projector.Project(new RenderInputPoint.World(world));
+                if (!float.IsFinite((float)point.X) || !float.IsFinite((float)point.Y)) return null;
+            }
+            return _images.TryAcquireScene(frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
+                item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray(), _sceneBudget);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
 
     internal TileLayerPresentationContext(SkiaTileRenderer renderer, SKColorType colorType,
         long maxRetainedPixelBytes = 64L * 1024 * 1024)

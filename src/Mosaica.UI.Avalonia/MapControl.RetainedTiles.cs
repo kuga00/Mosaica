@@ -22,6 +22,8 @@ public sealed partial class MapControl
         => _presentationAdapter?.SessionForTesting.TileLayerContextForTesting?.DiagnosticsForTesting;
     internal (long Admitted, long Fallback)? RetainedTilePaths
         => _presentationAdapter?.SessionForTesting.TileLayerContextForTesting?.PathCountsForTesting;
+    internal (long Bytes, int Scenes)? RetainedTileSceneProtectionForTesting
+        => _presentationAdapter?.SessionForTesting.TileLayerContextForTesting?.SceneProtectionForTesting;
     internal string RetainedTileAdmissionDiagnostic
         => _presentationAdapter?.SessionForTesting.TileLayerContextForTesting?.AdmissionDiagnosticForTesting
             ?? "context not connected (not an admission result)";

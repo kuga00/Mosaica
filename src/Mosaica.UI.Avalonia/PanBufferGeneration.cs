@@ -13,6 +13,7 @@ public sealed partial class MapControl
     internal bool PanBufferGenerationPendingForTesting => _panBufferWork is not null;
     internal Task? PanBufferGenerationTaskForTesting => _panBufferWork?.Task;
     internal AcceptedFrameLifetime? PanBufferLifetimeForTesting => _panBufferWork?.Lifetime;
+    internal Action<AcceptedFrameLifetime>? BeforePanBufferCaptureForTesting { get; set; }
 
     private sealed class PanBufferWork(
         AvaloniaMapPresentationAdapter adapter, AdapterFrameCandidate candidate,
@@ -68,6 +69,7 @@ public sealed partial class MapControl
 
     private void InvalidatePanBufferGeneration()
     {
+        RetireTilePreview();
         Volatile.Read(ref _panBufferWork)?.Invalidate();
         InvalidateSeparatedFrameGeneration();
     }
@@ -97,6 +99,8 @@ public sealed partial class MapControl
                     {
                         // Keep the owner alive: Capture acquires its own short
                         // presentation reference before reading the frame.
+                        if (work.IsValid)
+                            BeforePanBufferCaptureForTesting?.Invoke(work.Lifetime);
                         if (work.IsValid)
                             work.Store(PanPreviewImage.Capture(work.Lifetime, work.Candidate.Snapshot, trace));
                     }
@@ -130,6 +134,7 @@ public sealed partial class MapControl
     private void FinishPanBufferGeneration(PanBufferWork work, FrameTraceContext? trace)
     {
         if (!ReferenceEquals(_panBufferWork, work)) return;
+        RetireTilePreview();
         try
         {
             var candidate = work.Candidate;

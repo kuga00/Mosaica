@@ -1812,6 +1812,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     internal void RevokeTemporaryPanPreviewForNewRequest()
     {
+        RetireTilePreview();
         var eligibility = System.Threading.Volatile.Read(ref _panPreviewDisplayEligibility);
         if (eligibility is null) return;
         System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);

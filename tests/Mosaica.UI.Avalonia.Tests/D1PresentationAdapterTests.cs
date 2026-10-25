@@ -70,14 +70,19 @@ public sealed class D1PresentationAdapterTests
         });
     }
 
-    [Fact]
-    public async Task RetainedTiles_PointerReleasePreservesOverlappingPreparedBranch()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetainedTiles_PointerReleasePreservesOverlappingPreparedBranch(bool pauseReturnCapture)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var control = new MapControl { RetainedTileExperiment = true };
             var window = new Window { Width = 768, Height = 320, Content = control };
             var setup = CreatePixelContent("cached-reverse", "#ff0000", "credit");
+            using var releaseCapture = new ManualResetEventSlim();
+            var entered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task? captureWorker = null;
             MapModel? model = null;
             window.Show();
             try
@@ -134,15 +139,105 @@ public sealed class D1PresentationAdapterTests
                 Assert.Equal(revisionB, session.SubmissionRevision);
                 var generated = control.RetainedTileDiagnostics!.Value.GeneratedImages;
                 setup.Sources[0].HoldAllTiles();
-                Drag(1024);
+                if (pauseReturnCapture)
+                {
+                    var acceptedB = control.AdapterFrameLifetimeForTesting!;
+                    control.BeforePanBufferCaptureForTesting = lifetime =>
+                    {
+                        if (Math.Abs(lifetime.Frame.Viewport.Camera.CenterWorld.X - world.X) > .001) return;
+                        entered.TrySetResult(lifetime);
+                        if (!releaseCapture.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("pan capture gate");
+                    };
+                    window.MouseDown(new Point(384, 160), MouseButton.Left);
+                    window.MouseMove(new Point(1408, 160));
+                    await Eventually(() =>
+                    {
+                        using var capture = window.CaptureRenderedFrame();
+                        return entered.Task.IsCompleted;
+                    });
+                    var heldLifetime = await entered.Task;
+                    captureWorker = control.PanBufferGenerationTaskForTesting;
+                    Assert.NotNull(captureWorker);
+                    Assert.False(captureWorker.IsCompleted);
+                    var queued = new List<RetainedTileDrawOperation>();
+                    control.RetainedTileSinkForTesting = queued.Add;
+                    try
+                    {
+                        using (var target = new RenderTargetBitmap(new PixelSize(768, 320)))
+                        using (var drawing = target.CreateDrawingContext()) control.Render(drawing);
+                        Assert.NotEmpty(queued);
+                        var priorDraws = control.RetainedTilePreviewDrawsForTesting;
+                        using (var feature = new InjectedSkiaFeature(768, 320, 1))
+                        {
+                            queued[0].RenderForTesting(feature);
+                            using var pixels = feature.Snapshot();
+                            Assert.True(IsRed(pixels.GetPixel(384, 160)));
+                        }
+                        Assert.True(control.RetainedTilePreviewDrawsForTesting > priorDraws);
+                        // Input revokes queued coordinates before moving the map.
+                        window.MouseMove(new Point(1409, 160));
+                        using var staleFeature = new InjectedSkiaFeature(768, 320, 1);
+                        queued[0].RenderForTesting(staleFeature);
+                        using var stalePixels = staleFeature.Snapshot();
+                        Assert.Equal(InjectedSkiaFeature.Sentinel, stalePixels.GetPixel(384, 160));
+                    }
+                    finally
+                    {
+                        control.RetainedTileSinkForTesting = null;
+                        foreach (var operation in queued) { operation.Dispose(); operation.Dispose(); }
+                    }
+                    window.MouseMove(new Point(1408, 160));
+                    var handoffFault = new InvalidOperationException("tile scene sink failure");
+                    control.RetainedTileSinkForTesting = _ => throw handoffFault;
+                    try
+                    {
+                        using var target = new RenderTargetBitmap(new PixelSize(768, 320));
+                        using var drawing = target.CreateDrawingContext();
+                        control.Render(drawing);
+                        Assert.Same(handoffFault, adapter.FaultForTesting);
+                    }
+                    finally { control.RetainedTileSinkForTesting = null; }
+                    Assert.False(heldLifetime.IsFrameDisposedForTesting);
+                    var preview = Assert.IsType<PanPreviewImage>(control.PanPreviewImageForTesting);
+                    Assert.Equal(acceptedB.Frame.Viewport.Camera.CenterWorld, preview.Viewport.Camera.CenterWorld);
+                    var rect = PanPreviewDrawOperation.ImageRect(preview,
+                        control.PanPreviewOffsetForTesting!.Value, window.ClientSize);
+                    Assert.False(rect.Contains(new Point(384, 160)));
+                    using (var capture = window.CaptureRenderedFrame())
+                    using (var pixels = Decode(capture))
+                        Assert.True(IsRed(pixels.GetPixel(384, 160)));
+                    Assert.True(control.RetainedTilePreviewDrawsForTesting > 0);
+                    Assert.InRange(Math.Abs(control.RetainedTilePreviewViewportForTesting!.Camera.CenterWorld.X - world.X), 0, .001);
+                    Assert.False(captureWorker.IsCompleted);
+                    Assert.Equal(generated, control.RetainedTileDiagnostics!.Value.GeneratedImages);
+                    Assert.Equal(0, setup.Sources[0].GatedFetches);
+                    releaseCapture.Set();
+                    await captureWorker.WaitAsync(TimeSpan.FromSeconds(5));
+                    await Eventually(() =>
+                    {
+                        using var capture = window.CaptureRenderedFrame();
+                        using var pixels = Decode(capture);
+                        return IsRed(pixels.GetPixel(384, 160));
+                    });
+                    window.MouseUp(new Point(1408, 160), MouseButton.Left);
+                }
+                else Drag(1024);
                 await Ready();
                 Assert.Same(branch, Assert.Single(session.BranchesForTesting));
                 Assert.Same(rawA, Raw(control.AdapterFrameLifetimeForTesting!.Frame, placement));
                 Assert.Equal(generated, control.RetainedTileDiagnostics!.Value.GeneratedImages);
                 Assert.Equal(0, setup.Sources[0].GatedFetches);
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.RetainedTileSceneProtectionForTesting == (0L, 0);
+                });
             }
             finally
             {
+                releaseCapture.Set();
+                if (captureWorker is not null) await captureWorker.WaitAsync(TimeSpan.FromSeconds(5));
+                control.BeforePanBufferCaptureForTesting = null;
                 setup.Sources[0].ReleaseHeldTile();
                 window.Close();
                 if (model is not null) await model.DisposeAsync();

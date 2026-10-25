@@ -10,6 +10,61 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed partial class SessionOverlapPanTests
 {
     [Fact]
+    public async Task CompleteSceneAcquisitionIsNonGeneratingBoundedAndIndependentOfContextRetirement()
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        var session = fixture.Session;
+        var context = session.TileLayerContextForTesting!;
+        using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        Assert.Null(context.TryAcquireCompleteScene(frame));
+        Assert.Equal((0L, 0), context.SceneProtectionForTesting);
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        var generated = context.DiagnosticsForTesting.GeneratedImages;
+        using var scene = Assert.IsType<SkiaTileImageScene>(context.TryAcquireCompleteScene(frame));
+        using var second = Assert.IsType<SkiaTileImageScene>(context.TryAcquireCompleteScene(frame));
+        Assert.Null(context.TryAcquireCompleteScene(frame));
+        Assert.Equal(generated, context.DiagnosticsForTesting.GeneratedImages);
+        await session.DisposeAsync();
+        using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+        surface.Canvas.Clear(SKColors.White);
+        scene.Draw(surface.Canvas, frame.Viewport);
+        using var snapshot = surface.OwnedSurface!.Snapshot();
+        using var pixels = SKBitmap.FromImage(snapshot);
+        Assert.Equal(new SKColor(127, 64, 192, 255), pixels.GetPixel(136, 40));
+        Assert.Null(context.TryAcquireCompleteScene(frame));
+        scene.Dispose(); second.Dispose();
+        Assert.Equal((0L, 0), context.SceneProtectionForTesting);
+    }
+
+    [Fact]
+    public async Task CompleteSceneAcquisitionDoesNotWaitForContextGate()
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        var session = fixture.Session;
+        var context = session.TileLayerContextForTesting!;
+        using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        var gate = typeof(TileLayerPresentationContext).GetField("_gate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(context)!;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            lock (gate) { entered.TrySetResult(); release.Wait(TimeSpan.FromSeconds(10)); }
+        });
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var acquire = Task.Run(() => context.TryAcquireCompleteScene(frame));
+            using var result = await acquire.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Null(result);
+            Assert.False(holder.IsCompleted);
+            Assert.Equal((0L, 0), context.SceneProtectionForTesting);
+        }
+        finally { release.Set(); await holder; }
+    }
+
+    [Fact]
     public async Task TileSceneSharesPixelsWithinBoundAndSurvivesCacheRetirement()
     {
         await using var fixture = await Fixture.Create(retained: true);

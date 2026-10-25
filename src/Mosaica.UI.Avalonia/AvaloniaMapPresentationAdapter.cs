@@ -2037,7 +2037,7 @@ public sealed partial class MapControl
         // acquire more session frames or wait on its raster lock from the UI.
         if (_panBufferWork is not null && _isPanning && _panPreviewImage is not null)
         {
-            RenderPanPreview(context);
+            if (!TryRenderRetainedTilePreview(context)) RenderPanPreview(context);
             return true;
         }
 
@@ -2097,7 +2097,7 @@ public sealed partial class MapControl
                         : _presentationAdapter.IsFrameCurrent(candidate.Identity)))))
         {
             StartPanBufferGeneration(candidate, candidateTraceContext);
-            RenderPanPreview(context);
+            if (!TryRenderRetainedTilePreview(context)) RenderPanPreview(context);
             return true;
         }
         var useCurrentCandidateFallback = false;
@@ -2702,6 +2702,7 @@ public sealed partial class MapControl
 
     private void ClearPanPreview(bool suppressAcceptedFrame = true)
     {
+        RetireTilePreview();
         InvalidatePanBufferGeneration();
         var preview = _panPreviewImage;
         var retainedBase = _panPreviewRetainedBase;
@@ -2917,6 +2918,7 @@ public sealed partial class MapControl
 
     private void MovePanPreviewVisualCenter(Point previous, Point current)
     {
+        InvalidateTilePreviewDisplay();
         if (_panPreviewImage is not { } preview) return;
         _presentationAdapter?.ClearPreviewDrawnMapping();
         var visualCenter = _panPreviewVisualCenter

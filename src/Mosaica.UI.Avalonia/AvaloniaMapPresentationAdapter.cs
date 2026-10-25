@@ -1022,6 +1022,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         bool sessionContentRetired;
         bool forceSetContentAfterFailure;
         bool panBufferActive;
+        bool renewPresentation;
         bool attached;
         R0RequestKey? requestKey;
         R0SubmissionCorrelation correlation;
@@ -1034,6 +1035,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             sessionContentRetired = _sessionContentRetired;
             forceSetContentAfterFailure = _forceSetContentAfterFailedApply;
             panBufferActive = _panBufferGeneration is not null || _hasOutstandingPanBufferSubmission;
+            renewPresentation = panBufferActive && CanSkipSetContentLocked(
+                snapshot, equal, overlayOnly: false, sessionContentRetired,
+                forceSetContentAfterFailure, panBufferActive);
             requestKey = TakePendingR0RequestKeyLocked(snapshot, out originLoss);
             correlation = ResolveR0SubmissionCorrelationLocked(snapshot, requestKey);
             RevokeImageDisplayLocked();
@@ -1070,7 +1074,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         _control.ApplyAdapterCamera(snapshot.Camera, requestKey);
         if (!IsCurrentApply(applyAttempt)) return;
         var viewport = PanBufferViewport.Create(snapshot);
-        _session.SetViewportWithCorrelation(viewport, correlation);
+        _session.SetViewportWithCorrelation(viewport, correlation, renewPresentation);
         if (!IsCurrentApply(applyAttempt)) return;
 
         if (snapshot.Content is null)
@@ -1264,7 +1268,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             && !overlayOnly
             && !sessionContentRetired
             && !forceSetContentAfterFailure
-            && !panBufferActive
+            && (!panBufferActive || (_control.RetainedTileExperiment
+                && snapshot.Content?.Sources.Count == 1
+                && previous is not null && previous.Camera.Zoom == snapshot.Camera.Zoom
+                && previous.Viewport == snapshot.Viewport))
             && _sessionContentReuseEligible
             && !_sessionContentRetired
             && !_forceSetContentAfterFailedApply

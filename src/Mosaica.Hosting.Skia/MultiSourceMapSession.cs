@@ -460,7 +460,10 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
 
     internal void SetViewport(ViewportSnapshot viewport) => SetViewportWithCorrelation(viewport, default);
 
-    internal void SetViewportWithCorrelation(ViewportSnapshot viewport, R0SubmissionCorrelation correlation)
+    // A new presentation request can need a fresh identity even when a pan
+    // buffer has already submitted this viewport. Keep the normal no-op default.
+    internal void SetViewportWithCorrelation(ViewportSnapshot viewport, R0SubmissionCorrelation correlation,
+        bool renewPresentation = false)
     {
         ArgumentNullException.ThrowIfNull(viewport);
         RetirementWork? retirement = null;
@@ -475,7 +478,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             try
             {
                 ThrowIfDisposedLocked();
-                if (_viewport == viewport) return;
+                if (_viewport == viewport && !renewPresentation) return;
                 var nextGeneration = checked(_generation + 1);
                 if (CanRetainCoverageLocked(viewport, out var resubmitBranch, out var restartMonitor))
                 {

@@ -9,6 +9,62 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed partial class SessionOverlapPanTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RenewEqualViewportPreservesPreparationAndIssuesNewFrame(bool pending)
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        var session = fixture.Session;
+        if (pending)
+        {
+            session.SetViewport(At(640));
+            await fixture.CRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        var branch = Assert.Single(session.BranchesForTesting);
+        using var old = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        var item = old.Items.First();
+        using var oldPin = item.Lease.AcquireDrawPin();
+        var view = old.Viewport;
+        var generation = session.Generation;
+        var revision = session.SubmissionRevision;
+        session.SetViewportWithCorrelation(view, default, renewPresentation: true);
+        Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+        Assert.Equal(generation + 1, session.Generation);
+        Assert.Equal(revision + 1, session.SubmissionRevision);
+        using var next = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        Assert.Equal(session.Generation, next.Generation);
+        Assert.Equal(session.SubmissionRevision, next.SubmissionRevision);
+        Assert.True(next.InvalidationSequence > old.InvalidationSequence);
+        using var nextPin = next.Items.First(i => i.Placement == item.Placement).Lease.AcquireDrawPin();
+        Assert.Same(oldPin.Raw, nextPin.Raw);
+        Assert.Equal(view, old.Viewport);
+        using (var surface = SkiaRenderSurface.CreateOwned(view.Metrics)) old.Render(surface);
+        generation = session.Generation;
+        revision = session.SubmissionRevision;
+        session.SetViewport(view);
+        Assert.Equal(generation, session.Generation);
+        Assert.Equal(revision, session.SubmissionRevision);
+        if (pending)
+        {
+            fixture.ReleaseC.TrySetResult();
+            await fixture.Ready();
+            MultiSourceMapFrame? completed = null;
+            for (var attempt = 0; attempt < 100 && completed is null; attempt++)
+            {
+                var frame = session.TryAcquireFrame();
+                if (frame?.IsComplete == true) completed = frame;
+                else { frame?.Dispose(); await Task.Delay(10); }
+            }
+            using (completed)
+            {
+                Assert.NotNull(completed);
+                Assert.Equal(generation, completed.Generation);
+                Assert.True(completed.InvalidationSequence > next.InvalidationSequence);
+            }
+        }
+    }
+
     [Fact]
     public async Task PartialRetainedFrameReusesArrivedTileAndAddsOnlyLaterArrival()
     {

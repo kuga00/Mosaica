@@ -27,6 +27,131 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class D1PresentationAdapterTests
 {
     [Theory]
+    [InlineData("off")]
+    [InlineData("multi")]
+    [InlineData("zoom")]
+    [InlineData("viewport")]
+    [InlineData("content")]
+    public async Task RetainedPanRenewalKeepsExcludedChangesOnContentRebuildPath(string change)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl { RetainedTileExperiment = change != "off" };
+            var window = new Window { Width = 100, Height = 80, Content = control };
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var setup = change == "multi" ? CreateContent("a", "b") : CreateContent("a");
+                await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 3),
+                    new MapViewport(100, 80, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled && adapter.AcceptedRevision == model.Snapshot.Revision);
+                var current = model.Snapshot;
+                var replacement = CreateContent("replacement");
+                var snapshots = await CreateSnapshotSequenceAsync(current.Content!, current.Camera, current.Viewport,
+                    next =>
+                    {
+                        if (change == "content") next.SetContent(replacement.Content);
+                        else if (change == "viewport") next.SetViewport(new MapViewport(120, 80, 1));
+                        else next.SetCamera(new MapCamera(new LngLat(0.1, 0), change == "zoom" ? 4 : 3));
+                    });
+                Assert.True(adapter.RequestPanBuffer(current.Camera.Center));
+                var branches = adapter.SessionForTesting.BranchesForTesting.ToArray();
+                var revision = adapter.SessionSubmissionRevisionForTesting;
+                await adapter.ApplyAsync(snapshots[1], CancellationToken.None);
+                Assert.Equal(revision + (change == "content" ? 1 : 2), adapter.SessionSubmissionRevisionForTesting);
+                Assert.DoesNotContain(adapter.SessionForTesting.BranchesForTesting, branch => branches.Contains(branch));
+                Assert.Same(snapshots[1].Content!.RuntimeBinding, adapter.SessionForTesting.RuntimeBindingForTesting);
+                Assert.Equal(snapshots[1].Revision, adapter.AcceptedRevision);
+            }
+            finally { window.Close(); await control.DisposeAsync(); }
+        });
+    }
+
+    [Fact]
+    public async Task RetainedTiles_PointerReleasePreservesOverlappingPreparedBranch()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl { RetainedTileExperiment = true };
+            var window = new Window { Width = 768, Height = 320, Content = control };
+            var setup = CreatePixelContent("cached-reverse", "#ff0000", "credit");
+            MapModel? model = null;
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var placement = new TilePlacement(new TileId(3, 4, 4), 0);
+                var world = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
+                    new TileGeometryContext(placement, 512));
+                var cameraA = new MapCamera(WebMercator.Unproject(world), 3);
+                model = new MapModel(adapter, cameraA, new MapViewport(768, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                var session = adapter.SessionForTesting;
+                async Task Ready()
+                {
+                    await Eventually(() =>
+                    {
+                        using var frame = window.CaptureRenderedFrame();
+                        using var pixels = Decode(frame);
+                        return control.AdapterFrameIdentityForTesting?.IsComplete == true
+                            && control.AdapterAcceptedSnapshotForTesting?.Camera == model.Snapshot.Camera
+                            && !control.SeparatedFramePendingForTesting
+                            && IsRed(pixels.GetPixel(384, 160));
+                    });
+                }
+                await Ready();
+                var branch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
+                var firstLifetime = control.AdapterFrameLifetimeForTesting!;
+                var initialIdentity = control.AdapterFrameIdentityForTesting!.Value;
+                var common = new TilePlacement(new TileId(3, 5, 4), 0);
+                SkiaPreparedTile Raw(MultiSourceMapFrame frame, TilePlacement tile)
+                {
+                    using var pin = frame.Items.First(i => i.Placement == tile).Lease.AcquireDrawPin();
+                    return pin.Raw;
+                }
+                var rawA = Raw(firstLifetime.Frame, placement);
+                var commonRaw = Raw(firstLifetime.Frame, common);
+                void Drag(double delta)
+                {
+                    window.MouseDown(new Point(384, 160), MouseButton.Left);
+                    window.MouseMove(new Point(384 + delta, 160));
+                    window.MouseUp(new Point(384 + delta, 160), MouseButton.Left);
+                }
+                Drag(-1024);
+                await Ready();
+                Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+                Assert.Same(commonRaw, Raw(control.AdapterFrameLifetimeForTesting!.Frame, common));
+                Assert.False(adapter.IsFrameCurrent(initialIdentity));
+                Assert.Equal(1, firstLifetime.BaseDisposeCountForTesting);
+                var generationB = session.Generation;
+                var revisionB = session.SubmissionRevision;
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                Assert.Equal(generationB, session.Generation);
+                Assert.Equal(revisionB, session.SubmissionRevision);
+                var generated = control.RetainedTileDiagnostics!.Value.GeneratedImages;
+                setup.Sources[0].HoldAllTiles();
+                Drag(1024);
+                await Ready();
+                Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+                Assert.Same(rawA, Raw(control.AdapterFrameLifetimeForTesting!.Frame, placement));
+                Assert.Equal(generated, control.RetainedTileDiagnostics!.Value.GeneratedImages);
+                Assert.Equal(0, setup.Sources[0].GatedFetches);
+            }
+            finally
+            {
+                setup.Sources[0].ReleaseHeldTile();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
@@ -4425,12 +4550,14 @@ public sealed class D1PresentationAdapterTests
         });
     }
 
-    [Fact]
-    public async Task R0_FailedViewportAndContentApplyRequireSetContentOnSameRevisionRetry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task R0_FailedViewportAndContentApplyRequireSetContentOnSameRevisionRetry(bool retainedPan)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            var control = new MapControl { RetainedTileExperiment = retainedPan };
             var window = new Window { Width = 100, Height = 80, Content = control };
             window.Show();
             try
@@ -4456,6 +4583,11 @@ public sealed class D1PresentationAdapterTests
                     snapshotModel => snapshotModel.SetContent(replacement.Content));
                 var moved = snapshots[1];
                 var replaced = snapshots[2];
+                if (retainedPan)
+                {
+                    Assert.True(adapter.RequestPanBuffer(new LngLat(0.05, 0)));
+                    Assert.NotNull(adapter.PanBufferGenerationForTesting);
+                }
                 var beforeViewportFailure = adapter.SessionSubmissionRevisionForTesting;
                 var viewportFailure = new InvalidOperationException("injected viewport submission failure");
                 adapter.SessionForTesting.SubmissionFailureForTesting = () => viewportFailure;
@@ -4554,12 +4686,14 @@ public sealed class D1PresentationAdapterTests
         });
     }
 
-    [Fact]
-    public async Task R0_ReentrantNewerContentAfterDesiredCameraUpdateCannotRestoreStaleSessionEvidence()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task R0_ReentrantNewerContentAfterDesiredCameraUpdateCannotRestoreStaleSessionEvidence(bool retainedPan)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            var control = new MapControl { RetainedTileExperiment = retainedPan };
             var window = new Window { Width = 100, Height = 80, Content = control };
             window.Show();
             try
@@ -4588,6 +4722,11 @@ public sealed class D1PresentationAdapterTests
                 var older = snapshots[1];
                 var newer = snapshots[2];
                 var nextCamera = snapshots[3];
+                if (retainedPan)
+                {
+                    Assert.True(adapter.RequestPanBuffer(new LngLat(0.05, 0)));
+                    Assert.NotNull(adapter.PanBufferGenerationForTesting);
+                }
                 var reentered = 0;
                 control.PropertyChanged += (_, args) =>
                 {

@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Mosaica.Core;
 using Mosaica.Rendering;
 using SkiaSharp;
@@ -14,12 +15,28 @@ internal static class SkiaTileLayerRaster
         SkiaTileRenderer renderer, PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement,
         int documentLayerIndex, double zoom, double deviceScale, SKColorType colorType,
         SkiaRenderSurfaceDiagnostics? diagnostics = null,
-        Action<SkiaRenderFrame>? frameObserverForTesting = null)
+        Action<SkiaRenderFrame>? frameObserverForTesting = null,
+        SkiaTileRasterTestHooks? hooks = null)
     {
         ArgumentNullException.ThrowIfNull(lease);
-        using var pin = lease.AcquireDrawPin();
-        return Create(renderer, pin.Raw, placement, documentLayerIndex, zoom, deviceScale, colorType,
-            diagnostics, frameObserverForTesting);
+        var pin = lease.AcquireDrawPin();
+        SKImage? candidate = null;
+        ExceptionDispatchInfo? fault = null;
+        try
+        {
+            candidate = Create(renderer, pin.Raw, placement, documentLayerIndex, zoom, deviceScale, colorType,
+                diagnostics, frameObserverForTesting, hooks);
+        }
+        catch (Exception error) { fault = ExceptionDispatchInfo.Capture(error); }
+        Cleanup(ref fault, pin.Dispose);
+        if (fault is not null)
+        {
+            if (candidate is not null) Cleanup(ref fault, candidate.Dispose);
+            fault!.Throw();
+        }
+        var result = candidate!;
+        candidate = null;
+        return result;
     }
 
     // The caller owns the returned image and must keep prepared alive throughout this call.
@@ -27,7 +44,8 @@ internal static class SkiaTileLayerRaster
         SkiaTileRenderer renderer, SkiaPreparedTile prepared, TilePlacement placement,
         int documentLayerIndex, double zoom, double deviceScale, SKColorType colorType,
         SkiaRenderSurfaceDiagnostics? diagnostics = null,
-        Action<SkiaRenderFrame>? frameObserverForTesting = null)
+        Action<SkiaRenderFrame>? frameObserverForTesting = null,
+        SkiaTileRasterTestHooks? hooks = null)
     {
         ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(prepared);
@@ -43,28 +61,56 @@ internal static class SkiaTileLayerRaster
 
         var raster = SKSurface.Create(new SKImageInfo(512, 512, colorType, SKAlphaType.Premul))
             ?? throw new InvalidOperationException("Could not create the tile-layer raster.");
-        diagnostics?.RecordOwnedSurfaceCreate();
+        SKImage? candidate = null;
+        SkiaRenderSurface? surface = null;
+        SkiaRenderFrame? frame = null;
+        ExceptionDispatchInfo? fault = null;
         try
         {
-            using var surface = SkiaRenderSurface.Borrow(raster.Canvas, new SizeD(512, 512), new PhysicalPoint(0, 0));
+            diagnostics?.RecordOwnedSurfaceCreate();
+            surface = SkiaRenderSurface.Borrow(raster.Canvas, new SizeD(512, 512), new PhysicalPoint(0, 0));
             surface.Canvas.Clear(SKColors.Transparent);
             var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
                 new TileGeometryContext(placement, 512));
             var viewport = new ViewportSnapshot(new CameraState(center, zoom, 0, Insets.Zero),
                 new ViewportMetrics(new SizeD(512, 512), deviceScale));
-            using (var frame = renderer.BeginFrame(surface, viewport))
-            {
-                frameObserverForTesting?.Invoke(frame);
-                renderer.DrawTileLayerSlice(frame, prepared, placement, documentLayerIndex);
-            }
-            var image = raster.Snapshot();
+            frame = renderer.BeginFrame(surface, viewport);
+            frameObserverForTesting?.Invoke(frame);
+            renderer.DrawTileLayerSlice(frame, prepared, placement, documentLayerIndex);
+            var completedFrame = frame;
+            frame = null;
+            completedFrame.Dispose();
+            candidate = raster.Snapshot();
+            hooks?.AfterSnapshot?.Invoke(candidate);
             diagnostics?.RecordSnapshot();
-            return image;
         }
-        finally
+        catch (Exception error) { fault = ExceptionDispatchInfo.Capture(error); }
+        if (frame is not null) Cleanup(ref fault, frame.Dispose);
+        if (surface is not null) Cleanup(ref fault, surface.Dispose);
+        Cleanup(ref fault, raster.Dispose);
+        Cleanup(ref fault, () => hooks?.AfterSurfaceDisposed?.Invoke());
+        Cleanup(ref fault, () => diagnostics?.RecordNativeSurfaceDispose());
+        Cleanup(ref fault, () => hooks?.AfterDiagnostics?.Invoke());
+        if (fault is not null)
         {
-            raster.Dispose();
-            diagnostics?.RecordNativeSurfaceDispose();
+            if (candidate is not null) Cleanup(ref fault, candidate.Dispose);
+            fault!.Throw();
         }
+        var result = candidate!;
+        candidate = null;
+        return result;
     }
+
+    private static void Cleanup(ref ExceptionDispatchInfo? fault, Action cleanup)
+    {
+        try { cleanup(); }
+        catch (Exception error) { fault ??= ExceptionDispatchInfo.Capture(error); }
+    }
+}
+
+internal sealed class SkiaTileRasterTestHooks
+{
+    internal Action<SKImage>? AfterSnapshot { get; init; }
+    internal Action? AfterSurfaceDisposed { get; init; }
+    internal Action? AfterDiagnostics { get; init; }
 }

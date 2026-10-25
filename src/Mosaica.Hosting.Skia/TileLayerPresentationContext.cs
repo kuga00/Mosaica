@@ -84,7 +84,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
             return false;
         }
         if (frame.Items.Count == 0) return Reject("Empty");
-        if (frame.Items.Count > _maxRetainedPixelBytes / SkiaTileLayerImages.ImagePixelBytes) return Reject("Budget");
+        if (_maxRetainedPixelBytes < SkiaTileLayerImages.ImagePixelBytes) return Reject("Budget");
         if (!double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30
             || camera.Zoom != Math.Truncate(camera.Zoom)) return Reject("Zoom");
         if (camera.BearingDegrees != 0) return Reject("Bearing");
@@ -141,8 +141,9 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 FrameRenderObsolescence.Check(isObsolete);
                 BeforeRetirementForTesting?.Invoke();
                 FrameRenderObsolescence.Check(isObsolete);
-                _images.RetainOnly(items);
-                if (labelSurface is null) frame.RenderWithRetainedTilesForTesting(surface, _images);
+                Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
+                _images.PrepareBoundedWorkingSet(items, checkCurrent);
+                if (labelSurface is null) frame.RenderWithRetainedTilesForTesting(surface, _images, bounded: true);
                 else frame.RenderSeparatedWithRetainedTiles(surface, labelSurface, _images, isObsolete);
             }
             finally { Volatile.Write(ref _activeThreadId, 0); _active = false; }

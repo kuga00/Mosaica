@@ -199,20 +199,21 @@ internal sealed class MultiSourceMapFrame : IDisposable
 
     // Fixed identity/origin-zero/DPI-1 surface experiment only. Caller owns the owner;
     // no default path or session lifetime is changed by this explicit test entry point.
-    internal void RenderWithRetainedTilesForTesting(SkiaRenderSurface surface, SkiaTileLayerImages owner)
+    internal void RenderWithRetainedTilesForTesting(SkiaRenderSurface surface, SkiaTileLayerImages owner,
+        bool bounded = false)
     {
         ArgumentNullException.ThrowIfNull(owner);
-        RenderCore(surface, owner);
+        RenderCore(surface, owner, bounded: bounded);
     }
 
     // Targets have already passed RenderSeparated's validation. Context holds
     // the image owner's gate through this entire shared frame transaction.
     internal void RenderSeparatedWithRetainedTiles(SkiaRenderSurface geometrySurface,
         SkiaRenderSurface labelSurface, SkiaTileLayerImages owner, Func<bool>? isObsolete)
-        => RenderCore(geometrySurface, owner, labelSurface, isObsolete);
+        => RenderCore(geometrySurface, owner, labelSurface, isObsolete, bounded: true);
 
     private void RenderCore(SkiaRenderSurface surface, SkiaTileLayerImages? retainedTiles,
-        SkiaRenderSurface? labelSurface = null, Func<bool>? isObsolete = null)
+        SkiaRenderSurface? labelSurface = null, Func<bool>? isObsolete = null, bool bounded = false)
     {
         if (surface is null)
         {
@@ -271,7 +272,8 @@ internal sealed class MultiSourceMapFrame : IDisposable
                     var items = _items.Select(item => new SkiaTileLayerLeasePresentationItem(
                         item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
                     Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
-                    SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles, items, checkCurrent);
+                    SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles, items, checkCurrent,
+                        bounded, static error => error is ObsoleteFrameRenderException);
                 }
                 else if (!TryRenderGeometryRaster(surface, startMatrix, geometryTiming, isObsolete))
                     DrawCanonicalGeometry(frame, geometryTiming, isObsolete);

@@ -13,8 +13,10 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class RetainedTileLayerFrameTests
 {
-    [Fact]
-    public async Task SeparatePanFramesReuseTileImagesAtEachRequestedViewport()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SeparatePanFramesReuseTileImagesAtEachRequestedViewport(bool bounded)
     {
         const string json = """
             {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
@@ -68,7 +70,8 @@ public sealed class RetainedTileLayerFrameTests
             using var pa = renderer.PrepareTile("s", a, Geometry(), context.Style, default);
             using var pb = renderer.PrepareTile("s", b, Geometry(), context.Style, default);
             var info = new SKImageInfo(768, 256, SKColorType.Bgra8888, SKAlphaType.Premul);
-            using var owner = new SkiaTileLayerImages(renderer, info.ColorType);
+            using var owner = new SkiaTileLayerImages(renderer, info.ColorType,
+                maxRetainedPixelBytes: (bounded ? 2 : 4) * SkiaTileLayerImages.ImagePixelBytes);
             var retained = new Dictionary<(TileId, int), SKImage>();
             var expectedItems = new[] { (new TilePlacement(a, 0), 0), (new TilePlacement(b, 0), 0),
                 (new TilePlacement(a, 0), 1), (new TilePlacement(b, 0), 1) };
@@ -77,14 +80,18 @@ public sealed class RetainedTileLayerFrameTests
                 var frame = frames[index];
                 Assert.Equal(expectedItems, frame.Items.Select(i => (i.Placement, i.DocumentLayerIndex)).ToArray());
                 Assert.All(frame.Items, item => Assert.Equal(source, item.Key.Source));
+                if (bounded) owner.PrepareBoundedWorkingSet(frame.Items.Select(item =>
+                    new SkiaTileLayerLeasePresentationItem(item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray());
                 using var actualSurface = SKSurface.Create(info);
                 actualSurface.Canvas.Clear(SKColors.White);
                 using (var target = SkiaRenderSurface.Borrow(actualSurface.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
-                    frame.RenderWithRetainedTilesForTesting(target, owner);
-                Assert.Equal(4, owner.GeneratedImageCount);
+                    frame.RenderWithRetainedTilesForTesting(target, owner, bounded);
+                Assert.Equal(bounded ? 2 : 4, owner.GeneratedImageCount);
+                Assert.Equal(bounded ? 2 * (index + 1) : 0, owner.TemporaryImageCount);
                 foreach (var item in frame.Items)
                 {
                     Assert.False(item.Lease.IsDisposed);
+                    if (bounded && item.DocumentLayerIndex == 1) continue;
                     var key = (item.Placement.Tile, item.DocumentLayerIndex);
                     var image = owner.GetOrCreate(item.Lease, item.Placement, item.DocumentLayerIndex);
                     retained.TryAdd(key, image);

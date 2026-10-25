@@ -20,6 +20,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
     private readonly int _threadId = Environment.CurrentManagedThreadId;
     private readonly object? _serializationGate;
     private readonly Dictionary<Key, SKImage> _images = new(new KeyComparer());
+    private HashSet<Key>? _boundedSelection;
     private bool _disposed;
 
     internal SkiaTileLayerImages(SkiaTileRenderer renderer, SKColorType colorType,
@@ -50,6 +51,19 @@ internal sealed class SkiaTileLayerImages : IDisposable
     }
 
     internal int GeneratedImageCount { get; private set; }
+    internal int TemporaryImageCount { get; private set; }
+
+    // Independently owned by the caller, never registered in the retained dictionary.
+    internal SKImage CreateTemporary(PreparedTileLease<SkiaPreparedTile> lease,
+        TilePlacement placement, int documentLayerIndex)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var image = SkiaTileLayerRaster.Create(_renderer, lease, placement, documentLayerIndex,
+            placement.Tile.Z, 1, _colorType, _diagnostics);
+        TemporaryImageCount++;
+        return image;
+    }
     // Fixed-format image pixels only; excludes prepared references, native overhead and temporary surfaces.
     internal long RetainedPixelBytes { get; private set; }
 
@@ -96,12 +110,25 @@ internal sealed class SkiaTileLayerImages : IDisposable
     // immediately become invalid. Input validation completes before any existing image is changed.
     internal void RetainOnly(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items)
     {
+        SetWorkingSet(items, bounded: false, null);
+    }
+
+    // Selection is fixed before drawing. Validate every input before changing
+    // either retained images or membership, including budget-excluded inputs.
+    internal void PrepareBoundedWorkingSet(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items,
+        Action? checkCurrent = null) => SetWorkingSet(items, bounded: true, checkCurrent);
+
+    private void SetWorkingSet(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items,
+        bool bounded, Action? checkCurrent)
+    {
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(items);
         var required = new HashSet<Key>(new KeyComparer());
+        var capacity = _maxRetainedPixelBytes / ImagePixelBytes;
         foreach (var item in items)
         {
+            checkCurrent?.Invoke();
             ArgumentNullException.ThrowIfNull(item.Lease);
             using var pin = item.Lease.AcquireDrawPin();
             var prepared = pin.Raw;
@@ -110,8 +137,10 @@ internal sealed class SkiaTileLayerImages : IDisposable
                 throw new ArgumentException("Placement must match the prepared tile.", nameof(items));
             if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == item.DocumentLayerIndex))
                 throw new ArgumentException("The required layer must have a drawable.", nameof(items));
-            required.Add(new Key(prepared, item.Placement, item.DocumentLayerIndex));
+            if (!bounded || required.Count < capacity)
+                required.Add(new Key(prepared, item.Placement, item.DocumentLayerIndex));
         }
+        checkCurrent?.Invoke();
         var retired = _images.Keys.Where(key => !required.Contains(key)).ToArray();
         foreach (var key in retired)
         {
@@ -119,6 +148,28 @@ internal sealed class SkiaTileLayerImages : IDisposable
             _images.Remove(key);
             RetainedPixelBytes -= ImagePixelBytes;
         }
+        _boundedSelection = bounded ? required : null;
+    }
+
+    internal bool TryGetOrCreateSelected(PreparedTileLease<SkiaPreparedTile> lease,
+        TilePlacement placement, int documentLayerIndex, out SKImage? image)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(lease);
+        using var pin = lease.AcquireDrawPin();
+        var prepared = pin.Raw;
+        prepared.ThrowIfDisposed();
+        if (placement.Tile != prepared.Key.Tile)
+            throw new ArgumentException("Placement must match the prepared tile.", nameof(placement));
+        if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == documentLayerIndex))
+            throw new ArgumentException("The required layer must have a drawable.", nameof(documentLayerIndex));
+        if (_boundedSelection is null)
+            throw new InvalidOperationException("Prepare a bounded working set before drawing it.");
+        image = null;
+        if (!_boundedSelection.Contains(new Key(prepared, placement, documentLayerIndex))) return false;
+        image = GetOrCreate(prepared, placement, documentLayerIndex);
+        return true;
     }
 
     public void Dispose()
@@ -128,6 +179,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         _disposed = true;
         foreach (var image in _images.Values) image.Dispose();
         _images.Clear(); // Release managed prepared references; never Dispose the prepared objects.
+        _boundedSelection = null;
         RetainedPixelBytes = 0;
     }
 

@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Mosaica.Core;
 using Mosaica.Rendering;
 using SkiaSharp;
@@ -38,7 +39,9 @@ internal static class SkiaTileLayerPresentation
     // Lease pins are held only by GetOrCreate; the returned independent image belongs to owner.
     // Failure on a later item does not roll back already drawn items.
     internal static void Draw(SKCanvas canvas, ViewportSnapshot viewport, SkiaTileLayerImages owner,
-        IReadOnlyList<SkiaTileLayerLeasePresentationItem> items, Action? checkCurrent = null)
+        IReadOnlyList<SkiaTileLayerLeasePresentationItem> items, Action? checkCurrent = null,
+        bool bounded = false, Func<Exception, bool>? isInterruption = null,
+        SkiaTilePresentationTestHooks? hooks = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -51,9 +54,43 @@ internal static class SkiaTileLayerPresentation
         {
             checkCurrent?.Invoke();
             var (x, y) = ProjectOrigin(projector, item.Placement);
-            var image = owner.GetOrCreate(item.Lease, item.Placement, item.DocumentLayerIndex);
-            checkCurrent?.Invoke();
-            canvas.DrawImage(image, x, y);
+            SKImage? temporary = null;
+            ExceptionDispatchInfo? fault = null;
+            try
+            {
+                SKImage? image;
+                if (!bounded) image = owner.GetOrCreate(item.Lease, item.Placement, item.DocumentLayerIndex);
+                else if (!owner.TryGetOrCreateSelected(item.Lease, item.Placement, item.DocumentLayerIndex, out image))
+                {
+                    image = temporary = owner.CreateTemporary(item.Lease, item.Placement, item.DocumentLayerIndex);
+                    hooks?.AfterTemporaryCreated?.Invoke(temporary);
+                }
+                checkCurrent?.Invoke();
+                hooks?.BeforeDraw?.Invoke();
+                canvas.DrawImage(image, x, y);
+            }
+            catch (Exception error) { fault = ExceptionDispatchInfo.Capture(error); }
+            if (temporary is not null)
+            {
+                try
+                {
+                    temporary.Dispose();
+                    hooks?.AfterTemporaryDisposed?.Invoke(temporary);
+                }
+                catch (Exception cleanupError)
+                {
+                    // Dispose first: even a faulty classifier cannot prevent native cleanup.
+                    if (fault is null) fault = ExceptionDispatchInfo.Capture(cleanupError);
+                    else
+                    {
+                        bool interrupted = false;
+                        try { interrupted = isInterruption?.Invoke(fault.SourceException) == true; }
+                        catch { /* Keep the already captured primary fault. */ }
+                        if (interrupted) fault = ExceptionDispatchInfo.Capture(cleanupError);
+                    }
+                }
+            }
+            fault?.Throw();
         }
     }
 
@@ -84,4 +121,11 @@ internal static class SkiaTileLayerPresentation
             throw new ArgumentException("Skia tile origins must be finite.", "viewport");
         return (x, y);
     }
+}
+
+internal sealed class SkiaTilePresentationTestHooks
+{
+    internal Action<SKImage>? AfterTemporaryCreated { get; init; }
+    internal Action? BeforeDraw { get; init; }
+    internal Action<SKImage>? AfterTemporaryDisposed { get; init; }
 }

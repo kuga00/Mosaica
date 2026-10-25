@@ -9,6 +9,32 @@ namespace Mosaica.Rendering.Tests;
 public sealed class PreparedLabelDataTests
 {
     [Fact]
+    public void GlyphRequestHashPreservesSnapshotAndOrdinalEqualityForCollectionLookups()
+    {
+        var fonts = new List<string> { "Font A", "Font B" };
+        var request = new PreparedGlyphRequest(fonts, "0-255", 65);
+        var hash = request.GetHashCode();
+        var equal = new PreparedGlyphRequest(["Font A", "Font B"], "0-255", 66);
+        var dictionary = new Dictionary<PreparedGlyphRequest, int> { [request] = 42 };
+        var set = new HashSet<PreparedGlyphRequest> { request };
+        fonts[0] = "changed";
+        fonts.Reverse();
+        Assert.Equal(request, equal);
+        Assert.Equal(hash, equal.GetHashCode());
+        Assert.Equal(42, dictionary[equal]);
+        Assert.False(set.Add(equal));
+        Assert.Single(set);
+        for (var index = 0; index < 20; index++) Assert.Equal(hash, request.GetHashCode());
+
+        Assert.NotEqual(request, new PreparedGlyphRequest(["Font B", "Font A"], "0-255", 65));
+        Assert.NotEqual(request, new PreparedGlyphRequest(["font A", "Font B"], "0-255", 65));
+        Assert.NotEqual(request, new PreparedGlyphRequest(["Font A", "Font B"], "256-511", 256));
+        var upperRange = new PreparedGlyphRequest(["Font A"], "Range", 65);
+        Assert.NotEqual(upperRange, new PreparedGlyphRequest(["Font A"], "range", 65));
+        // Different requests may collide; no fixed numeric hash or cross-process value is promised.
+    }
+
+    [Fact]
     public void PreparedIdentity_IsOrdinalValueAndCanonicalTileOnly()
     {
         var tile = new TileId(3, 2, 1);

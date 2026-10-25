@@ -20,6 +20,8 @@ internal readonly record struct PreparedLabelIdentity(
 /// <summary>One tile-wide immutable glyph asset identity and its representative scalar.</summary>
 internal sealed class PreparedGlyphRequest : IEquatable<PreparedGlyphRequest>
 {
+    private readonly int _hashCode;
+
     internal PreparedGlyphRequest(IReadOnlyList<string> fontStack, string range, int representativeCodePoint)
     {
         ArgumentNullException.ThrowIfNull(fontStack);
@@ -38,6 +40,11 @@ internal sealed class PreparedGlyphRequest : IEquatable<PreparedGlyphRequest>
         FontStack = Array.AsReadOnly(fontStack.ToArray());
         Range = range;
         RepresentativeCodePoint = representativeCodePoint;
+        var hash = new HashCode();
+        for (var index = 0; index < FontStack.Count; index++)
+            hash.Add(FontStack[index], StringComparer.Ordinal);
+        hash.Add(Range, StringComparer.Ordinal);
+        _hashCode = hash.ToHashCode();
     }
 
     internal IReadOnlyList<string> FontStack { get; }
@@ -66,13 +73,7 @@ internal sealed class PreparedGlyphRequest : IEquatable<PreparedGlyphRequest>
     }
 
     public override bool Equals(object? obj) => Equals(obj as PreparedGlyphRequest);
-    public override int GetHashCode()
-    {
-        var hash = new HashCode();
-        foreach (var name in FontStack) hash.Add(name, StringComparer.Ordinal);
-        hash.Add(Range, StringComparer.Ordinal);
-        return hash.ToHashCode();
-    }
+    public override int GetHashCode() => _hashCode;
 }
 
 /// <summary>Retry state captured for one prepared request without exposing mutable tile state.</summary>

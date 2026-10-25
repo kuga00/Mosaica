@@ -16,8 +16,11 @@ public sealed partial class SessionOverlapPanTests
 {
     private static readonly TileId A = new(14, 8192, 8192), B = new(14, 8193, 8192), C = new(14, 8194, 8192);
 
-    [Fact]
-    public async Task WorkingSetRetiresOnlyUnusedImagesWithinFourImageBudget()
+    [Theory]
+    [InlineData(4, false)]
+    [InlineData(4, true)]
+    [InlineData(6, true)]
+    public async Task WorkingSetRetiresOnlyUnusedImagesWithinFourImageBudget(int capacity, bool keepOffscreen)
     {
         await using var fixture = await Fixture.Create();
         using var initial = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
@@ -27,32 +30,37 @@ public sealed partial class SessionOverlapPanTests
         using var final = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
         Assert.True(initial.IsComplete);
         Assert.True(final.IsComplete);
-        VerifyWorkingSet(initial, final, fixture.Context);
+        VerifyWorkingSet(initial, final, fixture.Context, capacity, keepOffscreen);
     }
 
     private static void VerifyWorkingSet(MultiSourceMapFrame initial, MultiSourceMapFrame final,
-        StyleDocumentContext context)
+        StyleDocumentContext context, int capacity, bool keepOffscreen)
     {
         const long bytes = 512L * 512 * 4;
         var renderer = new SkiaTileRenderer();
         var info = new SKImageInfo(768, 256, SKColorType.Bgra8888, SKAlphaType.Premul);
-        using var owner = new SkiaTileLayerImages(renderer, info.ColorType, maxRetainedPixelBytes: 4 * bytes);
+        using var owner = new SkiaTileLayerImages(renderer, info.ColorType, maxRetainedPixelBytes: capacity * bytes);
+        var keepsA = keepOffscreen && capacity == 6;
         SKImage[]? oldA = null, sharedB = null, oldC = null;
         foreach (var (frame, tiles, left, expectedGenerated) in new[]
-            { (initial, new[] { A, B }, 128, 4), (final, new[] { B, C }, 640, 6), (initial, new[] { A, B }, 128, 8) })
+            { (initial, new[] { A, B }, 128, 4), (final, new[] { B, C }, 640, 6), (initial, new[] { A, B }, 128, keepsA ? 6 : 8) })
         {
             var items = frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
                 item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
-            owner.RetainOnly(items);
-            Assert.Equal(expectedGenerated == 4 ? 0 : 2 * bytes, owner.RetainedPixelBytes);
-            if (expectedGenerated == 6) Assert.All(oldA!, image => Assert.Equal(IntPtr.Zero, image.Handle));
-            if (expectedGenerated == 8) Assert.All(oldC!, image => Assert.Equal(IntPtr.Zero, image.Handle));
+            if (keepOffscreen) owner.PrepareBoundedWorkingSet(items, retainOffscreen: true);
+            else owner.RetainOnly(items);
+            var first = ReferenceEquals(frame, initial) && oldA is null;
+            // New C images have not been generated: its two current slots are reserved already.
+            if (ReferenceEquals(frame, final)) Assert.Equal(4, owner.GeneratedImageCount);
+            Assert.Equal(first ? 0 : keepsA ? (oldC is null ? 4 : 6) * bytes : 2 * bytes, owner.RetainedPixelBytes);
+            if (!first && !keepsA && oldC is null) Assert.All(oldA!, image => Assert.Equal(IntPtr.Zero, image.Handle));
+            if (!first && !keepsA && oldC is not null) Assert.All(oldC, image => Assert.Equal(IntPtr.Zero, image.Handle));
             using var actual = SKSurface.Create(info);
             actual.Canvas.Clear(SKColors.White);
             using (var surface = SkiaRenderSurface.Borrow(actual.Canvas, new SizeD(768, 256), new PhysicalPoint(0, 0)))
-                frame.RenderWithRetainedTilesForTesting(surface, owner);
+                frame.RenderWithRetainedTilesForTesting(surface, owner, bounded: keepOffscreen);
             Assert.Equal(expectedGenerated, owner.GeneratedImageCount);
-            Assert.Equal(4 * bytes, owner.RetainedPixelBytes);
+            Assert.Equal(keepsA && !first ? 6 * bytes : 4 * bytes, owner.RetainedPixelBytes);
             SKImage[] Images(TileId tile) => new[] { 0, 1 }.Select(layer =>
             {
                 var item = frame.Items.Single(item => item.Placement.Tile == tile && item.DocumentLayerIndex == layer);
@@ -65,8 +73,10 @@ public sealed partial class SessionOverlapPanTests
                 Assert.Same(sharedB[layer], bImages[layer]);
                 Assert.NotEqual(IntPtr.Zero, bImages[layer].Handle);
             }
-            if (expectedGenerated == 4) oldA = Images(A);
-            if (expectedGenerated == 6) oldC = Images(C);
+            if (first) oldA = Images(A);
+            if (ReferenceEquals(frame, final)) oldC = Images(C);
+            if (keepsA && !first && ReferenceEquals(frame, initial))
+                for (var layer = 0; layer < 2; layer++) Assert.Same(oldA![layer], Images(A)[layer]);
             using var p0 = renderer.PrepareTile("s", tiles[0], Geometry(), context.Style, default);
             using var p1 = renderer.PrepareTile("s", tiles[1], Geometry(), context.Style, default);
             using var direct = SKSurface.Create(info);
@@ -87,6 +97,8 @@ public sealed partial class SessionOverlapPanTests
         owner.RetainOnly([]);
         Assert.Equal(0, owner.RetainedPixelBytes);
         Assert.All(sharedB!, image => Assert.Equal(IntPtr.Zero, image.Handle));
+        Assert.All(oldA!, image => Assert.Equal(IntPtr.Zero, image.Handle));
+        Assert.All(oldC!, image => Assert.Equal(IntPtr.Zero, image.Handle));
         Assert.All(initial.Items.Concat(final.Items), item =>
         {
             Assert.False(item.Lease.IsDisposed);

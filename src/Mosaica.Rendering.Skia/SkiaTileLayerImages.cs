@@ -21,6 +21,8 @@ internal sealed class SkiaTileLayerImages : IDisposable
     private readonly object? _serializationGate;
     private readonly Dictionary<Key, SKImage> _images = new(new KeyComparer());
     private HashSet<Key>? _boundedSelection;
+    // Newest prepared working set first; canonical order breaks ties. No clock/counter wrap.
+    private List<Key> _recency = [];
     private bool _disposed;
 
     internal SkiaTileLayerImages(SkiaTileRenderer renderer, SKColorType colorType,
@@ -103,6 +105,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         }
         GeneratedImageCount++;
         RetainedPixelBytes += ImagePixelBytes;
+        if (!_recency.Contains(key, new KeyComparer())) _recency.Add(key);
         return image;
     }
 
@@ -116,15 +119,17 @@ internal sealed class SkiaTileLayerImages : IDisposable
     // Selection is fixed before drawing. Validate every input before changing
     // either retained images or membership, including budget-excluded inputs.
     internal void PrepareBoundedWorkingSet(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items,
-        Action? checkCurrent = null) => SetWorkingSet(items, bounded: true, checkCurrent);
+        Action? checkCurrent = null, bool retainOffscreen = false)
+        => SetWorkingSet(items, bounded: true, checkCurrent, retainOffscreen);
 
     private void SetWorkingSet(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items,
-        bool bounded, Action? checkCurrent)
+        bool bounded, Action? checkCurrent, bool retainOffscreen = false)
     {
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(items);
         var required = new HashSet<Key>(new KeyComparer());
+        var currentOrder = new List<Key>();
         var capacity = _maxRetainedPixelBytes / ImagePixelBytes;
         foreach (var item in items)
         {
@@ -138,10 +143,21 @@ internal sealed class SkiaTileLayerImages : IDisposable
             if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == item.DocumentLayerIndex))
                 throw new ArgumentException("The required layer must have a drawable.", nameof(items));
             if (!bounded || required.Count < capacity)
-                required.Add(new Key(prepared, item.Placement, item.DocumentLayerIndex));
+            {
+                var key = new Key(prepared, item.Placement, item.DocumentLayerIndex);
+                if (required.Add(key)) currentOrder.Add(key);
+            }
         }
+        var retained = new HashSet<Key>(required, new KeyComparer());
+        var nextRecency = new List<Key>(currentOrder);
+        if (bounded && retainOffscreen)
+            foreach (var key in _recency)
+            {
+                if (retained.Count >= capacity) break;
+                if (_images.ContainsKey(key) && retained.Add(key)) nextRecency.Add(key);
+            }
         checkCurrent?.Invoke();
-        var retired = _images.Keys.Where(key => !required.Contains(key)).ToArray();
+        var retired = _images.Keys.Where(key => !retained.Contains(key)).ToArray();
         foreach (var key in retired)
         {
             _images[key].Dispose();
@@ -149,6 +165,8 @@ internal sealed class SkiaTileLayerImages : IDisposable
             RetainedPixelBytes -= ImagePixelBytes;
         }
         _boundedSelection = bounded ? required : null;
+        // Successful preparation counts as use even if the subsequent draw fails.
+        _recency = bounded ? nextRecency : nextRecency.Where(_images.ContainsKey).ToList();
     }
 
     internal bool TryGetOrCreateSelected(PreparedTileLease<SkiaPreparedTile> lease,
@@ -180,6 +198,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         foreach (var image in _images.Values) image.Dispose();
         _images.Clear(); // Release managed prepared references; never Dispose the prepared objects.
         _boundedSelection = null;
+        _recency.Clear();
         RetainedPixelBytes = 0;
     }
 

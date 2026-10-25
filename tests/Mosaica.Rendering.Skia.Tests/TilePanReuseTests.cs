@@ -12,6 +12,62 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OffscreenRetentionReservesMissingImagesAndFailedPreparationDoesNotChangeRecency(bool stale)
+    {
+        var renderer = new SkiaTileRenderer();
+        var tile = new TileId(2, 1, 1);
+        using var prepared = renderer.PrepareTile("s", tile, Geometry(256), BudgetStyle(), default);
+        using var lease = new PreparedTileLease<SkiaPreparedTile>(prepared.Key,
+            _ => new LeaseDrawPin<SkiaPreparedTile>(prepared, static () => { }), static _ => { });
+        using var owner = new SkiaTileLayerImages(renderer, SKColorType.Bgra8888,
+            maxRetainedPixelBytes: 3 * SkiaTileLayerImages.ImagePixelBytes);
+        SkiaTileLayerLeasePresentationItem Item(int wrap) => new(lease, new(tile, wrap), 0);
+        var images = new List<SKImage>();
+        void Prepare(params int[] wraps) => owner.PrepareBoundedWorkingSet(wraps.Select(Item).ToArray(), retainOffscreen: true);
+        SKImage Image(int wrap)
+        {
+            Assert.True(owner.TryGetOrCreateSelected(lease, Item(wrap).Placement, 0, out var image));
+            images.Add(image!);
+            return image!;
+        }
+        Prepare(0, 1, 2);
+        var a = Image(0); var b = Image(1); var c = Image(2);
+        Prepare(1); // B most recent; A before C is deterministic canonical tie order.
+        if (stale)
+            Assert.Throws<OperationCanceledException>(() => owner.PrepareBoundedWorkingSet([Item(2)],
+                () => throw new OperationCanceledException(), retainOffscreen: true));
+        else
+            Assert.Throws<ArgumentException>(() => owner.PrepareBoundedWorkingSet(
+                [Item(2), Item(3) with { DocumentLayerIndex = 99 }], retainOffscreen: true));
+        Prepare(3); // reserve missing D; retain B and A, evict C, before D exists.
+        Assert.Equal(3, owner.GeneratedImageCount);
+        Assert.Equal(2 * SkiaTileLayerImages.ImagePixelBytes, owner.RetainedPixelBytes);
+        Assert.NotEqual(IntPtr.Zero, a.Handle);
+        Assert.NotEqual(IntPtr.Zero, b.Handle);
+        Assert.Equal(IntPtr.Zero, c.Handle);
+        Image(3);
+        Assert.Equal(3 * SkiaTileLayerImages.ImagePixelBytes, owner.RetainedPixelBytes);
+        Prepare(0, 1);
+        Assert.Same(a, Image(0)); Assert.Same(b, Image(1));
+        Assert.Equal(4, owner.GeneratedImageCount);
+        // A successful preparation persists even when subsequent drawing fails.
+        Prepare(2);
+        using var target = SKSurface.Create(new SKImageInfo(64, 64));
+        var drawFault = new InvalidOperationException("draw");
+        Assert.Same(drawFault, Record.Exception(() => SkiaTileLayerPresentation.Draw(target.Canvas,
+            Viewport(512, 512, 64, 64), owner, [Item(2)], bounded: true,
+            hooks: new SkiaTilePresentationTestHooks { BeforeDraw = () => throw drawFault })));
+        SkiaTileLayerPresentation.Draw(target.Canvas, Viewport(512, 512, 64, 64), owner, [Item(2)], bounded: true);
+        var recovered = Image(2);
+        owner.Dispose();
+        Assert.All(images, image => Assert.Equal(IntPtr.Zero, image.Handle));
+        Assert.Equal(IntPtr.Zero, recovered.Handle);
+        prepared.ThrowIfDisposed();
+    }
+
+    [Theory]
     [InlineData("success")]
     [InlineData("stale")]
     [InlineData("draw")]

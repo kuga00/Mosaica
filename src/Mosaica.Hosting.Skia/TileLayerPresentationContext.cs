@@ -142,7 +142,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 BeforeRetirementForTesting?.Invoke();
                 FrameRenderObsolescence.Check(isObsolete);
                 Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
-                _images.PrepareBoundedWorkingSet(items, checkCurrent);
+                _images.PrepareBoundedWorkingSet(items, checkCurrent, retainOffscreen: true);
                 if (labelSurface is null) frame.RenderWithRetainedTilesForTesting(surface, _images, bounded: true);
                 else frame.RenderSeparatedWithRetainedTiles(surface, labelSurface, _images, isObsolete);
             }

@@ -30,11 +30,12 @@ public sealed partial class SessionOverlapPanTests
             Assert.False(partial.IsComplete);
             Assert.Equal(new[] { B }, partial.Items.Select(item => item.Placement.Tile).Distinct());
             Check(partial, 640, false);
-            Assert.Equal((4, 2L * 1024 * 1024), context.DiagnosticsForTesting);
+            // B is current; A remains offscreen within the available budget.
+            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
             using var g = SkiaRenderSurface.CreateOwned(partial.Viewport.Metrics);
             using var l = SkiaRenderSurface.CreateOwned(partial.Viewport.Metrics);
             Assert.Throws<ObsoleteFrameRenderException>(() => partial.RenderSeparated(g, l, static () => true));
-            Assert.Equal((4, 2L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
         }
         var next = At(640);
         var metersPerPixel = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0);
@@ -45,7 +46,7 @@ public sealed partial class SessionOverlapPanTests
         {
             Assert.False(partial.IsComplete);
             Check(partial, 640.25, false);
-            Assert.Equal((4, 2L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
         }
         Assert.False(cWait.IsCompleted);
         Assert.False(fixture.ReleaseC.Task.IsCompleted);
@@ -63,7 +64,7 @@ public sealed partial class SessionOverlapPanTests
         using var final = Assert.IsType<MultiSourceMapFrame>(arrived);
         Assert.True(final.IsComplete);
         Check(final, 640.25, true);
-        Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((6, 6L * 1024 * 1024), context.DiagnosticsForTesting);
 
         void Check(MultiSourceMapFrame frame, double left, bool complete)
         {
@@ -168,7 +169,7 @@ public sealed partial class SessionOverlapPanTests
         session.SetViewport(At(640));
         await fixture.Ready();
         Check();
-        Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((6, 6L * 1024 * 1024), context.DiagnosticsForTesting);
 
         void Check()
         {

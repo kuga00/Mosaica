@@ -104,7 +104,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
             var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512));
             var point = projector.Project(new RenderInputPoint.World(world));
             var x = (float)point.X; var y = (float)point.Y;
-            if (!float.IsFinite(x) || !float.IsFinite(y) || x != MathF.Truncate(x) || y != MathF.Truncate(y))
+            if (!float.IsFinite(x) || !float.IsFinite(y))
                 return Reject("TileOrigin", FormattableString.Invariant($"tile={item.Placement} double=({point.X:R},{point.Y:R}) float=({x:R},{y:R})"));
         }
         return true;

@@ -76,8 +76,8 @@ internal static class SkiaTileLayerPresentation
         // Same conversion to Skia float coordinates as the established fixture, not a rounding tolerance.
         var x = (float)position.X;
         var y = (float)position.Y;
-        if (!float.IsFinite(x) || !float.IsFinite(y) || x != MathF.Truncate(x) || y != MathF.Truncate(y))
-            throw new ArgumentException("Only integral Skia tile origins are supported.", "viewport");
+        if (!float.IsFinite(x) || !float.IsFinite(y))
+            throw new ArgumentException("Skia tile origins must be finite.", "viewport");
         return (x, y);
     }
 }

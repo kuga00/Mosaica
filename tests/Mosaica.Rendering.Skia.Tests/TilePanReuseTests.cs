@@ -11,6 +11,211 @@ namespace Mosaica.Rendering.Skia.Tests;
 /// <summary>Test-only: one fill layer, fixed zoom 2/DPI 1, no symbols or I/O.</summary>
 public sealed class TilePanReuseTests(ITestOutputHelper output)
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void FractionalPanKeepsContinuousTileCoverageAndAddsOnlyMissingImage(bool translucent, bool whiteBackground)
+    {
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile(translucent ? """
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[{"id":"land","type":"fill","source":"s","source-layer":"land",
+             "paint":{"fill-color":"rgba(0,0,0,0.5019607843137255)","fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """ : """
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},
+             "layers":[{"id":"land","type":"fill","source":"s","source-layer":"land",
+             "paint":{"fill-color":"#000000","fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        TileId[] tiles = [new(2, 1, 1), new(2, 2, 1), new(2, 1, 2), new(2, 2, 2)];
+        var prepared = new List<SkiaPreparedTile>();
+        using var owner = new SkiaTileLayerImages(renderer, SKColorType.Rgba8888);
+        try
+        {
+            foreach (var tile in tiles)
+                prepared.Add(renderer.PrepareTile("s", tile,
+                    new DecodedVectorTile([new DecodedLayer("land", 2, 512, [Rectangle(0, 0, 512, 512)])]), style, default));
+            var items = prepared.Select(p => new SkiaTileLayerPresentationItem(p, new(p.Key.Tile, 0), 0)).ToArray();
+            var originals = new Dictionary<TileId, SKImage>();
+            // These are explicit complete item sets, not incomplete Hosting frames.
+            Check(0, 0, 3);
+            Assert.Equal(3, owner.GeneratedImageCount);
+            Check(0, 0, 4);
+            Assert.Equal(4, owner.GeneratedImageCount);
+            foreach (var fraction in new[] { .25, .5, .75, -.25, -.5, -.75, 0 })
+            {
+                Check(fraction, 0, 4);
+                Check(0, fraction, 4);
+                Check(fraction, fraction, 4);
+            }
+
+            void Check(double dx, double dy, int count)
+            {
+                const int width = 513, height = 515;
+                var viewport = new ViewportSnapshot(
+                    new CameraState(WorldAtPixel(768 + dx + width / 2.0, 768 + dy + height / 2.0), 2, 0, Insets.Zero),
+                    new ViewportMetrics(new SizeD(width, height), 1));
+                using var raster = SKSurface.Create(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul));
+                raster.Canvas.Clear(whiteBackground ? SKColors.White : SKColors.Transparent);
+                SkiaTileLayerPresentation.Draw(raster.Canvas, viewport, owner, items.Take(count).ToArray());
+                foreach (var item in items.Take(count))
+                {
+                    var image = owner.GetOrCreate(item.Prepared, item.Placement, 0);
+                    if (originals.TryGetValue(item.Placement.Tile, out var prior)) Assert.Same(prior, image);
+                    else originals.Add(item.Placement.Tile, image);
+                }
+                Assert.Equal(count, owner.GeneratedImageCount);
+                using var snapshot = raster.Snapshot();
+                using var pixels = snapshot.PeekPixels();
+                Assert.NotNull(pixels);
+                Assert.Equal(SKColorType.Rgba8888, pixels.Info.ColorType);
+                Assert.Equal(SKAlphaType.Premul, pixels.Info.AlphaType);
+                var bytes = new byte[pixels.RowBytes * height];
+                System.Runtime.InteropServices.Marshal.Copy(pixels.GetPixels(), bytes, 0, bytes.Length);
+                var seamSamples = 0;
+                var intersectionSamples = 0;
+                string? mismatch = null;
+                for (var y = 2; y < height - 2; y++)
+                for (var x = 2; x < width - 2; x++)
+                {
+                    var seamX = 256 - dx;
+                    var seamY = 256 - dy;
+                    // Before arrival, the bottom-right world quadrant is deliberately absent.
+                    if (count == 3 && (Math.Abs(x + .5 - seamX) < 2 || Math.Abs(y + .5 - seamY) < 2)) continue;
+                    var missing = count == 3 && x + .5 > seamX && y + .5 > seamY;
+                    byte rgb = missing ? (whiteBackground ? (byte)255 : (byte)0)
+                        : whiteBackground && translucent ? (byte)127 : (byte)0;
+                    byte alpha = missing ? (whiteBackground ? (byte)255 : (byte)0)
+                        : whiteBackground || !translucent ? (byte)255 : (byte)128;
+                    var index = y * pixels.RowBytes + 4 * x;
+                    if (bytes[index] != rgb || bytes[index + 1] != rgb || bytes[index + 2] != rgb || bytes[index + 3] != alpha)
+                        mismatch ??= $"pan=({dx},{dy}) tiles={count} pixel=({x},{y}) expected=({rgb},{rgb},{rgb},{alpha}) actual=({bytes[index]},{bytes[index + 1]},{bytes[index + 2]},{bytes[index + 3]})";
+                    if (Math.Abs(x + .5 - seamX) <= 2 || Math.Abs(y + .5 - seamY) <= 2) seamSamples++;
+                    if (Math.Abs(x + .5 - seamX) <= 2 && Math.Abs(y + .5 - seamY) <= 2) intersectionSamples++;
+                }
+                Assert.True(mismatch is null, mismatch);
+                if (count == 4) { Assert.True(seamSamples > 0); Assert.True(intersectionSamples > 0); }
+                var projector = new ScreenProjector(viewport);
+                var origins = items.Select(item =>
+                {
+                    var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512));
+                    return projector.Project(new RenderInputPoint.World(world));
+                }).ToArray();
+                Assert.Equal((float)origins[0].X + 512, (float)origins[1].X);
+                Assert.Equal((float)origins[0].Y + 512, (float)origins[2].Y);
+            }
+        }
+        finally
+        {
+            owner.Dispose();
+            foreach (var tile in prepared) tile.Dispose();
+        }
+    }
+
+    [Fact]
+    public void FractionalPanPreservesIndependentWorldBandsAndMarkers()
+    {
+        var renderer = new SkiaTileRenderer();
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+             {"id":"bands","type":"fill","source":"s","source-layer":"bands",
+              "paint":{"fill-color":"#000000","fill-outline-color":"rgba(0,0,0,0)"}},
+             {"id":"marker","type":"fill","source":"s","source-layer":"marker",
+              "paint":{"fill-color":"#ff0000","fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """);
+        TileId[] tiles = [new(2, 1, 1), new(2, 2, 1), new(2, 1, 2), new(2, 2, 2)];
+        var prepared = new List<SkiaPreparedTile>();
+        using var owner = new SkiaTileLayerImages(renderer, SKColorType.Rgba8888);
+        try
+        {
+            foreach (var tile in tiles)
+            {
+                var x = tile.X == 1 ? 504 : 0;
+                var y = tile.Y == 1 ? 504 : 0;
+                // Independent world bands [1016,1032) in each axis, clipped into each tile.
+                prepared.Add(renderer.PrepareTile("s", tile, new DecodedVectorTile([
+                    new DecodedLayer("bands", 2, 512, [Rectangle(x, 0, x + 8, 512), Rectangle(0, y, 512, y + 8)]),
+                    new DecodedLayer("marker", 2, 512, [Rectangle(128, 128, 144, 144)])]), style, default));
+            }
+            var items = Enumerable.Range(0, 2).SelectMany(layer => prepared.Select(p =>
+                new SkiaTileLayerPresentationItem(p, new(p.Key.Tile, 0), layer))).ToArray();
+            var images = new Dictionary<(TileId, int), SKImage>();
+            foreach (var delta in new[] { 0, .25, .5, .75, -.25, -.5, -.75, 0 })
+            foreach (var direction in new[] { (1, 0), (0, 1), (1, 1) })
+            {
+                var left = 768 + delta * direction.Item1;
+                var top = 768 + delta * direction.Item2;
+                const int width = 513, height = 515;
+                var viewport = new ViewportSnapshot(new CameraState(WorldAtPixel(left + width / 2.0,
+                    top + height / 2.0), 2, 0, Insets.Zero), new ViewportMetrics(new SizeD(width, height), 1));
+                using var raster = SKSurface.Create(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul));
+                raster.Canvas.Clear(SKColors.White);
+                SkiaTileLayerPresentation.Draw(raster.Canvas, viewport, owner, items);
+                foreach (var item in items)
+                {
+                    var image = owner.GetOrCreate(item.Prepared, item.Placement, item.DocumentLayerIndex);
+                    var key = (item.Placement.Tile, item.DocumentLayerIndex);
+                    if (images.TryGetValue(key, out var old)) Assert.Same(old, image);
+                    else images.Add(key, image);
+                }
+                Assert.Equal(8, owner.GeneratedImageCount);
+                using var snapshot = raster.Snapshot();
+                using var pixels = SKBitmap.FromImage(snapshot);
+                var markerLeft = 1152 - left;
+                var markerTop = 1152 - top;
+                var redBounds = new List<(int X, int Y)>();
+                for (var y = 2; y < height - 2; y++)
+                for (var x = 2; x < width - 2; x++)
+                {
+                    var wx = x + .5 + left;
+                    var wy = y + .5 + top;
+                    var actual = pixels.GetPixel(x, y);
+                    if (actual.Red > 200 && actual.Green < 50 && actual.Blue < 50) redBounds.Add((x, y));
+                    var insideBand = wx > 1018 && wx < 1030 || wy > 1018 && wy < 1030;
+                    var outsideBand = (wx < 1014 || wx > 1034) && (wy < 1014 || wy > 1034);
+                    var insideMarker = wx > 1154 && wx < 1166 && wy > 1154 && wy < 1166;
+                    var outsideMarker = wx < 1150 || wx > 1170 || wy < 1150 || wy > 1170;
+                    if (insideMarker) Assert.Equal(SKColors.Red, actual);
+                    else if (outsideMarker && insideBand) Assert.Equal(SKColors.Black, actual);
+                    else if (outsideMarker && outsideBand) Assert.Equal(SKColors.White, actual);
+                }
+                Assert.NotEmpty(redBounds);
+                Assert.InRange(Math.Abs(redBounds.Min(p => p.X) - markerLeft), 0, 1);
+                Assert.InRange(Math.Abs(redBounds.Max(p => p.X) + 1 - (markerLeft + 16)), 0, 1);
+                Assert.InRange(Math.Abs(redBounds.Min(p => p.Y) - markerTop), 0, 1);
+                Assert.InRange(Math.Abs(redBounds.Max(p => p.Y) + 1 - (markerTop + 16)), 0, 1);
+            }
+        }
+        finally
+        {
+            owner.Dispose();
+            foreach (var tile in prepared) tile.Dispose();
+        }
+    }
+
+    [Fact]
+    public void FractionalTileEdgesRemainSharedAcrossWrapAndOffscreenPlacements()
+    {
+        foreach (var dx in new[] { -.75, -.5, -.25, 0, .25, .5, .75 })
+        foreach (var wrap in new[] { -1, 0, 1 })
+        {
+            var left = 1792 + wrap * 2048 + dx;
+            var viewport = new ViewportSnapshot(new CameraState(WorldAtPixel(left + 513 / 2.0, 768 + 515 / 2.0),
+                2, 0, Insets.Zero), new ViewportMetrics(new SizeD(513, 515), 1));
+            var projector = new ScreenProjector(viewport);
+            float X(int x, int worldCopy)
+            {
+                var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0),
+                    new TileGeometryContext(new TilePlacement(new TileId(2, x, 1), worldCopy), 512));
+                var actual = (float)projector.Project(new RenderInputPoint.World(world)).X;
+                Assert.True(float.IsFinite(actual));
+                return actual;
+            }
+            Assert.Equal(X(3, wrap) + 512, X(0, wrap + 1));
+            Assert.Equal(X(1, wrap) + 512, X(2, wrap)); // Both origins outside this viewport.
+        }
+    }
+
     [Fact]
     public void SerializedImageOwnerRequiresItsGateEvenOnCreationThread()
     {
@@ -652,7 +857,11 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
         Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, dpi2, freshOwner, valid));
         var fractionalOrigin = new ViewportSnapshot(
             new CameraState(WorldAtPixel(784.25, 688), 2, 0, Insets.Zero), viewport.Metrics);
-        Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, fractionalOrigin, freshOwner, valid));
+        using var fractionalSurface = SKSurface.Create(info);
+        using var fractionalOwner = new SkiaTileLayerImages(renderer, info.ColorType);
+        SkiaTileLayerPresentation.Draw(fractionalSurface.Canvas, fractionalOrigin, fractionalOwner,
+            new SkiaTileLayerPresentationItem[] { new(prepared, placement, 0) });
+        Assert.Equal(1, fractionalOwner.GeneratedImageCount);
         first.Dispose();
         SkiaTileLayerLeasePresentationItem[] disposed = [new(first, placement, 0)];
         Assert.Throws<ObjectDisposedException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, viewport, freshOwner, disposed));
@@ -1195,7 +1404,7 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
         Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(forward.Canvas, unsupported, owner, ordered));
         var fractional = new ViewportSnapshot(
             new CameraState(WorldAtPixel(784.25, 688), 2, 0, Insets.Zero), viewport.Metrics);
-        Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(forward.Canvas, fractional, owner, ordered));
+        SkiaTileLayerPresentation.Draw(forward.Canvas, fractional, owner, ordered);
         Assert.Equal(2, owner.GeneratedImageCount);
         prepared.ThrowIfDisposed();
     }

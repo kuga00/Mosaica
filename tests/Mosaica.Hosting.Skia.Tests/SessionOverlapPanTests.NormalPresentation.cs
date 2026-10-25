@@ -11,6 +11,56 @@ public sealed partial class SessionOverlapPanTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task NormalRenderAdmitsFractionalOriginAndOddViewportWithoutRegeneratingTiles(bool oddViewport)
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        var session = fixture.Session;
+        var context = session.TileLayerContextForTesting!;
+        var original = At(128);
+        // Establish the window size before the first raster. A resize is not
+        // a same-coverage pan and is deliberately outside this reuse contract.
+        if (oddViewport)
+        {
+            session.SetViewport(new ViewportSnapshot(original.Camera,
+                new ViewportMetrics(new SizeD(769, 256), 1)));
+            await fixture.Ready();
+        }
+        using var initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        using (var surface = SkiaRenderSurface.CreateOwned(initial.Viewport.Metrics))
+        {
+            surface.Canvas.Clear(SKColors.White);
+            initial.Render(surface);
+        }
+        Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        var metersPerPixel = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0);
+        var admitted = context.PathCountsForTesting.Admitted;
+        foreach (var delta in new[] { .25, .5, .75, -.25, -.5, -.75, 0 })
+        {
+            session.SetViewport(new ViewportSnapshot(
+                new CameraState(new WorldXY(original.Camera.CenterWorld.X + delta * metersPerPixel,
+                    original.Camera.CenterWorld.Y), 14, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(oddViewport ? 769 : 768, 256), 1)));
+            await fixture.Ready();
+            using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+            Assert.True(frame.IsComplete);
+            using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            surface.Canvas.Clear(SKColors.White);
+            frame.Render(surface);
+            Assert.Equal(++admitted, context.PathCountsForTesting.Admitted);
+            Assert.Equal(0, context.PathCountsForTesting.Fallback);
+            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            using var image = surface.OwnedSurface!.Snapshot();
+            using var pixels = SKBitmap.FromImage(image);
+            // These samples are well inside the independent known marker/background,
+            // not sampled from the direct renderer or a fractional outline.
+            Assert.Equal(new SKColor(127, 64, 192, 255), pixels.GetPixel(136, 40));
+            Assert.Equal(SKColors.White, pixels.GetPixel(136, 0));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task NormalRenderRejectsHoleClipOrColorSpaceBeforeRetiringExistingImages(bool colorSpace)
     {
         await using var fixture = await Fixture.Create(retained: true, budget: 4L * 1024 * 1024);
@@ -169,8 +219,6 @@ public sealed partial class SessionOverlapPanTests
     [InlineData("clip")]
     [InlineData("zoom")]
     [InlineData("dpi")]
-    [InlineData("origin")]
-    [InlineData("odd-width")]
     [InlineData("multiple")]
     [InlineData("symbol")]
     [InlineData("incomplete")]
@@ -180,15 +228,12 @@ public sealed partial class SessionOverlapPanTests
             retained: condition != "default", budget: condition == "budget" ? 0 : 4L * 1024 * 1024,
             symbol: condition == "symbol");
         var session = fixture.Session;
-        if (condition is "zoom" or "dpi" or "origin" or "odd-width")
+        if (condition is "zoom" or "dpi")
         {
             var old = At(128);
-            var span = 2 * WebMercator.WorldExtentMeters / 16384;
-            var center = condition == "origin"
-                ? new WorldXY(old.Camera.CenterWorld.X + span / 1024, old.Camera.CenterWorld.Y) : old.Camera.CenterWorld;
-            session.SetViewport(new ViewportSnapshot(new CameraState(center,
+            session.SetViewport(new ViewportSnapshot(new CameraState(old.Camera.CenterWorld,
                 condition == "zoom" ? 14.25 : 14, 0, Insets.Zero),
-                new ViewportMetrics(condition == "odd-width" ? new SizeD(769, 256) : old.Metrics.LogicalSize,
+                new ViewportMetrics(old.Metrics.LogicalSize,
                     condition == "dpi" ? 1.25 : 1)));
             await fixture.Ready();
         }
@@ -229,17 +274,11 @@ public sealed partial class SessionOverlapPanTests
                 {
                     "budget" => "Budget", "borrowed" => "BorrowedSurface", "matrix" => "Matrix",
                     "clip" => "ClipBounds", "zoom" => "Zoom", "dpi" => "Dpi",
-                    "incomplete" => "Incomplete", _ => "TileOrigin"
+                    "incomplete" => "Incomplete", _ => throw new InvalidOperationException(condition)
                 };
                 var diagnostic = session.TileLayerContextForTesting!.AdmissionDiagnosticForTesting;
                 Assert.Contains($"lastRejection={reason};", diagnostic);
                 Assert.Contains("admitted=0 fallback=1", diagnostic);
-                if (condition is "origin" or "odd-width")
-                {
-                    Assert.Contains("double=(", diagnostic);
-                    Assert.Contains("float=(", diagnostic);
-                    Assert.Contains(".5", diagnostic);
-                }
             }
         }
         finally { MultiSourceMapFrame.GeometryRasterPathObserverForTesting = previous; }

@@ -14,6 +14,79 @@ namespace Mosaica.Rendering.Tests;
 public sealed class PointLabelCandidateTests
 {
     [Fact]
+    public async Task ZoomExclusionPreservesCandidatesAndDemandsWithOrWithoutHostedDiagnostics()
+    {
+        LabelSemanticProjection[]? expected = null;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(ZoomExclusionStyle(2)), new StyleBaseLocation("base"));
+        foreach (var mode in new[] { "disabled", "enabled", "unhosted" })
+        {
+            var sink = new Sink();
+            var collector = new LabelPathDiagnosticCollector();
+            LabelPathDiagnosticRegistrationToken? token = null;
+            try
+            {
+                if (mode == "enabled")
+                {
+                    Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var attached));
+                    token = attached;
+                }
+                var demands = new List<int>();
+                await using var runtime = CreateRuntimeFromContext(context,
+                    ensure: (_, point) => { demands.Add(point); return GlyphEnsureResult.Accepted; }, sink: sink);
+                Assert.Equal(mode == "enabled", runtime.LabelPathCollector is not null);
+                using var prepared = Prepare(runtime, "A");
+                Assert.Equal(3, prepared.Labels.Count);
+                var viewport = Viewport(4, new WorldXY(0, 0));
+                var frame = HostingFrameId.Create(1, 1, 1, viewport);
+                using var presentation = mode == "enabled" ? collector.BeginPresentation(frame) : null;
+                var placements = new[] { new TilePlacement(prepared.Tile, 0), new TilePlacement(prepared.Tile, 1) };
+                var items = placements.Select((placement, index) => new VisiblePreparedSymbolTile(prepared, placement,
+                    index == 0 ? MapPresentationOrigin.Target : MapPresentationOrigin.StableFallback)).ToArray();
+                var planner = new PointLabelCandidatePlanner(runtime);
+                var result = mode == "unhosted" ? planner.PrepareFrame(items, viewport) : planner.PrepareFrame(items, viewport, frame);
+                Assert.Equal(2, result.Candidates.Count);
+                Assert.All(result.Candidates, candidate => Assert.Equal("A", candidate.Layout.Text));
+                Assert.NotEmpty(demands);
+                Assert.All(demands, point => Assert.Equal(65, point));
+                var projected = result.AllCandidates.Select(ProjectCandidate).ToArray();
+                if (expected is null) expected = projected;
+                else Assert.Equal(expected, projected);
+                if (presentation is not null)
+                {
+                    presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
+                    var exclusions = collector.GetSnapshot().SelectMany(snapshot => snapshot.Events)
+                        .Where(value => value.Reason == LabelDiagnosticReason.ExpectedZoomExclusion).ToArray();
+                    Assert.Equal(4, exclusions.Length);
+                    foreach (var item in items)
+                    foreach (var label in prepared.Labels.Where(label => !label.Layer.IsVisibleAt(4)))
+                    {
+                        var recorded = Assert.Single(exclusions, value => value.Label?.Prepared == label.Identity
+                            && value.Label?.Placement == item.Placement);
+                        Assert.Equal(LabelDiagnosticOutcome.Terminal, recorded.Outcome);
+                        Assert.Equal(item.Origin, recorded.Label?.PresentationOrigin);
+                        Assert.Equal(LabelRole.Text, recorded.Label?.Role);
+                        Assert.Equal($"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal}", recorded.Detail);
+                    }
+                }
+            }
+            finally
+            {
+                if (token is { } attached) Assert.True(LabelPathDiagnosticRegistry.Detach(attached));
+                collector.Retire();
+            }
+        }
+    }
+
+    private static string ZoomExclusionStyle(int excludedCount)
+    {
+        var layers = Enumerable.Range(0, excludedCount).Select(index => ($"excluded-{index}", "Ā"))
+            .Append(("visible", "A")).ToArray();
+        var style = System.Text.Json.Nodes.JsonNode.Parse(LayeredStyle(layers))!;
+        for (var index = 0; index < excludedCount; index++) style["layers"]![index]!["minzoom"] = 20;
+        return style.ToJsonString();
+    }
+
+    [Fact]
     public async Task GlyphBundleGroupId_IsDeferredUntilOrdinalTieAndCachedWithoutChangingOrder()
     {
         await using var runtime = CreateRuntimeFromStyle(LayeredStyle(("one", "A"), ("two", "A")));

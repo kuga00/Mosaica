@@ -889,7 +889,7 @@ internal sealed class PointLabelCandidatePlanner
                 if (item.PointOnly && !label.Geometry.IsPoint) continue;
                 if (!label.Layer.IsVisibleAt(viewport.Camera.Zoom))
                 {
-                    if (hostingFrame is { } excludedFrame)
+                    if (hostingFrame is { } excludedFrame && _runtime.LabelPathCollector is not null)
                     {
                         RecordFrame(
                             presentationLease,

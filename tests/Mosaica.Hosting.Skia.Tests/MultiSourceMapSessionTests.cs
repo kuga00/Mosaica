@@ -18,6 +18,55 @@ public sealed class MultiSourceMapSessionTests
     private const int RequiredReadinessRepetitions = 10;
 
     [Fact]
+    public async Task RetainedGeometryRendersWhileGlyphsArePendingWithoutCompletingFrame()
+    {
+        var viewport = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        var context = GlobalMixedLabelContext();
+        var resolver = new BlockingResolver();
+        await using var session = new MultiSourceMapSession(viewport, enableRetainedTilePresentation: true);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        using var partial = await AcquireAsync(session, static f => !f.IsComplete && f.Items.Count > 0);
+        await resolver.GlyphStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(partial.LabelPlanForTesting.Placements);
+        var tileContext = session.TileLayerContextForTesting!;
+        using var beforeGeometry = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        using var beforeLabels = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        Render(partial, beforeGeometry, beforeLabels);
+        Assert.Equal((1L, 0L), tileContext.PathCountsForTesting);
+        var generated = tileContext.DiagnosticsForTesting.GeneratedImages;
+        Assert.True(generated > 0);
+        using (var image = beforeLabels.OwnedSurface!.Snapshot())
+        using (var pixels = SKBitmap.FromImage(image)) Assert.All(pixels.Pixels, pixel => Assert.Equal(0, pixel.Alpha));
+        resolver.ReleaseGlyph.TrySetResult(StyleAssetResult.FromFound(GlyphPbf(65, 66)));
+        using var final = await AcquireAsync(session, static f => f.IsComplete && f.LabelPlanForTesting.Placements.Count > 0);
+        using var finalGeometry = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        using var finalLabels = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        Render(final, finalGeometry, finalLabels);
+        Assert.Equal((2L, 0L), tileContext.PathCountsForTesting);
+        Assert.Equal(generated, tileContext.DiagnosticsForTesting.GeneratedImages);
+        Assert.False(partial.IsComplete);
+        using var bi = beforeGeometry.OwnedSurface!.Snapshot();
+        using var bp = SKBitmap.FromImage(bi);
+        using var fi = finalGeometry.OwnedSurface!.Snapshot();
+        using var fp = SKBitmap.FromImage(fi);
+        Assert.Equal(new SKColor(51, 102, 153), bp.GetPixel(32, 32));
+        Assert.Equal(bp.Pixels, fp.Pixels);
+        using var li = finalLabels.OwnedSurface!.Snapshot();
+        using var lp = SKBitmap.FromImage(li);
+        Assert.Contains(lp.Pixels, pixel => pixel.Alpha > 0);
+
+        static void Render(MultiSourceMapFrame frame, SkiaRenderSurface geometry, SkiaRenderSurface labels)
+        {
+            geometry.Canvas.Clear(SKColors.Transparent);
+            labels.Canvas.Clear(SKColors.Transparent);
+            frame.RenderSeparated(geometry, labels);
+        }
+    }
+
+    [Fact]
     public async Task SeparatedRetainedGeometryKeepsRealLabelsIdenticalToLegacyAndRecoversFromLabelFault()
     {
         var context = GlobalMixedLabelContext();

@@ -83,7 +83,6 @@ internal sealed class TileLayerPresentationContext : IDisposable
             _lastRejection = FormattableString.Invariant($"{reason}; logical={viewport.Metrics.LogicalSize.Width:R}x{viewport.Metrics.LogicalSize.Height:R} physical={size.Width:R}x{size.Height:R} dpi={viewport.Metrics.DeviceScale:R} zoom={camera.Zoom:R} center=({camera.CenterWorld.X:R},{camera.CenterWorld.Y:R}); {detail ?? "later inputs not evaluated"}");
             return false;
         }
-        if (!frame.IsComplete) return Reject("Incomplete");
         if (frame.Items.Count == 0) return Reject("Empty");
         if (frame.Items.Count > _maxRetainedPixelBytes / SkiaTileLayerImages.ImagePixelBytes) return Reject("Budget");
         if (!double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30

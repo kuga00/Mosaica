@@ -9,6 +9,110 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed partial class SessionOverlapPanTests
 {
+    [Fact]
+    public async Task PartialRetainedFrameReusesArrivedTileAndAddsOnlyLaterArrival()
+    {
+        await using var fixture = await Fixture.Create(retained: true);
+        var session = fixture.Session;
+        var context = session.TileLayerContextForTesting!;
+        using (var initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame()))
+        {
+            CheckNormalPixels(initial, fixture.Context, 128, [A, B]);
+        }
+        Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        session.SetViewport(At(640));
+        await fixture.CRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var branch = Assert.Single(session.BranchesForTesting);
+        var request = branch.CurrentSubmission;
+        var cWait = request.Handle!.WaitForOutcomeAsync(C, CancellationToken.None).AsTask();
+        using (var partial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame()))
+        {
+            Assert.False(partial.IsComplete);
+            Assert.Equal(new[] { B }, partial.Items.Select(item => item.Placement.Tile).Distinct());
+            Check(partial, 640, false);
+            Assert.Equal((4, 2L * 1024 * 1024), context.DiagnosticsForTesting);
+            using var g = SkiaRenderSurface.CreateOwned(partial.Viewport.Metrics);
+            using var l = SkiaRenderSurface.CreateOwned(partial.Viewport.Metrics);
+            Assert.Throws<ObsoleteFrameRenderException>(() => partial.RenderSeparated(g, l, static () => true));
+            Assert.Equal((4, 2L * 1024 * 1024), context.DiagnosticsForTesting);
+        }
+        var next = At(640);
+        var metersPerPixel = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0);
+        session.SetViewport(new ViewportSnapshot(new CameraState(new WorldXY(
+            next.Camera.CenterWorld.X + .25 * metersPerPixel, next.Camera.CenterWorld.Y), 14, 0, Insets.Zero), next.Metrics));
+        Assert.Same(request, branch.CurrentSubmission);
+        using (var partial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame()))
+        {
+            Assert.False(partial.IsComplete);
+            Check(partial, 640.25, false);
+            Assert.Equal((4, 2L * 1024 * 1024), context.DiagnosticsForTesting);
+        }
+        Assert.False(cWait.IsCompleted);
+        Assert.False(fixture.ReleaseC.Task.IsCompleted);
+        Assert.Equal(1, fixture.Fetches[C]);
+        fixture.ReleaseC.TrySetResult();
+        await cWait.WaitAsync(TimeSpan.FromSeconds(10));
+        await fixture.Ready();
+        MultiSourceMapFrame? arrived = null;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (arrived is null && DateTime.UtcNow < deadline)
+        {
+            arrived = session.TryAcquireFrame();
+            if (arrived is null) await Task.Delay(10);
+        }
+        using var final = Assert.IsType<MultiSourceMapFrame>(arrived);
+        Assert.True(final.IsComplete);
+        Check(final, 640.25, true);
+        Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+
+        void Check(MultiSourceMapFrame frame, double left, bool complete)
+        {
+            using var geometry = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            using var labels = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            geometry.Canvas.Clear(SKColors.Transparent);
+            labels.Canvas.Clear(SKColors.Transparent);
+            var admitted = context.PathCountsForTesting.Admitted;
+            frame.RenderSeparated(geometry, labels);
+            Assert.Equal(admitted + 1, context.PathCountsForTesting.Admitted);
+            Assert.Equal(0, context.PathCountsForTesting.Fallback);
+            using var image = geometry.OwnedSurface!.Snapshot();
+            using var pixels = SKBitmap.FromImage(image);
+            // Marker local x=256..288, y=160..192; top world pixel=128.
+            var markerB = (int)Math.Floor(512 + 264 - left);
+            var markerC = (int)Math.Floor(1024 + 264 - left);
+            // SrcOver red(alpha128) then blue(alpha128): premul(64,0,128,192),
+            // exposed by SKColor as unpremultiplied (85,0,170,192).
+            Assert.Equal(new SKColor(85, 0, 170, 192), pixels.GetPixel(markerB, 40));
+            if (complete)
+                Assert.Equal(new SKColor(85, 0, 170, 192), pixels.GetPixel(markerC, 40));
+            else
+            {
+                // Scan the entire interior C world region, including its future
+                // marker and the position where a shifted old tile would show up.
+                var start = (int)Math.Ceiling(1024 - left) + 2;
+                for (var y = 2; y < pixels.Height - 2; y++)
+                for (var x = start; x < pixels.Width - 2; x++) Assert.Equal(0, pixels.GetPixel(x, y).Alpha);
+            }
+            using var labelImage = labels.OwnedSurface!.Snapshot();
+            using var labelPixels = SKBitmap.FromImage(labelImage);
+            Assert.All(labelPixels.Pixels, pixel => Assert.Equal(0, pixel.Alpha));
+        }
+    }
+
+    [Fact]
+    public async Task AllInitialTilesBlockedProducesNoFrameAndNoTileImages()
+    {
+        await using var fixture = await Fixture.Create(retained: true, waitReady: false);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (fixture.Fetches.IsEmpty && DateTime.UtcNow < deadline) await Task.Delay(10);
+        Assert.NotEmpty(fixture.Fetches);
+        Assert.False(fixture.ReleaseInitial.Task.IsCompleted);
+        Assert.Null(fixture.Session.TryAcquireFrame());
+        var context = fixture.Session.TileLayerContextForTesting!;
+        Assert.Equal((0L, 0L), context.PathCountsForTesting);
+        Assert.Equal((0, 0L), context.DiagnosticsForTesting);
+    }
+
     [Theory]
     [InlineData("budget")]
     [InlineData("zoom")]
@@ -385,7 +489,6 @@ public sealed partial class SessionOverlapPanTests
     [InlineData("zoom")]
     [InlineData("dpi")]
     [InlineData("multiple")]
-    [InlineData("incomplete")]
     public async Task NormalRenderUnsupportedConditionsDoNotTouchTileImages(string condition)
     {
         await using var fixture = await Fixture.Create(multiple: condition == "multiple",
@@ -399,11 +502,6 @@ public sealed partial class SessionOverlapPanTests
                 new ViewportMetrics(old.Metrics.LogicalSize,
                     condition == "dpi" ? 1.25 : 1)));
             await fixture.Ready();
-        }
-        if (condition == "incomplete")
-        {
-            session.SetViewport(At(640));
-            await fixture.CRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
         }
         using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
         var previous = MultiSourceMapFrame.GeometryRasterPathObserverForTesting;
@@ -437,7 +535,7 @@ public sealed partial class SessionOverlapPanTests
                 {
                     "budget" => "Budget", "borrowed" => "BorrowedSurface", "matrix" => "Matrix",
                     "clip" => "ClipBounds", "zoom" => "Zoom", "dpi" => "Dpi",
-                    "incomplete" => "Incomplete", _ => throw new InvalidOperationException(condition)
+                    _ => throw new InvalidOperationException(condition)
                 };
                 var diagnostic = session.TileLayerContextForTesting!.AdmissionDiagnosticForTesting;
                 Assert.Contains($"lastRejection={reason};", diagnostic);

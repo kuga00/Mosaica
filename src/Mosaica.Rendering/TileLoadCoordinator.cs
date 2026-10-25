@@ -32,6 +32,11 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
     private readonly Dictionary<PreparedTileKey, ReadyEntry> _ready = new();
     private readonly Dictionary<CoordKey, PreparedTileKey> _readyCurrent = new();
     private readonly Dictionary<CoordKey, SnapshotTarget> _snapshotTarget = new();
+    private readonly List<PreparedTileKey> _offscreenReady = []; // Oldest preparation-use first.
+    private readonly int _maxOffscreenReadyTiles;
+    private readonly TimeSpan _offscreenReadyLifetime;
+    private readonly TimeProvider _readyTimeProvider;
+    private readonly long _readyTimestampFrequency;
 
     private CoordinatorState _state = CoordinatorState.Running;
     private TileSnapshotHandle<TPrepared>? _currentHandle;
@@ -65,6 +70,14 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         _preparer = preparer ?? throw new ArgumentNullException(nameof(preparer));
         _source = source ?? throw new ArgumentNullException(nameof(source));
         options ??= new TileLoadCoordinatorOptions();
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxOffscreenReadyTiles);
+        if (options.OffscreenReadyLifetime <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options.OffscreenReadyLifetime));
+        _maxOffscreenReadyTiles = options.MaxOffscreenReadyTiles;
+        _offscreenReadyLifetime = options.OffscreenReadyLifetime;
+        _readyTimeProvider = options.ReadyTimeProvider ?? throw new ArgumentNullException(nameof(options.ReadyTimeProvider));
+        _readyTimestampFrequency = _readyTimeProvider.TimestampFrequency;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_readyTimestampFrequency);
 
         _sourceId = source.Descriptor?.Id
             ?? throw new ArgumentException("The source descriptor must not be null.", nameof(source));
@@ -120,6 +133,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         // before the linearization lock.
         var backendKind = _preparer.BackendKind;
         var styleRevision = style.Revision;
+        var readyTimestamp = _maxOffscreenReadyTiles == 0 ? 0 : _readyTimeProvider.GetTimestamp();
         var actions = new TerminalActions();
         TileSnapshotHandle<TPrepared> handle;
 
@@ -161,6 +175,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 MarkHandleTerminalLocked(previous, TileLoadOutcome.Superseded, actions);
             }
 
+            RetireReadyThatNoLongerMatchesLocked(actions, priorities, styleRevision, backendKind, readyTimestamp);
             _snapshotTarget.Clear();
             foreach (var (key, priority) in priorities)
             {
@@ -175,7 +190,6 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
             }
 
             RemoveQueuedWorkThatIsNoLongerDesiredLocked();
-            RetireReadyThatNoLongerMatchesLocked(actions);
 
             var state = new HandleState<TPrepared>();
             foreach (var key in priorities.Keys)
@@ -776,6 +790,15 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 return;
             }
 
+            long publishedTimestamp;
+            try { publishedTimestamp = _maxOffscreenReadyTiles == 0 ? 0 : _readyTimeProvider.GetTimestamp(); }
+            catch
+            {
+                // Prepare succeeded but ownership has not yet transferred to _ready.
+                // The existing finally disposes actions outside the gate before worker fault handling.
+                actions.Raws.Add(prepared);
+                throw;
+            }
             lock (_gate)
             {
                 if (!_snapshotTarget.ContainsKey(key)
@@ -788,7 +811,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 }
                 else
                 {
-                    _ready[capturedKey] = new ReadyEntry(prepared);
+                    _ready[capturedKey] = new ReadyEntry(prepared, publishedTimestamp);
                     _readyCurrent[key] = capturedKey;
                     if (_currentHandle is { } currentHandle)
                     {
@@ -978,30 +1001,50 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         }
     }
 
-    private void RetireReadyThatNoLongerMatchesLocked(TerminalActions actions)
+    private void RetireReadyThatNoLongerMatchesLocked(TerminalActions actions,
+        Dictionary<CoordKey, int> nextTargets, long styleRevision, RenderBackendKind backendKind, long timestamp)
     {
-        foreach (var (preparedKey, entry) in _ready.ToArray())
+        var newOffscreen = new List<PreparedTileKey>();
+        foreach (var (preparedKey, entry) in _ready.OrderBy(pair => pair.Key.Tile.Z)
+                     .ThenBy(pair => pair.Key.Tile.X).ThenBy(pair => pair.Key.Tile.Y).ToArray())
         {
             if (entry.Retired)
             {
                 continue;
             }
 
-            if (!_snapshotTarget.TryGetValue(ToCoordKey(preparedKey), out var target)
-                || !MatchesTarget(preparedKey, target))
+            var coord = ToCoordKey(preparedKey);
+            var wasCurrent = _snapshotTarget.ContainsKey(coord);
+            var isCurrent = nextTargets.ContainsKey(coord);
+            // Expiration applies to offscreen residency, before Ready inheritance on return.
+            // Timestamp arithmetic uses the provider's monotonic frequency, without invoking user code in the gate.
+            var expired = !wasCurrent && _maxOffscreenReadyTiles > 0
+                && TimeSpan.FromSeconds((timestamp - entry.PublishedTimestamp) / (double)_readyTimestampFrequency)
+                    >= _offscreenReadyLifetime;
+            if (preparedKey.StyleRevision != styleRevision || preparedKey.BackendKind != backendKind
+                || expired || !isCurrent && _maxOffscreenReadyTiles == 0)
             {
-                entry.Retired = true;
-                if (_readyCurrent.TryGetValue(ToCoordKey(preparedKey), out var current)
-                    && current == preparedKey)
-                {
-                    _readyCurrent.Remove(ToCoordKey(preparedKey));
-                }
-
-                if (TryTakeIfDisposableLocked(preparedKey, entry, out var raw))
-                {
-                    actions.Raws.Add(raw);
-                }
+                Retire(preparedKey, entry);
             }
+            else if (!isCurrent) newOffscreen.Add(preparedKey);
+        }
+        var retained = newOffscreen.ToHashSet();
+        _offscreenReady.RemoveAll(key => !retained.Contains(key));
+        foreach (var key in newOffscreen)
+            if (!_offscreenReady.Contains(key)) _offscreenReady.Add(key);
+        while (_offscreenReady.Count > _maxOffscreenReadyTiles)
+        {
+            var key = _offscreenReady[0];
+            _offscreenReady.RemoveAt(0);
+            Retire(key, _ready[key]);
+        }
+
+        void Retire(PreparedTileKey key, ReadyEntry entry)
+        {
+            entry.Retired = true;
+            if (_readyCurrent.TryGetValue(ToCoordKey(key), out var current) && current == key)
+                _readyCurrent.Remove(ToCoordKey(key));
+            if (TryTakeIfDisposableLocked(key, entry, out var raw)) actions.Raws.Add(raw);
         }
     }
 
@@ -1212,6 +1255,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         }
 
         _readyCurrent.Clear();
+        _offscreenReady.Clear();
         if (_currentHandle is { } handle)
         {
             MarkHandleTerminalLocked(handle, TileLoadOutcome.Faulted(cause), actions);
@@ -1292,6 +1336,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 }
 
                 _readyCurrent.Clear();
+                _offscreenReady.Clear();
                 _state = CoordinatorState.Disposed;
             }
 
@@ -1504,9 +1549,14 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
 
     private sealed class ReadyEntry
     {
-        internal ReadyEntry(TPrepared raw) => Raw = raw;
+        internal ReadyEntry(TPrepared raw, long publishedTimestamp)
+        {
+            Raw = raw;
+            PublishedTimestamp = publishedTimestamp;
+        }
 
         internal TPrepared Raw { get; }
+        internal long PublishedTimestamp { get; }
         internal int LeaseCount;
         internal int PinCount;
         internal bool Retired;

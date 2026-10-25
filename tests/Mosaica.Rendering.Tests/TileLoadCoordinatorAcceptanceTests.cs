@@ -7,6 +7,214 @@ namespace Mosaica.Rendering.Tests;
 
 public sealed class TileLoadCoordinatorAcceptanceTests
 {
+    [Fact]
+    public async Task OffscreenReadyPublicationClockFaultReclaimsUnpublishedRawAndResidents()
+    {
+        var fault = new InvalidOperationException("publication clock");
+        var clock = new PublicationFaultClock(fault);
+        var source = new CoordinatorFakeSource();
+        var preparer = new CoordinatorFakePreparer();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(source, preparer,
+            ResidencyOptions(clock));
+        var style = CoordinatorTestSupport.Style();
+        var a = new TileId(2, 0, 0); var b = new TileId(2, 1, 0); var c = new TileId(2, 2, 0);
+        var first = coordinator.SubmitSnapshot([new TileSnapshotItem(a), new(b)], style);
+        await CoordinatorTestSupport.AwaitReadyAsync(first, a); await CoordinatorTestSupport.AwaitReadyAsync(first, b);
+        var lease = first.TryAcquire(a).Lease!;
+        var pin = lease.AcquireDrawPin(); var protectedRaw = pin.Raw;
+        try
+        {
+            coordinator.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
+            // Submit's clock succeeds. Only the post-Prepare publication clock throws.
+            preparer.PrepareHandler = (sourceId, tile, _, compiled, revision) =>
+            {
+                clock.Fail = true;
+                return new CoordinatorFakePreparedTile(new PreparedTileKey(sourceId, tile, revision,
+                    compiled.Revision, RenderBackendKind.Skia));
+            };
+            var next = coordinator.SubmitSnapshot([new TileSnapshotItem(c)], style);
+            var outcome = await next.WaitForOutcomeAsync(c).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(TileLoadOutcomeKind.Faulted, outcome.Kind);
+            Assert.Same(fault, outcome.Exception);
+            Assert.Same(fault, next.TryAcquire(c).Outcome.Exception);
+            var unpublished = Assert.Single(preparer.Prepared, raw => raw.Key.Tile == c);
+            Assert.Equal(1, unpublished.DisposeCount);
+            Assert.Equal(1, Assert.Single(preparer.Prepared, raw => raw.Key.Tile == b).DisposeCount);
+            Assert.Equal(0, protectedRaw.DisposeCount);
+            lease.Dispose();
+            Assert.Equal(0, protectedRaw.DisposeCount);
+        }
+        finally { lease.Dispose(); pin.Dispose(); }
+        Assert.Equal(1, protectedRaw.DisposeCount);
+        await coordinator.DisposeAsync();
+        Assert.All(preparer.Prepared, raw => Assert.Equal(1, raw.DisposeCount));
+    }
+
+    private sealed class PublicationFaultClock(Exception fault) : TimeProvider
+    {
+        internal volatile bool Fail;
+        public override long GetTimestamp() => Fail ? throw fault : 0;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OffscreenReadyReturnsSameRawWithinAbsoluteLifetime(bool holdLease)
+    {
+        var clock = new ResidencyClock();
+        var source = new CoordinatorFakeSource();
+        var preparer = new CoordinatorFakePreparer();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(source, preparer,
+            ResidencyOptions(clock));
+        var style = CoordinatorTestSupport.Style();
+        var a = new TileId(2, 0, 0); var b = new TileId(2, 1, 0); var c = new TileId(2, 2, 0);
+        var first = coordinator.SubmitSnapshot([new TileSnapshotItem(a), new(b)], style);
+        await CoordinatorTestSupport.AwaitReadyAsync(first, a); await CoordinatorTestSupport.AwaitReadyAsync(first, b);
+        var oldLease = first.TryAcquire(a).Lease!;
+        CoordinatorFakePreparedTile original;
+        using (var pin = oldLease.AcquireDrawPin()) original = pin.Raw;
+        if (!holdLease) oldLease.Dispose();
+        try
+        {
+            var middle = coordinator.SubmitSnapshot([new TileSnapshotItem(b), new(c)], style);
+            await CoordinatorTestSupport.AwaitReadyAsync(middle, c);
+            clock.Advance(TimeSpan.FromSeconds(4));
+            var returned = coordinator.SubmitSnapshot([new TileSnapshotItem(a), new(b)], style);
+            await CoordinatorTestSupport.AwaitReadyAsync(returned, a);
+            using var lease = returned.TryAcquire(a).Lease!;
+            using var pin = lease.AcquireDrawPin();
+            Assert.Same(original, pin.Raw);
+            Assert.Equal(original.Key, lease.Key);
+            Assert.Equal(3, source.FetchCount); Assert.Equal(3, preparer.PrepareCount);
+            Assert.Equal(TileLoadOutcomeKind.Superseded, first.TryAcquire(a).Status);
+            Assert.Equal(TileLoadOutcomeKind.NotRequested, returned.TryAcquire(c).Status);
+            Assert.Equal(0, original.DisposeCount);
+        }
+        finally { oldLease.Dispose(); }
+        await coordinator.DisposeAsync();
+        Assert.All(preparer.Prepared, raw => Assert.Equal(1, raw.DisposeCount));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OffscreenReadyExpiresAtBoundaryWithoutExtendingOnHit(bool holdPin)
+    {
+        var clock = new ResidencyClock();
+        var source = new CoordinatorFakeSource();
+        var preparer = new CoordinatorFakePreparer();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(source, preparer,
+            ResidencyOptions(clock));
+        var style = CoordinatorTestSupport.Style(); var a = new TileId(2, 0, 0);
+        TileSnapshotHandle<CoordinatorFakePreparedTile> Submit(bool include) => coordinator.SubmitSnapshot(
+            include ? [new TileSnapshotItem(a)] : Array.Empty<TileSnapshotItem>(), style);
+        var first = Submit(true);
+        await CoordinatorTestSupport.AwaitReadyAsync(first, a);
+        var oldLease = first.TryAcquire(a).Lease!;
+        var oldPin = oldLease.AcquireDrawPin();
+        var raw = oldPin.Raw;
+        if (!holdPin) { oldPin.Dispose(); oldLease.Dispose(); }
+        try
+        {
+            Submit(false);
+            clock.Advance(TimeSpan.FromSeconds(5) - TimeSpan.FromTicks(1));
+            var hit = Submit(true);
+            await CoordinatorTestSupport.AwaitReadyAsync(hit, a);
+            using (var lease = hit.TryAcquire(a).Lease!)
+            using (var pin = lease.AcquireDrawPin()) Assert.Same(raw, pin.Raw);
+            Assert.Equal(1, source.FetchCount);
+            Submit(false);
+            clock.Advance(TimeSpan.FromTicks(1));
+            var miss = Submit(true);
+            await CoordinatorTestSupport.AwaitReadyAsync(miss, a);
+            using var newLease = miss.TryAcquire(a).Lease!;
+            using var newPin = newLease.AcquireDrawPin();
+            Assert.NotSame(raw, newPin.Raw);
+            Assert.NotEqual(raw.Key.ContentRevision, newPin.Raw.Key.ContentRevision);
+            Assert.Equal(2, source.FetchCount); Assert.Equal(2, preparer.PrepareCount);
+            Assert.Equal(holdPin ? 0 : 1, raw.DisposeCount);
+            Assert.Equal(TileLoadOutcomeKind.Superseded, first.TryAcquire(a).Status);
+        }
+        finally { oldLease.Dispose(); oldPin.Dispose(); }
+        Assert.Equal(1, raw.DisposeCount);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public async Task OffscreenReadyCapacityAndStyleChangeRetireDeterministically(int capacity, bool styleChange)
+    {
+        var clock = new ResidencyClock();
+        var source = new CoordinatorFakeSource(); var preparer = new CoordinatorFakePreparer();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(source, preparer,
+            ResidencyOptions(clock, capacity));
+        var style = CoordinatorTestSupport.Style();
+        var a = new TileId(2, 0, 0); var b = new TileId(2, 1, 0);
+        var first = coordinator.SubmitSnapshot([new TileSnapshotItem(a), new(b)], style);
+        await CoordinatorTestSupport.AwaitReadyAsync(first, a); await CoordinatorTestSupport.AwaitReadyAsync(first, b);
+        CoordinatorFakePreparedTile Raw(TileId tile)
+        {
+            using var lease = first.TryAcquire(tile).Lease!; using var pin = lease.AcquireDrawPin(); return pin.Raw;
+        }
+        var oldA = Raw(a); var oldB = Raw(b);
+        coordinator.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
+        Assert.Equal(capacity < 2 ? 1 : 0, oldA.DisposeCount);
+        Assert.Equal(capacity == 0 ? 1 : 0, oldB.DisposeCount);
+        if (styleChange)
+        {
+            // Style replacement must retire offscreen entries even when no tiles are current.
+            coordinator.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), CoordinatorTestSupport.Style());
+            Assert.Equal(1, oldA.DisposeCount); Assert.Equal(1, oldB.DisposeCount);
+        }
+        await coordinator.DisposeAsync();
+        Assert.Equal(1, oldA.DisposeCount); Assert.Equal(1, oldB.DisposeCount);
+    }
+
+    private static TileLoadCoordinatorOptions ResidencyOptions(TimeProvider clock, int capacity = 2) => new(1, 1, 2)
+    {
+        Decoder = static _ => new DecodedVectorTile([]),
+        MaxOffscreenReadyTiles = capacity, OffscreenReadyLifetime = TimeSpan.FromSeconds(5), ReadyTimeProvider = clock
+    };
+
+    [Fact]
+    public async Task OffscreenReadyFaultRetiresResidentsButProtectsLivePin()
+    {
+        var source = new CoordinatorFakeSource(); var preparer = new CoordinatorFakePreparer();
+        await using var coordinator = new TileLoadCoordinator<CoordinatorFakePreparedTile>(source, preparer,
+            ResidencyOptions(new ResidencyClock()));
+        var style = CoordinatorTestSupport.Style(); var a = new TileId(2, 0, 0); var b = new TileId(2, 1, 0);
+        var first = coordinator.SubmitSnapshot([new TileSnapshotItem(a)], style);
+        await CoordinatorTestSupport.AwaitReadyAsync(first, a);
+        var lease = first.TryAcquire(a).Lease!;
+        var pin = lease.AcquireDrawPin(); var raw = pin.Raw;
+        try
+        {
+            coordinator.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
+            // A preparer exception is a per-tile PrepareFailure, not a coordinator fault.
+            // Returning an invalid key exercises the actual existing FaultLocked path.
+            preparer.PrepareHandler = (sourceId, tile, _, compiled, revision) =>
+                new CoordinatorFakePreparedTile(new PreparedTileKey(sourceId, tile, revision,
+                    compiled.Revision + 1, RenderBackendKind.Skia));
+            var next = coordinator.SubmitSnapshot([new TileSnapshotItem(b)], style);
+            Assert.Equal(TileLoadOutcomeKind.Faulted,
+                (await next.WaitForOutcomeAsync(b).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Kind);
+            Assert.Equal(0, raw.DisposeCount);
+            lease.Dispose();
+            Assert.Equal(0, raw.DisposeCount);
+        }
+        finally { lease.Dispose(); pin.Dispose(); }
+        Assert.Equal(1, raw.DisposeCount);
+    }
+
+    private sealed class ResidencyClock : TimeProvider
+    {
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
+        internal void Advance(TimeSpan duration) => Interlocked.Add(ref _timestamp, duration.Ticks);
+    }
+
     [Theory]
     [InlineData(false, TileLoadOutcomeKind.TransientFailure)]
     [InlineData(true, TileLoadOutcomeKind.PermanentFailure)]

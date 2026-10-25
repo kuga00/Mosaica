@@ -27,6 +27,117 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class D1PresentationAdapterTests
 {
     [Theory]
+    [InlineData("symbol")]
+    [InlineData("overlay")]
+    [InlineData("throw")]
+    [InlineData("release")]
+    [InlineData("dispose")]
+    public async Task RetainedTilePreviewRejectsExcludedContentAndReclaimsInterruptedCapture(string boundary)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl { RetainedTileExperiment = true };
+            var window = new Window { Width = 768, Height = 320, Content = control };
+            var setup = CreatePixelContent("tile-terminal", "#ff0000", "credit", includeEmptySymbol: boundary == "symbol");
+            using var release = new ManualResetEventSlim();
+            var entered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var injected = new InvalidOperationException("capture hook failure");
+            Task? worker = null;
+            MapModel? model = null;
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                var origin = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
+                    new TileGeometryContext(new TilePlacement(new TileId(3, 4, 4), 0), 512));
+                model = new MapModel(adapter, new MapCamera(WebMercator.Unproject(origin), 3), new MapViewport(768, 320, 1));
+                model.SetContent(setup.Content);
+                if (boundary == "overlay") model.AddOverlay(new MapMarker("overlay", WebMercator.Unproject(origin),
+                    new MapOverlayColor(0, 0, 255, 255), 5));
+                await model.StartAsync();
+                async Task Ready() => await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true
+                        && control.AdapterAcceptedSnapshotForTesting?.Camera == model.Snapshot.Camera;
+                });
+                await Ready();
+                window.MouseDown(new Point(384, 160), MouseButton.Left);
+                window.MouseMove(new Point(-640, 160));
+                window.MouseUp(new Point(-640, 160), MouseButton.Left);
+                await Ready();
+                control.BeforePanBufferCaptureForTesting = lifetime =>
+                {
+                    if (Math.Abs(lifetime.Frame.Viewport.Camera.CenterWorld.X - origin.X) > .001) return;
+                    entered.TrySetResult(lifetime);
+                    if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                    if (boundary == "throw") throw injected;
+                };
+                var drawsBeforeReturn = control.RetainedTilePreviewDrawsForTesting;
+                window.MouseDown(new Point(384, 160), MouseButton.Left);
+                window.MouseMove(new Point(1408, 160));
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return entered.Task.IsCompleted;
+                });
+                worker = control.PanBufferGenerationTaskForTesting;
+                Assert.NotNull(worker);
+                var held = await entered.Task;
+                Assert.False(held.IsFrameDisposedForTesting);
+                if (boundary is "symbol" or "overlay")
+                {
+                    Assert.Equal(0, control.RetainedTilePreviewDrawsForTesting);
+                    Assert.Equal((0L, 0), control.RetainedTileSceneProtectionForTesting);
+                }
+                else
+                {
+                    await Eventually(() =>
+                    {
+                        using var capture = window.CaptureRenderedFrame();
+                        return control.RetainedTilePreviewDrawsForTesting > drawsBeforeReturn;
+                    });
+                    Assert.False(worker.IsCompleted);
+                    Assert.False(release.IsSet);
+                    var presented = Assert.IsType<ViewportSnapshot>(control.RetainedTilePreviewViewportForTesting);
+                    Assert.Equal(held.Frame.Viewport.Camera, presented.Camera);
+                    Assert.Equal(new SizeD(768, 320), presented.Metrics.LogicalSize);
+                    Assert.Equal(1, presented.Metrics.DeviceScale);
+                    var protection = control.RetainedTileSceneProtectionForTesting;
+                    Assert.NotNull(protection);
+                    Assert.True(protection.Value.Bytes > 0);
+                    Assert.True(protection.Value.Scenes > 0);
+                    using var capture = window.CaptureRenderedFrame();
+                    using var pixels = Decode(capture);
+                    Assert.True(IsRed(pixels.GetPixel(384, 160)));
+                }
+                if (boundary == "release") window.MouseUp(new Point(1408, 160), MouseButton.Left);
+                if (boundary == "dispose") window.Close();
+                release.Set();
+                await worker.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(1, held.BaseDisposeCountForTesting);
+                Assert.True(held.IsFrameDisposedForTesting);
+                if (boundary == "throw") Assert.Same(injected, adapter.FaultForTesting);
+                if (boundary is not ("release" or "dispose")) window.MouseUp(new Point(1408, 160), MouseButton.Left);
+                await Eventually(() =>
+                {
+                    using var capture = boundary == "dispose" ? null : window.CaptureRenderedFrame();
+                    return control.RetainedTileSceneProtectionForTesting == (0L, 0);
+                });
+            }
+            finally
+            {
+                release.Set();
+                if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(5));
+                control.BeforePanBufferCaptureForTesting = null;
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Theory]
     [InlineData("off")]
     [InlineData("multi")]
     [InlineData("zoom")]
@@ -11532,7 +11643,8 @@ public sealed class D1PresentationAdapterTests
         }
     }
 
-    private static Setup CreatePixelContent(string id, string color, string credit, byte[]? tile = null)
+    private static Setup CreatePixelContent(string id, string color, string credit, byte[]? tile = null,
+        bool includeEmptySymbol = false)
     {
         var json = $$"""
             {
@@ -11551,6 +11663,9 @@ public sealed class D1PresentationAdapterTests
               ]
             }
             """;
+        if (includeEmptySymbol)
+            json = json.Replace("\"layers\": [", "\"layers\": [{\"id\":\"empty-symbol\",\"type\":\"symbol\",\"source\":\""
+                + id + "\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"\"}},", StringComparison.Ordinal);
         var context = StyleDocumentContext.Load(
             Encoding.UTF8.GetBytes(json),
             new StyleBaseLocation("base"));

@@ -17,6 +17,99 @@ public sealed class MultiSourceMapSessionTests
 {
     private const int RequiredReadinessRepetitions = 10;
 
+    [Fact]
+    public async Task SeparatedRetainedGeometryKeepsRealLabelsIdenticalToLegacyAndRecoversFromLabelFault()
+    {
+        var context = GlobalMixedLabelContext();
+        var viewport = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        var source = new MixedGeometrySource("a");
+        var binding = new MultiSourceBranchBinding(new CompositeSourceIdentity(Guid.NewGuid(), "a"), source);
+        await using var legacy = new MultiSourceMapSession(viewport);
+        await using var retained = new MultiSourceMapSession(viewport, enableRetainedTilePresentation: true);
+        var queue = new RecordingR0Queue();
+        foreach (var session in new[] { legacy, retained })
+        {
+            session.SetContent(context.Style, new StyleRuntimeBinding(context, new FoundGlyphResolver()), [binding]);
+            session.StartWithCorrelation(CreateSubmissionCorrelation(queue));
+        }
+        using var oldFrame = await AcquireAsync(legacy, static f => f.IsComplete && f.Items.Count > 0 && f.LabelPlanForTesting.Placements.Count > 0);
+        using var newFrame = await AcquireAsync(retained, static f => f.IsComplete && f.Items.Count > 0 && f.LabelPlanForTesting.Placements.Count > 0);
+        Assert.Equal(CaptureReadinessPlacements(oldFrame.LabelPlanForTesting), CaptureReadinessPlacements(newFrame.LabelPlanForTesting));
+        using var oldGeometry = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        using var oldLabels = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        using var newGeometry = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        using var newLabels = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        Render(oldFrame, oldGeometry, oldLabels);
+        Render(newFrame, newGeometry, newLabels);
+        var tileContext = retained.TileLayerContextForTesting!;
+        Assert.Equal((1L, 0L), tileContext.PathCountsForTesting);
+        var generated = tileContext.DiagnosticsForTesting.GeneratedImages;
+        Assert.True(generated > 0);
+        using var oldLabelImage = oldLabels.OwnedSurface!.Snapshot();
+        using var oldLabelPixels = SKBitmap.FromImage(oldLabelImage);
+        using var labelImage = newLabels.OwnedSurface!.Snapshot();
+        using var labelPixels = SKBitmap.FromImage(labelImage);
+        Assert.Equal(oldLabelPixels.Pixels, labelPixels.Pixels);
+        Assert.Contains(labelPixels.Pixels, pixel => pixel.Alpha > 0);
+        using var geometryImage = newGeometry.OwnedSurface!.Snapshot();
+        using var geometryPixels = SKBitmap.FromImage(geometryImage);
+        Assert.Equal(new SKColor(51, 102, 153), geometryPixels.GetPixel(32, 32));
+        // Wherever a label is visible, the underlying interior polygon remains
+        // its independently known color, rather than containing baked text.
+        var checkedLabelPixels = 0;
+        for (var y = 4; y < 252; y++)
+        for (var x = 4; x < 252; x++)
+            if (labelPixels.GetPixel(x, y).Alpha > 0)
+            {
+                Assert.Equal(new SKColor(51, 102, 153), geometryPixels.GetPixel(x, y));
+                checkedLabelPixels++;
+            }
+        Assert.True(checkedLabelPixels > 0);
+        Render(newFrame, newGeometry, newLabels);
+        Assert.Equal(generated, tileContext.DiagnosticsForTesting.GeneratedImages);
+        using (var combined = SkiaRenderSurface.CreateOwned(viewport.Metrics))
+        {
+            combined.Canvas.Clear(SKColors.Transparent);
+            var before = tileContext.PathCountsForTesting.Admitted;
+            newFrame.Render(combined);
+            Assert.Equal(before + 1, tileContext.PathCountsForTesting.Admitted);
+            Assert.Equal(0, tileContext.PathCountsForTesting.Fallback);
+            Assert.Equal(generated, tileContext.DiagnosticsForTesting.GeneratedImages);
+            using var combinedImage = combined.OwnedSurface!.Snapshot();
+            using var combinedPixels = SKBitmap.FromImage(combinedImage);
+            Assert.Contains(combinedPixels.Pixels, pixel => pixel.Alpha > 0 && pixel != new SKColor(51, 102, 153));
+        }
+
+        var failure = new InvalidOperationException("retained real label draw fault");
+        var beforeFaults = queue.Events.Count(e => e.Kind == R0InternalEventKind.DrawFault);
+        var previous = MultiSourceMapFrame.RenderStageObserverForTesting;
+        try
+        {
+            MultiSourceMapFrame.RenderStageObserverForTesting = stage => { if (stage == "DrawLabels") throw failure; };
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => Render(newFrame, newGeometry, newLabels)));
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = previous; }
+        Assert.Equal(beforeFaults + 1, queue.Events.Count(e => e.Kind == R0InternalEventKind.DrawFault));
+        var moved = new ViewportSnapshot(new CameraState(new WorldXY(100, 0), 0, 0, Insets.Zero), viewport.Metrics);
+        retained.SetViewport(moved);
+        using var next = await AcquireAsync(retained, static f => f.IsComplete && f.LabelPlanForTesting.Placements.Count > 0);
+        var admitted = tileContext.PathCountsForTesting.Admitted;
+        using var nextGeometry = SkiaRenderSurface.CreateOwned(moved.Metrics);
+        using var nextLabels = SkiaRenderSurface.CreateOwned(moved.Metrics);
+        Render(next, nextGeometry, nextLabels);
+        Assert.Equal(admitted + 1, tileContext.PathCountsForTesting.Admitted);
+        Assert.Equal(0, tileContext.PathCountsForTesting.Fallback);
+        Assert.Empty(queue.ProducerFailures);
+
+        static void Render(MultiSourceMapFrame frame, SkiaRenderSurface geometry, SkiaRenderSurface labels)
+        {
+            geometry.Canvas.Clear(SKColors.Transparent);
+            labels.Canvas.Clear(SKColors.Transparent);
+            frame.RenderSeparated(geometry, labels);
+        }
+    }
+
     [Theory]
     [InlineData(81, 79, 1.75)]
     [InlineData(80, 76, 1.75)]

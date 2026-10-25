@@ -942,8 +942,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     runtime.LabelPathCollector,
                     presentationLease,
                     attempt,
-                    bindingSnapshots.Length == 1 && !style.Layers.Any(layer => layer.Type == StyleLayerType.Symbol)
-                        ? _tileLayerContext : null);
+                    bindingSnapshots.Length == 1 ? _tileLayerContext : null);
             rollback.TransferPlanAndLeases();
 
             if (rollback.PresentationCapability is not null)

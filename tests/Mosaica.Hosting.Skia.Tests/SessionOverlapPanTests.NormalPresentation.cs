@@ -385,13 +385,11 @@ public sealed partial class SessionOverlapPanTests
     [InlineData("zoom")]
     [InlineData("dpi")]
     [InlineData("multiple")]
-    [InlineData("symbol")]
     [InlineData("incomplete")]
     public async Task NormalRenderUnsupportedConditionsDoNotTouchTileImages(string condition)
     {
         await using var fixture = await Fixture.Create(multiple: condition == "multiple",
-            retained: condition != "default", budget: condition == "budget" ? 0 : 4L * 1024 * 1024,
-            symbol: condition == "symbol");
+            retained: condition != "default", budget: condition == "budget" ? 0 : 4L * 1024 * 1024);
         var session = fixture.Session;
         if (condition is "zoom" or "dpi")
         {
@@ -433,7 +431,7 @@ public sealed partial class SessionOverlapPanTests
             if (condition is not ("matrix" or "clip")) Assert.NotEmpty(legacyPaths);
             if (condition == "default") Assert.Null(session.TileLayerContextForTesting);
             else Assert.Equal((0, 0L), session.TileLayerContextForTesting!.DiagnosticsForTesting);
-            if (condition is not ("default" or "multiple" or "symbol"))
+            if (condition is not ("default" or "multiple"))
             {
                 var reason = condition switch
                 {

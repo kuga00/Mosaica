@@ -1,9 +1,13 @@
 using System.Runtime.CompilerServices;
 using Mosaica.Core;
 using Mosaica.Rendering;
+using Mosaica.Style;
 using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia;
+
+internal readonly record struct SkiaTileGroupLeaseItem(
+    PreparedTileLease<SkiaPreparedTile> Lease, TilePlacement Placement, int FirstLayer, int LastLayer);
 
 /// <summary>
 /// Short-lived, single-threaded image owner for the matching integer zoom / DPI 1 experiment.
@@ -89,11 +93,56 @@ internal sealed class SkiaTileLayerImages : IDisposable
         ArgumentNullException.ThrowIfNull(prepared);
         prepared.ThrowIfDisposed();
         var key = new Key(prepared, placement, documentLayerIndex);
+        return GetOrCreateCore(key);
+    }
+
+    // Borrowed cache image. A singleton range shares the existing single-layer key.
+    internal SKImage GetOrCreateGroup(PreparedTileLease<SkiaPreparedTile> lease,
+        TilePlacement placement, int firstLayer, int lastLayer)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var (key, layers, _) = ValidateGroup(lease, placement, firstLayer, lastLayer);
+        return GetOrCreateCore(key, lease, layers);
+    }
+
+    // Independently owned; never registered or charged as retained cache pixels.
+    internal SKImage CreateTemporaryGroup(PreparedTileLease<SkiaPreparedTile> lease,
+        TilePlacement placement, int firstLayer, int lastLayer)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var (_, layers, _) = ValidateGroup(lease, placement, firstLayer, lastLayer);
+        var image = SkiaTileLayerRaster.CreateGroup(_renderer, lease, placement, layers,
+            placement.Tile.Z, 1, _colorType, _diagnostics);
+        TemporaryImageCount++;
+        return image;
+    }
+
+    internal bool TryGetOrCreateSelectedGroup(PreparedTileLease<SkiaPreparedTile> lease,
+        TilePlacement placement, int firstLayer, int lastLayer, out SKImage? image)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var (key, layers, _) = ValidateGroup(lease, placement, firstLayer, lastLayer);
+        if (_boundedSelection is null)
+            throw new InvalidOperationException("Prepare a bounded working set before drawing it.");
+        image = null;
+        if (!_boundedSelection.Contains(key)) return false;
+        image = GetOrCreateCore(key, lease, layers);
+        return true;
+    }
+
+    private SKImage GetOrCreateCore(Key key, PreparedTileLease<SkiaPreparedTile>? lease = null, int[]? layers = null)
+    {
         if (_images.TryGetValue(key, out var retained)) return retained.Image;
         if (_maxRetainedPixelBytes - RetainedPixelBytes < ImagePixelBytes)
             throw new InvalidOperationException("The retained tile-layer pixel budget is exhausted.");
-        var image = SkiaTileLayerRaster.Create(_renderer, prepared, placement, documentLayerIndex,
-            placement.Tile.Z, 1, _colorType, _diagnostics);
+        var image = lease is null
+            ? SkiaTileLayerRaster.Create(_renderer, key.Prepared, key.Placement, key.Layer,
+                key.Placement.Tile.Z, 1, _colorType, _diagnostics)
+            : SkiaTileLayerRaster.CreateGroup(_renderer, lease, key.Placement, layers!,
+                key.Placement.Tile.Z, 1, _colorType, _diagnostics);
         try
         {
             _images.Add(key, new SharedTileImage(image));
@@ -174,9 +223,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(items);
-        var required = new HashSet<Key>(new KeyComparer());
-        var currentOrder = new List<Key>();
-        var capacity = _maxRetainedPixelBytes / ImagePixelBytes;
+        var keys = new List<Key>();
         foreach (var item in items)
         {
             checkCurrent?.Invoke();
@@ -189,12 +236,35 @@ internal sealed class SkiaTileLayerImages : IDisposable
             if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == item.DocumentLayerIndex))
                 throw new ArgumentException("The required layer must have a drawable.", nameof(items));
             if (!SkiaTileLayerRaster.HasDrawWork(prepared, item.Placement, item.DocumentLayerIndex)) continue;
-            if (!bounded || required.Count < capacity)
-            {
-                var key = new Key(prepared, item.Placement, item.DocumentLayerIndex);
-                if (required.Add(key)) currentOrder.Add(key);
-            }
+            keys.Add(new Key(prepared, item.Placement, item.DocumentLayerIndex));
         }
+        ApplyWorkingSet(keys, bounded, checkCurrent, retainOffscreen);
+    }
+
+    // May mix singleton and multi-layer ranges in one common budget/recency selection.
+    internal void PrepareBoundedGroupWorkingSet(IReadOnlyList<SkiaTileGroupLeaseItem> items,
+        Action? checkCurrent = null, bool retainOffscreen = false)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(items);
+        var keys = new List<Key>();
+        foreach (var item in items)
+        {
+            checkCurrent?.Invoke();
+            var (key, _, work) = ValidateGroup(item.Lease, item.Placement, item.FirstLayer, item.LastLayer);
+            if (work) keys.Add(key);
+        }
+        ApplyWorkingSet(keys, bounded: true, checkCurrent, retainOffscreen);
+    }
+
+    private void ApplyWorkingSet(List<Key> keys, bool bounded, Action? checkCurrent, bool retainOffscreen)
+    {
+        var required = new HashSet<Key>(new KeyComparer());
+        var currentOrder = new List<Key>();
+        var capacity = _maxRetainedPixelBytes / ImagePixelBytes;
+        foreach (var key in keys)
+            if ((!bounded || required.Count < capacity) && required.Add(key)) currentOrder.Add(key);
         var retained = new HashSet<Key>(required, new KeyComparer());
         var nextRecency = new List<Key>(currentOrder);
         if (bounded && retainOffscreen)
@@ -261,14 +331,42 @@ internal sealed class SkiaTileLayerImages : IDisposable
             throw new InvalidOperationException("The tile-layer image owner is bound to its creation thread.");
     }
 
-    private readonly record struct Key(SkiaPreparedTile Prepared, TilePlacement Placement, int Layer);
+    private static (Key Key, int[] Layers, bool Work) ValidateGroup(
+        PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement, int first, int last)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        if (first < 0 || last < first) throw new ArgumentOutOfRangeException(nameof(first));
+        using var pin = lease.AcquireDrawPin();
+        var prepared = pin.Raw;
+        prepared.ThrowIfDisposed();
+        if (placement.Tile != prepared.Key.Tile)
+            throw new ArgumentException("Placement must match prepared tile.", nameof(placement));
+        // Compare against existing indices before any range-sized allocation/iteration.
+        var count = checked((long)last - first + 1);
+        var matching = prepared.TypedDrawables.Where(d => d.Layer.DocumentLayerIndex >= first
+            && d.Layer.DocumentLayerIndex <= last).ToArray();
+        if (matching.Any(d => d.Layer.Type == StyleLayerType.Symbol))
+            throw new ArgumentException("A geometry cache group cannot contain symbols.", nameof(last));
+        var layers = matching.Select(d => d.Layer.DocumentLayerIndex).Distinct().Order().ToArray();
+        if (layers.LongLength != count)
+            throw new ArgumentException("Every document layer in the range must have a drawable.", nameof(last));
+        var work = false;
+        foreach (var layer in layers)
+            work |= SkiaTileLayerRaster.HasDrawWork(prepared, placement, layer);
+        return (new Key(prepared, placement, first, last), layers, work);
+    }
+
+    private readonly record struct Key(SkiaPreparedTile Prepared, TilePlacement Placement, int Layer, int LastLayer)
+    {
+        internal Key(SkiaPreparedTile prepared, TilePlacement placement, int layer) : this(prepared, placement, layer, layer) { }
+    }
 
     private sealed class KeyComparer : IEqualityComparer<Key>
     {
         public bool Equals(Key x, Key y) => ReferenceEquals(x.Prepared, y.Prepared)
-            && x.Placement == y.Placement && x.Layer == y.Layer;
+            && x.Placement == y.Placement && x.Layer == y.Layer && x.LastLayer == y.LastLayer;
 
         public int GetHashCode(Key key) => HashCode.Combine(
-            RuntimeHelpers.GetHashCode(key.Prepared), key.Placement, key.Layer);
+            RuntimeHelpers.GetHashCode(key.Prepared), key.Placement, key.Layer, key.LastLayer);
     }
 }

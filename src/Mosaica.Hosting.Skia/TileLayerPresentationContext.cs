@@ -55,6 +55,8 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 var point = projector.Project(new RenderInputPoint.World(world));
                 if (!float.IsFinite((float)point.X) || !float.IsFinite((float)point.Y)) return null;
             }
+            var groups = frame.GetGeometryGroups();
+            if (groups is not null) return _images.TryAcquireGroupScene(groups, _sceneBudget);
             return _images.TryAcquireScene(frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
                 item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray(), _sceneBudget);
         }
@@ -185,13 +187,15 @@ internal sealed class TileLayerPresentationContext : IDisposable
             {
                 var items = frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
                     item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
+                var groups = frame.GetGeometryGroups();
                 FrameRenderObsolescence.Check(isObsolete);
                 BeforeRetirementForTesting?.Invoke();
                 FrameRenderObsolescence.Check(isObsolete);
                 Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
-                _images.PrepareBoundedWorkingSet(items, checkCurrent, retainOffscreen: true);
-                if (labelSurface is null) frame.RenderWithRetainedTilesForTesting(surface, _images, bounded: true);
-                else frame.RenderSeparatedWithRetainedTiles(surface, labelSurface, _images, isObsolete);
+                if (groups is null) _images.PrepareBoundedWorkingSet(items, checkCurrent, retainOffscreen: true);
+                else _images.PrepareBoundedGroupWorkingSet(groups, checkCurrent, retainOffscreen: true);
+                if (labelSurface is null) frame.RenderWithRetainedTilesForTesting(surface, _images, bounded: true, groups: groups);
+                else frame.RenderSeparatedWithRetainedTiles(surface, labelSurface, _images, isObsolete, groups);
             }
             finally { Volatile.Write(ref _activeThreadId, 0); _active = false; }
         }

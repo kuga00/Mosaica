@@ -22,6 +22,7 @@ public sealed partial class SessionOverlapPanTests
         var generated = context.DiagnosticsForTesting.GeneratedImages;
         using var scene = Assert.IsType<SkiaTileImageScene>(context.TryAcquireCompleteScene(frame));
         using var second = Assert.IsType<SkiaTileImageScene>(context.TryAcquireCompleteScene(frame));
+        Assert.Equal((4L * SkiaTileLayerImages.ImagePixelBytes,2),context.SceneProtectionForTesting);
         Assert.Null(context.TryAcquireCompleteScene(frame));
         Assert.Equal(generated, context.DiagnosticsForTesting.GeneratedImages);
         await session.DisposeAsync();
@@ -30,11 +31,42 @@ public sealed partial class SessionOverlapPanTests
         scene.Draw(surface.Canvas, frame.Viewport);
         using var snapshot = surface.OwnedSurface!.Snapshot();
         using var pixels = SKBitmap.FromImage(snapshot);
-        Assert.Equal(new SKColor(127, 64, 192, 255), pixels.GetPixel(136, 40));
+        Assert.Equal(new SKColor(127, 63, 191, 255), pixels.GetPixel(136, 40));
         Assert.Null(context.TryAcquireCompleteScene(frame));
         scene.Dispose(); second.Dispose();
         Assert.Equal((0L, 0), context.SceneProtectionForTesting);
     }
+
+    [Fact]
+    public async Task GroupSceneBudgetFailureRollsBackAndOwnerRetirementKeepsAcquiredSceneDrawable()
+        => await WithPresentationFrames((initial, final, style) =>
+        {
+            using var context=new TileLayerPresentationContext(new SkiaTileRenderer(),SKColorType.Rgba8888,
+                2*SkiaTileLayerImages.ImagePixelBytes,3*SkiaTileLayerImages.ImagePixelBytes);
+            using(var target=SkiaRenderSurface.CreateOwned(initial.Viewport.Metrics)) context.Present(initial,target);
+            Assert.Equal((2,2*SkiaTileLayerImages.ImagePixelBytes),context.DiagnosticsForTesting);
+            using var scene=Assert.IsType<SkiaTileImageScene>(context.TryAcquireCompleteScene(initial));
+            Assert.Null(context.TryAcquireCompleteScene(initial)); // 2+2 MiB cannot fit 3 MiB.
+            Assert.Equal((2*SkiaTileLayerImages.ImagePixelBytes,1),context.SceneProtectionForTesting);
+            using(var target=SkiaRenderSurface.CreateOwned(final.Viewport.Metrics)) context.Present(final,target);
+            Assert.Null(context.TryAcquireCompleteScene(initial)); // A was retired; partially acquired refs are rolled back.
+            Assert.Equal((2*SkiaTileLayerImages.ImagePixelBytes,1),context.SceneProtectionForTesting);
+            context.Dispose();
+            using var actual=SkiaRenderSurface.CreateOwned(initial.Viewport.Metrics);
+            actual.Canvas.Clear(SKColors.White); scene.Draw(actual.Canvas,initial.Viewport);
+            using var expected=SkiaRenderSurface.CreateOwned(initial.Viewport.Metrics);
+            expected.Canvas.Clear(SKColors.White);
+            foreach(var placement in initial.Items.Select(i=>i.Placement).Distinct())
+            {
+                var item=initial.Items.First(i=>i.Placement==placement);
+                using var pin=item.Lease.AcquireDrawPin();
+                DrawTileGroupReference(expected.Canvas,new SkiaTileRenderer(),pin.Raw,placement,initial.Viewport);
+            }
+            using var ai=actual.OwnedSurface!.Snapshot(); using var ei=expected.OwnedSurface!.Snapshot();
+            using var ap=SKBitmap.FromImage(ai); using var ep=SKBitmap.FromImage(ei);
+            Assert.Equal(ep.Bytes,ap.Bytes);
+            scene.Dispose(); Assert.Equal((0L,0),context.SceneProtectionForTesting);
+        });
 
     [Fact]
     public async Task CompleteSceneAcquisitionDoesNotWaitForContextGate()
@@ -192,7 +224,7 @@ public sealed partial class SessionOverlapPanTests
         {
             CheckNormalPixels(initial, fixture.Context, 128, [A, B]);
         }
-        Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
         session.SetViewport(At(640));
         await fixture.CRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var branch = Assert.Single(session.BranchesForTesting);
@@ -204,11 +236,11 @@ public sealed partial class SessionOverlapPanTests
             Assert.Equal(new[] { B }, partial.Items.Select(item => item.Placement.Tile).Distinct());
             Check(partial, 640, false);
             // B is current; A remains offscreen within the available budget.
-            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
             using var g = SkiaRenderSurface.CreateOwned(partial.Viewport.Metrics);
             using var l = SkiaRenderSurface.CreateOwned(partial.Viewport.Metrics);
             Assert.Throws<ObsoleteFrameRenderException>(() => partial.RenderSeparated(g, l, static () => true));
-            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
         }
         var next = At(640);
         var metersPerPixel = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0);
@@ -219,7 +251,7 @@ public sealed partial class SessionOverlapPanTests
         {
             Assert.False(partial.IsComplete);
             Check(partial, 640.25, false);
-            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
         }
         Assert.False(cWait.IsCompleted);
         Assert.False(fixture.ReleaseC.Task.IsCompleted);
@@ -237,7 +269,7 @@ public sealed partial class SessionOverlapPanTests
         using var final = Assert.IsType<MultiSourceMapFrame>(arrived);
         Assert.True(final.IsComplete);
         Check(final, 640.25, true);
-        Assert.Equal((6, 6L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
 
         void Check(MultiSourceMapFrame frame, double left, bool complete)
         {
@@ -336,13 +368,13 @@ public sealed partial class SessionOverlapPanTests
                     original.Camera.CenterWorld.Y), 14, 0, Insets.Zero), original.Metrics));
             await fixture.Ready();
             Check();
-            Assert.Equal(4, context.DiagnosticsForTesting.GeneratedImages);
+            Assert.Equal(2, context.DiagnosticsForTesting.GeneratedImages);
         }
         fixture.ReleaseC.TrySetResult();
         session.SetViewport(At(640));
         await fixture.Ready();
         Check();
-        Assert.Equal((6, 6L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
 
         void Check()
         {
@@ -357,7 +389,7 @@ public sealed partial class SessionOverlapPanTests
             Assert.Equal(0, context.PathCountsForTesting.Fallback);
             using var gi = geometry.OwnedSurface!.Snapshot();
             using var gp = SKBitmap.FromImage(gi);
-            Assert.Equal(new SKColor(127, 64, 192, 255), gp.GetPixel(136, 40));
+            Assert.Equal(new SKColor(127, 63, 191, 255), gp.GetPixel(136, 40));
             Assert.Equal(SKColors.White, gp.GetPixel(136, 0));
             // This Hosting fixture contains only interior markers; its common
             // edge is independently background (the filled-edge oracle is in Skia tests).
@@ -433,11 +465,11 @@ public sealed partial class SessionOverlapPanTests
             nextGeometry.Canvas.Clear(SKColors.White);
             nextLabels.Canvas.Clear(SKColors.Transparent);
             fresh.RenderSeparated(nextGeometry, nextLabels);
-            Assert.Equal(4, context.DiagnosticsForTesting.GeneratedImages);
+            Assert.Equal(2, context.DiagnosticsForTesting.GeneratedImages);
             Assert.Equal(1, labelsStarted);
             using var image = nextGeometry.OwnedSurface!.Snapshot();
             using var pixels = SKBitmap.FromImage(image);
-            Assert.Equal(new SKColor(127, 64, 192, 255), pixels.GetPixel(136, 40));
+            Assert.Equal(new SKColor(127, 63, 191, 255), pixels.GetPixel(136, 40));
         }
         finally { MultiSourceMapFrame.RenderStageObserverForTesting = prior; }
     }
@@ -474,7 +506,7 @@ public sealed partial class SessionOverlapPanTests
             surface.Canvas.Clear(SKColors.White);
             initial.Render(surface);
         }
-        Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
         var metersPerPixel = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0);
         var admitted = context.PathCountsForTesting.Admitted;
         foreach (var delta in new[] { .25, .5, .75, -.25, -.5, -.75, 0 })
@@ -491,12 +523,12 @@ public sealed partial class SessionOverlapPanTests
             frame.Render(surface);
             Assert.Equal(++admitted, context.PathCountsForTesting.Admitted);
             Assert.Equal(0, context.PathCountsForTesting.Fallback);
-            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
             using var image = surface.OwnedSurface!.Snapshot();
             using var pixels = SKBitmap.FromImage(image);
             // These samples are well inside the independent known marker/background,
             // not sampled from the direct renderer or a fractional outline.
-            Assert.Equal(new SKColor(127, 64, 192, 255), pixels.GetPixel(136, 40));
+            Assert.Equal(new SKColor(127, 63, 191, 255), pixels.GetPixel(136, 40));
             Assert.Equal(SKColors.White, pixels.GetPixel(136, 0));
         }
     }
@@ -544,11 +576,11 @@ public sealed partial class SessionOverlapPanTests
                 Assert.Equal("A borrowed canvas must start with a rectangular clip.", error.Message);
             }
             Assert.Equal(0, retirementEntries);
-            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
         }
         finally { MultiSourceMapFrame.GeometryRasterPathObserverForTesting = previous; }
         CheckNormalPixels(initial, fixture.Context, 128, [A, B]);
-        Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
     }
 
     [Fact]
@@ -596,7 +628,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal(0, context.DiagnosticsForTesting.RetainedBytes);
         Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
         Assert.Equal(0, session.BranchCount);
-        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B], grouped: false);
     }
 
     [Fact]
@@ -626,7 +658,7 @@ public sealed partial class SessionOverlapPanTests
             MultiSourceMapFrame.GeometryRasterPathObserverForTesting = previousPath;
         }
         CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
-        Assert.Equal((4, 4L * 1024 * 1024), fixture.Session.TileLayerContextForTesting!.DiagnosticsForTesting);
+        Assert.Equal((2, 2L * 1024 * 1024), fixture.Session.TileLayerContextForTesting!.DiagnosticsForTesting);
     }
 
     [Fact]
@@ -637,21 +669,21 @@ public sealed partial class SessionOverlapPanTests
         var context = Assert.IsType<TileLayerPresentationContext>(session.TileLayerContextForTesting);
         using var initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
         CheckNormalPixels(initial, fixture.Context, 128, [A, B]);
-        Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
         fixture.ReleaseC.TrySetResult();
         session.SetViewport(At(640));
         await fixture.Ready();
         using var final = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
         CheckNormalPixels(final, fixture.Context, 640, [B, C]);
-        Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
         initial.Dispose();
         CheckNormalPixels(final, fixture.Context, 640, [B, C]);
-        Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
         await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal((6, 0L), context.DiagnosticsForTesting);
+        Assert.Equal((3, 0L), context.DiagnosticsForTesting);
         Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
-        CheckNormalPixels(final, fixture.Context, 640, [B, C]);
-        Assert.Equal((6, 0L), context.DiagnosticsForTesting);
+        CheckNormalPixels(final, fixture.Context, 640, [B, C], grouped: false);
+        Assert.Equal((3, 0L), context.DiagnosticsForTesting);
     }
 
     [Theory]
@@ -740,7 +772,7 @@ public sealed partial class SessionOverlapPanTests
             Assert.True(session.IsRunningForTesting);
             Assert.Equal(generation, session.Generation);
             Assert.Same(branch, Assert.Single(session.BranchesForTesting));
-            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
             if (propagate) throw rejection;
         };
         try
@@ -760,10 +792,11 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal(0, session.BranchCount);
         Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
         Assert.Equal(0, context.DiagnosticsForTesting.RetainedBytes);
-        CheckNormalPixels(frame, fixture.Context, 128, [A, B]);
+        CheckNormalPixels(frame, fixture.Context, 128, [A, B], grouped: false);
     }
 
-    private static void CheckNormalPixels(MultiSourceMapFrame frame, Style.StyleDocumentContext style, int left, TileId[] tiles)
+    private static void CheckNormalPixels(MultiSourceMapFrame frame, Style.StyleDocumentContext style, int left, TileId[] tiles,
+        bool grouped = true)
     {
         using var actual = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
         actual.Canvas.Clear(SKColors.White);
@@ -773,7 +806,12 @@ public sealed partial class SessionOverlapPanTests
         expected.Canvas.Clear(SKColors.White);
         using var p0 = renderer.PrepareTile("s", tiles[0], Geometry(), style.Style, default);
         using var p1 = renderer.PrepareTile("s", tiles[1], Geometry(), style.Style, default);
-        using (var render = renderer.BeginFrame(expected, At(left)))
+        if (grouped)
+        {
+            DrawTileGroupReference(expected.Canvas, renderer, p0, new(tiles[0],0), frame.Viewport);
+            DrawTileGroupReference(expected.Canvas, renderer, p1, new(tiles[1],0), frame.Viewport);
+        }
+        else using (var render = renderer.BeginFrame(expected, At(left)))
             foreach (var layer in new[] { 0, 1 })
             {
                 renderer.DrawTileLayerSlice(render, p0, new(tiles[0], 0), layer);
@@ -782,9 +820,24 @@ public sealed partial class SessionOverlapPanTests
         using var ai = actual.OwnedSurface!.Snapshot(); using var ei = expected.OwnedSurface!.Snapshot();
         using var ap = SKBitmap.FromImage(ai); using var ep = SKBitmap.FromImage(ei);
         Assert.Equal(ep.Pixels, ap.Pixels);
-        // Independently observed by raw Skia ColorFormatProbeTests for RGBA/Premul SrcOver.
-        // Do not reuse the BGRA marker value; the full-image direct comparison above remains exact.
-        Assert.Equal(new SKColor(127, 64, 192, 255), ap.GetPixel(136, 40));
+        // Group uses one transparent RGBA intermediate; direct-on-white fallback retains its own oracle.
+        Assert.Equal(grouped ? new SKColor(127,63,191,255) : new SKColor(127,64,192,255), ap.GetPixel(136, 40));
         Assert.Equal(SKColors.White, ap.GetPixel(136, 0));
+    }
+
+    private static void DrawTileGroupReference(SKCanvas target, SkiaTileRenderer renderer,
+        SkiaPreparedTile prepared, TilePlacement placement, ViewportSnapshot viewport)
+    {
+        using var raster = SKSurface.Create(new SKImageInfo(512,512,SKColorType.Rgba8888,SKAlphaType.Premul))!;
+        raster.Canvas.Clear(SKColors.Transparent);
+        var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256,256),new TileGeometryContext(placement,512));
+        var tileView = new ViewportSnapshot(new CameraState(center,placement.Tile.Z,0,Insets.Zero),new ViewportMetrics(new SizeD(512,512),1));
+        using(var surface = SkiaRenderSurface.Borrow(raster.Canvas,new SizeD(512,512),new PhysicalPoint(0,0)))
+        using(var render = renderer.BeginFrame(surface,tileView))
+            foreach(var layer in new[]{0,1}) renderer.DrawTileLayerSlice(render,prepared,placement,layer);
+        using var image = raster.Snapshot();
+        var origin = new ScreenProjector(viewport).Project(new RenderInputPoint.World(
+            TileGrid.TileLocalToWorld(new TileLocalPoint(0,0),new TileGeometryContext(placement,512))));
+        target.DrawImage(image,(float)origin.X,(float)origin.Y);
     }
 }

@@ -44,6 +44,22 @@ internal static class SkiaTileLayerPresentation
         bool bounded = false, Func<Exception, bool>? isInterruption = null,
         SkiaTilePresentationTestHooks? hooks = null)
     {
+        ArgumentNullException.ThrowIfNull(items);
+        DrawCore(canvas, viewport, owner, items.Select(i => new SkiaTileGroupLeaseItem(
+            i.Lease, i.Placement, i.DocumentLayerIndex, i.DocumentLayerIndex)).ToArray(),
+            checkCurrent, bounded, isInterruption, hooks, groups: false);
+    }
+
+    internal static void DrawGroups(SKCanvas canvas, ViewportSnapshot viewport, SkiaTileLayerImages owner,
+        IReadOnlyList<SkiaTileGroupLeaseItem> items, Action? checkCurrent = null,
+        bool bounded = true, Func<Exception, bool>? isInterruption = null,
+        SkiaTilePresentationTestHooks? hooks = null)
+        => DrawCore(canvas, viewport, owner, items, checkCurrent, bounded, isInterruption, hooks, groups: true);
+
+    private static void DrawCore(SKCanvas canvas, ViewportSnapshot viewport, SkiaTileLayerImages owner,
+        IReadOnlyList<SkiaTileGroupLeaseItem> items, Action? checkCurrent, bool bounded,
+        Func<Exception, bool>? isInterruption, SkiaTilePresentationTestHooks? hooks, bool groups)
+    {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(viewport);
         ArgumentNullException.ThrowIfNull(owner);
@@ -60,12 +76,19 @@ internal static class SkiaTileLayerPresentation
             try
             {
                 SKImage? image;
-                using (var pin = item.Lease.AcquireDrawPin())
+                if (groups)
                 {
-                    if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.DocumentLayerIndex)) continue;
-                    if (!bounded) image = owner.GetOrCreate(pin.Raw, item.Placement, item.DocumentLayerIndex);
-                    else if (!owner.TryGetOrCreateSelected(item.Lease, item.Placement, item.DocumentLayerIndex, out image))
-                        image = temporary = owner.CreateTemporary(item.Lease, item.Placement, item.DocumentLayerIndex);
+                    if (!owner.GroupHasDrawWork(item)) continue;
+                    if (!bounded) image = owner.GetOrCreateGroup(item.Lease, item.Placement, item.FirstLayer, item.LastLayer);
+                    else if (!owner.TryGetOrCreateSelectedGroup(item.Lease, item.Placement, item.FirstLayer, item.LastLayer, out image))
+                        image = temporary = owner.CreateTemporaryGroup(item.Lease, item.Placement, item.FirstLayer, item.LastLayer);
+                }
+                else using (var pin = item.Lease.AcquireDrawPin())
+                {
+                    if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.FirstLayer)) continue;
+                    if (!bounded) image = owner.GetOrCreate(pin.Raw, item.Placement, item.FirstLayer);
+                    else if (!owner.TryGetOrCreateSelected(item.Lease, item.Placement, item.FirstLayer, out image))
+                        image = temporary = owner.CreateTemporary(item.Lease, item.Placement, item.FirstLayer);
                 }
                 if (temporary is not null) hooks?.AfterTemporaryCreated?.Invoke(temporary);
                 checkCurrent?.Invoke();

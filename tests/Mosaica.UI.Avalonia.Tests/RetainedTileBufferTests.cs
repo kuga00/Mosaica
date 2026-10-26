@@ -62,7 +62,7 @@ public sealed class RetainedTileBufferTests
             Assert.Contains(actual.Pixels, color => color.Alpha == 0);
             if (enabled)
             {
-                Assert.Equal(2, session.TileLayerContextForTesting!.DiagnosticsForTesting.GeneratedImages);
+                Assert.Equal(1, session.TileLayerContextForTesting!.DiagnosticsForTesting.GeneratedImages);
                 Assert.Equal(offset == 0 ? (1L, 1L) : (2L, 2L),
                     session.TileLayerContextForTesting.PathCountsForTesting);
             }

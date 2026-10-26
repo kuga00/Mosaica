@@ -186,6 +186,41 @@ internal sealed class SkiaTileLayerImages : IDisposable
             if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.DocumentLayerIndex)) continue;
             if (seen.Add(key)) keys.Add(key);
         }
+        return AcquireScene(keys, budget);
+    }
+
+    internal bool GroupHasDrawWork(SkiaTileGroupLeaseItem item)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return ValidateGroup(item.Lease, item.Placement, item.FirstLayer, item.LastLayer).Work;
+    }
+
+    internal SkiaTileImageScene? TryAcquireGroupScene(IReadOnlyList<SkiaTileGroupLeaseItem> items, TileSceneBudget budget)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(items);
+        ArgumentNullException.ThrowIfNull(budget);
+        var keys = new List<Key>();
+        var seen = new HashSet<Key>(new KeyComparer());
+        var previousFirst = -1;
+        var previousLast = -1;
+        foreach (var item in items)
+        {
+            if (item.FirstLayer < previousFirst || (item.FirstLayer <= previousLast
+                && (item.FirstLayer != previousFirst || item.LastLayer != previousLast)))
+                throw new ArgumentException("Groups must be in nonoverlapping document ranges.", nameof(items));
+            previousFirst = item.FirstLayer;
+            previousLast = item.LastLayer;
+            var (key, _, work) = ValidateGroup(item.Lease, item.Placement, item.FirstLayer, item.LastLayer);
+            if (work && seen.Add(key)) keys.Add(key);
+        }
+        return AcquireScene(keys, budget);
+    }
+
+    private SkiaTileImageScene? AcquireScene(List<Key> keys, TileSceneBudget budget)
+    {
         if (keys.Count == 0) return null;
         var reservation = budget.TryReserve(checked(keys.Count * ImagePixelBytes));
         if (reservation is null) return null;

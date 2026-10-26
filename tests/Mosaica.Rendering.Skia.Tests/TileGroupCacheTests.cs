@@ -72,6 +72,100 @@ public sealed class TileGroupCacheTests
     }
 
     [Fact]
+    public void MissingGroupSceneRollsBackAcquiredReferencesAndReservation()
+    {
+        using var a=new Fixture(); using var b=new Fixture(2);
+        using var owner=new SkiaTileLayerImages(a.Renderer,SKColorType.Rgba8888);
+        var image=owner.GetOrCreateGroup(a.Lease,a.Placement,0,1);
+        var budget=new TileSceneBudget(4*SkiaTileLayerImages.ImagePixelBytes);
+        Assert.Null(owner.TryAcquireGroupScene([a.Item(),b.Item()],budget)); // Acquire A, then miss B.
+        Assert.Equal((0L,0),budget.Used);
+        owner.Dispose(); Assert.Equal(IntPtr.Zero,image.Handle); // No leaked scene ref to A.
+    }
+
+    [Theory]
+    [InlineData("success")] [InlineData("draw")] [InlineData("obsolete")]
+    public void GroupTemporaryFaultsReleasePixelsBeforeReturnAndDoNotHoldPinsDuringDraw(string mode)
+    {
+        using var a=new Fixture();
+        using var owner=new SkiaTileLayerImages(a.Renderer,SKColorType.Rgba8888,maxRetainedPixelBytes:0);
+        owner.PrepareBoundedGroupWorkingSet([a.Item()]);
+        using var surface=SKSurface.Create(new SKImageInfo(512,512,SKColorType.Rgba8888,SKAlphaType.Premul))!;
+        var c=TileGrid.TileLocalToWorld(new TileLocalPoint(256,256),new TileGeometryContext(a.Placement,512));
+        var view=new ViewportSnapshot(new CameraState(c,2,0,Insets.Zero),new ViewportMetrics(new SizeD(512,512),1));
+        var drawFault=new InvalidOperationException("draw"); var obsolete=new OperationCanceledException("obsolete");
+        SKImage? temporary=null; var checks=0;
+        var error=Record.Exception(()=>SkiaTileLayerPresentation.DrawGroups(surface.Canvas,view,owner,[a.Item()],
+            ()=> { if(++checks==2) { Assert.Equal(0,a.Pins); if(mode=="obsolete")throw obsolete; } },
+            hooks:new SkiaTilePresentationTestHooks
+            {
+                AfterTemporaryCreated=image=>temporary=image,
+                BeforeDraw=()=>{ Assert.Equal(0,a.Pins); if(mode=="draw")throw drawFault; }
+            }));
+        if(mode=="success")Assert.Null(error); else Assert.Same(mode=="draw" ? (Exception)drawFault : obsolete,error);
+        Assert.NotNull(temporary); Assert.Equal(IntPtr.Zero,temporary.Handle);
+        Assert.Equal(0,a.Pins); Assert.Equal(0,owner.RetainedPixelBytes);
+    }
+
+    [Theory]
+    [InlineData(false,0.0)] [InlineData(false,0.5)] [InlineData(false,0.25)]
+    [InlineData(true,0.0)] [InlineData(true,0.5)] [InlineData(true,0.25)]
+    public void GroupPresentationAndSceneAgreeAtHorizontalAndVerticalFractionalBoundaries(bool vertical,double offset)
+    {
+        using var a=new Fixture();
+        // Reuse geometry at a distinct placement via a separate prepared identity.
+        var tile=vertical ? new TileId(2,1,2) : new TileId(2,2,1);
+        var style=StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+            {"id":"a","type":"fill","source":"s","source-layer":"land","paint":{"fill-color":"#ff0000"}},
+            {"id":"b","type":"line","source":"s","source-layer":"land","paint":{"line-color":"rgba(0,0,255,0.5)","line-width":17}}]}
+            """);
+        SkiaPreparedTile Prepare(TileId id)
+        {
+            var fill=new SKPath(); fill.AddRect(new SKRect(-16,-16,528,528));
+            var line=new SKPath(); line.MoveTo(-32,60.25f); line.LineTo(544,460.75f);
+            return new(new PreparedTileKey("s",id,default,style.Revision,RenderBackendKind.Skia),[
+                new(style.Layers[0],[new SkiaExtentBatch(512,[new SkiaPreparedFeature(MvtGeometryKind.Polygon,[fill],null,null)])]),
+                new(style.Layers[1],[new SkiaExtentBatch(512,[new SkiaPreparedFeature(MvtGeometryKind.LineString,[line],null,null)])])]);
+        }
+        using var p0=Prepare(a.Placement.Tile); using var p1=Prepare(tile);
+        using var l0=new PreparedTileLease<SkiaPreparedTile>(p0.Key,_=>new LeaseDrawPin<SkiaPreparedTile>(p0,static()=>{}),static _=>{});
+        using var l1=new PreparedTileLease<SkiaPreparedTile>(p1.Key,_=>new LeaseDrawPin<SkiaPreparedTile>(p1,static()=>{}),static _=>{});
+        SkiaTileGroupLeaseItem[] items=[new(l0,a.Placement,0,1),new(l1,new(tile,0),0,1)];
+        var center=TileGrid.TileLocalToWorld(new TileLocalPoint(vertical ? 256+offset : 512+offset,
+            vertical ? 512+offset : 256+offset),new TileGeometryContext(a.Placement,512));
+        var view=new ViewportSnapshot(new CameraState(center,2,0,Insets.Zero),new ViewportMetrics(new SizeD(768,768),1));
+        using var owner=new SkiaTileLayerImages(a.Renderer,SKColorType.Rgba8888);
+        owner.PrepareBoundedGroupWorkingSet(items);
+        using var actual=SKSurface.Create(new SKImageInfo(768,768,SKColorType.Rgba8888,SKAlphaType.Premul))!;
+        using var expected=SKSurface.Create(new SKImageInfo(768,768,SKColorType.Rgba8888,SKAlphaType.Premul))!;
+        actual.Canvas.Clear(SKColors.Transparent); expected.Canvas.Clear(SKColors.Transparent);
+        SkiaTileLayerPresentation.DrawGroups(actual.Canvas,view,owner,items);
+        foreach(var (raw,placement) in new[]{(p0,a.Placement),(p1,new TilePlacement(tile,0))})
+        {
+            using var tileSurface=SKSurface.Create(new SKImageInfo(512,512,SKColorType.Rgba8888,SKAlphaType.Premul))!;
+            tileSurface.Canvas.Clear(SKColors.Transparent);
+            var c=TileGrid.TileLocalToWorld(new TileLocalPoint(256,256),new TileGeometryContext(placement,512));
+            var tv=new ViewportSnapshot(new CameraState(c,2,0,Insets.Zero),new ViewportMetrics(new SizeD(512,512),1));
+            using(var surface=SkiaRenderSurface.Borrow(tileSurface.Canvas,new SizeD(512,512),new PhysicalPoint(0,0)))
+            using(var frame=a.Renderer.BeginFrame(surface,tv))
+                foreach(var layer in new[]{0,1}) a.Renderer.DrawTileLayerSlice(frame,raw,placement,layer);
+            using var image=tileSurface.Snapshot();
+            var origin=new ScreenProjector(view).Project(new RenderInputPoint.World(TileGrid.TileLocalToWorld(
+                new TileLocalPoint(0,0),new TileGeometryContext(placement,512))));
+            expected.Canvas.DrawImage(image,(float)origin.X,(float)origin.Y);
+        }
+        using var ai=actual.Snapshot(); using var ei=expected.Snapshot();
+        using var ab=SKBitmap.FromImage(ai); using var eb=SKBitmap.FromImage(ei);
+        Assert.Equal(eb.Bytes,ab.Bytes);
+        for(var t=180;t<580;t++) Assert.Equal(255,ab.GetPixel(vertical ? 384 : t,vertical ? t : 384).Alpha);
+        var budget=new TileSceneBudget(); using var scene=Assert.IsType<SkiaTileImageScene>(owner.TryAcquireGroupScene(items,budget));
+        owner.Dispose(); actual.Canvas.Clear(SKColors.Transparent); scene.Draw(actual.Canvas,view);
+        using var si=actual.Snapshot(); using var sb=SKBitmap.FromImage(si); Assert.Equal(eb.Bytes,sb.Bytes);
+        scene.Dispose(); Assert.Equal((0L,0),budget.Used);
+    }
+
+    [Fact]
     public void SingletonAliasesSingleLayerButOtherRangesPreparedAndWrapsDoNotAlias()
     {
         using var a=new Fixture(); using var sameValues=new Fixture();

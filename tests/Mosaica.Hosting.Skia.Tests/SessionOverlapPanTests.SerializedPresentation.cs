@@ -18,15 +18,15 @@ public sealed partial class SessionOverlapPanTests
             using var context = new TileLayerPresentationContext(new SkiaTileRenderer(), SKColorType.Bgra8888, 4 * 1024 * 1024);
             var firstThread = 0;
             RunCpuThread(() => { firstThread = Environment.CurrentManagedThreadId; CheckContextPixels(context, initial, style, 128, [A, B]); });
-            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
             RunCpuThread(() =>
             {
                 Assert.NotEqual(firstThread, Environment.CurrentManagedThreadId);
                 CheckContextPixels(context, final, style, 640, [B, C]);
             });
-            Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
             context.Dispose();
-            Assert.Equal((6, 0L), context.DiagnosticsForTesting);
+            Assert.Equal((3, 0L), context.DiagnosticsForTesting);
             AssertPresentationLeasesAlive(initial, final);
         });
 
@@ -93,7 +93,7 @@ public sealed partial class SessionOverlapPanTests
             Assert.Empty(errors);
             Assert.Equal(1, secondDone);
             Assert.Equal(dispose ? 1 : 2, retirementEntries);
-            Assert.Equal(dispose ? (4, 0L) : (6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal(dispose ? (2, 0L) : (3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
             AssertPresentationLeasesAlive(initial, final);
         });
 
@@ -141,12 +141,12 @@ public sealed partial class SessionOverlapPanTests
             finally { MultiSourceMapFrame.RenderStageObserverForTesting = previous; }
             Assert.Equal(1, beginCalls);
             Assert.NotNull(rejection);
-            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
             using var image = innerRaster.Snapshot();
             using var pixels = SKBitmap.FromImage(image);
             Assert.All(pixels.Pixels, pixel => Assert.Equal(SKColors.White, pixel));
             CheckContextPixels(context, final, style, 640, [B, C]);
-            Assert.Equal((6, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
             context.Dispose(); context.Dispose();
             Assert.Throws<ObjectDisposedException>(() => context.Present(final, inner));
             Assert.Equal(0, context.DiagnosticsForTesting.RetainedBytes);

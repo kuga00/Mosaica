@@ -30,6 +30,22 @@ internal sealed class MultiSourceMapFrame : IDisposable
     private readonly object _styleIdentity;
     private readonly GeometryRasterSourceBindingIdentity _sourceBindingIdentity;
     private readonly SourceLayerFrameItem<SkiaPreparedTile>[] _items;
+    private SkiaTileGroupLeaseItem[]? _geometryGroups;
+    private bool _geometryGroupsCreated;
+    // Frame lifetime is held by the context. Cache only the managed plan, never pixels.
+    internal SkiaTileGroupLeaseItem[]? GetGeometryGroups()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposeRequested, this);
+            if (!_geometryGroupsCreated)
+            {
+                _geometryGroups = TileGeometryGroups.TryCreate(_items);
+                _geometryGroupsCreated = true;
+            }
+            return _geometryGroups;
+        }
+    }
     private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
     private readonly ResolvedLabelFramePlan<SkiaPreparedTile> _labelPlan;
     private readonly LabelPathDiagnosticCollector? _diagnostics;
@@ -200,20 +216,22 @@ internal sealed class MultiSourceMapFrame : IDisposable
     // Fixed identity/origin-zero/DPI-1 surface experiment only. Caller owns the owner;
     // no default path or session lifetime is changed by this explicit test entry point.
     internal void RenderWithRetainedTilesForTesting(SkiaRenderSurface surface, SkiaTileLayerImages owner,
-        bool bounded = false)
+        bool bounded = false, IReadOnlyList<SkiaTileGroupLeaseItem>? groups = null)
     {
         ArgumentNullException.ThrowIfNull(owner);
-        RenderCore(surface, owner, bounded: bounded);
+        RenderCore(surface, owner, bounded: bounded, groups: groups);
     }
 
     // Targets have already passed RenderSeparated's validation. Context holds
     // the image owner's gate through this entire shared frame transaction.
     internal void RenderSeparatedWithRetainedTiles(SkiaRenderSurface geometrySurface,
-        SkiaRenderSurface labelSurface, SkiaTileLayerImages owner, Func<bool>? isObsolete)
-        => RenderCore(geometrySurface, owner, labelSurface, isObsolete, bounded: true);
+        SkiaRenderSurface labelSurface, SkiaTileLayerImages owner, Func<bool>? isObsolete,
+        IReadOnlyList<SkiaTileGroupLeaseItem>? groups = null)
+        => RenderCore(geometrySurface, owner, labelSurface, isObsolete, bounded: true, groups: groups);
 
     private void RenderCore(SkiaRenderSurface surface, SkiaTileLayerImages? retainedTiles,
-        SkiaRenderSurface? labelSurface = null, Func<bool>? isObsolete = null, bool bounded = false)
+        SkiaRenderSurface? labelSurface = null, Func<bool>? isObsolete = null, bool bounded = false,
+        IReadOnlyList<SkiaTileGroupLeaseItem>? groups = null)
     {
         if (surface is null)
         {
@@ -269,11 +287,17 @@ internal sealed class MultiSourceMapFrame : IDisposable
                 geometryStart = clock.Read();
                 if (retainedTiles is not null)
                 {
-                    var items = _items.Select(item => new SkiaTileLayerLeasePresentationItem(
-                        item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
                     Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
-                    SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles, items, checkCurrent,
-                        bounded, static error => error is ObsoleteFrameRenderException);
+                    if (groups is not null)
+                        SkiaTileLayerPresentation.DrawGroups(surface.Canvas, Viewport, retainedTiles, groups, checkCurrent,
+                            bounded, static error => error is ObsoleteFrameRenderException);
+                    else
+                    {
+                        var items = _items.Select(item => new SkiaTileLayerLeasePresentationItem(
+                            item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
+                        SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles, items, checkCurrent,
+                            bounded, static error => error is ObsoleteFrameRenderException);
+                    }
                 }
                 else if (!TryRenderGeometryRaster(surface, startMatrix, geometryTiming, isObsolete))
                     DrawCanonicalGeometry(frame, geometryTiming, isObsolete);

@@ -97,7 +97,7 @@ public sealed partial class SessionOverlapPanTests
             Assert.Equal(new SKColor(85, 0, 170, 192), geometryPixels.GetPixel(136, 40));
             Assert.Equal(1, fixture.Fetches[A]);
             Assert.Equal(stage == 0 ? 2 : 3, fixture.Decodes);
-            Assert.Equal(stage == 0 ? 4 : 6, session.TileLayerContextForTesting!.DiagnosticsForTesting.GeneratedImages);
+            Assert.Equal(stage == 0 ? 2 : 3, session.TileLayerContextForTesting!.DiagnosticsForTesting.GeneratedImages);
             if (visibleText)
             {
                 Assert.Equal(2, frame.LabelPlanForTesting.Placements.Count);
@@ -143,9 +143,9 @@ public sealed partial class SessionOverlapPanTests
             var first = Capture(initial);
             Draw(initial, 128, (A, 128), (B, 256));
             var context = session.TileLayerContextForTesting!;
-            Assert.Equal((4, 4L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
             var oldImages = ResidentImages(context);
-            Assert.Equal(4, oldImages.Length);
+            Assert.Equal(2, oldImages.Length);
             Assert.Equal(1, fixture.Fetches[A]);
             Assert.Equal(2, fixture.Decodes);
             if (!holdInitial) { initial.Dispose(); initial = null; }
@@ -157,7 +157,7 @@ public sealed partial class SessionOverlapPanTests
             {
                 Assert.True(middle.IsComplete);
                 Draw(middle, 640, (B, 256), (C, 320));
-                Assert.Equal((6, 6L * 1024 * 1024), context.DiagnosticsForTesting);
+                Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
                 Assert.Equal(3, fixture.Decodes);
             }
             clock.Advance(expire ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(4));
@@ -178,7 +178,7 @@ public sealed partial class SessionOverlapPanTests
             // Initial images must still exist when the new payload is presented.
             Assert.All(oldImages, image => Assert.NotEqual(IntPtr.Zero, image.Handle));
             Draw(returned, 128, (A, hit ? 128 : 192), (B, 256));
-            Assert.Equal((hit ? 6 : 8, (hit ? 6L : 8L) * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((hit ? 3 : 4, (hit ? 3L : 4L) * 1024 * 1024), context.DiagnosticsForTesting);
             Assert.All(oldImages, image => Assert.NotEqual(IntPtr.Zero, image.Handle));
             Assert.True(context.PathCountsForTesting.Admitted >= 3);
             Assert.Equal(0, context.PathCountsForTesting.Fallback);

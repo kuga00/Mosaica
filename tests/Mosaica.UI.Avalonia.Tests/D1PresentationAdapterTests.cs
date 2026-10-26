@@ -26,6 +26,101 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class D1PresentationAdapterTests
 {
+    [Fact]
+    public async Task RetainedDpiChangeKeepsDisplayedMapUntilReplacementAndReleasesOldLifetime()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control=new MapControl { RetainedTileExperiment=true };
+            var window=new Window { Width=320,Height=320,Content=control };
+            var setup=CreatePixelContent("dpi-handoff","#ff0000","credit");
+            var adapter=control.CreatePresentationAdapterForTesting();
+            var origin=TileGrid.TileLocalToWorld(new TileLocalPoint(256,256),
+                new TileGeometryContext(new TilePlacement(new TileId(3,4,4),0),512));
+            await using var model=new MapModel(adapter,new MapCamera(WebMercator.Unproject(origin),3),new MapViewport(320,320,1));
+            var operations=new List<FrameDrawOperation>();
+            window.Show();
+            try
+            {
+                model.SetContent(setup.Content); await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var capture=window.CaptureRenderedFrame(); using var pixels=Decode(capture);
+                    return control.AdapterFrameIdentityForTesting?.IsComplete==true
+                        && IsRed(pixels.GetPixel(160,160));
+                });
+                var old=control.AdapterFrameLifetimeForTesting!;
+                var oldImage=old.GetBufferedImage(); // Borrowed: observe final native release, never Dispose it here.
+                var gatedBefore=Volatile.Read(ref setup.Sources[0].GatedFetches);
+                setup.Sources[0].HoldAllTiles();
+                control.CustomSinkForTesting=operations.Add;
+                window.SetRenderScaling(1.75);
+                await Eventually(() =>
+                {
+                    using var capture=window.CaptureRenderedFrame();
+                    return model.Snapshot.Viewport.DeviceScale==1.75
+                        && Volatile.Read(ref setup.Sources[0].GatedFetches)>gatedBefore;
+                });
+                Assert.Equal(1.75,model.Snapshot.Viewport.DeviceScale);
+                Assert.Same(old,control.AdapterFrameLifetimeForTesting);
+                foreach(var operation in operations) operation.Dispose(); operations.Clear();
+                // Only operations submitted after the new request is demonstrably blocked are observed.
+                using(var target=new RenderTargetBitmap(new PixelSize(560,560)))
+                using(var drawing=target.CreateDrawingContext()) control.Render(drawing);
+                Assert.NotEmpty(operations);
+                using(var feature=new InjectedSkiaFeature(320,320,1.75))
+                {
+                    operations.Last().RenderForTesting(feature);
+                    using var pixels=feature.Snapshot();
+                    Assert.True(IsRed(pixels.GetPixel(280,280)),"Current Render did not retain the old map while the DPI request was blocked.");
+                }
+                Assert.Same(old,control.AdapterFrameLifetimeForTesting);
+                Assert.False(old.IsRetiredForTesting);
+                Assert.False(old.IsFrameDisposedForTesting);
+                Assert.Equal(0,old.BaseDisposeCountForTesting);
+                Assert.True(Volatile.Read(ref setup.Sources[0].GatedFetches)>gatedBefore);
+                foreach(var operation in operations) operation.Dispose(); operations.Clear();
+                control.CustomSinkForTesting=null;
+                setup.Sources[0].ReleaseHeldTile();
+                await Eventually(() =>
+                {
+                    using var capture=window.CaptureRenderedFrame();
+                    return control.AdapterFrameLifetimeForTesting?.Frame.Viewport.Metrics.DeviceScale==1.75
+                        && !control.SeparatedFramePendingForTesting;
+                });
+                Assert.NotSame(old,control.AdapterFrameLifetimeForTesting);
+                Assert.Null(old.TryAcquirePresentationReference());
+                control.CustomSinkForTesting=operations.Add;
+                using(var target=new RenderTargetBitmap(new PixelSize(560,560)))
+                using(var drawing=target.CreateDrawingContext()) control.Render(drawing);
+                Assert.NotEmpty(operations);
+                using(var feature=new InjectedSkiaFeature(320,320,1.75))
+                {
+                    operations.Last().RenderForTesting(feature);
+                    using var pixels=feature.Snapshot();
+                    Assert.True(IsRed(pixels.GetPixel(280,280)));
+                }
+                foreach(var operation in operations) operation.Dispose(); operations.Clear();
+                control.CustomSinkForTesting=null;
+                // Let the compositor retire its queued operations; owner retirement alone is insufficient.
+                await Eventually(() =>
+                {
+                    using var capture=window.CaptureRenderedFrame();
+                    return old.IsFrameDisposedForTesting;
+                });
+                Assert.True(old.IsRetiredForTesting);
+                Assert.Equal(1,old.BaseDisposeCountForTesting);
+                Assert.Equal(IntPtr.Zero,oldImage.Handle);
+            }
+            finally
+            {
+                setup.Sources[0].ReleaseHeldTile(); control.CustomSinkForTesting=null;
+                foreach(var operation in operations) operation.Dispose();
+                window.Close(); await control.DisposeAsync();
+            }
+        });
+    }
+
     [Theory]
     [InlineData(1)] [InlineData(1.25)] [InlineData(1.75)] [InlineData(2)]
     public async Task RetainedSceneOnDpiCanvasPreservesPhysicalPositionClipAndTransform(double dpi)

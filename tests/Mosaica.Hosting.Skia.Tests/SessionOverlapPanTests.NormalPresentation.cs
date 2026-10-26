@@ -9,6 +9,66 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed partial class SessionOverlapPanTests
 {
+    [Fact]
+    public async Task DpiTransitionsKeepHeldSceneDrawableUntilReplacementAndReleaseReservations()
+    {
+        await using var fixture=await Fixture.Create(retained:true);
+        fixture.ReleaseC.TrySetResult();
+        var context=fixture.Session.TileLayerContextForTesting!;
+        SkiaTileImageScene? previous=null;
+        ViewportSnapshot? previousView=null;
+        byte[]? previousPixels=null;
+        try
+        {
+            foreach(var dpi in new[]{1d,1.75,1.25,1})
+            {
+                var view=new ViewportSnapshot(At(128).Camera,new ViewportMetrics(new SizeD(801,601),dpi));
+                fixture.Session.SetViewport(view);
+                await fixture.Ready();
+                await fixture.Session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
+                using var frame=Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+                Assert.True(frame.IsComplete);
+                if(previous is not null)
+                {
+                    using var oldTarget=SkiaRenderSurface.CreateOwned(previousView!.Metrics);
+                    previous.Draw(oldTarget.Canvas,previousView);
+                    using var oldImage=oldTarget.OwnedSurface!.Snapshot(); using var oldBitmap=SKBitmap.FromImage(oldImage);
+                    Assert.Equal(previousPixels,oldBitmap.Bytes);
+                    Assert.Throws<ArgumentException>(()=>previous.Draw(oldTarget.Canvas,view));
+                }
+                using var geometry=SkiaRenderSurface.CreateOwned(view.Metrics);
+                using var labels=SkiaRenderSurface.CreateOwned(view.Metrics);
+                frame.RenderSeparated(geometry,labels);
+                var current=context.TryAcquireCompleteScene(frame);
+                Assert.NotNull(current);
+                try
+                {
+                    Assert.Equal(previous is null?1:2,context.SceneProtectionForTesting.Scenes);
+                    // Generation/cache retirement cannot invalidate the still-held old scene.
+                    if(previous is not null)
+                    {
+                        using var oldTarget=SkiaRenderSurface.CreateOwned(previousView!.Metrics);
+                        previous.Draw(oldTarget.Canvas,previousView);
+                        using var oldImage=oldTarget.OwnedSurface!.Snapshot(); using var oldBitmap=SKBitmap.FromImage(oldImage);
+                        Assert.Equal(previousPixels,oldBitmap.Bytes);
+                    }
+                    using var target=SkiaRenderSurface.CreateOwned(view.Metrics);
+                    current!.Draw(target.Canvas,view);
+                    using var image=target.OwnedSurface!.Snapshot(); using var bitmap=SKBitmap.FromImage(image);
+                    using var expectedImage=geometry.OwnedSurface!.Snapshot(); using var expected=SKBitmap.FromImage(expectedImage);
+                    Assert.Equal(expected.Bytes,bitmap.Bytes);
+                    previous?.Dispose(); previous=current; current=null;
+                    previousView=view; previousPixels=bitmap.Bytes;
+                    Assert.Equal(1,context.SceneProtectionForTesting.Scenes);
+                }
+                finally { current?.Dispose(); }
+            }
+        }
+        finally { previous?.Dispose(); }
+        Assert.Equal((0L,0),context.SceneProtectionForTesting);
+        Assert.Equal((4L,0L),context.PathCountsForTesting);
+    }
+
     [Theory]
     [InlineData(1.25, false)] [InlineData(1.25, true)]
     [InlineData(1.75, false)] [InlineData(1.75, true)]

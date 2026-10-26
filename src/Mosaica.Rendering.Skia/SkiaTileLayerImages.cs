@@ -134,6 +134,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             using var pin = item.Lease.AcquireDrawPin();
             var key = new Key(pin.Raw, item.Placement, item.DocumentLayerIndex);
             if (item.Placement.Tile != pin.Raw.Key.Tile) throw new ArgumentException("Placement must match prepared tile.", nameof(items));
+            if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.DocumentLayerIndex)) continue;
             if (seen.Add(key)) keys.Add(key);
         }
         if (keys.Count == 0) return null;
@@ -187,6 +188,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
                 throw new ArgumentException("Placement must match the prepared tile.", nameof(items));
             if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == item.DocumentLayerIndex))
                 throw new ArgumentException("The required layer must have a drawable.", nameof(items));
+            if (!SkiaTileLayerRaster.HasDrawWork(prepared, item.Placement, item.DocumentLayerIndex)) continue;
             if (!bounded || required.Count < capacity)
             {
                 var key = new Key(prepared, item.Placement, item.DocumentLayerIndex);

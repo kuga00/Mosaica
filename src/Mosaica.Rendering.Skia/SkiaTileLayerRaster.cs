@@ -11,6 +11,33 @@ namespace Mosaica.Rendering.Skia;
 /// </summary>
 internal static class SkiaTileLayerRaster
 {
+    // Only provable no-ops. This never scans pixels or guesses from bounds/opacity.
+    // Keep validation for visible empty batches: the normal renderer still
+    // validates their extent even when there are no features to submit.
+    internal static bool HasDrawWork(SkiaPreparedTile prepared, TilePlacement placement, int layerIndex)
+    {
+        prepared.ThrowIfDisposed();
+        if (placement.Tile != prepared.Key.Tile)
+            throw new ArgumentException("Placement must match prepared tile.", nameof(placement));
+        var found = false;
+        var work = false;
+        foreach (var drawable in prepared.TypedDrawables)
+        {
+            if (drawable.Layer.DocumentLayerIndex != layerIndex) continue;
+            found = true;
+            if (!drawable.Layer.IsVisibleAt(placement.Tile.Z)) continue;
+            foreach (var batch in drawable.Batches)
+            {
+                if (batch.Features.Count > 0) { work = true; continue; }
+                var scale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, placement.Tile.Z);
+                _ = RenderMath.RequirePositiveFiniteFloat(scale, nameof(batch));
+                _ = RenderMath.RequirePositiveFiniteFloat(batch.Extent, nameof(batch));
+            }
+        }
+        if (!found) throw new ArgumentException("The required layer must have a drawable.", nameof(layerIndex));
+        return work;
+    }
+
     internal static SKImage Create(
         SkiaTileRenderer renderer, PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement,
         int documentLayerIndex, double zoom, double deviceScale, SKColorType colorType,

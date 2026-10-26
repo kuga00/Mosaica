@@ -29,6 +29,7 @@ internal static class SkiaTileLayerPresentation
         foreach (var item in items)
         {
             checkCurrent?.Invoke();
+            if (!SkiaTileLayerRaster.HasDrawWork(item.Prepared, item.Placement, item.DocumentLayerIndex)) continue;
             var (x, y) = ProjectOrigin(projector, item.Placement);
             var image = owner.GetOrCreate(item.Prepared, item.Placement, item.DocumentLayerIndex);
             checkCurrent?.Invoke();
@@ -36,7 +37,7 @@ internal static class SkiaTileLayerPresentation
         }
     }
 
-    // Lease pins are held only by GetOrCreate; the returned independent image belongs to owner.
+    // Lease pins cover classification/acquisition only, never native presentation.
     // Failure on a later item does not roll back already drawn items.
     internal static void Draw(SKCanvas canvas, ViewportSnapshot viewport, SkiaTileLayerImages owner,
         IReadOnlyList<SkiaTileLayerLeasePresentationItem> items, Action? checkCurrent = null,
@@ -59,12 +60,14 @@ internal static class SkiaTileLayerPresentation
             try
             {
                 SKImage? image;
-                if (!bounded) image = owner.GetOrCreate(item.Lease, item.Placement, item.DocumentLayerIndex);
-                else if (!owner.TryGetOrCreateSelected(item.Lease, item.Placement, item.DocumentLayerIndex, out image))
+                using (var pin = item.Lease.AcquireDrawPin())
                 {
-                    image = temporary = owner.CreateTemporary(item.Lease, item.Placement, item.DocumentLayerIndex);
-                    hooks?.AfterTemporaryCreated?.Invoke(temporary);
+                    if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.DocumentLayerIndex)) continue;
+                    if (!bounded) image = owner.GetOrCreate(pin.Raw, item.Placement, item.DocumentLayerIndex);
+                    else if (!owner.TryGetOrCreateSelected(item.Lease, item.Placement, item.DocumentLayerIndex, out image))
+                        image = temporary = owner.CreateTemporary(item.Lease, item.Placement, item.DocumentLayerIndex);
                 }
+                if (temporary is not null) hooks?.AfterTemporaryCreated?.Invoke(temporary);
                 checkCurrent?.Invoke();
                 hooks?.BeforeDraw?.Invoke();
                 canvas.DrawImage(image, x, y);

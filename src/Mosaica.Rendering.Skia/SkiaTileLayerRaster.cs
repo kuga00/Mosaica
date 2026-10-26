@@ -1,6 +1,7 @@
 using System.Runtime.ExceptionServices;
 using Mosaica.Core;
 using Mosaica.Rendering;
+using Mosaica.Style;
 using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia;
@@ -45,14 +46,48 @@ internal static class SkiaTileLayerRaster
         Action<SkiaRenderFrame>? frameObserverForTesting = null,
         SkiaTileRasterTestHooks? hooks = null)
     {
+        return CreatePinned(lease, prepared => Create(renderer, prepared, placement, documentLayerIndex,
+            zoom, deviceScale, colorType, diagnostics, frameObserverForTesting, hooks));
+    }
+
+    // A sorted subset is allowed here; deciding which consecutive geometry layers
+    // can be cached together without changing scene order belongs to the caller.
+    internal static SKImage CreateGroup(
+        SkiaTileRenderer renderer, PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement,
+        IReadOnlyList<int> documentLayers, double zoom, double deviceScale, SKColorType colorType,
+        SkiaRenderSurfaceDiagnostics? diagnostics = null,
+        Action<SkiaRenderFrame>? frameObserverForTesting = null,
+        SkiaTileRasterTestHooks? hooks = null)
+    {
+        ArgumentNullException.ThrowIfNull(documentLayers);
+        var layers = documentLayers.ToArray();
+        return CreatePinned(lease, prepared => CreateCore(renderer, prepared, placement, layers,
+            zoom, deviceScale, colorType, diagnostics, frameObserverForTesting, hooks, group: true));
+    }
+
+    internal static SKImage CreateGroup(
+        SkiaTileRenderer renderer, SkiaPreparedTile prepared, TilePlacement placement,
+        IReadOnlyList<int> documentLayers, double zoom, double deviceScale, SKColorType colorType,
+        SkiaRenderSurfaceDiagnostics? diagnostics = null,
+        Action<SkiaRenderFrame>? frameObserverForTesting = null,
+        SkiaTileRasterTestHooks? hooks = null)
+    {
+        ArgumentNullException.ThrowIfNull(documentLayers);
+        var layers = documentLayers.ToArray();
+        return CreateCore(renderer, prepared, placement, layers, zoom, deviceScale, colorType,
+            diagnostics, frameObserverForTesting, hooks, group: true);
+    }
+
+    private static SKImage CreatePinned(PreparedTileLease<SkiaPreparedTile> lease,
+        Func<SkiaPreparedTile, SKImage> create)
+    {
         ArgumentNullException.ThrowIfNull(lease);
         var pin = lease.AcquireDrawPin();
         SKImage? candidate = null;
         ExceptionDispatchInfo? fault = null;
         try
         {
-            candidate = Create(renderer, pin.Raw, placement, documentLayerIndex, zoom, deviceScale, colorType,
-                diagnostics, frameObserverForTesting, hooks);
+            candidate = create(pin.Raw);
         }
         catch (Exception error) { fault = ExceptionDispatchInfo.Capture(error); }
         Cleanup(ref fault, pin.Dispose);
@@ -74,6 +109,16 @@ internal static class SkiaTileLayerRaster
         Action<SkiaRenderFrame>? frameObserverForTesting = null,
         SkiaTileRasterTestHooks? hooks = null)
     {
+        return CreateCore(renderer, prepared, placement, [documentLayerIndex], zoom, deviceScale, colorType,
+            diagnostics, frameObserverForTesting, hooks, group: false);
+    }
+
+    private static SKImage CreateCore(
+        SkiaTileRenderer renderer, SkiaPreparedTile prepared, TilePlacement placement,
+        int[] layers, double zoom, double deviceScale, SKColorType colorType,
+        SkiaRenderSurfaceDiagnostics? diagnostics, Action<SkiaRenderFrame>? frameObserverForTesting,
+        SkiaTileRasterTestHooks? hooks, bool group)
+    {
         ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(prepared);
         if (zoom != placement.Tile.Z || deviceScale != 1)
@@ -83,8 +128,19 @@ internal static class SkiaTileLayerRaster
         if (placement.Tile != prepared.Key.Tile)
             throw new ArgumentException("Placement must match the prepared tile.", nameof(placement));
         prepared.ThrowIfDisposed();
-        if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == documentLayerIndex))
-            throw new ArgumentOutOfRangeException(nameof(documentLayerIndex));
+        if (layers.Length == 0) throw new ArgumentException("At least one layer is required.", nameof(layers));
+        var drawWork = new bool[layers.Length];
+        for (var i = 0; i < layers.Length; i++)
+        {
+            var layer = layers[i];
+            if (group && (layer < 0 || (i > 0 && layer <= layers[i - 1])))
+                throw new ArgumentException("Layers must be nonnegative and strictly increasing.", nameof(layers));
+            var matching = prepared.TypedDrawables.Where(d => d.Layer.DocumentLayerIndex == layer).ToArray();
+            if (matching.Length == 0) throw new ArgumentOutOfRangeException("documentLayerIndex");
+            if (group && matching.Any(d => d.Layer.Type == StyleLayerType.Symbol))
+                throw new ArgumentException("Symbol layers cannot be rasterized as geometry groups.", nameof(layers));
+            drawWork[i] = !group || HasDrawWork(prepared, placement, layer);
+        }
 
         var raster = SKSurface.Create(new SKImageInfo(512, 512, colorType, SKAlphaType.Premul))
             ?? throw new InvalidOperationException("Could not create the tile-layer raster.");
@@ -103,7 +159,8 @@ internal static class SkiaTileLayerRaster
                 new ViewportMetrics(new SizeD(512, 512), deviceScale));
             frame = renderer.BeginFrame(surface, viewport);
             frameObserverForTesting?.Invoke(frame);
-            renderer.DrawTileLayerSlice(frame, prepared, placement, documentLayerIndex);
+            for (var i = 0; i < layers.Length; i++)
+                if (drawWork[i]) renderer.DrawTileLayerSlice(frame, prepared, placement, layers[i]);
             var completedFrame = frame;
             frame = null;
             completedFrame.Dispose();

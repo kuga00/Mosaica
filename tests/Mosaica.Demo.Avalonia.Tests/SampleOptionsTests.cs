@@ -6,6 +6,18 @@ namespace Mosaica.Demo.Avalonia.Tests;
 public sealed class SampleOptionsTests
 {
     [Fact]
+    public void OuterRingEnablesRetainedTilesAndRejectsDuplicates()
+    {
+        using var files = FixtureFiles.Create();
+        var args = files.Args("source", "139.75", "35.68", "12");
+        Assert.True(SampleOptions.TryParse(args.Concat([SampleOptions.OuterRingOption]).ToArray(),
+            out var options, out var error), error);
+        Assert.True(options!.RetainedTiles);
+        Assert.True(options.RetainedTileOuterRing);
+        Assert.False(SampleOptions.TryParse(args.Concat([SampleOptions.OuterRingOption,
+            SampleOptions.OuterRingOption]).ToArray(), out _, out _));
+    }
+    [Fact]
     public void ExactOptionsUseOrdinalNamesAndInvariantNumbers()
     {
         using var files = FixtureFiles.Create();

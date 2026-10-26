@@ -11,7 +11,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
 {
     private readonly object _gate = new();
     private readonly SkiaTileLayerImages _images;
-    private readonly TileSceneBudget _sceneBudget = new();
+    private readonly TileSceneBudget _sceneBudget;
     private bool _active;
     private bool _disposed;
     private int _activeThreadId;
@@ -62,11 +62,14 @@ internal sealed class TileLayerPresentationContext : IDisposable
     }
 
     internal TileLayerPresentationContext(SkiaTileRenderer renderer, SKColorType colorType,
-        long maxRetainedPixelBytes = 64L * 1024 * 1024)
+        long maxRetainedPixelBytes = 64L * 1024 * 1024,
+        long maxScenePixelBytes = 64L * 1024 * 1024)
     {
         _images = SkiaTileLayerImages.CreateForSerializedAccess(renderer, colorType, _gate, maxRetainedPixelBytes);
         _colorType = colorType;
         _maxRetainedPixelBytes = maxRetainedPixelBytes;
+        ArgumentOutOfRangeException.ThrowIfNegative(maxScenePixelBytes);
+        _sceneBudget = new TileSceneBudget(maxScenePixelBytes);
     }
 
     // Must run before session state changes and without acquiring the session or context gate.

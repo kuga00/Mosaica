@@ -10868,6 +10868,34 @@ public sealed class D1PresentationAdapterTests
     }
 
     [Fact]
+    public void OuterRingUsesFixedTileMarginAndNeverSilentlyShrinks()
+    {
+        var setup = CreatePixelContent("outer-ring", "#ff0000", "credit");
+        var camera = new MapCamera(new LngLat(139.75, 35.68), 12);
+        var input = new MapViewport(1200, 900, 1);
+        var buffered = PanBufferViewport.Create(camera, input, setup.Content, outerTileRing: true);
+        Assert.Equal(new SizeD(2224, 1924), buffered.Metrics.LogicalSize);
+        Assert.Equal(WebMercator.Project(camera.Center), buffered.Camera.CenterWorld);
+        Assert.Equal(1200, input.Width);
+        Assert.Equal(900, input.Height);
+        var pyramid = new TilePyramidSpec(12, 12, false);
+        var visible = TileCoverage.ComputeNorthUp(buffered.Camera.CenterWorld, 12,
+            new ViewportMetrics(new SizeD(1200, 900), 1), pyramid);
+        var expanded = TileCoverage.ComputeNorthUp(buffered.Camera.CenterWorld, 12, buffered.Metrics, pyramid);
+        Assert.Equal(visible.Min(p => p.UnwrappedX) - 1, expanded.Min(p => p.UnwrappedX));
+        Assert.Equal(visible.Max(p => p.UnwrappedX) + 1, expanded.Max(p => p.UnwrappedX));
+        Assert.Equal(visible.Min(p => p.Tile.Y) - 1, expanded.Min(p => p.Tile.Y));
+        Assert.Equal(visible.Max(p => p.Tile.Y) + 1, expanded.Max(p => p.Tile.Y));
+        Assert.Equal(new SizeD(1344, 1344), PanBufferViewport.Create(camera,
+            new MapViewport(320, 320, 1), setup.Content, true).Metrics.LogicalSize);
+        Assert.Throws<ArgumentException>(() => PanBufferViewport.Create(camera,
+            new MapViewport(1200, 900, 1.75), setup.Content, true));
+        Assert.Throws<ArgumentException>(() => PanBufferViewport.Create(new MapCamera(camera.Center, 12.25), input, setup.Content, true));
+        Assert.Throws<ArgumentOutOfRangeException>(() => PanBufferViewport.Create(camera,
+            new MapViewport(4000, 4000, 1), setup.Content, true));
+    }
+
+    [Fact]
     public async Task A5_AllCenterZoomIngressPathsAreReverseOnlyAndBoundsRollback()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>

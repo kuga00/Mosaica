@@ -179,10 +179,12 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         _session = new MultiSourceMapSession(CreateViewport(new MapCamera(new LngLat(0, 0), 0), new MapViewport(0, 0, 1)),
             coordinatorOptions: control.RetainedTileExperiment ? new TileLoadCoordinatorOptions
             {
-                MaxOffscreenReadyTiles = 16,
-                OffscreenReadyLifetime = TimeSpan.FromSeconds(5)
+                MaxOffscreenReadyTiles = control.RetainedTileOuterRing ? 64 : 16,
+                OffscreenReadyLifetime = TimeSpan.FromSeconds(control.RetainedTileOuterRing ? 30 : 5)
             } : null,
-            enableRetainedTilePresentation: control.RetainedTileExperiment);
+            enableRetainedTilePresentation: control.RetainedTileExperiment,
+            retainedTilePixelBudget: control.RetainedTileOuterRing ? 8L * 1024 * 1024 * 1024 : 64L * 1024 * 1024,
+            retainedScenePixelBudget: control.RetainedTileOuterRing ? 16L * 1024 * 1024 * 1024 : 64L * 1024 * 1024);
         _session.FrameInvalidated += OnFrameInvalidated;
     }
 
@@ -701,7 +703,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         }
         if (snapshot?.Content is null) return false;
         var viewport = PanBufferViewport.Create(
-            new MapCamera(center, snapshot.Camera.Zoom), snapshot.Viewport, snapshot.Content);
+            new MapCamera(center, snapshot.Camera.Zoom), snapshot.Viewport, snapshot.Content, _control.RetainedTileOuterRing);
         _control.RetainTemporaryPanPreviewForPanBuffer();
         _session.SetViewport(viewport);
         lock (_gate)
@@ -1073,7 +1075,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
         _control.ApplyAdapterCamera(snapshot.Camera, requestKey);
         if (!IsCurrentApply(applyAttempt)) return;
-        var viewport = PanBufferViewport.Create(snapshot);
+        var viewport = PanBufferViewport.Create(snapshot, _control.RetainedTileOuterRing);
         _session.SetViewportWithCorrelation(viewport, correlation, renewPresentation);
         if (!IsCurrentApply(applyAttempt)) return;
 

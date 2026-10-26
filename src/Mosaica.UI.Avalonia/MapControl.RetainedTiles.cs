@@ -3,6 +3,19 @@ namespace Mosaica.UI.Avalonia;
 public sealed partial class MapControl
 {
     private bool _retainedTileExperiment;
+    private bool _retainedTileOuterRing;
+    internal bool RetainedTileOuterRing
+    {
+        get => _retainedTileOuterRing;
+        set
+        {
+            EnsureUiThread();
+            if (_presentationAdapter is not null)
+                throw new InvalidOperationException("Set the outer ring before creating the adapter.");
+            _retainedTileOuterRing = value;
+            if (value) _retainedTileExperiment = true;
+        }
+    }
     private string _lastRetainedTileSummary = "tiles=on 診断待ち";
 
     // Internal, instance-scoped, fixed before the presentation adapter is created.

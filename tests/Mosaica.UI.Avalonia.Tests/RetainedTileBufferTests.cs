@@ -70,20 +70,30 @@ public sealed class RetainedTileBufferTests
         }
     }
 
-    [Fact]
-    public async Task InstanceOptInIsPassedToAdapterAndCannotChangeAfterCreation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InstanceOptInIsPassedToAdapterAndCannotChangeAfterCreation(bool outerRing)
         => await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            await using var control = new MapControl { RetainedTileExperiment = true };
+            await using var control = new MapControl { RetainedTileExperiment = true, RetainedTileOuterRing = outerRing };
             await using var adapter = control.CreatePresentationAdapterForTesting();
             Assert.NotNull(adapter.SessionForTesting.TileLayerContextForTesting);
             const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
             var options = Assert.IsType<TileLoadCoordinatorOptions>(typeof(MultiSourceMapSession)
                 .GetField("_coordinatorOptions", flags)!.GetValue(adapter.SessionForTesting));
-            Assert.Equal(16, options.MaxOffscreenReadyTiles);
-            Assert.Equal(TimeSpan.FromSeconds(5), options.OffscreenReadyLifetime);
+            Assert.Equal(outerRing ? 64 : 16, options.MaxOffscreenReadyTiles);
+            Assert.Equal(TimeSpan.FromSeconds(outerRing ? 30 : 5), options.OffscreenReadyLifetime);
             Assert.Contains("累積", control.RetainedTileSummary);
             var context = adapter.SessionForTesting.TileLayerContextForTesting!;
+            Assert.Equal(outerRing ? 8L * 1024 * 1024 * 1024 : 64L * 1024 * 1024,
+                typeof(TileLayerPresentationContext).GetField("_maxRetainedPixelBytes", flags)!.GetValue(context));
+            var sceneBudget = typeof(TileLayerPresentationContext).GetField("_sceneBudget", flags)!.GetValue(context)!;
+            var sceneLimit = outerRing ? 16L * 1024 * 1024 * 1024 : 64L * 1024 * 1024;
+            var reserve = sceneBudget.GetType().GetMethod("TryReserve", flags)!;
+            using (var reservation = Assert.IsAssignableFrom<IDisposable>(reserve.Invoke(sceneBudget, [sceneLimit])))
+                Assert.Null(reserve.Invoke(sceneBudget, [1L]));
+            Assert.Equal((0L, 0), context.SceneProtectionForTesting);
             var gate = typeof(TileLayerPresentationContext).GetField("_gate", flags)!.GetValue(context)!;
             using var entered = new ManualResetEventSlim();
             using var release = new ManualResetEventSlim();
@@ -96,6 +106,7 @@ public sealed class RetainedTileBufferTests
             }
             finally { release.Set(); await blocked; }
             Assert.Throws<InvalidOperationException>(() => control.RetainedTileExperiment = false);
+            Assert.Throws<InvalidOperationException>(() => control.RetainedTileOuterRing = false);
             await using var standard = new MapControl();
             await using var defaultAdapter = standard.CreatePresentationAdapterForTesting();
             Assert.Null(defaultAdapter.SessionForTesting.TileLayerContextForTesting);

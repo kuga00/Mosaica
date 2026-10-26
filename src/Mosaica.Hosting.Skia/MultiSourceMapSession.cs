@@ -96,7 +96,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         GeometryRasterCache? geometryRasterCacheForTesting = null,
         Func<SkiaTileRenderer, GeometryRasterCache, GeometryRasterBuilder>? geometryRasterBuilderFactoryForTesting = null,
         bool enableRetainedTilePresentation = false,
-        long retainedTilePixelBudget = 64L * 1024 * 1024)
+        long retainedTilePixelBudget = 64L * 1024 * 1024,
+        long retainedScenePixelBudget = 64L * 1024 * 1024)
     {
         _viewport = viewport ?? throw new ArgumentNullException(nameof(viewport));
         _renderer = renderer ?? new SkiaTileRenderer();
@@ -107,7 +108,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         _glyphOptions = glyphOptions;
         _spriteOptions = spriteOptions;
         if (enableRetainedTilePresentation)
-            _tileLayerContext = new TileLayerPresentationContext(_renderer, SkiaSharp.SKColorType.Rgba8888, retainedTilePixelBudget);
+            _tileLayerContext = new TileLayerPresentationContext(_renderer, SkiaSharp.SKColorType.Rgba8888,
+                retainedTilePixelBudget, retainedScenePixelBudget);
     }
 
     internal event EventHandler<MultiSourceFrameInvalidatedEventArgs>? FrameInvalidated;

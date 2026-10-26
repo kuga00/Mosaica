@@ -56,6 +56,7 @@ public sealed partial class MainWindow : Window
         _rawCaptureFactory = rawCaptureFactory;
         InitializeComponent();
         Map.RetainedTileExperiment = options?.RetainedTiles == true;
+        Map.RetainedTileOuterRing = options?.RetainedTileOuterRing == true;
         if (options?.RetainedTiles == true)
         {
             // Comparison mode only: pick up worker completion after the last snapshot notification.

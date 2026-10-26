@@ -11,7 +11,7 @@ internal readonly record struct SkiaTileLayerPresentationItem(
 internal readonly record struct SkiaTileLayerLeasePresentationItem(
     PreparedTileLease<SkiaPreparedTile> Lease, TilePlacement Placement, int DocumentLayerIndex);
 
-/// <summary>Matching integer zoom / DPI 1 experiment; no scene selection or resource ownership.</summary>
+/// <summary>Matching integer zoom / explicit DPI; no scene selection or resource ownership.</summary>
 internal static class SkiaTileLayerPresentation
 {
     // Borrowed canvas must be identity-transformed, clipped to the viewport and have the owner's color type.
@@ -25,6 +25,7 @@ internal static class SkiaTileLayerPresentation
         ArgumentNullException.ThrowIfNull(items);
         ValidateViewport(viewport);
         ValidatePlacements(items.Select(item => item.Placement), viewport.Camera.Zoom);
+        owner.SetRasterScale(viewport.Metrics.DeviceScale);
         var projector = new ScreenProjector(viewport);
         foreach (var item in items)
         {
@@ -33,7 +34,8 @@ internal static class SkiaTileLayerPresentation
             var (x, y) = ProjectOrigin(projector, item.Placement);
             var image = owner.GetOrCreate(item.Prepared, item.Placement, item.DocumentLayerIndex);
             checkCurrent?.Invoke();
-            canvas.DrawImage(image, x, y);
+            new TileRasterLayout(viewport.Camera.Zoom, item.Placement.Tile.Z, viewport.Metrics.DeviceScale)
+                .Draw(canvas, image, projector, item.Placement);
         }
     }
 
@@ -66,6 +68,7 @@ internal static class SkiaTileLayerPresentation
         ArgumentNullException.ThrowIfNull(items);
         ValidateViewport(viewport);
         ValidatePlacements(items.Select(item => item.Placement), viewport.Camera.Zoom);
+        owner.SetRasterScale(viewport.Metrics.DeviceScale);
         var projector = new ScreenProjector(viewport);
         foreach (var item in items)
         {
@@ -93,7 +96,8 @@ internal static class SkiaTileLayerPresentation
                 if (temporary is not null) hooks?.AfterTemporaryCreated?.Invoke(temporary);
                 checkCurrent?.Invoke();
                 hooks?.BeforeDraw?.Invoke();
-                canvas.DrawImage(image, x, y);
+                new TileRasterLayout(viewport.Camera.Zoom, item.Placement.Tile.Z, viewport.Metrics.DeviceScale)
+                    .Draw(canvas, image!, projector, item.Placement);
             }
             catch (Exception error) { fault = ExceptionDispatchInfo.Capture(error); }
             if (temporary is not null)
@@ -125,8 +129,9 @@ internal static class SkiaTileLayerPresentation
         var zoom = viewport.Camera.Zoom;
         if (!double.IsFinite(zoom) || zoom < 0 || zoom > 30 || zoom != Math.Truncate(zoom)
             || viewport.Camera.BearingDegrees != 0
-            || viewport.Camera.PaddingLogical != Insets.Zero || viewport.Metrics.DeviceScale != 1)
-            throw new ArgumentException("Only integer zoom / DPI 1 / north-up / zero padding is supported.", nameof(viewport));
+            || viewport.Camera.PaddingLogical != Insets.Zero
+            || !double.IsFinite(viewport.Metrics.DeviceScale) || viewport.Metrics.DeviceScale <= 0)
+            throw new ArgumentException("Only matching integer zoom / north-up / zero padding is supported.", nameof(viewport));
     }
 
     private static void ValidatePlacements(IEnumerable<TilePlacement> placements, double zoom)

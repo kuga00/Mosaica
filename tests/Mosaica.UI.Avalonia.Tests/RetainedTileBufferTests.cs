@@ -16,6 +16,9 @@ public sealed class RetainedTileBufferTests
     [InlineData(1, true)]
     [InlineData(1, false)]
     [InlineData(1.75, false)]
+    [InlineData(1.25, true)]
+    [InlineData(1.75, true)]
+    [InlineData(2, true)]
     public async Task OwnedBufferMatchesPreviousBorrowedPipelineAndReusesImages(double dpi, bool enabled)
     {
         var context = StyleDocumentContext.Load("""

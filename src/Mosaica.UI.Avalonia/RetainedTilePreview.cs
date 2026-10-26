@@ -75,7 +75,7 @@ public sealed partial class MapControl
         if (frameReference is null) return false;
         var target = GetInputViewport();
         var source = frameReference.Frame.Viewport;
-        if (target.Camera.Zoom != source.Camera.Zoom || target.Metrics.DeviceScale != 1
+        if (target.Camera.Zoom != source.Camera.Zoom || target.Metrics.DeviceScale != source.Metrics.DeviceScale
             || target.Camera.BearingDegrees != 0 || target.Camera.PaddingLogical != Insets.Zero
             || !RetainedImageTransform.TryCreate(source, target, out var transform)
             || !transform.Destination.Contains(new Rect(Bounds.Size))) return false;
@@ -196,6 +196,8 @@ internal sealed class RetainedTileDrawOperation(SkiaTileImageScene.Reference ref
                 try
                 {
                     canvas.ClipRect(SkiaSharp.SKRect.Create(0, 0, (float)visible.Width, (float)visible.Height));
+                    // Avalonia's canvas already has logical->physical DPI. Scene projection is physical.
+                    canvas.Scale((float)(1 / viewport.Metrics.DeviceScale));
                     reference.Draw(canvas, viewport);
                 }
                 finally { canvas.RestoreToCount(save); }

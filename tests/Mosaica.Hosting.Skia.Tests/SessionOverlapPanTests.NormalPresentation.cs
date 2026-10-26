@@ -9,6 +9,45 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed partial class SessionOverlapPanTests
 {
+    [Theory]
+    [InlineData(1.25, false)] [InlineData(1.25, true)]
+    [InlineData(1.75, false)] [InlineData(1.75, true)]
+    public async Task FractionalPhysicalWindowAdmitsNormalAndSeparatedImagesAndReusesScene(double dpi, bool separated)
+    {
+        await using var fixture=await Fixture.Create(retained:true);
+        fixture.ReleaseC.TrySetResult();
+        var context=fixture.Session.TileLayerContextForTesting!;
+        var initialCount=0;
+        foreach(var left in new[]{128,136,128})
+        {
+            var original=At(left);
+            var requested=new ViewportSnapshot(original.Camera,new ViewportMetrics(new SizeD(801,601),dpi));
+            fixture.Session.SetViewport(requested);
+            await fixture.Ready();
+            await fixture.Session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
+            using var frame=Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
+            Assert.True(frame.IsComplete);
+            using var geometry=SkiaRenderSurface.CreateOwned(requested.Metrics);
+            using var labels=SkiaRenderSurface.CreateOwned(requested.Metrics);
+            if(separated) frame.RenderSeparated(geometry,labels);
+            else frame.Render(geometry);
+            Assert.Equal(0L,context.PathCountsForTesting.Fallback);
+            Assert.True(context.PathCountsForTesting.Admitted>0);
+            Assert.Equal(new SizeD(Math.Ceiling(801*dpi),Math.Ceiling(601*dpi)),geometry.BackingSize);
+            var generated=context.DiagnosticsForTesting.GeneratedImages;
+            Assert.True(generated>0);
+            if(initialCount==0) initialCount=generated;
+            else Assert.Equal(initialCount,generated);
+            using var scene=context.TryAcquireCompleteScene(frame);
+            Assert.NotNull(scene);
+            using var target=SkiaRenderSurface.CreateOwned(requested.Metrics);
+            scene!.Draw(target.Canvas,requested);
+            using var expectedImage=geometry.OwnedSurface!.Snapshot(); using var expected=SKBitmap.FromImage(expectedImage);
+            using var actualImage=target.OwnedSurface!.Snapshot(); using var actual=SKBitmap.FromImage(actualImage);
+            Assert.Equal(expected.Bytes,actual.Bytes);
+        }
+    }
+
     [Fact]
     public async Task CompleteSceneAcquisitionIsNonGeneratingBoundedAndIndependentOfContextRetirement()
     {
@@ -322,17 +361,17 @@ public sealed partial class SessionOverlapPanTests
     [Theory]
     [InlineData("budget")]
     [InlineData("zoom")]
-    [InlineData("dpi")]
+    [InlineData("image-budget")]
     public async Task SeparatedRenderFallsBackBeforeGeneratingTileImages(string condition)
     {
         await using var fixture = await Fixture.Create(retained: true,
-            budget: condition == "budget" ? 0 : 64L * 1024 * 1024);
+            budget: condition == "budget" ? 0 : condition == "image-budget" ? 3L * 1024 * 1024 : 64L * 1024 * 1024);
         if (condition != "budget")
         {
             var original = At(128);
             fixture.Session.SetViewport(new ViewportSnapshot(new CameraState(original.Camera.CenterWorld,
                 condition == "zoom" ? 14.25 : 14, 0, Insets.Zero),
-                new ViewportMetrics(original.Metrics.LogicalSize, condition == "dpi" ? 1.25 : 1)));
+                new ViewportMetrics(original.Metrics.LogicalSize, condition == "image-budget" ? 2 : 1)));
             await fixture.Ready();
         }
         using var frame = Assert.IsType<MultiSourceMapFrame>(fixture.Session.TryAcquireFrame());
@@ -693,20 +732,20 @@ public sealed partial class SessionOverlapPanTests
     [InlineData("matrix")]
     [InlineData("clip")]
     [InlineData("zoom")]
-    [InlineData("dpi")]
+    [InlineData("image-budget")]
     [InlineData("multiple")]
     public async Task NormalRenderUnsupportedConditionsDoNotTouchTileImages(string condition)
     {
         await using var fixture = await Fixture.Create(multiple: condition == "multiple",
-            retained: condition != "default", budget: condition == "budget" ? 0 : 4L * 1024 * 1024);
+            retained: condition != "default", budget: condition == "budget" ? 0 : condition == "image-budget" ? 3L * 1024 * 1024 : 4L * 1024 * 1024);
         var session = fixture.Session;
-        if (condition is "zoom" or "dpi")
+        if (condition is "zoom" or "image-budget")
         {
             var old = At(128);
             session.SetViewport(new ViewportSnapshot(new CameraState(old.Camera.CenterWorld,
                 condition == "zoom" ? 14.25 : 14, 0, Insets.Zero),
                 new ViewportMetrics(old.Metrics.LogicalSize,
-                    condition == "dpi" ? 1.25 : 1)));
+                    condition == "image-budget" ? 2 : 1)));
             await fixture.Ready();
         }
         using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
@@ -740,7 +779,7 @@ public sealed partial class SessionOverlapPanTests
                 var reason = condition switch
                 {
                     "budget" => "Budget", "borrowed" => "BorrowedSurface", "matrix" => "Matrix",
-                    "clip" => "ClipBounds", "zoom" => "Zoom", "dpi" => "Dpi",
+                    "clip" => "ClipBounds", "zoom" => "Zoom", "image-budget" => "Budget",
                     _ => throw new InvalidOperationException(condition)
                 };
                 var diagnostic = session.TileLayerContextForTesting!.AdmissionDiagnosticForTesting;

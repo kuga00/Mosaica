@@ -287,17 +287,25 @@ internal sealed class MultiSourceMapFrame : IDisposable
                 geometryStart = clock.Read();
                 if (retainedTiles is not null)
                 {
-                    Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
-                    if (groups is not null)
-                        SkiaTileLayerPresentation.DrawGroups(surface.Canvas, Viewport, retainedTiles, groups, checkCurrent,
-                            bounded, static error => error is ObsoleteFrameRenderException);
-                    else
+                    // BeginFrame applies DPI for canonical logical-coordinate drawing.
+                    // Retained tile source/destination rectangles are physical pixels.
+                    var saved = surface.Canvas.Save();
+                    try
                     {
-                        var items = _items.Select(item => new SkiaTileLayerLeasePresentationItem(
-                            item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
-                        SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles, items, checkCurrent,
-                            bounded, static error => error is ObsoleteFrameRenderException);
+                        surface.Canvas.Scale((float)(1 / Viewport.Metrics.DeviceScale));
+                        Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
+                        if (groups is not null)
+                            SkiaTileLayerPresentation.DrawGroups(surface.Canvas, Viewport, retainedTiles, groups, checkCurrent,
+                                bounded, static error => error is ObsoleteFrameRenderException);
+                        else
+                        {
+                            var items = _items.Select(item => new SkiaTileLayerLeasePresentationItem(
+                                item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
+                            SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles, items, checkCurrent,
+                                bounded, static error => error is ObsoleteFrameRenderException);
+                        }
                     }
+                    finally { surface.Canvas.RestoreToCount(saved); }
                 }
                 else if (!TryRenderGeometryRaster(surface, startMatrix, geometryTiming, isObsolete))
                     DrawCanonicalGeometry(frame, geometryTiming, isObsolete);

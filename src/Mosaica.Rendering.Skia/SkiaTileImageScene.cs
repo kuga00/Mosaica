@@ -37,7 +37,7 @@ internal sealed class TileSceneBudget(long limit = 64L * 1024 * 1024, int maxSce
 internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
     TileSceneBudget.Reservation reservation) : IDisposable
 {
-    internal readonly record struct Item(SharedTileImage.Reference Reference, TilePlacement Placement, int Layer);
+    internal readonly record struct Item(SharedTileImage.Reference Reference, TilePlacement Placement, int Layer, TileRasterLayout Layout);
     private readonly object _gate = new();
     private bool _disposed;
     private bool _ownerReleased;
@@ -60,17 +60,17 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var camera = viewport.Camera;
-            if (camera.Zoom != Math.Truncate(camera.Zoom) || viewport.Metrics.DeviceScale != 1
+            if (camera.Zoom != Math.Truncate(camera.Zoom)
                 || camera.BearingDegrees != 0 || camera.PaddingLogical != Insets.Zero
-                || items.Any(item => item.Placement.Tile.Z != camera.Zoom))
-                throw new ArgumentException("Scene requires matching integer zoom, DPI 1 and north-up.", nameof(viewport));
+                || items.Any(item => item.Layout.Zoom != camera.Zoom || item.Layout.DeviceScale != viewport.Metrics.DeviceScale))
+                throw new ArgumentException("Scene requires matching integer zoom, DPI and north-up.", nameof(viewport));
             var projector = new ScreenProjector(viewport);
             var positions = items.Select(item => projector.Project(new RenderInputPoint.World(
                 TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512))))).ToArray();
             if (positions.Any(p => !float.IsFinite((float)p.X) || !float.IsFinite((float)p.Y)))
                 throw new ArgumentException("Scene projection must be finite.", nameof(viewport));
             for (var index = 0; index < items.Length; index++)
-                canvas.DrawImage(items[index].Reference.Image, (float)positions[index].X, (float)positions[index].Y);
+                items[index].Layout.Draw(canvas, items[index].Reference.Image, projector, items[index].Placement);
         }
     }
 

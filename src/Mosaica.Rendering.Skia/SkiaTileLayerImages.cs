@@ -10,7 +10,7 @@ internal readonly record struct SkiaTileGroupLeaseItem(
     PreparedTileLease<SkiaPreparedTile> Lease, TilePlacement Placement, int FirstLayer, int LastLayer);
 
 /// <summary>
-/// Short-lived, single-threaded image owner for the matching integer zoom / DPI 1 experiment.
+/// Serialized image owner for matching integer zoom and explicit raster DPI.
 /// Bounded retained pixel bytes with explicit working-set retirement, not automatic eviction.
 /// Not suitable for an unbounded production session.
 /// </summary>
@@ -28,6 +28,19 @@ internal sealed class SkiaTileLayerImages : IDisposable
     // Newest prepared working set first; canonical order breaks ties. No clock/counter wrap.
     private List<Key> _recency = [];
     private bool _disposed;
+    private double _deviceScale = 1;
+
+    // Selection and the complete draw are serialized by the caller's existing gate.
+    internal void SetRasterScale(double deviceScale)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _ = new TileRasterLayout(0, 0, deviceScale);
+        _deviceScale = deviceScale;
+    }
+
+    private Key MakeKey(SkiaPreparedTile prepared, TilePlacement placement, int layer, int? last = null)
+        => new(prepared, placement, layer, last ?? layer, new TileRasterLayout(placement.Tile.Z, placement.Tile.Z, _deviceScale));
 
     internal SkiaTileLayerImages(SkiaTileRenderer renderer, SKColorType colorType,
         SkiaRenderSurfaceDiagnostics? diagnostics = null, long maxRetainedPixelBytes = 64L * 1024 * 1024)
@@ -66,11 +79,11 @@ internal sealed class SkiaTileLayerImages : IDisposable
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
         var image = SkiaTileLayerRaster.Create(_renderer, lease, placement, documentLayerIndex,
-            placement.Tile.Z, 1, _colorType, _diagnostics);
+            placement.Tile.Z, _deviceScale, _colorType, _diagnostics);
         TemporaryImageCount++;
         return image;
     }
-    // Fixed-format image pixels only; excludes prepared references, native overhead and temporary surfaces.
+    // Actual allocated image pixels only; excludes native overhead and temporary surfaces.
     internal long RetainedPixelBytes { get; private set; }
 
     // Borrowed until this image is explicitly retired or the owner is disposed; never Dispose it.
@@ -92,7 +105,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(prepared);
         prepared.ThrowIfDisposed();
-        var key = new Key(prepared, placement, documentLayerIndex);
+        var key = MakeKey(prepared, placement, documentLayerIndex);
         return GetOrCreateCore(key);
     }
 
@@ -112,9 +125,9 @@ internal sealed class SkiaTileLayerImages : IDisposable
     {
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var (_, layers, _) = ValidateGroup(lease, placement, firstLayer, lastLayer);
+        var (key, layers, _) = ValidateGroup(lease, placement, firstLayer, lastLayer);
         var image = SkiaTileLayerRaster.CreateGroup(_renderer, lease, placement, layers,
-            placement.Tile.Z, 1, _colorType, _diagnostics);
+            placement.Tile.Z, key.Layout.DeviceScale, _colorType, _diagnostics);
         TemporaryImageCount++;
         return image;
     }
@@ -136,13 +149,13 @@ internal sealed class SkiaTileLayerImages : IDisposable
     private SKImage GetOrCreateCore(Key key, PreparedTileLease<SkiaPreparedTile>? lease = null, int[]? layers = null)
     {
         if (_images.TryGetValue(key, out var retained)) return retained.Image;
-        if (_maxRetainedPixelBytes - RetainedPixelBytes < ImagePixelBytes)
+        if (_maxRetainedPixelBytes - RetainedPixelBytes < key.Layout.PixelBytes)
             throw new InvalidOperationException("The retained tile-layer pixel budget is exhausted.");
         var image = lease is null
             ? SkiaTileLayerRaster.Create(_renderer, key.Prepared, key.Placement, key.Layer,
-                key.Placement.Tile.Z, 1, _colorType, _diagnostics)
+                key.Layout.Zoom, key.Layout.DeviceScale, _colorType, _diagnostics)
             : SkiaTileLayerRaster.CreateGroup(_renderer, lease, key.Placement, layers!,
-                key.Placement.Tile.Z, 1, _colorType, _diagnostics);
+                key.Layout.Zoom, key.Layout.DeviceScale, _colorType, _diagnostics);
         try
         {
             _images.Add(key, new SharedTileImage(image));
@@ -153,7 +166,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             throw;
         }
         GeneratedImageCount++;
-        RetainedPixelBytes += ImagePixelBytes;
+        RetainedPixelBytes += key.Layout.PixelBytes;
         if (!_recency.Contains(key, new KeyComparer())) _recency.Add(key);
         return image;
     }
@@ -181,7 +194,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             if (item.DocumentLayerIndex < previousLayer) throw new ArgumentException("Items must be in document order.", nameof(items));
             previousLayer = item.DocumentLayerIndex;
             using var pin = item.Lease.AcquireDrawPin();
-            var key = new Key(pin.Raw, item.Placement, item.DocumentLayerIndex);
+            var key = MakeKey(pin.Raw, item.Placement, item.DocumentLayerIndex);
             if (item.Placement.Tile != pin.Raw.Key.Tile) throw new ArgumentException("Placement must match prepared tile.", nameof(items));
             if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.DocumentLayerIndex)) continue;
             if (seen.Add(key)) keys.Add(key);
@@ -222,7 +235,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
     private SkiaTileImageScene? AcquireScene(List<Key> keys, TileSceneBudget budget)
     {
         if (keys.Count == 0) return null;
-        var reservation = budget.TryReserve(checked(keys.Count * ImagePixelBytes));
+        var reservation = budget.TryReserve(keys.Sum(key => key.Layout.PixelBytes));
         if (reservation is null) return null;
         var acquired = new List<SkiaTileImageScene.Item>();
         try
@@ -231,7 +244,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             {
                 if (!_images.TryGetValue(key, out var cached)) return null;
                 var reference = cached.Acquire();
-                try { acquired.Add(new(reference, key.Placement, key.Layer)); }
+                try { acquired.Add(new(reference, key.Placement, key.Layer, key.Layout)); }
                 catch { reference.Dispose(); throw; }
             }
             var scene = new SkiaTileImageScene(acquired.ToArray(), reservation);
@@ -271,7 +284,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == item.DocumentLayerIndex))
                 throw new ArgumentException("The required layer must have a drawable.", nameof(items));
             if (!SkiaTileLayerRaster.HasDrawWork(prepared, item.Placement, item.DocumentLayerIndex)) continue;
-            keys.Add(new Key(prepared, item.Placement, item.DocumentLayerIndex));
+            keys.Add(MakeKey(prepared, item.Placement, item.DocumentLayerIndex));
         }
         ApplyWorkingSet(keys, bounded, checkCurrent, retainOffscreen);
     }
@@ -297,16 +310,25 @@ internal sealed class SkiaTileLayerImages : IDisposable
     {
         var required = new HashSet<Key>(new KeyComparer());
         var currentOrder = new List<Key>();
-        var capacity = _maxRetainedPixelBytes / ImagePixelBytes;
+        long reserved = 0;
         foreach (var key in keys)
-            if ((!bounded || required.Count < capacity) && required.Add(key)) currentOrder.Add(key);
+        {
+            if (required.Contains(key)) continue;
+            if (bounded && key.Layout.PixelBytes > _maxRetainedPixelBytes - reserved) continue;
+            required.Add(key); currentOrder.Add(key);
+            reserved = checked(reserved + key.Layout.PixelBytes);
+        }
         var retained = new HashSet<Key>(required, new KeyComparer());
         var nextRecency = new List<Key>(currentOrder);
         if (bounded && retainOffscreen)
             foreach (var key in _recency)
             {
-                if (retained.Count >= capacity) break;
-                if (_images.ContainsKey(key) && retained.Add(key)) nextRecency.Add(key);
+                if (key.Layout.PixelBytes > _maxRetainedPixelBytes - reserved) continue;
+                if (_images.ContainsKey(key) && retained.Add(key))
+                {
+                    reserved += key.Layout.PixelBytes;
+                    nextRecency.Add(key);
+                }
             }
         checkCurrent?.Invoke();
         var retired = _images.Keys.Where(key => !retained.Contains(key)).ToArray();
@@ -314,7 +336,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         {
             _images[key].Dispose();
             _images.Remove(key);
-            RetainedPixelBytes -= ImagePixelBytes;
+            RetainedPixelBytes -= key.Layout.PixelBytes;
         }
         _boundedSelection = bounded ? required : null;
         // Successful preparation counts as use even if the subsequent draw fails.
@@ -337,7 +359,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         if (_boundedSelection is null)
             throw new InvalidOperationException("Prepare a bounded working set before drawing it.");
         image = null;
-        if (!_boundedSelection.Contains(new Key(prepared, placement, documentLayerIndex))) return false;
+        if (!_boundedSelection.Contains(MakeKey(prepared, placement, documentLayerIndex))) return false;
         image = GetOrCreate(prepared, placement, documentLayerIndex);
         return true;
     }
@@ -366,7 +388,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             throw new InvalidOperationException("The tile-layer image owner is bound to its creation thread.");
     }
 
-    private static (Key Key, int[] Layers, bool Work) ValidateGroup(
+    private (Key Key, int[] Layers, bool Work) ValidateGroup(
         PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement, int first, int last)
     {
         ArgumentNullException.ThrowIfNull(lease);
@@ -388,20 +410,17 @@ internal sealed class SkiaTileLayerImages : IDisposable
         var work = false;
         foreach (var layer in layers)
             work |= SkiaTileLayerRaster.HasDrawWork(prepared, placement, layer);
-        return (new Key(prepared, placement, first, last), layers, work);
+        return (MakeKey(prepared, placement, first, last), layers, work);
     }
 
-    private readonly record struct Key(SkiaPreparedTile Prepared, TilePlacement Placement, int Layer, int LastLayer)
-    {
-        internal Key(SkiaPreparedTile prepared, TilePlacement placement, int layer) : this(prepared, placement, layer, layer) { }
-    }
+    private readonly record struct Key(SkiaPreparedTile Prepared, TilePlacement Placement, int Layer, int LastLayer, TileRasterLayout Layout);
 
     private sealed class KeyComparer : IEqualityComparer<Key>
     {
         public bool Equals(Key x, Key y) => ReferenceEquals(x.Prepared, y.Prepared)
-            && x.Placement == y.Placement && x.Layer == y.Layer && x.LastLayer == y.LastLayer;
+            && x.Placement == y.Placement && x.Layer == y.Layer && x.LastLayer == y.LastLayer && x.Layout == y.Layout;
 
         public int GetHashCode(Key key) => HashCode.Combine(
-            RuntimeHelpers.GetHashCode(key.Prepared), key.Placement, key.Layer, key.LastLayer);
+            RuntimeHelpers.GetHashCode(key.Prepared), key.Placement, key.Layer, key.LastLayer, key.Layout);
     }
 }

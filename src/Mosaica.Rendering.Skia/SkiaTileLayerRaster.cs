@@ -7,7 +7,7 @@ using SkiaSharp;
 namespace Mosaica.Rendering.Skia;
 
 /// <summary>
-/// Internal extraction experiment: one tile/layer at its data zoom, DPI 1, north-up.
+/// Rasterizes a tile/layer at its data zoom and requested DPI, north-up.
 /// Does not cache, retain prepared data, or change the supplied style.
 /// </summary>
 internal static class SkiaTileLayerRaster
@@ -121,8 +121,9 @@ internal static class SkiaTileLayerRaster
     {
         ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(prepared);
-        if (zoom != placement.Tile.Z || deviceScale != 1)
-            throw new ArgumentOutOfRangeException(nameof(zoom), "Only tiles at their data zoom / DPI 1 are supported.");
+        if (zoom != placement.Tile.Z)
+            throw new ArgumentOutOfRangeException(nameof(zoom), "Only tiles at their data zoom are supported.");
+        var layout = new TileRasterLayout(zoom, placement.Tile.Z, deviceScale);
         if (colorType is not (SKColorType.Bgra8888 or SKColorType.Rgba8888))
             throw new ArgumentOutOfRangeException(nameof(colorType));
         if (placement.Tile != prepared.Key.Tile)
@@ -142,7 +143,7 @@ internal static class SkiaTileLayerRaster
             drawWork[i] = !group || HasDrawWork(prepared, placement, layer);
         }
 
-        var raster = SKSurface.Create(new SKImageInfo(512, 512, colorType, SKAlphaType.Premul))
+        var raster = SKSurface.Create(new SKImageInfo(layout.PixelSide, layout.PixelSide, colorType, SKAlphaType.Premul))
             ?? throw new InvalidOperationException("Could not create the tile-layer raster.");
         SKImage? candidate = null;
         SkiaRenderSurface? surface = null;
@@ -151,12 +152,12 @@ internal static class SkiaTileLayerRaster
         try
         {
             diagnostics?.RecordOwnedSurfaceCreate();
-            surface = SkiaRenderSurface.Borrow(raster.Canvas, new SizeD(512, 512), new PhysicalPoint(0, 0));
+            surface = SkiaRenderSurface.Borrow(raster.Canvas, new SizeD(layout.PixelSide, layout.PixelSide), new PhysicalPoint(0, 0));
             surface.Canvas.Clear(SKColors.Transparent);
             var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
                 new TileGeometryContext(placement, 512));
             var viewport = new ViewportSnapshot(new CameraState(center, zoom, 0, Insets.Zero),
-                new ViewportMetrics(new SizeD(512, 512), deviceScale));
+                new ViewportMetrics(new SizeD(layout.LogicalCore, layout.LogicalCore), deviceScale));
             frame = renderer.BeginFrame(surface, viewport);
             frameObserverForTesting?.Invoke(frame);
             for (var i = 0; i < layers.Length; i++)
@@ -164,6 +165,7 @@ internal static class SkiaTileLayerRaster
             var completedFrame = frame;
             frame = null;
             completedFrame.Dispose();
+            TileRasterEdge.Extend(raster, layout, hooks?.Edge);
             candidate = raster.Snapshot();
             hooks?.AfterSnapshot?.Invoke(candidate);
             diagnostics?.RecordSnapshot();
@@ -194,6 +196,7 @@ internal static class SkiaTileLayerRaster
 
 internal sealed class SkiaTileRasterTestHooks
 {
+    internal TileRasterEdgeHooks? Edge { get; init; }
     internal Action<SKImage>? AfterSnapshot { get; init; }
     internal Action? AfterSurfaceDisposed { get; init; }
     internal Action? AfterDiagnostics { get; init; }

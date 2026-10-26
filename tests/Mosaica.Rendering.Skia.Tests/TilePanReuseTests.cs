@@ -1072,7 +1072,10 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
         SkiaTileLayerLeasePresentationItem[] mixed = [valid[0], new(second, new(new TileId(3, 1, 1), 0), 1)];
         Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, viewport, freshOwner, mixed));
         var dpi2 = new ViewportSnapshot(viewport.Camera, new ViewportMetrics(new SizeD(64, 64), 2));
-        Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, dpi2, freshOwner, valid));
+        using var dpiSurface = SKSurface.Create(new SKImageInfo(128,128,info.ColorType,SKAlphaType.Premul));
+        using var dpiOwner = new SkiaTileLayerImages(renderer, info.ColorType);
+        SkiaTileLayerPresentation.Draw(dpiSurface.Canvas, dpi2, dpiOwner, valid);
+        Assert.Equal(4 * SkiaTileLayerImages.ImagePixelBytes, dpiOwner.RetainedPixelBytes);
         var fractionalOrigin = new ViewportSnapshot(
             new CameraState(WorldAtPixel(784.25, 688), 2, 0, Insets.Zero), viewport.Metrics);
         using var fractionalSurface = SKSurface.Create(info);
@@ -1086,7 +1089,7 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
         Assert.Throws<ObjectDisposedException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, viewport, owner, disposed));
         Assert.Equal(0, freshOwner.GeneratedImageCount);
         Assert.Equal(2, owner.GeneratedImageCount);
-        Assert.Equal(8, acquired);
+        Assert.Equal(9, acquired); // The added DPI2 draw holds one pin across classification/acquisition.
         using var rejectedImage = rejected.Snapshot();
         using var rejectedPixels = SKBitmap.FromImage(rejectedImage);
         Assert.All(rejectedPixels.Pixels, color => Assert.Equal(SKColors.Lime, color));
@@ -1619,11 +1622,11 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
         Assert.Equal(SKColors.Lime, a.GetPixel(0, 0));
         Assert.Equal(SKColors.Lime, a.GetPixel(2, 0));
         var unsupported = new ViewportSnapshot(viewport.Camera, new ViewportMetrics(new SizeD(64, 64), 2));
-        Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(forward.Canvas, unsupported, owner, ordered));
+        SkiaTileLayerPresentation.Draw(forward.Canvas, unsupported, owner, ordered);
         var fractional = new ViewportSnapshot(
             new CameraState(WorldAtPixel(784.25, 688), 2, 0, Insets.Zero), viewport.Metrics);
         SkiaTileLayerPresentation.Draw(forward.Canvas, fractional, owner, ordered);
-        Assert.Equal(2, owner.GeneratedImageCount);
+        Assert.Equal(4, owner.GeneratedImageCount);
         prepared.ThrowIfDisposed();
     }
 
@@ -1740,8 +1743,8 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
         prepared.ThrowIfDisposed();
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 3, 1, SKColorType.Bgra8888));
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 2, 1.75, SKColorType.Bgra8888));
+        using var highDpi = SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 2, 1.75, SKColorType.Bgra8888);
+        Assert.Equal(896, highDpi.Width);
     }
 
     [Fact]

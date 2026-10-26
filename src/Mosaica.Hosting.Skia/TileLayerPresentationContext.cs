@@ -46,7 +46,8 @@ internal sealed class TileLayerPresentationContext : IDisposable
             if (_colorType != SKColorType.Rgba8888 || !double.IsFinite(camera.Zoom)
                 || camera.Zoom < 0 || camera.Zoom > 30 || camera.Zoom != Math.Truncate(camera.Zoom)
                 || camera.BearingDegrees != 0 || camera.PaddingLogical != Insets.Zero
-                || view.Metrics.DeviceScale != 1) return null;
+                || !TryLayout(view, out _)) return null;
+            _images.SetRasterScale(view.Metrics.DeviceScale);
             var projector = new ScreenProjector(view);
             foreach (var item in frame.Items)
             {
@@ -120,21 +121,26 @@ internal sealed class TileLayerPresentationContext : IDisposable
             return false;
         }
         if (frame.Items.Count == 0) return Reject("Empty");
-        if (_maxRetainedPixelBytes < SkiaTileLayerImages.ImagePixelBytes) return Reject("Budget");
         if (!double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30
             || camera.Zoom != Math.Truncate(camera.Zoom)) return Reject("Zoom");
+        if (!TryLayout(viewport, out var layout)) return Reject("RasterLayout");
+        if (_maxRetainedPixelBytes < layout.PixelBytes) return Reject("Budget");
         if (camera.BearingDegrees != 0) return Reject("Bearing");
         if (camera.PaddingLogical != Insets.Zero) return Reject("Padding");
-        if (viewport.Metrics.DeviceScale != 1) return Reject("Dpi");
         if (surface.IsFaulted) return Reject("FaultedSurface");
         if (surface.OwnedSurface is not { } owned) return Reject("BorrowedSurface");
         if (surface.ViewportOriginPhysical != new PhysicalPoint(0, 0)) return Reject("SurfaceOrigin", surface.ViewportOriginPhysical.ToString());
-        if (surface.BackingSize != size) return Reject("BackingSize", surface.BackingSize.ToString());
-        if (size.Width != Math.Truncate(size.Width) || size.Height != Math.Truncate(size.Height)
-            || size.Width <= 0 || size.Height <= 0) return Reject("PixelDimensions");
+        // Projection uses the exact extent; allocation and clip use CreateOwned's ceil extent.
+        if (!double.IsFinite(size.Width) || !double.IsFinite(size.Height)
+            || size.Width <= 0 || size.Height <= 0
+            || Math.Ceiling(size.Width) > int.MaxValue || Math.Ceiling(size.Height) > int.MaxValue)
+            return Reject("PixelDimensions");
+        var pixelWidth = Math.Max(1, checked((int)Math.Ceiling(size.Width)));
+        var pixelHeight = Math.Max(1, checked((int)Math.Ceiling(size.Height)));
+        if (surface.BackingSize != new SizeD(pixelWidth, pixelHeight)) return Reject("BackingSize", surface.BackingSize.ToString());
         if (surface.Canvas.TotalMatrix != SKMatrix.Identity) return Reject("Matrix");
         if (!surface.Canvas.IsClipRect) return Reject("NonRectangularClip");
-        if (surface.Canvas.DeviceClipBounds != new SKRectI(0, 0, (int)size.Width, (int)size.Height)) return Reject("ClipBounds");
+        if (surface.Canvas.DeviceClipBounds != new SKRectI(0, 0, pixelWidth, pixelHeight)) return Reject("ClipBounds");
         using var pixels = owned.PeekPixels();
         if (pixels is null) return Reject("NoPixels");
         if (pixels.Info.ColorType != _colorType) return Reject("ColorType", pixels.Info.ColorType.ToString());
@@ -188,6 +194,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 var items = frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
                     item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
                 var groups = frame.GetGeometryGroups();
+                _images.SetRasterScale(frame.Viewport.Metrics.DeviceScale);
                 FrameRenderObsolescence.Check(isObsolete);
                 BeforeRetirementForTesting?.Invoke();
                 FrameRenderObsolescence.Check(isObsolete);
@@ -220,5 +227,14 @@ internal sealed class TileLayerPresentationContext : IDisposable
         if (Monitor.TryEnter(_gate)) return;
         ContentionForTesting?.Invoke();
         Monitor.Enter(_gate);
+    }
+
+    private static bool TryLayout(ViewportSnapshot view, out TileRasterLayout layout)
+    {
+        layout = default;
+        var z = view.Camera.Zoom;
+        if (!double.IsFinite(z) || z < 0 || z > 30 || z != Math.Truncate(z)) return false;
+        try { layout = new TileRasterLayout(z, (int)z, view.Metrics.DeviceScale); return true; }
+        catch (ArgumentOutOfRangeException) { return false; }
     }
 }

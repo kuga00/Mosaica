@@ -8,6 +8,62 @@ namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed class TileGroupCacheTests
 {
+    [Theory]
+    [InlineData(1)] [InlineData(1.25)] [InlineData(1.75)] [InlineData(2)]
+    [InlineData(1.0001)]
+    public void HighDpiPanAndSceneReuseActualPixelsAndRejectDifferentDpi(double dpi)
+    {
+        using var a=new Fixture(); using var b=new Fixture(2);
+        var layout=new TileRasterLayout(2,2,dpi);
+        using var owner=new SkiaTileLayerImages(a.Renderer,SKColorType.Rgba8888,maxRetainedPixelBytes:layout.PixelBytes*2);
+        owner.SetRasterScale(dpi);
+        owner.PrepareBoundedGroupWorkingSet([a.Item(),b.Item()],retainOffscreen:true);
+        var ai=owner.GetOrCreateGroup(a.Lease,a.Placement,0,1);
+        var bi=owner.GetOrCreateGroup(b.Lease,b.Placement,0,1);
+        Assert.Equal(layout.PixelSide,ai.Width);
+        Assert.Equal(layout.PixelBytes*2,owner.RetainedPixelBytes);
+        var budget=new TileSceneBudget(layout.PixelBytes*2);
+        using var scene=owner.TryAcquireGroupScene([a.Item(),a.Item(),b.Item()],budget);
+        Assert.NotNull(scene); Assert.Equal((layout.PixelBytes*2,1),budget.Used);
+        owner.PrepareBoundedGroupWorkingSet([b.Item()],retainOffscreen:true);
+        owner.PrepareBoundedGroupWorkingSet([a.Item()],retainOffscreen:true);
+        Assert.Same(ai,owner.GetOrCreateGroup(a.Lease,a.Placement,0,1));
+        Assert.Same(bi,owner.GetOrCreateGroup(b.Lease,b.Placement,0,1));
+        Assert.Equal(2,owner.GeneratedImageCount);
+        using var raster=SKSurface.Create(new SKImageInfo(layout.PixelSide,layout.PixelSide,SKColorType.Rgba8888,SKAlphaType.Premul))!;
+        var center=TileGrid.TileLocalToWorld(new TileLocalPoint(256,256),new TileGeometryContext(a.Placement,512));
+        var view=new ViewportSnapshot(new CameraState(center,2,0,Insets.Zero),new ViewportMetrics(new SizeD(512,512),dpi));
+        scene!.Draw(raster.Canvas,view);
+        using var actualImage=raster.Snapshot(); using var actual=SKBitmap.FromImage(actualImage);
+        using var expected=SKBitmap.FromImage(ai);
+        Assert.Equal(expected.Bytes,actual.Bytes);
+        Assert.Throws<ArgumentException>(()=>scene.Draw(raster.Canvas,new(view.Camera,new ViewportMetrics(new SizeD(512,512),dpi+.125))));
+        owner.Dispose(); Assert.NotEqual(IntPtr.Zero,ai.Handle);
+        scene.Dispose(); Assert.Equal(IntPtr.Zero,ai.Handle); Assert.Equal((0L,0),budget.Used);
+    }
+
+    [Fact]
+    public void DpiKeysAndWorkingSetUseDifferentActualByteCosts()
+    {
+        using var a=new Fixture();
+        var low=new TileRasterLayout(2,2,1); var high=new TileRasterLayout(2,2,1.75);
+        using var owner=new SkiaTileLayerImages(a.Renderer,SKColorType.Rgba8888,maxRetainedPixelBytes:low.PixelBytes+high.PixelBytes);
+        owner.PrepareBoundedGroupWorkingSet([a.Item()],retainOffscreen:true);
+        var first=owner.GetOrCreateGroup(a.Lease,a.Placement,0,1);
+        owner.SetRasterScale(1.75);
+        owner.PrepareBoundedGroupWorkingSet([a.Item()],retainOffscreen:true);
+        var second=owner.GetOrCreateGroup(a.Lease,a.Placement,0,1);
+        Assert.NotSame(first,second);
+        Assert.Equal(low.PixelBytes+high.PixelBytes,owner.RetainedPixelBytes);
+        owner.SetRasterScale(1);
+        owner.PrepareBoundedGroupWorkingSet([a.Item()],retainOffscreen:true);
+        Assert.Same(first,owner.GetOrCreateGroup(a.Lease,a.Placement,0,1));
+        var tooSmall=new TileSceneBudget(high.PixelBytes-1);
+        owner.SetRasterScale(1.75);
+        Assert.Null(owner.TryAcquireGroupScene([a.Item()],tooSmall));
+        Assert.Equal((0L,0),tooSmall.Used);
+    }
+
     private sealed class Fixture : IDisposable
     {
         internal readonly SkiaTileRenderer Renderer = new();

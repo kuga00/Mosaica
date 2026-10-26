@@ -27,6 +27,54 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class D1PresentationAdapterTests
 {
     [Theory]
+    [InlineData(1)] [InlineData(1.25)] [InlineData(1.75)] [InlineData(2)]
+    public async Task RetainedSceneOnDpiCanvasPreservesPhysicalPositionClipAndTransform(double dpi)
+    {
+        var tile=new TileId(3,4,4); var placement=new TilePlacement(tile,0);
+        var center=TileGrid.TileLocalToWorld(new TileLocalPoint(256,256),new TileGeometryContext(placement,512));
+        var view=new ViewportSnapshot(new CameraState(center,3,0,Insets.Zero),new ViewportMetrics(new SizeD(128,128),dpi));
+        var document=StyleDocumentContext.Load(Encoding.UTF8.GetBytes("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+            {"id":"r","type":"fill","source":"s","source-layer":"roads","paint":{"fill-color":"#ff0000"}}]}
+            """),new StyleBaseLocation("base"));
+        await using var session=new MultiSourceMapSession(view,enableRetainedTilePresentation:true);
+        var source=new Source("s",MvtTile("roads",512,MvtFeature(3,
+            [MoveTo(1),ZigZag(220),ZigZag(230),LineTo(3),ZigZag(50),0,0,ZigZag(50),ZigZag(-50),0,15])));
+        session.SetContent(document.Style,new StyleRuntimeBinding(document,new Resolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(),"s"),source)]);
+        session.Start();
+        MultiSourceMapFrame? frame=null;
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while(frame is null)
+        {
+            var current=session.TryAcquireFrame();
+            if(current is { IsComplete:true }) frame=current;
+            else { current?.Dispose(); await Task.Delay(10,timeout.Token); }
+        }
+        using var heldFrame=frame;
+        using var buffer=SkiaRenderSurface.CreateOwned(view.Metrics);
+        frame.Render(buffer);
+        const BindingFlags internalFlags=BindingFlags.Instance|BindingFlags.NonPublic;
+        var tileContext=session.TileLayerContextForTesting!;
+        using var scene=Assert.IsAssignableFrom<IDisposable>(tileContext.GetType()
+            .GetMethod("TryAcquireCompleteScene",internalFlags)!.Invoke(tileContext,[frame]));
+        Assert.NotNull(scene);
+        using var feature=new InjectedSkiaFeature(128,128,dpi);
+        var sceneReference=scene.GetType().GetMethod("AcquireReference",internalFlags)!.Invoke(scene,null)!;
+        using(var operation=(RetainedTileDrawOperation)typeof(RetainedTileDrawOperation).GetConstructors(
+            BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic).Single().Invoke(
+                [sceneReference,new Size(128,128),new RetainedTileDisplayState(view),(Action<ViewportSnapshot>)(_=>{})]))
+            operation.RenderForTesting(feature);
+        using var pixels=feature.Snapshot();
+        Assert.Equal(SKColors.Red,pixels.GetPixel((int)(50*dpi),(int)(64*dpi)));
+        Assert.Equal(InjectedSkiaFeature.Sentinel,pixels.GetPixel((int)(110*dpi),(int)(110*dpi)));
+        using var nativeLease=feature.Lease();
+        Assert.Equal((float)dpi,nativeLease.SkCanvas.TotalMatrix.ScaleX);
+        Assert.Equal((float)dpi,nativeLease.SkCanvas.TotalMatrix.ScaleY);
+        Assert.Equal(new SKRectI(0,0,(int)(128*dpi),(int)(128*dpi)),nativeLease.SkCanvas.DeviceClipBounds);
+    }
+
+    [Theory]
     [InlineData("symbol")]
     [InlineData("overlay")]
     [InlineData("throw")]
@@ -11011,8 +11059,8 @@ public sealed class D1PresentationAdapterTests
         Assert.Equal(visible.Max(p => p.Tile.Y) + 1, expanded.Max(p => p.Tile.Y));
         Assert.Equal(new SizeD(1344, 1344), PanBufferViewport.Create(camera,
             new MapViewport(320, 320, 1), setup.Content, true).Metrics.LogicalSize);
-        Assert.Throws<ArgumentException>(() => PanBufferViewport.Create(camera,
-            new MapViewport(1200, 900, 1.75), setup.Content, true));
+        Assert.Equal(1.75, PanBufferViewport.Create(camera,
+            new MapViewport(1200, 900, 1.75), setup.Content, true).Metrics.DeviceScale);
         Assert.Throws<ArgumentException>(() => PanBufferViewport.Create(new MapCamera(camera.Center, 12.25), input, setup.Content, true));
         Assert.Throws<ArgumentOutOfRangeException>(() => PanBufferViewport.Create(camera,
             new MapViewport(4000, 4000, 1), setup.Content, true));

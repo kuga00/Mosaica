@@ -2920,7 +2920,7 @@ public sealed partial class MapControl
 
     private void MovePanPreviewVisualCenter(Point previous, Point current)
     {
-        InvalidateTilePreviewDisplay();
+        UpdateTilePreviewPosition();
         if (_panPreviewImage is not { } preview) return;
         _presentationAdapter?.ClearPreviewDrawnMapping();
         var visualCenter = _panPreviewVisualCenter

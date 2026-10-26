@@ -3,6 +3,7 @@ using Avalonia.Media;
 using Avalonia.Rendering.SceneGraph;
 using Avalonia.Skia;
 using Mosaica.Core;
+using Mosaica.Control;
 using Mosaica.Rendering.Skia;
 using Mosaica.Style;
 
@@ -13,7 +14,9 @@ public sealed partial class MapControl
     private readonly object _tilePreviewGate = new();
     private SkiaTileImageScene? _tilePreviewScene;
     private PanBufferWork? _tilePreviewWork;
-    private PanPreviewDisplayEligibility? _tilePreviewEligibility;
+    private RetainedTileDisplayState? _tilePreviewEligibility;
+    private MapContent? _tilePreviewContent;
+    private AvaloniaMapPresentationAdapter? _tilePreviewAdapter;
     internal int RetainedTilePreviewDrawsForTesting;
     internal ViewportSnapshot? RetainedTilePreviewViewportForTesting;
     internal Action<RetainedTileDrawOperation>? RetainedTileSinkForTesting { get; set; }
@@ -24,22 +27,35 @@ public sealed partial class MapControl
         {
             _tilePreviewEligibility?.Invalidate();
             _tilePreviewEligibility = null;
+            _tilePreviewContent = null;
+            _tilePreviewAdapter = null;
             RetainedTilePreviewViewportForTesting = null;
         }
     }
 
-    private void RetireTilePreview()
+    private void UpdateTilePreviewPosition()
+    {
+        var viewport = GetInputViewport();
+        lock (_tilePreviewGate) _tilePreviewEligibility?.Update(viewport);
+    }
+
+    private bool CanKeepTilePreviewDisplay(PanBufferWork work, ViewportSnapshot target)
+        => ReferenceEquals(_tilePreviewContent, work.Candidate.Snapshot.Content)
+            && ReferenceEquals(_tilePreviewAdapter, work.Adapter)
+            && _tilePreviewEligibility?.IsCompatible(target) == true;
+
+    private void RetireTilePreview(bool invalidateDisplay = true)
     {
         lock (_tilePreviewGate)
         {
-            InvalidateTilePreviewDisplay();
+            if (invalidateDisplay) InvalidateTilePreviewDisplay();
             _tilePreviewScene?.Dispose();
             _tilePreviewScene = null;
             _tilePreviewWork = null;
         }
     }
 
-    // Only a captured-pointer pan uses this temporary display. Its target is
+    // Only a captured-pointer pan uses this temporary display. Its live target is
     // exactly GetInputViewport, so pointer deltas and wheel anchors use the same
     // world-to-screen mapping; release invalidates it before emitting new input.
     private bool TryRenderRetainedTilePreview(DrawingContext context)
@@ -81,18 +97,21 @@ public sealed partial class MapControl
             {
                 if (acquired is not null)
                 {
-                    RetireTilePreview();
+                    RetireTilePreview(invalidateDisplay: !CanKeepTilePreviewDisplay(work, target));
                     _tilePreviewScene = acquired;
                     acquired = null;
                     _tilePreviewWork = work;
                 }
-                var eligibility = _tilePreviewEligibility ??= new PanPreviewDisplayEligibility();
-                operation = new RetainedTileDrawOperation(_tilePreviewScene!.AcquireReference(), target,
-                    Bounds.Size, eligibility, () =>
+                var eligibility = _tilePreviewEligibility ??= new RetainedTileDisplayState(target);
+                _tilePreviewContent = content;
+                _tilePreviewAdapter = adapter;
+                eligibility.Update(target);
+                operation = new RetainedTileDrawOperation(_tilePreviewScene!.AcquireReference(),
+                    Bounds.Size, eligibility, drawnViewport =>
                     {
                         if (!eligibility.IsEligible) return;
                         Interlocked.Increment(ref RetainedTilePreviewDrawsForTesting);
-                        RetainedTilePreviewViewportForTesting = target;
+                        RetainedTilePreviewViewportForTesting = drawnViewport;
                     });
             }
             if (!work.IsValid || !adapter.IsFrameCurrent(work.Candidate.Identity))
@@ -113,9 +132,45 @@ public sealed partial class MapControl
     }
 }
 
+// Pointer positions are atomically replaceable without waiting for native draw.
+// Draw/revoke share one gate so release cannot overtake an admitted native draw.
+// No callback acquires the control/cache gate while this gate is held.
+internal sealed class RetainedTileDisplayState(ViewportSnapshot viewport)
+{
+    private readonly object _gate = new();
+    private bool _eligible = true;
+    private readonly ViewportSnapshot _shape = viewport;
+    private ViewportSnapshot _viewport = viewport;
+    internal bool IsEligible { get { lock (_gate) return _eligible; } }
+    internal bool IsCompatible(ViewportSnapshot next)
+        => Volatile.Read(ref _eligible) && next.Camera.Zoom == _shape.Camera.Zoom
+            && next.Metrics == _shape.Metrics
+            && next.Camera.BearingDegrees == _shape.Camera.BearingDegrees
+            && next.Camera.PaddingLogical == _shape.Camera.PaddingLogical;
+    internal void Update(ViewportSnapshot next)
+    {
+        if (!Volatile.Read(ref _eligible)) return;
+        if (!IsCompatible(next))
+        { Invalidate(); return; }
+        // A concurrent Invalidate can precede this write; no write can restore
+        // eligibility. Each admitted draw reads the position exactly once.
+        Volatile.Write(ref _viewport, next);
+    }
+    internal void Invalidate() { lock (_gate) Volatile.Write(ref _eligible, false); }
+    internal bool TryDraw(Action<ViewportSnapshot> draw)
+    {
+        lock (_gate)
+        {
+            if (!_eligible) return false;
+            draw(Volatile.Read(ref _viewport));
+            return true;
+        }
+    }
+}
+
 internal sealed class RetainedTileDrawOperation(SkiaTileImageScene.Reference reference,
-    ViewportSnapshot viewport, Size visible, PanPreviewDisplayEligibility eligibility,
-    Action drawn) : ICustomDrawOperation
+    Size visible, RetainedTileDisplayState eligibility,
+    Action<ViewportSnapshot> drawn) : ICustomDrawOperation
 {
     private readonly object _gate = new();
     private bool _disposed;
@@ -133,7 +188,7 @@ internal sealed class RetainedTileDrawOperation(SkiaTileImageScene.Reference ref
         {
             if (_disposed || !eligibility.IsEligible) return;
             if (feature is null) return;
-            var didDraw = eligibility.TryDraw(() =>
+            eligibility.TryDraw(viewport =>
             {
                 using var lease = feature.Lease();
                 var canvas = lease.SkCanvas;
@@ -144,8 +199,8 @@ internal sealed class RetainedTileDrawOperation(SkiaTileImageScene.Reference ref
                     reference.Draw(canvas, viewport);
                 }
                 finally { canvas.RestoreToCount(save); }
+                drawn(viewport);
             });
-            if (didDraw) drawn();
         }
     }
     public void Dispose()

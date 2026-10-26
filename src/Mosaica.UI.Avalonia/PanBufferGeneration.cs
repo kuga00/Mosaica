@@ -134,7 +134,7 @@ public sealed partial class MapControl
     private void FinishPanBufferGeneration(PanBufferWork work, FrameTraceContext? trace)
     {
         if (!ReferenceEquals(_panBufferWork, work)) return;
-        RetireTilePreview();
+        var keepDisplay = false;
         try
         {
             var candidate = work.Candidate;
@@ -168,9 +168,13 @@ public sealed partial class MapControl
             // Visual center is deliberately unchanged. The new source
             // viewport plus that center gives the same grabbed world point.
             previous!.Dispose();
+            keepDisplay = work.Error is null && CanKeepTilePreviewDisplay(work, GetInputViewport());
         }
         finally
         {
+            // Ownership can retire at generation completion; queued display
+            // remains valid through compatible handoff until real invalidation.
+            RetireTilePreview(invalidateDisplay: !keepDisplay);
             work.Invalidate();
             work.Adapter.CompletePanBufferCandidate(work.Candidate.Identity.SessionGeneration);
             _panBufferWork = null;

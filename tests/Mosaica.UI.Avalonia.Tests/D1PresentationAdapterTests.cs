@@ -111,7 +111,27 @@ public sealed class D1PresentationAdapterTests
                     using var pixels = Decode(capture);
                     Assert.True(IsRed(pixels.GetPixel(384, 160)));
                 }
-                if (boundary == "release") window.MouseUp(new Point(1408, 160), MouseButton.Left);
+                if (boundary == "release")
+                {
+                    var queued = new List<RetainedTileDrawOperation>();
+                    control.RetainedTileSinkForTesting = queued.Add;
+                    try
+                    {
+                        using (var target = new RenderTargetBitmap(new PixelSize(768, 320)))
+                        using (var drawing = target.CreateDrawingContext()) control.Render(drawing);
+                        Assert.NotEmpty(queued);
+                        window.MouseUp(new Point(1408, 160), MouseButton.Left);
+                        using var feature = new InjectedSkiaFeature(768, 320, 1);
+                        queued[0].RenderForTesting(feature);
+                        using var pixels = feature.Snapshot();
+                        Assert.Equal(InjectedSkiaFeature.Sentinel, pixels.GetPixel(384, 160));
+                    }
+                    finally
+                    {
+                        control.RetainedTileSinkForTesting = null;
+                        foreach (var operation in queued) operation.Dispose();
+                    }
+                }
                 if (boundary == "dispose") window.Close();
                 release.Set();
                 await worker.WaitAsync(TimeSpan.FromSeconds(5));
@@ -182,18 +202,22 @@ public sealed class D1PresentationAdapterTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RetainedTiles_PointerReleasePreservesOverlappingPreparedBranch(bool pauseReturnCapture)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RetainedTiles_PointerReleasePreservesOverlappingPreparedBranch(bool pauseReturnCapture, bool outerRing)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl { RetainedTileExperiment = true };
+            var control = new MapControl { RetainedTileExperiment = true, RetainedTileOuterRing = outerRing };
             var window = new Window { Width = 768, Height = 320, Content = control };
-            var setup = CreatePixelContent("cached-reverse", "#ff0000", "credit");
+            var setup = CreatePixelContent("cached-reverse", "#ff0000", "credit",
+                MvtTile("roads", 512, MvtFeature(2,
+                    [MoveTo(1), ZigZag(128), ZigZag(256), LineTo(1), ZigZag(256), ZigZag(0)])));
             using var releaseCapture = new ManualResetEventSlim();
             var entered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
             Task? captureWorker = null;
+            RetainedTileDrawOperation? queuedAcrossCompletion = null;
             MapModel? model = null;
             window.Show();
             try
@@ -230,6 +254,8 @@ public sealed class D1PresentationAdapterTests
                     return pin.Raw;
                 }
                 var rawA = Raw(firstLifetime.Frame, placement);
+                if (outerRing)
+                    Assert.Equal(new SizeD(1792, 1344), firstLifetime.Frame.Viewport.Metrics.LogicalSize);
                 var commonRaw = Raw(firstLifetime.Frame, common);
                 void Drag(double delta)
                 {
@@ -278,19 +304,38 @@ public sealed class D1PresentationAdapterTests
                         using (var drawing = target.CreateDrawingContext()) control.Render(drawing);
                         Assert.NotEmpty(queued);
                         var priorDraws = control.RetainedTilePreviewDrawsForTesting;
+                        SKBitmap originalPixels;
                         using (var feature = new InjectedSkiaFeature(768, 320, 1))
                         {
                             queued[0].RenderForTesting(feature);
                             using var pixels = feature.Snapshot();
                             Assert.True(IsRed(pixels.GetPixel(384, 160)));
+                            originalPixels = pixels.Copy();
                         }
                         Assert.True(control.RetainedTilePreviewDrawsForTesting > priorDraws);
-                        // Input revokes queued coordinates before moving the map.
-                        window.MouseMove(new Point(1409, 160));
-                        using var staleFeature = new InjectedSkiaFeature(768, 320, 1);
-                        queued[0].RenderForTesting(staleFeature);
-                        using var stalePixels = staleFeature.Snapshot();
-                        Assert.Equal(InjectedSkiaFeature.Sentinel, stalePixels.GetPixel(384, 160));
+                        // A later pointer event must not turn an already handed-off
+                        // map into an empty compositor frame.
+                        using (originalPixels)
+                        foreach (var delta in new[] { 8, -8, 0 })
+                        {
+                            window.MouseMove(new Point(1408 + delta, 160));
+                            using var movedFeature = new InjectedSkiaFeature(768, 320, 1);
+                            queued[0].RenderForTesting(movedFeature);
+                            using var moved = movedFeature.Snapshot();
+                            Assert.True(IsRed(moved.GetPixel(384, 160)),
+                                "Pointer input overtook the queued tile draw and left the map blank.");
+                            var transitions = 0;
+                            for (var y = 0; y < 320; y++)
+                            for (var x = 16; x < 752; x++)
+                            {
+                                if (IsRed(originalPixels.GetPixel(x, y)) != IsRed(originalPixels.GetPixel(x - 1, y))) transitions++;
+                                Assert.Equal(IsRed(originalPixels.GetPixel(x, y)), IsRed(moved.GetPixel(x + delta, y)));
+                            }
+                            Assert.True(transitions > 0, "The fixture needs a visible world-space edge, not a uniform fill.");
+                            var presented = control.RetainedTilePreviewViewportForTesting!;
+                            var span = 2 * WebMercator.WorldExtentMeters / (8 * 512);
+                            Assert.InRange(Math.Abs(presented.Camera.CenterWorld.X - (world.X - delta * span)), 0, .001);
+                        }
                     }
                     finally
                     {
@@ -322,8 +367,77 @@ public sealed class D1PresentationAdapterTests
                     Assert.False(captureWorker.IsCompleted);
                     Assert.Equal(generated, control.RetainedTileDiagnostics!.Value.GeneratedImages);
                     Assert.Equal(0, setup.Sources[0].GatedFetches);
+                    control.RetainedTileSinkForTesting = operation =>
+                    {
+                        queuedAcrossCompletion?.Dispose();
+                        queuedAcrossCompletion = operation;
+                    };
+                    try
+                    {
+                        using var target = new RenderTargetBitmap(new PixelSize(768, 320));
+                        using var drawing = target.CreateDrawingContext();
+                        control.Render(drawing);
+                    }
+                    finally { control.RetainedTileSinkForTesting = null; }
+                    Assert.NotNull(queuedAcrossCompletion);
                     releaseCapture.Set();
                     await captureWorker.WaitAsync(TimeSpan.FromSeconds(5));
+                    // No replacement Render has happened since the worker handoff.
+                    // Completing generation must not erase the map already queued.
+                    using (var feature = new InjectedSkiaFeature(768, 320, 1))
+                    {
+                        queuedAcrossCompletion.RenderForTesting(feature);
+                        using var pixels = feature.Snapshot();
+                        Assert.True(IsRed(pixels.GetPixel(384, 160)),
+                            "Capture completion revoked the queued map before replacement presentation.");
+                    }
+                    void AssertQueuedMapVisible()
+                    {
+                        using var feature = new InjectedSkiaFeature(768, 320, 1);
+                        queuedAcrossCompletion.RenderForTesting(feature);
+                        using var pixels = feature.Snapshot();
+                        Assert.True(IsRed(pixels.GetPixel(384, 160)));
+                    }
+                    var replacements = new List<PanPreviewDrawOperation>();
+                    control.PanPreviewCustomSinkForTesting = replacements.Add;
+                    try
+                    {
+                        using var target = new RenderTargetBitmap(new PixelSize(768, 320));
+                        using var drawing = target.CreateDrawingContext();
+                        control.Render(drawing);
+                        Assert.NotEmpty(replacements);
+                        // Enqueue is not native presentation. Old queued content
+                        // remains available even if the replacement is discarded.
+                        AssertQueuedMapVisible();
+                        foreach (var operation in replacements) operation.Dispose();
+                        AssertQueuedMapVisible();
+                    }
+                    finally { control.PanPreviewCustomSinkForTesting = null; }
+                    var replacementFault = new InvalidOperationException("replacement preview rejected");
+                    var rejected = false;
+                    control.PanPreviewCustomSinkForTesting = _ => { rejected = true; throw replacementFault; };
+                    try
+                    {
+                        var failure = Record.Exception(() =>
+                        {
+                            using var target = new RenderTargetBitmap(new PixelSize(768, 320));
+                            using var drawing = target.CreateDrawingContext();
+                            control.Render(drawing);
+                        });
+                        Assert.True(rejected);
+                        Assert.True(ReferenceEquals(replacementFault, failure)
+                            || ReferenceEquals(replacementFault, adapter.FaultForTesting));
+                        AssertQueuedMapVisible();
+                    }
+                    finally { control.PanPreviewCustomSinkForTesting = null; }
+                    foreach (var delta in new[] { 8, -8, 0 })
+                    {
+                        window.MouseMove(new Point(1408 + delta, 160));
+                        AssertQueuedMapVisible();
+                        var span = 2 * WebMercator.WorldExtentMeters / (8 * 512);
+                        Assert.InRange(Math.Abs(control.RetainedTilePreviewViewportForTesting!.Camera.CenterWorld.X
+                            - (world.X - delta * span)), 0, .001);
+                    }
                     await Eventually(() =>
                     {
                         using var capture = window.CaptureRenderedFrame();
@@ -331,6 +445,14 @@ public sealed class D1PresentationAdapterTests
                         return IsRed(pixels.GetPixel(384, 160));
                     });
                     window.MouseUp(new Point(1408, 160), MouseButton.Left);
+                    using (var feature = new InjectedSkiaFeature(768, 320, 1))
+                    {
+                        queuedAcrossCompletion.RenderForTesting(feature);
+                        using var pixels = feature.Snapshot();
+                        Assert.Equal(InjectedSkiaFeature.Sentinel, pixels.GetPixel(384, 160));
+                    }
+                    queuedAcrossCompletion.Dispose();
+                    queuedAcrossCompletion = null;
                 }
                 else Drag(1024);
                 await Ready();
@@ -348,6 +470,7 @@ public sealed class D1PresentationAdapterTests
             {
                 releaseCapture.Set();
                 if (captureWorker is not null) await captureWorker.WaitAsync(TimeSpan.FromSeconds(5));
+                queuedAcrossCompletion?.Dispose();
                 control.BeforePanBufferCaptureForTesting = null;
                 setup.Sources[0].ReleaseHeldTile();
                 window.Close();

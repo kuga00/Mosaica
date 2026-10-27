@@ -7,7 +7,7 @@ using SkiaSharp;
 namespace Mosaica.Rendering.Skia;
 
 /// <summary>
-/// Rasterizes a tile/layer at its data zoom and requested DPI, north-up.
+/// Rasterizes a tile/layer at the camera zoom and requested DPI, north-up.
 /// Does not cache, retain prepared data, or change the supplied style.
 /// </summary>
 internal static class SkiaTileLayerRaster
@@ -16,7 +16,12 @@ internal static class SkiaTileLayerRaster
     // Keep validation for visible empty batches: the normal renderer still
     // validates their extent even when there are no features to submit.
     internal static bool HasDrawWork(SkiaPreparedTile prepared, TilePlacement placement, int layerIndex)
+        => HasDrawWork(prepared, placement, layerIndex, placement.Tile.Z);
+
+    internal static bool HasDrawWork(SkiaPreparedTile prepared, TilePlacement placement, int layerIndex, double zoom)
     {
+        if (!double.IsFinite(zoom) || zoom < 0 || zoom > 30)
+            throw new ArgumentOutOfRangeException(nameof(zoom));
         prepared.ThrowIfDisposed();
         if (placement.Tile != prepared.Key.Tile)
             throw new ArgumentException("Placement must match prepared tile.", nameof(placement));
@@ -26,11 +31,11 @@ internal static class SkiaTileLayerRaster
         {
             if (drawable.Layer.DocumentLayerIndex != layerIndex) continue;
             found = true;
-            if (!drawable.Layer.IsVisibleAt(placement.Tile.Z)) continue;
+            if (!drawable.Layer.IsVisibleAt(zoom)) continue;
             foreach (var batch in drawable.Batches)
             {
                 if (batch.Features.Count > 0) { work = true; continue; }
-                var scale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, placement.Tile.Z);
+                var scale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, zoom);
                 _ = RenderMath.RequirePositiveFiniteFloat(scale, nameof(batch));
                 _ = RenderMath.RequirePositiveFiniteFloat(batch.Extent, nameof(batch));
             }
@@ -121,8 +126,6 @@ internal static class SkiaTileLayerRaster
     {
         ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(prepared);
-        if (zoom != placement.Tile.Z)
-            throw new ArgumentOutOfRangeException(nameof(zoom), "Only tiles at their data zoom are supported.");
         var layout = new TileRasterLayout(zoom, placement.Tile.Z, deviceScale);
         if (colorType is not (SKColorType.Bgra8888 or SKColorType.Rgba8888))
             throw new ArgumentOutOfRangeException(nameof(colorType));
@@ -140,7 +143,7 @@ internal static class SkiaTileLayerRaster
             if (matching.Length == 0) throw new ArgumentOutOfRangeException("documentLayerIndex");
             if (group && matching.Any(d => d.Layer.Type == StyleLayerType.Symbol))
                 throw new ArgumentException("Symbol layers cannot be rasterized as geometry groups.", nameof(layers));
-            drawWork[i] = !group || HasDrawWork(prepared, placement, layer);
+            drawWork[i] = !group || HasDrawWork(prepared, placement, layer, zoom);
         }
 
         var raster = SKSurface.Create(new SKImageInfo(layout.PixelSide, layout.PixelSide, colorType, SKAlphaType.Premul))

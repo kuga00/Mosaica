@@ -8,6 +8,87 @@ namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed class TileRasterBoundaryIntegrationTests
 {
+    [Theory]
+    [InlineData(12.137, 1, false)]
+    [InlineData(12.25, 1, true)]
+    [InlineData(12.137, 1.75, true)]
+    [InlineData(12.25, 1.75, false)]
+    public void CameraZoomRasterUsesIndependentStopWidthAndOpacity(double zoom, double dpi, bool group)
+    {
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+            {"id":"l","type":"line","source":"s","source-layer":"land","paint":{
+            "line-color":"#ff0000","line-width":{"stops":[[12,8],[13,24]]},
+            "line-opacity":{"stops":[[12,0.25],[13,0.75]]}}}]}
+            """);
+        var tile = new TileId(12, 2048, 2048);
+        var path = new SKPath(); path.MoveTo(-32, 256); path.LineTo(544, 256);
+        using var prepared = new SkiaPreparedTile(
+            new PreparedTileKey("s", tile, default, style.Revision, RenderBackendKind.Skia),
+            [new SkiaPreparedDrawable(style.Layers[0], [new SkiaExtentBatch(512,
+                [new SkiaPreparedFeature(MvtGeometryKind.LineString, [path], null, null)])])]);
+        var renderer = new SkiaTileRenderer();
+        var paints = new List<SkiaPaintSnapshot>();
+        SKImage Rasterize()
+        {
+            SkiaTileRenderer.PaintSnapshotForTesting = paints.Add;
+            try
+            {
+                return group
+                    ? SkiaTileLayerRaster.CreateGroup(renderer, prepared, new(tile, 0), [0], zoom, dpi, SKColorType.Rgba8888)
+                    : SkiaTileLayerRaster.Create(renderer, prepared, new(tile, 0), 0, zoom, dpi, SKColorType.Rgba8888);
+            }
+            finally { SkiaTileRenderer.PaintSnapshotForTesting = null; }
+        }
+        using var image = Rasterize();
+        using var bitmap = SKBitmap.FromImage(image);
+        // Independent arithmetic: default stop base=1 is linear; line widths are logical pixels,
+        // not tile units. No product resolver or TileRasterLayout in this oracle.
+        var core = 512 * Math.Pow(2, zoom - 12) * dpi;
+        Assert.Equal((int)Math.Ceiling(core), image.Width);
+        var cy = (int)(core / 2);
+        var cx = (int)(core / 3);
+        var alpha = (int)Math.Round((.25 + .5 * (zoom - 12)) * 255);
+        Assert.InRange((int)bitmap.GetPixel(cx, cy).Alpha, alpha - 1, alpha + 1);
+        Assert.Equal((byte)255, bitmap.GetPixel(cx, cy).Red);
+        var width = (8 + 16 * (zoom - 12)) * dpi;
+        // Assert the actual native paint before coverage quantization, plus independent
+        // interior/exterior pixels; neither a pixel count nor integrated AA coverage
+        // is an exact width oracle for Skia's quantized rasterizer.
+        var paint = Assert.Single(paints);
+        var logicalScale = Math.Pow(2, zoom - 12);
+        Assert.Equal((float)((8 + 16 * (zoom - 12)) / logicalScale), paint.StrokeWidth);
+        Assert.InRange((int)paint.Color.Alpha, alpha - 1, alpha + 1);
+        Assert.Equal(bitmap.GetPixel(cx, cy).Alpha,
+            bitmap.GetPixel(cx, (int)(core / 2 + width / 2 - 2)).Alpha);
+        Assert.Equal((byte)0, bitmap.GetPixel(cx, (int)Math.Ceiling(core / 2 + width / 2 + 1)).Alpha);
+    }
+
+    [Theory]
+    [InlineData(12.1, 13, false, true)]
+    [InlineData(0, 12.1, true, false)]
+    public void CameraZoomControlsNoOpAndGroupVisibility(double min, double max, bool atData, bool atCamera)
+    {
+        var json = $$$"""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+            {"id":"f","type":"fill","source":"s","source-layer":"land","minzoom":{{{min}}},"maxzoom":{{{max}}},
+             "paint":{"fill-color":"#ff0000","fill-outline-color":"rgba(0,0,0,0)"}}]}
+            """;
+        var style = StyleCompiler.Compile(json);
+        var tile = new TileId(12, 2048, 2048);
+        var path = new SKPath(); path.AddRect(new SKRect(-32, -32, 544, 544));
+        using var prepared = new SkiaPreparedTile(
+            new PreparedTileKey("s", tile, default, style.Revision, RenderBackendKind.Skia),
+            [new SkiaPreparedDrawable(style.Layers[0], [new SkiaExtentBatch(512,
+                [new SkiaPreparedFeature(MvtGeometryKind.Polygon, [path], null, null)])])]);
+        Assert.Equal(atData, SkiaTileLayerRaster.HasDrawWork(prepared, new(tile, 0), 0, 12));
+        Assert.Equal(atCamera, SkiaTileLayerRaster.HasDrawWork(prepared, new(tile, 0), 0, 12.25));
+        using var image = SkiaTileLayerRaster.CreateGroup(new SkiaTileRenderer(), prepared,
+            new(tile, 0), [0], 12.25, 1, SKColorType.Rgba8888);
+        using var bitmap = SKBitmap.FromImage(image);
+        Assert.Equal(atCamera ? (byte)255 : (byte)0, bitmap.GetPixel(200, 200).Alpha);
+    }
+
     private const double P=1267.1353518862932;
     private const double Dpi=P/512;
 

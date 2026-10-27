@@ -1741,8 +1741,19 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
         Assert.Equal(2, diagnostics.NativeSurfaceDisposeCount);
         Assert.Equal(1, diagnostics.SnapshotCount);
         prepared.ThrowIfDisposed();
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 3, 1, SKColorType.Bgra8888));
+        using var overzoom = SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 3, 1, SKColorType.Bgra8888);
+        Assert.Equal(1024, overzoom.Width);
+        Assert.Equal(1024, overzoom.Height);
+        using var overzoomPixels = SKBitmap.FromImage(overzoom);
+        Assert.Equal(new SKColor(255, 0, 0, 128), overzoomPixels.GetPixel(528, 336));
+        foreach (var invalid in new[] { (double.NaN, 1.0), (-1.0, 1.0), (31.0, 1.0),
+            (2.0, 1.0 / 1024), (2.0, 8.0) })
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, invalid.Item1, invalid.Item2,
+                    SKColorType.Bgra8888, diagnostics));
+        Assert.Equal(2, diagnostics.OwnedSurfaceCreateCount);
+        Assert.Equal(2, diagnostics.NativeSurfaceDisposeCount);
+        Assert.Equal(1, diagnostics.SnapshotCount);
         using var highDpi = SkiaTileLayerRaster.Create(renderer, prepared, placement, 0, 2, 1.75, SKColorType.Bgra8888);
         Assert.Equal(896, highDpi.Width);
     }

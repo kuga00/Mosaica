@@ -1331,11 +1331,14 @@ public sealed class TilePanReuseTests(ITestOutputHelper output)
         using var freshOwner = new SkiaTileLayerImages(renderer, info.ColorType);
         SkiaTileLayerPresentationItem[] mixed = [items[0], new(pa, new(new TileId(2, 1, 1), 0), 0)];
         Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, At(128), freshOwner, mixed));
-        Assert.Throws<ArgumentException>(() => SkiaTileLayerPresentation.Draw(rejected.Canvas, At(128, 14.5), freshOwner, items));
         Assert.Equal(0, freshOwner.GeneratedImageCount);
         using var rejectedImage = rejected.Snapshot();
         using var rejectedPixels = SKBitmap.FromImage(rejectedImage);
         Assert.All(rejectedPixels.Pixels, pixel => Assert.Equal(SKColors.Lime, pixel));
+        using var fractional = SKSurface.Create(info);
+        using var fractionalOwner = new SkiaTileLayerImages(renderer, info.ColorType);
+        SkiaTileLayerPresentation.Draw(fractional.Canvas, At(128, 14.5), fractionalOwner, items);
+        Assert.Equal(items.Length, fractionalOwner.GeneratedImageCount);
     }
 
     [Fact]

@@ -60,10 +60,10 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var camera = viewport.Camera;
-            if (camera.Zoom != Math.Truncate(camera.Zoom)
+            if (!double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30
                 || camera.BearingDegrees != 0 || camera.PaddingLogical != Insets.Zero
                 || items.Any(item => item.Layout.Zoom != camera.Zoom || item.Layout.DeviceScale != viewport.Metrics.DeviceScale))
-                throw new ArgumentException("Scene requires matching integer zoom, DPI and north-up.", nameof(viewport));
+                throw new ArgumentException("Scene requires matching zoom, DPI and north-up.", nameof(viewport));
             var projector = new ScreenProjector(viewport);
             var positions = items.Select(item => projector.Project(new RenderInputPoint.World(
                 TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512))))).ToArray();

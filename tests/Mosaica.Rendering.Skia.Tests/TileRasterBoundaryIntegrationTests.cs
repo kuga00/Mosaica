@@ -114,8 +114,10 @@ public sealed class TileRasterBoundaryIntegrationTests
     }
 
     [Theory]
-    [InlineData(false)] [InlineData(true)]
-    public void ProductRasterThroughPresentationHasNoKnownHoleOrDoubleAlpha(bool group)
+    [InlineData(false, 12, Dpi)] [InlineData(true, 12, Dpi)]
+    [InlineData(false, 12.137, 1)] [InlineData(true, 12.25, 1)]
+    [InlineData(false, 12.25, 1.75)] [InlineData(true, 12.137, 1.75)]
+    public void ProductRasterThroughPresentationHasNoKnownHoleOrDoubleAlpha(bool group, double zoom, double dpi)
     {
         foreach(var direction in new[]{"horizontal","vertical","four"})
         foreach(var phase in new[]{-.5,.5})
@@ -131,10 +133,10 @@ public sealed class TileRasterBoundaryIntegrationTests
             try
             {
                 var corner=TileGrid.TileLocalToWorld(new TileLocalPoint(0,0),new TileGeometryContext(new TilePlacement(new TileId(12,2048,2048),0),512));
-                var metrics=new ViewportMetrics(new SizeD(1400/Dpi,1050/Dpi),Dpi);
-                var baseView=new ViewportSnapshot(new CameraState(corner,12,0,Insets.Zero),metrics);
-                var center=new ScreenProjector(baseView).Unproject(new ScreenPoint((700-phase)/Dpi,(525-phase)/Dpi));
-                var view=new ViewportSnapshot(new CameraState(center,12,0,Insets.Zero),metrics);
+                var metrics=new ViewportMetrics(new SizeD(1400/dpi,1050/dpi),dpi);
+                var baseView=new ViewportSnapshot(new CameraState(corner,zoom,0,Insets.Zero),metrics);
+                var center=new ScreenProjector(baseView).Unproject(new ScreenPoint((700-phase)/dpi,(525-phase)/dpi));
+                var view=new ViewportSnapshot(new CameraState(center,zoom,0,Insets.Zero),metrics);
                 using var owner=new SkiaTileLayerImages(new SkiaTileRenderer(),SKColorType.Rgba8888);
                 using var target=SKSurface.Create(new SKImageInfo(1400,1050,SKColorType.Rgba8888,SKAlphaType.Premul))!;
                 target.Canvas.Clear(white?SKColors.White:SKColors.Transparent);

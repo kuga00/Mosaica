@@ -9,6 +9,78 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class TileGroupCacheTests
 {
     [Theory]
+    [InlineData(1)]
+    [InlineData(1.75)]
+    public void CameraZoomKeysPreserveBothRastersAndChargeActualPixels(double dpi)
+    {
+        using var a = new Fixture();
+        var firstBytes = checked((long)Math.Pow(Math.Ceiling(512 * Math.Pow(2, .137) * dpi), 2) * 4);
+        var secondBytes = checked((long)Math.Pow(Math.Ceiling(512 * Math.Pow(2, .25) * dpi), 2) * 4);
+        using var owner = new SkiaTileLayerImages(a.Renderer, SKColorType.Rgba8888,
+            maxRetainedPixelBytes: firstBytes + secondBytes);
+        owner.SetRasterViewport(2.137, dpi);
+        owner.PrepareBoundedGroupWorkingSet([a.Item()], retainOffscreen: true);
+        var first = owner.GetOrCreateGroup(a.Lease, a.Placement, 0, 1);
+        Assert.Equal((int)Math.Ceiling(512 * Math.Pow(2, .137) * dpi), first.Width);
+        owner.SetRasterViewport(2.25, dpi);
+        owner.PrepareBoundedGroupWorkingSet([a.Item()], retainOffscreen: true);
+        var second = owner.GetOrCreateGroup(a.Lease, a.Placement, 0, 1);
+        Assert.NotSame(first, second);
+        Assert.Equal((int)Math.Ceiling(512 * Math.Pow(2, .25) * dpi), second.Width);
+        Assert.Equal(firstBytes + secondBytes, owner.RetainedPixelBytes);
+        owner.SetRasterViewport(2.137, dpi);
+        owner.PrepareBoundedGroupWorkingSet([a.Item()], retainOffscreen: true);
+        Assert.Same(first, owner.GetOrCreateGroup(a.Lease, a.Placement, 0, 1));
+        Assert.Equal(2, owner.GeneratedImageCount);
+        using var temporary = owner.CreateTemporaryGroup(a.Lease, a.Placement, 0, 1);
+        Assert.Equal(first.Width, temporary.Width);
+        Assert.Equal(firstBytes + secondBytes, owner.RetainedPixelBytes);
+        var budget = new TileSceneBudget(firstBytes);
+        using var scene = owner.TryAcquireGroupScene([a.Item()], budget);
+        Assert.NotNull(scene);
+        var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256), new TileGeometryContext(a.Placement, 512));
+        var view = new ViewportSnapshot(new CameraState(center, 2.137, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(400, 400), dpi));
+        using var surface = SKSurface.Create(new SKImageInfo((int)(400 * dpi), (int)(400 * dpi),
+            SKColorType.Rgba8888, SKAlphaType.Premul))!;
+        surface.Canvas.Clear(SKColors.Transparent);
+        scene!.Draw(surface.Canvas, view);
+        using var before = surface.Snapshot();
+        using var beforePixels = SKBitmap.FromImage(before);
+        using var sourcePixels = SKBitmap.FromImage(first);
+        var color = sourcePixels.GetPixel(first.Width / 2, first.Height / 2);
+        Assert.Equal(color, beforePixels.GetPixel((int)(200 * dpi), (int)(200 * dpi)));
+        // Fixture's blue rectangle starts at tile-local x128; center is x256.
+        // Compute the boundary independently of ScreenProjector/scene/layout.
+        var blueEdge = (200 - 128 * Math.Pow(2, .137)) * dpi;
+        var sampleY = (int)(200 * dpi);
+        var red = SKColors.Red;
+        var purple = new SKColor(127, 0, 128, 255);
+        Assert.Equal(red, beforePixels.GetPixel((int)Math.Floor(blueEdge) - 2, sampleY));
+        Assert.Equal(purple, beforePixels.GetPixel((int)Math.Ceiling(blueEdge) + 2, sampleY));
+        var traversedX = (int)Math.Floor(blueEdge - 10 * dpi);
+        Assert.Equal(red, beforePixels.GetPixel(traversedX, sampleY));
+        var pan = new ScreenProjector(view).Unproject(new ScreenPoint(220, 200));
+        surface.Canvas.Clear(SKColors.Transparent);
+        scene.Draw(surface.Canvas, new(new CameraState(pan, 2.137, 0, Insets.Zero), view.Metrics));
+        using var after = surface.Snapshot();
+        using var afterPixels = SKBitmap.FromImage(after);
+        Assert.Equal(color, afterPixels.GetPixel((int)(180 * dpi), (int)(200 * dpi)));
+        var movedEdge = blueEdge - 20 * dpi;
+        Assert.Equal(red, afterPixels.GetPixel((int)Math.Floor(movedEdge) - 2, sampleY));
+        Assert.Equal(purple, afterPixels.GetPixel((int)Math.Ceiling(movedEdge) + 2, sampleY));
+        Assert.Equal(purple, afterPixels.GetPixel(traversedX, sampleY));
+        Assert.Equal(2, owner.GeneratedImageCount);
+        Assert.Throws<ArgumentException>(() => scene.Draw(surface.Canvas,
+            new(new CameraState(center, 2.25, 0, Insets.Zero), view.Metrics)));
+        owner.Dispose();
+        Assert.NotEqual(IntPtr.Zero, first.Handle);
+        scene.Dispose();
+        Assert.Equal(IntPtr.Zero, first.Handle);
+        Assert.Equal((0L, 0), budget.Used);
+    }
+
+    [Theory]
     [InlineData(1)] [InlineData(1.25)] [InlineData(1.75)] [InlineData(2)]
     [InlineData(1.0001)]
     public void HighDpiPanAndSceneReuseActualPixelsAndRejectDifferentDpi(double dpi)

@@ -29,6 +29,18 @@ internal sealed class SkiaTileLayerImages : IDisposable
     private List<Key> _recency = [];
     private bool _disposed;
     private double _deviceScale = 1;
+    private double? _cameraZoom;
+
+    internal void SetRasterViewport(double zoom, double deviceScale)
+    {
+        VerifyThread();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!double.IsFinite(zoom) || zoom < 0 || zoom > 30
+            || !double.IsFinite(deviceScale) || deviceScale <= 0)
+            throw new ArgumentOutOfRangeException(nameof(zoom));
+        _cameraZoom = zoom;
+        _deviceScale = deviceScale;
+    }
 
     // Selection and the complete draw are serialized by the caller's existing gate.
     internal void SetRasterScale(double deviceScale)
@@ -36,11 +48,13 @@ internal sealed class SkiaTileLayerImages : IDisposable
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
         _ = new TileRasterLayout(0, 0, deviceScale);
+        _cameraZoom = null;
         _deviceScale = deviceScale;
     }
 
     private Key MakeKey(SkiaPreparedTile prepared, TilePlacement placement, int layer, int? last = null)
-        => new(prepared, placement, layer, last ?? layer, new TileRasterLayout(placement.Tile.Z, placement.Tile.Z, _deviceScale));
+        => new(prepared, placement, layer, last ?? layer, new TileRasterLayout(
+            _cameraZoom ?? placement.Tile.Z, placement.Tile.Z, _deviceScale));
 
     internal SkiaTileLayerImages(SkiaTileRenderer renderer, SKColorType colorType,
         SkiaRenderSurfaceDiagnostics? diagnostics = null, long maxRetainedPixelBytes = 64L * 1024 * 1024)
@@ -79,7 +93,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
         var image = SkiaTileLayerRaster.Create(_renderer, lease, placement, documentLayerIndex,
-            placement.Tile.Z, _deviceScale, _colorType, _diagnostics);
+            _cameraZoom ?? placement.Tile.Z, _deviceScale, _colorType, _diagnostics);
         TemporaryImageCount++;
         return image;
     }
@@ -127,7 +141,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         var (key, layers, _) = ValidateGroup(lease, placement, firstLayer, lastLayer);
         var image = SkiaTileLayerRaster.CreateGroup(_renderer, lease, placement, layers,
-            placement.Tile.Z, key.Layout.DeviceScale, _colorType, _diagnostics);
+            key.Layout.Zoom, key.Layout.DeviceScale, _colorType, _diagnostics);
         TemporaryImageCount++;
         return image;
     }
@@ -196,7 +210,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             using var pin = item.Lease.AcquireDrawPin();
             var key = MakeKey(pin.Raw, item.Placement, item.DocumentLayerIndex);
             if (item.Placement.Tile != pin.Raw.Key.Tile) throw new ArgumentException("Placement must match prepared tile.", nameof(items));
-            if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.DocumentLayerIndex)) continue;
+            if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.DocumentLayerIndex, key.Layout.Zoom)) continue;
             if (seen.Add(key)) keys.Add(key);
         }
         return AcquireScene(keys, budget);
@@ -283,7 +297,8 @@ internal sealed class SkiaTileLayerImages : IDisposable
                 throw new ArgumentException("Placement must match the prepared tile.", nameof(items));
             if (!prepared.TypedDrawables.Any(d => d.Layer.DocumentLayerIndex == item.DocumentLayerIndex))
                 throw new ArgumentException("The required layer must have a drawable.", nameof(items));
-            if (!SkiaTileLayerRaster.HasDrawWork(prepared, item.Placement, item.DocumentLayerIndex)) continue;
+            if (!SkiaTileLayerRaster.HasDrawWork(prepared, item.Placement, item.DocumentLayerIndex,
+                _cameraZoom ?? item.Placement.Tile.Z)) continue;
             keys.Add(MakeKey(prepared, item.Placement, item.DocumentLayerIndex));
         }
         ApplyWorkingSet(keys, bounded, checkCurrent, retainOffscreen);
@@ -409,7 +424,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             throw new ArgumentException("Every document layer in the range must have a drawable.", nameof(last));
         var work = false;
         foreach (var layer in layers)
-            work |= SkiaTileLayerRaster.HasDrawWork(prepared, placement, layer);
+            work |= SkiaTileLayerRaster.HasDrawWork(prepared, placement, layer, _cameraZoom ?? placement.Tile.Z);
         return (MakeKey(prepared, placement, first, last), layers, work);
     }
 

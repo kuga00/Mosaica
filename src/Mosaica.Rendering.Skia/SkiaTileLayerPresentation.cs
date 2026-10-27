@@ -11,7 +11,7 @@ internal readonly record struct SkiaTileLayerPresentationItem(
 internal readonly record struct SkiaTileLayerLeasePresentationItem(
     PreparedTileLease<SkiaPreparedTile> Lease, TilePlacement Placement, int DocumentLayerIndex);
 
-/// <summary>Matching integer zoom / explicit DPI; no scene selection or resource ownership.</summary>
+/// <summary>Camera-zoom raster presentation; no scene selection or resource ownership.</summary>
 internal static class SkiaTileLayerPresentation
 {
     // Borrowed canvas must be identity-transformed, clipped to the viewport and have the owner's color type.
@@ -24,13 +24,15 @@ internal static class SkiaTileLayerPresentation
         ArgumentNullException.ThrowIfNull(owner);
         ArgumentNullException.ThrowIfNull(items);
         ValidateViewport(viewport);
-        ValidatePlacements(items.Select(item => item.Placement), viewport.Camera.Zoom);
-        owner.SetRasterScale(viewport.Metrics.DeviceScale);
+        if (items.Any(item => item.Prepared.Key.Tile != item.Placement.Tile))
+            throw new ArgumentException("Placement must match prepared tile.", nameof(items));
+        ValidatePlacements(items.Select(item => item.Placement), viewport);
+        owner.SetRasterViewport(viewport.Camera.Zoom, viewport.Metrics.DeviceScale);
         var projector = new ScreenProjector(viewport);
         foreach (var item in items)
         {
             checkCurrent?.Invoke();
-            if (!SkiaTileLayerRaster.HasDrawWork(item.Prepared, item.Placement, item.DocumentLayerIndex)) continue;
+            if (!SkiaTileLayerRaster.HasDrawWork(item.Prepared, item.Placement, item.DocumentLayerIndex, viewport.Camera.Zoom)) continue;
             var (x, y) = ProjectOrigin(projector, item.Placement);
             var image = owner.GetOrCreate(item.Prepared, item.Placement, item.DocumentLayerIndex);
             checkCurrent?.Invoke();
@@ -67,8 +69,10 @@ internal static class SkiaTileLayerPresentation
         ArgumentNullException.ThrowIfNull(owner);
         ArgumentNullException.ThrowIfNull(items);
         ValidateViewport(viewport);
-        ValidatePlacements(items.Select(item => item.Placement), viewport.Camera.Zoom);
-        owner.SetRasterScale(viewport.Metrics.DeviceScale);
+        if (items.Any(item => item.Lease.Key.Tile != item.Placement.Tile))
+            throw new ArgumentException("Placement must match prepared tile.", nameof(items));
+        ValidatePlacements(items.Select(item => item.Placement), viewport);
+        owner.SetRasterViewport(viewport.Camera.Zoom, viewport.Metrics.DeviceScale);
         var projector = new ScreenProjector(viewport);
         foreach (var item in items)
         {
@@ -88,7 +92,7 @@ internal static class SkiaTileLayerPresentation
                 }
                 else using (var pin = item.Lease.AcquireDrawPin())
                 {
-                    if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.FirstLayer)) continue;
+                    if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.FirstLayer, viewport.Camera.Zoom)) continue;
                     if (!bounded) image = owner.GetOrCreate(pin.Raw, item.Placement, item.FirstLayer);
                     else if (!owner.TryGetOrCreateSelected(item.Lease, item.Placement, item.FirstLayer, out image))
                         image = temporary = owner.CreateTemporary(item.Lease, item.Placement, item.FirstLayer);
@@ -127,17 +131,17 @@ internal static class SkiaTileLayerPresentation
     private static void ValidateViewport(ViewportSnapshot viewport)
     {
         var zoom = viewport.Camera.Zoom;
-        if (!double.IsFinite(zoom) || zoom < 0 || zoom > 30 || zoom != Math.Truncate(zoom)
+        if (!double.IsFinite(zoom) || zoom < 0 || zoom > 30
             || viewport.Camera.BearingDegrees != 0
             || viewport.Camera.PaddingLogical != Insets.Zero
             || !double.IsFinite(viewport.Metrics.DeviceScale) || viewport.Metrics.DeviceScale <= 0)
-            throw new ArgumentException("Only matching integer zoom / north-up / zero padding is supported.", nameof(viewport));
+            throw new ArgumentException("Only finite zoom / north-up / zero padding is supported.", nameof(viewport));
     }
 
-    private static void ValidatePlacements(IEnumerable<TilePlacement> placements, double zoom)
+    private static void ValidatePlacements(IEnumerable<TilePlacement> placements, ViewportSnapshot viewport)
     {
-        if (placements.Any(placement => placement.Tile.Z != zoom))
-            throw new ArgumentException("Every tile must match the camera zoom.", "items");
+        foreach (var placement in placements)
+            _ = new TileRasterLayout(viewport.Camera.Zoom, placement.Tile.Z, viewport.Metrics.DeviceScale);
     }
 
     private static (float X, float Y) ProjectOrigin(ScreenProjector projector, TilePlacement placement)

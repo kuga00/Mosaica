@@ -31,18 +31,9 @@ internal sealed class TileSubregionLayout
 
     internal TileSubregionLayout(double zoom, int dataZoom, double deviceScale, int column, int row)
     {
-        if (!double.IsFinite(zoom) || zoom < 0 || zoom > 30 || dataZoom < 0 || dataZoom > 30 || zoom < dataZoom)
-            throw new ArgumentOutOfRangeException(nameof(zoom));
-        if (!double.IsFinite(deviceScale) || deviceScale <= 0)
-            throw new ArgumentOutOfRangeException(nameof(deviceScale));
-        var divisions = 1 << ((int)Math.Floor(zoom) - dataZoom);
+        var (divisions, scale, logical, physical) = MeasureGrid(zoom, dataZoom, deviceScale);
         if (column < 0 || column >= divisions) throw new ArgumentOutOfRangeException(nameof(column));
         if (row < 0 || row >= divisions) throw new ArgumentOutOfRangeException(nameof(row));
-        var scale = Math.Pow(2, zoom - dataZoom);
-        var logical = 512 * scale / divisions;
-        var physical = logical * deviceScale;
-        if (!double.IsFinite(physical) || physical < 1 || physical > 4000)
-            throw new ArgumentOutOfRangeException(nameof(deviceScale));
         static long Edge(int id, double side) => checked((long)Math.Ceiling(id * side - .5));
         var left = Edge(column, physical);
         var right = Edge(column + 1, physical);
@@ -60,5 +51,22 @@ internal sealed class TileSubregionLayout
         CenterLocal = new TileLocalPoint(
             (left - Gutter + width / 2.0) / (scale * deviceScale),
             (top - Gutter + height / 2.0) / (scale * deviceScale));
+    }
+
+    // Grid validity is independent of whether any particular rounded backing fits.
+    internal static (int Divisions, double Scale, double Logical, double Physical) MeasureGrid(
+        double zoom, int dataZoom, double deviceScale)
+    {
+        if (!double.IsFinite(zoom) || zoom < 0 || zoom > 30 || dataZoom < 0 || dataZoom > 30 || zoom < dataZoom)
+            throw new ArgumentOutOfRangeException(nameof(zoom));
+        if (!double.IsFinite(deviceScale) || deviceScale <= 0)
+            throw new ArgumentOutOfRangeException(nameof(deviceScale));
+        var divisions = 1 << ((int)Math.Floor(zoom) - dataZoom);
+        var scale = Math.Pow(2, zoom - dataZoom);
+        var logical = 512 * scale / divisions;
+        var physical = logical * deviceScale;
+        if (!double.IsFinite(physical) || physical < 1 || physical > 4000)
+            throw new ArgumentOutOfRangeException(nameof(deviceScale));
+        return (divisions, scale, logical, physical);
     }
 }

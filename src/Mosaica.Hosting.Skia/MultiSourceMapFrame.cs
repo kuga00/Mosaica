@@ -229,9 +229,13 @@ internal sealed class MultiSourceMapFrame : IDisposable
         IReadOnlyList<SkiaTileGroupLeaseItem>? groups = null)
         => RenderCore(geometrySurface, owner, labelSurface, isObsolete, bounded: true, groups: groups);
 
+    internal void RenderWithSubregions(SkiaRenderSurface surface, SkiaRenderSurface? labelSurface,
+        Func<bool>? isObsolete, Action<SKCanvas> drawGeometry)
+        => RenderCore(surface, null, labelSurface, isObsolete, drawGeometry: drawGeometry);
+
     private void RenderCore(SkiaRenderSurface surface, SkiaTileLayerImages? retainedTiles,
         SkiaRenderSurface? labelSurface = null, Func<bool>? isObsolete = null, bool bounded = false,
-        IReadOnlyList<SkiaTileGroupLeaseItem>? groups = null)
+        IReadOnlyList<SkiaTileGroupLeaseItem>? groups = null, Action<SKCanvas>? drawGeometry = null)
     {
         if (surface is null)
         {
@@ -285,7 +289,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
             if (!frame.IsNoOp)
             {
                 geometryStart = clock.Read();
-                if (retainedTiles is not null)
+                if (retainedTiles is not null || drawGeometry is not null)
                 {
                     // BeginFrame applies DPI for canonical logical-coordinate drawing.
                     // Retained tile source/destination rectangles are physical pixels.
@@ -294,14 +298,15 @@ internal sealed class MultiSourceMapFrame : IDisposable
                     {
                         surface.Canvas.Scale((float)(1 / Viewport.Metrics.DeviceScale));
                         Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
-                        if (groups is not null)
-                            SkiaTileLayerPresentation.DrawGroups(surface.Canvas, Viewport, retainedTiles, groups, checkCurrent,
+                        if (drawGeometry is not null) drawGeometry(surface.Canvas);
+                        else if (groups is not null)
+                            SkiaTileLayerPresentation.DrawGroups(surface.Canvas, Viewport, retainedTiles!, groups, checkCurrent,
                                 bounded, static error => error is ObsoleteFrameRenderException);
                         else
                         {
                             var items = _items.Select(item => new SkiaTileLayerLeasePresentationItem(
                                 item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
-                            SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles, items, checkCurrent,
+                            SkiaTileLayerPresentation.Draw(surface.Canvas, Viewport, retainedTiles!, items, checkCurrent,
                                 bounded, static error => error is ObsoleteFrameRenderException);
                         }
                     }

@@ -15,6 +15,7 @@ internal sealed class SkiaTileSubregionImages : IDisposable
     private readonly SKColorType _colorType;
     private readonly long _budget;
     private readonly int _thread = Environment.CurrentManagedThreadId;
+    private readonly object? _serializationGate;
     private readonly Dictionary<Key, LinkedListNode<Entry>> _images = new(new KeyComparer());
     private readonly LinkedList<Entry> _recency = new();
     private bool _disposed;
@@ -24,6 +25,17 @@ internal sealed class SkiaTileSubregionImages : IDisposable
     internal int GeneratedImageCount { get; private set; }
 
     internal SkiaTileSubregionImages(SkiaTileRenderer renderer, SKColorType colorType, long maxRetainedPixelBytes)
+        : this(renderer, colorType, maxRetainedPixelBytes, null) { }
+
+    internal static SkiaTileSubregionImages CreateForSerializedAccess(SkiaTileRenderer renderer,
+        SKColorType colorType, object gate, long maxRetainedPixelBytes)
+    {
+        ArgumentNullException.ThrowIfNull(gate);
+        return new(renderer, colorType, maxRetainedPixelBytes, gate);
+    }
+
+    private SkiaTileSubregionImages(SkiaTileRenderer renderer, SKColorType colorType,
+        long maxRetainedPixelBytes, object? serializationGate)
     {
         ArgumentNullException.ThrowIfNull(renderer);
         ArgumentOutOfRangeException.ThrowIfNegative(maxRetainedPixelBytes);
@@ -32,6 +44,7 @@ internal sealed class SkiaTileSubregionImages : IDisposable
         _renderer = renderer;
         _colorType = colorType;
         _budget = maxRetainedPixelBytes;
+        _serializationGate = serializationGate;
     }
 
     internal SharedTileImage.Reference Acquire(PreparedTileLease<SkiaPreparedTile> lease,
@@ -146,6 +159,12 @@ internal sealed class SkiaTileSubregionImages : IDisposable
 
     private void VerifyThread()
     {
+        if (_serializationGate is not null)
+        {
+            if (!Monitor.IsEntered(_serializationGate))
+                throw new InvalidOperationException("Subregion images require their serialization gate.");
+            return;
+        }
         if (_thread != Environment.CurrentManagedThreadId)
             throw new InvalidOperationException("Subregion images are bound to their creation thread.");
     }

@@ -10,7 +10,12 @@ namespace Mosaica.Hosting.Skia;
 internal sealed class TileLayerPresentationContext : IDisposable
 {
     private readonly object _gate = new();
-    private readonly SkiaTileLayerImages _images;
+    private SkiaTileLayerImages _images;
+    private SkiaTileSubregionImages? _subregions;
+    private readonly SkiaTileRenderer _renderer;
+    private int _retiredGenerations;
+    private int _retiredTemporaries;
+    internal const int MaxSubregionItems = 4096;
     private readonly TileSceneBudget _sceneBudget;
     private bool _active;
     private bool _disposed;
@@ -30,6 +35,9 @@ internal sealed class TileLayerPresentationContext : IDisposable
     }
     internal Action? ContentionForTesting { get; set; }
     internal Action? BeforeRetirementForTesting { get; set; }
+    internal Action? BeforeOwnerCreationForTesting { get; set; }
+    internal SkiaTileRasterTestHooks? SubregionRasterHooksForTesting { get; set; }
+    internal bool UsesSubregionsForTesting { get { lock (_gate) return _subregions is not null; } }
     internal (long Bytes, int Scenes) SceneProtectionForTesting => _sceneBudget.Used;
 
     // The caller holds the frame lifetime, checks content/identity and owns the
@@ -40,7 +48,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
         if (!Monitor.TryEnter(_gate)) return null;
         try
         {
-            if (_disposed || _active || !frame.IsComplete || frame.Items.Count == 0) return null;
+            if (_disposed || _active || _subregions is not null || !frame.IsComplete || frame.Items.Count == 0) return null;
             var view = frame.Viewport;
             var camera = view.Camera;
             if (_colorType != SKColorType.Rgba8888 || !double.IsFinite(camera.Zoom)
@@ -67,6 +75,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
         long maxRetainedPixelBytes = 64L * 1024 * 1024,
         long maxScenePixelBytes = 64L * 1024 * 1024)
     {
+        _renderer = renderer;
         _images = SkiaTileLayerImages.CreateForSerializedAccess(renderer, colorType, _gate, maxRetainedPixelBytes);
         _colorType = colorType;
         _maxRetainedPixelBytes = maxRetainedPixelBytes;
@@ -96,7 +105,16 @@ internal sealed class TileLayerPresentationContext : IDisposable
         {
             if (_active) throw new InvalidOperationException("Presentation cannot reenter this context.");
             if (_disposed) _lastRejection = "Disposed; inputs not evaluated";
-            if (_disposed || !IsEligible(frame, surface))
+            var eligible = false;
+            if (!_disposed)
+            {
+                // Admission now inspects group leases too; protect callbacks just like drawing.
+                _active = true;
+                Volatile.Write(ref _activeThreadId, Environment.CurrentManagedThreadId);
+                try { eligible = IsEligible(frame, surface); }
+                finally { Volatile.Write(ref _activeThreadId, 0); _active = false; }
+            }
+            if (!eligible)
             {
                 _fallbackPresentations++;
                 return false;
@@ -121,9 +139,17 @@ internal sealed class TileLayerPresentationContext : IDisposable
         }
         if (frame.Items.Count == 0) return Reject("Empty");
         if (!double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30) return Reject("Zoom");
-        if (!TryLayouts(frame, out var layoutRejection)) return Reject(layoutRejection!);
         if (camera.BearingDegrees != 0) return Reject("Bearing");
         if (camera.PaddingLogical != Insets.Zero) return Reject("Padding");
+        // Classification may invoke lease callbacks and validate drawing data. Those faults
+        // must propagate; only the pure layout/count calculation is a capacity rejection.
+        var geometryGroups = frame.GetGeometryGroups();
+        try
+        {
+            if (PlanSubregions(frame, geometryGroups) is null && !TryLayouts(frame, out var layoutRejection))
+                return Reject(layoutRejection!);
+        }
+        catch (ArgumentOutOfRangeException) { return Reject("SubregionLayoutOrCount"); }
         if (surface.IsFaulted) return Reject("FaultedSurface");
         if (surface.OwnedSurface is not { } owned) return Reject("BorrowedSurface");
         if (surface.ViewportOriginPhysical != new PhysicalPoint(0, 0)) return Reject("SurfaceOrigin", surface.ViewportOriginPhysical.ToString());
@@ -157,7 +183,11 @@ internal sealed class TileLayerPresentationContext : IDisposable
 
     internal (int GeneratedImages, long RetainedBytes) DiagnosticsForTesting
     {
-        get { lock (_gate) return (_images.GeneratedImageCount, _images.RetainedPixelBytes); }
+        get
+        {
+            lock (_gate) return (_retiredGenerations + (_subregions?.GeneratedImageCount ?? _images.GeneratedImageCount),
+                _subregions?.RetainedPixelBytes ?? _images.RetainedPixelBytes);
+        }
     }
 
     // UI diagnostics must never wait behind raster generation holding this gate.
@@ -167,8 +197,8 @@ internal sealed class TileLayerPresentationContext : IDisposable
         try
         {
             return $"tiles=on 累積:採用={_admittedPresentations}/fallback={_fallbackPresentations} "
-                + $"生成={_images.GeneratedImageCount}/一時={_images.TemporaryImageCount} "
-                + $"保持={_images.RetainedPixelBytes / 1048576.0:F1}MiB 拒否={_lastRejection ?? "none"}";
+                + $"生成={DiagnosticsForTesting.GeneratedImages}/一時={_retiredTemporaries + (_subregions is null ? _images.TemporaryImageCount : 0)} "
+                + $"保持={DiagnosticsForTesting.RetainedBytes / 1048576.0:F1}MiB 拒否={_lastRejection ?? "none"}";
         }
         finally { Monitor.Exit(_gate); }
     }
@@ -190,8 +220,16 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 var items = frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
                     item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
                 var groups = frame.GetGeometryGroups();
-                _images.SetRasterViewport(frame.Viewport.Camera.Zoom, frame.Viewport.Metrics.DeviceScale);
+                var subregionPlan = PlanSubregions(frame, groups);
                 FrameRenderObsolescence.Check(isObsolete);
+                SwitchOwner(subregionPlan is not null);
+                if (subregionPlan is not null)
+                {
+                    frame.RenderWithSubregions(surface, labelSurface, isObsolete,
+                        canvas => DrawSubregions(canvas, frame.Viewport, subregionPlan, isObsolete));
+                    return;
+                }
+                _images.SetRasterViewport(frame.Viewport.Camera.Zoom, frame.Viewport.Metrics.DeviceScale);
                 BeforeRetirementForTesting?.Invoke();
                 FrameRenderObsolescence.Check(isObsolete);
                 Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
@@ -213,7 +251,8 @@ internal sealed class TileLayerPresentationContext : IDisposable
             if (_active) throw new InvalidOperationException("Disposal cannot reenter an active presentation.");
             if (_disposed) return;
             _disposed = true;
-            _images.Dispose();
+            if (_subregions is not null) _subregions.Dispose();
+            else _images.Dispose();
         }
         finally { Monitor.Exit(_gate); }
     }
@@ -223,6 +262,58 @@ internal sealed class TileLayerPresentationContext : IDisposable
         if (Monitor.TryEnter(_gate)) return;
         ContentionForTesting?.Invoke();
         Monitor.Enter(_gate);
+    }
+
+    private sealed record SubregionWork(SkiaTileGroupLeaseItem Group, int[] Layers, TileSubregionLayout Layout);
+
+    private static SubregionWork[]? PlanSubregions(MultiSourceMapFrame frame, SkiaTileGroupLeaseItem[]? groups)
+    {
+        if (groups is null || groups.Length == 0
+            || groups.Any(group => frame.Viewport.Camera.Zoom < group.Placement.Tile.Z + 1)) return null;
+        var work = new List<SubregionWork>();
+        foreach (var group in groups)
+        {
+            var layouts = TileSubregionSelection.Select(frame.Viewport, group.Placement, MaxSubregionItems - work.Count);
+            var layers = Enumerable.Range(group.FirstLayer, checked(group.LastLayer - group.FirstLayer + 1)).ToArray();
+            foreach (var layout in layouts) work.Add(new(group, layers, layout));
+        }
+        return work.ToArray();
+    }
+
+    private void SwitchOwner(bool subregions)
+    {
+        if (subregions == (_subregions is not null)) return;
+        BeforeOwnerCreationForTesting?.Invoke();
+        if (subregions)
+        {
+            var next = SkiaTileSubregionImages.CreateForSerializedAccess(_renderer, _colorType, _gate, _maxRetainedPixelBytes);
+            _retiredGenerations += _images.GeneratedImageCount;
+            _retiredTemporaries += _images.TemporaryImageCount;
+            _images.Dispose();
+            _subregions = next;
+        }
+        else
+        {
+            var next = SkiaTileLayerImages.CreateForSerializedAccess(_renderer, _colorType, _gate, _maxRetainedPixelBytes);
+            _retiredGenerations += _subregions!.GeneratedImageCount;
+            _subregions.Dispose();
+            _subregions = null;
+            _images = next;
+        }
+    }
+
+    private void DrawSubregions(SKCanvas canvas, ViewportSnapshot viewport, SubregionWork[] work, Func<bool>? isObsolete)
+    {
+        foreach (var item in work)
+        {
+            FrameRenderObsolescence.Check(isObsolete);
+            using var reference = _subregions!.Acquire(item.Group.Lease, item.Group.Placement, item.Layers,
+                item.Layout, SubregionRasterHooksForTesting);
+            FrameRenderObsolescence.Check(isObsolete);
+            SkiaTileSubregionPresentation.Draw(canvas, viewport,
+                [new(reference.Image, item.Group.Placement, item.Layout)],
+                () => FrameRenderObsolescence.Check(isObsolete));
+        }
     }
 
     private bool TryLayouts(MultiSourceMapFrame frame, out string? rejection)

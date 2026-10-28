@@ -296,6 +296,34 @@ public sealed class TileSubregionImagesTests
         Assert.NotEqual(IntPtr.Zero, first.Image.Handle);
     }
 
+    [Fact]
+    public void SerializedOwnerRejectsUngatedUseAndPermitsSequentialWorkerChanges()
+    {
+        using var prepared=Prepare();using var lease=Lease(prepared);
+        var gate=new object();
+        var owner=SkiaTileSubregionImages.CreateForSerializedAccess(new SkiaTileRenderer(),SKColorType.Rgba8888,gate,4_000_000);
+        Assert.Throws<InvalidOperationException>(()=>owner.Acquire(lease,Placement,[0],Layout()));
+        Assert.Throws<InvalidOperationException>(()=>owner.Dispose());
+        SKImage? image=null;Exception? failure=null;
+        void Work()
+        {
+            try
+            {
+                lock(gate)
+                {
+                    using var reference=owner.Acquire(lease,Placement,[0],Layout());
+                    if(image is null)image=reference.Image;else Assert.Same(image,reference.Image);
+                }
+            }
+            catch(Exception error){failure=error;}
+        }
+        var first=new Thread(Work);first.Start();first.Join();
+        var second=new Thread(Work);second.Start();second.Join();
+        Assert.Null(failure);Assert.Equal(1,owner.GeneratedImageCount);
+        lock(gate)owner.Dispose();
+        Assert.NotNull(image);Assert.Equal(IntPtr.Zero,image.Handle);
+    }
+
     private static PreparedTileLease<SkiaPreparedTile> Lease(SkiaPreparedTile prepared)
         => new(prepared.Key, _ => new LeaseDrawPin<SkiaPreparedTile>(prepared, static () => { }), static _ => { });
 

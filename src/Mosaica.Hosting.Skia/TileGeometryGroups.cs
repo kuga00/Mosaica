@@ -8,7 +8,8 @@ namespace Mosaica.Hosting.Skia;
 // Only commutes distinct, same-zoom tile cores. Never merges overlapping sources.
 internal static class TileGeometryGroups
 {
-    internal static SkiaTileGroupLeaseItem[]? TryCreate(IReadOnlyList<SourceLayerFrameItem<SkiaPreparedTile>> items)
+    internal static SkiaTileGroupLeaseItem[]? TryCreate(IReadOnlyList<SourceLayerFrameItem<SkiaPreparedTile>> items,
+        double? cameraZoom = null)
     {
         if (items.Count == 0) return [];
         var source = items[0].Key.Source;
@@ -30,7 +31,7 @@ internal static class TileGeometryGroups
             var matching = raw.TypedDrawables.Where(d => d.Layer.DocumentLayerIndex == item.DocumentLayerIndex).ToArray();
             if (matching.Length == 0 || matching.Any(d => d.Layer.Type == StyleLayerType.Symbol)) return null;
             // Validate even empty/no-op layers; they still define document boundaries.
-            _ = SkiaTileLayerRaster.HasDrawWork(raw, item.Placement, item.DocumentLayerIndex);
+            _ = SkiaTileLayerRaster.HasDrawWork(raw, item.Placement, item.DocumentLayerIndex, cameraZoom ?? zoom);
             if (item.DocumentLayerIndex != previous)
                 byLayer.Add((item.DocumentLayerIndex, []));
             var layerItems = byLayer[^1].Items;

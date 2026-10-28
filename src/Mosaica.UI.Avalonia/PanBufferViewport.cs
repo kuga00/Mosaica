@@ -22,10 +22,11 @@ internal static class PanBufferViewport
         var visible = CreateViewport(camera, viewport);
         if (outerTileRing && content is not null && viewport.Width > 0 && viewport.Height > 0)
         {
-            if (camera.Zoom != Math.Truncate(camera.Zoom))
-                throw new ArgumentException("Outer tile ring requires integer zoom.");
-            var width = viewport.Width + 1024;
-            var height = viewport.Height + 1024;
+            if (content.Sources.Count == 0) return visible;
+            var margin = content.Sources.Max(source => 512 * Math.Pow(2,
+                camera.Zoom - source.Source.Descriptor.Pyramid.SelectDataZoom(camera.Zoom)));
+            var width = viewport.Width + 2 * margin;
+            var height = viewport.Height + 2 * margin;
             var pixels = Math.Ceiling(width * viewport.DeviceScale) * Math.Ceiling(height * viewport.DeviceScale);
             if (!double.IsFinite(pixels) || pixels > MaxPhysicalPixels)
                 throw new ArgumentOutOfRangeException(nameof(viewport), "Outer tile ring exceeds 16 million physical pixels.");

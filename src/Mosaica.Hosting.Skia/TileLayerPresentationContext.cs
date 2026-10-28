@@ -44,14 +44,13 @@ internal sealed class TileLayerPresentationContext : IDisposable
             var view = frame.Viewport;
             var camera = view.Camera;
             if (_colorType != SKColorType.Rgba8888 || !double.IsFinite(camera.Zoom)
-                || camera.Zoom < 0 || camera.Zoom > 30 || camera.Zoom != Math.Truncate(camera.Zoom)
+                || camera.Zoom < 0 || camera.Zoom > 30
                 || camera.BearingDegrees != 0 || camera.PaddingLogical != Insets.Zero
-                || !TryLayout(view, out _)) return null;
-            _images.SetRasterScale(view.Metrics.DeviceScale);
+                || !TryLayouts(frame, out _)) return null;
+            _images.SetRasterViewport(camera.Zoom, view.Metrics.DeviceScale);
             var projector = new ScreenProjector(view);
             foreach (var item in frame.Items)
             {
-                if (item.Placement.Tile.Z != camera.Zoom) return null;
                 var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512));
                 var point = projector.Project(new RenderInputPoint.World(world));
                 if (!float.IsFinite((float)point.X) || !float.IsFinite((float)point.Y)) return null;
@@ -121,10 +120,8 @@ internal sealed class TileLayerPresentationContext : IDisposable
             return false;
         }
         if (frame.Items.Count == 0) return Reject("Empty");
-        if (!double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30
-            || camera.Zoom != Math.Truncate(camera.Zoom)) return Reject("Zoom");
-        if (!TryLayout(viewport, out var layout)) return Reject("RasterLayout");
-        if (_maxRetainedPixelBytes < layout.PixelBytes) return Reject("Budget");
+        if (!double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30) return Reject("Zoom");
+        if (!TryLayouts(frame, out var layoutRejection)) return Reject(layoutRejection!);
         if (camera.BearingDegrees != 0) return Reject("Bearing");
         if (camera.PaddingLogical != Insets.Zero) return Reject("Padding");
         if (surface.IsFaulted) return Reject("FaultedSurface");
@@ -149,7 +146,6 @@ internal sealed class TileLayerPresentationContext : IDisposable
         var projector = new ScreenProjector(viewport);
         foreach (var item in frame.Items)
         {
-            if (item.Placement.Tile.Z != camera.Zoom) return Reject("TileZoom", item.Placement.ToString());
             var world = TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512));
             var point = projector.Project(new RenderInputPoint.World(world));
             var x = (float)point.X; var y = (float)point.Y;
@@ -194,7 +190,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 var items = frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
                     item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray();
                 var groups = frame.GetGeometryGroups();
-                _images.SetRasterScale(frame.Viewport.Metrics.DeviceScale);
+                _images.SetRasterViewport(frame.Viewport.Camera.Zoom, frame.Viewport.Metrics.DeviceScale);
                 FrameRenderObsolescence.Check(isObsolete);
                 BeforeRetirementForTesting?.Invoke();
                 FrameRenderObsolescence.Check(isObsolete);
@@ -229,12 +225,17 @@ internal sealed class TileLayerPresentationContext : IDisposable
         Monitor.Enter(_gate);
     }
 
-    private static bool TryLayout(ViewportSnapshot view, out TileRasterLayout layout)
+    private bool TryLayouts(MultiSourceMapFrame frame, out string? rejection)
     {
-        layout = default;
-        var z = view.Camera.Zoom;
-        if (!double.IsFinite(z) || z < 0 || z > 30 || z != Math.Truncate(z)) return false;
-        try { layout = new TileRasterLayout(z, (int)z, view.Metrics.DeviceScale); return true; }
-        catch (ArgumentOutOfRangeException) { return false; }
+        rejection = null;
+        foreach (var item in frame.Items)
+        {
+            TileRasterLayout layout;
+            try { layout = new TileRasterLayout(frame.Viewport.Camera.Zoom, item.Placement.Tile.Z,
+                frame.Viewport.Metrics.DeviceScale); }
+            catch (ArgumentOutOfRangeException) { rejection = "RasterLayout"; return false; }
+            if (layout.PixelBytes > _maxRetainedPixelBytes) { rejection = "Budget"; return false; }
+        }
+        return true;
     }
 }

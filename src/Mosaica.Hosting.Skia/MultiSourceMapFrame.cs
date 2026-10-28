@@ -40,7 +40,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
             ObjectDisposedException.ThrowIf(_disposeRequested, this);
             if (!_geometryGroupsCreated)
             {
-                _geometryGroups = TileGeometryGroups.TryCreate(_items);
+                _geometryGroups = TileGeometryGroups.TryCreate(_items, Viewport.Camera.Zoom);
                 _geometryGroupsCreated = true;
             }
             return _geometryGroups;

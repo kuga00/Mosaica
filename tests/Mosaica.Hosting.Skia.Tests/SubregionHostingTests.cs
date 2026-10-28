@@ -31,7 +31,8 @@ public sealed class SubregionHostingTests
                 Assert.True(context.UsesSubregionsForTesting);
                 var count=context.DiagnosticsForTesting.GeneratedImages;
                 Assert.InRange(count,1,4); Assert.InRange(maxWidth,1,920);
-                Assert.Null(context.TryAcquireCompleteScene(frames[0]));
+                using var scene=context.TryAcquireCompleteScene(frames[0]);
+                Assert.NotNull(scene);
                 Draw(context,frames[0]);
                 Assert.Equal(count,context.DiagnosticsForTesting.GeneratedImages);
                 Assert.Equal(2,labels);
@@ -198,6 +199,7 @@ public sealed class SubregionHostingTests
         internal Exception? PinFault;
         internal bool FailRelease;
         internal int Pins;
+        internal Action? OnPinAcquire;
         private readonly SkiaPreparedTile _prepared;
         private readonly GeometryRasterCache _cache=new(0);
         private readonly GeometryRasterBuilder _builder;
@@ -218,6 +220,7 @@ public sealed class SubregionHostingTests
                     [new SkiaExtentBatch(512,[new SkiaPreparedFeature(MvtGeometryKind.Polygon,[path],null,null)])])).ToArray());
             var lease=new PreparedTileLease<SkiaPreparedTile>(_prepared.Key,_=>
             {
+                OnPinAcquire?.Invoke();
                 if(PinFault is not null&&!FailRelease)throw PinFault;
                 Pins++;return new LeaseDrawPin<SkiaPreparedTile>(_prepared,()=>{Pins--;if(PinFault is not null)throw PinFault;});
             },static _=>{});
@@ -239,6 +242,83 @@ public sealed class SubregionHostingTests
                 new GeometryRasterSourceBindingIdentity([source]),items,[lease],plan,default,null,null,null,new CompositePointFrameBuildAttempt());
         }
         public void Dispose(){Frame.Dispose();_cache.Dispose();_prepared.Dispose();}
+    }
+
+    [Fact]
+    public void CachedSceneNeverGeneratesAndSurvivesRouteSwitchAndPan()
+    {
+        using var high=new FixedFrame(17,1.5);
+        using var low=new FixedFrame(14);
+        using var context=new TileLayerPresentationContext(new SkiaTileRenderer(),SKColorType.Rgba8888);
+        Assert.Null(context.TryAcquireCompleteScene(high.Frame));
+        Assert.Equal(0,context.DiagnosticsForTesting.GeneratedImages);
+        using(var target=SkiaRenderSurface.CreateOwned(high.Frame.Viewport.Metrics))Assert.True(context.TryPresent(high.Frame,target));
+        var before=context.DiagnosticsForTesting;
+        using var scene=context.TryAcquireCompleteScene(high.Frame);
+        Assert.NotNull(scene);Assert.Equal(before,context.DiagnosticsForTesting);
+        using(var target=SkiaRenderSurface.CreateOwned(low.Frame.Viewport.Metrics))Assert.True(context.TryPresent(low.Frame,target));
+        var after=context.DiagnosticsForTesting;
+        Assert.Null(context.TryAcquireCompleteScene(high.Frame)); // No switch back to regenerate.
+        Assert.Equal(after,context.DiagnosticsForTesting);
+        using var reference=scene.AcquireReference();scene.Dispose();context.Dispose();
+        var center=TileGrid.TileLocalToWorld(new TileLocalPoint(257,176),new TileGeometryContext(new TilePlacement(new TileId(14,8192,8192),0),512));
+        var pan=new ViewportSnapshot(new CameraState(center,17,0,Insets.Zero),high.Frame.Viewport.Metrics);
+        using var buffer=SkiaRenderSurface.CreateOwned(pan.Metrics);
+        buffer.Canvas.Clear(SKColors.Transparent);reference.Draw(buffer.Canvas,pan);
+        using var snapshot=buffer.OwnedSurface!.Snapshot();using var pixels=SKBitmap.FromImage(snapshot);
+        Assert.Equal(new SKColor(255,0,0,128),pixels.GetPixel(33,60)); // seam moves left by12 physical pixels.
+        Assert.Equal(new SKColor(85,0,170,192),pixels.GetPixel(39,60));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PartialMissOrSceneBudgetFailureReleasesAllUntransferredReferences(bool sceneBudgetFailure)
+    {
+        using var frame=new FixedFrame(17,1.5);
+        var regionBytes=772L*772*4;
+        using var context=new TileLayerPresentationContext(new SkiaTileRenderer(),SKColorType.Rgba8888,
+            sceneBudgetFailure?8*regionBytes:regionBytes,sceneBudgetFailure?1:8*regionBytes);
+        var images=new List<SKImage>();
+        context.SubregionRasterHooksForTesting=new SkiaTileRasterTestHooks{AfterSnapshot=image=>images.Add(image)};
+        using(var target=SkiaRenderSurface.CreateOwned(frame.Frame.Viewport.Metrics))Assert.True(context.TryPresent(frame.Frame,target));
+        var before=context.DiagnosticsForTesting;
+        var source=frame.Frame;
+        var nextCenter=TileGrid.TileLocalToWorld(new TileLocalPoint(320,176),new TileGeometryContext(source.Items[0].Placement,512));
+        var nextView=new ViewportSnapshot(new CameraState(nextCenter,17,0,Insets.Zero),source.Viewport.Metrics);
+        using var rasterCache=new GeometryRasterCache(0);
+        var renderer=new SkiaTileRenderer();
+        using var shifted=new MultiSourceMapFrame(1,1,1,true,nextView,renderer,rasterCache,new GeometryRasterBuilder(renderer,rasterCache),
+            new object(),new GeometryRasterSourceBindingIdentity([source.Items[0].Key.Source]),source.Items,[],
+            new ResolvedLabelFramePlan<SkiaPreparedTile>([],[]),default,null,null,null,new CompositePointFrameBuildAttempt());
+        Assert.Null(context.TryAcquireCompleteScene(sceneBudgetFailure?source:shifted));
+        Assert.Equal(before,context.DiagnosticsForTesting);
+        Assert.Equal((0L,0),context.SceneProtectionForTesting);
+        context.Dispose();Assert.All(images,image=>Assert.Equal(IntPtr.Zero,image.Handle));
+    }
+
+    [Theory]
+    [InlineData("acquire")]
+    [InlineData("release")]
+    [InlineData("reentry")]
+    public void CachedSceneFaultDoesNotLeakReferencesOrAlterOwner(string mode)
+    {
+        using var fixture=new FixedFrame(17,1.5);
+        using var context=new TileLayerPresentationContext(new SkiaTileRenderer(),SKColorType.Rgba8888);
+        var images=new List<SKImage>();
+        context.SubregionRasterHooksForTesting=new SkiaTileRasterTestHooks{AfterSnapshot=image=>images.Add(image)};
+        using(var target=SkiaRenderSurface.CreateOwned(fixture.Frame.Viewport.Metrics))Assert.True(context.TryPresent(fixture.Frame,target));
+        var before=context.DiagnosticsForTesting;
+        var fault=new ArgumentOutOfRangeException("cached-pin");
+        if(mode=="reentry")fixture.OnPinAcquire=()=>context.Dispose();
+        else{fixture.PinFault=fault;fixture.FailRelease=mode=="release";}
+        var error=Record.Exception(()=>context.TryAcquireCompleteScene(fixture.Frame));
+        if(mode=="reentry")Assert.IsType<InvalidOperationException>(error);else Assert.Same(fault,error);
+        Assert.Equal(0,fixture.Pins);Assert.Equal(before,context.DiagnosticsForTesting);
+        Assert.Equal((0L,0),context.SceneProtectionForTesting);
+        fixture.OnPinAcquire=null;fixture.PinFault=null;
+        using(var scene=context.TryAcquireCompleteScene(fixture.Frame))Assert.NotNull(scene);
+        context.Dispose();Assert.All(images,image=>Assert.Equal(IntPtr.Zero,image.Handle));
     }
 
     private static void Draw(TileLayerPresentationContext context,MultiSourceMapFrame frame,bool admitted=true)

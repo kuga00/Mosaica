@@ -50,6 +50,15 @@ internal sealed class SkiaTileSubregionImages : IDisposable
     internal SharedTileImage.Reference Acquire(PreparedTileLease<SkiaPreparedTile> lease,
         TilePlacement placement, IReadOnlyList<int> documentLayers, TileSubregionLayout layout,
         SkiaTileRasterTestHooks? hooks = null)
+        => AcquireCore(lease, placement, documentLayers, layout, false, hooks)!;
+
+    internal SharedTileImage.Reference? TryAcquireCached(PreparedTileLease<SkiaPreparedTile> lease,
+        TilePlacement placement, IReadOnlyList<int> documentLayers, TileSubregionLayout layout)
+        => AcquireCore(lease, placement, documentLayers, layout, true, null);
+
+    private SharedTileImage.Reference? AcquireCore(PreparedTileLease<SkiaPreparedTile> lease,
+        TilePlacement placement, IReadOnlyList<int> documentLayers, TileSubregionLayout layout,
+        bool cachedOnly, SkiaTileRasterTestHooks? hooks)
     {
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -83,7 +92,7 @@ internal sealed class SkiaTileSubregionImages : IDisposable
             key = new Key(prepared, placement, layers, layout.Zoom, layout.DataZoom,
                 layout.DeviceScale, layout.Column, layout.Row);
             if (_images.TryGetValue(key, out hit)) reference = hit.Value.Image.Acquire();
-            else
+            else if (!cachedOnly)
             {
                 var image = SkiaTileLayerRaster.CreateSubregionGroup(_renderer, prepared, placement,
                     layers, layout, _colorType, hooks: hooks);
@@ -107,6 +116,7 @@ internal sealed class SkiaTileSubregionImages : IDisposable
         }
 
         // No cache mutation or handoff until the pin has been successfully released.
+        if (cachedOnly) return reference;
         try
         {
             if (hit is not null)

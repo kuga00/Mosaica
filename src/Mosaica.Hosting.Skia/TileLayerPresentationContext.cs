@@ -46,15 +46,25 @@ internal sealed class TileLayerPresentationContext : IDisposable
     {
         ArgumentNullException.ThrowIfNull(frame);
         if (!Monitor.TryEnter(_gate)) return null;
+        var activated = false;
         try
         {
-            if (_disposed || _active || _subregions is not null || !frame.IsComplete || frame.Items.Count == 0) return null;
+            if (_disposed || _active || !frame.IsComplete || frame.Items.Count == 0) return null;
+            _active = true;
+            activated = true;
+            Volatile.Write(ref _activeThreadId, Environment.CurrentManagedThreadId);
             var view = frame.Viewport;
             var camera = view.Camera;
             if (_colorType != SKColorType.Rgba8888 || !double.IsFinite(camera.Zoom)
                 || camera.Zoom < 0 || camera.Zoom > 30
-                || camera.BearingDegrees != 0 || camera.PaddingLogical != Insets.Zero
-                || !TryLayouts(frame, out _)) return null;
+                || camera.BearingDegrees != 0 || camera.PaddingLogical != Insets.Zero) return null;
+            var groups = frame.GetGeometryGroups(); // Pin/classification faults must propagate.
+            SubregionWork[]? plan;
+            try { plan = PlanSubregions(frame, groups); }
+            catch (ArgumentOutOfRangeException) { return null; }
+            if (plan is not null)
+                return _subregions is null ? null : TryAcquireSubregionScene(plan);
+            if (_subregions is not null || !TryLayouts(frame, out _)) return null;
             _images.SetRasterViewport(camera.Zoom, view.Metrics.DeviceScale);
             var projector = new ScreenProjector(view);
             foreach (var item in frame.Items)
@@ -63,12 +73,35 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 var point = projector.Project(new RenderInputPoint.World(world));
                 if (!float.IsFinite((float)point.X) || !float.IsFinite((float)point.Y)) return null;
             }
-            var groups = frame.GetGeometryGroups();
             if (groups is not null) return _images.TryAcquireGroupScene(groups, _sceneBudget);
             return _images.TryAcquireScene(frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
                 item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray(), _sceneBudget);
         }
-        finally { Monitor.Exit(_gate); }
+        finally
+        {
+            if (activated) { Volatile.Write(ref _activeThreadId, 0); _active = false; }
+            Monitor.Exit(_gate);
+        }
+    }
+
+    private SkiaTileImageScene? TryAcquireSubregionScene(SubregionWork[] plan)
+    {
+        if (plan.Length == 0) return null;
+        var acquired = new List<SkiaTileImageScene.SubregionItem>();
+        try
+        {
+            foreach (var item in plan)
+            {
+                var reference = _subregions!.TryAcquireCached(item.Group.Lease, item.Group.Placement, item.Layers, item.Layout);
+                if (reference is null) return null;
+                try { acquired.Add(new(reference, item.Group.Placement, item.Layout)); }
+                catch { reference.Dispose(); throw; }
+            }
+            var scene = SkiaTileImageScene.TryCreateSubregions(acquired, _sceneBudget);
+            if (scene is not null) acquired.Clear(); // Successful factory alone consumes references.
+            return scene;
+        }
+        finally { foreach (var item in acquired) item.Reference.Dispose(); }
     }
 
     internal TileLayerPresentationContext(SkiaTileRenderer renderer, SKColorType colorType,

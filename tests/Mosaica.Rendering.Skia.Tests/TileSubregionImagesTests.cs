@@ -324,6 +324,42 @@ public sealed class TileSubregionImagesTests
         Assert.NotNull(image);Assert.Equal(IntPtr.Zero,image.Handle);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CachedOnlyHitAndMissDoNotGenerateOrTouchLru(bool hit)
+    {
+        using var prepared=Prepare();using var lease=Lease(prepared);
+        using var owner=new SkiaTileSubregionImages(new SkiaTileRenderer(),SKColorType.Rgba8888,2*Layout().PixelBytes);
+        Assert.Null(owner.TryAcquireCached(lease,Placement,[0],Layout()));Assert.Equal(0,owner.GeneratedImageCount);
+        var a=owner.Acquire(lease,Placement,[0],Layout());var image=a.Image;
+        using var b=owner.Acquire(lease,Placement,[0],Layout(3));
+        var bytes=owner.RetainedPixelBytes;
+        using(var cached=owner.TryAcquireCached(lease,Placement,[0],hit?Layout():Layout(4)))
+        {if(hit){Assert.NotNull(cached);Assert.Same(image,cached.Image);}else Assert.Null(cached);}
+        Assert.Equal(2,owner.GeneratedImageCount);Assert.Equal(bytes,owner.RetainedPixelBytes);
+        using var c=owner.Acquire(lease,Placement,[0],Layout(4));
+        a.Dispose();Assert.Equal(IntPtr.Zero,image.Handle); // A stays oldest even after a successful cached read.
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CachedOnlyPinReleaseFaultCannotLeakUnreturnedReference(bool hit)
+    {
+        using var prepared=Prepare();var fail=false;var pins=0;
+        var fault=new InvalidOperationException("cached-pin");
+        using var lease=new PreparedTileLease<SkiaPreparedTile>(prepared.Key,_=>
+        {pins++;return new LeaseDrawPin<SkiaPreparedTile>(prepared,()=>{pins--;if(fail)throw fault;});},static _=>{});
+        using var owner=new SkiaTileSubregionImages(new SkiaTileRenderer(),SKColorType.Rgba8888,4_000_000);
+        var reference=owner.Acquire(lease,Placement,[0],Layout());var image=reference.Image;
+        fail=true;
+        Assert.Same(fault,Record.Exception(()=>owner.TryAcquireCached(lease,Placement,[0],hit?Layout():Layout(3))));
+        Assert.Equal(0,pins);Assert.Equal(1,owner.GeneratedImageCount);
+        owner.Dispose();Assert.NotEqual(IntPtr.Zero,image.Handle);
+        reference.Dispose();Assert.Equal(IntPtr.Zero,image.Handle);
+    }
+
     private static PreparedTileLease<SkiaPreparedTile> Lease(SkiaPreparedTile prepared)
         => new(prepared.Key, _ => new LeaseDrawPin<SkiaPreparedTile>(prepared, static () => { }), static _ => { });
 

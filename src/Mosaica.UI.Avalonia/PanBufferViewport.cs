@@ -7,7 +7,6 @@ namespace Mosaica.UI.Avalonia;
 internal static class PanBufferViewport
 {
     private const double MarginFraction = 0.25;
-    private const double MaxPhysicalPixels = 16_000_000;
     private const int TileMultiplier = 3;
 
     internal static ViewportSnapshot Create(MapSnapshot snapshot, bool outerTileRing = false)
@@ -27,11 +26,10 @@ internal static class PanBufferViewport
                 camera.Zoom - source.Source.Descriptor.Pyramid.SelectDataZoom(camera.Zoom)));
             var width = viewport.Width + 2 * margin;
             var height = viewport.Height + 2 * margin;
-            var pixels = Math.Ceiling(width * viewport.DeviceScale) * Math.Ceiling(height * viewport.DeviceScale);
-            if (!double.IsFinite(pixels) || pixels > MaxPhysicalPixels)
-                throw new ArgumentOutOfRangeException(nameof(viewport), "Outer tile ring exceeds 16 million physical pixels.");
-            return new ViewportSnapshot(visible.Camera,
-                new ViewportMetrics(new SizeD(width, height), viewport.DeviceScale));
+            if (FitsImageBudget(width, height, viewport.DeviceScale))
+                return new ViewportSnapshot(visible.Camera,
+                    new ViewportMetrics(new SizeD(width, height), viewport.DeviceScale));
+            // Reuse the ordinary bounded-margin policy if a full data-tile ring is too large.
         }
         if (content is null || viewport.Width < 256 || viewport.Height < 256)
             return visible;
@@ -46,8 +44,7 @@ internal static class PanBufferViewport
         {
             var width = viewport.Width * (1 + 2 * fraction);
             var height = viewport.Height * (1 + 2 * fraction);
-            var physicalPixels = width * height * viewport.DeviceScale * viewport.DeviceScale;
-            if (!double.IsFinite(physicalPixels) || physicalPixels > MaxPhysicalPixels)
+            if (!FitsImageBudget(width, height, viewport.DeviceScale))
                 continue;
 
             var buffered = new ViewportSnapshot(
@@ -85,4 +82,8 @@ internal static class PanBufferViewport
         new(
             new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(viewport.Width, viewport.Height), viewport.DeviceScale));
+
+    private static bool FitsImageBudget(double width, double height, double scale) =>
+        RetainedImageBudget.TryCountPixels(width, height, scale, out var pixels)
+        && pixels <= RetainedImageBudget.MaxImagePixels;
 }

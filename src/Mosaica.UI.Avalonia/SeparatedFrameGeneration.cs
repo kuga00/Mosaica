@@ -163,7 +163,7 @@ public sealed partial class MapControl
                 candidate.Frame.Viewport, out _)) return false;
         var metrics = candidate.Frame.Viewport.Metrics;
         if (!RetainedImageBudget.TryCountPixels(metrics.LogicalSize.Width, metrics.LogicalSize.Height,
-                metrics.DeviceScale, out var pixels) || pixels > 16_000_000
+                metrics.DeviceScale, out var pixels) || pixels > RetainedImageBudget.MaxImagePixels
             || pixels > _separatedImageBudget.Limit / 4) return false;
 
         var request = new PairRequest(_presentationAdapter!, candidate.Identity.SessionGeneration,

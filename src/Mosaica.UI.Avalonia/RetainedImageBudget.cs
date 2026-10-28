@@ -3,8 +3,10 @@ namespace Mosaica.UI.Avalonia;
 // This bounds only allocations introduced by separated accepted images and
 // their pan captures. Existing single-image resources and Skia internals are
 // deliberately not represented as a process-wide memory guarantee.
-internal sealed class RetainedImageBudget(long limit = 96_000_000)
+internal sealed class RetainedImageBudget(long limit = 6 * RetainedImageBudget.MaxImagePixels)
 {
+    // One backing image; the default ledger admits old accepted 2N + generation 4N.
+    internal const long MaxImagePixels = 24_000_000;
     private readonly object _gate = new();
     private long _used;
     private long _releaseVersion;

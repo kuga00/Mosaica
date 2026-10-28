@@ -38,10 +38,57 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
     TileSceneBudget.Reservation reservation) : IDisposable
 {
     internal readonly record struct Item(SharedTileImage.Reference Reference, TilePlacement Placement, int Layer, TileRasterLayout Layout);
+    internal readonly record struct SubregionItem(SharedTileImage.Reference Reference,
+        TilePlacement Placement, TileSubregionLayout Layout);
+    private SubregionItem[]? _subregions;
+    private SkiaTileSubregionItem[]? _subregionDraws;
     private readonly object _gate = new();
     private bool _disposed;
     private bool _ownerReleased;
     private int _references = 1;
+
+    // Caller keeps the references on failure; successful construction transfers all of them.
+    // No concurrent disposal of the supplied references is allowed during this handoff.
+    internal static SkiaTileImageScene? TryCreateSubregions(IReadOnlyList<SubregionItem> source,
+        TileSceneBudget budget)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(budget);
+        var snapshot = source.ToArray();
+        if (snapshot.Length == 0) throw new ArgumentException("A scene requires images.", nameof(source));
+        var references = new HashSet<SharedTileImage.Reference>(ReferenceEqualityComparer.Instance);
+        var images = new HashSet<SKImage>(ReferenceEqualityComparer.Instance);
+        var draws = new SkiaTileSubregionItem[snapshot.Length];
+        long bytes = 0;
+        double? zoom = null, dpi = null;
+        for (var i = 0; i < snapshot.Length; i++)
+        {
+            var item = snapshot[i];
+            ArgumentNullException.ThrowIfNull(item.Reference);
+            ArgumentNullException.ThrowIfNull(item.Layout);
+            if (!references.Add(item.Reference))
+                throw new ArgumentException("Each reference may be transferred only once.", nameof(source));
+            var image = item.Reference.Image;
+            var layout = item.Layout;
+            if (image.Handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(image));
+            if (image.Width != layout.PixelWidth || image.Height != layout.PixelHeight
+                || image.AlphaType != SKAlphaType.Premul
+                || image.ColorType is not (SKColorType.Rgba8888 or SKColorType.Bgra8888)
+                || layout.DataZoom != item.Placement.Tile.Z
+                || (zoom is not null && zoom != layout.Zoom) || (dpi is not null && dpi != layout.DeviceScale))
+                throw new ArgumentException("Scene images and layouts must match at one zoom and DPI.", nameof(source));
+            zoom = layout.Zoom; dpi = layout.DeviceScale;
+            if (images.Add(image)) bytes = checked(bytes + layout.PixelBytes);
+            draws[i] = new(image, item.Placement, layout);
+        }
+        var reserved = budget.TryReserve(bytes);
+        if (reserved is null) return null;
+        try
+        {
+            return new SkiaTileImageScene([], reserved) { _subregions = snapshot, _subregionDraws = draws };
+        }
+        catch { reserved.Dispose(); throw; }
+    }
 
     internal Reference AcquireReference()
     {
@@ -59,6 +106,11 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_subregionDraws is { } draws)
+            {
+                SkiaTileSubregionPresentation.Draw(canvas, viewport, draws);
+                return;
+            }
             var camera = viewport.Camera;
             if (!double.IsFinite(camera.Zoom) || camera.Zoom < 0 || camera.Zoom > 30
                 || camera.BearingDegrees != 0 || camera.PaddingLogical != Insets.Zero
@@ -90,7 +142,12 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
         {
             if (--_references != 0) return;
             _disposed = true;
-            try { foreach (var item in items) item.Reference.Dispose(); }
+            try
+            {
+                foreach (var item in items) item.Reference.Dispose();
+                if (_subregions is { } regions)
+                    foreach (var item in regions) item.Reference.Dispose();
+            }
             finally { reservation.Dispose(); }
         }
     }

@@ -820,6 +820,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        _viewportSyncTicket++;
+        _viewportSyncPending = false;
+        _synchronizedViewportMetrics = null;
         EnsureUiThread();
         if (_disposed)
         {
@@ -847,7 +850,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         Interlocked.Increment(ref _renderPassCount);
-        UpdatePresentationViewport(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
+        QueuePresentationViewportSync();
         base.Render(context);
         // Drawing a background also keeps the control hit-testable in headless
         // and desktop composition paths.
@@ -1630,12 +1633,48 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         RequestInvalidate();
     }
 
+    private ViewportMetrics? _synchronizedViewportMetrics;
+    private MapPresentationMode _synchronizedViewportMode;
+    private object? _synchronizedViewportAdapter;
+    private bool _viewportSyncPending;
+    private long _viewportSyncTicket;
+
+    private bool IsPresentationViewportSynchronized(ViewportMetrics metrics) =>
+        _synchronizedViewportMetrics == metrics && _synchronizedViewportMode == _presentationMode
+        && ReferenceEquals(_synchronizedViewportAdapter, _presentationAdapter);
+
+    // Render must not mutate viewport consumers: they can invalidate this visual.
+    private void QueuePresentationViewportSync()
+    {
+        var metrics = new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
+        if (_disposed || !this.IsAttachedToVisualTree() || _viewportSyncPending
+            || IsPresentationViewportSynchronized(metrics)) return;
+        var ticket = ++_viewportSyncTicket;
+        _viewportSyncPending = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (ticket != _viewportSyncTicket) return;
+            try
+            {
+                if (_disposed || !this.IsAttachedToVisualTree()) return;
+                var current = new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
+                if (!IsPresentationViewportSynchronized(current))
+                    UpdatePresentationViewport(current.LogicalSize, current.DeviceScale);
+            }
+            finally { if (ticket == _viewportSyncTicket) _viewportSyncPending = false; }
+        }, DispatcherPriority.Background);
+    }
+
     private void UpdatePresentationViewport(SizeD logicalSize, double deviceScale)
     {
+        if (_disposed) return;
         if (!RequestAdapterViewport(logicalSize, deviceScale))
         {
             UpdateViewportMetrics(logicalSize, deviceScale);
         }
+        _synchronizedViewportMetrics = new ViewportMetrics(logicalSize, deviceScale);
+        _synchronizedViewportMode = _presentationMode;
+        _synchronizedViewportAdapter = _presentationAdapter;
     }
 
     private double GetRenderScaling()

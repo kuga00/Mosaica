@@ -106,6 +106,32 @@ internal static class SkiaTileLayerRaster
         return result;
     }
 
+    // The caller owns the image; the supplied parent prepared data is only borrowed/pinned.
+    internal static SKImage CreateSubregionGroup(
+        SkiaTileRenderer renderer, PreparedTileLease<SkiaPreparedTile> lease, TilePlacement placement,
+        IReadOnlyList<int> documentLayers, TileSubregionLayout layout, SKColorType colorType,
+        SkiaRenderSurfaceDiagnostics? diagnostics = null,
+        Action<SkiaRenderFrame>? frameObserverForTesting = null, SkiaTileRasterTestHooks? hooks = null)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(documentLayers);
+        var layers = documentLayers.ToArray();
+        return CreatePinned(lease, prepared => CreateCore(renderer, prepared, placement, layers,
+            layout.Zoom, layout.DeviceScale, colorType, diagnostics, frameObserverForTesting, hooks, group: true, layout));
+    }
+
+    internal static SKImage CreateSubregionGroup(
+        SkiaTileRenderer renderer, SkiaPreparedTile prepared, TilePlacement placement,
+        IReadOnlyList<int> documentLayers, TileSubregionLayout layout, SKColorType colorType,
+        SkiaRenderSurfaceDiagnostics? diagnostics = null,
+        Action<SkiaRenderFrame>? frameObserverForTesting = null, SkiaTileRasterTestHooks? hooks = null)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(documentLayers);
+        return CreateCore(renderer, prepared, placement, documentLayers.ToArray(), layout.Zoom,
+            layout.DeviceScale, colorType, diagnostics, frameObserverForTesting, hooks, group: true, layout);
+    }
+
     // The caller owns the returned image and must keep prepared alive throughout this call.
     internal static SKImage Create(
         SkiaTileRenderer renderer, SkiaPreparedTile prepared, TilePlacement placement,
@@ -122,11 +148,15 @@ internal static class SkiaTileLayerRaster
         SkiaTileRenderer renderer, SkiaPreparedTile prepared, TilePlacement placement,
         int[] layers, double zoom, double deviceScale, SKColorType colorType,
         SkiaRenderSurfaceDiagnostics? diagnostics, Action<SkiaRenderFrame>? frameObserverForTesting,
-        SkiaTileRasterTestHooks? hooks, bool group)
+        SkiaTileRasterTestHooks? hooks, bool group, TileSubregionLayout? region = null)
     {
         ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(prepared);
-        var layout = new TileRasterLayout(zoom, placement.Tile.Z, deviceScale);
+        if (region is not null && region.DataZoom != placement.Tile.Z)
+            throw new ArgumentException("Subregion data zoom must match the parent tile.", nameof(region));
+        var layout = region is null ? new TileRasterLayout(zoom, placement.Tile.Z, deviceScale) : default;
+        var pixelWidth = region?.PixelWidth ?? layout.PixelSide;
+        var pixelHeight = region?.PixelHeight ?? layout.PixelSide;
         if (colorType is not (SKColorType.Bgra8888 or SKColorType.Rgba8888))
             throw new ArgumentOutOfRangeException(nameof(colorType));
         if (placement.Tile != prepared.Key.Tile)
@@ -146,7 +176,7 @@ internal static class SkiaTileLayerRaster
             drawWork[i] = !group || HasDrawWork(prepared, placement, layer, zoom);
         }
 
-        var raster = SKSurface.Create(new SKImageInfo(layout.PixelSide, layout.PixelSide, colorType, SKAlphaType.Premul))
+        var raster = SKSurface.Create(new SKImageInfo(pixelWidth, pixelHeight, colorType, SKAlphaType.Premul))
             ?? throw new InvalidOperationException("Could not create the tile-layer raster.");
         SKImage? candidate = null;
         SkiaRenderSurface? surface = null;
@@ -155,12 +185,12 @@ internal static class SkiaTileLayerRaster
         try
         {
             diagnostics?.RecordOwnedSurfaceCreate();
-            surface = SkiaRenderSurface.Borrow(raster.Canvas, new SizeD(layout.PixelSide, layout.PixelSide), new PhysicalPoint(0, 0));
+            surface = SkiaRenderSurface.Borrow(raster.Canvas, new SizeD(pixelWidth, pixelHeight), new PhysicalPoint(0, 0));
             surface.Canvas.Clear(SKColors.Transparent);
-            var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
+            var center = TileGrid.TileLocalToWorld(region?.CenterLocal ?? new TileLocalPoint(256, 256),
                 new TileGeometryContext(placement, 512));
             var viewport = new ViewportSnapshot(new CameraState(center, zoom, 0, Insets.Zero),
-                new ViewportMetrics(new SizeD(layout.LogicalCore, layout.LogicalCore), deviceScale));
+                new ViewportMetrics(region?.LogicalBacking ?? new SizeD(layout.LogicalCore, layout.LogicalCore), deviceScale));
             frame = renderer.BeginFrame(surface, viewport);
             frameObserverForTesting?.Invoke(frame);
             for (var i = 0; i < layers.Length; i++)
@@ -168,7 +198,7 @@ internal static class SkiaTileLayerRaster
             var completedFrame = frame;
             frame = null;
             completedFrame.Dispose();
-            TileRasterEdge.Extend(raster, layout, hooks?.Edge);
+            if (region is null) TileRasterEdge.Extend(raster, layout, hooks?.Edge);
             candidate = raster.Snapshot();
             hooks?.AfterSnapshot?.Invoke(candidate);
             diagnostics?.RecordSnapshot();

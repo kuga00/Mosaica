@@ -477,8 +477,8 @@ try {
     $env:APPDATA = $isolatedAppData
     $env:LOCALAPPDATA = $isolatedAppData
 
-    Invoke-DotNet @('restore', $consumerProject, '--configfile', $configPath, '--packages', $globalPackages, '--runtime', $RuntimeIdentifier, '--no-cache', '-p:NuGetAudit=false', '--nologo') | Out-Null
-    Invoke-DotNet @('build', $consumerProject, '--configuration', 'Release', '--no-restore', '--nologo') | Out-Null
+    Invoke-DotNet @('restore', $consumerProject, '--configfile', $configPath, '--packages', $globalPackages, '--runtime', $RuntimeIdentifier, '--no-cache', '-p:NuGetAudit=false', '-p:DisableImplicitLibraryPacksFolder=true', '--nologo') | Out-Null
+    Invoke-DotNet @('build', $consumerProject, '--configuration', 'Release', '--no-restore', '-p:DisableImplicitLibraryPacksFolder=true', '--nologo') | Out-Null
 
     $assetsPath = Join-Path (Join-Path $consumer 'obj') 'project.assets.json'
     if (-not (Test-Path -LiteralPath $assetsPath -PathType Leaf)) { throw 'The isolated restore did not produce project.assets.json.' }

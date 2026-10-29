@@ -1690,7 +1690,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         ulong revision;
         lock (_gate)
         {
-            if (_disposed || _unavailable || _stopped || args.Generation != _sessionGeneration || _acceptedRevision is not { } current)
+            // Session notifications can arrive before the UI Apply synchronizes
+            // _sessionGeneration. Validate generation on the posted UI turn below.
+            if (_disposed || _unavailable || _stopped || _acceptedRevision is not { } current)
             {
                 return;
             }

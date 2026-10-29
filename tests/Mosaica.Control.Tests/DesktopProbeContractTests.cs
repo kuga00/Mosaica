@@ -105,6 +105,30 @@ public sealed class DesktopProbeContractTests
     }
 
     [Fact]
+    public void A4_OnlyIsolatedConsumerRestoreAndBuildDisableImplicitLibraryPacks()
+    {
+        var script = Read("eng/prepare-desktop-probe.ps1");
+        ValidateImplicitLibraryPacksBoundary(script);
+
+        const string option = "'-p:DisableImplicitLibraryPacksFolder=true', ";
+        foreach (var command in new[] { "restore", "build" })
+        {
+            var call = Regex.Match(script, $@"Invoke-DotNet @\('{command}', \$consumerProject,[^\r\n]*").Value;
+            Assert.NotEmpty(call);
+            Assert.Contains(option, call);
+            Assert.Throws<InvalidDataException>(() => ValidateImplicitLibraryPacksBoundary(
+                script.Replace(call, call.Replace(option, "", StringComparison.Ordinal), StringComparison.Ordinal)));
+            Assert.Throws<InvalidDataException>(() => ValidateImplicitLibraryPacksBoundary(
+                script.Replace(call, call.Replace("Folder=true", "Folder=false", StringComparison.Ordinal), StringComparison.Ordinal)));
+            Assert.Throws<InvalidDataException>(() => ValidateImplicitLibraryPacksBoundary(
+                script.Replace(call, call.Replace(option, "", StringComparison.Ordinal), StringComparison.Ordinal)
+                    .Replace("'restore', $seedProjectFile, ", "'restore', $seedProjectFile, " + option, StringComparison.Ordinal)));
+        }
+        Assert.Throws<InvalidDataException>(() => ValidateImplicitLibraryPacksBoundary(
+            script.Replace("'restore', $seedProjectFile, ", "'restore', $seedProjectFile, " + option, StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public void A4_RestoreSourceFixtureNormalizesWindowsFormsAndRejectsUnsafeSources()
     {
         const string local = @"C:\agent\_work\mosaica-local";
@@ -483,6 +507,30 @@ public sealed class DesktopProbeContractTests
                 || !string.Equals(actual[index].Rid, expected[index].Rid, StringComparison.Ordinal))
                 throw new InvalidDataException($"{label} dispatch matrix is not the canonical OS/RID set");
         }
+    }
+
+    private static void ValidateImplicitLibraryPacksBoundary(string value)
+    {
+        var calls = Regex.Matches(value, @"Invoke-DotNet\s+@\((?<args>[^)]*)\)");
+        var consumers = 0;
+        foreach (Match call in calls)
+        {
+            var args = Regex.Matches(call.Groups["args"].Value, @"'(?<literal>[^']*)'|(?<variable>\$\w+)|""[^""]*""")
+                .Select(token => token.Value).ToArray();
+            var isConsumer = args.Length >= 2 && args[1] == "$consumerProject"
+                && args[0] is "'restore'" or "'build'";
+            var options = args.Where(arg => arg.Contains("DisableImplicitLibraryPacksFolder", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (isConsumer)
+            {
+                consumers++;
+                if (options.Length != 1 || options[0] != "'-p:DisableImplicitLibraryPacksFolder=true'")
+                    throw new InvalidDataException("isolated consumer restore/build must each disable the implicit library-packs source");
+            }
+            else if (options.Length != 0)
+                throw new InvalidDataException("implicit library-packs suppression must not change preseed, pack, or publish");
+        }
+        if (consumers != 2)
+            throw new InvalidDataException("expected one isolated consumer restore and one build");
     }
 
     private static void ValidatePrepareIsolation(string value)

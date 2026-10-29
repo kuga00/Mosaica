@@ -6218,6 +6218,134 @@ public sealed class D1PresentationAdapterTests
     }
 
     [Fact]
+    public async Task A6_EarlyNewGenerationInvalidationSurvivesApplyWhileOldGenerationIsRejected()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 80, Height = 80, Content = control };
+            window.Show();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            var originalHook = adapter.SessionForTesting.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting;
+            MapModel? model = null;
+            const long newSentinel = 4_000_000_001;
+            const long oldSentinel = 4_000_000_002;
+            var delivered = new List<Mosaica.Control.MapFrameInvalidatedEventArgs>();
+            EventHandler<Mosaica.Control.MapFrameInvalidatedEventArgs> handler = (_, args) =>
+            {
+                if (args.Sequence is (ulong)newSentinel or (ulong)oldSentinel) delivered.Add(args);
+            };
+            try
+            {
+                var setup = CreateContent("early-notification");
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 2), new MapViewport(80, 80, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterAcceptedSnapshotForTesting is not null && adapter.IsInputEnabled;
+                });
+                await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { });
+                var oldGeneration = adapter.SessionGenerationForTesting;
+                var expectedRevision = model.Snapshot.Revision + 1;
+                var calls = 0;
+                adapter.FrameInvalidated += handler;
+                adapter.SessionForTesting.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = newGeneration =>
+                {
+                    calls++;
+                    Assert.Equal(expectedRevision, adapter.AcceptedRevision);
+                    Assert.Equal(oldGeneration, adapter.SessionGenerationForTesting);
+                    Assert.Equal(oldGeneration, adapter.CurrentSessionGenerationForTesting);
+                    Assert.Equal(oldGeneration + 1, newGeneration);
+                    // Model a notification arriving before Apply synchronizes the adapter generation.
+                    // Do not pump UI here: final admission must happen after this Apply returns.
+                    adapter.DeliverInvalidationForTesting(newGeneration, 0, newSentinel);
+                    adapter.DeliverInvalidationForTesting(oldGeneration, 0, oldSentinel);
+                };
+                Assert.Equal(expectedRevision, model.SetCamera(new MapCamera(new LngLat(0.000001, 0), 2)));
+                await Eventually(() => adapter.AcceptedRevision == expectedRevision
+                    && adapter.SessionGenerationForTesting == oldGeneration + 1);
+                await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { },
+                    global::Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Equal(1, calls);
+                Assert.DoesNotContain(delivered, args => args.Sequence == (ulong)oldSentinel);
+                var accepted = Assert.Single(delivered, args => args.Sequence == (ulong)newSentinel);
+                Assert.Equal(expectedRevision, accepted.Revision);
+            }
+            finally
+            {
+                adapter.SessionForTesting.AfterGeometryCacheAdmissionBeforeSessionGenerationForTesting = originalHook;
+                adapter.FrameInvalidated -= handler;
+                try { if (model is not null) await model.DisposeAsync(); }
+                finally { window.Close(); await control.DisposeAsync(); }
+            }
+        });
+    }
+
+    [Fact]
+    public async Task A6_QueuedInvalidationRejectsChangedRevisionWithinSameRunningGeneration()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 80, Height = 80, Content = control };
+            window.Show();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            MapModel? model = null;
+            const long sentinel = 4_000_000_003;
+            var delivered = 0;
+            EventHandler<Mosaica.Control.MapFrameInvalidatedEventArgs> handler = (_, args) =>
+            {
+                if (args.Sequence == (ulong)sentinel) delivered++;
+            };
+            try
+            {
+                var setup = CreateContent("queued-revision");
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 2), new MapViewport(80, 80, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterAcceptedSnapshotForTesting is not null && adapter.IsInputEnabled;
+                });
+                var generation = adapter.SessionGenerationForTesting;
+                var submission = adapter.SessionSubmissionRevisionForTesting;
+                var revision = model.Snapshot.Revision;
+                Assert.Equal(revision, adapter.AcceptedRevision);
+                Assert.False(adapter.IsStoppedForTesting);
+                adapter.FrameInvalidated += handler;
+
+                // No dispatcher yield between capturing R in the notification
+                // entry and applying R+1. Overlay-only Apply completes inline on UI.
+                adapter.DeliverInvalidationForTesting(generation, submission, sentinel);
+                var next = model.ReplaceOverlays([new MapMarker("revision-marker", new LngLat(0, 0),
+                    new MapOverlayColor(230, 70, 70, 255), diameter: 18)]);
+                var apply = adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                Assert.True(apply.IsCompletedSuccessfully);
+                await apply;
+                Assert.Equal(revision + 1, next);
+                Assert.Equal(next, adapter.AcceptedRevision);
+                Assert.Equal(generation, adapter.SessionGenerationForTesting);
+                Assert.Equal(generation, adapter.CurrentSessionGenerationForTesting);
+                Assert.Equal(submission, adapter.SessionSubmissionRevisionForTesting);
+                Assert.False(adapter.IsStoppedForTesting);
+                Assert.True(adapter.IsInputEnabled);
+                await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { },
+                    global::Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Equal(0, delivered);
+            }
+            finally
+            {
+                adapter.FrameInvalidated -= handler;
+                try { if (model is not null) await model.DisposeAsync(); }
+                finally { window.Close(); await control.DisposeAsync(); }
+            }
+        });
+    }
+
+    [Fact]
     public async Task A6_StaleAndPostStopInvalidationsAreRejectedBeforeUiDelivery()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>

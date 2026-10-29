@@ -94,6 +94,20 @@
         "collector": "failed",
         "failure": "GitHub-hosted SDK library-packs was observed as an implicit restore source; exact two-feed contract failed"
       },
+      "hostedWindowsFollowUp": {
+        "runId": "40876423253",
+        "commit": "7996b0f09c1e1ff608b513c60f12ac07532a1f4d",
+        "completedAtUtc": "2026-10-29T12:54:05Z",
+        "windows": "passed",
+        "macos": "not-run",
+        "linux": "not-run",
+        "collector": "passed",
+        "contractTestsPassed": 15,
+        "packagesGenerated": 14,
+        "packagesRestored": 14,
+        "externalPackages": 28,
+        "limitation": "existing package-only semantic gates passed; no camera visual-change or performance acceptance; trimming/nativeAot not-tested"
+      },
       "supportDecision": "hold",
       "candidateGenerated": false,
       "reopenConditions": [
@@ -121,9 +135,9 @@
       "id": "avalonia-windows",
       "platform": "Windows desktop",
       "surface": "interactive Avalonia adapter",
-      "status": "not-tested",
+      "status": "preview",
       "evidence": ["platform-support.json#verification.desktopEvidence"],
-      "limitations": ["P8-5c-2 Windows-only run 34858001857 failed at the exact two-feed restore gate; no general desktop release claim; next owner P10"]
+      "limitations": ["Windows package-only run 40876423253 passed on 7996b0f09c1e1ff608b513c60f12ac07532a1f4d; historical run 34858001857 failed; no camera visual-change/performance acceptance or general release approval"]
     },
     {
       "id": "headless-windows",
@@ -242,7 +256,7 @@
     {
       "id": "R-avalonia-desktop",
       "scope": "Avalonia",
-      "fact": "Desktop/Skia evidence is split: run 34833692960 had Windows/macOS failure and Linux success; current run 34858001857 had Windows failure and macOS/Linux not-run",
+      "fact": "Desktop/Skia historical evidence: run 34833692960 had Windows/macOS failure and Linux success; run 34858001857 had Windows failure and macOS/Linux not-run. New Windows-only run 40876423253 passed; macOS/Linux were not-run",
       "handoff": "P10 Avalonia macOS/Linux/mobile"
     },
     {
@@ -266,8 +280,8 @@
     {
       "id": "R-p8-5c-windows-restore",
       "scope": "P8-5c-2 Windows package-only probe",
-      "fact": "run 34858001857 failed because the hosted SDK library-packs source appeared in addition to the two generated feeds",
-      "handoff": "P8-5c-3 hold; define safe source handling and rerun under P10 ownership"
+      "fact": "historical run 34858001857 failed because hosted SDK library-packs added an implicit source; Windows run 40876423253 passed after isolated consumer source handling was fixed without weakening the exact two-feed gate",
+      "handoff": "P8-5c-3 hold remains for other-OS decisions, candidate freeze and publication approval"
     },
     {
       "id": "R-p8-5c-macos-overlay",
@@ -278,7 +292,7 @@
     {
       "id": "R-p8-5c-hold",
       "scope": "Release closure",
-      "fact": "P8-5c-3 is a candidate-free hold; the failed/not-run evidence is not a support claim",
+      "fact": "P8-5c-3 remains a candidate-free hold; new Windows runtime evidence does not resolve other-OS decisions, select a candidate, or authorize publication",
       "handoff": "No publication, candidate digest, or publish option"
     }
   ]

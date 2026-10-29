@@ -251,6 +251,38 @@ public sealed class ReleaseReadinessTests
 
         AssertHoldEvidenceContract(json, markdown, changelog, readme, packageReadme, checklist);
 
+        void RejectMutation(Action<JsonObject> mutate, string expectedReason)
+        {
+            var changed = JsonNode.Parse(json)!.AsObject();
+            mutate(changed);
+            var exception = Assert.Throws<InvalidDataException>(() =>
+                AssertHoldEvidenceContract(changed.ToJsonString(), markdown, changelog, readme, packageReadme, checklist));
+            Assert.Equal(expectedReason, exception.Message);
+        }
+        const string hostedReason = "new hosted Windows evidence is missing or invalid";
+        RejectMutation(node => node["verification"]!["desktopEvidence"]!.AsObject().Remove("hostedWindowsFollowUp"), hostedReason);
+        foreach (var (field, badValue) in new[]
+        {
+            ("runId", "00000000000"), ("commit", new string('0', 40)),
+            ("completedAtUtc", "2026-01-01T00:00:00Z"), ("windows", "failed"),
+            ("collector", "failed"), ("macos", "passed"), ("linux", "passed"),
+        })
+            RejectMutation(node => node["verification"]!["desktopEvidence"]!["hostedWindowsFollowUp"]![field] = badValue, hostedReason);
+        RejectMutation(node => node["verification"]!["desktopEvidence"]!.AsObject().Remove("probeRun"),
+            "historical desktop raw evidence was changed");
+        RejectMutation(node => node["verification"]!["desktopEvidence"]!.AsObject().Remove("windowsOnlyRun"),
+            "historical Windows-only raw evidence is missing or promoted");
+        foreach (var id in new[] { "avalonia-macos", "avalonia-linux" })
+            RejectMutation(node => node["capabilities"]!.AsArray()
+                .Single(item => item!["id"]!.GetValue<string>() == id)!["status"] = "preview",
+                id == "avalonia-macos"
+                    ? "macOS raw failure was described as no execution evidence or promoted"
+                    : "Linux raw evidence was described as no execution evidence or promoted");
+        RejectMutation(node => node["verification"]!["desktopEvidence"]!["supportDecision"] = "publish",
+            "P8-5c-3 hold was promoted to a candidate");
+        RejectMutation(node => node["verification"]!["desktopEvidence"]!["candidateGenerated"] = true,
+            "P8-5c-3 hold was promoted to a candidate");
+
         var promotedFailure = json.Replace("\"windows\": \"failed\"", "\"windows\": \"success\"", StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(promotedFailure, markdown, changelog, readme, packageReadme, checklist));
 
@@ -556,28 +588,42 @@ public sealed class ReleaseReadinessTests
             evidence.GetProperty("candidateGenerated").GetBoolean())
             throw new InvalidDataException("P8-5c-3 hold was promoted to a candidate");
 
-        var probe = evidence.GetProperty("probeRun");
-        if (probe.GetProperty("runId").GetString() != "34833692960" ||
+        if (!evidence.TryGetProperty("probeRun", out var probe) ||
+            probe.GetProperty("runId").GetString() != "34833692960" ||
             probe.GetProperty("windows").GetString() != "failed" ||
             probe.GetProperty("macos").GetString() != "failed" ||
             probe.GetProperty("linux").GetString() != "passed")
             throw new InvalidDataException("historical desktop raw evidence was changed");
 
-        var windowsOnly = evidence.GetProperty("windowsOnlyRun");
-        if (windowsOnly.GetProperty("runId").GetString() != "34858001857" ||
+        if (!evidence.TryGetProperty("windowsOnlyRun", out var windowsOnly) ||
+            windowsOnly.GetProperty("runId").GetString() != "34858001857" ||
             windowsOnly.GetProperty("windows").GetString() != "failed" ||
             windowsOnly.GetProperty("macos").GetString() != "not-run" ||
             windowsOnly.GetProperty("linux").GetString() != "not-run" ||
             !windowsOnly.GetProperty("failure").GetString()!.Contains("library-packs", StringComparison.Ordinal) ||
             !windowsOnly.GetProperty("failure").GetString()!.Contains("exact two-feed", StringComparison.Ordinal))
-            throw new InvalidDataException("current Windows-only raw evidence is missing or promoted");
+            throw new InvalidDataException("historical Windows-only raw evidence is missing or promoted");
+
+        if (!evidence.TryGetProperty("hostedWindowsFollowUp", out var hosted) ||
+            hosted.GetProperty("runId").GetString() != "40876423253" ||
+            hosted.GetProperty("commit").GetString() != "7996b0f09c1e1ff608b513c60f12ac07532a1f4d" ||
+            hosted.GetProperty("completedAtUtc").GetString() != "2026-10-29T12:54:05Z" ||
+            hosted.GetProperty("windows").GetString() != "passed" ||
+            hosted.GetProperty("macos").GetString() != "not-run" ||
+            hosted.GetProperty("linux").GetString() != "not-run" ||
+            hosted.GetProperty("collector").GetString() != "passed")
+            throw new InvalidDataException("new hosted Windows evidence is missing or invalid");
 
         var avaloniaWindows = document.RootElement.GetProperty("capabilities").EnumerateArray()
             .Single(static capability => capability.GetProperty("id").GetString() == "avalonia-windows");
-        if (avaloniaWindows.GetProperty("status").GetString() != "not-tested" ||
+        if (avaloniaWindows.GetProperty("status").GetString() != "preview" ||
+            !avaloniaWindows.GetProperty("evidence").EnumerateArray()
+                .Any(static item => item.GetString() == "platform-support.json#verification.desktopEvidence") ||
+            !string.Join(";", avaloniaWindows.GetProperty("limitations").EnumerateArray().Select(static value => value.GetString()))
+                .Contains("40876423253", StringComparison.Ordinal) ||
             !string.Join(";", avaloniaWindows.GetProperty("limitations").EnumerateArray().Select(static value => value.GetString()))
                 .Contains("34858001857", StringComparison.Ordinal))
-            throw new InvalidDataException("failed Windows desktop evidence was promoted to support");
+            throw new InvalidDataException("Windows preview does not distinguish new success from historical failure");
 
         var capabilities = document.RootElement.GetProperty("capabilities").EnumerateArray().ToArray();
         var macos = capabilities.Single(static capability => capability.GetProperty("id").GetString() == "avalonia-macos");
@@ -603,6 +649,7 @@ public sealed class ReleaseReadinessTests
         if (desktopFact.Contains("only Windows runtime evidence", StringComparison.OrdinalIgnoreCase) ||
             !desktopFact.Contains("34833692960", StringComparison.Ordinal) ||
             !desktopFact.Contains("34858001857", StringComparison.Ordinal) ||
+            !desktopFact.Contains("40876423253 passed", StringComparison.Ordinal) ||
             !desktopFact.Contains("Linux success", StringComparison.OrdinalIgnoreCase) ||
             !desktopFact.Contains("macOS/Linux not-run", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("desktop runtime risk does not distinguish old/current raw evidence");
@@ -621,7 +668,9 @@ public sealed class ReleaseReadinessTests
 
         if (!markdown.Contains("run 34833692960 executed but macOS overlay presentation failed; deferred, so no support claim; next owner P10", StringComparison.Ordinal) ||
             !markdown.Contains("run 34833692960 passed, but current run 34858001857 was not-run; not current all-pass evidence; next owner P10", StringComparison.Ordinal) ||
-            !markdown.Contains("Desktop/Skia evidence is split: run 34833692960 had Windows/macOS failure and Linux success; current run 34858001857 had Windows failure and macOS/Linux not-run", StringComparison.Ordinal))
+            !markdown.Contains(desktopFact, StringComparison.Ordinal) ||
+            !markdown.Contains("7996b0f09c1e1ff608b513c60f12ac07532a1f4d", StringComparison.Ordinal) ||
+            !markdown.Contains("40876423253", StringComparison.Ordinal))
             throw new InvalidDataException("platform markdown hides raw macOS/Linux evidence");
     }
 

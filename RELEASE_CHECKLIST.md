@@ -50,12 +50,39 @@ file never authorizes an upload, tag, push, or publication.
 - [ ] **Desktop runtime** — raw results are recorded separately in the ignored
   P8-5c-3 hold manifest: run `34858001857` failed on Windows at the exact
   two-feed restore gate; run `34833692960` failed on Windows/macOS and passed
-  Linux, with macOS overlay evidence deferred. The current Windows-only run
+  Linux, with macOS overlay evidence deferred. That historical Windows-only run
   left macOS/Linux `not-run`; none of these results is promoted to support
   (**evidence: `platform-support.json#verification.desktopEvidence`; ignored
   hold manifest; manual/user decision**).
-- [ ] **Native assets** — framework-dependent RID/native asset inspection is
-  **not-tested** here and must not be described as passed (**evidence:
+- [ ] **Local Windows follow-up (2026-10-29)** — the cleaned local package-only
+  probe passed its existing gates: generated/restored packages 14/14, exactly
+  two isolated local restore feeds, five resolved native asset files, measured
+  marker/polyline/polygon pixels 108/262/40, and attribution differences 3496.
+  Pan/fractional-zoom state and callback/sequence advancement, cleanup, and
+  exit code 0 were recorded. `CameraFrameChangedPixels` remained 0: this does
+  not establish camera-dependent visual changes or performance acceptance.
+  The run used `8922b1f` plus four uncommitted files; their recorded SHA-256
+  values match the changes subsequently saved in `7996b0f`. This was not a
+  rerun from a checkout of `7996b0f`. Evidence is local/ignored:
+  `artifacts/desktop-probe-clean-20261029/` (`execution.log`, `RESULT.md`,
+  `result/desktop-probe-summary.json`, `result/semantic-record.json`). This
+  local result does not replace hosted OS evidence, select a candidate, or
+  promote support; the historical runs and hold above remain unchanged.
+- [ ] **Hosted Windows follow-up (2026-10-29)** — Windows-only run
+  `40876423253` succeeded on source commit
+  `7996b0f09c1e1ff608b513c60f12ac07532a1f4d`. Hosted logs record 15 focused
+  contract tests passed and `desktop probe verified: rid=win-x64 packages=14
+  restored=14 external=28 semantic=passed trimming=not-tested
+  nativeAot=not-tested`. Both the Windows job and conclusion collector succeeded;
+  macOS/Linux were skipped, not verified by this run. The old failed runs above
+  remain historical evidence. No individual local pixel counts are attributed
+  to this hosted run, and this result does not establish camera-dependent
+  visual changes or performance acceptance (**evidence: GitHub Actions
+  `release-readiness`, run `40876423253`, Windows job log**).
+- [ ] **Candidate native-assets evidence** — the existing release-manifest
+  audit still records framework-dependent RID/native inspection as
+  **not-tested**; the separate local probe result above does not rewrite that
+  candidate evidence (**evidence:
   `release-manifest.json`; P8-5c-2 owner**).
 - [ ] **Trimming and NativeAOT** — both remain `not-tested` and unsupported
   claims (**evidence: `release-manifest.json`, `README.md`, `PACKAGE_README.md`,
@@ -85,6 +112,13 @@ file never authorizes an upload, tag, push, or publication.
   future reopen requires safe handling of the hosted SDK library-packs source,
   successful Windows runtime evidence, and a separate macOS decision
   (**evidence: ignored P8-5c-3 hold manifest; manual/user decision**).
+  These are the recorded hold's reopening conditions, not a claim that the
+  new local result automatically satisfies hosted verification, resolves
+  macOS policy, or authorizes candidate selection/publication.
+  The new hosted Windows success now supplies Windows package-only runtime
+  evidence for `7996b0f`; support-document reconciliation, the separate macOS
+  decision and other-OS evidence, candidate generation/digests, and explicit
+  publication approval remain unresolved. No candidate has been selected.
 
 ## Follow-up ownership
 

@@ -53,6 +53,7 @@ public sealed class PlatformArchitectureFreezeTests
     [
         "R-thread-worker", "R-thread-static", "R-transitive-rendering", "R-net10-unity",
         "R-avalonia-desktop", "R-native-skia", "R-trimming-aot", "R-no-cli-kitty",
+        "R-p8-5c-windows-restore", "R-p8-5c-macos-overlay", "R-p8-5c-hold",
     ];
 
     [Fact]
@@ -475,7 +476,7 @@ public sealed class PlatformArchitectureFreezeTests
         var rootValue = document.RootElement;
         Assert.Equal(new[] { "schemaVersion", "baselineCommit", "generatedAtUtc", "verification", "statuses", "capabilities", "risks" },
             rootValue.EnumerateObject().Select(static property => property.Name));
-        Assert.True(DateTimeOffset.TryParseExact(rootValue.GetProperty("generatedAtUtc").GetString(), "O",
+        Assert.True(DateTimeOffset.TryParseExact(rootValue.GetProperty("generatedAtUtc").GetString(), ["O", "yyyy-MM-dd'T'HH:mm:ss'Z'"],
             CultureInfo.InvariantCulture, DateTimeStyles.None, out _));
         var verification = rootValue.GetProperty("verification");
         Assert.Equal(rootValue.GetProperty("baselineCommit").GetString(), verification.GetProperty("head").GetString());
@@ -485,7 +486,7 @@ public sealed class PlatformArchitectureFreezeTests
         var expected = Render(rootValue);
         Assert.Equal(expected, File.ReadAllText(Path.Combine(root, "PLATFORM_SUPPORT.md")));
         Assert.Contains("No NuGet/package/general sample release is approved", expected, StringComparison.Ordinal);
-        Assert.Contains("- `preview` means runtime evidence exists on the named host; `compile-only` means compile/link evidence only; `not-tested` makes no compatibility claim.", expected, StringComparison.Ordinal);
+        Assert.Contains("- `preview`: " + rootValue.GetProperty("statuses").GetProperty("preview").GetString() + ".", expected, StringComparison.Ordinal);
         Assert.Contains("| blazor-hybrid | native host + web UI | hybrid adapter/rendering | not-tested | no Hybrid runtime evidence | Control compile evidence is not Hybrid support; next owner P10 |", expected, StringComparison.Ordinal);
         Assert.Contains("ProGPU is intentionally out of scope", expected, StringComparison.Ordinal);
     }
@@ -723,15 +724,24 @@ public sealed class PlatformArchitectureFreezeTests
         {
             "# Platform support (pre-release)", "",
             "> **Pre-release evidence only. No NuGet/package/general sample release is approved.**", "",
-            $"Baseline: `{DocumentationBaselineCommit}`",
-            "Last documentation review: `2026-09-13`", "",
+            $"Historical WPF baseline: `{S(value,"baselineCommit")}`",
+            $"Historical provenance timestamp (not this documentation update): `{S(value,"generatedAtUtc")}`", "",
         };
         lines.Add("Verification provenance:");
         lines.AddRange([
             "- Baseline tree and host evidence are retained in `platform-support.json`; this document is rendered from that canonical source.",
             "- P8-5c release audit is local and audit-only while the worktree is dirty; Source Link/release-notes provenance is not promoted to a candidate.",
-            "- `preview` means runtime evidence exists on the named host; `compile-only` means compile/link evidence only; `not-tested` makes no compatibility claim.",
+            $"- `preview`: {S(value.GetProperty("statuses"),"preview")}.",
+            $"- `compile-only`: {S(value.GetProperty("statuses"),"compile-only")}.",
+            $"- `not-tested`: {S(value.GetProperty("statuses"),"not-tested")}.",
             "- Status applies only to the named surface, not the whole platform. ProGPU is intentionally out of scope.", "",
+        ]);
+        var hosted = value.GetProperty("verification").GetProperty("desktopEvidence").GetProperty("hostedWindowsFollowUp");
+        lines.AddRange([
+            "Latest hosted Windows evidence:",
+            $"- Run `{S(hosted,"runId")}`, source `{S(hosted,"commit")}`, completed `{S(hosted,"completedAtUtc")}`.",
+            $"- Windows `{S(hosted,"windows")}`, macOS `{S(hosted,"macos")}`, Linux `{S(hosted,"linux")}`, collector `{S(hosted,"collector")}`.",
+            $"- Scope: {S(hosted,"limitation")}.", "",
             "| Id | Platform | Surface | Status | Evidence | Limitations / next owner |",
             "|---|---|---|---|---|---|",
         ]);
@@ -742,7 +752,7 @@ public sealed class PlatformArchitectureFreezeTests
         foreach (var row in value.GetProperty("risks").EnumerateArray())
             lines.Add($"| {S(row,"id")} | {S(row,"scope")} | {S(row,"fact")} | {S(row,"handoff")} |");
         lines.Add("");
-        lines.Add("The `0.1.0-preview.1` package set is a local release candidate only. NuGet publication and general sample release remain blocked until P8-5c review and an explicit user decision.");
+        lines.Add("The `0.1.0-preview.1` package set remains local preview material. P8-5c-3 remains a candidate-free hold: Windows run 40876423253 passed, historical Windows run 34858001857 failed, macOS remains deferred, and no candidate selection, NuGet publication or general desktop release is approved.");
         return string.Join('\n', lines) + "\n";
     }
 

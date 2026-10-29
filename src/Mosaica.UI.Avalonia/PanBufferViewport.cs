@@ -3,10 +3,10 @@ using Mosaica.Core;
 
 namespace Mosaica.UI.Avalonia;
 
-/// <summary>Chooses a bounded, presentation-only viewport around the public viewport.</summary>
+/// <summary>Fixed logical-pixel margins, reduced only to fit image and source coverage budgets.</summary>
 internal static class PanBufferViewport
 {
-    private const double MarginFraction = 0.25;
+    internal const int MarginLogicalPixels = 500;
     private const int TileMultiplier = 3;
 
     internal static ViewportSnapshot Create(MapSnapshot snapshot, bool outerTileRing = false)
@@ -18,70 +18,59 @@ internal static class PanBufferViewport
     internal static ViewportSnapshot Create(MapCamera camera, MapViewport viewport, MapContent? content,
         bool outerTileRing = false)
     {
-        var visible = CreateViewport(camera, viewport);
-        if (outerTileRing && content is not null && viewport.Width > 0 && viewport.Height > 0)
-        {
-            if (content.Sources.Count == 0) return visible;
-            var margin = content.Sources.Max(source => 512 * Math.Pow(2,
-                camera.Zoom - source.Source.Descriptor.Pyramid.SelectDataZoom(camera.Zoom)));
-            var width = viewport.Width + 2 * margin;
-            var height = viewport.Height + 2 * margin;
-            if (FitsImageBudget(width, height, viewport.DeviceScale))
-                return new ViewportSnapshot(visible.Camera,
-                    new ViewportMetrics(new SizeD(width, height), viewport.DeviceScale));
-            // Reuse the ordinary bounded-margin policy if a full data-tile ring is too large.
-        }
-        if (content is null || viewport.Width < 256 || viewport.Height < 256)
-            return visible;
-
-        var baseline = content.Sources.Select(source => TileCoverage.ComputeNorthUp(
-            visible.Camera.CenterWorld,
-            visible.Camera.Zoom,
-            visible.Metrics,
-            source.Source.Descriptor.Pyramid).Count).ToArray();
-
-        foreach (var fraction in new[] { MarginFraction, MarginFraction / 2, MarginFraction / 4 })
-        {
-            var width = viewport.Width * (1 + 2 * fraction);
-            var height = viewport.Height * (1 + 2 * fraction);
-            if (!FitsImageBudget(width, height, viewport.DeviceScale))
-                continue;
-
-            var buffered = new ViewportSnapshot(
-                visible.Camera,
-                new ViewportMetrics(new SizeD(width, height), viewport.DeviceScale));
-            var withinTileBudget = true;
-            for (var i = 0; i < baseline.Length; i++)
-            {
-                var source = content.Sources[i];
-                try
-                {
-                    var count = TileCoverage.ComputeNorthUp(
-                        buffered.Camera.CenterWorld,
-                        buffered.Camera.Zoom,
-                        buffered.Metrics,
-                        source.Source.Descriptor.Pyramid).Count;
-                    if (count > Math.Max(1, baseline[i]) * TileMultiplier)
-                    {
-                        withinTileBudget = false;
-                        break;
-                    }
-                }
-                catch (ArgumentException)
-                {
-                    withinTileBudget = false;
-                    break;
-                }
-            }
-            if (withinTileBudget) return buffered;
-        }
-        return visible;
-    }
-
-    private static ViewportSnapshot CreateViewport(MapCamera camera, MapViewport viewport) =>
-        new(
+        // The flag still controls cache policy at its callers, not this common margin rule.
+        var visible = new ViewportSnapshot(
             new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(viewport.Width, viewport.Height), viewport.DeviceScale));
+        if (content is null || content.Sources.Count == 0 || visible.Metrics.LogicalSize.IsEmpty)
+            return visible;
+        if (!FitsImageBudget(viewport.Width, viewport.Height, viewport.DeviceScale)) return visible;
+        var baseline = new int[content.Sources.Count];
+        for (var i = 0; i < baseline.Length; i++)
+        {
+            try
+            {
+                baseline[i] = TileCoverage.ComputeNorthUp(visible.Camera.CenterWorld, camera.Zoom,
+                    visible.Metrics, content.Sources[i].Source.Descriptor.Pyramid).Count;
+            }
+            catch (ArgumentException error) when (IsCoverageLimit(error)) { return visible; }
+        }
+        ViewportSnapshot At(int margin) => new(visible.Camera, new ViewportMetrics(
+            new SizeD(viewport.Width + 2 * margin, viewport.Height + 2 * margin), viewport.DeviceScale));
+        bool Fits(int margin)
+        {
+            var width = viewport.Width + 2 * margin;
+            var height = viewport.Height + 2 * margin;
+            if (!FitsImageBudget(width, height, viewport.DeviceScale)) return false;
+            var candidate = At(margin);
+            for (var i = 0; i < baseline.Length; i++)
+            {
+                try
+                {
+                    var count = TileCoverage.ComputeNorthUp(visible.Camera.CenterWorld, camera.Zoom,
+                        candidate.Metrics, content.Sources[i].Source.Descriptor.Pyramid).Count;
+                    if (count > Math.Max(1, baseline[i]) * (long)TileMultiplier) return false;
+                }
+                catch (ArgumentException error) when (IsCoverageLimit(error)) { return false; }
+            }
+            return true;
+        }
+        if (Fits(MarginLogicalPixels)) return At(MarginLogicalPixels);
+        var low = 0;
+        var high = MarginLogicalPixels;
+        while (low + 1 < high)
+        {
+            var middle = low + (high - low) / 2;
+            if (Fits(middle)) low = middle;
+            else high = middle;
+        }
+        return low == 0 ? visible : At(low);
+    }
+
+    // TileCoverage has no dedicated capacity exception. Match only that error, not input failures.
+    private static bool IsCoverageLimit(ArgumentException error)
+        => error.GetType() == typeof(ArgumentException) && error.ParamName is null
+            && error.Message.StartsWith("The requested coverage needs more than ", StringComparison.Ordinal);
 
     private static bool FitsImageBudget(double width, double height, double scale) =>
         RetainedImageBudget.TryCountPixels(width, height, scale, out var pixels)

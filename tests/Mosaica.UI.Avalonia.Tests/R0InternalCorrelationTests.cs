@@ -310,9 +310,12 @@ public sealed class R0InternalCorrelationTests
                 operationA.AcceptedFrameReferenceForTesting.Frame.RequestCorrelationForTesting?.RequestKey);
             Assert.Same(control.AdapterFrameLifetimeForTesting, operationA.AcceptedFrameLifetimeForTesting);
             Assert.False(operationA.AcceptedFrameLifetimeForTesting!.IsSeparated);
-            Assert.Equal(new SizeD(128, 96), operationA.AcceptedFrameReferenceForTesting.Frame.Viewport.Metrics.LogicalSize);
-            Assert.Equal(128, operationA.Bounds.Width);
-            Assert.Equal(96, operationA.Bounds.Height);
+            Assert.Equal(PanBufferViewport.Create(control.AdapterAcceptedSnapshotForTesting!).Metrics.LogicalSize,
+                operationA.AcceptedFrameReferenceForTesting.Frame.Viewport.Metrics.LogicalSize);
+            Assert.Equal(operationA.AcceptedFrameReferenceForTesting.Frame.Viewport.Metrics.LogicalSize.Width,
+                operationA.Bounds.Width);
+            Assert.Equal(operationA.AcceptedFrameReferenceForTesting.Frame.Viewport.Metrics.LogicalSize.Height,
+                operationA.Bounds.Height);
 
             var cameraB = new MapCamera(new LngLat(21, 35), 4.75);
             Assert.True(adapter.RequestCamera(cameraB));

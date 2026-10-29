@@ -151,7 +151,8 @@ public sealed class D1PresentationAdapterTests
                     Assert.NotNull(reference);
                     var frame = control.AdapterFrameLifetimeForTesting.Frame;
                     if (initialZoom > 5)
-                        Assert.Equal(new SizeD(480, 480), frame.Viewport.Metrics.LogicalSize);
+                        Assert.Equal(PanBufferViewport.Create(model.Snapshot,true).Metrics.LogicalSize,
+                            frame.Viewport.Metrics.LogicalSize);
                     using var target = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
                     frame.Render(target);
                     using var image = target.OwnedSurface!.Snapshot();
@@ -202,6 +203,17 @@ public sealed class D1PresentationAdapterTests
                     using var capture=window.CaptureRenderedFrame(); using var pixels=Decode(capture);
                     return control.AdapterFrameIdentityForTesting?.IsComplete==true
                         && IsRed(pixels.GetPixel(160,160));
+                });
+                await adapter.SessionForTesting.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return !adapter.SessionForTesting.IsInvalidationDispatcherRunningForTesting
+                        && !control.SeparatedFramePendingForTesting
+                        && control.AdapterFrameIdentityForTesting is { IsComplete: true } identity
+                        && identity.SessionGeneration == adapter.SessionForTesting.Generation
+                        && identity.SubmissionRevision == adapter.SessionForTesting.SubmissionRevision
+                        && identity.InvalidationSequence == adapter.SessionForTesting.InvalidationSequence;
                 });
                 var old=control.AdapterFrameLifetimeForTesting!;
                 Assert.True(old.TryGetReadyImages(out var oldImage, out var oldLabels));
@@ -554,7 +566,7 @@ public sealed class D1PresentationAdapterTests
                 }
                 var rawA = Raw(firstLifetime.Frame, placement);
                 if (outerRing)
-                    Assert.Equal(new SizeD(1792, 1344), firstLifetime.Frame.Viewport.Metrics.LogicalSize);
+                    Assert.Equal(new SizeD(1536, 1088), firstLifetime.Frame.Viewport.Metrics.LogicalSize);
                 var commonRaw = Raw(firstLifetime.Frame, common);
                 void Drag(double delta)
                 {
@@ -2034,7 +2046,20 @@ public sealed class D1PresentationAdapterTests
                     if (labels)
                     {
                         AssertTwoPlanePattern(bitmap, 321 / 2.0, 317 / 2.0, dpi, scale);
-                        AssertBlueCoverage(bitmap, source.Frame.Viewport.Metrics, 321, 317, scale, wholeImage: true);
+                        Assert.True(source.TryGetReadyImages(out _, out var rawLabels));
+                        using var nativeReference = SKSurface.Create(new SKImageInfo(bitmap.Width, bitmap.Height))!;
+                        nativeReference.Canvas.Scale((float)dpi);
+                        var sourceSize = source.Frame.Viewport.Metrics.LogicalSize;
+                        nativeReference.Canvas.DrawImage(rawLabels!, SKRect.Create(
+                            (float)((321 - scale * sourceSize.Width) / 2),
+                            (float)((317 - scale * sourceSize.Height) / 2),
+                            (float)(scale * sourceSize.Width), (float)(scale * sourceSize.Height)));
+                        using var nativeImage = nativeReference.Snapshot();
+                        using var nativePixels = SKBitmap.FromImage(nativeImage);
+                        var nativeBlue = nativePixels.Pixels.Select((p, i) => (p, i)).Where(p => p.p == SKColors.Blue).Select(p => p.i).ToArray();
+                        var presentedBlue = bitmap.Pixels.Select((p, i) => (p, i)).Where(p => p.p == SKColors.Blue).Select(p => p.i).ToArray();
+                        Assert.NotEmpty(nativeBlue);
+                        Assert.Equal(nativeBlue, presentedBlue);
                     }
                     else
                     {
@@ -2281,7 +2306,10 @@ public sealed class D1PresentationAdapterTests
             Task? generation = null;
             try
             {
-                model.SetContent(CreatePixelContent("two-plane", "#ff0000", "credit", PixelLineTileAtY(0)).Content);
+                // Keep data coverage bounded across both camera zooms. This test checks
+                // plane capture/composition, not changes to the source-tile margin budget.
+                model.SetContent(CreatePixelContent("two-plane", "#ff0000", "credit", PixelLineTileAtY(0),
+                    pyramid: new TilePyramidSpec(0, 0, true)).Content);
                 await model.StartAsync();
                 var initial = model.Snapshot;
                 await adapter.ApplyAsync(initial, CancellationToken.None);
@@ -2375,9 +2403,11 @@ public sealed class D1PresentationAdapterTests
                     using var normalized = PanPreviewImage.CaptureDisplayed(display, null);
                     Assert.Equal(display.Target.Camera, normalized.Viewport.Camera);
                     Assert.Equal(metrics, normalized.Viewport.Metrics);
-                    Assert.True(normalized.RasterBounds.X > 0 && normalized.RasterBounds.Y > 0);
                     var marginX = (metrics.LogicalSize.Width - 321) / 2;
                     var marginY = (metrics.LogicalSize.Height - 317) / 2;
+                    // Integer logical margins can align exactly with physical pixels.
+                    Assert.Equal(marginX - Math.Floor(marginX * dpi) / dpi, normalized.RasterBounds.X, 10);
+                    Assert.Equal(marginY - Math.Floor(marginY * dpi) / dpi, normalized.RasterBounds.Y, 10);
                     var imageRect = PanPreviewDrawOperation.ImageRect(normalized, default, new Size(321, 317));
                     Assert.Equal(-Math.Floor(marginX * dpi) / dpi, imageRect.X, 10);
                     Assert.Equal(-Math.Floor(marginY * dpi) / dpi, imageRect.Y, 10);
@@ -2453,7 +2483,8 @@ public sealed class D1PresentationAdapterTests
                     {
                         Assert.Equal(beforeNormalize + pixels, budget.Used);
                         Assert.Equal(progressDisplay.Target.Camera, transformedProgress.Viewport.Camera);
-                        Assert.True(transformedProgress.RasterBounds.X > 0);
+                        Assert.Equal(marginX - Math.Floor(marginX * dpi) / dpi,
+                            transformedProgress.RasterBounds.X, 10);
                     }
                     Assert.Equal(beforeNormalize, budget.Used);
                     var beforeRevokedCapture = budget.Used;
@@ -2485,13 +2516,13 @@ public sealed class D1PresentationAdapterTests
         });
     }
 
-    private static void AssertPreviewAtRequestedCamera(MapControl control, MapCamera target, SKBitmap actual)
+    private static void AssertPreviewAtCamera(MapControl control, MapCamera target, SKBitmap actual)
     {
         var preview = Assert.IsType<PanPreviewImage>(control.PanPreviewImageForTesting);
         var size = preview.Viewport.Metrics.LogicalSize;
         var dpi = preview.Viewport.Metrics.DeviceScale;
         var source = preview.Viewport;
-        // Project the requested centre into the captured pixel viewport, then
+        // Project the explicitly expected display centre into the captured pixel viewport, then
         // position that point at the visible centre. No production transform helper.
         var anchor = new ScreenProjector(source).Project(new RenderInputPoint.World(WebMercator.Project(target.Center)));
         var scale = Math.Pow(2, target.Zoom - source.Camera.Zoom);
@@ -4260,7 +4291,9 @@ public sealed class D1PresentationAdapterTests
                     entered.TrySetResult();
                     release.Task.GetAwaiter().GetResult();
                 };
-                window.MouseMove(new Point(210, 160));
+                var margin = (oldImage.Viewport.Metrics.LogicalSize.Width - 320) / 2;
+                var refreshDistance = margin / 2 + 10;
+                window.MouseMove(new Point(160 + refreshDistance, 160));
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
@@ -4272,7 +4305,7 @@ public sealed class D1PresentationAdapterTests
                 Assert.NotEqual(oldImage.Viewport.Camera.CenterWorld, candidateViewport.Camera.CenterWorld);
                 // Reverse past the candidate, but not past the last visible
                 // edge of A. The world is > 2048px here, so no world-wrap turn.
-                window.MouseMove(new Point(-210, 160));
+                window.MouseMove(new Point(160 - (320 + margin - refreshDistance / 2), 160));
                 var visual = control.PanPreviewVisualCenterForTesting!.Value;
                 var desired = WebMercator.Project(visual);
                 Rect ExpectedRect(ViewportSnapshot source)
@@ -4363,7 +4396,11 @@ public sealed class D1PresentationAdapterTests
                     release.Task.GetAwaiter().GetResult();
                     if (action == "failure") throw new InvalidOperationException("injected pan buffer render failure");
                 };
-                window.MouseMove(new Point(160, 210));
+                // Cross the buffer refresh threshold horizontally, keeping the
+                // horizontal red line visible for the failure-path pixel check.
+                var refreshDistance = (oldImage.Viewport.Metrics.LogicalSize.Width - 320) / 4 + 10;
+                var refreshPoint = new Point(160 + refreshDistance, 170);
+                window.MouseMove(refreshPoint);
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
@@ -4377,7 +4414,7 @@ public sealed class D1PresentationAdapterTests
                 long? newerGeneration = null;
                 switch (action)
                 {
-                    case "release": window.MouseUp(new Point(160, 210), MouseButton.Left); break;
+                    case "release": window.MouseUp(refreshPoint, MouseButton.Left); break;
                     case "new-generation":
                         model.SetCamera(new MapCamera(new LngLat(0, 0), 1));
                         await Eventually(() => adapter.SnapshotForTesting?.Camera.Zoom == 1);
@@ -4413,7 +4450,7 @@ public sealed class D1PresentationAdapterTests
                     Assert.NotNull(adapter.FaultForTesting);
                     using var frame = window.CaptureRenderedFrame();
                     using var pixels = Decode(frame);
-                    Assert.InRange(RedRowCenterAtX(pixels, 160), 209, 211);
+                    Assert.InRange(RedRowCenterAtX(pixels, 160), 169, 171);
                 }
             }
             finally
@@ -4482,7 +4519,8 @@ public sealed class D1PresentationAdapterTests
                     entered.TrySetResult(Environment.CurrentManagedThreadId);
                     release.Task.GetAwaiter().GetResult();
                 };
-                window.MouseMove(new Point(160, 210));
+                var refreshDistance = (oldViewport!.Metrics.LogicalSize.Width - 320) / 4 + 10;
+                window.MouseMove(new Point(160 + refreshDistance, 210));
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
@@ -4494,7 +4532,7 @@ public sealed class D1PresentationAdapterTests
                 var lifetime = control.PanBufferLifetimeForTesting!;
                 foreach (var y in new[] { 260, 280 })
                 {
-                    window.MouseMove(new Point(160, y));
+                    window.MouseMove(new Point(160 + refreshDistance, y));
                     using var frame = window.CaptureRenderedFrame();
                     using var pixels = Decode(frame);
                     Assert.InRange(RedRowCenterAtX(pixels, 160) - originalRow, y - 161, y - 159);
@@ -4578,7 +4616,9 @@ public sealed class D1PresentationAdapterTests
                 using (var raster = SKSurface.Create(new SKImageInfo(64, 64)))
                 {
                     raster.Canvas.Clear(SKColors.Blue);
-                    oldImage = PanPreviewImage.CreateForTesting(raster.Snapshot(), viewport);
+                    // The retained test raster is 64px, independently of the worker's buffered viewport.
+                    oldImage = PanPreviewImage.CreateForTesting(raster.Snapshot(), viewport.WithMetrics(
+                        new ViewportMetrics(new SizeD(64, 64), 1)));
                 }
                 var preview = new RetainedPreviewWhileBuildingControl(oldImage);
                 window.Content = preview;
@@ -5013,8 +5053,8 @@ public sealed class D1PresentationAdapterTests
                 Assert.Same(adapter.SessionForTesting, adapter.SessionForTesting);
                 Assert.Equal(model.Snapshot.Camera.Center, control.Center);
                 Assert.Equal(model.Snapshot.Camera.Zoom, control.Zoom);
-                Assert.Equal(model.Snapshot.Viewport.Width, adapter.SessionViewportForTesting.Metrics.LogicalSize.Width);
-                Assert.Equal(model.Snapshot.Viewport.Height, adapter.SessionViewportForTesting.Metrics.LogicalSize.Height);
+                Assert.Equal(PanBufferViewport.Create(model.Snapshot).Metrics.LogicalSize,
+                    adapter.SessionViewportForTesting.Metrics.LogicalSize);
                 Assert.Equal(model.Snapshot.Viewport.DeviceScale, adapter.SessionViewportForTesting.Metrics.DeviceScale);
                 Assert.True(adapter.IsInputEnabled);
 
@@ -5610,7 +5650,7 @@ public sealed class D1PresentationAdapterTests
                 var viewport = ownedSession.ViewportForTesting;
                 Assert.Equal(new CameraState(WebMercator.Project(model.Snapshot.Camera.Center),
                     model.Snapshot.Camera.Zoom, 0, Insets.Zero), viewport.Camera);
-                Assert.Equal(new ViewportMetrics(new SizeD(128, 128), 1), viewport.Metrics);
+                Assert.Equal(new ViewportMetrics(new SizeD(1128, 1128), 1), viewport.Metrics);
                 await using var directSession = new MultiSourceMapSession(viewport);
                 directSession.SetContent(setup.Content.Style.Style, setup.Content.RuntimeBinding,
                     setup.Content.Sources.Select(source => new MultiSourceBranchBinding(
@@ -5651,11 +5691,11 @@ public sealed class D1PresentationAdapterTests
             Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
             try
             {
-            // Public 256px viewport has 64px margins: the session renders 384px.
-            // At z0 the world is 512 logical pixels. In the centered 384px buffer,
-            // MVT extent 512 has origin (-64,-64): point=(192,256), line midpoint=(192,128).
+            // Public 256px viewport has fixed 500px margins: the session renders 1256px.
+            // At z0 the world is 512 logical pixels. In the centered buffer,
+            // MVT extent 512 has origin (372,372): point=(628,692), line midpoint=(628,564).
             // Top-left anchor, size 24, line-height 1, glyph left/top 0 and 2x2 bitmap:
-            // baseline Y=24, so ink is [192,194)x[280,282) and [192,194)x[152,154).
+            // baseline Y=24, so ink is [628,630)x[716,718) and [628,630)x[588,590).
             // The support boxes below allow one pixel for sampling/rounding on each side.
             var content = CreatePointLinePixelContent(sink);
             var control = new MapControl();
@@ -5674,7 +5714,7 @@ public sealed class D1PresentationAdapterTests
                 var viewport = ownedSession.ViewportForTesting;
                 Assert.Equal(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero), viewport.Camera);
                 Assert.Equal(new MapViewport(256, 256, 1), model.Snapshot.Viewport);
-                Assert.Equal(new ViewportMetrics(new SizeD(384, 384), 1), viewport.Metrics);
+                Assert.Equal(new ViewportMetrics(new SizeD(1256, 1256), 1), viewport.Metrics);
                 await using var directSession = new MultiSourceMapSession(viewport);
                 directSession.SetContent(content.Style.Style, content.RuntimeBinding,
                     content.Sources.Select(binding => new MultiSourceBranchBinding(
@@ -5690,8 +5730,8 @@ public sealed class D1PresentationAdapterTests
                 Assert.NotNull(ownedPixels);
                 Assert.NotNull(directPixels);
                 Assert.Equal(ownedPixels, directPixels);
-                AssertSupport(ownedPixels, red: true, new SKRectI(191, 279, 195, 283));
-                AssertSupport(ownedPixels, red: false, new SKRectI(191, 151, 195, 155));
+                AssertSupport(ownedPixels, red: true, new SKRectI(627, 715, 631, 719));
+                AssertSupport(ownedPixels, red: false, new SKRectI(627, 587, 631, 591));
             }
             finally { await control.DisposeAsync(); }
             }
@@ -5713,10 +5753,10 @@ public sealed class D1PresentationAdapterTests
                 using var image = surface.OwnedSurface!.Snapshot();
                 using var pixels = image.PeekPixels();
                 Assert.NotNull(pixels);
-                Assert.Equal(384, image.Width);
-                Assert.Equal(384, image.Height);
-                return Enumerable.Range(0, 384 * 384)
-                    .Select(i => pixels.GetPixelColor(i % 384, i / 384)).ToArray();
+                Assert.Equal(1256, image.Width);
+                Assert.Equal(1256, image.Height);
+                return Enumerable.Range(0, 1256 * 1256)
+                    .Select(i => pixels.GetPixelColor(i % 1256, i / 1256)).ToArray();
             }
 
             static void AssertSupport(SKColor[] pixels, bool red, SKRectI expected)
@@ -5731,12 +5771,12 @@ public sealed class D1PresentationAdapterTests
                         : pixel.Blue > pixel.Green && pixel.Green == pixel.Red;
                     if (isSupport)
                     {
-                        Assert.True(expected.Contains(i % 384, i / 384),
-                            $"Unexpected {(red ? "red" : "blue")} ink at ({i % 384},{i / 384}).");
+                        Assert.True(expected.Contains(i % 1256, i / 1256),
+                            $"Unexpected {(red ? "red" : "blue")} ink at ({i % 1256},{i / 1256}).");
                         supported++;
                     }
-                    if (!expected.Contains(i % 384, i / 384)
-                        && !new SKRectI(191, red ? 151 : 279, 195, red ? 155 : 283).Contains(i % 384, i / 384))
+                    if (!expected.Contains(i % 1256, i / 1256)
+                        && !new SKRectI(627, red ? 587 : 715, 631, red ? 591 : 719).Contains(i % 1256, i / 1256))
                         Assert.Equal(SKColors.White, pixel);
                 }
                 Assert.True(supported > 0, $"Expected {(red ? "point A" : "line B")} ink in {expected}.");
@@ -5777,7 +5817,7 @@ public sealed class D1PresentationAdapterTests
                     model.SetContent(CreatePointLinePixelContent(sink));
                     await model.StartAsync();
                     var presented = await CaptureStablePresentationAsync(model.Snapshot.Revision);
-                    // Buffer384 -> visible256 crops 64px on each side; expected ink minus (64,64).
+                    // Buffer1256 -> visible256 crops 500px on each side.
                     AssertWindowInk(presented, true, new SKRectI(127, 215, 131, 219));
                     AssertWindowInk(presented, false, new SKRectI(127, 87, 131, 91));
 
@@ -5861,6 +5901,9 @@ public sealed class D1PresentationAdapterTests
                         }
                     }
 
+                    await adapter.SessionForTesting.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+                    await Eventually(() => !adapter.SessionForTesting.IsInvalidationDispatcherRunningForTesting);
+                    await CaptureStablePresentationAsync(model.Snapshot.Revision);
                     var bufferRevision = model.Snapshot.Revision;
                     var bufferSequence = adapter.InputSequenceForTesting;
                     var bufferCamera = model.Snapshot.Camera;
@@ -5876,6 +5919,9 @@ public sealed class D1PresentationAdapterTests
                         Assert.NotNull(oldPreview); // Borrowed identity only; never read pixels/dispose it.
                         var beforeBufferGeneration = adapter.SessionForTesting.Generation;
                         window.MouseMove(new Point(176, 128));
+                        // This test checks crop/handoff positions, not the refresh threshold.
+                        // Request the buffer explicitly: 48px no longer crosses a 500px margin's threshold.
+                        Assert.True(adapter.RequestPanBuffer(new LngLat(-18.75, 0)));
                         var requestGeneration = adapter.SessionForTesting.Generation;
                         var requestViewport = adapter.SessionForTesting.ViewportForTesting;
                         Assert.True(requestGeneration > beforeBufferGeneration);
@@ -5883,7 +5929,7 @@ public sealed class D1PresentationAdapterTests
                         Assert.InRange(Math.Abs(requestedCenter.Longitude + 18.75), 0, 1e-9);
                         Assert.InRange(Math.Abs(requestedCenter.Latitude), 0, 1e-9);
                         Assert.Equal(bufferCamera.Zoom, requestViewport.Camera.Zoom);
-                        Assert.Equal(new ViewportMetrics(new SizeD(384, 384), 1), requestViewport.Metrics);
+                        Assert.Equal(new ViewportMetrics(new SizeD(1256, 1256), 1), requestViewport.Metrics);
                         // The immediate capture may already contain the new image: it is not proof of pre-swap pixels.
                         var immediateWasStableReplacement = InspectBufferCapture(immediate: true);
                         if (!immediateWasStableReplacement)
@@ -6013,6 +6059,9 @@ public sealed class D1PresentationAdapterTests
                         if (identity is not { IsComplete: true } current
                             || before != identity
                             || current.SnapshotRevision != expectedRevision
+                            || adapter.SessionForTesting.IsInvalidationDispatcherRunningForTesting
+                            || control.SeparatedFramePendingForTesting
+                            || current.InvalidationSequence != adapter.SessionForTesting.InvalidationSequence
                             || !rendered.Contains((current.SessionGeneration, current.SubmissionRevision, current.InvalidationSequence)))
                             return false;
                         using var bitmap = Decode(capture);
@@ -6026,7 +6075,7 @@ public sealed class D1PresentationAdapterTests
                     Assert.Equal(new Size(256, 256), control.Bounds.Size);
                     Assert.Equal(1, window.RenderScaling);
                     Assert.Equal(new MapViewport(256, 256, 1), model.Snapshot.Viewport);
-                    Assert.Equal(new ViewportMetrics(new SizeD(384, 384), 1), adapter.SessionForTesting.ViewportForTesting.Metrics);
+                    Assert.Equal(new ViewportMetrics(new SizeD(1256, 1256), 1), adapter.SessionForTesting.ViewportForTesting.Metrics);
                     Assert.Null(adapter.FaultForTesting);
                     Assert.NotNull(presented);
                     return presented;
@@ -8876,7 +8925,7 @@ public sealed class D1PresentationAdapterTests
                     using var frame = window.CaptureRenderedFrame();
                     return control.AdapterFrameLifetimeForTesting is not null;
                 });
-                Assert.Equal(480, adapter.SessionViewportForTesting.Metrics.LogicalSize.Width);
+                Assert.Equal(1320, adapter.SessionViewportForTesting.Metrics.LogicalSize.Width);
                 Assert.Equal(320, model.Snapshot.Viewport.Width);
                 using (var initialFrame = window.CaptureRenderedFrame())
                 using (var initial = Decode(initialFrame))
@@ -9615,9 +9664,11 @@ public sealed class D1PresentationAdapterTests
                 });
                 var originalCenter = adapter.SessionViewportForTesting.Camera.CenterWorld;
                 var sequence = adapter.InputSequenceForTesting;
+                // Cross half the actual margin on each move so both background recenterings run.
+                var recenterDistance = (adapter.SessionViewportForTesting.Metrics.LogicalSize.Width - 320) / 4 + 10;
 
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
-                window.MouseMove(new Point(210, 160));
+                window.MouseMove(new Point(160 + recenterDistance, 160));
                 Assert.True(control.PanPreviewActiveForTesting);
                 Assert.Equal(sequence, adapter.InputSequenceForTesting);
                 await Eventually(() =>
@@ -9629,7 +9680,7 @@ public sealed class D1PresentationAdapterTests
                 var firstBufferedCenter = control.PanPreviewViewportForTesting!.Camera.CenterWorld;
                 Assert.Equal(sequence, adapter.InputSequenceForTesting);
 
-                window.MouseMove(new Point(280, 160));
+                window.MouseMove(new Point(160 + 2 * recenterDistance, 160));
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
@@ -9638,7 +9689,7 @@ public sealed class D1PresentationAdapterTests
                         && preview.Camera.CenterWorld == adapter.SessionViewportForTesting.Camera.CenterWorld;
                 });
                 Assert.Equal(sequence, adapter.InputSequenceForTesting);
-                window.MouseUp(new Point(280, 160), MouseButton.Left);
+                window.MouseUp(new Point(160 + 2 * recenterDistance, 160), MouseButton.Left);
                 Assert.Equal(sequence + 1, adapter.InputSequenceForTesting);
                 await Eventually(() =>
                 {
@@ -9746,7 +9797,7 @@ public sealed class D1PresentationAdapterTests
                 var initialRow = RedRowCenterAtX(before, 160);
                 Assert.InRange(initialRow, 150, 170);
                 var initialView = adapter.SessionViewportForTesting;
-                Assert.Equal(new SizeD(480, 480), initialView.Metrics.LogicalSize);
+                Assert.Equal(new SizeD(512, 512), initialView.Metrics.LogicalSize);
                 TileId[] Coverage(ViewportSnapshot view) => TileCoverage.ComputeNorthUp(
                     view.Camera.CenterWorld, view.Camera.Zoom, view.Metrics,
                     setup.Sources[1].Descriptor.Pyramid).Select(p => p.Tile).Distinct().ToArray();
@@ -9769,7 +9820,7 @@ public sealed class D1PresentationAdapterTests
                     return setup.Sources[1].GatedFetches > 0;
                 });
                 var pendingView = adapter.SessionViewportForTesting;
-                Assert.Equal(new SizeD(480, 480), pendingView.Metrics.LogicalSize);
+                Assert.Equal(new SizeD(512, 512), pendingView.Metrics.LogicalSize);
                 var pendingTiles = Coverage(pendingView);
                 Assert.Equal(new[] { new TileId(3, 4, 3) }, pendingTiles.Except(initialTiles).ToArray());
                 Assert.Empty(initialTiles.Except(pendingTiles));
@@ -9920,13 +9971,15 @@ public sealed class D1PresentationAdapterTests
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
-            var setup = CreateTwoSourcePixelContent();
+            var setup = CreateTwoSourcePixelContent(tile: PixelLineTileAtY(432));
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
                 var tilePixels = 512 * Math.Sqrt(2);
                 var tileWorld = 2 * WebMercator.WorldExtentMeters / 4;
-                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 250 / tilePixels) * tileWorld;
+                // The 1320px buffer starts 10px below a tile boundary. A 20px
+                // pan must add an uncached row, while the red feature stays visible.
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 670 / tilePixels) * tileWorld;
                 var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
                 model = new MapModel(adapter, new MapCamera(initialCenter, 2.5),
                     new MapViewport(320, 320, 1));
@@ -9949,7 +10002,7 @@ public sealed class D1PresentationAdapterTests
                 foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
                 {
                     var submission = branch.CurrentSubmission;
-                    Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                    Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1), new TileId(2, 1, 2), new TileId(2, 2, 2) },
                         submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                     Assert.NotNull(submission.Handle);
                     var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
@@ -9967,12 +10020,13 @@ public sealed class D1PresentationAdapterTests
                     && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.X) < 1e-6
                     && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.Y - expectedY) < 1e-6
                     && adapter.SessionForTesting.ViewportForTesting.Camera.Zoom == 2.5
-                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(480, 480), 1));
+                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(1320, 1320), 1));
                 await Eventually(() => setup.Sources[1].GatedFetches > 0);
                 foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
                 {
                     var submission = branch.CurrentSubmission;
-                    Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                    Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1),
+                        new TileId(2, 1, 2), new TileId(2, 2, 2) },
                         submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                 }
                 var redBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
@@ -10003,7 +10057,7 @@ public sealed class D1PresentationAdapterTests
                 using var zoomedOut = window.CaptureRenderedFrame();
                 using var zoomedOutPixels = Decode(zoomedOut);
                 Assert.True(control.PanPreviewActiveForTesting);
-                AssertPreviewAtRequestedCamera(control, model.Snapshot.Camera, zoomedOutPixels);
+                AssertPreviewAtCamera(control, model.Snapshot.Camera, zoomedOutPixels);
 
                 window.MouseWheel(anchor, new Vector(0, 1));
                 await Eventually(() => model.Snapshot.Revision > zoomOutRevision);
@@ -10070,13 +10124,13 @@ public sealed class D1PresentationAdapterTests
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
-            var setup = CreatePixelContent("preview-zoom", "#ff0000", "preview-credit");
+            var setup = CreatePixelContent("preview-zoom", "#ff0000", "preview-credit", PixelLineTileAtY(432));
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
                 var tilePixels = 512 * Math.Sqrt(2);
                 var tileWorld = 2 * WebMercator.WorldExtentMeters / 4;
-                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 250 / tilePixels) * tileWorld;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 670 / tilePixels) * tileWorld;
                 var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
                 model = new MapModel(adapter, new MapCamera(initialCenter, 2.5),
                     new MapViewport(320, 320, 1));
@@ -10096,7 +10150,7 @@ public sealed class D1PresentationAdapterTests
 
                 var initialBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
                 var initialSubmission = initialBranch.CurrentSubmission;
-                Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1), new TileId(2, 1, 2), new TileId(2, 2, 2) },
                     initialSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                 Assert.NotNull(initialSubmission.Handle);
                 var initialWork = initialBranch.Coordinator.CaptureWorkDiagnostics(initialSubmission.Handle);
@@ -10113,11 +10167,12 @@ public sealed class D1PresentationAdapterTests
                     && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.X) < 1e-6
                     && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.Y - expectedY) < 1e-6
                     && adapter.SessionForTesting.ViewportForTesting.Camera.Zoom == 2.5
-                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(480, 480), 1));
+                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(1320, 1320), 1));
                 await Eventually(() => setup.Sources[0].GatedFetches > 0);
                 var pendingBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
                 var pendingSubmission = pendingBranch.CurrentSubmission;
-                Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1),
+                    new TileId(2, 1, 2), new TileId(2, 2, 2) },
                     pendingSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                 Assert.NotNull(pendingSubmission.Handle);
                 foreach (var tile in new[] { new TileId(2, 1, 0), new TileId(2, 2, 0) })
@@ -10194,14 +10249,14 @@ public sealed class D1PresentationAdapterTests
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
-            var setup = CreateTwoSourcePixelContent();
+            var setup = CreateTwoSourcePixelContent(tile: PixelLineTileAtY(433));
             ulong returnRevision = 0;
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
                 var tilePixels = 512 * Math.Sqrt(2);
                 var tileWorld = 2 * WebMercator.WorldExtentMeters / 8;
-                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 420 / tilePixels) * tileWorld;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 670 / tilePixels) * tileWorld;
                 var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
                 model = new MapModel(adapter, new MapCamera(initialCenter, 3.5),
                     new MapViewport(320, 320, 1));
@@ -10222,7 +10277,7 @@ public sealed class D1PresentationAdapterTests
                 foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
                 {
                     var submission = branch.CurrentSubmission;
-                    Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                    Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1), new TileId(3, 3, 2), new TileId(3, 4, 2) },
                         submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                     Assert.NotNull(submission.Handle);
                     var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
@@ -10313,7 +10368,8 @@ public sealed class D1PresentationAdapterTests
                     && RequestApplied(3.5) && BlueReady());
                 returnRevision = model.Snapshot.Revision;
                 foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
-                    Assert.Equal(new[] { new TileId(3, 3, 0), new TileId(3, 4, 0), new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                    Assert.Equal(new[] { new TileId(3, 3, 0), new TileId(3, 4, 0), new TileId(3, 3, 1), new TileId(3, 4, 1),
+                        new TileId(3, 3, 2), new TileId(3, 4, 2) },
                         branch.CurrentSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                 AssertRedPending(3, onlyNewRow: true);
                 await Eventually(() =>
@@ -10326,7 +10382,7 @@ public sealed class D1PresentationAdapterTests
                 using var incompleteFrame = window.CaptureRenderedFrame();
                 using var incomplete = Decode(incompleteFrame);
                 var incompleteRedRows = RedRowsAtX(incomplete, 160);
-                AssertPreviewAtRequestedCamera(control, model.Snapshot.Camera, incomplete);
+                AssertPreviewAtCamera(control, model.Snapshot.Camera, incomplete);
                 Assert.Equal(3.5, model.Snapshot.Camera.Zoom);
 
                 setup.Sources[1].ReleaseHeldTile();
@@ -10386,7 +10442,7 @@ public sealed class D1PresentationAdapterTests
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
-            var setup = CreateTwoSourcePixelContent();
+            var setup = CreateTwoSourcePixelContent(tile: PixelLineTileAtY(433));
             ulong panRevision = 0;
             ulong nextZoomRevision = 0;
             try
@@ -10394,7 +10450,7 @@ public sealed class D1PresentationAdapterTests
                 var adapter = control.CreatePresentationAdapterForTesting();
                 var tilePixels = 512 * Math.Sqrt(2);
                 var tileWorld = 2 * WebMercator.WorldExtentMeters / 8;
-                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 250 / tilePixels) * tileWorld;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 670 / tilePixels) * tileWorld;
                 var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
                 model = new MapModel(adapter, new MapCamera(initialCenter, 3.5),
                     new MapViewport(320, 320, 1));
@@ -10412,7 +10468,7 @@ public sealed class D1PresentationAdapterTests
                 foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
                 {
                     var submission = branch.CurrentSubmission;
-                    Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                    Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1), new TileId(3, 3, 2), new TileId(3, 4, 2) },
                         submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                     Assert.NotNull(submission.Handle);
                     var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
@@ -10513,7 +10569,7 @@ public sealed class D1PresentationAdapterTests
                 Assert.Equal(compositesBeforeNextInput, control.PanPreviewCompositedIncompleteForTesting);
                 using var waitingAgainFrame = window.CaptureRenderedFrame();
                 using var waitingAgain = Decode(waitingAgainFrame);
-                AssertPreviewAtRequestedCamera(control, model.Snapshot.Camera, waitingAgain);
+                AssertPreviewAtCamera(control, model.Snapshot.Camera, waitingAgain);
 
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>
@@ -10573,13 +10629,13 @@ public sealed class D1PresentationAdapterTests
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
-            var setup = CreateTwoSourcePixelContent();
+            var setup = CreateTwoSourcePixelContent(tile: PixelLineTileAtY(433));
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
                 var tilePixels = 512 * Math.Sqrt(2);
                 var tileWorld = 2 * WebMercator.WorldExtentMeters / 8;
-                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 420 / tilePixels) * tileWorld;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 670 / tilePixels) * tileWorld;
                 var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
                 model = new MapModel(adapter, new MapCamera(initialCenter, 3.5),
                     new MapViewport(320, 320, 1));
@@ -10597,7 +10653,7 @@ public sealed class D1PresentationAdapterTests
                 foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
                 {
                     var submission = branch.CurrentSubmission;
-                    Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                    Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1), new TileId(3, 3, 2), new TileId(3, 4, 2) },
                         submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                     Assert.NotNull(submission.Handle);
                     var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
@@ -10847,7 +10903,7 @@ public sealed class D1PresentationAdapterTests
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
-            var setup = CreatePixelContent("preview-lifetime", "#ff0000", "credit");
+            var setup = CreatePixelContent("preview-lifetime", "#ff0000", "credit", PixelLineTileAtY(432));
             PanPreviewDrawOperation? queued = null;
             try
             {
@@ -10855,7 +10911,7 @@ public sealed class D1PresentationAdapterTests
                 // The buffered north edge starts 10px south of row 1; dragging down 20px requests row 0.
                 var tilePixels = 512 * Math.Sqrt(2);
                 var tileWorld = 2 * WebMercator.WorldExtentMeters / 4;
-                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 250 / tilePixels) * tileWorld;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 670 / tilePixels) * tileWorld;
                 var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
                 model = new MapModel(adapter, new MapCamera(initialCenter, 2.5),
                     new MapViewport(320, 320, 1));
@@ -10869,7 +10925,7 @@ public sealed class D1PresentationAdapterTests
 
                 var initialBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
                 var initialSubmission = initialBranch.CurrentSubmission;
-                Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1), new TileId(2, 1, 2), new TileId(2, 2, 2) },
                     initialSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                 Assert.NotNull(initialSubmission.Handle);
                 var initialWork = initialBranch.Coordinator.CaptureWorkDiagnostics(initialSubmission.Handle);
@@ -10886,11 +10942,12 @@ public sealed class D1PresentationAdapterTests
                     && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.X) < 1e-6
                     && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.Y - expectedY) < 1e-6
                     && adapter.SessionForTesting.ViewportForTesting.Camera.Zoom == 2.5
-                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(480, 480), 1));
+                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(1320, 1320), 1));
                 await Eventually(() => setup.Sources[0].GatedFetches > 0);
                 var pendingBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
                 var pendingSubmission = pendingBranch.CurrentSubmission;
-                Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1),
+                    new TileId(2, 1, 2), new TileId(2, 2, 2) },
                     pendingSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                 Assert.NotNull(pendingSubmission.Handle);
                 foreach (var tile in new[] { new TileId(2, 1, 0), new TileId(2, 2, 0) })
@@ -10962,13 +11019,13 @@ public sealed class D1PresentationAdapterTests
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
-            var setup = CreateTwoSourcePixelContent();
+            var setup = CreateTwoSourcePixelContent(tile: PixelLineTileAtY(432));
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
                 var tilePixels = 512 * Math.Sqrt(2);
                 var tileWorld = 2 * WebMercator.WorldExtentMeters / 4;
-                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 250 / tilePixels) * tileWorld;
+                var initialWorldY = WebMercator.WorldExtentMeters - (1 + 670 / tilePixels) * tileWorld;
                 var initialCenter = WebMercator.Unproject(new WorldXY(0, initialWorldY));
                 model = new MapModel(adapter, new MapCamera(initialCenter, 2.5),
                     new MapViewport(320, 320, 1));
@@ -10984,7 +11041,7 @@ public sealed class D1PresentationAdapterTests
                 foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
                 {
                     var submission = branch.CurrentSubmission;
-                    Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                    Assert.Equal(new[] { new TileId(2, 1, 1), new TileId(2, 2, 1), new TileId(2, 1, 2), new TileId(2, 2, 2) },
                         submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                     Assert.NotNull(submission.Handle);
                     var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
@@ -11002,11 +11059,12 @@ public sealed class D1PresentationAdapterTests
                     && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.X) < 1e-6
                     && Math.Abs(adapter.SessionForTesting.ViewportForTesting.Camera.CenterWorld.Y - expectedY) < 1e-6
                     && adapter.SessionForTesting.ViewportForTesting.Camera.Zoom == 2.5
-                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(480, 480), 1));
+                    && adapter.SessionForTesting.ViewportForTesting.Metrics == new ViewportMetrics(new SizeD(1320, 1320), 1));
                 await Eventually(() => setup.Sources[1].GatedFetches > 0);
                 foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
                 {
-                    Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1) },
+                    Assert.Equal(new[] { new TileId(2, 1, 0), new TileId(2, 2, 0), new TileId(2, 1, 1), new TileId(2, 2, 1),
+                        new TileId(2, 1, 2), new TileId(2, 2, 2) },
                         branch.CurrentSubmission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                 }
                 var redBranch = Assert.Single(adapter.SessionForTesting.BranchesForTesting,
@@ -11030,11 +11088,15 @@ public sealed class D1PresentationAdapterTests
 
                 var hookCalls = 0;
                 var gatedBeforeStaleRequest = -1;
+                PanPreviewImage? heldBeforeStaleRequest = null;
+                LngLat? visualBeforeStaleRequest = null;
                 control.TransferPresentationInjectionForTesting = _ =>
                 {
                     if (hookCalls++ != 0) return;
                     gatedBeforeStaleRequest = Volatile.Read(ref setup.Sources[1].GatedFetches);
                     setup.Sources[1].HoldAllTiles();
+                    heldBeforeStaleRequest = control.PanPreviewImageForTesting;
+                    visualBeforeStaleRequest = control.PanPreviewVisualCenterForTesting;
                     model.SetCamera(new MapCamera(model.Snapshot.Camera.Center, 3));
                     adapter.ApplyAsync(model.Snapshot, CancellationToken.None)
                         .AsTask().GetAwaiter().GetResult();
@@ -11067,7 +11129,15 @@ public sealed class D1PresentationAdapterTests
                 using var staleFrame = window.CaptureRenderedFrame();
                 using var stale = Decode(staleFrame);
                 Assert.True(control.PanPreviewActiveForTesting);
-                AssertPreviewAtRequestedCamera(control, model.Snapshot.Camera, stale);
+                Assert.NotNull(heldBeforeStaleRequest);
+                Assert.NotNull(visualBeforeStaleRequest);
+                Assert.Same(heldBeforeStaleRequest, control.PanPreviewImageForTesting);
+                Assert.Equal(visualBeforeStaleRequest, control.PanPreviewVisualCenterForTesting);
+                Assert.Equal(3, model.Snapshot.Camera.Zoom);
+                // A programmatic request has no wheel input origin. Until it
+                // completes, keep the pre-request pixels at their captured zoom/visual centre.
+                AssertPreviewAtCamera(control, new MapCamera(visualBeforeStaleRequest.Value,
+                    heldBeforeStaleRequest.Viewport.Camera.Zoom), stale);
 
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>
@@ -11271,15 +11341,15 @@ public sealed class D1PresentationAdapterTests
         var camera = new MapCamera(new LngLat(0, 0), 0);
         var ordinary = new MapViewport(320, 320, 1);
         var buffered = PanBufferViewport.Create(camera, ordinary, setup.Content);
-        Assert.Equal(480, buffered.Metrics.LogicalSize.Width);
-        Assert.Equal(480, buffered.Metrics.LogicalSize.Height);
+        Assert.Equal(1320, buffered.Metrics.LogicalSize.Width);
+        Assert.Equal(1320, buffered.Metrics.LogicalSize.Height);
         Assert.Equal(320, ordinary.Width);
         Assert.Equal(320, ordinary.Height);
 
         var limited = PanBufferViewport.Create(camera,
             new MapViewport(3000, 3000, 1), setup.Content);
-        Assert.Equal(4500, limited.Metrics.LogicalSize.Width);
-        Assert.Equal(4500, limited.Metrics.LogicalSize.Height);
+        Assert.Equal(4000, limited.Metrics.LogicalSize.Width);
+        Assert.Equal(4000, limited.Metrics.LogicalSize.Height);
         Assert.True(limited.Metrics.PhysicalSize.Width * limited.Metrics.PhysicalSize.Height
             <= 24_000_000);
 
@@ -11290,44 +11360,52 @@ public sealed class D1PresentationAdapterTests
     }
 
     [Fact]
-    public void OuterRingUsesFullTileWhenItFitsAndOtherwiseReusesBoundedMargins()
+    public void FixedMarginsAreIndependentOfOuterFlagZoomAndWindowSize()
     {
         var setup = CreatePixelContent("outer-ring", "#ff0000", "credit");
         var camera = new MapCamera(new LngLat(0, 0), 3);
         var input = new MapViewport(1200, 900, 1);
         var buffered = PanBufferViewport.Create(camera, input, setup.Content, outerTileRing: true);
-        Assert.Equal(new SizeD(2224, 1924), buffered.Metrics.LogicalSize);
+        Assert.Equal(new SizeD(2200, 1900), buffered.Metrics.LogicalSize);
         Assert.Equal(WebMercator.Project(camera.Center), buffered.Camera.CenterWorld);
         Assert.Equal(1200, input.Width);
         Assert.Equal(900, input.Height);
-        var pyramid = new TilePyramidSpec(3, 3, false);
-        var visible = TileCoverage.ComputeNorthUp(buffered.Camera.CenterWorld, 3,
-            new ViewportMetrics(new SizeD(1200, 900), 1), pyramid);
-        var expanded = TileCoverage.ComputeNorthUp(buffered.Camera.CenterWorld, 3, buffered.Metrics, pyramid);
-        Assert.Equal(visible.Min(p => p.UnwrappedX) - 1, expanded.Min(p => p.UnwrappedX));
-        Assert.Equal(visible.Max(p => p.UnwrappedX) + 1, expanded.Max(p => p.UnwrappedX));
-        Assert.Equal(visible.Min(p => p.Tile.Y) - 1, expanded.Min(p => p.Tile.Y));
-        Assert.Equal(visible.Max(p => p.Tile.Y) + 1, expanded.Max(p => p.Tile.Y));
-        Assert.Equal(new SizeD(1344, 1344), PanBufferViewport.Create(camera,
+        Assert.Equal(new SizeD(1320, 1320), PanBufferViewport.Create(new MapCamera(camera.Center,12),
             new MapViewport(320, 320, 1), setup.Content, true).Metrics.LogicalSize);
         Assert.Equal(1.75, PanBufferViewport.Create(camera,
             new MapViewport(1200, 900, 1.75), setup.Content, true).Metrics.DeviceScale);
         var fractional = PanBufferViewport.Create(new MapCamera(camera.Center, 3.25), input, setup.Content, true);
-        Assert.Equal(new SizeD(1200 + 1024 * Math.Pow(2, .25), 900 + 1024 * Math.Pow(2, .25)),
-            fractional.Metrics.LogicalSize);
+        var ordinaryFractional=PanBufferViewport.Create(new MapCamera(camera.Center,3.25),input,setup.Content);
+        Assert.Equal(ordinaryFractional,fractional);
+        Assert.Equal(new SizeD(1516,1216),fractional.Metrics.LogicalSize); // tile-count, not zoom-sized margin.
         var overzoom = new MapCamera(camera.Center, 12);
         Assert.Equal(PanBufferViewport.Create(overzoom, input, setup.Content).Metrics,
             PanBufferViewport.Create(overzoom, input, setup.Content, true).Metrics);
-        Assert.Equal(new SizeD(4500, 4500), PanBufferViewport.Create(camera,
+        Assert.Equal(new SizeD(4898, 4898), PanBufferViewport.Create(camera,
             new MapViewport(4000, 4000, 1), setup.Content, true).Metrics.LogicalSize);
+        foreach(var zoom in new[]{15.25,17.0,20.0})
+        foreach(var dpi in new[]{1.0,1.5,2.0})
+        {
+            var ordinary=PanBufferViewport.Create(new MapCamera(camera.Center,zoom),new MapViewport(1200,900,dpi),setup.Content);
+            var outer=PanBufferViewport.Create(new MapCamera(camera.Center,zoom),new MapViewport(1200,900,dpi),setup.Content,true);
+            Assert.Equal(new SizeD(2200,1900),ordinary.Metrics.LogicalSize);Assert.Equal(ordinary,outer);
+        }
+        Assert.Equal(new SizeD(1100,1100),PanBufferViewport.Create(new MapCamera(camera.Center,12),new MapViewport(100,100,1),setup.Content).Metrics.LogicalSize);
+        // Data-tile budget can be tighter than image pixels. 352 fits; 353 adds another tile row/column.
+        var reduced=PanBufferViewport.Create(camera,new MapViewport(320,320,1),setup.Content);
+        Assert.Equal(new SizeD(1024,1024),reduced.Metrics.LogicalSize);
+        var spec=setup.Content.Sources[0].Source.Descriptor.Pyramid;
+        var baseline=TileCoverage.ComputeNorthUp(reduced.Camera.CenterWorld,3,new ViewportMetrics(new SizeD(320,320),1),spec).Count;
+        Assert.True(TileCoverage.ComputeNorthUp(reduced.Camera.CenterWorld,3,reduced.Metrics,spec).Count<=baseline*3);
+        Assert.True(TileCoverage.ComputeNorthUp(reduced.Camera.CenterWorld,3,new ViewportMetrics(new SizeD(1026,1026),1),spec).Count>baseline*3);
     }
 
     [Theory]
-    [InlineData(3200, 4800)]
-    [InlineData(3500, 4375)]
-    [InlineData(4000, 4500)]
-    [InlineData(4500, 4500)]
-    public void OversizedOuterRingFallsThroughEveryExistingMarginStep(double visibleSide, double expectedSide)
+    [InlineData(3200, 4200)]
+    [InlineData(3500, 4500)]
+    [InlineData(4000, 4898)]
+    [InlineData(4500, 4898)]
+    public void FixedMarginsChooseLargestWholePixelMarginWithinImageBudget(double visibleSide, double expectedSide)
     {
         var setup = CreatePixelContent("margin-fallback", "#ff0000", "credit");
         var camera = new MapCamera(new LngLat(0, 0), 12); // data max4 => ring must be rejected without allocation.
@@ -11338,26 +11416,48 @@ public sealed class D1PresentationAdapterTests
         Assert.Equal(WebMercator.Project(camera.Center), result.Camera.CenterWorld);
         Assert.Equal(visibleSide, input.Width);
         Assert.Equal(visibleSide, input.Height);
+        var margin=(expectedSide-visibleSide)/2;
+        if(margin<500)Assert.True(Math.Pow(expectedSide+2,2)>24_000_000);
     }
 
     [Fact]
-    public void OuterRingFits150PercentNearNextZoomAndFallsBackAt200Percent()
+    public void FixedMarginsFit150And200PercentAndRespectExactPixelLimit()
     {
         var setup = CreatePixelContent("dpi-margin", "#ff0000", "credit");
         var camera = new MapCamera(new LngLat(0, 0), 3.999);
-        var expected = new SizeD(1200 + 1024 * Math.Pow(2, .999), 900 + 1024 * Math.Pow(2, .999));
+        var expected = new SizeD(2200,1900);
         var at150 = PanBufferViewport.Create(camera, new MapViewport(1200, 900, 1.5), setup.Content, true);
         Assert.Equal(expected, at150.Metrics.LogicalSize);
         Assert.True(Math.Ceiling(expected.Width * 1.5) * Math.Ceiling(expected.Height * 1.5) <= 24_000_000);
         var at200 = PanBufferViewport.Create(camera, new MapViewport(1200, 900, 2), setup.Content, true);
-        Assert.Equal(new SizeD(1800, 1350), at200.Metrics.LogicalSize);
+        Assert.Equal(expected, at200.Metrics.LogicalSize);
         Assert.Equal(2, at200.Metrics.DeviceScale);
         Assert.Equal(at150.Camera, at200.Camera);
-        var exact = PanBufferViewport.Create(new MapCamera(camera.Center, 3), new MapViewport(4976, 2976, 1), setup.Content, true);
+        var exact = PanBufferViewport.Create(new MapCamera(camera.Center, 3), new MapViewport(5000, 3000, 1), setup.Content, true);
         Assert.Equal(new SizeD(6000, 4000), exact.Metrics.LogicalSize);
-        var justOver = PanBufferViewport.Create(new MapCamera(camera.Center, 3), new MapViewport(4976.001, 2976, 1), setup.Content, true);
-        Assert.NotEqual(new SizeD(6000.001, 4000), justOver.Metrics.LogicalSize);
+        var justOver = PanBufferViewport.Create(new MapCamera(camera.Center, 3), new MapViewport(5000.001, 3000, 1), setup.Content, true);
+        Assert.Equal(new SizeD(5998.001,3998), justOver.Metrics.LogicalSize);
         Assert.True(Math.Ceiling(justOver.Metrics.PhysicalSize.Width) * Math.Ceiling(justOver.Metrics.PhysicalSize.Height) <= 24_000_000);
+    }
+
+    [Fact]
+    public void FixedMarginsKeepEmptyAndOversizedVisibleInputsAndValidateDefaultDpi()
+    {
+        var setup=CreatePixelContent("empty-budget","#ff0000","credit");
+        var camera=new MapCamera(new LngLat(0,0),12);
+        var input=new MapViewport(1200,900,1.5);
+        Assert.Equal(new SizeD(1200,900),PanBufferViewport.Create(camera,input,null).Metrics.LogicalSize);
+        Assert.Throws<ArgumentException>(()=>CreateContent()); // Public content validator forbids empty bindings.
+        Assert.Equal(new SizeD(0,900),PanBufferViewport.Create(camera,new MapViewport(0,900,1),setup.Content).Metrics.LogicalSize);
+        Assert.Throws<ArgumentOutOfRangeException>(()=>PanBufferViewport.Create(camera,default,setup.Content));
+        var multi=CreateContent("margin-a","margin-b");
+        Assert.Equal(new SizeD(2200,1900),PanBufferViewport.Create(camera,input,multi.Content).Metrics.LogicalSize);
+        var dense=CreatePixelContent("dense-coverage","#ff0000","credit",pyramid:new TilePyramidSpec(14,14,true));
+        var low=new MapCamera(camera.Center,0);
+        var visible=new MapViewport(320,320,1);
+        Assert.Throws<ArgumentException>(()=>TileCoverage.ComputeNorthUp(WebMercator.Project(low.Center),0,
+            new ViewportMetrics(new SizeD(320,320),1),dense.Content.Sources[0].Source.Descriptor.Pyramid));
+        Assert.Equal(new SizeD(320,320),PanBufferViewport.Create(low,visible,dense.Content).Metrics.LogicalSize);
     }
 
     [Fact]
@@ -11812,7 +11912,9 @@ public sealed class D1PresentationAdapterTests
             .Concat(MvtTile("roads", 512,
                 MvtFeature(2, [MoveTo(1), ZigZag(192), ZigZag(192),
                     LineTo(1), ZigZag(128), ZigZag(0)]))).ToArray();
-        var source = new Source("a", payload);
+        // These two-label position tests cover one world, not repeated world copies
+        // which can now fit inside the larger offscreen buffer.
+        var source = new Source("a", payload, new TilePyramidSpec(0, 4, false));
         var binding = MapSourceBinding.CreateCaller(source, context.Style, "a", "pixel-a",
             AttributionResourceOriginKind.Caller, Inputs());
         return new MapContent([binding], MapStyleBinding.Create(context.Style, Inputs()), runtime,
@@ -11899,14 +12001,15 @@ public sealed class D1PresentationAdapterTests
                 try
                 {
                     var adapter = control.CreatePresentationAdapterForTesting();
-                    setup = CreateTwoSourcePixelContent(includeCredits: true);
                     var pendingZoomScenario = scenario is "same-zoom-composite" or "different-zoom-retained";
+                    setup = CreateTwoSourcePixelContent(includeCredits: true,
+                        tile: pendingZoomScenario ? PixelLineTileAtY(433) : null);
                     var initialCamera = new MapCamera(new LngLat(0, 0), 0.5);
                     if (pendingZoomScenario)
                     {
                         var tilePixels = 512 * Math.Sqrt(2);
                         var tileWorld = 2 * WebMercator.WorldExtentMeters / 8;
-                        var worldY = WebMercator.WorldExtentMeters - (1 + 420 / tilePixels) * tileWorld;
+                        var worldY = WebMercator.WorldExtentMeters - (1 + 670 / tilePixels) * tileWorld;
                         initialCamera = new MapCamera(WebMercator.Unproject(new WorldXY(0, worldY)), 3.5);
                     }
                     model = new MapModel(
@@ -11930,7 +12033,7 @@ public sealed class D1PresentationAdapterTests
                         foreach (var branch in adapter.SessionForTesting.BranchesForTesting)
                         {
                             var submission = branch.CurrentSubmission;
-                            Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1) },
+                            Assert.Equal(new[] { new TileId(3, 3, 1), new TileId(3, 4, 1), new TileId(3, 3, 2), new TileId(3, 4, 2) },
                                 submission.Targets.Select(p => p.Tile).OrderBy(t => t.Y).ThenBy(t => t.X));
                             Assert.NotNull(submission.Handle);
                             var work = branch.Coordinator.CaptureWorkDiagnostics(submission.Handle);
@@ -12158,7 +12261,7 @@ public sealed class D1PresentationAdapterTests
     }
 
     private static Setup CreatePixelContent(string id, string color, string credit, byte[]? tile = null,
-        bool includeEmptySymbol = false)
+        bool includeEmptySymbol = false, TilePyramidSpec? pyramid = null)
     {
         var json = $$"""
             {
@@ -12183,7 +12286,7 @@ public sealed class D1PresentationAdapterTests
         var context = StyleDocumentContext.Load(
             Encoding.UTF8.GetBytes(json),
             new StyleBaseLocation("base"));
-        var source = new Source(id, tile ?? PixelLineTile());
+        var source = new Source(id, tile ?? PixelLineTile(), pyramid);
         var declaration = new AttributionDeclarationInput(
             AttributionInputKind.Caller,
             0,
@@ -12325,7 +12428,7 @@ public sealed class D1PresentationAdapterTests
         Assert.True(renderEnd > renderAction);
     }
 
-    private static Setup CreateTwoSourcePixelContent(bool includeCredits = false)
+    private static Setup CreateTwoSourcePixelContent(bool includeCredits = false, byte[]? tile = null)
     {
         const string json = """
             {"version":8,"sources":{"blue":{"type":"vector","tiles":["x"]},"red":{"type":"vector","tiles":["x"]}},
@@ -12334,7 +12437,7 @@ public sealed class D1PresentationAdapterTests
                {"id":"red-line","type":"line","source":"red","source-layer":"roads","paint":{"line-color":"#ff0000","line-width":8}}]}
             """;
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
-        var sources = new[] { new Source("blue", PixelLineTile()), new Source("red", PixelLineTile()) };
+        var sources = new[] { new Source("blue", tile ?? PixelLineTile()), new Source("red", tile ?? PixelLineTile()) };
         var bindings = sources.Select(source =>
         {
             IReadOnlyList<AttributionDeclarationInput> attribution = includeCredits
@@ -12955,7 +13058,7 @@ public sealed class D1PresentationAdapterTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class Source(string id, byte[]? payload = null) : IMvtTileSource, IAsyncDisposable
+    private sealed class Source(string id, byte[]? payload = null, TilePyramidSpec? pyramid = null) : IMvtTileSource, IAsyncDisposable
     {
         private readonly object _fetchGateLock = new();
         private TaskCompletionSource<bool>? _fetchGate;
@@ -12963,7 +13066,7 @@ public sealed class D1PresentationAdapterTests
         private bool _holdAllTiles;
         internal int DisposeCalls;
         internal int GatedFetches;
-        public MvtTileSourceDescriptor Descriptor { get; } = new(id, new TilePyramidSpec(0, 4, true));
+        public MvtTileSourceDescriptor Descriptor { get; } = new(id, pyramid ?? new TilePyramidSpec(0, 4, true));
         internal void HoldOneTile()
         {
             lock (_fetchGateLock)

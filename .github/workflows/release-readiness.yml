@@ -11,6 +11,8 @@ on:
         options:
           - all
           - windows
+          - linux
+          - windows-linux
 
 jobs:
   desktop:
@@ -22,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.target == 'windows' && '[{"os":"windows-latest","rid":"win-x64"}]' || '[{"os":"windows-latest","rid":"win-x64"},{"os":"macos-latest","rid":"osx-arm64"},{"os":"ubuntu-latest","rid":"linux-x64"}]') }}
+        include: ${{ fromJSON(inputs.target == 'windows' && '[{"os":"windows-latest","rid":"win-x64"}]' || inputs.target == 'linux' && '[{"os":"ubuntu-latest","rid":"linux-x64"}]' || inputs.target == 'windows-linux' && '[{"os":"windows-latest","rid":"win-x64"},{"os":"ubuntu-latest","rid":"linux-x64"}]' || '[{"os":"windows-latest","rid":"win-x64"},{"os":"macos-latest","rid":"osx-arm64"},{"os":"ubuntu-latest","rid":"linux-x64"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -110,6 +112,8 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($target)) { $target = 'all' }
           function Resolve-Raw([string] $value, [string] $os) {
             if ($target -eq 'windows' -and $os -ne 'windows-latest') { return 'skipped' }
+            if ($target -eq 'linux' -and $os -ne 'ubuntu-latest') { return 'skipped' }
+            if ($target -eq 'windows-linux' -and $os -eq 'macos-latest') { return 'skipped' }
             if ([string]::IsNullOrWhiteSpace($value)) { return $aggregateRaw }
             return $value
           }

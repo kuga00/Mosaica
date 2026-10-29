@@ -44,6 +44,8 @@ public sealed class DesktopProbeContractTests
         var workflow = Read(".github/workflows/release-readiness.yml");
         ValidateDispatchSelection(workflow, "all");
         ValidateDispatchSelection(workflow, "windows");
+        ValidateDispatchSelection(workflow, "linux");
+        ValidateDispatchSelection(workflow, "windows-linux");
 
         const string allMatrix = "[{\"os\":\"windows-latest\",\"rid\":\"win-x64\"},{\"os\":\"macos-latest\",\"rid\":\"osx-arm64\"},{\"os\":\"ubuntu-latest\",\"rid\":\"linux-x64\"}]";
         Assert.Throws<InvalidDataException>(() => ValidateDispatchSelection(
@@ -55,6 +57,20 @@ public sealed class DesktopProbeContractTests
         Assert.Throws<InvalidDataException>(() => ValidateDispatchSelection(
             workflow.Replace("runs-on: ${{ inputs.target == 'windows' && 'windows-latest' || 'ubuntu-latest' }}", "runs-on: ubuntu-latest", StringComparison.Ordinal),
             "windows"));
+        Assert.Throws<InvalidDataException>(() => ValidateDispatchSelection(
+            workflow.Replace("inputs.target == 'linux' && '[{\"os\":\"ubuntu-latest\",\"rid\":\"linux-x64\"}]'", $"inputs.target == 'linux' && '{allMatrix}'", StringComparison.Ordinal), "linux"));
+        Assert.Throws<InvalidDataException>(() => ValidateDispatchSelection(
+            workflow.Replace("inputs.target == 'windows-linux' && '[{\"os\":\"windows-latest\",\"rid\":\"win-x64\"},{\"os\":\"ubuntu-latest\",\"rid\":\"linux-x64\"}]'", $"inputs.target == 'windows-linux' && '{allMatrix}'", StringComparison.Ordinal), "windows-linux"));
+        foreach (var guard in new[]
+        {
+            "if ($target -eq 'linux' -and $os -ne 'ubuntu-latest') { return 'skipped' }",
+            "if ($target -eq 'windows-linux' -and $os -eq 'macos-latest') { return 'skipped' }",
+        })
+            Assert.Throws<InvalidDataException>(() => ValidateDispatchSelection(workflow.Replace(guard, "# guard removed", StringComparison.Ordinal), "all"));
+        foreach (var target in new[] { "all", "windows", "linux", "windows-linux" })
+            Assert.Throws<InvalidDataException>(() => ValidateDispatchSelection(workflow.Replace(
+                "if ([string]::IsNullOrWhiteSpace($value)) { return $aggregateRaw }",
+                "if ([string]::IsNullOrWhiteSpace($value)) { return 'success' }", StringComparison.Ordinal), target));
     }
 
     [Fact]
@@ -415,7 +431,7 @@ public sealed class DesktopProbeContractTests
     {
         const string expressionPrefix = "$" + "{{";
         const string expressionSuffix = "}}";
-        if (target is not ("all" or "windows"))
+        if (target is not ("all" or "windows" or "linux" or "windows-linux"))
             throw new InvalidDataException("unsupported workflow dispatch target fixture");
         Require(value, "workflow_dispatch:");
         Require(value, "target:");
@@ -423,6 +439,8 @@ public sealed class DesktopProbeContractTests
         Require(value, "type: choice");
         Require(value, "- all");
         Require(value, "- windows");
+        Require(value, "- linux");
+        Require(value, "- windows-linux");
         Require(value, "runs-on: " + expressionPrefix + " matrix.os " + expressionSuffix);
         Require(value, "runs-on: " + expressionPrefix + " inputs.target == 'windows' && 'windows-latest' || 'ubuntu-latest' " + expressionSuffix);
         if (Regex.IsMatch(value, @"(?m)^\s*runs-on:\s*ubuntu-latest\s*$"))
@@ -431,6 +449,9 @@ public sealed class DesktopProbeContractTests
         var windowsPairs = ParseDispatchMatrix(value, "windows");
         var allPairs = ParseDispatchMatrix(value, "all");
         ValidateExactDispatchPairs(windowsPairs, [("windows-latest", "win-x64")], "Windows-only");
+        ValidateExactDispatchPairs(ParseDispatchMatrix(value, "linux"), [("ubuntu-latest", "linux-x64")], "Linux-only");
+        ValidateExactDispatchPairs(ParseDispatchMatrix(value, "windows-linux"),
+            [("windows-latest", "win-x64"), ("ubuntu-latest", "linux-x64")], "Windows+Linux");
         ValidateExactDispatchPairs(
             allPairs,
             [("windows-latest", "win-x64"), ("macos-latest", "osx-arm64"), ("ubuntu-latest", "linux-x64")],
@@ -440,33 +461,31 @@ public sealed class DesktopProbeContractTests
         Require(value, "if ([string]::IsNullOrWhiteSpace($target)) { $target = 'all' }");
         Require(value, "function Resolve-Raw([string] $value, [string] $os)");
         Require(value, "if ($target -eq 'windows' -and $os -ne 'windows-latest') { return 'skipped' }");
+        Require(value, "if ($target -eq 'linux' -and $os -ne 'ubuntu-latest') { return 'skipped' }");
+        Require(value, "if ($target -eq 'windows-linux' -and $os -eq 'macos-latest') { return 'skipped' }");
+        Require(value, "if ((Normalize-Conclusion $aggregateRaw) -eq 'failure') { $failed = $true }");
         Require(value, "$windowsRaw = Resolve-Raw '" + expressionPrefix + " needs.desktop.outputs.windows " + expressionSuffix + "' 'windows-latest'");
         Require(value, "$macosRaw = Resolve-Raw '" + expressionPrefix + " needs.desktop.outputs.macos " + expressionSuffix + "' 'macos-latest'");
         Require(value, "$ubuntuRaw = Resolve-Raw '" + expressionPrefix + " needs.desktop.outputs.ubuntu " + expressionSuffix + "' 'ubuntu-latest'");
-        var targetIndex = value.IndexOf("if ($target -eq 'windows' -and $os -ne 'windows-latest')", StringComparison.Ordinal);
         var emptyIndex = value.IndexOf("if ([string]::IsNullOrWhiteSpace($value)) { return $aggregateRaw }", StringComparison.Ordinal);
-        if (targetIndex < 0 || emptyIndex < 0 || targetIndex > emptyIndex)
-            throw new InvalidDataException("Windows-only not-run normalization occurs after aggregate fallback");
-
-        var raw = target == "windows"
-            ? new Dictionary<string, string>(StringComparer.Ordinal) { ["windows-latest"] = "success" }
-            : new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["windows-latest"] = "success",
-                ["macos-latest"] = "success",
-                ["ubuntu-latest"] = "success",
-            };
-        var records = NormalizeSyntheticConclusions(raw);
-        if (target == "windows")
+        foreach (var selection in new[] { "windows", "linux", "windows-linux" })
         {
-            if (records["windows-latest"] != "success"
-                || records["macos-latest"] != "not-run"
-                || records["ubuntu-latest"] != "not-run")
-                throw new InvalidDataException("Windows-only collector fixture did not preserve unselected OSes as not-run");
+            var targetIndex = value.IndexOf($"if ($target -eq '{selection}' -and", StringComparison.Ordinal);
+            if (targetIndex < 0 || emptyIndex < 0 || targetIndex > emptyIndex)
+                throw new InvalidDataException("unselected OS not-run normalization occurs after aggregate fallback");
         }
-        else if (records.Values.Any(item => item != "success"))
+
+        var selected = ParseDispatchMatrix(value, target).Select(pair => pair.Os).ToHashSet(StringComparer.Ordinal);
+        foreach (var aggregate in new[] { "success", "failure" })
         {
-            throw new InvalidDataException("all collector fixture did not preserve three success records");
+            // Missing selected child outputs must retain aggregate failure;
+            // missing unselected child outputs are always not-run.
+            var raw = new[] { "windows-latest", "macos-latest", "ubuntu-latest" }
+                .ToDictionary(os => os, os => selected.Contains(os) ? aggregate : "skipped", StringComparer.Ordinal);
+            var records = NormalizeSyntheticConclusions(raw);
+            foreach (var os in raw.Keys)
+                if (records[os] != (selected.Contains(os) ? aggregate : "not-run"))
+                    throw new InvalidDataException("collector fixture lost selection or aggregate result");
         }
     }
 
@@ -474,10 +493,10 @@ public sealed class DesktopProbeContractTests
     {
         var match = Regex.Match(
             value,
-            @"include:\s*\$\{\{\s*fromJSON\(inputs\.target\s*==\s*'windows'\s*&&\s*'(?<windows>\[[^']*\])'\s*\|\|\s*'(?<all>\[[^']*\])'\)\s*\}\}",
+            @"include:\s*\$\{\{\s*fromJSON\(inputs\.target\s*==\s*'windows'\s*&&\s*'(?<windows>\[[^']*\])'\s*\|\|\s*inputs\.target\s*==\s*'linux'\s*&&\s*'(?<linux>\[[^']*\])'\s*\|\|\s*inputs\.target\s*==\s*'windows-linux'\s*&&\s*'(?<windowsLinux>\[[^']*\])'\s*\|\|\s*'(?<all>\[[^']*\])'\)\s*\}\}",
             RegexOptions.CultureInvariant);
         if (!match.Success) throw new InvalidDataException("workflow dispatch matrix expression is missing");
-        var json = target == "windows" ? match.Groups["windows"].Value : match.Groups["all"].Value;
+        var json = match.Groups[target == "windows-linux" ? "windowsLinux" : target].Value;
         using var document = JsonDocument.Parse(json);
         if (document.RootElement.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException("workflow dispatch matrix is not an array");

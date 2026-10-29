@@ -251,6 +251,16 @@ public sealed class ReleaseReadinessTests
 
         AssertHoldEvidenceContract(json, markdown, changelog, readme, packageReadme, checklist);
 
+        var releaseTexts = new[] { markdown, changelog, readme, packageReadme, checklist };
+        for (var index = 0; index < releaseTexts.Length; index++)
+        {
+            var changedTexts = (string[])releaseTexts.Clone();
+            changedTexts[index] = changedTexts[index].Replace("40876423253", "missing-hosted-run", StringComparison.Ordinal);
+            var error = Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(
+                json, changedTexts[0], changedTexts[1], changedTexts[2], changedTexts[3], changedTexts[4]));
+            Assert.Equal("tracked release text is missing new hosted Windows evidence", error.Message);
+        }
+
         void RejectMutation(Action<JsonObject> mutate, string expectedReason)
         {
             var changed = JsonNode.Parse(json)!.AsObject();
@@ -656,6 +666,8 @@ public sealed class ReleaseReadinessTests
 
         foreach (var text in new[] { markdown, changelog, readme, packageReadme, checklist })
         {
+            if (!text.Contains("40876423253", StringComparison.Ordinal))
+                throw new InvalidDataException("tracked release text is missing new hosted Windows evidence");
             if (!text.Contains("34858001857", StringComparison.Ordinal) ||
                 !text.Contains("candidate-free", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("tracked release text does not describe the candidate-free hold");

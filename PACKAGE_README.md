@@ -44,12 +44,16 @@ repository `ProjectReference`.” Detailed API guidance and migration material
 are in the linked AI guide and public API member registry.
 
 WPF, mobile, WASM, Hybrid, Unity, Kitty, and general desktop release support
-are not claimed by this preview. The P8-5c-2 Windows package-only probe failed
-at the exact two-feed restore gate; macOS overlay evidence is deferred and the
-Linux result is retained only as earlier raw evidence. Candidate symbol
+are not claimed by this preview. Historical Windows run `34858001857` failed
+at the exact two-feed restore gate. After fixes, Windows run `40876423253`
+on `7996b0f09c1e1ff608b513c60f12ac07532a1f4d` passed the existing package-only
+gates. This establishes limited Windows runtime preview evidence, not general
+release approval, performance acceptance, or camera-dependent visual changes.
+macOS/Linux were not run this time; macOS overlay failure/deferment and the
+Linux success in earlier run `34833692960` remain separate history. Candidate symbol
 archives carry commit-addressed Source Link metadata, but no public registry
 release, candidate digest, or signing is claimed here. P8-5c-3 is a
-candidate-free hold for run `34858001857`.
+candidate-free hold pending other-OS decisions, candidate freeze, and publication approval.
 
 ## Local-only command
 

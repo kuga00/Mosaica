@@ -24,10 +24,14 @@ platform.
 ### Known limitations
 
 - The P8-5c-2 package-only desktop evidence is not a release claim: the
-  Windows-only run `34858001857` failed at the exact two-feed restore gate,
-  macOS was deferred after an overlay-presentation failure, and Linux evidence
-  belongs to an earlier run `34833692960`. This checkpoint therefore remains a
-  candidate-free hold.
+  historical Windows-only run `34858001857` failed at the exact two-feed restore
+  gate. New Windows run `40876423253` on
+  `7996b0f09c1e1ff608b513c60f12ac07532a1f4d` passed the existing package-only
+  gates, providing limited Windows runtime preview evidence, not performance
+  acceptance or camera-dependent visual-change evidence. macOS/Linux were not
+  run this time; macOS was deferred after an overlay-presentation failure, and
+  Linux success belongs to earlier run `34833692960`. Other-OS decisions,
+  candidate freeze and publication approval remain pending: candidate-free hold.
 - WPF is an internal architecture proof, not a public WPF package or sample.
 - Mobile, browser rendering, Hybrid, Unity, Kitty, and CLI transports are not
   claimed as supported.

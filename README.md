@@ -11,13 +11,14 @@ MapLibre Style Spec を理解できる、C# ファーストなネイティブ地
 - [Canonical Avalonia source example](samples/Mosaica.Demo.Avalonia/README.md): 唯一の完全なpublic-only C# composition
 - [Platform support matrix](PLATFORM_SUPPORT.md): runtime/compile evidenceと未確認surface
 
-現在のpackageは`0.1.0-preview.1`のローカルrelease candidateです。NuGet.org公開済みでもgeneral releaseでも
-ありません。ローカルのWindows in-process headless evidenceはありますが、P8-5c-2のWindows package-only
-probeはexact two-feed restore gateで失敗しました。macOSはoverlay probeを延期し、Linuxの旧run結果は現行
-Windows-only runの未実行とは別に記録しています。いずれも一般desktop supportへ読み替えません。
+現在のpackageは`0.1.0-preview.1`の未公開のローカルpreview用packageです。公開候補は未選定です。NuGet.org公開済みでもgeneral releaseでも
+ありません。旧Windows run `34858001857`はexact two-feed restore gateで失敗しましたが、修正後の
+run `40876423253`（対象`7996b0f09c1e1ff608b513c60f12ac07532a1f4d`）でWindows package-onlyの既存検査は成功しました。
+Windows限定のruntime previewの根拠であり、一般公開・性能合格・カメラ操作の実画素変化の証明ではありません。
+今回macOS/Linuxは未実行。macOSのoverlay失敗・延期とLinuxの旧run `34833692960`の成功は別の履歴です。
 リリース監査の正本は [`CHANGELOG.md`](CHANGELOG.md) と
 [`RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md) です。P8-5c-1では候補を保留し、外部公開・署名・registry操作を
-行いません。P8-5c-3はrun `34858001857`を根拠とするcandidate-free holdであり、候補digestやpublish
+行いません。新しいWindows成功後も、他OSの扱い・候補固定・公開判断は未了のためcandidate-free holdを維持し、候補digestやpublish
 optionはありません。候補archiveのSource LinkはHEADへcommit-addressedで検査されますが、公開承認とは別です。
 
 地図data、Style JSON、PMTiles/tile、glyph、spriteは利用者所有です。Mosaicaは第三者resourceのlicenseを

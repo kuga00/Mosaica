@@ -45,6 +45,30 @@ internal static class SkiaOverlayRenderer
     internal static void Render(SkiaRenderSurface surface, ViewportSnapshot viewport, MapSnapshot snapshot) =>
         Render(surface, viewport, CreatePlan(snapshot), snapshot.Overlays);
 
+    /// <summary>Projects overlays into a capture raster, without changing the accepted snapshot or canvas matrix.</summary>
+    internal static void RenderAtViewport(SkiaRenderSurface surface, ViewportSnapshot viewport, MapSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(viewport);
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (viewport.Camera.BearingDegrees != 0 || !viewport.Camera.PaddingLogical.Equals(Insets.Zero))
+            throw new ArgumentException("Overlay capture requires a north-up viewport without padding.", nameof(viewport));
+        // Project(MaxLatitude) can exceed the mathematical extent by a few nanometres.
+        // Permit only that round-off, not Unproject's otherwise silent latitude clamp.
+        if (Math.Abs(viewport.Camera.CenterWorld.Y) > WebMercator.WorldExtentMeters + 1e-7)
+            throw new ArgumentOutOfRangeException(nameof(viewport), "Overlay capture center is outside the Mercator latitude range.");
+        var center = WebMercator.Unproject(viewport.Camera.CenterWorld);
+        // At the validated latitude boundary, inverse projection can round a
+        // few ulps beyond MapCamera's canonical degrees range.
+        center = new LngLat(center.Longitude, Math.Clamp(center.Latitude,
+            -WebMercator.MaxLatitudeDegrees, WebMercator.MaxLatitudeDegrees));
+        var projectedSnapshot = MapSnapshot.Create(snapshot.Revision, snapshot.IsRunning,
+            new MapCamera(center, viewport.Camera.Zoom),
+            new MapViewport(viewport.Metrics.LogicalSize.Width, viewport.Metrics.LogicalSize.Height,
+                viewport.Metrics.DeviceScale), snapshot.Content, snapshot.VisibleSourceIds, snapshot.Attribution,
+            snapshot.Overlays, snapshot.InputOriginSequence);
+        Render(surface, viewport, CreatePlan(projectedSnapshot), snapshot.Overlays);
+    }
+
     internal static void Render(
         SkiaRenderSurface surface,
         ViewportSnapshot viewport,

@@ -26,6 +26,98 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class D1PresentationAdapterTests
 {
+    [Fact]
+    public async Task OverlayCaptureRejectsUnsupportedCameraInsteadOfSilentlyClamping()
+    {
+        await using var model = new MapModel(new SnapshotAdapter(), new MapCamera(new LngLat(0, 0), 3),
+            new MapViewport(320, 320, 1));
+        model.AddOverlay(new MapMarker("marker", new LngLat(0, 0), new MapOverlayColor(0, 255, 0, 255)));
+        var metrics = new ViewportMetrics(new SizeD(1320, 1320), 1);
+        using var surface = SkiaRenderSurface.CreateOwned(metrics);
+        foreach (var camera in new[]
+        {
+            new CameraState(new WorldXY(0, 0), 3, 1, Insets.Zero),
+            new CameraState(new WorldXY(0, 0), 3, 0, new Insets(1, 0, 0, 0)),
+            new CameraState(new WorldXY(0, WebMercator.WorldExtentMeters + 1), 3, 0, Insets.Zero),
+            new CameraState(new WorldXY(0, -WebMercator.WorldExtentMeters - 1), 3, 0, Insets.Zero)
+        })
+            Assert.ThrowsAny<ArgumentException>(() => SkiaOverlayRenderer.RenderAtViewport(surface,
+                new ViewportSnapshot(camera, metrics), model.Snapshot));
+        foreach (var latitude in new[] { -WebMercator.MaxLatitudeDegrees, WebMercator.MaxLatitudeDegrees })
+            SkiaOverlayRenderer.RenderAtViewport(surface,
+                new ViewportSnapshot(new CameraState(WebMercator.Project(new LngLat(0, latitude)), 3, 0, Insets.Zero), metrics),
+                model.Snapshot);
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1.5, false)]
+    [InlineData(1, true)]
+    [InlineData(1.5, true)]
+    public async Task PanCaptureProjectsOverlaysIntoBufferedAndRecenteredViewport(double dpi, bool recentered)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+        const double zoom = 3;
+        var metersPerPixel = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, zoom));
+        LngLat Position(double x, double y) => WebMercator.Unproject(new WorldXY(x * metersPerPixel, y * metersPerPixel));
+        await using var model = new MapModel(new SnapshotAdapter(), new MapCamera(new LngLat(0, 0), zoom),
+            new MapViewport(320, 320, dpi));
+        model.ReplaceOverlays([
+            new MapMarker("marker", Position(0, 0), new MapOverlayColor(0, 255, 0, 255), diameter: 12),
+            new MapPolyline("line", [Position(-70, -40), Position(-40, -40)], new MapOverlayColor(0, 0, 255, 255), 8),
+            new MapPolygon("polygon", [Position(40, 40), Position(70, 40), Position(70, 70), Position(40, 70)],
+                [], new MapOverlayColor(255, 255, 0, 255))
+        ]);
+        var snapshot = model.Snapshot;
+        var viewport = new ViewportSnapshot(new CameraState(
+            recentered ? new WorldXY(40 * metersPerPixel, 24 * metersPerPixel) : new WorldXY(0, 0),
+            zoom, 0, Insets.Zero), new ViewportMetrics(new SizeD(1320, 1320), dpi));
+        var setup = CreatePixelContent("capture-overlays", "#ff0000", "credit");
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(setup.Content.Style.Style, setup.Content.RuntimeBinding,
+            setup.Content.Sources.Select(binding => new MultiSourceBranchBinding(
+                new CompositeSourceIdentity(binding.ResourceKey.BindingId, binding.StyleSourceId), binding.Source)).ToArray());
+        session.Start();
+        MultiSourceMapFrame? frame = null;
+        await Eventually(() =>
+        {
+            var candidate = session.TryAcquireFrame();
+            if (candidate is not { IsComplete: true }) { candidate?.Dispose(); return false; }
+            frame = candidate;
+            return true;
+        });
+        var lifetime = new AcceptedFrameLifetime(frame!);
+        using var owner = lifetime.AcquireOwnerReference();
+        using var preview = PanPreviewImage.Capture(lifetime, snapshot);
+        using var pixels = SKBitmap.FromImage(preview.Image);
+        var expected = new ScreenProjector(viewport);
+        using var target = new RenderTargetBitmap(new PixelSize((int)(320 * dpi), (int)(320 * dpi)),
+            new Vector(96 * dpi, 96 * dpi));
+        using (var operation = new PanPreviewDrawOperation(preview, default, new Size(320, 320)))
+        using (var context = target.CreateDrawingContext()) context.Custom(operation);
+        using var stream = new MemoryStream();
+        target.Save(stream, PngBitmapEncoderOptions.Default);
+        stream.Position = 0;
+        using var cropped = SKBitmap.Decode(stream)!;
+        foreach (var (position, color) in new[]
+        {
+            (Position(0, 0), SKColors.Lime),
+            (Position(-55, -40), SKColors.Blue),
+            (Position(55, 55), SKColors.Yellow)
+        })
+        {
+            var point = expected.Project(new RenderInputPoint.World(WebMercator.Project(position)));
+            Assert.Equal(color, pixels.GetPixel((int)Math.Floor(point.X * dpi), (int)Math.Floor(point.Y * dpi)));
+            Assert.Equal(color, cropped.GetPixel((int)Math.Floor((point.X - 500) * dpi),
+                (int)Math.Floor((point.Y - 500) * dpi)));
+        }
+        Assert.Same(snapshot, model.Snapshot);
+        Assert.Equal(new MapCamera(new LngLat(0, 0), zoom), snapshot.Camera);
+        Assert.Equal(new MapViewport(320, 320, dpi), snapshot.Viewport);
+        });
+    }
+
     [Theory]
     [InlineData(1, 3)]
     [InlineData(1.75, 3)]

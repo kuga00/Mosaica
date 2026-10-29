@@ -160,7 +160,7 @@ internal sealed class PanPreviewImage : IDisposable
             canvasHasDeviceScale: true);
         if (snapshot is { Overlays.Count: > 0 })
         {
-            SkiaOverlayRenderer.Render(surface, viewport, snapshot);
+            SkiaOverlayRenderer.RenderAtViewport(surface, viewport, snapshot);
         }
         raster.Canvas.Flush();
         result = raster.Snapshot();

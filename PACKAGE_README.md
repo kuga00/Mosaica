@@ -49,11 +49,15 @@ at the exact two-feed restore gate. After fixes, Windows run `40876423253`
 on `7996b0f09c1e1ff608b513c60f12ac07532a1f4d` passed the existing package-only
 gates. This establishes limited Windows runtime preview evidence, not general
 release approval, performance acceptance, or camera-dependent visual changes.
-macOS/Linux were not run this time; macOS overlay failure/deferment and the
-Linux success in earlier run `34833692960` remain separate history. Candidate symbol
+macOS/Linux were not run in that earlier Windows-only run; macOS overlay failure/deferment and the
+Linux success in earlier run `34833692960` remain separate history.
+Subsequent run `40905448122` passed Windows and Linux on the same source
+`c5089013497e0488e2edb9e4051da3b8ffd22404`. The initial release target is
+Windows + Linux, excluding macOS. Linux evidence is Ubuntu x64/Xvfb only,
+not all distributions, Wayland or manual interaction quality. Candidate symbol
 archives carry commit-addressed Source Link metadata, but no public registry
 release, candidate digest, or signing is claimed here. P8-5c-3 is a
-candidate-free hold pending other-OS decisions, candidate freeze, and publication approval.
+candidate-free hold pending final evidence/metadata alignment, candidate audits/freeze, and publication approval.
 
 ## Local-only command
 

@@ -151,7 +151,7 @@ public sealed class PlatformArchitectureFreezeTests
         Assert.Equal(new[]
         {
             "preview", "preview", "preview", "preview",
-            "not-tested", "not-tested", "not-tested", "not-tested",
+            "not-tested", "preview", "not-tested", "not-tested",
             "not-tested", "not-tested", "not-tested", "not-tested", "not-tested",
         }, capabilities.Select(static capability => capability.GetProperty("status").GetString()));
         var wpfStatus = capabilities.Single(static row => row.GetProperty("id").GetString() == "wpf-windows")
@@ -738,10 +738,20 @@ public sealed class PlatformArchitectureFreezeTests
         ]);
         var hosted = value.GetProperty("verification").GetProperty("desktopEvidence").GetProperty("hostedWindowsFollowUp");
         lines.AddRange([
-            "Latest hosted Windows evidence:",
+            "Earlier hosted Windows evidence:",
             $"- Run `{S(hosted,"runId")}`, source `{S(hosted,"commit")}`, completed `{S(hosted,"completedAtUtc")}`.",
             $"- Windows `{S(hosted,"windows")}`, macOS `{S(hosted,"macos")}`, Linux `{S(hosted,"linux")}`, collector `{S(hosted,"collector")}`.",
             $"- Scope: {S(hosted,"limitation")}.", "",
+        ]);
+        var desktop = value.GetProperty("verification").GetProperty("desktopEvidence");
+        var pair = desktop.GetProperty("hostedWindowsLinuxFollowUp");
+        lines.AddRange([
+            "Latest hosted Windows/Linux evidence:",
+            $"- Run `{S(pair,"runId")}`, source `{S(pair,"commit")}`, completed `{S(pair,"completedAtUtc")}`.",
+            $"- Windows `{S(pair,"windows")}`, Linux `{S(pair,"linux")}`, macOS `{S(pair,"macos")}`, collector `{S(pair,"collector")}`.",
+            $"- Scope: {S(pair,"limitation")}.",
+            $"- Old reopen conditions: {S(desktop,"reopenConditionsScope")}.",
+            "- Initial release target: Windows + Linux; macOS excluded. Candidate requires both OSes on the same final evidence commit, matching metadata, clean HEAD and existing package audits. Publication requires explicit authorization.", "",
             "| Id | Platform | Surface | Status | Evidence | Limitations / next owner |",
             "|---|---|---|---|---|---|",
         ]);
@@ -752,7 +762,7 @@ public sealed class PlatformArchitectureFreezeTests
         foreach (var row in value.GetProperty("risks").EnumerateArray())
             lines.Add($"| {S(row,"id")} | {S(row,"scope")} | {S(row,"fact")} | {S(row,"handoff")} |");
         lines.Add("");
-        lines.Add("The `0.1.0-preview.1` package set remains local preview material. P8-5c-3 remains a candidate-free hold: Windows run 40876423253 passed, historical Windows run 34858001857 failed, macOS remains deferred, and no candidate selection, NuGet publication or general desktop release is approved.");
+        lines.Add("The `0.1.0-preview.1` package set remains local preview material. P8-5c-3 remains a candidate-free hold: Windows/Linux run 40905448122 passed, historical Windows run 34858001857 failed, macOS is outside the initial target, and no candidate selection, NuGet publication or general desktop release is approved.");
         return string.Join('\n', lines) + "\n";
     }
 

@@ -84,6 +84,16 @@ file never authorizes an upload, tag, push, or publication.
   **not-tested**; the separate local probe result above does not rewrite that
   candidate evidence (**evidence:
   `release-manifest.json`; P8-5c-2 owner**).
+- [ ] **Hosted Windows/Linux follow-up (2026-10-30 JST)** — run `40905448122`
+  succeeded for both OSes and the collector on the same source
+  `c5089013497e0488e2edb9e4051da3b8ffd22404`, completed
+  `2026-10-29T15:54:03Z`. Each OS passed 15 contract tests, generated/restored
+  14 packages and passed the existing semantic gates. External packages were
+  28 for Windows and 27 for Linux. Linux used Ubuntu x64/Xvfb; this is not
+  evidence for all distros, Wayland, manual interaction quality, performance
+  acceptance or camera visual changes. macOS was not run and is outside the
+  initial Windows + Linux release target. Trimming/NativeAOT remain not-tested
+  (**evidence: `release-readiness` run `40905448122`, per-OS job logs**).
 - [ ] **Trimming and NativeAOT** — both remain `not-tested` and unsupported
   claims (**evidence: `release-manifest.json`, `README.md`, `PACKAGE_README.md`,
   `PLATFORM_SUPPORT.md`**).
@@ -115,10 +125,13 @@ file never authorizes an upload, tag, push, or publication.
   These are the recorded hold's reopening conditions, not a claim that the
   new local result automatically satisfies hosted verification, resolves
   macOS policy, or authorizes candidate selection/publication.
-  The new hosted Windows success now supplies Windows package-only runtime
-  evidence for `7996b0f`; support-document reconciliation, the separate macOS
-  decision and other-OS evidence, candidate generation/digests, and explicit
-  publication approval remain unresolved. No candidate has been selected.
+  The Windows-only success for `7996b0f` is historical follow-up evidence.
+  The newer same-commit Windows/Linux success for `c508901` supplies both
+  target OS runtime results. The old reopening conditions above are historical:
+  the user now targets Windows + Linux, excluding macOS. Final evidence-commit
+  CI, matching documentation/metadata, clean HEAD, candidate audits/generation
+  and digests, and explicit publication approval remain. No candidate has been
+  selected; the candidate-free hold remains.
 
 ## Follow-up ownership
 

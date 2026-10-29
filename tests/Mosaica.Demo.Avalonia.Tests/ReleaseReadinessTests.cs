@@ -255,10 +255,10 @@ public sealed class ReleaseReadinessTests
         for (var index = 0; index < releaseTexts.Length; index++)
         {
             var changedTexts = (string[])releaseTexts.Clone();
-            changedTexts[index] = changedTexts[index].Replace("40876423253", "missing-hosted-run", StringComparison.Ordinal);
+            changedTexts[index] = changedTexts[index].Replace("40905448122", "missing-hosted-run", StringComparison.Ordinal);
             var error = Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(
                 json, changedTexts[0], changedTexts[1], changedTexts[2], changedTexts[3], changedTexts[4]));
-            Assert.Equal("tracked release text is missing new hosted Windows evidence", error.Message);
+            Assert.Equal("tracked release text is missing new hosted Windows/Linux evidence", error.Message);
         }
 
         void RejectMutation(Action<JsonObject> mutate, string expectedReason)
@@ -278,16 +278,29 @@ public sealed class ReleaseReadinessTests
             ("collector", "failed"), ("macos", "passed"), ("linux", "passed"),
         })
             RejectMutation(node => node["verification"]!["desktopEvidence"]!["hostedWindowsFollowUp"]![field] = badValue, hostedReason);
+        const string pairReason = "new hosted Windows/Linux evidence is missing or invalid";
+        RejectMutation(node => node["verification"]!["desktopEvidence"]!.AsObject().Remove("hostedWindowsLinuxFollowUp"), pairReason);
+        foreach (var (field, badValue) in new[]
+        {
+            ("runId", "00000000000"), ("commit", "7996b0f09c1e1ff608b513c60f12ac07532a1f4d"),
+            ("completedAtUtc", "2026-01-01T00:00:00Z"), ("windows", "failed"),
+            ("linux", "failed"), ("macos", "passed"), ("collector", "failed"),
+        })
+            RejectMutation(node => node["verification"]!["desktopEvidence"]!["hostedWindowsLinuxFollowUp"]![field] = badValue, pairReason);
+        foreach (var os in new[] { "windows", "linux" })
+        {
+            RejectMutation(node => node["verification"]!["desktopEvidence"]!["hostedWindowsLinuxFollowUp"]!.AsObject().Remove(os), pairReason);
+            foreach (var field in new[] { "contractTestsPassed", "packagesGenerated", "packagesRestored", "externalPackages" })
+                RejectMutation(node => node["verification"]!["desktopEvidence"]!["hostedWindowsLinuxFollowUp"]![os + "Counts"]![field] = 0, pairReason);
+        }
         RejectMutation(node => node["verification"]!["desktopEvidence"]!.AsObject().Remove("probeRun"),
             "historical desktop raw evidence was changed");
         RejectMutation(node => node["verification"]!["desktopEvidence"]!.AsObject().Remove("windowsOnlyRun"),
             "historical Windows-only raw evidence is missing or promoted");
-        foreach (var id in new[] { "avalonia-macos", "avalonia-linux" })
+        foreach (var id in new[] { "avalonia-macos" })
             RejectMutation(node => node["capabilities"]!.AsArray()
                 .Single(item => item!["id"]!.GetValue<string>() == id)!["status"] = "preview",
-                id == "avalonia-macos"
-                    ? "macOS raw failure was described as no execution evidence or promoted"
-                    : "Linux raw evidence was described as no execution evidence or promoted");
+                "macOS raw failure was described as no execution evidence or promoted");
         RejectMutation(node => node["verification"]!["desktopEvidence"]!["supportDecision"] = "publish",
             "P8-5c-3 hold was promoted to a candidate");
         RejectMutation(node => node["verification"]!["desktopEvidence"]!["candidateGenerated"] = true,
@@ -309,7 +322,7 @@ public sealed class ReleaseReadinessTests
         Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(macosEvidenceReversion, markdown, changelog, readme, packageReadme, checklist));
 
         var linuxEvidenceReversion = json.Replace(
-            "run 34833692960 passed, but current run 34858001857 was not-run; not current all-pass evidence; next owner P10",
+            "historical run 34833692960 passed and 34858001857 was not-run",
             "no Linux execution evidence; next owner P10",
             StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(linuxEvidenceReversion, markdown, changelog, readme, packageReadme, checklist));
@@ -624,6 +637,15 @@ public sealed class ReleaseReadinessTests
             hosted.GetProperty("collector").GetString() != "passed")
             throw new InvalidDataException("new hosted Windows evidence is missing or invalid");
 
+        if (!evidence.TryGetProperty("hostedWindowsLinuxFollowUp", out var pair) ||
+            !MatchesText(pair, "runId", "40905448122") ||
+            !MatchesText(pair, "commit", "c5089013497e0488e2edb9e4051da3b8ffd22404") ||
+            !MatchesText(pair, "completedAtUtc", "2026-10-29T15:54:03Z") ||
+            !MatchesText(pair, "windows", "passed") || !MatchesText(pair, "linux", "passed") ||
+            !MatchesText(pair, "macos", "not-run") || !MatchesText(pair, "collector", "passed") ||
+            !MatchesCounts(pair, "windowsCounts", 28) || !MatchesCounts(pair, "linuxCounts", 27))
+            throw new InvalidDataException("new hosted Windows/Linux evidence is missing or invalid");
+
         var avaloniaWindows = document.RootElement.GetProperty("capabilities").EnumerateArray()
             .Single(static capability => capability.GetProperty("id").GetString() == "avalonia-windows");
         if (avaloniaWindows.GetProperty("status").GetString() != "preview" ||
@@ -646,11 +668,12 @@ public sealed class ReleaseReadinessTests
 
         var linux = capabilities.Single(static capability => capability.GetProperty("id").GetString() == "avalonia-linux");
         var linuxLimitation = string.Join(";", linux.GetProperty("limitations").EnumerateArray().Select(static value => value.GetString()));
-        if (linux.GetProperty("status").GetString() != "not-tested" ||
+        if (linux.GetProperty("status").GetString() != "preview" ||
             linuxLimitation.Contains("no Linux execution evidence", StringComparison.OrdinalIgnoreCase) ||
             !linuxLimitation.Contains("34833692960", StringComparison.Ordinal) ||
             !linuxLimitation.Contains("34858001857", StringComparison.Ordinal) ||
-            !linuxLimitation.Contains("not current all-pass evidence", StringComparison.OrdinalIgnoreCase))
+            !linuxLimitation.Contains("40905448122", StringComparison.Ordinal) ||
+            !linuxLimitation.Contains("Ubuntu x64/Xvfb only", StringComparison.Ordinal))
             throw new InvalidDataException("Linux raw evidence was described as no execution evidence or promoted");
 
         var desktopRisk = document.RootElement.GetProperty("risks").EnumerateArray()
@@ -666,6 +689,8 @@ public sealed class ReleaseReadinessTests
 
         foreach (var text in new[] { markdown, changelog, readme, packageReadme, checklist })
         {
+            if (!text.Contains("40905448122", StringComparison.Ordinal))
+                throw new InvalidDataException("tracked release text is missing new hosted Windows/Linux evidence");
             if (!text.Contains("40876423253", StringComparison.Ordinal))
                 throw new InvalidDataException("tracked release text is missing new hosted Windows evidence");
             if (!text.Contains("34858001857", StringComparison.Ordinal) ||
@@ -679,12 +704,20 @@ public sealed class ReleaseReadinessTests
             throw new InvalidDataException("checklist does not preserve raw failure and hold boundaries");
 
         if (!markdown.Contains("run 34833692960 executed but macOS overlay presentation failed; deferred, so no support claim; next owner P10", StringComparison.Ordinal) ||
-            !markdown.Contains("run 34833692960 passed, but current run 34858001857 was not-run; not current all-pass evidence; next owner P10", StringComparison.Ordinal) ||
+            !markdown.Contains(linuxLimitation, StringComparison.Ordinal) ||
             !markdown.Contains(desktopFact, StringComparison.Ordinal) ||
             !markdown.Contains("7996b0f09c1e1ff608b513c60f12ac07532a1f4d", StringComparison.Ordinal) ||
             !markdown.Contains("40876423253", StringComparison.Ordinal))
             throw new InvalidDataException("platform markdown hides raw macOS/Linux evidence");
     }
+
+    private static bool MatchesText(JsonElement value, string field, string expected) =>
+        value.TryGetProperty(field, out var item) && item.ValueKind == JsonValueKind.String && item.GetString() == expected;
+
+    private static bool MatchesCounts(JsonElement value, string field, int external) =>
+        value.TryGetProperty(field, out var counts) &&
+        new[] { ("contractTestsPassed", 15), ("packagesGenerated", 14), ("packagesRestored", 14), ("externalPackages", external) }
+            .All(item => counts.TryGetProperty(item.Item1, out var count) && count.TryGetInt32(out var actual) && actual == item.Item2);
 
     private static void AssertCommitTreeProvenance(string platformJson, string holdManifestJson, string holdDecision)
     {

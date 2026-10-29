@@ -29,9 +29,13 @@ platform.
   `7996b0f09c1e1ff608b513c60f12ac07532a1f4d` passed the existing package-only
   gates, providing limited Windows runtime preview evidence, not performance
   acceptance or camera-dependent visual-change evidence. macOS/Linux were not
-  run this time; macOS was deferred after an overlay-presentation failure, and
-  Linux success belongs to earlier run `34833692960`. Other-OS decisions,
-  candidate freeze and publication approval remain pending: candidate-free hold.
+  run in that Windows-only run; macOS was deferred after an overlay-presentation failure, and
+  Linux success belongs to earlier run `34833692960`.
+- Subsequent run `40905448122` passed Windows and Linux on the same source
+  `c5089013497e0488e2edb9e4051da3b8ffd22404`. Initial scope is Windows + Linux,
+  with macOS excluded. Linux evidence is Ubuntu x64/Xvfb only, not all distros,
+  Wayland or manual interaction quality. Final evidence/metadata alignment,
+  candidate audits/freeze and publication approval remain pending: candidate-free hold.
 - WPF is an internal architecture proof, not a public WPF package or sample.
 - Mobile, browser rendering, Hybrid, Unity, Kitty, and CLI transports are not
   claimed as supported.

@@ -15,10 +15,12 @@ MapLibre Style Spec を理解できる、C# ファーストなネイティブ地
 ありません。旧Windows run `34858001857`はexact two-feed restore gateで失敗しましたが、修正後の
 run `40876423253`（対象`7996b0f09c1e1ff608b513c60f12ac07532a1f4d`）でWindows package-onlyの既存検査は成功しました。
 Windows限定のruntime previewの根拠であり、一般公開・性能合格・カメラ操作の実画素変化の証明ではありません。
-今回macOS/Linuxは未実行。macOSのoverlay失敗・延期とLinuxの旧run `34833692960`の成功は別の履歴です。
+先行Windows単独試験ではmacOS/Linuxは未実行でした。macOSのoverlay失敗・延期とLinuxの旧run `34833692960`の成功は別の履歴です。
+その後run `40905448122`（対象`c5089013497e0488e2edb9e4051da3b8ffd22404`）でWindowsとLinuxの既存package-only検査が同一commitで成功しました。
+初回公開対象はWindows＋Linuxで、macOSは対象外です。Linuxの証拠はUbuntu x64/Xvfbに限定し、全distro・Wayland・手動操作感を保証しません。
 リリース監査の正本は [`CHANGELOG.md`](CHANGELOG.md) と
 [`RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md) です。P8-5c-1では候補を保留し、外部公開・署名・registry操作を
-行いません。新しいWindows成功後も、他OSの扱い・候補固定・公開判断は未了のためcandidate-free holdを維持し、候補digestやpublish
+行いません。両OS成功後も、最終証拠commitと資料・metadataの一致、候補監査・固定・公開判断は未了のためcandidate-free holdを維持し、候補digestやpublish
 optionはありません。候補archiveのSource LinkはHEADへcommit-addressedで検査されますが、公開承認とは別です。
 
 地図data、Style JSON、PMTiles/tile、glyph、spriteは利用者所有です。Mosaicaは第三者resourceのlicenseを

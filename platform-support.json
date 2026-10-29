@@ -108,8 +108,27 @@
         "externalPackages": 28,
         "limitation": "existing package-only semantic gates passed; no camera visual-change or performance acceptance; trimming/nativeAot not-tested"
       },
+      "hostedWindowsLinuxFollowUp": {
+        "runId": "40905448122",
+        "commit": "c5089013497e0488e2edb9e4051da3b8ffd22404",
+        "completedAtUtc": "2026-10-29T15:54:03Z",
+        "windows": "passed",
+        "linux": "passed",
+        "macos": "not-run",
+        "collector": "passed",
+        "windowsCounts": { "contractTestsPassed": 15, "packagesGenerated": 14, "packagesRestored": 14, "externalPackages": 28 },
+        "linuxCounts": { "contractTestsPassed": 15, "packagesGenerated": 14, "packagesRestored": 14, "externalPackages": 27 },
+        "limitation": "Ubuntu x64/Xvfb only for Linux; no other-distro, Wayland, manual interaction, camera visual-change or performance acceptance; trimming/nativeAot not-tested"
+      },
       "supportDecision": "hold",
       "candidateGenerated": false,
+      "reopenConditionsScope": "historical conditions for the old three-OS hold, not the current release target",
+      "currentReleasePolicy": {
+        "targetOs": ["windows", "linux"],
+        "excludedOs": ["macos"],
+        "candidatePrerequisites": ["Both target OS probes and collector pass on the same final evidence commit", "Support documentation and package metadata match that commit", "Clean HEAD and existing fourteen-package provenance, dependency, symbol, license and digest audits pass"],
+        "publication": "separate explicit user authorization required"
+      },
       "reopenConditions": [
         "Define and verify a safe handling policy for the hosted SDK library-packs source without weakening the exact-feed boundary",
         "Obtain a successful Windows package-only runtime probe",
@@ -137,7 +156,7 @@
       "surface": "interactive Avalonia adapter",
       "status": "preview",
       "evidence": ["platform-support.json#verification.desktopEvidence"],
-      "limitations": ["Windows package-only run 40876423253 passed on 7996b0f09c1e1ff608b513c60f12ac07532a1f4d; historical run 34858001857 failed; no camera visual-change/performance acceptance or general release approval"]
+      "limitations": ["Windows/Linux run 40905448122 passed on c5089013497e0488e2edb9e4051da3b8ffd22404; earlier Windows run 40876423253 passed; historical run 34858001857 failed; no camera visual-change/performance acceptance or general release approval"]
     },
     {
       "id": "headless-windows",
@@ -167,9 +186,9 @@
       "id": "avalonia-linux",
       "platform": "Linux",
       "surface": "interactive adapter",
-      "status": "not-tested",
+      "status": "preview",
       "evidence": ["tests/PlatformProbes/probe-results.json", "platform-support.json#verification.desktopEvidence"],
-      "limitations": ["run 34833692960 passed, but current run 34858001857 was not-run; not current all-pass evidence; next owner P10"]
+      "limitations": ["run 40905448122 passed on c5089013497e0488e2edb9e4051da3b8ffd22404 with Ubuntu x64/Xvfb only; no other-distro, Wayland or manual interaction guarantee; historical run 34833692960 passed and 34858001857 was not-run; no performance/camera visual-change acceptance or publication approval"]
     },
     {
       "id": "avalonia-ios",
@@ -256,7 +275,7 @@
     {
       "id": "R-avalonia-desktop",
       "scope": "Avalonia",
-      "fact": "Desktop/Skia historical evidence: run 34833692960 had Windows/macOS failure and Linux success; run 34858001857 had Windows failure and macOS/Linux not-run. New Windows-only run 40876423253 passed; macOS/Linux were not-run",
+      "fact": "Desktop/Skia historical evidence: run 34833692960 had Windows/macOS failure and Linux success; run 34858001857 had Windows failure and macOS/Linux not-run; Windows-only run 40876423253 passed. New run 40905448122 passed Windows and Ubuntu x64/Xvfb on the same commit; macOS was not-run and is outside the initial release target",
       "handoff": "P10 Avalonia macOS/Linux/mobile"
     },
     {
@@ -281,7 +300,7 @@
       "id": "R-p8-5c-windows-restore",
       "scope": "P8-5c-2 Windows package-only probe",
       "fact": "historical run 34858001857 failed because hosted SDK library-packs added an implicit source; Windows run 40876423253 passed after isolated consumer source handling was fixed without weakening the exact two-feed gate",
-      "handoff": "P8-5c-3 hold remains for other-OS decisions, candidate freeze and publication approval"
+      "handoff": "P8-5c-3 hold remains for final evidence commit, candidate audits/freeze and publication approval"
     },
     {
       "id": "R-p8-5c-macos-overlay",
@@ -292,7 +311,7 @@
     {
       "id": "R-p8-5c-hold",
       "scope": "Release closure",
-      "fact": "P8-5c-3 remains a candidate-free hold; new Windows runtime evidence does not resolve other-OS decisions, select a candidate, or authorize publication",
+      "fact": "P8-5c-3 remains a candidate-free hold; Windows/Linux evidence is available but final evidence/metadata alignment, candidate audits/freeze and publication approval remain; macOS is outside the initial target",
       "handoff": "No publication, candidate digest, or publish option"
     }
   ]

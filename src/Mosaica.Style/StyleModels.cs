@@ -692,6 +692,20 @@ public sealed class CompiledLayer
 }
 
 /// <summary>An immutable style compiled from the validated minimal subset of MapLibre Style JSON.</summary>
+internal sealed record CompiledBackground(string Id, int DocumentLayerIndex, double MinZoom, double MaxZoom,
+    bool Visible, StyleValue<StyleColor> Color, StyleValue<double> Opacity)
+{
+    internal bool IsVisibleAt(double zoom) => Visible && zoom >= MinZoom && zoom < MaxZoom;
+    internal BackgroundPaint Evaluate(double zoom)
+    {
+        var context = new StyleEvaluationContext(zoom, null);
+        return new BackgroundPaint(Color.Evaluate(context).Value, Opacity.Evaluate(context).Value);
+    }
+}
+
+internal readonly record struct BackgroundPaint(StyleColor Color, double Opacity);
+
+/// <summary>An immutable style compiled from the validated minimal subset of MapLibre Style JSON.</summary>
 public sealed class CompiledStyle
 {
     private static long _nextRevision;
@@ -701,7 +715,8 @@ public sealed class CompiledStyle
         IReadOnlyList<CompiledLayer> layers,
         IReadOnlyList<StyleDiagnostic> diagnostics,
         string? glyphs,
-        string? sprite)
+        string? sprite,
+        IReadOnlyList<CompiledBackground>? backgrounds = null)
     {
         Revision = Interlocked.Increment(ref _nextRevision);
         Sources = sources;
@@ -709,6 +724,7 @@ public sealed class CompiledStyle
         Diagnostics = diagnostics;
         Glyphs = glyphs;
         Sprite = sprite;
+        Backgrounds = backgrounds ?? Array.Empty<CompiledBackground>();
     }
 
     /// <summary>
@@ -717,7 +733,11 @@ public sealed class CompiledStyle
     public long Revision { get; }
 
     public IReadOnlyList<StyleSourceDeclaration> Sources { get; }
+    /// <summary>Gets supported source-backed layers; source-free backgrounds are stored separately internally.</summary>
     public IReadOnlyList<CompiledLayer> Layers { get; }
+    internal IReadOnlyList<CompiledBackground> Backgrounds { get; }
+    internal BackgroundPaint[] EvaluateBackgrounds(double zoom) => Backgrounds
+        .Where(background => background.IsVisibleAt(zoom)).Select(background => background.Evaluate(zoom)).ToArray();
     public IReadOnlyList<StyleDiagnostic> Diagnostics { get; }
     public string? Glyphs { get; }
     public string? Sprite { get; }

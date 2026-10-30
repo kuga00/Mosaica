@@ -11,6 +11,31 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class MapSessionTests
 {
     [Fact]
+    public async Task BackgroundFrameIsAvailableWhileSourceIsPending()
+    {
+        var context = StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes("""
+            {"version":8,"sources":{"source":{"type":"vector","tiles":["x"]}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#00ff00"}},
+            {"id":"land","type":"fill","source":"source","source-layer":"land"}]}
+            """), new StyleBaseLocation("base"));
+        var source = new BlockingSource();
+        await using var session = new MapSession(HeadlessRenderTests.Viewport());
+        session.SetStyle(context.Style);
+        session.SetSource(source);
+        session.Start();
+        await source.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var frame = session.TryAcquireFrame();
+        Assert.NotNull(frame);
+        Assert.Empty(frame!.OriginsForTesting);
+        using var surface = SkiaRenderSurface.CreateOwned(session.Viewport.Metrics);
+        surface.Canvas.Clear(SkiaSharp.SKColors.Transparent);
+        frame.Render(surface);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var pixels = SkiaSharp.SKBitmap.FromImage(image);
+        Assert.Equal(SkiaSharp.SKColors.Lime, pixels.GetPixel(image.Width / 2, image.Height / 2));
+    }
+
+    [Fact]
     public async Task A3_CameraAndViewportChangeRetainPreparedResidentAndPublishNewFrame()
     {
         const string json =

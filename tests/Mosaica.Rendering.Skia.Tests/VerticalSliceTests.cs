@@ -8,6 +8,34 @@ namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed class VerticalSliceTests
 {
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"line-gap-width\":0")]
+    public void ZeroGapRoadBodyCoversCasingButPreservesItsEdges(string gap)
+    {
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["x"]}},"layers":[
+            {"id":"casing","type":"line","source":"s","source-layer":"roads",
+             "paint":{"line-color":"#ff0000","line-width":10}},
+            {"id":"body","type":"line","source":"s","source-layer":"roads",
+             "paint":{"line-color":"#ffffff","line-width":4 GAP}}]}
+            """.Replace(" GAP", gap));
+        Assert.Equal(2, style.Layers.Count);
+        Assert.Empty(style.Diagnostics);
+        var renderer = new SkiaTileRenderer();
+        using var prepared = renderer.PrepareTile("s", new TileId(0, 0, 0),
+            SkiaTestFixtures.LineTile(200, 256, 312, 256), style, default);
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(64, 64), 1);
+        surface.Canvas.Clear(SKColors.Transparent);
+        using (var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(new SizeD(64, 64))))
+            renderer.DrawTile(frame, prepared, new TilePlacement(new TileId(0, 0, 0), 0));
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var bitmap = SKBitmap.FromImage(image);
+        Assert.Equal(SKColors.White, bitmap.GetPixel(32, 32));
+        Assert.Equal(SKColors.Red, bitmap.GetPixel(32, 35));
+        Assert.Equal(0, bitmap.GetPixel(32, 40).Alpha);
+    }
+
     [Fact]
     public void DecodedMvtLineRendersNonBackgroundPixelsToOffscreenSurface()
     {

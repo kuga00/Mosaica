@@ -36,7 +36,12 @@ public sealed class StyleCompilerB1Tests
 
         var audit = FixtureAudit.Scan(original!);
         Assert.Equal(232, audit.FilterPaths.Count);
-        Assert.Equal(101, audit.StopPaths.Count);
+        // Independent fixture inspection: only layer 70 (road_minor) has a
+        // numeric zero gap; its line-width stops are newly reachable.
+        Assert.Equal(["layers[70].paint.line-width"], audit.StopPaths
+            .Where(path => path.StartsWith("layers[70].", StringComparison.Ordinal)));
+        Assert.Equal(101, audit.StopPaths.Count(path => !path.StartsWith("layers[70].", StringComparison.Ordinal)));
+        Assert.Equal(102, audit.StopPaths.Count);
 
         var sanitized = (JsonObject)original.DeepClone();
         var replacedPaths = FixtureSanitizer.Sanitize(sanitized);
@@ -161,7 +166,10 @@ public sealed class StyleCompilerB1Tests
                     continue;
                 }
 
-                var skipLayer = paint.Any(property => property.Key is "fill-pattern" or "line-gap-width");
+                var skipLayer = paint.Any(property => property.Key == "fill-pattern"
+                    || property.Key == "line-gap-width" && !(layer["type"]?.GetValue<string>() == "line"
+                        && property.Value is JsonValue number && number.TryGetValue<double>(out var gap)
+                        && double.IsFinite(gap) && gap == 0));
                 if (skipLayer)
                 {
                     continue;

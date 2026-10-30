@@ -15,6 +15,37 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class MultiSourceMapSessionTests
 {
+    [Fact]
+    public async Task BackgroundWhileBranchPendingRemainsIncompleteThenCompletes()
+    {
+        var context = StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes("""
+            {"version":8,"sources":{"a":{"type":"vector","tiles":["x"]}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#00ff00"}},
+            {"id":"land","type":"fill","source":"a","source-layer":"land"}]}
+            """), new StyleBaseLocation("base"));
+        var source = new BlockingSource("a");
+        var viewport = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(32, 32), 1));
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), source)]);
+        session.Start();
+        await source.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var pending = await AcquireAsync(session, frame => !frame.IsComplete);
+        Assert.False(pending!.IsComplete);
+        Assert.Empty(pending.Items);
+        using var surface = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        surface.Canvas.Clear(SKColors.Transparent);
+        pending.Render(surface);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var pixels = SKBitmap.FromImage(image);
+        Assert.Equal(SKColors.Lime, pixels.GetPixel(16, 16));
+        source.Release.TrySetResult(true);
+        using var complete = await AcquireAsync(session, frame => frame.IsComplete);
+        Assert.True(complete.IsComplete);
+        Assert.False(pending.IsComplete); // A captured partial frame never mutates.
+    }
+
     private const int RequiredReadinessRepetitions = 10;
 
     [Fact]

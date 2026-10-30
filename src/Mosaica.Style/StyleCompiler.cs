@@ -88,14 +88,15 @@ public static class StyleCompiler
 
         var sourceStatuses = new Dictionary<string, StyleErrorCode?>(StringComparer.Ordinal);
         var sources = ParseSources(sourcesElement, diagnostics, sourceStatuses);
-        var layers = ParseLayers(layersElement, sourceStatuses, diagnostics);
+        var layers = ParseLayers(layersElement, sourceStatuses, diagnostics, out var backgrounds);
 
         return new CompiledStyle(
             ReadOnly(sources),
             ReadOnly(layers),
             ReadOnly(diagnostics),
             glyphs,
-            sprite);
+            sprite,
+            ReadOnly(backgrounds));
     }
 
     private static string? ParseRootDescriptor(
@@ -319,16 +320,29 @@ public static class StyleCompiler
     private static List<CompiledLayer> ParseLayers(
         JsonElement element,
         IReadOnlyDictionary<string, StyleErrorCode?> sourceStatuses,
-        List<StyleDiagnostic> diagnostics)
+        List<StyleDiagnostic> diagnostics,
+        out List<CompiledBackground> backgrounds)
     {
         RequireKind(element, JsonValueKind.Array, "layers");
         var layers = new List<CompiledLayer>();
         var ids = new HashSet<string>(StringComparer.Ordinal);
         var index = 0;
+        backgrounds = new List<CompiledBackground>();
+        var backgroundPrefix = true;
 
         foreach (var layerElement in element.EnumerateArray())
         {
             var path = $"layers[{index}]";
+            if (layerElement.ValueKind == JsonValueKind.Object
+                && layerElement.TryGetProperty("type", out var layerType)
+                && layerType.ValueKind == JsonValueKind.String && layerType.GetString() == "background")
+            {
+                var background = ParseBackground(layerElement, path, index, ids, backgroundPrefix, diagnostics);
+                if (background is not null) backgrounds.Add(background);
+                index++;
+                continue;
+            }
+            backgroundPrefix = false; // Original document order, including skipped layers.
             var layer = ParseLayer(layerElement, path, index, ids, sourceStatuses, diagnostics);
             if (layer is not null)
             {
@@ -339,6 +353,71 @@ public static class StyleCompiler
         }
 
         return layers;
+    }
+
+    private static CompiledBackground? ParseBackground(JsonElement element, string path, int index,
+        HashSet<string> ids, bool inPrefix, List<StyleDiagnostic> diagnostics)
+    {
+        var properties = ReadObject(element, path);
+        var id = RequiredNonBlankString(properties, "id", path);
+        if (!ids.Add(id)) throw Error(StyleErrorCode.DuplicateProperty, $"{path}.id", $"Duplicate layer id '{id}'.");
+        try
+        {
+            if (!inPrefix) throw Error(StyleErrorCode.Unsupported, $"{path}.type", "Only leading background layers are supported.");
+            var min = OptionalFiniteDouble(properties, "minzoom", path, 0);
+            var max = OptionalFiniteDouble(properties, "maxzoom", path, 24);
+            if (min < 0 || max > 24 || min > max)
+                throw Error(StyleErrorCode.InvalidValue, path, "Invalid background zoom range.");
+            var visible = true;
+            var color = StyleValue<StyleColor>.Constant(Black);
+            var opacity = StyleValue<double>.Constant(1);
+            foreach (var property in element.EnumerateObject())
+            {
+                var propertyPath = $"{path}.{property.Name}";
+                switch (property.Name)
+                {
+                    case "id": case "type": case "metadata": case "minzoom": case "maxzoom": break;
+                    case "layout":
+                        RequireKind(property.Value, JsonValueKind.Object, propertyPath);
+                        _ = ReadObject(property.Value, propertyPath);
+                        foreach (var layout in property.Value.EnumerateObject())
+                        {
+                            var layoutPath = $"{propertyPath}.{layout.Name}";
+                            if (layout.Name != "visibility") throw Error(StyleErrorCode.Unsupported, layoutPath, "Unsupported background layout.");
+                            var value = RequiredStringValue(layout.Value, layoutPath);
+                            if (value is not ("visible" or "none")) throw Error(StyleErrorCode.InvalidValue, layoutPath, "Invalid visibility.");
+                            visible = value == "visible";
+                        }
+                        break;
+                    case "paint":
+                        RequireKind(property.Value, JsonValueKind.Object, propertyPath);
+                        _ = ReadObject(property.Value, propertyPath);
+                        foreach (var paint in property.Value.EnumerateObject())
+                        {
+                            var paintPath = $"{propertyPath}.{paint.Name}";
+                            if (paint.Name == "background-color")
+                            {
+                                if (!TryParseColorValue(paint.Value, paintPath, out color, out var errorPath, out var code, out var message))
+                                    throw Error(code, errorPath, message);
+                            }
+                            else if (paint.Name == "background-opacity")
+                            {
+                                if (!TryParseNumericValue(paint.Value, paintPath, 0, 1, out opacity, out var errorPath, out var code, out var message))
+                                    throw Error(code, errorPath, message);
+                            }
+                            else throw Error(StyleErrorCode.Unsupported, paintPath, "Unsupported background paint.");
+                        }
+                        break;
+                    default: throw Error(StyleErrorCode.Unsupported, propertyPath, "Unsupported background property.");
+                }
+            }
+            return new CompiledBackground(id, index, min, max, visible, color, opacity);
+        }
+        catch (StyleCompileException error)
+        {
+            AddSkipLayerDiagnostic(diagnostics, error.Code, error.JsonPath, error.Message);
+            return null;
+        }
     }
 
     private static CompiledLayer? ParseLayer(
@@ -1541,6 +1620,11 @@ public static class StyleCompiler
                     }
                     break;
                 case "fill-translate-anchor":
+                    break;
+                case "line-gap-width" when property.Value.ValueKind == JsonValueKind.Number
+                    && property.Value.TryGetDouble(out var gap) && double.IsFinite(gap) && gap == 0:
+                    // The omitted property's default is zero: no inner gap.
+                    // Continue parsing so later paint validation is not bypassed.
                     break;
                 case "fill-pattern":
                 case "line-gap-width":

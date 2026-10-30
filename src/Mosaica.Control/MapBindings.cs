@@ -257,7 +257,8 @@ public sealed class MapContent
 
     private void Validate()
     {
-        if (Sources.Count == 0) throw new ArgumentException("At least one source binding is required.", nameof(Sources));
+        if (Sources.Count == 0 && (Style.Style.Layers.Count != 0 || Style.Style.Backgrounds.Count == 0))
+            throw new ArgumentException("At least one source binding is required unless the style contains only supported backgrounds.", nameof(Sources));
         if (!ReferenceEquals(Style.Style, RuntimeBinding.Context.Style)) throw new ArgumentException("Runtime binding style mismatch.", nameof(RuntimeBinding));
         if (Sources.Any(source => !ReferenceEquals(source.BoundStyle, Style.Style))) throw new ArgumentException("Source binding style mismatch.", nameof(Sources));
         if (Sources.Any(source => !string.Equals(source.Source.Descriptor.Id, source.StyleSourceId, StringComparison.Ordinal))) throw new ArgumentException("Source descriptor id mismatch.", nameof(Sources));

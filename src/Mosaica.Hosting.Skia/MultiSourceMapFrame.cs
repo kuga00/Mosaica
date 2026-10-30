@@ -3,6 +3,7 @@ using Mosaica.Core;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using SkiaSharp;
+using Mosaica.Style;
 
 namespace Mosaica.Hosting.Skia;
 
@@ -28,6 +29,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
     private readonly GeometryRasterCache _geometryRasterCache;
     private readonly GeometryRasterBuilder _geometryRasterBuilder;
     private readonly object _styleIdentity;
+    private readonly BackgroundPaint[] _backgrounds;
     private readonly GeometryRasterSourceBindingIdentity _sourceBindingIdentity;
     private readonly SourceLayerFrameItem<SkiaPreparedTile>[] _items;
     private SkiaTileGroupLeaseItem[]? _geometryGroups;
@@ -92,6 +94,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
         _geometryRasterCache = geometryRasterCache ?? throw new ArgumentNullException(nameof(geometryRasterCache));
         _geometryRasterBuilder = geometryRasterBuilder ?? throw new ArgumentNullException(nameof(geometryRasterBuilder));
         _styleIdentity = styleIdentity ?? throw new ArgumentNullException(nameof(styleIdentity));
+        _backgrounds = styleIdentity is CompiledStyle style ? style.EvaluateBackgrounds(viewport.Camera.Zoom) : [];
         _sourceBindingIdentity = sourceBindingIdentity ?? throw new ArgumentNullException(nameof(sourceBindingIdentity));
         _items = items?.ToArray() ?? throw new ArgumentNullException(nameof(items));
         _leases = leases?.ToArray() ?? throw new ArgumentNullException(nameof(leases));
@@ -288,6 +291,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
             noOp = frame.IsNoOp;
             if (!frame.IsNoOp)
             {
+                SkiaBackgroundRenderer.Draw(frame, _backgrounds);
                 geometryStart = clock.Read();
                 if (retainedTiles is not null || drawGeometry is not null)
                 {

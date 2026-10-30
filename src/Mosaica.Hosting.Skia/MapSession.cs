@@ -633,8 +633,9 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 throw new ObjectDisposedException(nameof(MapSession));
             }
 
-            if (!_running || _source is null || _style is null
-                || _coordinator is null || _currentHandle is null || _drawablePlacements.Count == 0)
+            var backgrounds = _style?.EvaluateBackgrounds(_viewport.Camera.Zoom) ?? [];
+            if (!_running || _style is null || backgrounds.Length == 0
+                && (_source is null || _coordinator is null || _currentHandle is null || _drawablePlacements.Count == 0))
             {
                 return null;
             }
@@ -703,7 +704,9 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 _runtimeOwner,
                 permit,
                 _currentLinePhaseToken,
-                requestCorrelation);
+                requestCorrelation,
+                _style,
+                backgrounds);
         }
 
         if (mismatchedCorrelation is { } mismatch)
@@ -741,7 +744,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             foreach (var group in capture.DrawablePlacements.GroupBy(static placement => placement.Placement.Tile))
             {
                 Interlocked.Increment(ref _preparedAcquireCountForTesting);
-                var acquired = capture.Handle.TryAcquire(group.Key);
+                var acquired = capture.Handle!.TryAcquire(group.Key);
                 foreach (var placement in group)
                 {
                     if (placement.Origin == MapPresentationOrigin.Target)
@@ -763,7 +766,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 }
             }
 
-            if (items.Count == 0)
+            if (items.Count == 0 && capture.Backgrounds.Length == 0)
             {
                 foreach (var lease in leases.Values.Reverse()) lease.Dispose();
                 leases.Clear();
@@ -832,7 +835,8 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                     capture.RuntimeOwner?.Runtime.LabelPathCollector,
                     capture.PresentationLease,
                     presentationScope: null,
-                    requestCorrelation: capture.RequestCorrelation);
+                    requestCorrelation: capture.RequestCorrelation,
+                    backgrounds: capture.Backgrounds);
             }
             catch
             {
@@ -840,10 +844,21 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                     LabelPresentationTerminalReason.ConstructorFailure);
                 throw;
             }
-            if (capture.PresentationCapability is not null)
+            // Ownership has moved to the frame. All later failure paths must
+            // dispose that frame, never the same plan/leases a second time.
+            leases.Clear();
+            labelPlan = null;
+            try
             {
-                frame.AdoptPresentationLifetime(capture.PresentationCapability);
+                if (capture.PresentationCapability is not null)
+                    frame.AdoptPresentationLifetime(capture.PresentationCapability);
+                bool current;
+                lock (_gate) current = !_disposed && _running && _generation == capture.Generation
+                    && _submissionRevision == capture.SubmissionRevision && ReferenceEquals(_style, capture.Style)
+                    && Equals(_viewport, capture.Viewport);
+                if (!current) { frame.Dispose(); return null; }
             }
+            catch { frame.Dispose(); throw; }
             NotifyFrameObserver(observations);
             if (capture.RequestCorrelation is { } requestCorrelation
                 && capture.HostingFrame is { } acquiredHostingFrame)
@@ -1009,6 +1024,20 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         long? reservedRevision = null,
         R0SubmissionCorrelation correlation = default)
     {
+        if (_running && _source is null && _style is not null
+            && _style.EvaluateBackgrounds(_viewport.Camera.Zoom).Length != 0)
+        {
+            _submissionRevision = reservedRevision ?? CheckedNext(_submissionRevision);
+            _currentHandle = null;
+            _successfulSubmissionCorrelation = null;
+            ClearPresentationLocked();
+            CancelMonitorCaptureLocked();
+            EnsureRuntimeOwnerLocked();
+            var backgroundRevision = _submissionRevision;
+            var backgroundGeneration = _generation;
+            ThreadPool.QueueUserWorkItem(_ => RaiseInvalidated(backgroundRevision, backgroundGeneration));
+            return null;
+        }
         if (!_running || _source is null || _style is null)
         {
             _currentHandle = null;
@@ -1697,13 +1726,14 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         });
     }
 
-    private void RaiseInvalidated(long revision)
+    private void RaiseInvalidated(long revision, long? expectedGeneration = null)
     {
         EventHandler<MapFrameInvalidatedEventArgs>? handlers;
         long generation;
         lock (_gate)
         {
-            if (_disposed || !_running) return;
+            if (_disposed || !_running || expectedGeneration is { } expected
+                && (expected != _generation || revision != _submissionRevision)) return;
             generation = _generation;
             handlers = FrameInvalidated;
         }
@@ -1769,12 +1799,14 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         ViewportSnapshot Viewport,
         IReadOnlyList<TilePlacement> TargetPlacements,
         IReadOnlyList<MapPresentationPlacement> DrawablePlacements,
-        TileSnapshotHandle<SkiaPreparedTile> Handle,
-        TileLoadCoordinator<SkiaPreparedTile> Coordinator,
+        TileSnapshotHandle<SkiaPreparedTile>? Handle,
+        TileLoadCoordinator<SkiaPreparedTile>? Coordinator,
         RuntimeOwner? RuntimeOwner,
         FrameBuildPermit? Permit,
         LinePhasePresentationToken? LinePhaseToken,
-        R0SubmissionCapture? RequestCorrelation);
+        R0SubmissionCapture? RequestCorrelation,
+        CompiledStyle Style,
+        BackgroundPaint[] Backgrounds);
 
     private sealed record SuccessfulSubmissionCorrelation(
         TileSnapshotHandle<SkiaPreparedTile> Handle,

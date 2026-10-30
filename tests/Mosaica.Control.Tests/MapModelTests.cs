@@ -9,6 +9,55 @@ namespace Mosaica.Control.Tests;
 
 public sealed class MapModelTests
 {
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"layout\":{\"visibility\":\"none\"}")]
+    [InlineData(",\"minzoom\":10,\"maxzoom\":15")]
+    public void BackgroundOnlyContentAllowsEmptySourcesRegardlessOfCurrentVisibility(string fields)
+    {
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(
+            "{\"version\":8,\"sources\":{},\"layers\":[{\"id\":\"bg\",\"type\":\"background\"" + fields + "}]}"), new StyleBaseLocation("base"));
+        var content = new MapContent([], MapStyleBinding.Create(context.Style, Inputs()),
+            new StyleRuntimeBinding(context, new Resolver()), [], AttributionPolicy.RequireResolved);
+        Assert.Empty(content.Sources);
+        Assert.Equal([AttributionResourceKind.Style], content.Resolve(0).Resolution.CoveredResources.Select(key => key.Kind));
+        var missingAttribution = new MapContent([], MapStyleBinding.Create(context.Style, []),
+            new StyleRuntimeBinding(context, new Resolver()), [], AttributionPolicy.RequireResolved);
+        Assert.NotEqual(AttributionComplianceState.Resolved, missingAttribution.Resolve(0).Resolution.ComplianceState);
+        Assert.Throws<ArgumentException>(() => new MapContent([], content.Style,
+            new StyleRuntimeBinding(Context(), new Resolver()), [], AttributionPolicy.RequireResolved));
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("[{\"id\":\"bad\",\"type\":\"background\",\"paint\":{\"background-pattern\":\"unsupported\"}}]")]
+    [InlineData("[{\"id\":\"line\",\"type\":\"line\",\"source\":\"s\",\"source-layer\":\"r\"}]")]
+    public void EmptyBindingsStillRejectMissingBackgroundOrSourceBackedLayers(string layers)
+    {
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(
+            "{\"version\":8,\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":" + layers + "}"), new StyleBaseLocation("base"));
+        Assert.Throws<ArgumentException>(() => new MapContent([], MapStyleBinding.Create(context.Style, Inputs()),
+            new StyleRuntimeBinding(context, new Resolver()), [], AttributionPolicy.RequireResolved));
+    }
+
+    [Fact]
+    public void BackgroundOnlyContentStillValidatesUnusedAssetBindings()
+    {
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes("""
+            {"version":8,"sources":{},"glyphs":"glyphs","sprite":"sprite",
+            "layers":[{"id":"bg","type":"background"}]}
+            """), new StyleBaseLocation("base"));
+        var style = MapStyleBinding.Create(context.Style, Inputs());
+        var runtime = new StyleRuntimeBinding(context, new Resolver());
+        var glyph = MapAssetBinding.CreateCaller(AttributionResourceKind.Glyphs, "glyphs", "glyphs", AttributionResourceOriginKind.Caller, Inputs());
+        var sprite = MapAssetBinding.CreateCaller(AttributionResourceKind.Sprite, "sprite", "sprite", AttributionResourceOriginKind.Caller, Inputs());
+        Assert.Throws<ArgumentException>(() => new MapContent([], style, runtime, [], AttributionPolicy.RequireResolved));
+        var wrong = MapAssetBinding.CreateCaller(AttributionResourceKind.Glyphs, "wrong", "wrong", AttributionResourceOriginKind.Caller, Inputs());
+        Assert.Throws<ArgumentException>(() => new MapContent([], style, runtime, [wrong, sprite], AttributionPolicy.RequireResolved));
+        var content = new MapContent([], style, runtime, [glyph, sprite], AttributionPolicy.RequireResolved);
+        Assert.Equal([AttributionResourceKind.Style], content.Resolve(0).Resolution.CoveredResources.Select(key => key.Kind));
+    }
+
     [Fact]
     public void A4_CameraViewportValidateEveryBoundaryWithoutClamping()
     {

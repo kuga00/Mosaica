@@ -867,7 +867,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         readiness =>
                         {
                             complete = captures.All(static item => item.Capture.IsComplete) && readiness.IsResolved;
-                            if (!complete && captures.All(static item => !item.Capture.HasDrawable))
+                            if (!complete && captures.All(static item => !item.Capture.HasDrawable)
+                                && style.EvaluateBackgrounds(viewport.Camera.Zoom).Length == 0)
                                 throw new FrameAssetsUnavailableException();
                             linePromotionDigest = ComputeLinePhasePromotionInputDigest(captures, runtime);
                             lock (_gate)

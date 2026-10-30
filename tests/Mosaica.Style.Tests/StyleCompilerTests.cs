@@ -9,6 +9,74 @@ namespace Mosaica.Style.Tests;
 /// <summary>Compilation, validation, immutable-IR, and dependency tests.</summary>
 public class StyleCompilerTests
 {
+    [B1OptInFact]
+    public void FixtureZeroGapRoadIsNotSkipped()
+    {
+        var json = File.ReadAllText(Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE")!);
+        using var document = System.Text.Json.JsonDocument.Parse(json);
+        var layers = document.RootElement.GetProperty("layers").EnumerateArray().ToArray();
+        var index = Array.FindIndex(layers, layer => layer.GetProperty("id").GetString() == "road_minor");
+        Assert.True(index >= 0);
+        Assert.Equal(0, layers[index].GetProperty("paint").GetProperty("line-gap-width").GetDouble());
+        var style = StyleCompiler.Compile(json);
+        var road = Assert.Single(style.Layers, layer => layer.Id == "road_minor");
+        Assert.Equal(StyleLayerType.Line, road.Type);
+        var paint = road.EvaluateLine(new StyleEvaluationContext(14, null));
+        Assert.True(paint.IsSuccess);
+        Assert.Equal((byte)255, paint.Value.Color.R);
+        Assert.Equal((byte)255, paint.Value.Color.G);
+        Assert.Equal((byte)255, paint.Value.Color.B);
+        Assert.DoesNotContain(style.Diagnostics, diagnostic => diagnostic.Disposition == DiagnosticDisposition.SkipLayer
+            && diagnostic.JsonPath.StartsWith($"layers[{index}].", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-0")]
+    [InlineData("0.0")]
+    public void ZeroLineGapIsEquivalentToOmission(string gap)
+    {
+        const string paint = "\"line-color\":\"#ffffff\",\"line-opacity\":0.7,\"line-width\":3";
+        var omitted = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(",\"paint\":{" + paint + "}", "line"));
+        var explicitZero = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(
+            ",\"paint\":{\"line-gap-width\":" + gap + "," + paint + "}", "line"));
+        var expected = Assert.Single(omitted.Layers).Line!;
+        var actual = Assert.Single(explicitZero.Layers).Line!;
+        Assert.Empty(explicitZero.Diagnostics);
+        Assert.Equal(expected.Color, actual.Color);
+        Assert.Equal(expected.Opacity, actual.Opacity);
+        Assert.Equal(expected.Width, actual.Width);
+    }
+
+    [Theory]
+    [InlineData("2")]
+    [InlineData("-1")]
+    [InlineData("\"0\"")]
+    [InlineData("null")]
+    [InlineData("false")]
+    [InlineData("{\"stops\":[[0,0],[20,0]]}")]
+    [InlineData("[\"literal\",0]")]
+    public void UnsupportedLineGapStillSkipsLayer(string gap)
+    {
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(
+            ",\"paint\":{\"line-gap-width\":" + gap + "}", "line"));
+        Assert.Empty(style.Layers);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Equal("layers[0].paint.line-gap-width", diagnostic.JsonPath);
+        Assert.Equal(StyleErrorCode.Unsupported, diagnostic.Code);
+        Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
+    }
+
+    [Fact]
+    public void ZeroLineGapDoesNotBypassFollowingPaintValidation()
+    {
+        var error = Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(
+            StyleTestData.StyleWithLayerFields(
+                ",\"paint\":{\"line-gap-width\":0,\"line-width\":-1}", "line")));
+        Assert.Equal("layers[0].paint.line-width", error.JsonPath);
+    }
+
     [Fact]
     public void MinimalStyle_Compiles()
     {

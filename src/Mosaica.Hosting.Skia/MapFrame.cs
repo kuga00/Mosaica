@@ -2,6 +2,7 @@ using System.Runtime.ExceptionServices;
 using Mosaica.Core;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
+using Mosaica.Style;
 
 namespace Mosaica.Hosting.Skia;
 
@@ -16,6 +17,7 @@ public sealed class MapFrame : IDisposable
     internal static Action? ConstructorObserverForTesting { get; set; }
     private readonly object _gate = new();
     private readonly SkiaTileRenderer _renderer;
+    private readonly BackgroundPaint[] _backgrounds;
     private readonly FrameItem[] _items;
     private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
     private readonly ResolvedLabelFramePlan<SkiaPreparedTile>? _labelPlan;
@@ -38,13 +40,15 @@ public sealed class MapFrame : IDisposable
         LabelPathDiagnosticCollector? diagnostics = null,
         LabelPathPresentationLease? presentationLease = null,
         LabelPathPresentationScope? presentationScope = null,
-        R0SubmissionCapture? requestCorrelation = null)
+        R0SubmissionCapture? requestCorrelation = null,
+        IReadOnlyList<BackgroundPaint>? backgrounds = null)
     {
         ConstructorObserverForTesting?.Invoke();
         Generation = generation;
         SubmissionRevision = submissionRevision;
         Viewport = viewport ?? throw new ArgumentNullException(nameof(viewport));
         _renderer = renderer ?? throw new ArgumentNullException(nameof(renderer));
+        _backgrounds = backgrounds?.ToArray() ?? [];
         _items = items?.ToArray() ?? throw new ArgumentNullException(nameof(items));
         _leases = leases?.ToArray() ?? throw new ArgumentNullException(nameof(leases));
         _labelPlan = labelPlan;
@@ -122,6 +126,7 @@ public sealed class MapFrame : IDisposable
                 renderFrame = _renderer.BeginFrame(surface, Viewport);
                 if (!renderFrame.IsNoOp)
                 {
+                    SkiaBackgroundRenderer.Draw(renderFrame, _backgrounds);
                     foreach (var item in _items)
                     {
                         RenderStageObserverForTesting?.Invoke("DrawTile");

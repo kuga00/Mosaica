@@ -11505,7 +11505,7 @@ public sealed class D1PresentationAdapterTests
         var fractional = PanBufferViewport.Create(new MapCamera(camera.Center, 3.25), input, setup.Content, true);
         var ordinaryFractional=PanBufferViewport.Create(new MapCamera(camera.Center,3.25),input,setup.Content);
         Assert.Equal(ordinaryFractional,fractional);
-        Assert.Equal(new SizeD(1516,1216),fractional.Metrics.LogicalSize); // tile-count, not zoom-sized margin.
+        Assert.Equal(new SizeD(2200,1900),fractional.Metrics.LogicalSize);
         var overzoom = new MapCamera(camera.Center, 12);
         Assert.Equal(PanBufferViewport.Create(overzoom, input, setup.Content).Metrics,
             PanBufferViewport.Create(overzoom, input, setup.Content, true).Metrics);
@@ -11519,13 +11519,15 @@ public sealed class D1PresentationAdapterTests
             Assert.Equal(new SizeD(2200,1900),ordinary.Metrics.LogicalSize);Assert.Equal(ordinary,outer);
         }
         Assert.Equal(new SizeD(1100,1100),PanBufferViewport.Create(new MapCamera(camera.Center,12),new MapViewport(100,100,1),setup.Content).Metrics.LogicalSize);
-        // Data-tile budget can be tighter than image pixels. 352 fits; 353 adds another tile row/column.
+        // Crossing tile boundaries must not shrink a fixed margin through a relative tile budget.
         var reduced=PanBufferViewport.Create(camera,new MapViewport(320,320,1),setup.Content);
-        Assert.Equal(new SizeD(1024,1024),reduced.Metrics.LogicalSize);
+        Assert.Equal(new SizeD(1320,1320),reduced.Metrics.LogicalSize);
         var spec=setup.Content.Sources[0].Source.Descriptor.Pyramid;
         var baseline=TileCoverage.ComputeNorthUp(reduced.Camera.CenterWorld,3,new ViewportMetrics(new SizeD(320,320),1),spec).Count;
-        Assert.True(TileCoverage.ComputeNorthUp(reduced.Camera.CenterWorld,3,reduced.Metrics,spec).Count<=baseline*3);
-        Assert.True(TileCoverage.ComputeNorthUp(reduced.Camera.CenterWorld,3,new ViewportMetrics(new SizeD(1026,1026),1),spec).Count>baseline*3);
+        Assert.True(TileCoverage.ComputeNorthUp(reduced.Camera.CenterWorld,3,reduced.Metrics,spec).Count>baseline*3);
+        foreach (var longitude in new[] {139.75, 139.62008550713435})
+            Assert.Equal(new SizeD(2200,1900), PanBufferViewport.Create(
+                new MapCamera(new LngLat(longitude,35.68),12.25),input,setup.Content).Metrics.LogicalSize);
     }
 
     [Theory]

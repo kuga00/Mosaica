@@ -3,11 +3,10 @@ using Mosaica.Core;
 
 namespace Mosaica.UI.Avalonia;
 
-/// <summary>Fixed logical-pixel margins, reduced only to fit image and source coverage budgets.</summary>
+/// <summary>Fixed logical-pixel margins, reduced only to fit image and absolute source coverage limits.</summary>
 internal static class PanBufferViewport
 {
     internal const int MarginLogicalPixels = 500;
-    private const int TileMultiplier = 3;
 
     internal static ViewportSnapshot Create(MapSnapshot snapshot, bool outerTileRing = false)
     {
@@ -25,13 +24,12 @@ internal static class PanBufferViewport
         if (content is null || content.Sources.Count == 0 || visible.Metrics.LogicalSize.IsEmpty)
             return visible;
         if (!FitsImageBudget(viewport.Width, viewport.Height, viewport.DeviceScale)) return visible;
-        var baseline = new int[content.Sources.Count];
-        for (var i = 0; i < baseline.Length; i++)
+        for (var i = 0; i < content.Sources.Count; i++)
         {
             try
             {
-                baseline[i] = TileCoverage.ComputeNorthUp(visible.Camera.CenterWorld, camera.Zoom,
-                    visible.Metrics, content.Sources[i].Source.Descriptor.Pyramid).Count;
+                _ = TileCoverage.ComputeNorthUp(visible.Camera.CenterWorld, camera.Zoom,
+                    visible.Metrics, content.Sources[i].Source.Descriptor.Pyramid);
             }
             catch (ArgumentException error) when (IsCoverageLimit(error)) { return visible; }
         }
@@ -43,13 +41,12 @@ internal static class PanBufferViewport
             var height = viewport.Height + 2 * margin;
             if (!FitsImageBudget(width, height, viewport.DeviceScale)) return false;
             var candidate = At(margin);
-            for (var i = 0; i < baseline.Length; i++)
+            for (var i = 0; i < content.Sources.Count; i++)
             {
                 try
                 {
-                    var count = TileCoverage.ComputeNorthUp(visible.Camera.CenterWorld, camera.Zoom,
-                        candidate.Metrics, content.Sources[i].Source.Descriptor.Pyramid).Count;
-                    if (count > Math.Max(1, baseline[i]) * (long)TileMultiplier) return false;
+                    _ = TileCoverage.ComputeNorthUp(visible.Camera.CenterWorld, camera.Zoom,
+                        candidate.Metrics, content.Sources[i].Source.Descriptor.Pyramid);
                 }
                 catch (ArgumentException error) when (IsCoverageLimit(error)) { return false; }
             }

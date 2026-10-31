@@ -16,6 +16,185 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class MultiSourceMapSessionTests
 {
     [Fact]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OldOnlyNotFoundRetainsRuntimeWithOverlappingReadyNewCoverage(bool oldOnlyNotFound)
+    {
+        var start = new ViewportSnapshot(new CameraState(new WorldXY(0, WebMercator.WorldExtentMeters / 8),
+            3, 0, Insets.Zero), new ViewportMetrics(new SizeD(512, 128), 1));
+        var moved = new ViewportSnapshot(new CameraState(
+            new WorldXY(2 * WebMercator.WorldExtentMeters / 8, start.Camera.CenterWorld.Y),
+            3, 0, Insets.Zero), start.Metrics);
+        var source = new OneOldTileNotFoundSource();
+        TileId[] Coverage(ViewportSnapshot v) => TileCoverage.ComputeNorthUp(v.Camera.CenterWorld,
+            v.Camera.Zoom, v.Metrics, source.Descriptor.Pyramid).Select(p => p.Tile).Distinct().ToArray();
+        var oldTargets = Coverage(start); var newTargets = Coverage(moved);
+        var oldOnly = Assert.Single(oldTargets.Except(newTargets));
+        Assert.NotEmpty(oldTargets.Intersect(newTargets));
+        Assert.DoesNotContain(oldOnly, newTargets);
+        source.Missing = oldOnlyNotFound ? oldOnly : null;
+        var context = StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes("""
+            {"version":8,"sources":{"a":{"type":"vector","tiles":["x"]}},
+            "layers":[{"id":"land","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#ff0000"}}]}
+            """), new StyleBaseLocation("base"));
+        await using var session = new MultiSourceMapSession(start, enableRetainedTilePresentation: true);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new NoopResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), source)]);
+        session.Start();
+        var oldBranch = Assert.Single(session.BranchesForTesting);
+        async Task AssertTargets(SourceTileBranch branch, TileId[] targets, TileId? missing)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (true)
+            {
+                var outcomes = new List<(TileId Tile, TileLoadOutcome Outcome)>();
+                foreach (var tile in targets)
+                {
+                    var acquired = branch.CurrentSubmission.Handle!.TryAcquire(tile);
+                    try { outcomes.Add((tile, acquired.Outcome)); }
+                    finally { acquired.Lease?.Dispose(); }
+                }
+                if (outcomes.All(x => x.Outcome.IsTerminal))
+                {
+                    Assert.All(outcomes, x =>
+                    {
+                        Assert.Equal(missing == x.Tile ? TileLoadOutcomeKind.NoData : TileLoadOutcomeKind.Ready, x.Outcome.Kind);
+                        if (missing == x.Tile) Assert.Equal(NoDataReason.NotFound, x.Outcome.NoDataReason);
+                    });
+                    return;
+                }
+                if (DateTime.UtcNow > deadline) throw new TimeoutException("terminal target fixture");
+                await Task.Delay(10);
+            }
+        }
+        await AssertTargets(oldBranch, oldTargets, source.Missing);
+        using var oldFrame = await AcquireAsync(session, f => f.IsComplete && f.Viewport == start);
+        var originalPixels = RenderBufferedFrame(oldFrame, explicitSrgb: false);
+        var oldRuntime = session.RuntimeForTesting;
+        var oldCoordinator = oldBranch.Coordinator;
+        var beforeWork = oldCoordinator.CaptureWorkDiagnostics(oldBranch.CurrentSubmission.Handle!)!;
+        var beforeFetches = source.Fetches.ToArray();
+        Assert.Equal(oldTargets.OrderBy(t => t.X).ThenBy(t => t.Y), beforeFetches.Distinct().OrderBy(t => t.X).ThenBy(t => t.Y));
+        source.Blocked = Assert.Single(newTargets.Except(oldTargets));
+        session.SetViewport(moved);
+        var newBranch = Assert.Single(session.BranchesForTesting);
+        Assert.Same(oldRuntime, session.RuntimeForTesting);
+        Assert.Same(oldBranch, newBranch);
+        Assert.Same(oldCoordinator, newBranch.Coordinator);
+        Assert.Equal(newTargets.OrderBy(t => t.X).ThenBy(t => t.Y),
+            newBranch.CurrentSubmission.Targets.Select(p => p.Tile).Distinct().OrderBy(t => t.X).ThenBy(t => t.Y));
+        await source.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using (var pending = await AcquireAsync(session, f => f.Viewport == moved))
+            Assert.False(pending.IsComplete);
+        var notified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expectedGeneration = session.Generation;
+        var expectedRevision = session.SubmissionRevision;
+        bool IsCurrentNotification(MultiSourceFrameInvalidatedEventArgs args) =>
+            args.Generation == expectedGeneration && args.SubmissionRevision == expectedRevision;
+        Assert.False(IsCurrentNotification(new(expectedGeneration - 1, expectedRevision, 0)));
+        Assert.False(IsCurrentNotification(new(expectedGeneration, expectedRevision - 1, 0)));
+        Assert.True(IsCurrentNotification(new(expectedGeneration, expectedRevision, 0)));
+        session.FrameInvalidated += (_, args) =>
+        {
+            if (!IsCurrentNotification(args)) return;
+            var outcome = newBranch.CurrentSubmission.Handle!.TryAcquire(source.Blocked.Value);
+            try { if (outcome.IsReady) notified.TrySetResult(); }
+            finally { outcome.Lease?.Dispose(); }
+        };
+        source.Release.TrySetResult(true);
+        await notified.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await AssertTargets(newBranch, newTargets, null);
+        using var newFrame = await AcquireAsync(session, f => f.IsComplete && f.Viewport == moved);
+        Assert.True(newFrame.IsComplete);
+        var afterWork = newBranch.Coordinator.CaptureWorkDiagnostics(newBranch.CurrentSubmission.Handle!)!;
+        var sameCoordinator = ReferenceEquals(oldCoordinator, newBranch.Coordinator);
+        Assert.Equal(1, afterWork.FetchStartCount - beforeWork.FetchStartCount);
+        Assert.Equal(1, afterWork.DecodeStartCount - beforeWork.DecodeStartCount);
+        Assert.Equal(1, afterWork.PrepareStartCount - beforeWork.PrepareStartCount);
+        Console.WriteLine($"NotFound={oldOnlyNotFound}; retained={sameCoordinator}; "
+            + $"pan fetch/decode/prepare starts={afterWork.FetchStartCount - (sameCoordinator ? beforeWork.FetchStartCount : 0)}/"
+            + $"{afterWork.DecodeStartCount - (sameCoordinator ? beforeWork.DecodeStartCount : 0)}/"
+            + $"{afterWork.PrepareStartCount - (sameCoordinator ? beforeWork.PrepareStartCount : 0)}; "
+            + $"fake fetch calls={source.Fetches.Count - beforeFetches.Length}");
+        Assert.Equal(start, oldFrame.Viewport);
+        var oldPixels = RenderBufferedFrame(oldFrame, explicitSrgb: false);
+        Assert.Equal(originalPixels, oldPixels);
+        var newPixels = RenderBufferedFrame(newFrame, explicitSrgb: false);
+        Assert.Contains(oldPixels, pixel => pixel == 0xffff0000);
+        Assert.Contains(newPixels, pixel => pixel == 0xffff0000);
+        Assert.Equal(oldPixels, RenderBufferedFrame(oldFrame, explicitSrgb: false));
+        Assert.All(source.Fetches, tile => Assert.Contains(tile, oldTargets.Union(newTargets)));
+        // Fetch calls belong to this fake source, not an HTTP or timing measurement.
+        Assert.True(source.Fetches.Count >= beforeFetches.Length);
+    }
+
+    private sealed class OneOldTileNotFoundSource : IMvtTileSource
+    {
+        private readonly RenamedSource inner = new("a");
+        internal TileId? Missing;
+        internal NoDataReason MissingReason = NoDataReason.NotFound;
+        internal TileId? Blocked;
+        internal TaskCompletionSource<bool> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<bool> Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal ConcurrentQueue<TileId> Fetches { get; } = new();
+        public MvtTileSourceDescriptor Descriptor => inner.Descriptor;
+        public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken token)
+        {
+            Fetches.Enqueue(tile);
+            if (Blocked == tile)
+            {
+                Started.TrySetResult(true);
+                await Release.Task.WaitAsync(token);
+            }
+            return Missing == tile
+                ? MvtFetchResult.FromNoData(tile, MissingReason)
+                : await inner.FetchAsync(tile, token);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task RetentionStillRejectsRequiredMissingOrOldEmpty(bool differentWrap, bool oldEmpty)
+    {
+        var start = new ViewportSnapshot(new CameraState(new WorldXY(0, WebMercator.WorldExtentMeters / 8),
+            3, 0, Insets.Zero), new ViewportMetrics(new SizeD(512, 128), 1));
+        var moved = new ViewportSnapshot(new CameraState(new WorldXY(
+            differentWrap ? 2 * WebMercator.WorldExtentMeters : 2 * WebMercator.WorldExtentMeters / 8,
+            start.Camera.CenterWorld.Y), 3, 0, Insets.Zero), start.Metrics);
+        var source = new OneOldTileNotFoundSource();
+        var oldCoverage = TileCoverage.ComputeNorthUp(start.Camera.CenterWorld, 3, start.Metrics, source.Descriptor.Pyramid).ToArray();
+        var newCoverage = TileCoverage.ComputeNorthUp(moved.Camera.CenterWorld, 3, moved.Metrics, source.Descriptor.Pyramid).ToArray();
+        source.Missing = oldEmpty
+            ? Assert.Single(oldCoverage.Select(p => p.Tile).Except(newCoverage.Select(p => p.Tile)))
+            : oldCoverage.Select(p => p.Tile).Intersect(newCoverage.Select(p => p.Tile)).First();
+        source.MissingReason = oldEmpty ? NoDataReason.Empty : NoDataReason.NotFound;
+        if (differentWrap)
+        {
+            var oldPlacement = oldCoverage.First(p => p.Tile == source.Missing);
+            Assert.Contains(newCoverage, p => p.Tile == source.Missing && p.Wrap != oldPlacement.Wrap);
+        }
+        var (style, binding) = SingleStyle();
+        await using var session = new MultiSourceMapSession(start, enableRetainedTilePresentation: true);
+        session.SetContent(style, binding, [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), source)]);
+        session.Start();
+        using var before = await AcquireAsync(session, f => f.IsComplete);
+        var oldBranch = Assert.Single(session.BranchesForTesting);
+        var acquired = oldBranch.CurrentSubmission.Handle!.TryAcquire(source.Missing.Value);
+        try
+        {
+            Assert.Equal(TileLoadOutcomeKind.NoData, acquired.Outcome.Kind);
+            Assert.Equal(source.MissingReason, acquired.Outcome.NoDataReason);
+        }
+        finally { acquired.Lease?.Dispose(); }
+        var runtime = session.RuntimeForTesting;
+        session.SetViewport(moved);
+        Assert.NotSame(runtime, session.RuntimeForTesting);
+        Assert.NotSame(oldBranch, Assert.Single(session.BranchesForTesting));
+        using var after = await AcquireAsync(session, f => f.IsComplete && f.Viewport == moved);
+    }
+
     public async Task BackgroundWhileBranchPendingRemainsIncompleteThenCompletes()
     {
         var context = StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes("""

@@ -612,6 +612,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 {
                     if (!acquired.IsReady || acquired.Lease is null)
                     {
+                        // A missing old tile must not retire reusable work when no world
+                        // copy of that data tile is needed by the new submission.
+                        if (acquired.Outcome.Kind == TileLoadOutcomeKind.NoData
+                            && acquired.Outcome.NoDataReason == NoDataReason.NotFound
+                            && !coverage.Any(item => item.Tile == placement.Tile))
+                            continue;
                         if (acquired.Outcome.IsTerminal || _bindings.Length != 1 || _branches.Length != 1
                             || coverage.Length == 0) return false;
                         // Same snapshot, but completion must invalidate the new session generation.

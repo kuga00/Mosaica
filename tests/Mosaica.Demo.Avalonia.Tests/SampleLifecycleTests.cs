@@ -18,6 +18,44 @@ namespace Mosaica.Demo.Avalonia.Tests;
 
 public sealed class SampleLifecycleTests
 {
+    [Fact]
+    public Task InitialWindowDefaultsFitMapAndKeepNormalStatusAndResizeLayout() => RunOnUiThread(async () =>
+    {
+        var window = new MainWindow(null, null);
+        var status = window.FindControl<TextBlock>("Status")!;
+        var grid = Assert.IsType<Grid>(window.Content);
+        status.Text = "Loading…";
+        void Pump()
+        {
+            window.UpdateLayout();
+            global::Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick(1);
+        }
+        try
+        {
+            window.Show(); Pump(); Pump();
+            Assert.Equal(32, grid.RowDefinitions[1].ActualHeight);
+            Assert.Equal(new Size(1200, 900), window.MapForTesting.Bounds.Size);
+            Assert.Equal(SizeToContent.Manual, window.SizeToContent);
+            Assert.True(double.IsNaN(window.MapForTesting.Height));
+            var initialClient = window.ClientSize;
+            var initialStatusHeight = grid.RowDefinitions[1].ActualHeight;
+            status.Text = string.Join("\n", Enumerable.Repeat("additional status", 8));
+            Pump();
+            Assert.Equal(initialClient, window.ClientSize);
+            Assert.True(grid.RowDefinitions[1].ActualHeight > initialStatusHeight);
+            Assert.True(window.MapForTesting.Bounds.Height < 900);
+            var beforeResize = window.MapForTesting.Bounds.Size;
+            window.Width = 600;
+            window.Height = initialClient.Height - 200;
+            Pump();
+            Assert.True(window.MapForTesting.Bounds.Width < beforeResize.Width);
+            Assert.True(window.MapForTesting.Bounds.Height < beforeResize.Height);
+            Assert.Equal(global::Avalonia.Media.TextWrapping.Wrap, status.TextWrapping);
+        }
+        finally { window.Close(); await window.MapForTesting.DisposeAsync(); }
+    });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

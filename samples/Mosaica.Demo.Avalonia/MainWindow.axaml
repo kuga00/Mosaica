@@ -2,8 +2,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ui="using:Mosaica.UI.Avalonia"
         x:Class="Mosaica.Demo.Avalonia.MainWindow"
-        Width="1024"
-        Height="720"
+        Width="1200"
+        Height="932"
         MinWidth="360"
         MinHeight="240"
         Title="Mosaica Demo">

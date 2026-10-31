@@ -35,7 +35,7 @@ public sealed class SampleLifecycleTests
         {
             window.Show(); Pump(); Pump();
             Assert.Equal(32, grid.RowDefinitions[1].ActualHeight);
-            Assert.Equal(new Size(1200, 900), window.MapForTesting.Bounds.Size);
+            Assert.Equal(new Size(1280, 800), window.MapForTesting.Bounds.Size);
             Assert.Equal(SizeToContent.Manual, window.SizeToContent);
             Assert.True(double.IsNaN(window.MapForTesting.Height));
             var initialClient = window.ClientSize;
@@ -44,7 +44,7 @@ public sealed class SampleLifecycleTests
             Pump();
             Assert.Equal(initialClient, window.ClientSize);
             Assert.True(grid.RowDefinitions[1].ActualHeight > initialStatusHeight);
-            Assert.True(window.MapForTesting.Bounds.Height < 900);
+            Assert.True(window.MapForTesting.Bounds.Height < 800);
             var beforeResize = window.MapForTesting.Bounds.Size;
             window.Width = 600;
             window.Height = initialClient.Height - 200;

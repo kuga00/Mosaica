@@ -26,6 +26,709 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class D1PresentationAdapterTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReleasedProgress_ZoomCancellationNotifiesAfterCleanupBeforeForcedRender(bool compositeBeforeWheel)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            var setup = CreateTwoSourcePixelContent();
+            using var captureRelease = new ManualResetEventSlim();
+            using var cleanupRelease = new ManualResetEventSlim();
+            var captureEntered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cleanupEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completionPosted = new TaskCompletionSource<Action>(TaskCreationOptions.RunContinuationsAsynchronously);
+            MapModel? model = null;
+            Task? worker = null;
+            var oldObserver = MapControl.InvalidateVisualObserverForTesting;
+            var transfer = typeof(MapControl).GetField("_adapterTransferInProgress", fields)!;
+            var cleanupCount = 0;
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5), new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true && !control.SeparatedFramePendingForTesting;
+                });
+                transfer.SetValue(control, true);
+                setup.Sources[0].HoldAllTiles();
+                var placement = new TilePlacement(new TileId(3, 4, 4), 0);
+                var worldPoint = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256), new TileGeometryContext(placement, 512));
+                var center = WebMercator.Unproject(worldPoint);
+                model.SetCamera(new MapCamera(center, 3));
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                await Eventually(() => setup.Sources[0].GatedFetches > 0);
+                await Task.Delay(150); // Settle the unblocked source before acquiring the strict-current candidate.
+                var viewport = adapter.SessionViewportForTesting;
+                using var seed = SKSurface.Create(new SKImageInfo((int)viewport.Metrics.PhysicalSize.Width,
+                    (int)viewport.Metrics.PhysicalSize.Height));
+                seed.Canvas.Clear(SKColors.White);
+                using var paint = new SKPaint { Color = SKColors.Blue, StrokeWidth = 16 };
+                seed.Canvas.DrawLine(0, (float)viewport.Metrics.PhysicalSize.Height / 2,
+                    (float)viewport.Metrics.PhysicalSize.Width, (float)viewport.Metrics.PhysicalSize.Height / 2, paint);
+                var cx = (int)viewport.Metrics.PhysicalSize.Width / 2;
+                var cy = (int)viewport.Metrics.PhysicalSize.Height / 2;
+                var newRoadWorld = TileGrid.TileLocalToWorld(new TileLocalPoint(356, 256), new TileGeometryContext(placement, 512));
+                if (compositeBeforeWheel)
+                {
+                    Assert.Equal(1, viewport.Metrics.DeviceScale);
+                    Assert.Equal(3, viewport.Camera.Zoom);
+                    Assert.Equal(model.Snapshot.Camera.Center, center);
+                    var sourcePoint = new ScreenProjector(viewport).Project(new RenderInputPoint.World(newRoadWorld));
+                    Assert.InRange(Math.Abs(sourcePoint.X - (cx + 100)), 0, 1e-6);
+                    Assert.InRange(Math.Abs(sourcePoint.Y - cy), 0, 1e-6);
+                    using var clear = new SKPaint { BlendMode = SKBlendMode.Clear };
+                    seed.Canvas.DrawRect(cx + 80, cy - 20, 40, 40, clear);
+                }
+                control.SeedPanPreviewForTesting(seed.Snapshot(), viewport, center);
+                if (compositeBeforeWheel)
+                {
+                    Assert.Equal(center, control.PanPreviewVisualCenterForTesting);
+                    using var basisPixels = SKBitmap.FromImage(control.PanPreviewImageForTesting!.Image);
+                    Assert.Equal((byte)0, basisPixels.GetPixel(cx + 100, cy).Alpha);
+                    Assert.Equal(SKColors.Blue, basisPixels.GetPixel(cx, cy));
+                }
+                Assert.Null(typeof(MapControl).GetField("_panReleaseSnapshot", fields)!.GetValue(control));
+                Assert.True((bool)typeof(MapControl).GetMethod("PanPreviewMatches", fields)!.Invoke(control, [viewport])!);
+                Assert.True(PanPreviewImage.CanCompositeProgress(control.PanPreviewImageForTesting!.Viewport, viewport));
+                control.BeforeProgressCaptureForTesting = lifetime =>
+                {
+                    captureEntered.TrySetResult(lifetime);
+                    if (!captureRelease.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("capture gate");
+                };
+                control.BeforePanWorkerCleanupForTesting = () =>
+                {
+                    if (Interlocked.Increment(ref cleanupCount) != 1) return;
+                    cleanupEntered.TrySetResult();
+                    if (!cleanupRelease.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("cleanup gate");
+                };
+                control.PanDrainPostForTesting = action => completionPosted.TrySetResult(action);
+                transfer.SetValue(control, false);
+                control.InvalidateVisual();
+                using (var frame = window.CaptureRenderedFrame()) { }
+                var lifetime = await captureEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                worker = control.PanBufferGenerationTaskForTesting!;
+                Assert.NotNull(worker);
+                Assert.False(lifetime.Frame.IsComplete);
+                var activeWork = typeof(MapControl).GetField("_panBufferWork", fields)!.GetValue(control)!;
+                var activeCandidate = (AdapterFrameCandidate)activeWork.GetType().GetProperty("Candidate", fields)!.GetValue(activeWork)!;
+                Assert.True(adapter.IsSeparatedFrameCurrent(activeCandidate.Identity));
+                async Task CompleteAndObserveNotification(int expectedComposites)
+                {
+                    // No capture/source release/input/manual invalidation/Drain in this independent phase.
+                    Assert.False(control.ProgressCandidatePendingForTesting);
+                    Assert.Null(typeof(MapControl).GetField("_adapterPresentationTransaction", fields)!.GetValue(control));
+                    cleanupRelease.Set();
+                    await worker.WaitAsync(TimeSpan.FromSeconds(5));
+                    var complete = await completionPosted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    transfer.SetValue(control, false);
+                    var tagged = false;
+                    var taggedRequests = 0;
+                    MapControl.InvalidateVisualObserverForTesting = () => { if (tagged) taggedRequests++; };
+                    var requests = control.InvalidateRequestCount;
+                    try { tagged = true; complete(); }
+                    finally { tagged = false; MapControl.InvalidateVisualObserverForTesting = oldObserver; }
+                    Assert.Equal(1, taggedRequests);
+                    Assert.Equal(requests + 1, control.InvalidateRequestCount);
+                    Assert.False(control.PanBufferGenerationPendingForTesting);
+                    Assert.Equal(expectedComposites, control.PanPreviewCompositedIncompleteForTesting);
+                    control.BeforeProgressCaptureForTesting = null;
+                    control.BeforePanWorkerCleanupForTesting = null;
+                    control.PanDrainPostForTesting = null;
+                }
+                if (compositeBeforeWheel)
+                {
+                    captureRelease.Set();
+                    await cleanupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.False(worker.IsCompleted);
+                    Assert.Equal(1, control.PanPreviewCompositedIncompleteForTesting);
+                    await CompleteAndObserveNotification(1);
+                    using var internalPixels = SKBitmap.FromImage(control.PanPreviewImageForTesting!.Image);
+                    using var displayedComposite = window.CaptureRenderedFrame();
+                    using var compositePixels = Decode(displayedComposite);
+                    var camera = model.Snapshot.Camera;
+                    var visibleProjector = new ScreenProjector(new ViewportSnapshot(
+                        new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
+                        new ViewportMetrics(new SizeD(control.Bounds.Width, control.Bounds.Height), 1)));
+                    var displayedNew = visibleProjector.Project(new RenderInputPoint.World(newRoadWorld));
+                    var displayedOld = visibleProjector.Project(new RenderInputPoint.World(worldPoint));
+                    var newX = (int)Math.Round(displayedNew.X);
+                    var newY = (int)Math.Round(displayedNew.Y);
+                    var oldX = (int)Math.Round(displayedOld.X);
+                    var oldY = (int)Math.Round(displayedOld.Y);
+                    Assert.InRange(newX, 0, compositePixels.Width - 1);
+                    Assert.InRange(newY, 0, compositePixels.Height - 1);
+                    Assert.InRange(oldX, 0, compositePixels.Width - 1);
+                    Assert.InRange(oldY, 0, compositePixels.Height - 1);
+                    try
+                    {
+                        Assert.True(IsRed(internalPixels.GetPixel(cx + 100, cy)));
+                        Assert.Equal(SKColors.Blue, internalPixels.GetPixel(cx, cy));
+                        Assert.True(IsRed(compositePixels.GetPixel(newX, newY)));
+                        Assert.True(IsBlue(compositePixels.GetPixel(oldX, oldY)));
+                    }
+                    catch (Exception error)
+                    {
+                        var preview = control.PanPreviewImageForTesting!;
+                        var display = adapter.TryGetPreviewDisplay(preview, control.AdapterAcceptedSnapshotForTesting,
+                            control.Bounds.Size, control.PanPreviewVisualCenterForTesting);
+                        throw new InvalidOperationException(
+                            $"Composite fixture: internal new={internalPixels.GetPixel(cx+100,cy)}, old={internalPixels.GetPixel(cx,cy)}; "
+                            + $"display new({newX},{newY})={compositePixels.GetPixel(newX,newY)}, old({oldX},{oldY})={compositePixels.GetPixel(oldX,oldY)}; "
+                            + $"viewport={preview.Viewport}; camera={camera}; visual={control.PanPreviewVisualCenterForTesting}; "
+                            + $"bounds={control.Bounds}; offset={control.PanPreviewOffsetForTesting}; destination={display?.Destination}; target={display?.Target}", error);
+                    }
+                }
+                var previewBeforeWheel = control.PanPreviewImageForTesting;
+                if (!compositeBeforeWheel)
+                    transfer.SetValue(control, true); // Only the cancellation case needs acquisition isolated until its notification oracle.
+                var revision = model.Snapshot.Revision;
+                window.MouseWheel(new Point(230, 105), new Vector(0, -1));
+                await Eventually(() => model.Snapshot.Revision > revision && control.Zoom < 3);
+                revision = model.Snapshot.Revision;
+                window.MouseWheel(new Point(230, 105), new Vector(0, 1));
+                await Eventually(() => model.Snapshot.Revision > revision && control.Zoom == 3);
+                Assert.False((bool)activeWork.GetType().GetProperty("IsValid", fields)!.GetValue(activeWork)!);
+                if (!compositeBeforeWheel)
+                {
+                    captureRelease.Set();
+                    await cleanupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.False(worker.IsCompleted);
+                    Assert.True(control.PanBufferGenerationPendingForTesting);
+                    Assert.Equal(0, control.PanPreviewCompositedIncompleteForTesting);
+                    await CompleteAndObserveNotification(0);
+                }
+
+                // Only after the notification oracle succeeds may the test force a rendered capture.
+                control.BeforeProgressCaptureForTesting = null;
+                control.BeforePanWorkerCleanupForTesting = null;
+                control.PanDrainPostForTesting = null;
+                using (var frame = window.CaptureRenderedFrame())
+                using (var pixels = Decode(frame))
+                {
+                    var camera = model.Snapshot.Camera;
+                    var projection = new ScreenProjector(new ViewportSnapshot(
+                        new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
+                        new ViewportMetrics(new SizeD(320, 320), 1)));
+                    var expected = projection.Project(new RenderInputPoint.World(worldPoint));
+                    var x = (int)Math.Round(expected.X);
+                    var y = (int)Math.Round(expected.Y);
+                    Assert.InRange(x, 8, 311);
+                    Assert.InRange(y, 8, 281);
+                    try
+                    {
+                        Assert.True(IsBlue(pixels.GetPixel(x, y + 6)), $"world-line at ({x},{y}) actual={pixels.GetPixel(x,y+6)}");
+                        Assert.Equal(SKColors.White, pixels.GetPixel(x, y + 30));
+                    }
+                    catch (Exception error)
+                    {
+                        var preview = control.PanPreviewImageForTesting;
+                        var rows = Enumerable.Range(Math.Max(0, y - 32), Math.Min(pixels.Height - 1, y + 32) - Math.Max(0, y - 32) + 1);
+                        var blueRows = string.Join(",", rows.Where(row => IsBlue(pixels.GetPixel(x, row))));
+                        var redRows = string.Join(",", rows.Where(row => IsRed(pixels.GetPixel(x, row))));
+                        var internalDetail = "no current preview pixels";
+                        if (preview?.HasImage == true)
+                        {
+                            using var sourcePixels = SKBitmap.FromImage(preview.Image);
+                            var sampleWorld = projection.Unproject(new ScreenPoint(x, y + 6));
+                            var sourceProjection = new ScreenProjector(preview.Viewport);
+                            var sourcePoint = sourceProjection.Project(new RenderInputPoint.World(sampleWorld));
+                            var sourceLine = sourceProjection.Project(new RenderInputPoint.World(worldPoint));
+                            var scale = preview.Viewport.Metrics.DeviceScale;
+                            var sx = (int)Math.Round((sourcePoint.X - preview.RasterBounds.X) * scale);
+                            var sy = (int)Math.Round((sourcePoint.Y - preview.RasterBounds.Y) * scale);
+                            var lx = (int)Math.Round((sourceLine.X - preview.RasterBounds.X) * scale);
+                            var ly = (int)Math.Round((sourceLine.Y - preview.RasterBounds.Y) * scale);
+                            string Sample(int px, int py) => px >= 0 && py >= 0 && px < sourcePixels.Width && py < sourcePixels.Height
+                                ? sourcePixels.GetPixel(px, py).ToString() : "outside";
+                            internalDetail = $"mapped failure({sx},{sy})={Sample(sx,sy)}; world-line({lx},{ly})={Sample(lx,ly)}; "
+                                + $"image={sourcePixels.Width}x{sourcePixels.Height}; raster={preview.RasterBounds}; viewport={preview.Viewport}";
+                        }
+                        // Read existing state only: TryGetPreviewDisplay can create an eligibility token, so do not call it here.
+                        var mapping = typeof(AvaloniaMapPresentationAdapter).GetField("_previewDrawnMapping", fields)!.GetValue(adapter);
+                        var destination = mapping?.GetType().GetProperty("Destination")?.GetValue(mapping);
+                        var inputState = typeof(AvaloniaMapPresentationAdapter).GetField("_imageInputState", fields)!.GetValue(adapter);
+                        throw new InvalidOperationException(
+                            $"Zoom failure screen({x},{y+6})={pixels.GetPixel(x,y+6)}; blueRows[{y-32}..{y+32}]={blueRows}; redRows={redRows}; "
+                            + $"internal: {internalDetail}; samePreview={ReferenceEquals(previewBeforeWheel,preview)}; eligible={preview?.IsDisplayEligible}; "
+                            + $"accepted={control.AdapterFrameIdentityForTesting}; acceptedCamera={control.AdapterAcceptedSnapshotForTesting?.Camera}; "
+                            + $"request={camera}; visual={control.PanPreviewVisualCenterForTesting}; offset={control.PanPreviewOffsetForTesting}; "
+                            + $"mappingDestination={destination}; imageInputState={inputState}; bounds={control.Bounds}", error);
+                    }
+                }
+                setup.Sources[0].ReleaseHeldTile();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true } identity
+                        && identity.SnapshotRevision == model.Snapshot.Revision && !control.PanPreviewActiveForTesting;
+                });
+            }
+            finally
+            {
+                MapControl.InvalidateVisualObserverForTesting = oldObserver;
+                captureRelease.Set(); cleanupRelease.Set();
+                control.BeforeProgressCaptureForTesting = null;
+                control.BeforePanWorkerCleanupForTesting = null;
+                control.PanDrainPostForTesting = null;
+                if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(10));
+                if (completionPosted.Task.IsCompletedSuccessfully) completionPosted.Task.Result();
+                setup.Sources[0].ReleaseHeldTile(); setup.Sources[1].ReleaseHeldTile();
+                transfer.SetValue(control, false);
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task ReleasedProgress_RealRenderAddsNewRoadAndPreservesOldPixels()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            var setup = CreateTwoSourcePixelContent();
+            using var release = new ManualResetEventSlim();
+            var entered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            MapModel? model = null;
+            Task? worker = null;
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5), new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var rendered = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true && !control.SeparatedFramePendingForTesting;
+                });
+                var accepted = control.AdapterFrameIdentityForTesting;
+                var snapshot = control.AdapterAcceptedSnapshotForTesting;
+                var attribution = control.CurrentAttribution;
+                var transfer = typeof(MapControl).GetField("_adapterTransferInProgress", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                transfer.SetValue(control, true);
+                setup.Sources[0].HoldAllTiles();
+                var placement = new TilePlacement(new TileId(3, 4, 4), 0);
+                var center = WebMercator.Unproject(TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
+                    new TileGeometryContext(placement, 512)));
+                model.SetCamera(new MapCamera(center, 3));
+                await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                await Eventually(() => setup.Sources[0].GatedFetches > 0);
+                await Task.Delay(150); // Unblocked source finishes before the strict-sequence candidate is captured.
+                var viewport = adapter.SessionViewportForTesting;
+                var width = (int)viewport.Metrics.PhysicalSize.Width;
+                var height = (int)viewport.Metrics.PhysicalSize.Height;
+                var cx = width / 2;
+                var cy = height / 2;
+                using var seed = SKSurface.Create(new SKImageInfo(width, height));
+                seed.Canvas.Clear(SKColors.Transparent);
+                using var blue = new SKPaint { Color = SKColors.Blue };
+                seed.Canvas.DrawRect(0, 0, cx, height, blue);
+                seed.Canvas.DrawRect(cx + 80, cy + 80, 40, 40, blue);
+                control.SeedPanPreviewForTesting(seed.Snapshot(), viewport, center);
+                var old = control.PanPreviewImageForTesting!;
+                control.BeforeProgressCaptureForTesting = lifetime =>
+                {
+                    entered.TrySetResult(lifetime);
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("progress render gate");
+                };
+                transfer.SetValue(control, false);
+                control.InvalidateVisual();
+                // Actual Render -> current incomplete progress branch, not the private queue seam.
+                using (var rendered = window.CaptureRenderedFrame())
+                using (var pixels = Decode(rendered)) Assert.True(IsBlue(pixels.GetPixel(60, 160)));
+                var lifetime = await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                worker = control.PanBufferGenerationTaskForTesting!;
+                Assert.False(worker.IsCompleted);
+                Assert.Same(old, control.PanPreviewImageForTesting);
+                using (var oldPixels = SKBitmap.FromImage(old.Image))
+                {
+                    Assert.Equal((byte)0, oldPixels.GetPixel(cx + 100, cy).Alpha);
+                    Assert.True(IsBlue(oldPixels.GetPixel(cx - 100, cy)));
+                }
+                release.Set();
+                await worker.WaitAsync(TimeSpan.FromSeconds(10));
+                await Eventually(() => !control.PanBufferGenerationPendingForTesting);
+                Assert.Equal(1, control.PanPreviewCompositedIncompleteForTesting);
+                using var result = SKBitmap.FromImage(control.PanPreviewImageForTesting!.Image);
+                Assert.True(IsRed(result.GetPixel(cx + 100, cy)), $"new road={result.GetPixel(cx+100,cy)}");
+                Assert.True(IsBlue(result.GetPixel(cx - 100, cy)));
+                Assert.True(IsBlue(result.GetPixel(cx + 100, cy + 100)));
+                Assert.Equal(accepted, control.AdapterFrameIdentityForTesting);
+                Assert.Same(snapshot, control.AdapterAcceptedSnapshotForTesting);
+                Assert.Same(attribution, control.CurrentAttribution);
+                Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+            }
+            finally
+            {
+                release.Set();
+                if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(10));
+                control.BeforeProgressCaptureForTesting = null;
+                setup.Sources[0].ReleaseHeldTile(); setup.Sources[1].ReleaseHeldTile();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("new-input")]
+    [InlineData("capture-fault")]
+    [InlineData("handoff-fault")]
+    [InlineData("queued")]
+    [InlineData("queued-handoff")]
+    [InlineData("cleanup")]
+    [InlineData("transaction")]
+    [InlineData("transaction-rollback")]
+    [InlineData("transfer-failure")]
+    [InlineData("complete")]
+    [InlineData("post-fault")]
+    [InlineData("detach")]
+    [InlineData("bounds")]
+    [InlineData("dpi")]
+    [InlineData("sequence")]
+    [InlineData("replace")]
+    [InlineData("capacity")]
+    [InlineData("cleanup-fault")]
+    [InlineData("epoch-only")]
+    public async Task ReleasedProgress_WorkerKeepsOldPixelsWithoutBlockingUi(string scenario)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            var setup = CreateTwoSourcePixelContent();
+            using var release = new ManualResetEventSlim();
+            using var cleanupRelease = new ManualResetEventSlim();
+            var cleanupEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var starts = 0;
+            var entered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            MapModel? model = null;
+            Task? worker = null;
+            window.Show();
+            try
+            {
+                var adapter = control.CreatePresentationAdapterForTesting();
+                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0.5), new MapViewport(320, 320, 1));
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var rendered = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting?.IsComplete == true && !control.SeparatedFramePendingForTesting;
+                });
+                var accepted = control.AdapterFrameIdentityForTesting;
+                var acceptedSnapshot = control.AdapterAcceptedSnapshotForTesting;
+                var attribution = control.CurrentAttribution;
+                var transferField = typeof(MapControl).GetField("_adapterTransferInProgress", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                transferField.SetValue(control, true); // Close acquisition without collapsing layout/viewport.
+                setup.Sources[0].HoldAllTiles();
+                model.SetCamera(new MapCamera(new LngLat(10, 0), 1.5));
+                AdapterFrameCandidate? candidate = null;
+                await Eventually(() =>
+                {
+                    var next = adapter.TryAcquireFrameCandidate();
+                    if (next is { Identity.IsComplete: false } && next.Identity.Richness > 0)
+                    { candidate = next; return true; }
+                    next?.Frame.Dispose(); return false;
+                });
+                var viewport = candidate!.Frame.Viewport;
+                transferField.SetValue(control, false);
+                using var surface = SKSurface.Create(new SKImageInfo((int)viewport.Metrics.PhysicalSize.Width,
+                    (int)viewport.Metrics.PhysicalSize.Height));
+                surface.Canvas.Clear(SKColors.Blue);
+                control.SeedPanPreviewForTesting(surface.Snapshot(), viewport, model.Snapshot.Camera.Center);
+                var previous = control.PanPreviewImageForTesting!;
+                RetainedImageBudget? rejectedBudget = null;
+                if (scenario == "capacity")
+                {
+                    rejectedBudget = new RetainedImageBudget(1);
+                    typeof(PanPreviewImage).GetField("_imageBudget", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(previous, rejectedBudget);
+                }
+                control.BeforeProgressCaptureForTesting = lifetime =>
+                {
+                    Interlocked.Increment(ref starts);
+                    entered.TrySetResult(lifetime);
+                    if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("test gate");
+                    if (scenario == "capture-fault") throw new InvalidOperationException("test capture failure");
+                };
+                var handoffs = 0;
+                if (scenario is "handoff-fault" or "queued-handoff")
+                    control.PanHandoffForTesting = async action =>
+                    {
+                        if (Interlocked.Increment(ref handoffs) == 1) throw new InvalidOperationException("test handoff failure");
+                        await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
+                    };
+                typeof(MapControl).GetMethod("QueueProgressCapture", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(control, [candidate]);
+                worker = control.PanBufferGenerationTaskForTesting;
+                var lifetime = await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(worker!.IsCompleted); // UI is executing while the worker gate is still closed.
+                Assert.Same(previous, control.PanPreviewImageForTesting);
+                control.InvalidateVisual(); // SeedPanPreviewForTesting does not invalidate the native visual.
+                using (var rendered = window.CaptureRenderedFrame())
+                using (var pixels = Decode(rendered)) Assert.True(IsBlue(pixels.GetPixel(160, 160)),
+                    $"pixel={pixels.GetPixel(160,160)} zoom={control.Zoom} center={control.Center} samePreview={ReferenceEquals(previous,control.PanPreviewImageForTesting)} separated={control.SeparatedFramePendingForTesting} transfer={transferField.GetValue(control)} bounds={control.Bounds} viewport={viewport}");
+                Assert.Equal(accepted, control.AdapterFrameIdentityForTesting);
+                Assert.Same(acceptedSnapshot, control.AdapterAcceptedSnapshotForTesting);
+                Assert.Same(attribution, control.CurrentAttribution);
+                var queued = scenario is "queued" or "queued-handoff" or "cleanup" or "transaction" or "transaction-rollback" or "transfer-failure" or "replace";
+                var notifications = 0;
+                if (queued)
+                {
+                    transferField.SetValue(control, true);
+                    model.SetCamera(new MapCamera(new LngLat(60, 0), 1.5));
+                    await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                    await Task.Delay(150); // Let the unblocked source settle before capturing the final sequence.
+                    AdapterFrameCandidate? nextCandidate = null;
+                    try { await Eventually(() =>
+                    {
+                        var next = adapter.TryAcquireFrameCandidate();
+                        if (next is { Identity.IsComplete: false } && next.Identity.Richness > 0)
+                        { nextCandidate = next; return true; }
+                        next?.Frame.Dispose(); return false;
+                    }); }
+                    catch (OperationCanceledException error)
+                    {
+                        throw new InvalidOperationException($"No B fixture: pending={control.ProgressCandidatePendingForTesting}, request={model.Snapshot.Camera}, session={adapter.SessionViewportForTesting}, owner={control.AdapterFrameIdentityForTesting}, gates={setup.Sources[0].GatedFetches}", error);
+                    }
+                    typeof(MapControl).GetField("_panPreviewCenter", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(control, model.Snapshot.Camera.Center);
+                    transferField.SetValue(control, false);
+                    typeof(MapControl).GetMethod("QueueProgressCapture", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .Invoke(control, [nextCandidate]);
+                    Assert.True(control.ProgressCandidatePendingForTesting);
+                    Assert.Equal(1, Volatile.Read(ref starts));
+                    if (scenario == "replace")
+                    {
+                        transferField.SetValue(control, true);
+                        model.SetCamera(new MapCamera(new LngLat(100, 0), 1.5));
+                        await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+                        await Task.Delay(150);
+                        AdapterFrameCandidate? replacement = null;
+                        await Eventually(() =>
+                        {
+                            var next = adapter.TryAcquireFrameCandidate();
+                            if (next is { Identity.IsComplete: false } && next.Identity.Richness > 0)
+                            { replacement = next; return true; }
+                            next?.Frame.Dispose(); return false;
+                        });
+                        typeof(MapControl).GetField("_panPreviewCenter", BindingFlags.Instance | BindingFlags.NonPublic)!
+                            .SetValue(control, model.Snapshot.Camera.Center);
+                        transferField.SetValue(control, false);
+                        typeof(MapControl).GetMethod("QueueProgressCapture", BindingFlags.Instance | BindingFlags.NonPublic)!
+                            .Invoke(control, [replacement]);
+                        Assert.Equal(1, nextCandidate!.Frame.DisposeCountForTesting);
+                        Assert.Equal(0, replacement!.Frame.DisposeCountForTesting);
+                        Assert.True(control.ProgressCandidatePendingForTesting);
+                    }
+                    adapter.SessionForTesting.FrameInvalidated += (_, _) => Interlocked.Increment(ref notifications);
+                    if (scenario == "cleanup")
+                    {
+                        var cleanups = 0;
+                        control.BeforePanWorkerCleanupForTesting = () =>
+                        {
+                            if (Interlocked.Increment(ref cleanups) != 1) return;
+                            cleanupEntered.TrySetResult();
+                            if (!cleanupRelease.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("cleanup gate");
+                        };
+                    }
+                }
+                if (scenario is "new-input" or "epoch-only")
+                {
+                    const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+                    var priorEpoch = typeof(MapControl).GetField("_panInteractionEpoch", fields)!.GetValue(control);
+                    var priorCamera = model.Snapshot.Camera;
+                    var priorViewport = model.Snapshot.Viewport;
+                    var priorSequence = adapter.SessionForTesting.InvalidationSequence;
+                    var priorBase = typeof(MapControl).GetField("_panPreviewRetainedBase", fields)!.GetValue(control);
+                    var priorVisual = typeof(MapControl).GetField("_panPreviewVisualCenter", fields)!.GetValue(control);
+                    window.MouseDown(new Point(160, 160), MouseButton.Left);
+                    window.MouseUp(new Point(160, 160), MouseButton.Left);
+                    if (scenario == "epoch-only")
+                    {
+                        Assert.NotSame(priorEpoch, typeof(MapControl).GetField("_panInteractionEpoch", fields)!.GetValue(control));
+                        Assert.Equal(priorCamera, model.Snapshot.Camera);
+                        Assert.Equal(priorViewport, model.Snapshot.Viewport);
+                        Assert.Equal(priorSequence, adapter.SessionForTesting.InvalidationSequence);
+                        Assert.True(adapter.IsSeparatedFrameCurrent(candidate.Identity));
+                        // Isolate the ABA guard: undo independent cancellation/display changes in this fixture only.
+                        var work = typeof(MapControl).GetField("_panBufferWork", fields)!.GetValue(control)!;
+                        work.GetType().GetField("_invalid", fields)!.SetValue(work, false);
+                        typeof(MapControl).GetField("_panPreviewImage", fields)!.SetValue(control, previous);
+                        typeof(MapControl).GetField("_panPreviewRetainedBase", fields)!.SetValue(control, priorBase);
+                        typeof(MapControl).GetField("_panPreviewVisualCenter", fields)!.SetValue(control, priorVisual);
+                        typeof(MapControl).GetField("_panReleaseSnapshot", fields)!.SetValue(control, null);
+                        Assert.False((bool)typeof(MapControl).GetField("_isPanning", fields)!.GetValue(control)!);
+                        Assert.True(previous.IsDisplayEligible);
+                    }
+                }
+                if (scenario == "complete")
+                {
+                    setup.Sources[0].ReleaseHeldTile();
+                    control.InvalidateVisual();
+                    await Eventually(() =>
+                    {
+                        using var rendered = window.CaptureRenderedFrame();
+                        return control.AdapterFrameIdentityForTesting is { IsComplete: true } current
+                            && current.SnapshotRevision == model.Snapshot.Revision && !control.SeparatedFramePendingForTesting;
+                    });
+                    Assert.False(worker.IsCompleted); // Complete adoption must not wait for this progress worker.
+                    attribution = control.CurrentAttribution; // Normal complete adoption legitimately publishes its attribution.
+                }
+                if (scenario == "detach") window.Close();
+                if (scenario == "bounds")
+                {
+                    control.Width = 300;
+                    control.Measure(new Size(320,320));
+                    control.Arrange(new Rect(0,0,300,320));
+                    Assert.NotEqual(new Size(320, 320), control.Bounds.Size);
+                }
+                if (scenario == "dpi")
+                {
+                    window.SetRenderScaling(1.5);
+                    Assert.Equal(1.5, window.RenderScaling);
+                }
+                if (scenario == "sequence")
+                {
+                    transferField.SetValue(control, true); // Do not let the newly complete frame adopt before the stale handoff check.
+                    var sequence = lifetime.Frame.InvalidationSequence;
+                    setup.Sources[0].ReleaseHeldTile();
+                    await Eventually(() => adapter.SessionForTesting.InvalidationSequence > sequence);
+                    Assert.False(adapter.IsSeparatedFrameCurrent(candidate.Identity));
+                }
+                if (scenario == "post-fault") control.PanDrainPostForTesting = _ => throw new InvalidOperationException("test drain post failure");
+                if (scenario == "cleanup-fault")
+                {
+                    // Reject handoff so the result and working basis still need cleanup after this throw.
+                    control.PanHandoffForTesting = _ => Task.FromException(new InvalidOperationException("reject result"));
+                    control.AfterPanOwnerCleanupForTesting = () => throw new InvalidOperationException("owner cleanup boundary");
+                }
+                object? transaction = null;
+                if (scenario == "transfer-failure") transferField.SetValue(control, true);
+                if (scenario is "transaction" or "transaction-rollback")
+                {
+                    const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                    var type = typeof(MapControl).GetNestedType("AdapterPresentationTransaction", BindingFlags.NonPublic)!;
+                    var operation = (FrameDrawOperation)typeof(MapControl).GetField("_adapterDrawOperation", flags)!.GetValue(control)!;
+                    var acceptedLifetime = control.AdapterFrameLifetimeForTesting!;
+                    var rollback = scenario == "transaction-rollback";
+                    var candidateOperation = rollback ? new FrameDrawOperation(acceptedLifetime.TryAcquirePresentationReference()!) : operation;
+                    transaction = type.GetConstructors(flags).Single().Invoke([
+                        candidateOperation, acceptedLifetime, null, accepted!.Value, acceptedSnapshot!,
+                        rollback ? operation : null, rollback ? acceptedLifetime : null, null,
+                        rollback ? accepted : null, rollback ? acceptedSnapshot : null,
+                        rollback ? acceptedSnapshot : null, null]);
+                    typeof(MapControl).GetField("_adapterPresentationTransaction", flags)!.SetValue(control, transaction);
+                }
+                release.Set();
+                if (scenario == "cleanup")
+                {
+                    await cleanupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.False(worker.IsCompleted);
+                    Assert.Equal(1, Volatile.Read(ref starts));
+                    Assert.True(control.ProgressCandidatePendingForTesting);
+                    cleanupRelease.Set();
+                }
+                await worker.WaitAsync(TimeSpan.FromSeconds(10));
+                if (scenario == "transfer-failure")
+                {
+                    global::Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+                    Assert.True(control.ProgressCandidatePendingForTesting);
+                    Assert.Equal(1, Volatile.Read(ref starts));
+                    transferField.SetValue(control, false);
+                    using var failedOperation = new FrameDrawOperation(control.AdapterFrameLifetimeForTesting!.TryAcquirePresentationReference()!);
+                    var failure = Assert.Throws<TargetInvocationException>(() => typeof(MapControl)
+                        .GetMethod("TransferAdapterPresentation", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .Invoke(control, [failedOperation, (Action<FrameDrawOperation>)(_ => throw new InvalidOperationException("sink failure"))]));
+                    Assert.IsType<InvalidOperationException>(failure.InnerException);
+                    // No RequestAdapterInvalidate here: transfer finally must wake retained B.
+                }
+                if (transaction is not null)
+                {
+                    global::Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+                    Assert.True(control.ProgressCandidatePendingForTesting);
+                    Assert.Equal(1, Volatile.Read(ref starts));
+                    var method = scenario == "transaction" ? "CommitAdapterPresentationTransaction" : "RollbackAdapterPresentationTransaction";
+                    typeof(MapControl).GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [transaction]);
+                    // No test-side invalidation: the real terminal must wake pending progress.
+                }
+                if (scenario is "post-fault" or "detach")
+                    typeof(MapControl).GetMethod("DrainPanWork", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, null);
+                await Eventually(() =>
+                {
+                    global::Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+                    return !control.PanBufferGenerationPendingForTesting && !control.ProgressCandidatePendingForTesting;
+                });
+                Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+                if (scenario == "cleanup-fault")
+                {
+                    Assert.Same(previous, control.PanPreviewImageForTesting);
+                    typeof(MapControl).GetMethod("ClearPanPreview", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [false]);
+                    window.Close();
+                    await Eventually(() => !previous.HasImage);
+                    Assert.Equal(0, lifetime.ReferenceCountForTesting);
+                }
+                if (rejectedBudget is not null)
+                {
+                    Assert.Equal(0, rejectedBudget.Used);
+                    Assert.Same(previous, control.PanPreviewImageForTesting);
+                    // Compositor operations have their own references. Retire both UI and queued display owners.
+                    typeof(MapControl).GetMethod("ClearPanPreview", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [false]);
+                    window.Close();
+                    await Eventually(() => !previous.HasImage);
+                }
+                if (scenario is "success" or "post-fault" || queued)
+                {
+                    Assert.Equal(1, control.PanPreviewCompositedIncompleteForTesting);
+                    Assert.NotSame(previous, control.PanPreviewImageForTesting);
+                    using var result = SKBitmap.FromImage(control.PanPreviewImageForTesting!.Image);
+                    Assert.All(result.Pixels, pixel => Assert.True(IsBlue(pixel)));
+                }
+                else Assert.Equal(0, control.PanPreviewCompositedIncompleteForTesting);
+                if (queued)
+                {
+                    Assert.Equal(2, Volatile.Read(ref starts));
+                    Assert.Equal(0, Volatile.Read(ref notifications));
+                }
+                if (scenario == "sequence") transferField.SetValue(control, false);
+                Assert.Same(attribution, control.CurrentAttribution);
+            }
+            finally
+            {
+                release.Set();
+                cleanupRelease.Set();
+                if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(10));
+                control.BeforeProgressCaptureForTesting = null;
+                control.PanHandoffForTesting = null;
+                control.PanDrainPostForTesting = null;
+                control.BeforePanWorkerCleanupForTesting = null;
+                control.AfterPanOwnerCleanupForTesting = null;
+                setup.Sources[0].ReleaseHeldTile();
+                setup.Sources[1].ReleaseHeldTile();
+                window.Close();
+                if (model is not null) await model.DisposeAsync();
+                await control.DisposeAsync();
+            }
+        });
+    }
+
     [Fact]
     public async Task OverlayCaptureRejectsUnsupportedCameraInsteadOfSilentlyClamping()
     {
@@ -4435,7 +5138,7 @@ public sealed class D1PresentationAdapterTests
                 var cameraBeforeCompletion = model.Snapshot.Camera;
                 release.TrySetResult();
                 await worker.WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.False(control.PanBufferGenerationPendingForTesting);
+                await Eventually(() => !control.PanBufferGenerationPendingForTesting);
                 Assert.Same(previewBeforeCompletion, control.PanPreviewImageForTesting);
                 Assert.Equal(acceptedBeforeCompletion, control.AdapterFrameIdentityForTesting);
                 Assert.Equal(cameraBeforeCompletion, model.Snapshot.Camera);
@@ -4547,7 +5250,7 @@ public sealed class D1PresentationAdapterTests
                 }
                 release.TrySetResult();
                 await worker!.WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.False(control.PanBufferGenerationPendingForTesting);
+                await Eventually(() => !control.PanBufferGenerationPendingForTesting);
                 Assert.NotSame(oldImage, control.PanPreviewImageForTesting);
                 Assert.NotEqual(oldViewport, control.PanPreviewViewportForTesting);
                 using (var frame = window.CaptureRenderedFrame())

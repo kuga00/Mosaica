@@ -1995,6 +1995,7 @@ public sealed partial class MapControl
     private bool TryRenderPresentationAdapter(DrawingContext context)
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
+        DrainPanWork();
 
         // A compositor/sink callback may synchronously request another render.
         // While an accepted transaction is in flight the candidate admission
@@ -2039,7 +2040,7 @@ public sealed partial class MapControl
 
         // An in-flight candidate belongs exclusively to the worker. Do not
         // acquire more session frames or wait on its raster lock from the UI.
-        if (_panBufferWork is not null && _isPanning && _panPreviewImage is not null)
+        if (_panBufferWork is { Progress: null } && _isPanning && _panPreviewImage is not null)
         {
             if (!TryRenderRetainedTilePreview(context)) RenderPanPreview(context);
             return true;
@@ -2088,7 +2089,12 @@ public sealed partial class MapControl
         bool? previewZoomMatchesForDecision = null;
         bool? bearingMatchesForDecision = null;
         bool? paddingMatchesForDecision = null;
-        if (_panPreviewImage is not null
+        if (candidate is { Identity.IsComplete: true })
+        {
+            if (_panBufferWork is { Progress: not null } progressWork) progressWork.Invalidate();
+            ClearPendingProgress();
+        }
+        if (_panBufferWork is null && _panPreviewImage is not null
             && _isPanning
             && candidate is not null
             && candidate.Identity.IsComplete
@@ -2201,45 +2207,7 @@ public sealed partial class MapControl
                                 bearingMatchesForDecision,
                                 paddingMatchesForDecision,
                                 candidateCurrentForDecision));
-                        var owned = false;
-                        try
-                        {
-                            var progressLifetime = new AcceptedFrameLifetime(progressCandidate.Frame);
-                            using var progressOwner = progressLifetime.AcquireOwnerReference();
-                            owned = true;
-                            var visualCenter = _panPreviewVisualCenter ?? progressCandidate.Snapshot.Camera.Center;
-                            var candidateViewport = progressCandidate.Frame.Viewport;
-                            var outputViewport = new ViewportSnapshot(
-                                new CameraState(
-                                    WebMercator.Project(visualCenter),
-                                    candidateViewport.Camera.Zoom,
-                                    candidateViewport.Camera.BearingDegrees,
-                                    candidateViewport.Camera.PaddingLogical),
-                                candidateViewport.Metrics);
-                            var previousOffset = PanPreviewOffset(basis.Viewport, visualCenter);
-                            var candidateOffset = PanPreviewOffset(candidateViewport, visualCenter);
-                            var replacement = PanPreviewImage.CaptureProgress(
-                                progressLifetime, basis, outputViewport, previousOffset, candidateOffset,
-                                candidateTraceContext);
-                            if (_panPreviewRetainedBase is null)
-                            {
-                                if (!basis.TryAcquire()) throw new ObjectDisposedException(nameof(PanPreviewImage));
-                                _panPreviewRetainedBase = basis;
-                            }
-                            SetPanPreviewImage(replacement);
-                            retainedPreview.Dispose();
-                            PanPreviewCompositedIncompleteForTesting++;
-                        }
-                        catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
-                        {
-                            if (candidateTraceContext is { } failedProgressTrace)
-                                RecordFrameTrace(failedProgressTrace.Event(
-                                    FrameTraceStage.Image,
-                                    FrameTraceReason.ImageAbsent,
-                                    error: FrameTraceClassification.Classify(exception)));
-                            _presentationAdapter.RecordRenderStageFault(exception);
-                            if (!owned) progressCandidate.Frame.Dispose();
-                        }
+                        QueueProgressCapture(progressCandidate);
                         RenderPanPreview(context);
                         return true;
                     }
@@ -3580,6 +3548,12 @@ public sealed partial class MapControl
         finally
         {
             _adapterTransferInProgress = false;
+            if (_pendingProgressCandidate is not null && _adapterPendingRender
+                && _adapterPresentationTransaction is not { Outcome: AdapterTransactionOutcome.Active })
+            {
+                _adapterPendingRender = false;
+                RequestAdapterInvalidateAfterRender();
+            }
         }
     }
 

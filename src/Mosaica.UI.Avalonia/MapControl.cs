@@ -896,6 +896,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
+        _panInteractionEpoch = new object();
+        InvalidatePanBufferGeneration();
         _presentationAdapter?.ClearDrawnMappingForPan();
         _panPreviewMovementDisabled = !TryPrepareRetainedPreviewForPress();
         _isPanning = true;

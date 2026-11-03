@@ -45,9 +45,11 @@ ScaffoldingReadMe.txt
 # Local settings of coding assistants
 .claude/
 .codex/
+/.codex-localappdata-final/
+/.tmp-*/
 
 # Plans and decision records (kept outside the repository)
-docs/
+/docs/
 
 # Others
 ~$*

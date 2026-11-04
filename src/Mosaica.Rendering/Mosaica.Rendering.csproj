@@ -10,8 +10,6 @@
     <InternalsVisibleTo Include="Mosaica.Rendering.Skia" />
     <InternalsVisibleTo Include="Mosaica.Rendering.Tests" />
     <InternalsVisibleTo Include="Mosaica.Rendering.Skia.Tests" />
-    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia.Tests" />
-    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia" />
     <InternalsVisibleTo Include="Mosaica.UI.Avalonia.Tests" />
     <InternalsVisibleTo Include="Mosaica.UI.Avalonia" />
     <InternalsVisibleTo Include="Mosaica.Hosting.Skia" />

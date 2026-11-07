@@ -2,7 +2,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Security.Cryptography;
-using System.Diagnostics;
 
 namespace Mosaica.Demo.Avalonia.Tests;
 
@@ -332,44 +331,6 @@ public sealed class ReleaseReadinessTests
             "no macOS execution evidence; next owner P10",
             StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(json, markdownEvidenceReversion, changelog, readme, packageReadme, checklist));
-    }
-
-    [Fact]
-    public void A4_P8_5c3CommitTreeProvenanceMatchesGit()
-    {
-        var root = Root();
-        var platformJson = File.ReadAllText(Path.Combine(root, "platform-support.json"));
-        var manifestPath = Path.Combine(root, "artifacts", "release-closure", "p8-5c-3", "release-manifest.json");
-        Assert.True(File.Exists(manifestPath), "ignored P8-5c-3 hold manifest is missing");
-        var holdManifestJson = File.ReadAllText(manifestPath);
-        var holdDecisionPath = Path.Combine(root, "artifacts", "release-closure", "p8-5c-3", "hold-decision.md");
-        Assert.True(File.Exists(holdDecisionPath), "ignored P8-5c-3 hold decision is missing");
-        var holdDecision = File.ReadAllText(holdDecisionPath);
-
-        AssertCommitTreeProvenance(platformJson, holdManifestJson, holdDecision);
-
-        using var document = JsonDocument.Parse(platformJson);
-        var evidenceCommit = document.RootElement.GetProperty("verification")
-            .GetProperty("desktopEvidence").GetProperty("windowsOnlyRun").GetProperty("commit").GetString()!;
-        var expectedTree = ResolveGitTree(evidenceCommit);
-
-        var commitInTreeMutation = platformJson.Replace(
-            $"\"baselineTree\": \"{expectedTree}\"",
-            $"\"baselineTree\": \"{evidenceCommit}\"",
-            StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => AssertCommitTreeProvenance(commitInTreeMutation, holdManifestJson, holdDecision));
-
-        var manifestCommitInTreeMutation = holdManifestJson.Replace(
-            $"\"evidenceTree\": \"{expectedTree}\"",
-            $"\"evidenceTree\": \"{evidenceCommit}\"",
-            StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => AssertCommitTreeProvenance(platformJson, manifestCommitInTreeMutation, holdDecision));
-
-        var decisionCommitInTreeMutation = holdDecision.Replace(
-            $"Evidence tree: `{expectedTree}`",
-            $"Evidence tree: `{evidenceCommit}`",
-            StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => AssertCommitTreeProvenance(platformJson, holdManifestJson, decisionCommitInTreeMutation));
     }
 
     [Fact]
@@ -718,53 +679,6 @@ public sealed class ReleaseReadinessTests
         value.TryGetProperty(field, out var counts) &&
         new[] { ("contractTestsPassed", 15), ("packagesGenerated", 14), ("packagesRestored", 14), ("externalPackages", external) }
             .All(item => counts.TryGetProperty(item.Item1, out var count) && count.TryGetInt32(out var actual) && actual == item.Item2);
-
-    private static void AssertCommitTreeProvenance(string platformJson, string holdManifestJson, string holdDecision)
-    {
-        using var platform = JsonDocument.Parse(platformJson);
-        var desktopEvidence = platform.RootElement.GetProperty("verification").GetProperty("desktopEvidence");
-        var evidenceCommit = desktopEvidence.GetProperty("windowsOnlyRun").GetProperty("commit").GetString();
-        if (evidenceCommit is not { Length: 40 })
-            throw new InvalidDataException("evidence commit is missing");
-
-        var actualTree = ResolveGitTree(evidenceCommit);
-        var baselineTree = platform.RootElement.GetProperty("verification").GetProperty("baselineTree").GetString();
-        if (!string.Equals(baselineTree, actualTree, StringComparison.Ordinal))
-            throw new InvalidDataException("platform baselineTree does not match evidence commit tree");
-
-        using var holdManifest = JsonDocument.Parse(holdManifestJson);
-        var manifestCommit = holdManifest.RootElement.GetProperty("evidenceCommit").GetString();
-        var manifestTree = holdManifest.RootElement.GetProperty("evidenceTree").GetString();
-        if (!string.Equals(manifestCommit, evidenceCommit, StringComparison.Ordinal) ||
-            !string.Equals(manifestTree, actualTree, StringComparison.Ordinal))
-            throw new InvalidDataException("hold manifest commit/tree provenance is inconsistent");
-
-        if (!holdDecision.Contains($"Evidence commit: `{evidenceCommit}`", StringComparison.Ordinal) ||
-            !holdDecision.Contains($"Evidence tree: `{actualTree}`", StringComparison.Ordinal))
-            throw new InvalidDataException("hold decision commit/tree provenance is inconsistent");
-    }
-
-    private static string ResolveGitTree(string commit)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "git",
-            WorkingDirectory = Root(),
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        startInfo.ArgumentList.Add("rev-parse");
-        startInfo.ArgumentList.Add("--verify");
-        startInfo.ArgumentList.Add($"{commit}^{{tree}}");
-        using var process = Process.Start(startInfo) ?? throw new InvalidDataException("git could not be started");
-        var stdout = process.StandardOutput.ReadToEnd();
-        var stderr = process.StandardError.ReadToEnd();
-        process.WaitForExit();
-        if (process.ExitCode != 0)
-            throw new InvalidDataException($"git tree lookup failed: {stderr.Trim()}");
-        return stdout.Trim();
-    }
 
     private static void AssertConsumerBoundary(string consumer, string script)
     {

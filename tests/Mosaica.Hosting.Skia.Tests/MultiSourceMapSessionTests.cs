@@ -15,7 +15,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class MultiSourceMapSessionTests
 {
-    [Fact]
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task OldOnlyNotFoundRetainsRuntimeWithOverlappingReadyNewCoverage(bool oldOnlyNotFound)
@@ -195,6 +195,7 @@ public sealed class MultiSourceMapSessionTests
         using var after = await AcquireAsync(session, f => f.IsComplete && f.Viewport == moved);
     }
 
+    [Fact]
     public async Task BackgroundWhileBranchPendingRemainsIncompleteThenCompletes()
     {
         var context = StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes("""
@@ -480,34 +481,55 @@ public sealed class MultiSourceMapSessionTests
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData("BeginFrame")]
-    [InlineData("DrawTileLayerSlice")]
-    [InlineData("DrawLabels")]
-    [InlineData("DisposeInRender")]
-    public async Task R0_C1_StageTimingCapturesReachedStagesAndKeepsPrimaryAndLifetime(string? faultStage)
+    [InlineData(null, false)]
+    [InlineData("BeginFrame", false)]
+    [InlineData("DrawTileLayerSlice", false)]
+    [InlineData("DrawTileLayerSlice", true)]
+    [InlineData("DrawLabels", false)]
+    [InlineData("DisposeInRender", false)]
+    public async Task R0_C1_StageTimingCapturesReachedStagesAndKeepsPrimaryAndLifetime(
+        string? faultStage, bool canonicalFallback)
     {
         var context = GlobalMixedLabelContext();
         var queue = new RecordingR0Queue();
-        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        using var refusedCache = canonicalFallback ? new GeometryRasterCache(0, maximumBytes: 0) : null;
+        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport(),
+            geometryRasterCacheForTesting: refusedCache);
         session.SetContent(context.Style, new StyleRuntimeBinding(context, new FoundGlyphResolver()),
             [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
         session.StartWithCorrelation(CreateSubmissionCorrelation(queue));
         using var frame = await AcquireAsync(session, static f => f.IsComplete && f.LabelPlanForTesting.Placements.Count > 0);
         var count = frame.LabelPlanForTesting.Placements.Count;
         var expected = new InvalidOperationException("primary draw failure");
+        var oldStage = MultiSourceMapFrame.RenderStageObserverForTesting;
+        var oldLayer = SkiaTileRenderer.LayerDrawObserverForTesting;
+        var oldPath = MultiSourceMapFrame.GeometryRasterPathObserverForTesting;
+        var paths = new List<string>();
+        MultiSourceMapFrame.GeometryRasterPathObserverForTesting = paths.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = _ =>
+        {
+            if (faultStage == "DrawTileLayerSlice") throw expected;
+        };
         MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
         {
             if (faultStage == "DisposeInRender" && stage == "DrawLabels") frame.Dispose();
-            if (stage == faultStage) throw expected;
+            if (stage == faultStage && faultStage != "DrawTileLayerSlice") throw expected;
         };
         try
         {
             using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
             if (faultStage is null or "DisposeInRender") frame.Render(surface);
             else Assert.Same(expected, Assert.Throws<InvalidOperationException>(() => frame.Render(surface)));
+            Assert.False(surface.IsFrameActive);
         }
-        finally { MultiSourceMapFrame.RenderStageObserverForTesting = null; }
+        finally
+        {
+            MultiSourceMapFrame.RenderStageObserverForTesting = oldStage;
+            SkiaTileRenderer.LayerDrawObserverForTesting = oldLayer;
+            MultiSourceMapFrame.GeometryRasterPathObserverForTesting = oldPath;
+        }
+        if (faultStage == "DrawTileLayerSlice")
+            Assert.Equal(canonicalFallback ? new[] { "Miss", "BuildRefused" } : new[] { "Miss" }, paths);
         var terminal = Assert.Single(queue.Events, e => e.Kind is R0InternalEventKind.DrawFault or R0InternalEventKind.SkiaDrawCompleted);
         var timing = Assert.IsType<R0RenderTiming>(terminal.RenderTiming);
         Assert.All(queue.Events.Where(e => e != terminal), e => Assert.Null(e.RenderTiming));
@@ -522,12 +544,14 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(faultStage != "BeginFrame", timing.GeometryTicks.HasValue);
         Assert.True(timing.GeometryTimingValid);
         var reachedSlices = faultStage is "BeginFrame" or "DrawTileLayerSlice" ? 0 : frame.Items.Count;
-        Assert.Equal(reachedSlices, timing.GeometryPrepareCount);
+        // The renderer fault occurs inside preparation, so that slice must still be cleaned up.
+        var preparedSlices = faultStage == "DrawTileLayerSlice" ? 1 : reachedSlices;
+        Assert.Equal(preparedSlices, timing.GeometryPrepareCount);
         Assert.Equal(reachedSlices, timing.GeometryDrawCount);
-        Assert.Equal(reachedSlices, timing.GeometryCleanupCount);
-        Assert.Equal(reachedSlices > 0, timing.GeometryPrepareTicks.HasValue);
+        Assert.Equal(preparedSlices, timing.GeometryCleanupCount);
+        Assert.Equal(preparedSlices > 0, timing.GeometryPrepareTicks.HasValue);
         Assert.Equal(reachedSlices > 0, timing.GeometryDrawTicks.HasValue);
-        Assert.Equal(reachedSlices > 0, timing.GeometryCleanupTicks.HasValue);
+        Assert.Equal(preparedSlices > 0, timing.GeometryCleanupTicks.HasValue);
         Assert.True(timing.GeometryTicks.GetValueOrDefault() >= timing.GeometryPrepareTicks.GetValueOrDefault()
             + timing.GeometryDrawTicks.GetValueOrDefault() + timing.GeometryCleanupTicks.GetValueOrDefault());
         Assert.Equal(faultStage is not ("BeginFrame" or "DrawTileLayerSlice"), timing.LabelsTicks.HasValue);
@@ -2194,6 +2218,12 @@ public sealed class MultiSourceMapSessionTests
 
         var stages = new List<string>();
         var previous = MultiSourceMapFrame.RenderStageObserverForTesting;
+        var geometryLayers = new List<string>();
+        var previousLayer = SkiaTileRenderer.LayerDrawObserverForTesting;
+        var labelDraws = new List<SkiaLabelDrawResourceDiagnosticsSnapshot>();
+        var previousLabelDraws = SkiaTileRenderer.LabelDrawResourceDiagnosticsForTesting;
+        SkiaTileRenderer.LabelDrawResourceDiagnosticsForTesting = labelDraws.Add;
+        SkiaTileRenderer.LayerDrawObserverForTesting = geometryLayers.Add;
         MultiSourceMapFrame.RenderStageObserverForTesting = stages.Add;
         try
         {
@@ -2203,11 +2233,17 @@ public sealed class MultiSourceMapSessionTests
         finally
         {
             MultiSourceMapFrame.RenderStageObserverForTesting = previous;
+            SkiaTileRenderer.LayerDrawObserverForTesting = previousLayer;
+            SkiaTileRenderer.LabelDrawResourceDiagnosticsForTesting = previousLabelDraws;
         }
-        Assert.Contains("DrawTileLayerSlice", stages);
+        Assert.NotEmpty(geometryLayers);
+        Assert.Equal(frame.Items.Select(item => context.Style.Layers[item.DocumentLayerIndex].Id), geometryLayers);
         Assert.Equal("DrawLabels", stages[^1]);
         Assert.Equal(1, stages.Count(static stage => stage == "DrawLabels"));
-        Assert.Equal(frame.Items.Count, stages.Count(static stage => stage == "DrawTileLayerSlice"));
+        Assert.Equal(frame.Items.Count, geometryLayers.Count);
+        var expectedGlyphDraws = plan.Placements.Sum(placement => placement.Glyphs.Count);
+        Assert.True(expectedGlyphDraws > 0);
+        Assert.Equal(expectedGlyphDraws, Assert.Single(labelDraws).GlyphDrawSubmitCount);
 
         frame.Dispose();
         frame.Dispose();
@@ -5342,7 +5378,8 @@ public sealed class MultiSourceMapSessionTests
         var resolver = new SequencedBlockingResolver();
         var binding = new StyleRuntimeBinding(context, resolver);
         await using var session = new MultiSourceMapSession(
-            HeadlessRenderTests.Viewport(),
+            new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(256, 256), 1)),
             glyphOptions: GlyphAssetManagerOptions.Create(
                 maxPendingFlights: 1,
                 maxReadyEntries: 3,
@@ -5358,13 +5395,84 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(1, resolver.CallCount);
         for (var index = 1; index <= 3; index++)
         {
-            resolver.ReleaseNext(StyleAssetResult.FromNotFound());
+            var request = resolver.Requests[index - 1];
+            var codePoint = request.Range switch
+            {
+                "0-255" => 65U,
+                "256-511" => 256U,
+                "512-767" => 512U,
+                _ => throw new InvalidOperationException($"Unexpected glyph range: {request.Range}"),
+            };
+            resolver.ReleaseNext(StyleAssetResult.FromFound(GlyphPbf(codePoint)));
             if (index == 1) await resolver.WaitForCallCountAsync(2);
             if (index == 2) await WaitForResolverCallAsync(session, resolver, 3);
         }
         using var complete = await AcquireAsync(session, static frame => frame.IsComplete);
         Assert.True(complete.InvalidationSequence > first.InvalidationSequence);
         Assert.Equal(3, resolver.CallCount);
+        Assert.Equal(new[] { "0-255", "256-511", "512-767" }, resolver.Requests.Select(request => request.Range).Order());
+        Assert.NotEmpty(complete.LabelPlanForTesting.Placements);
+        Assert.All(complete.LabelPlanForTesting.Placements, placement =>
+            Assert.Equal(new[] { 65, 256, 512 }, placement.Glyphs.Select(glyph => glyph.CodePoint)));
+        var stages = new List<string>();
+        var oldStage = MultiSourceMapFrame.RenderStageObserverForTesting;
+        try
+        {
+            MultiSourceMapFrame.RenderStageObserverForTesting = stages.Add;
+            _ = RenderMultiSourceFramePixels(complete);
+            Assert.Single(stages, stage => stage == "DrawLabels");
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = oldStage; }
+        using var geometry = SkiaRenderSurface.CreateOwned(complete.Viewport.Metrics);
+        using var labels = SkiaRenderSurface.CreateOwned(complete.Viewport.Metrics);
+        geometry.Canvas.Clear(SKColors.Transparent);
+        labels.Canvas.Clear(SKColors.Transparent);
+        complete.RenderSeparated(geometry, labels);
+        Assert.Contains(Pixels(labels), static pixel => (pixel >> 24) != 0);
+    }
+
+    [Fact]
+    public async Task TerminalMissingGlyphRangeExcludesLabelBundleWithoutBlockingMapCompletion()
+    {
+        const string json = """
+            {"version":8,"glyphs":"opaque/{fontstack}/{range}.pbf","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"fill","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#ff0000"}},
+              {"id":"label","type":"symbol","source":"a","source-layer":"land","layout":{"text-field":"AĀȀ","text-font":["Test"]}}]}
+            """;
+        var context = StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var resolver = new SequencedBlockingResolver();
+        await using var session = new MultiSourceMapSession(
+            new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(256, 256), 1)),
+            glyphOptions: GlyphAssetManagerOptions.Create(maxPendingFlights: 1,
+                maxReadyEntries: 3, maxFailureStates: 3, maxSuppressedKeys: 1));
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        using var partial = await AcquireAsync(session, static frame => !frame.IsComplete && frame.Items.Count > 0);
+        await resolver.WaitForCallCountAsync(1);
+        Assert.Equal("0-255", resolver.Requests[0].Range);
+        resolver.ReleaseNext(StyleAssetResult.FromNotFound());
+        await resolver.WaitForCallCountAsync(2);
+        Assert.Equal("256-511", resolver.Requests[1].Range);
+        resolver.ReleaseNext(StyleAssetResult.FromFound(GlyphPbf(256)));
+        using var complete = await AcquireAsync(session, static frame => frame.IsComplete);
+        Assert.Empty(complete.LabelPlanForTesting.Placements);
+        Assert.NotEmpty(complete.Items);
+        Assert.Contains(RenderMultiSourceFramePixels(complete), static pixel => pixel != 0);
+        for (var index = 0; index < 3; index++)
+        {
+            // No new invalidation need produce a frame, but any emitted frame must remain complete.
+            using var repeated = session.TryAcquireFrame();
+            if (repeated is not null)
+            {
+                Assert.True(repeated.IsComplete);
+                Assert.Empty(repeated.LabelPlanForTesting.Placements);
+            }
+        }
+        Assert.Equal(new[] { "0-255", "256-511" }, resolver.Requests.Select(request => request.Range));
+        Assert.Equal(2, resolver.CallCount);
     }
 
     [Fact]
@@ -5391,7 +5499,77 @@ public sealed class MultiSourceMapSessionTests
     }
 
     [Fact]
-    public async Task D0a_TransientGlyphFailureRemainsPartialUntilOwnerInvalidatesAndRetries()
+    public async Task FinalBranchCompletionNotifiesAfterEarlierProgressWasCapturedIncomplete()
+    {
+        var (style, binding) = SingleStyle();
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(0, WebMercator.WorldExtentMeters / 2), 1, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 128), 1));
+        var source = new ControlledNoDataSource();
+        using var monitorPaused = new ManualResetEventSlim();
+        using var resumeMonitor = new ManualResetEventSlim();
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(style, binding,
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), source)]);
+        var initialNotice = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var progressNotice = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finalNotice = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var notifications = 0;
+        session.FrameInvalidated += (_, args) =>
+        {
+            switch (Interlocked.Increment(ref notifications))
+            {
+                case 1: initialNotice.TrySetResult(); break;
+                case 2: progressNotice.TrySetResult(); break;
+                default: finalNotice.TrySetResult(args.Sequence); break;
+            }
+        };
+        session.AfterBranchProgressInvalidationQueuedForTesting = _ =>
+        {
+            monitorPaused.Set();
+            Assert.True(resumeMonitor.Wait(TimeSpan.FromSeconds(5)));
+        };
+        try
+        {
+            session.Start();
+            var branch = Assert.Single(session.BranchesForTesting);
+            var tiles = branch.Targets.Select(item => item.Tile).Distinct().OrderBy(tile => tile.X).ToArray();
+            Assert.Equal(2, tiles.Length);
+            await initialNotice.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            source.Release(tiles[0]);
+            Assert.True(monitorPaused.Wait(TimeSpan.FromSeconds(5)));
+            await progressNotice.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(TileLoadOutcomeKind.Pending, branch.Handle!.TryAcquire(tiles[1]).Outcome.Kind);
+            Assert.False(branch.Capture().IsComplete);
+            using var incomplete = session.TryAcquireFrame();
+            Assert.Null(incomplete);
+            var capturedSequence = session.InvalidationSequence;
+
+            source.Release(tiles[1]);
+            var terminal = await branch.Handle.WaitForOutcomeAsync(tiles[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(TileLoadOutcomeKind.NoData, terminal.Kind);
+            Assert.True(branch.Capture().IsComplete);
+            resumeMonitor.Set();
+            await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Completion must wake a renderer that already consumed the earlier progress signal.
+            var finalSequence = await finalNotice.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(finalSequence > capturedSequence);
+            using var complete = session.TryAcquireFrame();
+            Assert.NotNull(complete);
+            Assert.True(complete.IsComplete);
+        }
+        finally
+        {
+            resumeMonitor.Set();
+            source.ReleaseAll();
+            session.AfterBranchProgressInvalidationQueuedForTesting = null;
+        }
+    }
+
+    [Fact]
+    public async Task TransientGlyphFailureCompletesWithoutLabelAndExplicitInvalidationRestoresIt()
     {
         const string json = """
             {"version":8,"glyphs":"opaque/{fontstack}/{range}.pbf","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
@@ -5399,19 +5577,36 @@ public sealed class MultiSourceMapSessionTests
               {"id":"label","type":"symbol","source":"a","source-layer":"land","layout":{"text-field":"A","text-font":["Test"]}}]}
             """;
         var context = StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
-        var resolver = new TransientThenTerminalResolver(glyph: true);
-        await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
+        var resolver = new SequencedBlockingResolver();
+        var viewport = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        await using var session = new MultiSourceMapSession(viewport);
         session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver),
             [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
         session.Start();
         await WaitForAllBranchOutcomesAsync(session);
         using var partial = await AcquireAsync(session, static frame => !frame.IsComplete && frame.Items.Count != 0);
-        await resolver.FirstCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        using var stillPartial = await AcquireAsync(session, static frame => !frame.IsComplete && frame.Items.Count != 0);
+        await resolver.WaitForCallCountAsync(1);
+        resolver.ReleaseNext(StyleAssetResult.FromFailure(
+            new FailureInfo("transient glyph"), StyleAssetRetryDisposition.Transient));
+        using var withoutLabel = await AcquireAsync(session, static frame => frame.IsComplete && frame.Items.Count > 0);
+        Assert.Empty(withoutLabel.LabelPlanForTesting.Placements);
+        Assert.Contains(RenderMultiSourceFramePixels(withoutLabel), static pixel => pixel != 0);
+        Assert.Equal(1, resolver.CallCount);
         session.RuntimeForTesting!.InvalidateGlyphDemandForTesting(["Test"], 65);
-        using var complete = await AcquireAsync(session, static frame => frame.IsComplete);
-        Assert.Equal(2, resolver.GlyphCalls);
+        await WaitForResolverCallAsync(session, resolver, 2);
+        resolver.ReleaseNext(StyleAssetResult.FromFound(GlyphPbf(65)));
+        using var complete = await AcquireAsync(session, static frame => frame.IsComplete && frame.LabelPlanForTesting.Placements.Count > 0);
+        Assert.Equal(2, resolver.CallCount);
+        Assert.Equal(new[] { "0-255", "0-255" }, resolver.Requests.Select(request => request.Range));
         Assert.Equal(partial.SubmissionRevision, complete.SubmissionRevision);
+        Assert.Equal(withoutLabel.Generation, complete.Generation);
+        using var geometry = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        using var labels = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        geometry.Canvas.Clear(SKColors.Transparent);
+        labels.Canvas.Clear(SKColors.Transparent);
+        complete.RenderSeparated(geometry, labels);
+        Assert.Contains(Pixels(labels), static pixel => (pixel >> 24) != 0);
     }
 
     [Fact]
@@ -8693,6 +8888,24 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    private sealed class ControlledNoDataSource : IMvtTileSource
+    {
+        private readonly ConcurrentDictionary<TileId, TaskCompletionSource> _releases = new();
+        public MvtTileSourceDescriptor Descriptor { get; } = new("a", new TilePyramidSpec(0, 4, true));
+        private TaskCompletionSource Gate(TileId tile) => _releases.GetOrAdd(tile,
+            static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        {
+            await Gate(tile).Task.WaitAsync(cancellationToken);
+            return MvtFetchResult.FromNoData(tile, NoDataReason.NotFound);
+        }
+        internal void Release(TileId tile) => Gate(tile).TrySetResult();
+        internal void ReleaseAll()
+        {
+            foreach (var gate in _releases.Values) gate.TrySetResult();
+        }
+    }
+
     private sealed class ControlledParitySource(string id, int expectedTargetCount) : IMvtTileSource
     {
         private readonly HeadlessRenderTests.DataSource _inner = new();
@@ -9052,6 +9265,8 @@ public sealed class MultiSourceMapSessionTests
     private sealed class SequencedBlockingResolver : IStyleAssetResolver
     {
         private readonly System.Collections.Concurrent.ConcurrentQueue<TaskCompletionSource<StyleAssetResult>> _pending = new();
+        private readonly ConcurrentQueue<GlyphAssetBindingRequest> _requests = new();
+        internal GlyphAssetBindingRequest[] Requests => _requests.ToArray();
         private int _callCount;
         internal int CallCount => Volatile.Read(ref _callCount);
         public async ValueTask<StyleAssetResult> ResolveAsync(
@@ -9059,6 +9274,7 @@ public sealed class MultiSourceMapSessionTests
         {
             var source = new TaskCompletionSource<StyleAssetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             _pending.Enqueue(source);
+            _requests.Enqueue(request);
             Interlocked.Increment(ref _callCount);
             return await source.Task.WaitAsync(cancellationToken);
         }

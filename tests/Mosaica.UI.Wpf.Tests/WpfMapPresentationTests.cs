@@ -1242,9 +1242,7 @@ public sealed class WpfMapPresentationTests
             .GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic)
             .Single()
             .Invoke([0UL, resolution]);
-        return (MapSnapshot)typeof(MapSnapshot)
-            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
-            .Single(method => method.Name == "Create")
+        return (MapSnapshot)SnapshotFactory()
             .Invoke(null, [
                 revision,
                 false,
@@ -1253,13 +1251,11 @@ public sealed class WpfMapPresentationTests
                 null,
                 Array.Empty<string>(),
                 attribution,
-                Array.Empty<MapOverlay>()])!;
+                Array.Empty<MapOverlay>(), null])!;
     }
 
     private static MapSnapshot AsRunning(MapSnapshot snapshot) =>
-        (MapSnapshot)typeof(MapSnapshot)
-            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
-            .Single(method => method.Name == "Create")
+        (MapSnapshot)SnapshotFactory()
             .Invoke(null, [
                 snapshot.Revision,
                 true,
@@ -1268,7 +1264,9 @@ public sealed class WpfMapPresentationTests
                 snapshot.Content,
                 snapshot.VisibleSourceIds,
                 snapshot.Attribution,
-                snapshot.Overlays])!;
+                snapshot.Overlays,
+                typeof(MapSnapshot).GetProperty("InputOriginSequence", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(snapshot)])!;
 
     private static MapSnapshot CreateRunningSnapshot(
         ulong revision,
@@ -1289,9 +1287,7 @@ public sealed class WpfMapPresentationTests
             .GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic)
             .Single()
             .Invoke([revision, resolution]);
-        return (MapSnapshot)typeof(MapSnapshot)
-            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
-            .Single(method => method.Name == "Create")
+        return (MapSnapshot)SnapshotFactory()
             .Invoke(null, [
                 revision,
                 true,
@@ -1300,7 +1296,11 @@ public sealed class WpfMapPresentationTests
                 content,
                  visibleSourceIds ?? new[] { "s" },
                 attribution,
-                Array.Empty<MapOverlay>()])!;
+                Array.Empty<MapOverlay>(), null])!;
     }
+
+    private static MethodInfo SnapshotFactory() => typeof(MapSnapshot)
+        .GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
+        .Single(method => method.Name == "Create" && method.GetParameters().Length == 9);
 
 }

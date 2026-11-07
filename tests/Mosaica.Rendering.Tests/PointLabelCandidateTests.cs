@@ -4664,11 +4664,10 @@ public sealed class PointLabelCandidateTests
         Assert.Equal(0, prepared.CapabilityLedgerCount);
     }
 
-    [Fact]
+    [OptInEnvironmentFact("MOSAICA_STYLE_FIXTURE")]
     public async Task PrepareFrame_FixtureGateCoversAllSymbolZOrderAndRuntimeCandidates()
     {
         var path = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
-        if (string.IsNullOrWhiteSpace(path)) return;
         Assert.True(File.Exists(path));
 
         using var document = JsonDocument.Parse(File.ReadAllBytes(path));

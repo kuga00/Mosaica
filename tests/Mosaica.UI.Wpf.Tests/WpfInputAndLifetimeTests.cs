@@ -572,9 +572,9 @@ public sealed class WpfInputAndLifetimeTests
             .Invoke([0UL, emptyResolution]);
         return (MapSnapshot)typeof(MapSnapshot)
             .GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
-            .Single(method => method.Name == "Create")
+            .Single(method => method.Name == "Create" && method.GetParameters().Length == 9)
             .Invoke(null, [0UL, false, new MapCamera(new LngLat(0, 0), 2),
                 new MapViewport(320, 200, 1), null, Array.Empty<string>(), attribution,
-                Array.Empty<MapOverlay>()])!;
+                Array.Empty<MapOverlay>(), null])!;
     }
 }

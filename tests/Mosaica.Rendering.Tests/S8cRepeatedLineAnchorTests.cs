@@ -1493,11 +1493,11 @@ public sealed class S8cRepeatedLineAnchorTests
         }
     }
 
-    [Fact]
+    [OptInEnvironmentFact("MOSAICA_STYLE_FIXTURE")]
     public async Task A10_FixtureLineSpacingProducesMultipleCandidatesWhenAvailable()
     {
         var fixture = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
-        if (string.IsNullOrWhiteSpace(fixture) || !File.Exists(fixture)) return;
+        Assert.True(File.Exists(fixture), $"Fixture does not exist: {fixture}");
         var context = StyleDocumentContext.Load(File.ReadAllBytes(fixture), new StyleBaseLocation("fixture"));
         await using var runtime = CreateRuntimeFromContext(context);
         var geometry = HorizontalLine(4096);
@@ -1528,11 +1528,11 @@ public sealed class S8cRepeatedLineAnchorTests
             static group => Assert.Contains(group, static candidate => candidate.Layout.RepeatOrdinal == 0));
     }
 
-    [Fact]
+    [OptInEnvironmentFact("MOSAICA_STYLE_FIXTURE")]
     public async Task S8c2_A11_FixtureWaterLineSeamDedupesSameWrapAndRetainsWorldCopy()
     {
         var fixture = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
-        if (string.IsNullOrWhiteSpace(fixture) || !File.Exists(fixture)) return;
+        Assert.True(File.Exists(fixture), $"Fixture does not exist: {fixture}");
         var context = StyleDocumentContext.Load(File.ReadAllBytes(fixture), new StyleBaseLocation("fixture"));
         await using var runtime = CreateRuntimeFromContext(context);
         var properties = new Dictionary<string, MvtValue>

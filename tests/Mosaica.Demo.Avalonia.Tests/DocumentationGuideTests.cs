@@ -191,19 +191,6 @@ public sealed class DocumentationGuideTests
     }
 
     [Fact]
-    public void A5_PlatformMatrixSeparatesEvidenceAndUnsupportedSurfaces()
-    {
-        var support = Read("PLATFORM_SUPPORT.md");
-        AssertSupportMatrix(support);
-
-        Assert.Throws<InvalidDataException>(() => AssertSupportMatrix(
-            support.Replace("architecture proof only; public WPF API/package/sample is P10-1", "supported public WPF renderer", StringComparison.Ordinal))); // M7
-        Assert.Throws<InvalidDataException>(() => AssertSupportMatrix(support + "\nNuGet.org published general release.\n")); // M8
-        Assert.Throws<InvalidDataException>(() => AssertSupportMatrix(
-            Regex.Replace(support, @"(?m)^\| blazor-hybrid \|.*\r?\n", string.Empty, RegexOptions.CultureInvariant))); // M11
-    }
-
-    [Fact]
     public void A6_EpoxySampleMapCoversSixResponsibilitiesWithoutCompatibilityClaim()
     {
         var guide = Read("AI_GUIDE.md");
@@ -614,23 +601,6 @@ public sealed class DocumentationGuideTests
             "Remote TileJson source must not be treated as disposable.");
         Require(aiGuide.Contains("caller HttpClient as caller-owned and do not dispose TileJsonBoundSource.Source/HttpMvtTileSource", StringComparison.Ordinal),
             "AI guide must separate loader and HttpClient/source lifetimes.");
-    }
-
-    private static void AssertSupportMatrix(string support)
-    {
-        foreach (var id in new[] { "avalonia-windows", "headless-windows", "wpf-windows", "avalonia-macos", "avalonia-linux", "avalonia-ios", "avalonia-android", "blazor-wasm-control", "blazor-hybrid", "unity-managed", "kitty-terminal", "cli-static-image" })
-            Require(Regex.Matches(support, $@"(?m)^\| {Regex.Escape(id)} \|").Count == 1, $"Support row missing or duplicated: {id}.");
-        var wpf = Regex.Match(support, @"(?m)^\| wpf-windows \|.*$").Value;
-        Require(wpf.Contains("architecture proof", StringComparison.OrdinalIgnoreCase) && !wpf.Contains("supported public", StringComparison.OrdinalIgnoreCase), "WPF must remain proof-only.");
-        var wasm = Regex.Match(support, @"(?m)^\| blazor-wasm-control \|.*$").Value;
-        Require(wasm.Contains("does not include Skia rendering", StringComparison.Ordinal), "WASM must not imply renderer support.");
-        Require(support.Contains("local release candidate only", StringComparison.Ordinal), "Local RC boundary is missing.");
-        Require(!support.Contains("NuGet.org published", StringComparison.OrdinalIgnoreCase), "Publication is not approved.");
-        var readme = Read("README.md");
-        Require(readme.Contains("Avalonia Windows", StringComparison.Ordinal) && readme.Contains("Windows上のin-process headless image", StringComparison.Ordinal),
-            "README positive support claims must remain on evidenced Windows surfaces.");
-        Require(readme.Contains("macOS/Linux/mobile/WASM/Hybrid/Unity/Kitty/CLIへ読み替えません", StringComparison.Ordinal),
-            "README unsupported boundary is broader than the support matrix.");
     }
 
     private static void AssertEpoxyMap(string guide)

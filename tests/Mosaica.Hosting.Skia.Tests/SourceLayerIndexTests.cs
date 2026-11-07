@@ -20,10 +20,10 @@ public sealed class SourceLayerIndexTests(ITestOutputHelper output)
     public async Task SkippedLayersPreserveDocumentIndicesAndActualDrawing(bool leading, bool middle)
     {
         var layers = new List<string>();
-        if (leading) layers.Add("""{"id":"skip-leading","type":"background"}""");
+        if (leading) layers.Add("""{"id":"skip-leading","type":"raster"}""");
         var redIndex = layers.Count;
         layers.Add("""{"id":"red","type":"fill","source":"a","source-layer":"red","paint":{"fill-color":"#ff0000"}}""");
-        if (middle) layers.Add("""{"id":"skip-middle","type":"background"}""");
+        if (middle) layers.Add("""{"id":"skip-middle","type":"raster"}""");
         var blueIndex = layers.Count;
         layers.Add("""{"id":"blue","type":"fill","source":"a","source-layer":"blue","paint":{"fill-color":"#0000ff"}}""");
         var json = "{\"version\":8,\"sources\":{\"a\":{\"type\":\"vector\",\"tiles\":[\"tile\"]}},\"layers\":["
@@ -33,6 +33,7 @@ public sealed class SourceLayerIndexTests(ITestOutputHelper output)
         var skipped = context.Style.Diagnostics.Where(d => d.Disposition == DiagnosticDisposition.SkipLayer).ToArray();
         Assert.Equal((leading ? 1 : 0) + (middle ? 1 : 0), skipped.Length);
         Assert.All(skipped, d => Assert.Equal(StyleErrorCode.Unsupported, d.Code));
+        Assert.All(skipped, d => Assert.Contains("Layer type 'raster' is unsupported", d.Message));
         var view = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(256, 256), 1));
         var assets = new NoAssets();
@@ -91,6 +92,46 @@ public sealed class SourceLayerIndexTests(ITestOutputHelper output)
                 SkiaTileRenderer.LayerDrawObserverForTesting = oldLayer;
                 MultiSourceMapFrame.GeometryRasterPathObserverForTesting = oldPath;
             }
+        }
+    }
+
+    [Fact]
+    public async Task LeadingBackgroundCompilesAndRendersBehindDocumentIndexedGeometry()
+    {
+        const string json = """
+            {"version":8,"sources":{"a":{"type":"vector","tiles":["tile"]}},"layers":[
+              {"id":"background","type":"background","paint":{"background-color":"#00ff00"}},
+              {"id":"red","type":"fill","source":"a","source-layer":"red","paint":{"fill-color":"#ff0000"}},
+              {"id":"blue","type":"fill","source":"a","source-layer":"blue","paint":{"fill-color":"#0000ff"}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        Assert.Empty(context.Style.Diagnostics);
+        Assert.Equal(new[] { "red", "blue" }, context.Style.Layers.Select(layer => layer.Id));
+        var view = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        var assets = new NoAssets();
+        await using var session = new MultiSourceMapSession(view);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, assets),
+            [MultiSourceBranchBinding.Create(Guid.NewGuid(), "a", new TwoPolygons())]);
+        session.Start();
+        await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (true)
+        {
+            timeout.Token.ThrowIfCancellationRequested();
+            using var frame = session.TryAcquireFrame();
+            if (frame?.IsComplete != true) { await Task.Delay(10, timeout.Token); continue; }
+            Assert.Equal(new[] { 1, 2 }, frame.Items.Select(item => item.DocumentLayerIndex));
+            using var surface = SkiaRenderSurface.CreateOwned(view.Metrics);
+            surface.Canvas.Clear(SKColors.White);
+            frame.Render(surface);
+            Assert.Equal(new[] { SKColors.Red, SKColors.Blue, SKColors.Blue, SKColors.Lime }, ReadColors(surface));
+            surface.Canvas.Clear(SKColors.White);
+            frame.Render(surface);
+            Assert.Equal(new[] { SKColors.Red, SKColors.Blue, SKColors.Blue, SKColors.Lime }, ReadColors(surface));
+            Assert.False(surface.IsFaulted);
+            Assert.Equal(0, assets.Calls);
+            break;
         }
     }
 

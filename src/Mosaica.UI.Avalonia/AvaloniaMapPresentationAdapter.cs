@@ -684,6 +684,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal bool RequestViewport(MapViewport viewport) =>
         EmitInput(null, viewport, null);
 
+    // True when this viewport is the adapter's latest viewport input, either
+    // because it was just sent or because it was already current. False when
+    // the adapter refused it, for example before the session has started.
+    internal bool HoldsViewport(MapViewport viewport)
+    {
+        lock (_gate) return _lastInputViewport == viewport;
+    }
+
     internal bool RequestRelativeZoom(double zoomDelta, ScreenPoint anchor)
     {
         if (!double.IsFinite(zoomDelta)) throw new ArgumentOutOfRangeException(nameof(zoomDelta));
@@ -3471,12 +3479,15 @@ public sealed partial class MapControl
         return true;
     }
 
-    private bool RequestAdapterViewport(SizeD size, double scale)
+    private bool RequestAdapterViewport(SizeD size, double scale, out bool delivered)
     {
+        delivered = false;
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
-        if (_presentationAdapter!.RequestViewport(new MapViewport(size.Width, size.Height, scale))
+        var viewport = new MapViewport(size.Width, size.Height, scale);
+        if (_presentationAdapter!.RequestViewport(viewport)
             && _panPreviewImage is not null)
             ClearPanPreview();
+        delivered = _presentationAdapter.HoldsViewport(viewport);
         return true;
     }
 

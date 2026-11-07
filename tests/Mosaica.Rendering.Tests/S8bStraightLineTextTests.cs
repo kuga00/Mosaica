@@ -838,11 +838,11 @@ public sealed class S8bStraightLineTextTests
         Assert.Equal("Ā", result.Candidates[0].Layout.Text);
     }
 
-    [Fact]
+    [OptInEnvironmentFact("MOSAICA_STYLE_FIXTURE")]
     public async Task A10_FixtureWaterLineTemplatesResolveTheirOriginalFeatureKeys()
     {
         var fixture = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
-        if (string.IsNullOrWhiteSpace(fixture) || !File.Exists(fixture)) return;
+        Assert.True(File.Exists(fixture), $"Fixture does not exist: {fixture}");
 
         var collector = new LabelPathDiagnosticCollector();
         var sink = new Sink();

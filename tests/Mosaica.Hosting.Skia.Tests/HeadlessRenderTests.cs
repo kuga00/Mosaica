@@ -151,14 +151,29 @@ public sealed class HeadlessRenderTests
         frame.Dispose();
     }
 
-    [Fact]
-    public async Task A13_TryAcquireFrameUsesOnePermitForSmallAndLargeSymbolWorkAndRenderIsDrawOnly()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A13_TryAcquireFrameUsesOnePermitForSmallAndLargeSymbolWorkAndRenderIsDrawOnly(bool holdVisibleTile)
     {
-        await using var small = await PermitGateFixture.CreateAsync(featureCount: 1);
+        await using var small = await PermitGateFixture.CreateAsync(featureCount: 1, holdVisibleTile);
         await using var many = await PermitGateFixture.CreateAsync(featureCount: 12);
 
-        using var smallFrame = await small.AcquireFrameAsync();
+        if (holdVisibleTile) await small.WaitForOtherTilesAsync();
+        var captured = new List<MapSessionFrameObservation>();
+        ((IMapSessionDiagnosticsBridge)small.Session).SetFrameObserver(captured.AddRange);
+
+        var acquireSmall = small.AcquireFrameAsync();
+        if (holdVisibleTile)
+        {
+            Assert.False(acquireSmall.IsCompleted);
+            Assert.Empty(captured);
+            small.Source.ReleaseVisibleTile();
+        }
+        using var smallFrame = await acquireSmall;
         using var manyFrame = await many.AcquireFrameAsync();
+        Assert.Contains(captured, observation => observation.Placement.Tile == small.Source.HeldTile && observation.Included);
+        Assert.Equal(4, captured.Count(observation => observation.Included));
 
         var smallPermitDelta = small.LastAcquirePermitDelta;
         var manyPermitDelta = many.LastAcquirePermitDelta;
@@ -2083,7 +2098,7 @@ public sealed class HeadlessRenderTests
         internal TileLoadCoordinator<SkiaPreparedTile> Coordinator { get; }
         internal long LastAcquirePermitDelta { get; private set; }
 
-        internal static Task<PermitGateFixture> CreateAsync(int featureCount)
+        internal static Task<PermitGateFixture> CreateAsync(int featureCount, bool holdVisibleTile = false)
         {
             const string json =
                 "{\"version\":8,\"glyphs\":\"glyph-root\",\"sprite\":\"sprite-root\",\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"labels\",\"type\":\"symbol\",\"source\":\"source\",\"source-layer\":\"labels\",\"layout\":{\"symbol-placement\":\"point\",\"text-field\":\"{name}\",\"text-font\":[\"A\"],\"text-size\":12,\"text-allow-overlap\":true,\"text-optional\":true,\"text-padding\":0,\"icon-image\":\"{icon}\",\"icon-size\":1,\"icon-allow-overlap\":true,\"icon-optional\":true,\"icon-padding\":0},\"paint\":{\"text-color\":\"#000000\",\"text-opacity\":1,\"icon-opacity\":1}}]}";
@@ -2091,7 +2106,7 @@ public sealed class HeadlessRenderTests
                 System.Text.Encoding.UTF8.GetBytes(json),
                 new StyleBaseLocation("permit-gate"));
             var counters = new GateCounters();
-            var source = new SymbolGateSource(featureCount);
+            var source = new SymbolGateSource(featureCount, holdVisibleTile);
             var session = new MapSession(Viewport());
             var bridge = (IMapSessionDiagnosticsBridge)session;
             bridge.SetRuntimeFactory((runtimeBinding, invalidate) =>
@@ -2160,8 +2175,25 @@ public sealed class HeadlessRenderTests
             return Task.FromResult(new PermitGateFixture(session, runtime, source, counters, coordinator));
         }
 
+        internal async Task WaitForOtherTilesAsync()
+        {
+            var handle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(Session.CurrentHandleForTesting);
+            foreach (var tile in Session.PlacementsForTesting.Select(placement => placement.Tile).Distinct())
+            {
+                if (tile == Source.HeldTile) continue;
+                var outcome = await handle.WaitForOutcomeAsync(tile).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(TileLoadOutcomeKind.Ready, outcome.Kind);
+            }
+        }
+
         internal async Task<MapFrame> AcquireFrameAsync()
         {
+            var handle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(Session.CurrentHandleForTesting);
+            var outcomes = await Task.WhenAll(Session.PlacementsForTesting
+                    .Select(placement => placement.Tile).Distinct()
+                    .Select(tile => handle.WaitForOutcomeAsync(tile).AsTask()))
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.All(outcomes, outcome => Assert.Equal(TileLoadOutcomeKind.Ready, outcome.Kind));
             for (var attempt = 0; attempt < 500; attempt++)
             {
                 var before = Runtime.FramePermitGateAcquireCount;
@@ -2201,10 +2233,15 @@ public sealed class HeadlessRenderTests
     private sealed class SymbolGateSource : IMvtTileSource
     {
         private readonly byte[] _payload;
+        private readonly bool _holdVisibleTile;
+        private readonly TaskCompletionSource _releaseVisibleTile = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TileId HeldTile { get; } = new(3, 7, 3);
+        internal void ReleaseVisibleTile() => _releaseVisibleTile.TrySetResult();
 
-        internal SymbolGateSource(int featureCount)
+        internal SymbolGateSource(int featureCount, bool holdVisibleTile = false)
         {
             FeatureCount = featureCount;
+            _holdVisibleTile = holdVisibleTile;
             _payload = BuildTile(featureCount);
         }
 
@@ -2214,10 +2251,12 @@ public sealed class HeadlessRenderTests
         public MvtTileSourceDescriptor Descriptor { get; } =
             new("source", new TilePyramidSpec(0, 4, wrapX: true));
 
-        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref FetchCount);
-            return new(MvtFetchResult.FromData(tile, _payload));
+            if (_holdVisibleTile && tile == HeldTile)
+                await _releaseVisibleTile.Task.WaitAsync(cancellationToken);
+            return MvtFetchResult.FromData(tile, _payload);
         }
 
         private static byte[] BuildTile(int featureCount)

@@ -1834,15 +1834,10 @@ public sealed class SkiaLabelRenderingTests
             static type => string.Equals(type.Name, "DeferredSkiaLabelRenderer", StringComparison.Ordinal));
     }
 
-    [Fact]
+    [OptInEnvironmentFact("MOSAICA_STYLE_FIXTURE")]
     public async Task A10_FixtureResolverManagerCandidatePlannerAndSkiaPngVerticalSlice()
     {
         var fixturePath = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
-        if (string.IsNullOrWhiteSpace(fixturePath))
-        {
-            return;
-        }
-
         Assert.True(File.Exists(fixturePath), $"Fixture does not exist: {fixturePath}");
         var context = StyleDocumentContext.Load(
             File.ReadAllBytes(fixturePath),

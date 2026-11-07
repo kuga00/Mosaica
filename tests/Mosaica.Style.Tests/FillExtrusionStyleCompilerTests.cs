@@ -174,14 +174,11 @@ public sealed class FillExtrusionStyleCompilerTests
         Assert.Equal(1, result.Value.Opacity);
     }
 
-    [Fact]
+    [B1OptInFact]
     public void A7_FixtureBuilding3dCompilesAsExtrusion()
     {
         var path = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-        {
-            return;
-        }
+        Assert.True(File.Exists(path), $"Fixture does not exist: {path}");
 
         var style = StyleCompiler.Compile(File.ReadAllBytes(path));
         var layer = Assert.Single(style.Layers, static layer => layer.Id == "building-3d");

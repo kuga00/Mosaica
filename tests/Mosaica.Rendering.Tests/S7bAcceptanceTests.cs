@@ -493,7 +493,7 @@ public sealed class S7bAcceptanceTests
         Assert.Equal("foreign", collision[0].Candidate.GroupId);
     }
 
-    [Fact]
+    [OptInEnvironmentFact("MOSAICA_STYLE_FIXTURE", "MOSAICA_SPRITE_1X_JSON", "MOSAICA_SPRITE_1X_PNG", "MOSAICA_SPRITE_2X_JSON", "MOSAICA_SPRITE_2X_PNG")]
     public async Task A13_FixedArtifactsAndFixtureRepresentativeLookupsReachPointFramePlan()
     {
         var fixturePath = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
@@ -504,7 +504,6 @@ public sealed class S7bAcceptanceTests
             Environment.GetEnvironmentVariable("MOSAICA_SPRITE_2X_JSON"),
             Environment.GetEnvironmentVariable("MOSAICA_SPRITE_2X_PNG"),
         };
-        if (string.IsNullOrWhiteSpace(fixturePath) || paths.Any(string.IsNullOrWhiteSpace)) return;
         Assert.True(File.Exists(fixturePath));
         Assert.All(paths, path => Assert.True(File.Exists(path!)));
 

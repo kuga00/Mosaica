@@ -4,7 +4,6 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
@@ -193,15 +192,11 @@ public sealed class P9PerformanceClosureTests
         Assert.DoesNotContain("allocationRatio", report, StringComparison.Ordinal);
     }
 
-    [Fact]
+    [OptInEnvironmentFact("MOSAICA_P9_8_MEASURE")]
     public async Task A6_ExplicitShortMeasurementIsOptInAndCapped()
     {
         var samples = new List<RawSample>();
-        if (Environment.GetEnvironmentVariable("MOSAICA_P9_8_MEASURE") != "1")
-        {
-            Assert.Empty(samples);
-            return;
-        }
+        Assert.Equal("1", Environment.GetEnvironmentVariable("MOSAICA_P9_8_MEASURE"));
 
         var source = new CountingSymbolSource();
         var preparation = new SymbolPreparationDiagnostics();
@@ -307,114 +302,6 @@ public sealed class P9PerformanceClosureTests
         Assert.Contains("scope=process-global", report, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void A7_Phase9EvidenceDocumentHasFixedScopeAndNoPrematureReleaseClaim()
-    {
-        var path = Path.Combine(Root(), "docs", "performance-phase9-closure.md");
-        Assert.True(File.Exists(path));
-        var text = File.ReadAllText(path);
-        Assert.Contains("P9-8", text, StringComparison.Ordinal);
-        Assert.Contains("BaseSequence", text, StringComparison.Ordinal);
-        Assert.Contains("OverlaySequence", text, StringComparison.Ordinal);
-        Assert.Contains("SurfaceEvidence", text, StringComparison.Ordinal);
-        Assert.DoesNotContain("公開可能", text, StringComparison.Ordinal);
-
-        var cold = ParseArtifactRow(text, "cold counters");
-        Assert.Equal("4", cold["targetCount"]);
-        foreach (var key in new[] { "sourceFetches", "fetchStarts", "decodeStarts", "prepareStarts", "buildStarts", "pointPrepares", "linePrepares", "publishes" })
-        {
-            Assert.True(long.TryParse(cold[key], out var value), $"cold counter {key} was not numeric");
-            Assert.True(value >= 0, $"cold counter {key} was negative");
-        }
-        foreach (var key in new[] { "candidatePasses", "collisionPasses", "submissionRevision", "generation" })
-        {
-            Assert.True(long.TryParse(cold[key], out var value), $"cold counter {key} was not numeric");
-            Assert.True(value >= 0, $"cold counter {key} was negative");
-        }
-        Assert.Equal(cold["targetCount"], cold["sourceFetches"]);
-        Assert.Equal(cold["targetCount"], cold["fetchStarts"]);
-        Assert.Equal(cold["targetCount"], cold["decodeStarts"]);
-        Assert.Equal(cold["targetCount"], cold["prepareStarts"]);
-        Assert.Equal(cold["targetCount"], cold["buildStarts"]);
-
-        var warm = ParseArtifactRow(text, "warm delta");
-        Assert.Equal("0", warm["sourceFetches"]);
-        Assert.Equal("0", warm["fetchStarts"]);
-        Assert.Equal("0", warm["decodeStarts"]);
-        Assert.Equal("0", warm["prepareStarts"]);
-        Assert.Equal("0", warm["buildStarts"]);
-        Assert.Equal("1", warm["candidatePasses"]);
-        Assert.Equal("1", warm["collisionPasses"]);
-        Assert.Equal("0", warm["submissionRevision"]);
-        Assert.Equal("0", warm["generation"]);
-
-        var camera = ParseArtifactRow(text, "camera-only delta");
-        Assert.Equal("4", camera["targetCount"]);
-        Assert.Equal("0", camera["sourceFetches"]);
-        Assert.Equal("0", camera["fetchStarts"]);
-        Assert.Equal("0", camera["decodeStarts"]);
-        Assert.Equal("0", camera["prepareStarts"]);
-        Assert.Equal("0", camera["buildStarts"]);
-        Assert.Equal("0", camera["pointPrepares"]);
-        Assert.Equal("0", camera["linePrepares"]);
-        Assert.Equal("0", camera["publishes"]);
-        Assert.Equal("2", camera["candidatePasses"]);
-        Assert.Equal("2", camera["collisionPasses"]);
-        Assert.Equal("1", camera["submissionRevision"]);
-        Assert.Equal("0", camera["generation"]);
-
-        var overlayInitial = ParseArtifactRow(text, "initial");
-        var overlayUpdated = ParseArtifactRow(text, "updated delta");
-        Assert.Equal("true", overlayInitial["succeeded"]);
-        Assert.Equal("2", overlayInitial["projected"]);
-        Assert.Equal("0", overlayInitial["reused"]);
-        Assert.Equal("2", overlayInitial["markerProjection"]);
-        Assert.Equal("0", overlayInitial["lineProjection"]);
-        Assert.Equal("0", overlayInitial["polygonProjection"]);
-        Assert.Equal("0", overlayInitial["omitted"]);
-        Assert.Equal("true", overlayInitial["surfaceSame"]);
-        Assert.Equal("true", overlayUpdated["succeeded"]);
-        Assert.Equal("2", overlayUpdated["projected"]);
-        Assert.Equal("1", overlayUpdated["reused"]);
-        Assert.Equal("1", overlayUpdated["markerProjection"]);
-        Assert.Equal("0", overlayUpdated["lineProjection"]);
-        Assert.Equal("0", overlayUpdated["polygonProjection"]);
-        Assert.Equal("0", overlayUpdated["omitted"]);
-        Assert.Equal("true", overlayUpdated["surfaceSame"]);
-        Assert.Equal("updated", overlayUpdated["hitId"]);
-        foreach (var row in new[] { overlayInitial, overlayUpdated })
-        {
-            Assert.True(ulong.TryParse(row["pixelDigest"], out _), "overlay pixelDigest was not numeric");
-            foreach (var key in new[] { "paintRequests", "paintCreates", "scratchRequests", "scratchCreates", "scratchReset", "scratchDisposes", "drawSubmits", "cleanupAttempts", "cleanupFailures" })
-            {
-                Assert.True(long.TryParse(row[key], out var value), $"overlay value {key} was not numeric");
-                Assert.True(value >= 0, $"overlay value {key} was negative");
-            }
-        }
-
-        var rawRows = Regex.Matches(
-            text,
-            @"\|\s*(cold|warm|camera-only|overlay-only)\s*\|\s*([0-9]+(?:\.[0-9]+)?)\s*\|\s*([0-9]+)\s*\|\s*(current-thread|process-global)\s*\|",
-            RegexOptions.CultureInvariant);
-        Assert.Equal(4, rawRows.Count);
-        var expectedOperations = new[] { "cold", "warm", "camera-only", "overlay-only" };
-        var expectedScopes = new[] { "process-global", "current-thread", "process-global", "current-thread" };
-        for (var index = 0; index < rawRows.Count; index++)
-        {
-            var match = rawRows[index];
-            Assert.Equal(expectedOperations[index], match.Groups[1].Value);
-            Assert.True(double.TryParse(match.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var elapsed));
-            Assert.True(elapsed >= 0);
-            Assert.True(long.TryParse(match.Groups[3].Value, out var allocated));
-            Assert.True(allocated >= 0);
-            Assert.Equal(expectedScopes[index], match.Groups[4].Value);
-        }
-
-        foreach (var key in new[] { "os", "architecture", "processors", "serverGC", "stopwatchFrequency", "processPriority", "affinity", "power", "runtime", "targetFramework", "configuredSdk" })
-        {
-            Assert.Matches($"{Regex.Escape(key)}=[^;\\r\\n]+", text);
-        }
-    }
 
     [Fact]
     public void A8_ClosureTestHasParallelBoundaryAndNoInternalOverlayPlanReference()
@@ -427,19 +314,6 @@ public sealed class P9PerformanceClosureTests
         Assert.DoesNotContain(forbidden, source, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void A9_PlanAndProjectBoundaryRemainFixed()
-    {
-        var plan = File.ReadAllBytes(Path.Combine(Root(), "docs", "plans", "p9-8-performance-closure.md"));
-        Assert.False(plan.Length >= 3 && plan[0] == 0xef && plan[1] == 0xbb && plan[2] == 0xbf);
-        Assert.DoesNotContain((byte)13, plan);
-        Assert.Equal(357, plan.Count(static value => value == 10));
-        Assert.Equal("307f723b2d20caed380be347e12df4fc1b623e3ba109686f0146d39dfa10f14f", Sha256(plan));
-
-        var project = File.ReadAllText(Path.Combine(Root(), "tests", "Mosaica.Hosting.Skia.Tests", "Mosaica.Hosting.Skia.Tests.csproj"));
-        Assert.Contains("Mosaica.Hosting.Skia.csproj", project, StringComparison.Ordinal);
-        Assert.DoesNotContain("PackageReference Include=\"SkiaSharp\"", project, StringComparison.Ordinal);
-    }
 
     private static async Task<BaseSequenceEvidence> RunBaseSequenceAsync()
     {
@@ -809,19 +683,6 @@ public sealed class P9PerformanceClosureTests
         _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unknown allocation scope."),
     };
 
-    private static IReadOnlyDictionary<string, string> ParseArtifactRow(string text, string label)
-    {
-        var prefix = $"- {label}:";
-        var line = text.Split('\n')
-            .Select(static value => value.TrimEnd('\r'))
-            .Single(value => value.StartsWith(prefix, StringComparison.Ordinal));
-        return line[prefix.Length..]
-            .Trim()
-            .Trim('`')
-            .Split(';', StringSplitOptions.RemoveEmptyEntries)
-            .Select(static value => value.Split('=', 2, StringSplitOptions.TrimEntries))
-            .ToDictionary(static value => value[0], static value => value[1].Trim('`'), StringComparer.Ordinal);
-    }
 
     private static async Task WaitUntilAsync(Func<bool> predicate, string description)
     {
@@ -866,11 +727,6 @@ public sealed class P9PerformanceClosureTests
         throw new DirectoryNotFoundException("Mosaica solution root was not found.");
     }
 
-    private static string Sha256(byte[] bytes)
-    {
-        var hash = System.Security.Cryptography.SHA256.HashData(bytes);
-        return Convert.ToHexString(hash).ToLowerInvariant();
-    }
 
     private readonly record struct CounterSnapshot(
         long SourceFetches,

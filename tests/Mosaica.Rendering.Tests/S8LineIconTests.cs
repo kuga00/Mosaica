@@ -968,11 +968,11 @@ public sealed class S8LineIconTests
         Assert.Equal(failureForward.Occurrences, failureReverse.Occurrences);
     }
 
-    [Fact]
+    [OptInEnvironmentFact("MOSAICA_STYLE_FIXTURE")]
     public async Task A12_A14_RealFixturePlacementStopsAndDuplicateAreExactAndGeometryExclusive()
     {
         var fixture = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
-        if (string.IsNullOrWhiteSpace(fixture) || !File.Exists(fixture)) return;
+        Assert.True(File.Exists(fixture), $"Fixture does not exist: {fixture}");
 
         var context = StyleDocumentContext.Load(File.ReadAllBytes(fixture), new StyleBaseLocation("fixture"));
         foreach (var id in new[] { "highway-shield", "highway-shield-us-other" })

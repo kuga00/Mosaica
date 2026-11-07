@@ -1670,9 +1670,16 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private void UpdatePresentationViewport(SizeD logicalSize, double deviceScale)
     {
         if (_disposed) return;
-        if (!RequestAdapterViewport(logicalSize, deviceScale))
+        if (!RequestAdapterViewport(logicalSize, deviceScale, out var delivered))
         {
             UpdateViewportMetrics(logicalSize, deviceScale);
+        }
+        else if (!delivered)
+        {
+            // The adapter refused the size (it has not started yet). Leave it
+            // unsynchronized so the next render pass sends it again.
+            _synchronizedViewportMetrics = null;
+            return;
         }
         _synchronizedViewportMetrics = new ViewportMetrics(logicalSize, deviceScale);
         _synchronizedViewportMode = _presentationMode;

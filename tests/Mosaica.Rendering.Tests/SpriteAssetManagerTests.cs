@@ -1039,7 +1039,7 @@ public sealed class SpriteAssetManagerTests
         Assert.Equal(StyleAssetRetryDisposition.Terminal, result.RetryDisposition);
     }
 
-    [Fact]
+    [OptInEnvironmentFact("MOSAICA_SPRITE_1X_JSON", "MOSAICA_SPRITE_1X_PNG", "MOSAICA_SPRITE_2X_JSON", "MOSAICA_SPRITE_2X_PNG")]
     public async Task A12_OptInTargetFixtureLoadsBothRatiosAndKeepsPairsDistinct()
     {
         var paths = new[]
@@ -1049,7 +1049,6 @@ public sealed class SpriteAssetManagerTests
             Environment.GetEnvironmentVariable("MOSAICA_SPRITE_2X_JSON"),
             Environment.GetEnvironmentVariable("MOSAICA_SPRITE_2X_PNG"),
         };
-        if (paths.Any(string.IsNullOrWhiteSpace)) return;
         Assert.All(paths, path => Assert.True(File.Exists(path), $"Missing sprite fixture: {path}"));
         var expected = new[]
         {

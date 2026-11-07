@@ -1627,7 +1627,10 @@ public sealed class SampleLifecycleTests
             }
             var text = File.ReadAllText(path);
             Assert.DoesNotContain("Canvas.Children", text, StringComparison.Ordinal);
-            Assert.DoesNotContain("Children", text, StringComparison.Ordinal);
+            // Fixed layout (for example, placing the map control and a status
+            // line in a grid) is allowed. Visuals created per tile or per item
+            // are not: every child added must be a single field.
+            Assert.DoesNotMatch(@"Children\.(?!Add\(_[A-Za-z][A-Za-z0-9]*\))", text);
             Assert.DoesNotContain("pendingMapResult", text, StringComparison.Ordinal);
             Assert.DoesNotContain("SkiaSharp", text, StringComparison.Ordinal);
             Assert.DoesNotContain("FetchAsync(tile", text, StringComparison.Ordinal);

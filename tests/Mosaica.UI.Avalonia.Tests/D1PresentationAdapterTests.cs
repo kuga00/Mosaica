@@ -1268,8 +1268,10 @@ public sealed class D1PresentationAdapterTests
                     return pin.Raw;
                 }
                 var rawA = Raw(firstLifetime.Frame, placement);
-                if (outerRing)
-                    Assert.Equal(new SizeD(1536, 1088), firstLifetime.Frame.Viewport.Metrics.LogicalSize);
+                Assert.Equal(new SizeD(768 + 2 * 500, 320 + 2 * 500), firstLifetime.Frame.Viewport.Metrics.LogicalSize);
+                var initialTiles = branch.CurrentSubmission.Targets.Select(item => item.Tile).ToHashSet();
+                Assert.Contains(placement.Tile, initialTiles);
+                Assert.Contains(common.Tile, initialTiles);
                 var commonRaw = Raw(firstLifetime.Frame, common);
                 void Drag(double delta)
                 {
@@ -1280,6 +1282,10 @@ public sealed class D1PresentationAdapterTests
                 Drag(-1024);
                 await Ready();
                 Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+                var movedTiles = branch.CurrentSubmission.Targets.Select(item => item.Tile).ToHashSet();
+                Assert.Contains(common.Tile, initialTiles.Intersect(movedTiles));
+                Assert.NotEmpty(movedTiles.Except(initialTiles));
+                Assert.NotEmpty(initialTiles.Except(movedTiles));
                 Assert.Same(commonRaw, Raw(control.AdapterFrameLifetimeForTesting!.Frame, common));
                 Assert.False(adapter.IsFrameCurrent(initialIdentity));
                 Assert.Equal(1, firstLifetime.BaseDisposeCountForTesting);
@@ -10628,32 +10634,32 @@ public sealed class D1PresentationAdapterTests
                 var initialRow = RedRowCenterAtX(before, 160);
                 Assert.InRange(initialRow, 150, 170);
                 var initialView = adapter.SessionViewportForTesting;
-                Assert.Equal(new SizeD(512, 512), initialView.Metrics.LogicalSize);
+                Assert.Equal(new SizeD(320 + 2 * 500, 320 + 2 * 500), initialView.Metrics.LogicalSize);
                 TileId[] Coverage(ViewportSnapshot view) => TileCoverage.ComputeNorthUp(
                     view.Camera.CenterWorld, view.Camera.Zoom, view.Metrics,
                     setup.Sources[1].Descriptor.Pyramid).Select(p => p.Tile).Distinct().ToArray();
                 var initialTiles = Coverage(initialView);
-                Assert.Equal(new[] { placement.Tile }, initialTiles);
+                Assert.Equal((from y in new[] { 3, 4, 5 } from x in new[] { 3, 4, 5 } select new TileId(3, x, y)).ToHashSet(), initialTiles.ToHashSet());
 
                 setup.Sources[1].HoldOneTile();
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
-                window.MouseMove(new Point(160, 180));
+                window.MouseMove(new Point(160, 288));
                 const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
                 Assert.Equal(false, typeof(MapControl).GetField("_panPreviewHeldForBuffer", fields)!.GetValue(control));
                 Assert.Null(control.PanPreviewCandidateIdentityForTesting);
                 var ordinaryPreview = Assert.IsType<PanPreviewImage>(
                     typeof(MapControl).GetField("_panPreviewImage", fields)!.GetValue(control));
                 Assert.True(ordinaryPreview.IsDisplayEligible);
-                window.MouseUp(new Point(160, 180), MouseButton.Left);
+                window.MouseUp(new Point(160, 288), MouseButton.Left);
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
                     return setup.Sources[1].GatedFetches > 0;
                 });
                 var pendingView = adapter.SessionViewportForTesting;
-                Assert.Equal(new SizeD(512, 512), pendingView.Metrics.LogicalSize);
+                Assert.Equal(new SizeD(320 + 2 * 500, 320 + 2 * 500), pendingView.Metrics.LogicalSize);
                 var pendingTiles = Coverage(pendingView);
-                Assert.Equal(new[] { new TileId(3, 4, 3) }, pendingTiles.Except(initialTiles).ToArray());
+                Assert.Equal(new[] { new TileId(3, 3, 2), new TileId(3, 4, 2), new TileId(3, 5, 2) }, pendingTiles.Except(initialTiles).OrderBy(tile => tile.X).ToArray());
                 Assert.Empty(initialTiles.Except(pendingTiles));
 
                 Assert.Null(typeof(MapControl).GetField("_panReleaseSnapshot", fields)!.GetValue(control));
@@ -10669,7 +10675,7 @@ public sealed class D1PresentationAdapterTests
                 using var during = Decode(duringFrame);
                 Assert.True(control.PanPreviewActiveForTesting);
 
-                Assert.InRange(RedRowCenterAtX(during, 160) - initialRow, 19, 21);
+                Assert.InRange(RedRowCenterAtX(during, 160) - initialRow, 127, 129);
 
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>
@@ -10682,7 +10688,7 @@ public sealed class D1PresentationAdapterTests
                 Assert.Equal(model.Snapshot.Camera, control.AdapterAcceptedSnapshotForTesting!.Camera);
                 using var finalFrame = window.CaptureRenderedFrame();
                 using var final = Decode(finalFrame);
-                Assert.InRange(RedRowCenterAtX(final, 160) - initialRow, 19, 21);
+                Assert.InRange(RedRowCenterAtX(final, 160) - initialRow, 127, 129);
             }
             finally
             {

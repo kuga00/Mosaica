@@ -33,6 +33,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private readonly Dictionary<Task, BranchMonitor> _liveBranchMonitors = [];
     private Exception? _firstBranchMonitorFault;
     internal Action<long>? BeforeBranchMonitorAdmissionForTesting { get; set; }
+    internal Action<long>? AfterBranchProgressInvalidationQueuedForTesting { get; set; }
     private StyleRuntimeBinding? _runtimeBinding;
     private StyleAssetSnapshotResolver? _assetSnapshot;
     internal Action<StyleAssetSnapshotResolver>? StartAssetSnapshotCreatedForTesting { get; set; }
@@ -1416,6 +1417,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
 
     private async Task MonitorBranchAsync(BranchMonitor monitor)
     {
+        var needsFinalInvalidation = true;
         try
         {
             while (await monitor.Branch.WaitForProgressAsync(monitor.Submission, _lifetime.Token).ConfigureAwait(false))
@@ -1429,8 +1431,31 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     if (_disposed || !_running || generation != _generation
                         || !_branches.Contains(monitor.Branch)
                         || !ReferenceEquals(monitor.Branch.CurrentSubmission, monitor.Submission)) return;
+                    needsFinalInvalidation = false;
+                    if (monitor.Submission.Handle is { } handle)
+                    {
+                        foreach (var tile in monitor.Submission.Targets.Select(static item => item.Tile).Distinct())
+                        {
+                            var acquired = handle.TryAcquire(tile);
+                            using var category = PreparedTileLease<SkiaPreparedTile>.BeginReleaseCategoryForTesting(
+                                PreparedTileLeaseReleaseCategory.BranchProgressProbe);
+                            acquired.Lease?.Dispose();
+                            if (acquired.Outcome.IsTerminal) continue;
+                            needsFinalInvalidation = true;
+                            break;
+                        }
+                    }
                     QueueInvalidation(generation);
                 }
+                AfterBranchProgressInvalidationQueuedForTesting?.Invoke(generation);
+            }
+            lock (_gate)
+            {
+                var generation = monitor.Generation;
+                if (_disposed || !_running || generation != _generation
+                    || !_branches.Contains(monitor.Branch)
+                    || !ReferenceEquals(monitor.Branch.CurrentSubmission, monitor.Submission)) return;
+                if (needsFinalInvalidation) QueueInvalidation(generation);
             }
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }

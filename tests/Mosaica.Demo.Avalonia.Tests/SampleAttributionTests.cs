@@ -4155,6 +4155,14 @@ public sealed class SampleAttributionTests
             }
         }
 
+        // Link on a Compile item only names the file in the project tree; it
+        // never decides where anything is packed or published. On other items
+        // (None, Content, ...) Link sets the output path, so it stays checked.
+        private static bool IsPublicationItemMetadata(string itemName, string metadataName) =>
+            PublicationItemMetadata.Contains(metadataName)
+            && !(string.Equals(itemName, "Compile", StringComparison.Ordinal)
+                && string.Equals(metadataName, "Link", StringComparison.Ordinal));
+
         internal static void AssertProjectPublicationMetadata(string path, string text)
         {
             XDocument document;
@@ -4165,9 +4173,9 @@ public sealed class SampleAttributionTests
                 var name = element.Name.LocalName;
                 if (PublicationProperties.Contains(name)) AssertMetadataText(path, element.Value);
                 var hasPublicationMetadata = element.Attributes().Any(attribute =>
-                        PublicationItemMetadata.Contains(attribute.Name.LocalName)
+                        IsPublicationItemMetadata(name, attribute.Name.LocalName)
                         && !string.Equals(attribute.Value, "false", StringComparison.OrdinalIgnoreCase))
-                    || element.Elements().Any(child => PublicationItemMetadata.Contains(child.Name.LocalName));
+                    || element.Elements().Any(child => IsPublicationItemMetadata(name, child.Name.LocalName));
                 if (!hasPublicationMetadata) continue;
                 foreach (var attribute in element.Attributes()) AssertMetadataText(path, attribute.Value);
                 foreach (var child in element.Elements()) AssertMetadataText(path, child.Value);

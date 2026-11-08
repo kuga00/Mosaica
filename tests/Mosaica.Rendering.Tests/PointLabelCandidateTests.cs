@@ -1115,11 +1115,11 @@ public sealed class PointLabelCandidateTests
     }
 
     [Theory]
-    [InlineData(false, false, true, true, "Source")]
+    [InlineData(false, false, true, true, "ViewportY")]
     [InlineData(true, false, true, true, "ViewportY")]
     [InlineData(false, true, true, true, "ViewportY")]
     [InlineData(false, false, false, true, "ViewportY")]
-    public async Task A4_AutoFlagsSwitchWorkingSetInTheSameDirectionAsCollisionOrder(
+    public async Task A4_AutoWorkingSetStaysInDataOrderWhileFlagsSelectDrawingOrder(
         bool textAllowOverlap,
         bool iconAllowOverlap,
         bool textIgnorePlacement,
@@ -1174,14 +1174,8 @@ public sealed class PointLabelCandidateTests
             Viewport(0, new WorldXY(0, 0)));
         var winner = Assert.Single(result.Candidates);
         Assert.Equal(Enum.Parse<PointLabelOrderMode>(expectedOrderMode), winner.Layout.OrderMode);
-        if (expectedOrderMode == nameof(PointLabelOrderMode.Source))
-        {
-            Assert.Equal("A", winner.Layout.Text);
-        }
-        else
-        {
-            Assert.Equal("Ā", winner.Layout.Text);
-        }
+        Assert.Equal("A", winner.Layout.Text);
+        Assert.Null(winner.Candidate.SortKey);
     }
 
     [Fact]
@@ -4227,7 +4221,7 @@ public sealed class PointLabelCandidateTests
     [Fact]
     public async Task PrepareFrame_ResolverLetsTheLowerScreenCandidateWinCollision()
     {
-        await using var runtime = CreateRuntime("A");
+        await using var runtime = CreateRuntimeFromStyle(StyleJson("A", "", extraLayout: "\"symbol-z-order\":\"viewport-y\""));
         using var prepared = PreparePoints(runtime,
             new TileLocalPoint(2048, 2048),
             new TileLocalPoint(2048, 2050));
@@ -4282,10 +4276,10 @@ public sealed class PointLabelCandidateTests
 
     [Theory]
     [InlineData("source", false, false, "Source")]
-    [InlineData("source", true, false, "ExplicitSortKey")]
+    [InlineData("source", true, false, "Source")]
     [InlineData("auto", false, true, "ViewportY")]
     [InlineData("auto", false, false, "Source")]
-    [InlineData("auto", true, false, "ExplicitSortKey")]
+    [InlineData("auto", true, false, "Source")]
     [InlineData("viewport-y", true, true, "ViewportY")]
     [InlineData("viewport-y", true, false, "Source")]
     public async Task PrepareFrame_ResolvesEverySymbolZOrderDecisionRow(
@@ -4296,7 +4290,7 @@ public sealed class PointLabelCandidateTests
     {
         var properties = viewportCondition
             ? "\"text-allow-overlap\":true"
-            : "\"text-ignore-placement\":true,\"icon-ignore-placement\":true";
+            : "\"text-ignore-placement\":false,\"icon-ignore-placement\":false";
         var sort = explicitSortKey ? ",\"symbol-sort-key\":4" : string.Empty;
         var style = StyleJson("A", "", extraLayout: $"\"symbol-z-order\":\"{zOrder}\"{sort},{properties}");
         await using var runtime = CreateRuntimeFromStyle(style);
@@ -4309,19 +4303,14 @@ public sealed class PointLabelCandidateTests
         Assert.Equal(0, candidate.Candidate.VariantId);
         Assert.Equal(0, candidate.Candidate.LayerIndex);
         Assert.Equal(new StableSourceLayerIdentity("src", "label"), candidate.Candidate.StableGroupOrderKey.SourceLayerIdentity);
+        // Placement depends on z-order alone; drawing depends on canOverlap.
+        Assert.Equal(zOrder == "viewport-y" ? -candidate.Candidate.ScreenAnchor.Y : (double?)null, candidate.Candidate.SortKey);
         if (expectedMode == nameof(PointLabelOrderMode.ViewportY))
         {
-            Assert.Equal(-candidate.Candidate.ScreenAnchor.Y, candidate.Candidate.SortKey);
             Assert.Equal(candidate.Candidate.ScreenAnchor.Y, candidate.Layout.ViewportYDrawOrder);
-        }
-        else if (expectedMode == nameof(PointLabelOrderMode.ExplicitSortKey))
-        {
-            Assert.Equal(4, candidate.Candidate.SortKey);
-            Assert.Null(candidate.Layout.ViewportYDrawOrder);
         }
         else
         {
-            Assert.Null(candidate.Candidate.SortKey);
             Assert.Null(candidate.Layout.ViewportYDrawOrder);
         }
     }
@@ -4346,11 +4335,11 @@ public sealed class PointLabelCandidateTests
         Assert.Equal(new TilePlacement(prepared.Tile, 0), candidate.Layout.Placement);
         Assert.Equal(candidate.Candidate.GroupId, candidate.Layout.GroupId);
         Assert.Equal(0, candidate.Candidate.LayerIndex);
-        Assert.Equal(7, candidate.Candidate.SortKey);
+        Assert.Null(candidate.Candidate.SortKey);
         Assert.True(candidate.Candidate.Optional);
         Assert.True(candidate.Candidate.AllowOverlap);
         Assert.True(candidate.Candidate.IgnorePlacement);
-        Assert.Equal(PointLabelOrderMode.ExplicitSortKey, candidate.Layout.OrderMode);
+        Assert.Equal(PointLabelOrderMode.Source, candidate.Layout.OrderMode);
         Assert.Null(candidate.Layout.ViewportYDrawOrder);
         Assert.Equal((byte)0x12, candidate.Layout.Color.R);
         Assert.Equal((byte)0x34, candidate.Layout.Color.G);

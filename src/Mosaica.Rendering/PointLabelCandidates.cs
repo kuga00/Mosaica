@@ -2776,7 +2776,8 @@ internal sealed class PointLabelCandidatePlanner
                     groupId, 0, LabelRole.Text, anchorWorld, screenAnchor, textBounds, sortKey,
                     label.Identity.DocumentLayerIndex, stable, style.TextOptional,
                     style.TextAllowOverlap, style.TextIgnorePlacement,
-                    CollisionFootprint: textFootprint);
+                    CollisionFootprint: textFootprint,
+                    ViewportYPlacement: style.ZOrder == SymbolZOrder.ViewportY);
                 textCandidate = new PointTextCandidate(candidate, layout, origin);
             }
         }
@@ -2822,7 +2823,8 @@ internal sealed class PointLabelCandidatePlanner
                 var candidate = new FrameLabelCandidate(
                     groupId, 0, LabelRole.Icon, anchorWorld, screenAnchor, iconBounds, sortKey,
                     label.Identity.DocumentLayerIndex, stable, style.IconOptional,
-                    style.IconAllowOverlap, style.IconIgnorePlacement);
+                    style.IconAllowOverlap, style.IconIgnorePlacement,
+                    ViewportYPlacement: style.ZOrder == SymbolZOrder.ViewportY);
                 iconCandidate = new PointIconCandidate(candidate, layout, origin);
             }
         }
@@ -3715,7 +3717,8 @@ internal sealed class PointLabelCandidatePlanner
                 stable,
                 style.TextOptional,
                 style.TextAllowOverlap,
-                style.TextIgnorePlacement);
+                style.TextIgnorePlacement,
+                ViewportYPlacement: style.ZOrder == SymbolZOrder.ViewportY);
             textCandidate = new PointTextCandidate(
                 candidate,
                 layout.WithOrder(orderMode, drawOrder),
@@ -3738,7 +3741,8 @@ internal sealed class PointLabelCandidatePlanner
                 stable,
                 style.IconOptional,
                 style.IconAllowOverlap,
-                style.IconIgnorePlacement);
+                style.IconIgnorePlacement,
+                ViewportYPlacement: style.ZOrder == SymbolZOrder.ViewportY);
             iconCandidate = new PointIconCandidate(iconCandidateValue, iconLayout, origin);
         }
 
@@ -4181,25 +4185,15 @@ internal sealed class PointLabelCandidatePlanner
         FrameSymbolStyle style,
         double screenY)
     {
-        var viewportCondition = style.TextAllowOverlap
+        var canOverlap = style.TextAllowOverlap
             || style.IconAllowOverlap
-            || !style.TextIgnorePlacement
-            || !style.IconIgnorePlacement;
-        return style.ZOrder switch
-        {
-            SymbolZOrder.Source when style.SortKey.HasValue =>
-                (style.SortKey, PointLabelOrderMode.ExplicitSortKey, null),
-            SymbolZOrder.Source => (null, PointLabelOrderMode.Source, null),
-            SymbolZOrder.Auto when style.SortKey.HasValue =>
-                (style.SortKey, PointLabelOrderMode.ExplicitSortKey, null),
-            SymbolZOrder.Auto when viewportCondition =>
-                (-screenY, PointLabelOrderMode.ViewportY, screenY),
-            SymbolZOrder.Auto => (null, PointLabelOrderMode.Source, null),
-            SymbolZOrder.ViewportY when viewportCondition =>
-                (-screenY, PointLabelOrderMode.ViewportY, screenY),
-            SymbolZOrder.ViewportY => (null, PointLabelOrderMode.Source, null),
-            _ => (null, PointLabelOrderMode.Source, null),
-        };
+            || style.TextIgnorePlacement
+            || style.IconIgnorePlacement;
+        // Supported sort keys are constants: they do not reorder features.
+        double? placementKey = style.ZOrder == SymbolZOrder.ViewportY ? -screenY : null;
+        var drawByY = style.ZOrder != SymbolZOrder.Source && canOverlap;
+        return (placementKey, drawByY ? PointLabelOrderMode.ViewportY : PointLabelOrderMode.Source,
+            drawByY ? screenY : null);
     }
 
     private static SymbolPlacement EvaluatePlacement(CompiledLayer layer, double zoom)

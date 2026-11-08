@@ -576,7 +576,7 @@ public sealed class LabelFramePlanningTests
             CancellationToken.None);
 
         Assert.Equal(
-            new[] { 66, 65, 68, 67, 70, 69 },
+            new[] { 66, 65, 68, 67, 69, 70 },
             plan.Placements.Select(placement => placement.Glyphs[0].CodePoint));
     }
 

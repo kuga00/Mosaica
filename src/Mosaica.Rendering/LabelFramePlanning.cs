@@ -1199,9 +1199,9 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             switch (orderMode)
             {
                 case PointLabelOrderMode.Source:
-                    if (candidate.SortKey is not null)
+                    if (candidate.SortKey is { } sourceKey && (!candidate.ViewportYPlacement || !double.IsFinite(sourceKey)))
                     {
-                        throw new InvalidOperationException("Source order must not carry a sort key.");
+                        throw new InvalidOperationException("Source drawing only permits a finite viewport-Y placement key.");
                     }
 
                     if (viewportYDrawOrder is not null)
@@ -1223,10 +1223,9 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
 
                     break;
                 case PointLabelOrderMode.ViewportY:
-                    if (candidate.SortKey is not { } collisionOrder
-                        || !double.IsFinite(collisionOrder))
+                    if (candidate.SortKey is { } collisionOrder && !double.IsFinite(collisionOrder))
                     {
-                        throw new InvalidOperationException("ViewportY collision order must be finite and present.");
+                        throw new InvalidOperationException("Placement key must be finite when present.");
                     }
 
                     if (viewportYDrawOrder is not { } viewportY
@@ -1262,7 +1261,9 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             result = CompareModeKey(left, x.Payload, right, y.Payload);
             if (result != 0) return result;
 
-            result = left.StableGroupOrderKey.CompareTo(right.StableGroupOrderKey);
+            result = leftMode == PointLabelOrderMode.ViewportY && rightMode == PointLabelOrderMode.ViewportY
+                ? left.StableGroupOrderKey.CompareViewportYTie(right.StableGroupOrderKey, placement: false)
+                : left.StableGroupOrderKey.CompareTo(right.StableGroupOrderKey);
             if (result != 0) return result;
 
             result = left.VariantId.CompareTo(right.VariantId);

@@ -105,7 +105,7 @@ public sealed class S8bStraightLineTextTests
         Assert.True(prepared.Labels[0].Geometry.IsLine);
         Assert.Equal("A", candidate.Layout.Text);
         Assert.NotEmpty(candidate.Layout.Glyphs);
-        Assert.Equal(PointLabelOrderMode.ViewportY, candidate.Layout.OrderMode);
+        Assert.Equal(PointLabelOrderMode.Source, candidate.Layout.OrderMode);
 
         var projector = new ScreenProjector(viewport);
         var expectedScreen = projector.Project(new RenderInputPoint.TileLocal(

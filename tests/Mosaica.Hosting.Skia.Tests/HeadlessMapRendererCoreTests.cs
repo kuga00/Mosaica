@@ -613,8 +613,8 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(
             [
                 "Registered:2:b:b-line",
-                "Registered:4:b:b-line",
                 "Registered:6:b:b-line",
+                "Registered:4:b:b-line",
                 "Registered:8:b:b-line",
             ],
             Assert.IsType<string[]>(lineWinners));

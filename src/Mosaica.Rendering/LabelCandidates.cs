@@ -81,6 +81,17 @@ internal readonly record struct StableGroupOrderKey(
         result = LabelInstanceOrdinal.CompareTo(other.LabelInstanceOrdinal);
         return result != 0 ? result : BindingId.CompareTo(other.BindingId);
     }
+
+    internal int CompareViewportYTie(StableGroupOrderKey other, bool placement)
+    {
+        var result = (this with { FeatureStableOrdinal = 0, LabelInstanceOrdinal = 0 })
+            .CompareTo(other with { FeatureStableOrdinal = 0, LabelInstanceOrdinal = 0 });
+        if (result != 0) return result;
+        result = placement ? FeatureStableOrdinal.CompareTo(other.FeatureStableOrdinal)
+            : other.FeatureStableOrdinal.CompareTo(FeatureStableOrdinal);
+        return result != 0 ? result : placement ? other.LabelInstanceOrdinal.CompareTo(LabelInstanceOrdinal)
+            : LabelInstanceOrdinal.CompareTo(other.LabelInstanceOrdinal);
+    }
 }
 
 internal readonly struct CollisionBounds : IEquatable<CollisionBounds>
@@ -146,7 +157,8 @@ internal readonly record struct FrameLabelCandidate(
     bool IgnorePlacement = false,
     LineRepeatDisplayIdentity? LineRepeatDisplayIdentity = null,
     CollisionFootprint? CollisionFootprint = null,
-    CompositeLabelIdentity? CompositeIdentity = null);
+    CompositeLabelIdentity? CompositeIdentity = null,
+    bool ViewportYPlacement = false);
 
 internal readonly record struct ResolvedLabelPlacement(
     FrameLabelCandidate Candidate,
@@ -570,7 +582,9 @@ internal static class LabelCandidateResolver
                 return result;
             }
 
-            result = x.Representative.StableGroupOrderKey.CompareTo(y.Representative.StableGroupOrderKey);
+            result = x.Representative.ViewportYPlacement && y.Representative.ViewportYPlacement
+                ? x.Representative.StableGroupOrderKey.CompareViewportYTie(y.Representative.StableGroupOrderKey, placement: true)
+                : x.Representative.StableGroupOrderKey.CompareTo(y.Representative.StableGroupOrderKey);
             return result != 0
                 ? result
                 : StringComparer.Ordinal.Compare(x.GroupId, y.GroupId);

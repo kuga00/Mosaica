@@ -1589,18 +1589,20 @@ public sealed class MultiSourceMapSessionTests
         else Assert.Empty(queue.Events);
     }
 
+    // Auto without overlap draws in stable tile order: X first, then Y.
+    // For these four tiles that is NW, SW, NE, SE; early holds NW back.
     private static readonly IReadOnlyList<string> CanonicalEarlyEvents =
     [
-        "Registered/362.5244444444447/-214.0520378166948/1/a/line/0/Text",
         "Registered/-149.47555555555573/297.947962183305/1/a/line/0/Text",
+        "Registered/362.5244444444447/-214.0520378166948/1/a/line/0/Text",
         "Registered/362.5244444444447/297.947962183305/1/a/line/0/Text",
     ];
 
     private static readonly IReadOnlyList<string> CanonicalLateEvents =
     [
         "Registered/-149.47555555555573/-214.0520378166948/1/a/line/0/Text",
-        "Registered/362.5244444444447/-214.0520378166948/1/a/line/0/Text",
         "Registered/-149.47555555555573/297.947962183305/1/a/line/0/Text",
+        "Registered/362.5244444444447/-214.0520378166948/1/a/line/0/Text",
         "Registered/362.5244444444447/297.947962183305/1/a/line/0/Text",
     ];
 
@@ -1610,10 +1612,10 @@ public sealed class MultiSourceMapSessionTests
         HostingFrameId.Create(3, 1, 4, HeadlessRenderTests.Viewport());
     private static readonly IReadOnlyList<CanonicalReadinessProofEntry> CanonicalEarlyEntries =
     [
-        new("Registered", "362.5244444444447/-214.0520378166948",
+        new("Registered", "-149.47555555555573/297.947962183305",
             new LinePhaseAttemptResult(3, LinePhaseAttemptOutcome.Committed),
             1, "a/line/0/Text"),
-        new("Registered", "-149.47555555555573/297.947962183305",
+        new("Registered", "362.5244444444447/-214.0520378166948",
             new LinePhaseAttemptResult(3, LinePhaseAttemptOutcome.Committed),
             1, "a/line/0/Text"),
         new("Registered", "362.5244444444447/297.947962183305",
@@ -1626,10 +1628,10 @@ public sealed class MultiSourceMapSessionTests
         new("Registered", "-149.47555555555573/-214.0520378166948",
             new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
             1, "a/line/0/Text"),
-        new("Registered", "362.5244444444447/-214.0520378166948",
+        new("Registered", "-149.47555555555573/297.947962183305",
             new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
             1, "a/line/0/Text"),
-        new("Registered", "-149.47555555555573/297.947962183305",
+        new("Registered", "362.5244444444447/-214.0520378166948",
             new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
             1, "a/line/0/Text"),
         new("Registered", "362.5244444444447/297.947962183305",
@@ -1642,10 +1644,10 @@ public sealed class MultiSourceMapSessionTests
         new("Registered", "-149.47555555555573/-214.0520378166948",
             new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
             1, "a/line/0/Text"),
-        new("Registered", "362.5244444444447/-214.0520378166948",
+        new("Registered", "-149.47555555555573/297.947962183305",
             new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
             1, "a/line/0/Text"),
-        new("Registered", "-149.47555555555573/297.947962183305",
+        new("Registered", "362.5244444444447/-214.0520378166948",
             new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
             1, "a/line/0/Text"),
         new("Registered", "362.5244444444447/297.947962183305",

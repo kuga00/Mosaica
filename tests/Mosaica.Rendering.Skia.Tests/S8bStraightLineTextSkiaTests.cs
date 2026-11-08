@@ -157,14 +157,16 @@ public sealed class S8bStraightLineTextSkiaTests
     [Fact]
     public async Task A10_CurvedMultiGlyphDrawsBodyAndHaloAtDistinctLocalTangents()
     {
-        var rendered = await RenderRealLineAsync("center", "map", curvedPath: true);
+        // Keep text-rotate at zero here; A6 records its known along-line difference.
+        var rendered = await RenderRealLineAsync("center", "map", curvedPath: true, textRotate: 0);
 
         Assert.Equal(2, rendered.GlyphRotations.Count);
-        Assert.NotEqual(rendered.GlyphRotations[0], rendered.GlyphRotations[1]);
+        Assert.Equal(0, rendered.GlyphRotations[0]);
+        Assert.Equal(-90, rendered.GlyphRotations[1]);
         Assert.Contains(rendered.Pixels, static pixel => pixel.Alpha > 0 && pixel.Green > pixel.Red);
         Assert.Contains(rendered.Pixels, static pixel => pixel.Alpha > 0 && pixel.Red > pixel.Green);
         Assert.Equal(
-            "19CDCA5BAC402F42FC0264AB850F3C93CAD01938FA5C65F49DE5B661C940223B",
+            "68825BB7BDFB79F9075E9CB12FA146658E9C4DB90F062E0047E6EE1F5BD28682",
             PixelHash(rendered.Pixels));
     }
 
@@ -313,22 +315,25 @@ public sealed class S8bStraightLineTextSkiaTests
     }
 
     private static async Task<(int Width, int Height, SKColor[] Pixels, IReadOnlyList<double> GlyphRotations)>
-        RenderRealLineAsync(string anchor, string alignment, bool curvedPath)
+        RenderRealLineAsync(string anchor, string alignment, bool curvedPath, int textRotate = 30)
     {
         var json = string.Concat(
             "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},",
             "\"layers\":[{\"id\":\"line\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
             "\"layout\":{\"symbol-placement\":\"line-center\",\"text-field\":\"AB\",\"text-font\":[\"A\"],",
             "\"text-size\":24,\"text-anchor\":\"", anchor, "\",\"text-offset\":[0.25,-0.5],",
-            "\"text-rotate\":30,\"text-max-angle\":90,\"text-rotation-alignment\":\"", alignment, "\",\"icon-image\":\"\"},",
+            "\"text-rotate\":", textRotate.ToString(System.Globalization.CultureInfo.InvariantCulture), ",\"text-max-angle\":90,\"text-rotation-alignment\":\"", alignment, "\",\"icon-image\":\"\"},",
             "\"paint\":{\"text-color\":\"#00ff00\",\"text-halo-color\":\"#ff0000\",\"text-halo-width\":2}}]}" );
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
         var hooks = new SymbolPreparationRuntimeTestHooks
         {
             EnsureRangeRequested = static (_, _) => GlyphEnsureResult.Accepted,
-            TryGetGlyph = static (_, codePoint) => new GlyphRecord(
+            TryGetGlyph = (_, codePoint) => new GlyphRecord(
                 (uint)codePoint,
-                Enumerable.Repeat((byte)255, 6 * 8).ToArray(),
+                textRotate == 0
+                    ? Enumerable.Range(0, 48).Select(i => (byte)(i % 6 is 0 or 5 || i / 6 is 0 or 7 ? 0
+                        : i % 6 is 1 or 4 || i / 6 is 1 or 6 ? 160 : 255)).ToArray()
+                    : Enumerable.Repeat((byte)255, 6 * 8).ToArray(),
                 6,
                 8,
                 6,

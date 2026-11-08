@@ -407,7 +407,8 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
                 var cp = 65 + index * 256;
                 await Until(() => resolver.Calls.Contains($"glyph:{GlyphAssetManager.GenerateRange(cp)}"), "selected range requested");
                 var before = session.InvalidationSequence;
-                resolver.Release($"glyph:{GlyphAssetManager.GenerateRange(cp)}", GlyphPbf((uint)cp));
+                // A 4px source retains interior SDF coverage at half-pixel destinations.
+                resolver.Release($"glyph:{GlyphAssetManager.GenerateRange(cp)}", GlyphPbf((uint)cp, bitmapSize: 4));
                 await Until(() => runtime.TryGetGlyph(pin.Raw.PreparedSymbols!, ["Test"], cp, out _)
                     && delivered.Any(e => e.Generation == generation && e.Submission == revision && e.Sequence > before)
                     && !session.IsInvalidationDispatcherRunningForTesting, $"selected glyph {cp} notification delivered");
@@ -461,9 +462,11 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
                 var bottom = top + command.BitmapHeight * scale;
                 Assert.InRange(left, anchorX - 8, anchorX + 8);
                 Assert.InRange(right, anchorX - 8, anchorX + 8);
-                Assert.InRange(top, anchorY, anchorY + 16);
-                Assert.InRange(bottom, anchorY, anchorY + 16);
-                var greenPixels = Enumerable.Range(anchorY, 16).SelectMany(y =>
+                // Size 12, center anchor: baseline -8.5, top 0 and height 4
+                // give ink Y [anchorY-8.5, anchorY-6.5]. Keep 16px disjoint regions.
+                Assert.InRange(top, anchorY - 10, anchorY + 6);
+                Assert.InRange(bottom, anchorY - 10, anchorY + 6);
+                var greenPixels = Enumerable.Range(anchorY - 10, 16).SelectMany(y =>
                     Enumerable.Range(anchorX - 8, 16).Select(x => (X: x, Y: y, Color: pixels[y * 256 + x])))
                     .Where(p => p.Color.Green > 0).ToArray();
                 Assert.NotEmpty(greenPixels);
@@ -840,10 +843,10 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
         }
     }
 
-    private static byte[] GlyphPbf(uint cp)
+    private static byte[] GlyphPbf(uint cp, int bitmapSize = 2)
     {
-        var glyph = Message((1, 0, V(cp)), (2, 2, new byte[] { 255, 255, 255, 255 }),
-            (3, 0, V(2)), (4, 0, V(2)), (7, 0, V(8)));
+        var glyph = Message((1, 0, V(cp)), (2, 2, Enumerable.Repeat((byte)255, bitmapSize * bitmapSize).ToArray()),
+            (3, 0, V((uint)bitmapSize)), (4, 0, V((uint)bitmapSize)), (7, 0, V(8)));
         return Message((1, 2, Message((1, 2, Encoding.UTF8.GetBytes("Test")), (3, 2, glyph))));
     }
 

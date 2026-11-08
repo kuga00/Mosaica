@@ -13,6 +13,57 @@ namespace Mosaica.Rendering.Tests;
 [Collection("P0cD3Serial")]
 public sealed class PointLabelCandidateTests
 {
+    [Theory]
+    [InlineData("A", 10, 1.2, "center", "auto", "AA", 13, 0, -7.0833333333, -5.4166666667, 0)]
+    [InlineData("B", 16, 2, "left", "auto", "A", 24, 1, -11.3333333333, 16, 0)]
+    [InlineData("C", 24, 1.2, "top", "center", "AA\nA", 24, 0, -2.6, -24, 26.2)]
+    [InlineData("D", 24, 1.2, "bottom", "center", "AA\nA", 24, 0, -60.2, -24, -31.4)]
+    [InlineData("E", 24, 1.2, "right", "auto", "AA", 24, 0, -17, -48, 0)]
+    public async Task BaselineTableMatchesMapLibre(string example, double size, double height, string anchor,
+        string justify, string text, uint advance, double offset, double expectedY, double expectedX, double secondY)
+    {
+        _ = example;
+        var style = StyleJson(text, "", extraLayout: $"\"text-anchor\":\"{anchor}\",\"text-justify\":\"{justify}\",\"text-offset\":[{offset},0]",
+            textSizeJson: size.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            .Replace("\"text-line-height\":1,", $"\"text-line-height\":{height.ToString(System.Globalization.CultureInfo.InvariantCulture)},", StringComparison.Ordinal);
+        await using var runtime = CreateRuntimeWithHooks(style, new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = (_, cp) => new GlyphRecord((uint)cp, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, advance),
+        });
+        using var prepared = Prepare(runtime, text);
+        var layout = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))], Viewport(0, new WorldXY(0, 0))).Candidates).Layout;
+        Assert.Equal(expectedY, layout.Glyphs[0].BaselineY, 8);
+        Assert.Equal(expectedX, layout.Glyphs[0].BaselineX, 8);
+        if (text.Contains('\n'))
+        {
+            Assert.Equal(secondY, layout.Glyphs[2].BaselineY, 8);
+            Assert.Equal(-12, layout.Glyphs[2].BaselineX, 8);
+        }
+    }
+
+    [Fact]
+    public async Task BaselineOverhangDoesNotMovePenOrLogicalCollisionBox()
+    {
+        await using var runtime = CreateRuntimeWithHooks(StyleJson("A", ""), new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = (_, cp) => new GlyphRecord((uint)cp, ReadOnlyMemory<byte>.Empty, 20, 40, 20, 40, -3, 30, 24),
+        });
+        using var prepared = Prepare(runtime, "A");
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))], Viewport(0, new WorldXY(0, 0))).Candidates);
+        Assert.Equal(-12, candidate.Layout.Glyphs[0].BaselineX);
+        Assert.Equal(-17, candidate.Layout.Glyphs[0].BaselineY);
+        var bounds = candidate.Candidate.CollisionBounds;
+        Assert.Equal(24, bounds.Right - bounds.Left - 4);
+        Assert.Equal(24, bounds.Bottom - bounds.Top - 4);
+        var anchor = candidate.Candidate.ScreenAnchor;
+        Assert.Equal(new CollisionBounds(anchor.X - 14, anchor.Y - 14, anchor.X + 14, anchor.Y + 14), bounds);
+        Assert.Equal(new CollisionBounds(-15, -47, 12, 12), candidate.Layout.UnrotatedBounds);
+    }
+
     [Fact]
     public async Task ZoomExclusionPreservesCandidatesAndDemandsWithOrWithoutHostedDiagnostics()
     {
@@ -3587,8 +3638,8 @@ public sealed class PointLabelCandidateTests
         var candidate = Assert.Single(result.Candidates);
         var glyph = Assert.Single(candidate.Layout.Glyphs);
         Assert.Equal(24, candidate.Layout.TextSizeLogical);
-        Assert.Equal(10.5, glyph.BaselineY, precision: 10);
-        Assert.Equal(-6, glyph.BaselineX, precision: 10);
+        Assert.Equal(-17, glyph.BaselineY, precision: 10);
+        Assert.Equal(-7, glyph.BaselineX, precision: 10);
         Assert.Equal(-2, glyph.Glyph.Left);
         Assert.True(candidate.Candidate.CollisionBounds.Left < candidate.Candidate.ScreenAnchor.X);
     }
@@ -3920,9 +3971,9 @@ public sealed class PointLabelCandidateTests
             [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
             Viewport(0, new WorldXY(0, 0))).Candidates);
         var glyph = Assert.Single(candidate.Layout.Glyphs);
-        Assert.Equal(-6, glyph.BaselineX, 10);
-        Assert.Equal(10.5, glyph.BaselineY, 10);
-        Assert.Equal(new CollisionBounds(-9, 0, 7, 27), candidate.Layout.UnrotatedBounds);
+        Assert.Equal(-7, glyph.BaselineX, 10);
+        Assert.Equal(-17, glyph.BaselineY, 10);
+        Assert.Equal(new CollisionBounds(-9, -26, 7, 12), candidate.Layout.UnrotatedBounds);
         Assert.Equal(18, candidate.Candidate.CollisionBounds.Right - candidate.Candidate.CollisionBounds.Left, 10);
         Assert.Equal(28, candidate.Candidate.CollisionBounds.Bottom - candidate.Candidate.CollisionBounds.Top, 10);
     }

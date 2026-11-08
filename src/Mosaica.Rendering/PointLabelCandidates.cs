@@ -2500,7 +2500,8 @@ internal sealed class PointLabelCandidatePlanner
             lineWidths[lineIndex] = width;
             var startX = JustifyStart(style.TextJustify, style.TextAnchor, width);
             var top = lineIndex * lineAdvance;
-            var baseline = top + style.TextSize;
+            var baselineOffset = 0.5 * lineAdvance - 17 * scale;
+            var baseline = top + baselineOffset;
             var logicalCell = new RectD(startX, top, startX + width, top + lineAdvance);
             AddRect(logicalCell, ref drawMinX, ref drawMinY, ref drawMaxX, ref drawMaxY);
             AddRect(logicalCell, ref logicalMinX, ref logicalMinY, ref logicalMaxX, ref logicalMaxY);
@@ -2524,7 +2525,7 @@ internal sealed class PointLabelCandidatePlanner
                     penX,
                     baseline,
                     lineIndex,
-                    new GlyphLogicalCell(logicalLeft, -style.TextSize, logicalRight, lineAdvance - style.TextSize)));
+                    new GlyphLogicalCell(logicalLeft, -baselineOffset, logicalRight, lineAdvance - baselineOffset)));
                 penX += item.Glyph.Advance * scale;
             }
         }
@@ -2536,9 +2537,6 @@ internal sealed class PointLabelCandidatePlanner
             return false;
         }
 
-        var drawWidthTotal = drawMaxX - drawMinX;
-        var drawHeightTotal = drawMaxY - drawMinY;
-        var (drawAnchorX, drawAnchorY) = AnchorOffset(style.TextAnchor, drawWidthTotal, drawHeightTotal);
         var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] * style.TextSize : 0.0;
         var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] * style.TextSize : 0.0;
         var logicalWidthTotal = logicalMaxX - logicalMinX;
@@ -2550,8 +2548,8 @@ internal sealed class PointLabelCandidatePlanner
 
         foreach (var record in baselineRecords)
         {
-            var x = record.X - drawMinX + drawAnchorX + offsetX;
-            var y = record.Y - drawMinY + drawAnchorY + offsetY;
+            var x = record.X - logicalMinX + logicalAnchorX + offsetX;
+            var y = record.Y - logicalMinY + logicalAnchorY + offsetY;
             glyphs.Add(new PositionedGlyph(
                 record.CodePoint, record.Glyph, x, y, record.LineIndex, record.LogicalCell));
         }
@@ -2574,7 +2572,11 @@ internal sealed class PointLabelCandidatePlanner
             logicalAnchorY,
             offsetX,
             offsetY,
-            new CollisionBounds(drawMinX, drawMinY, drawMaxX, drawMaxY));
+            new CollisionBounds(
+                drawMinX - logicalMinX + logicalAnchorX + offsetX,
+                drawMinY - logicalMinY + logicalAnchorY + offsetY,
+                drawMaxX - logicalMinX + logicalAnchorX + offsetX,
+                drawMaxY - logicalMinY + logicalAnchorY + offsetY));
         return true;
     }
 
@@ -2839,6 +2841,7 @@ internal sealed class PointLabelCandidatePlanner
         {
             return false;
         }
+
 
         var minX = double.PositiveInfinity;
         var minY = double.PositiveInfinity;
@@ -3913,8 +3916,7 @@ internal sealed class PointLabelCandidatePlanner
         }
         var glyphs = new List<PositionedGlyph>();
         var lineWidths = new double[lines.Count];
-        // Draw geometry intentionally keeps the historical bitmap/ink union
-        // so glyph baselines and backend quads remain byte-for-byte stable.
+        // Ink bounds include overhangs; logical bounds alone determine anchoring.
         var drawMinX = double.PositiveInfinity;
         var drawMinY = double.PositiveInfinity;
         var drawMaxX = double.NegativeInfinity;
@@ -3935,7 +3937,8 @@ internal sealed class PointLabelCandidatePlanner
             lineWidths[lineIndex] = width;
             var startX = JustifyStart(style.TextJustify, style.TextAnchor, width);
             var top = lineIndex * lineAdvance;
-            var baseline = top + style.TextSize;
+            var baselineOffset = 0.5 * lineAdvance - 17 * scale;
+            var baseline = top + baselineOffset;
             var logicalCell = new RectD(startX, top, startX + width, top + lineAdvance);
             AddRect(logicalCell, ref drawMinX, ref drawMinY, ref drawMaxX, ref drawMaxY);
             AddRect(logicalCell, ref logicalMinX, ref logicalMinY, ref logicalMaxX, ref logicalMaxY);
@@ -3959,16 +3962,13 @@ internal sealed class PointLabelCandidatePlanner
                     penX,
                     baseline,
                     lineIndex,
-                    new GlyphLogicalCell(logicalLeft, -style.TextSize, logicalRight, lineAdvance - style.TextSize)));
+                    new GlyphLogicalCell(logicalLeft, -baselineOffset, logicalRight, lineAdvance - baselineOffset)));
                 penX += item.Glyph.Advance * scale;
             }
         }
 
         if (!double.IsFinite(drawMinX) || !double.IsFinite(drawMinY)
             || !double.IsFinite(logicalMinX) || !double.IsFinite(logicalMinY)) return false;
-        var drawWidthTotal = drawMaxX - drawMinX;
-        var drawHeightTotal = drawMaxY - drawMinY;
-        var (drawAnchorX, drawAnchorY) = AnchorOffset(style.TextAnchor, drawWidthTotal, drawHeightTotal);
         var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] * style.TextSize : 0.0;
         var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] * style.TextSize : 0.0;
         var angle = lineSelection is { } selectedLine
@@ -4032,8 +4032,8 @@ internal sealed class PointLabelCandidatePlanner
 
         foreach (var record in baselineRecords)
         {
-            var x = record.X - drawMinX + drawAnchorX + offsetX;
-            var y = record.Y - drawMinY + drawAnchorY + offsetY;
+            var x = record.X - logicalMinX + logicalAnchorX + offsetX;
+            var y = record.Y - logicalMinY + logicalAnchorY + offsetY;
             glyphs.Add(new PositionedGlyph(
                 record.CodePoint, record.Glyph, x, y, record.LineIndex, record.LogicalCell));
         }
@@ -4067,7 +4067,11 @@ internal sealed class PointLabelCandidatePlanner
             null,
             lineWidths,
             lineAdvance,
-            new CollisionBounds(drawMinX, drawMinY, drawMaxX, drawMaxY));
+            new CollisionBounds(
+                drawMinX - logicalMinX + logicalAnchorX + offsetX,
+                drawMinY - logicalMinY + logicalAnchorY + offsetY,
+                drawMaxX - logicalMinX + logicalAnchorX + offsetX,
+                drawMaxY - logicalMinY + logicalAnchorY + offsetY));
         return true;
     }
 

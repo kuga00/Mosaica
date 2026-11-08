@@ -1699,10 +1699,16 @@ internal sealed class LabelColorFilterLease : IDisposable
 {
     private int _disposed;
 
-    internal LabelColorFilterLease(IReadOnlyList<byte> alphaLookup)
+    internal LabelColorFilterLease(IReadOnlyList<byte> alphaLookup, StyleColor color)
     {
-        Filter = SKColorFilter.CreateTable(alphaLookup.ToArray(), IdentityLookup(), IdentityLookup(), IdentityLookup())
+        using var table = SKColorFilter.CreateTable(alphaLookup.ToArray(), IdentityLookup(), IdentityLookup(), IdentityLookup())
             ?? throw new InvalidOperationException("Skia could not create an SDF color filter.");
+        // The lookup already includes color alpha and opacity. Recolor afterwards
+        // with opaque RGB, including pixels whose source SDF alpha was zero.
+        using var tint = SKColorFilter.CreateBlendMode(new SKColor(color.R, color.G, color.B, 255), SKBlendMode.SrcIn)
+            ?? throw new InvalidOperationException("Skia could not create an SDF tint filter.");
+        Filter = SKColorFilter.CreateCompose(tint, table)
+            ?? throw new InvalidOperationException("Skia could not compose the SDF color filter.");
     }
 
     internal SKColorFilter Filter { get; }

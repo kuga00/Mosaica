@@ -70,7 +70,7 @@ internal sealed class SkiaLabelDrawResourceScope : IDisposable
         ExceptionDispatchInfo? fatalCleanup = null;
         try
         {
-            filter = new LabelColorFilterLease(lookup);
+            filter = new LabelColorFilterLease(lookup, color);
             _diagnostics.GlyphFilterCreate();
             SkiaTileRenderer.ThrowLabelResourceFaultForTesting(SkiaLabelResourceKind.PaintCreate);
             var paint = new SKPaint

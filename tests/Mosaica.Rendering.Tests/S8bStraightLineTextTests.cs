@@ -1294,7 +1294,7 @@ public sealed class S8bStraightLineTextTests
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
         try
         {
-            await using var runtime = CreateRuntime("A", "", sink: sink);
+            await using var runtime = CreateRuntime("{name}", "", sink: sink);
             var geometry = new MvtLineGeometry(new[]
             {
                 (IReadOnlyList<TileLocalPoint>)new[]
@@ -1310,8 +1310,8 @@ public sealed class S8bStraightLineTextTests
                 {
                     new DecodedLayer("roads", 2, 4096, new[]
                     {
-                        new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>()),
-                        new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>()),
+                        new DecodedFeature(null, geometry, new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("A") }),
+                        new DecodedFeature(null, geometry, new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("B") }),
                     }),
                 }),
                 new TileContentRevision(1));

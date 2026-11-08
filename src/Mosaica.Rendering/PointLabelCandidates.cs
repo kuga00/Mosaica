@@ -1627,7 +1627,11 @@ internal sealed class PointLabelCandidatePlanner
                 label.Identity.FeatureStableOrdinal,
                 label.Identity.LabelInstanceOrdinal,
                 compositeIdentity?.Source.BindingId ?? default),
-            primarySortKey);
+            primarySortKey)
+        {
+            RepeatPlacement = style.Placement,
+            RepeatSpacing = style.Spacing,
+        };
 
         var scanned = 0;
         var fitSuccesses = 0;
@@ -1700,7 +1704,7 @@ internal sealed class PointLabelCandidatePlanner
                         prerequisiteSnapshotDigest,
                         textRequested,
                         iconRequested,
-                        iconIntent?.Name ?? string.Empty)));
+                        iconIntent?.Name ?? string.Empty), instance.DistanceLogical));
                 fitSuccesses++;
                 continue;
             }
@@ -1839,6 +1843,31 @@ internal sealed class PointLabelCandidatePlanner
         return rebuilt;
     }
 
+    private static void ThinLineRepeatBatches(IReadOnlyList<LineRepeatCandidateBatch> batches)
+    {
+        var positions = new Dictionary<(PreparedSymbolTileData, TilePlacement, int, string), List<ScreenPoint>>();
+        foreach (var batch in batches)
+        {
+            if (batch.RepeatPlacement != SymbolPlacement.Line
+                || batch.Label.Text is not { ResolvedText.Length: > 0 } text) continue;
+            var key = (batch.Prepared, batch.Placement, batch.Label.Layer.DocumentLayerIndex, text.ResolvedText);
+            if (!positions.TryGetValue(key, out var prior)) positions[key] = prior = [];
+            var retained = new List<LineRepeatCandidateEntry>();
+            var limit = batch.RepeatSpacing / 2;
+            foreach (var entry in batch.Pairs.OrderBy(p => p.Descriptor.SourcePartOrdinal)
+                         .ThenBy(p => p.DistanceLogical))
+            {
+                var anchor = entry.Descriptor.Support.AnchorScreen;
+                if (prior.Any(p => (p.X - anchor.X) * (p.X - anchor.X)
+                    + (p.Y - anchor.Y) * (p.Y - anchor.Y) < limit * limit)) continue;
+                prior.Add(anchor);
+                retained.Add(entry);
+            }
+            batch.Pairs.Clear();
+            batch.Pairs.AddRange(retained);
+        }
+    }
+
     private LineRepeatPhaseFramePermit? CommitLineRepeatBatches(
         IReadOnlyList<LineRepeatCandidateBatch> batches,
         List<PointTextCandidate> candidates,
@@ -1853,6 +1882,7 @@ internal sealed class PointLabelCandidatePlanner
         attemptResult = LinePhaseAttemptResult.NoDescriptors;
         if (batches.Count == 0) return null;
         var attemptBatches = batches.ToArray();
+        ThinLineRepeatBatches(attemptBatches);
         var attemptSnapshot = CreateLineRepeatAttemptSnapshot(
             attemptBatches,
             linePhaseInputSettled);
@@ -1912,6 +1942,7 @@ internal sealed class PointLabelCandidatePlanner
 
                         attemptBatches = rebuilt.Select(static result => result.Batch!).ToArray();
                         _testHooks?.BeforeLineRepeatAttemptSnapshot?.Invoke(attempt + 1);
+                        ThinLineRepeatBatches(attemptBatches);
                         attemptSnapshot = CreateLineRepeatAttemptSnapshot(
                             attemptBatches,
                             rebuilt.All(static result => result.PrerequisitesSettled));
@@ -4578,6 +4609,8 @@ internal sealed class PointLabelCandidatePlanner
         internal MapPresentationOrigin Origin { get; }
         internal StableGroupOrderKey StableGroupOrderKey { get; }
         internal double? SortKey { get; }
+        internal SymbolPlacement RepeatPlacement { get; init; }
+        internal double RepeatSpacing { get; init; }
         internal List<LineRepeatCandidateEntry> Pairs { get; } = [];
         internal bool LabelOverflow { get; set; }
         internal bool ScanOverflow { get; set; }
@@ -4594,7 +4627,8 @@ internal sealed class PointLabelCandidatePlanner
 
     private sealed record LineRepeatCandidateEntry(
         CandidatePair Pair,
-        LineRepeatPhaseDescriptor Descriptor);
+        LineRepeatPhaseDescriptor Descriptor,
+        double DistanceLogical);
 
     private sealed record LineRepeatCandidateBuildResult(
         LineRepeatCandidateBatch? Batch,

@@ -195,7 +195,7 @@ public sealed class S8cRepeatedLineAnchorTests
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
         try
         {
-            await using var runtime = CreateRuntime(spacing: 20, sink: sink);
+            await using var runtime = CreateRuntime(spacing: 20, sink: sink, distinctText: true);
             var geometry = HorizontalLine(4096);
             using var prepared = PrepareTwoFeatures(runtime, geometry);
             var viewport = Viewport(0);
@@ -233,7 +233,7 @@ public sealed class S8cRepeatedLineAnchorTests
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
         try
         {
-            await using var runtime = CreateRuntime(spacing: 20, sink: sink);
+            await using var runtime = CreateRuntime(spacing: 20, sink: sink, distinctText: true);
             using var prepared = PrepareTwoFeatures(runtime, HorizontalLine(4096));
             var viewport = Viewport(0);
 
@@ -357,7 +357,7 @@ public sealed class S8cRepeatedLineAnchorTests
                 extraLayout: "\"text-anchor\":\"left\",\"text-padding\":0",
                 sink: sink);
 
-            RunCase(
+            await RunCase(
                 generation: 10,
                 geometry: MultipartLine((2520, 1200), (2648, 2800)),
                 viewport: Viewport(1),
@@ -367,7 +367,7 @@ public sealed class S8cRepeatedLineAnchorTests
                 expectedPriority: null,
                 expectContiguousOrdinals: true);
 
-            RunCase(
+            await RunCase(
                 generation: 11,
                 geometry: HorizontalLine(4096),
                 viewport: Viewport(0),
@@ -378,7 +378,7 @@ public sealed class S8cRepeatedLineAnchorTests
                 expectContiguousOrdinals: false,
                 forbiddenOrdinal: 64);
 
-            RunCase(
+            await RunCase(
                 generation: 12,
                 geometry: HorizontalLine(2600),
                 viewport: Viewport(2),
@@ -388,7 +388,7 @@ public sealed class S8cRepeatedLineAnchorTests
                 expectedPriority: "label",
                 expectContiguousOrdinals: true);
 
-            RunCase(
+            await RunCase(
                 generation: 13,
                 geometry: MultipartLine((2555, 1200), (2575, 2800)),
                 viewport: Viewport(4),
@@ -398,7 +398,7 @@ public sealed class S8cRepeatedLineAnchorTests
                 expectedPriority: null,
                 expectContiguousOrdinals: true);
 
-            RunCase(
+            await RunCase(
                 generation: 14,
                 geometry: MultipartLine((2555, 900), (2575, 3000), (10, 2048)),
                 viewport: Viewport(4),
@@ -408,7 +408,7 @@ public sealed class S8cRepeatedLineAnchorTests
                 expectedPriority: "scan",
                 expectContiguousOrdinals: true);
 
-            void RunCase(
+            async Task RunCase(
                 long generation,
                 MvtLineGeometry geometry,
                 ViewportSnapshot viewport,
@@ -419,10 +419,12 @@ public sealed class S8cRepeatedLineAnchorTests
                 bool expectContiguousOrdinals,
                 int? forbiddenOrdinal = null)
             {
-                using var prepared = PrepareGeometry(runtime, new TileId(0, 0, 0), geometry);
+                await using var caseRuntime = CreateRuntime(spacing,
+                    extraLayout: "\"text-anchor\":\"left\",\"text-padding\":0", sink: sink);
+                using var prepared = PrepareGeometry(caseRuntime, new TileId(0, 0, 0), geometry);
                 var frame = HostingFrameId.Create(generation, 1, 1, viewport);
                 using var presentation = collector.BeginPresentation(frame);
-                var result = new PointLabelCandidatePlanner(runtime, new PointLabelCandidatePlannerTestHooks
+                var result = new PointLabelCandidatePlanner(caseRuntime, new PointLabelCandidatePlannerTestHooks
                 {
                     LineRepeatOptions = options,
                     LineRepeatSpacingOverride = spacing,
@@ -482,7 +484,7 @@ public sealed class S8cRepeatedLineAnchorTests
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
         try
         {
-            await using var runtime = CreateRuntime(spacing: 20, sink: sink);
+            await using var runtime = CreateRuntime(spacing: 20, sink: sink, distinctText: true);
             using var prepared = PrepareTwoFeatures(runtime, HorizontalLine(4096));
             var viewport = Viewport(0);
             var frame = HostingFrameId.Create(15, 1, 1, viewport);
@@ -526,7 +528,7 @@ public sealed class S8cRepeatedLineAnchorTests
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
         try
         {
-            await using var runtime = CreateRuntime(spacing: 20, sink: sink);
+            await using var runtime = CreateRuntime(spacing: 20, sink: sink, distinctText: true);
             using var many = PrepareManyFeatures(runtime, 513, HorizontalLine(4096));
             var viewport = Viewport(0);
             var frame = HostingFrameId.Create(16, 1, 1, viewport);
@@ -1392,7 +1394,7 @@ public sealed class S8cRepeatedLineAnchorTests
     [Fact]
     public async Task A7_RepeatsShareTheNormalCollisionIndex()
     {
-        await using var runtime = CreateRuntime(spacing: 100);
+        await using var runtime = CreateRuntime(spacing: 100, distinctText: true);
         using var prepared = PrepareTwoFeatures(runtime, HorizontalLine(4096));
         var result = PrepareFrame(runtime, prepared, Viewport(0));
         Assert.True(result.Candidates.Count >= 4);
@@ -1658,7 +1660,7 @@ public sealed class S8cRepeatedLineAnchorTests
             maxCrossTileRepeatDescriptorsPerFrame: 2);
         await using var runtime = CreateRuntime(
             spacing: 20,
-            registryOptions: registryOptions);
+            registryOptions: registryOptions, distinctText: true);
         using var prepared = PrepareTwoFeatures(runtime, HorizontalLine(4096));
 
         var frame = PrepareFrame(runtime, prepared, Viewport(0));
@@ -1952,7 +1954,10 @@ public sealed class S8cRepeatedLineAnchorTests
             new DecodedVectorTile(new[]
             {
                 new DecodedLayer("roads", 2, 4096, Enumerable.Range(0, count)
-                    .Select(_ => new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>()))
+                    .Select(i => new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>
+                    {
+                        ["name"] = MvtValue.FromString(char.ConvertFromUtf32(0x100 + i)),
+                    }))
                     .ToArray()),
             }),
             new TileContentRevision(1));
@@ -1968,8 +1973,8 @@ public sealed class S8cRepeatedLineAnchorTests
             {
                 new DecodedLayer("roads", 2, 4096, new[]
                 {
-                    new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>()),
-                    new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>()),
+                        new DecodedFeature(null, geometry, new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("A") }),
+                        new DecodedFeature(null, geometry, new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromString("B") }),
                 }),
             }),
             new TileContentRevision(1));
@@ -1998,7 +2003,8 @@ public sealed class S8cRepeatedLineAnchorTests
         IRuntimeDiagnosticSink? sink = null,
         Func<IReadOnlyList<string>, int, GlyphRecord?>? glyphHook = null,
         Func<IReadOnlyList<string>, int, GlyphEnsureResult>? ensureHook = null,
-        LineRepeatPhaseRegistryOptions? registryOptions = null)
+        LineRepeatPhaseRegistryOptions? registryOptions = null,
+        bool distinctText = false)
     {
         var layoutSpacing = spacing.ToString(CultureInfo.InvariantCulture);
         var json = "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":["
@@ -2007,6 +2013,7 @@ public sealed class S8cRepeatedLineAnchorTests
             + ",\"text-field\":\"A\",\"text-font\":[\"A\"],\"text-size\":24,\"text-line-height\":1,\"text-max-width\":0,\"icon-image\":\"\""
             + (string.IsNullOrWhiteSpace(extraLayout) ? string.Empty : "," + extraLayout)
             + "}}]}";
+        if (distinctText) json = json.Replace("\"text-field\":\"A\"", "\"text-field\":\"{name}\"", StringComparison.Ordinal);
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
         var testHooks = new SymbolPreparationRuntimeTestHooks
         {

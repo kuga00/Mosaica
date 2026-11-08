@@ -556,7 +556,7 @@ public sealed class S8bStraightLineTextTests
         using var failedPrepared = Prepare(
             failedRuntime,
             geometry,
-            new Dictionary<string, MvtValue>());
+            new Dictionary<string, MvtValue> { ["missing"] = default });
         Assert.Empty(failedPrepared.Labels);
         Assert.Empty(failedPrepared.DeferredSymbols);
         Assert.Equal(0, failedPrepared.RequestCount);
@@ -567,7 +567,7 @@ public sealed class S8bStraightLineTextTests
         using var iconFailurePrepared = Prepare(
             iconFailureRuntime,
             geometry,
-            new Dictionary<string, MvtValue> { ["icon"] = MvtValue.FromDouble(3) });
+            new Dictionary<string, MvtValue> { ["missing"] = default, ["icon"] = default });
         Assert.Empty(iconFailurePrepared.Labels);
         Assert.Empty(iconFailurePrepared.DeferredSymbols);
         Assert.Equal(0, iconFailurePrepared.RequestCount);
@@ -852,7 +852,7 @@ public sealed class S8bStraightLineTextTests
             var fixtureContext = StyleDocumentContext.Load(
                 File.ReadAllBytes(fixture),
                 new StyleBaseLocation("fixture"));
-            await using var runtime = CreateRuntimeFromContext(fixtureContext, sink: sink);
+            await using var runtime = CreateRuntimeFromContext(fixtureContext, sink: sink, resolver: new ShieldAssets());
         var geometry = new MvtLineGeometry(new[]
         {
             (IReadOnlyList<TileLocalPoint>)new[]
@@ -1018,12 +1018,9 @@ public sealed class S8bStraightLineTextTests
             runtime.Collector.GetSnapshot(),
             entry => entry.Diagnostic.Disposition == DiagnosticDisposition.SkipLabel);
 
-        // Exercise the actual fixture line-icon groups.  road_oneway is
-        // hidden in the checked-in style but still produces a typed line-icon
-        // preparation record.  highway-shield matches the feature filter but
-        // its numeric ref_length cannot satisfy the strict string-only
-        // FeatureToken contract, so it remains a structured component failure
-        // (also with no candidate).
+        // Numeric ref_length resolves through the fixture's actual token path.
+        Assert.Equal(SpriteLoadResultKind.Ready,
+            (await runtime.SpriteManager!.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None)).Kind);
         var shieldFeature = new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>
         {
             ["ref_length"] = MvtValue.FromInt64(3),
@@ -1055,21 +1052,21 @@ public sealed class S8bStraightLineTextTests
         Assert.True(hiddenOneway.IconRequested);
         Assert.Equal(LineSymbolRoleSet.Icon, hiddenOneway.RequestedRoleSet);
         Assert.Empty(iconPrepared.DeferredSymbols);
+        var shield = Assert.Single(iconPrepared.Labels, label => label.Layer.Id == "highway-shield");
+        Assert.Equal("12", shield.Text!.ResolvedText);
+        Assert.Equal(LineSymbolRoleSet.Text | LineSymbolRoleSet.Icon, shield.RequestedRoleSet);
         var iconCandidates = new PointLabelCandidatePlanner(runtime).PrepareFrame(
             [new VisiblePreparedSymbolTile(iconPrepared, new TilePlacement(iconPrepared.Tile, 0))],
-            Viewport(11, new WorldXY(0, 0))).Candidates;
-        Assert.Empty(iconCandidates);
+            Viewport(11, new WorldXY(0, 0)));
+        Assert.Contains(iconCandidates.Candidates, candidate => candidate.Layout.Text == "12");
+        Assert.Contains(iconCandidates.IconCandidates, candidate => candidate.Layout.Name == "road_3");
         var highwayLayerIndex = (int)typeof(CompiledLayer)
             .GetProperty("DocumentLayerIndex", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
             .GetValue(fixtureContext.Style.Layers.Single(layer => layer.Id == "highway-shield"))!;
         var iconDiagnostics = runtime.Collector.GetSnapshot();
-        var highwayIcon = Assert.Single(
-            iconDiagnostics,
-            entry => entry.Diagnostic.JsonPath == $"layers[{highwayLayerIndex}].layout.icon-image");
-        Assert.Equal(StyleErrorCode.InvalidValue, highwayIcon.Diagnostic.Code);
-        Assert.Equal(RecoveryScope.Feature, highwayIcon.Diagnostic.Scope);
-        Assert.Equal(DiagnosticDisposition.SkipLabel, highwayIcon.Diagnostic.Disposition);
-        Assert.Contains("PropertyTypeMismatch", highwayIcon.Diagnostic.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(iconDiagnostics, entry =>
+            entry.Diagnostic.JsonPath == $"layers[{highwayLayerIndex}].layout.icon-image"
+            && entry.Diagnostic.Message.Contains("PropertyTypeMismatch", StringComparison.Ordinal));
 
         // The in-memory visibility-adjusted copy lets the static road_oneway
         // icon reach frame time and proves the typed line-icon classification.
@@ -1153,7 +1150,7 @@ public sealed class S8bStraightLineTextTests
         using var prepared = Prepare(
             runtime,
             geometry,
-            new Dictionary<string, MvtValue> { ["icon"] = MvtValue.FromDouble(3) });
+            new Dictionary<string, MvtValue> { ["missing"] = default, ["icon"] = default });
 
         Assert.Empty(prepared.Labels);
         Assert.Empty(prepared.DeferredSymbols);
@@ -1161,7 +1158,7 @@ public sealed class S8bStraightLineTextTests
         var diagnostics = runtime.Collector.GetSnapshot();
         Assert.Equal(2, diagnostics.Count);
         Assert.Equal("layers[0].layout.text-field", diagnostics[0].Diagnostic.JsonPath);
-        Assert.Contains("PropertyMissing", diagnostics[0].Diagnostic.Message, StringComparison.Ordinal);
+        Assert.Contains("PropertyTypeMismatch", diagnostics[0].Diagnostic.Message, StringComparison.Ordinal);
         Assert.Equal("layers[0].layout.icon-image", diagnostics[1].Diagnostic.JsonPath);
         Assert.Contains("PropertyTypeMismatch", diagnostics[1].Diagnostic.Message, StringComparison.Ordinal);
     }
@@ -1178,7 +1175,7 @@ public sealed class S8bStraightLineTextTests
                 new TileLocalPoint(4096, 2048),
             },
         });
-        using var prepared = Prepare(runtime, geometry);
+        using var prepared = Prepare(runtime, geometry, new Dictionary<string, MvtValue> { ["missing"] = default });
 
         Assert.Empty(prepared.Labels);
         Assert.Empty(prepared.DeferredSymbols);
@@ -1391,7 +1388,8 @@ public sealed class S8bStraightLineTextTests
     private static SymbolPreparationRuntime CreateRuntimeFromContext(
         StyleDocumentContext context,
         int? glyphReadyCapacity = null,
-        IRuntimeDiagnosticSink? sink = null)
+        IRuntimeDiagnosticSink? sink = null,
+        IStyleAssetResolver? resolver = null)
     {
         var hooks = new SymbolPreparationRuntimeTestHooks
         {
@@ -1410,7 +1408,7 @@ public sealed class S8bStraightLineTextTests
         };
         return new SymbolPreparationRuntime(
             context,
-            new NoopResolver(),
+            resolver ?? new NoopResolver(),
             GlyphBitmapLayout.Create(0, 0),
             static () => { },
             sink: sink,
@@ -1445,6 +1443,16 @@ public sealed class S8bStraightLineTextTests
     private static ViewportSnapshot Viewport(double zoom, WorldXY center, double bearing = 0) => new(
         new CameraState(center, zoom, bearing, Insets.Zero),
         new ViewportMetrics(new SizeD(512, 512), 1));
+
+    private sealed class ShieldAssets : IStyleAssetResolver
+    {
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
+            => throw new InvalidOperationException("Glyphs use the existing hook.");
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken)
+            => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromFound(request.ArtifactKind == SpriteArtifactKind.Json
+                ? Encoding.UTF8.GetBytes("{\"road_3\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1}}")
+                : Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")));
+    }
 
     private sealed class NoopResolver : IStyleAssetResolver
     {

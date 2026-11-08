@@ -227,8 +227,8 @@ public sealed class SymbolStyleCompilerTests
 
         Assert.True(result.Text.Field.IsSuccess);
         Assert.Equal("Tokyo", result.Text.Field.Value);
-        Assert.False(result.Icon.Image.IsSuccess);
-        Assert.Equal(FailureKind.PropertyMissing, result.Icon.Image.Failure);
+        Assert.True(result.Icon.Image.IsSuccess);
+        Assert.Equal(string.Empty, result.Icon.Image.Value);
     }
 
     [Fact]
@@ -236,14 +236,18 @@ public sealed class SymbolStyleCompilerTests
     {
         var layer = CompileLayer("{\"text-field\":\"{text}\",\"icon-image\":\"{icon}\"}");
         var textOnly = layer.EvaluateSymbol(new StyleEvaluationContext(0,
-            StyleTestData.Feature(MvtGeometryKind.Point, new Dictionary<string, MvtValue> { ["text"] = MvtValue.FromString("T") })));
+            StyleTestData.Feature(MvtGeometryKind.Point, new Dictionary<string, MvtValue> { ["text"] = MvtValue.FromString("T"), ["icon"] = default })));
         var iconOnly = layer.EvaluateSymbol(new StyleEvaluationContext(0,
-            StyleTestData.Feature(MvtGeometryKind.Point, new Dictionary<string, MvtValue> { ["icon"] = MvtValue.FromString("I") })));
+            StyleTestData.Feature(MvtGeometryKind.Point, new Dictionary<string, MvtValue> { ["icon"] = MvtValue.FromString("I"), ["text"] = default })));
 
         Assert.True(textOnly.Text.Field.IsSuccess);
         Assert.False(textOnly.Icon.Image.IsSuccess);
+        Assert.Equal(FailureKind.PropertyTypeMismatch, textOnly.Icon.Image.Failure);
+        Assert.Equal("T", textOnly.Text.Field.Value);
         Assert.False(iconOnly.Text.Field.IsSuccess);
+        Assert.Equal(FailureKind.PropertyTypeMismatch, iconOnly.Text.Field.Failure);
         Assert.True(iconOnly.Icon.Image.IsSuccess);
+        Assert.Equal("I", iconOnly.Icon.Image.Value);
     }
 
     [Fact]

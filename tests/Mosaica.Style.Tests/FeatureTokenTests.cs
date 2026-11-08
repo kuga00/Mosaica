@@ -80,49 +80,68 @@ public sealed class FeatureTokenTests
     }
 
     [Fact]
-    public void A5_MissingAndNonStringPropertiesAreDistinctAndShortCircuit()
+    public void A5_MissingValuesAreEmptyAndUnsetShortCircuits()
     {
-        var missing = Resolve("{missing}{number}", Feature(new Dictionary<string, MvtValue>
-        {
-            ["number"] = MvtValue.FromInt64(4),
-        }), zoom: 0);
-        Assert.False(missing.IsSuccess);
-        Assert.Equal(FailureKind.PropertyMissing, missing.Failure);
-
-        var typeMismatch = Resolve("{number}{missing}", Feature(new Dictionary<string, MvtValue>
-        {
-            ["number"] = MvtValue.FromInt64(4),
-        }), zoom: 0);
-        Assert.False(typeMismatch.IsSuccess);
-        Assert.Equal(FailureKind.PropertyTypeMismatch, typeMismatch.Failure);
-
-        foreach (var value in new[]
-        {
-            default(MvtValue),
-            MvtValue.FromFloat(1),
-            MvtValue.FromDouble(1),
-            MvtValue.FromInt64(1),
-            MvtValue.FromUInt64(1),
-            MvtValue.FromSInt64(1),
-            MvtValue.FromBool(true),
-        })
-        {
-            var result = Resolve("{value}", Feature(new Dictionary<string, MvtValue>
-            {
-                ["value"] = value,
-            }), zoom: 0);
-            Assert.False(result.IsSuccess);
-            Assert.Equal(FailureKind.PropertyTypeMismatch, result.Failure);
-        }
-
         var properties = new CountingProperties(new Dictionary<string, MvtValue>
         {
+            ["unset"] = default,
             ["number"] = MvtValue.FromInt64(4),
         });
-        var shortCircuit = FeatureTokenParser.ParseStringTemplate("{missing}{number}", "x")
+        var result = FeatureTokenParser.ParseStringTemplate("{unset}{number}", "x")
             .Evaluate(new StyleEvaluationContext(0, StyleTestData.Feature(MvtGeometryKind.Point, properties)));
-        Assert.Equal(FailureKind.PropertyMissing, shortCircuit.Failure);
+        Assert.False(result.IsSuccess);
+        Assert.Equal(FailureKind.PropertyTypeMismatch, result.Failure);
         Assert.Equal(1, properties.Reads);
+        var feature = Feature(new Dictionary<string, MvtValue>
+        {
+            ["a"] = MvtValue.FromString("A"), ["b"] = MvtValue.FromBool(false),
+            ["ref_length"] = MvtValue.FromInt64(3),
+        });
+        Assert.Equal("Afalse", Resolve("{a}{missing}{b}", feature, 0).Value);
+        Assert.Equal("prefix_", Resolve("prefix_{missing}", feature, 0).Value);
+        Assert.Equal("", Resolve("{missing}", feature, 0).Value);
+        Assert.Equal("road_3", Resolve("road_{ref_length}", feature, 0).Value);
+    }
+
+    public static IEnumerable<object[]> TokenValues()
+    {
+        yield return [MvtValue.FromString("unchanged"), "unchanged"];
+        yield return [MvtValue.FromFloat(0.1f), "0.10000000149011612"];
+        yield return [MvtValue.FromFloat(float.MaxValue), "3.4028234663852886e+38"];
+        yield return [MvtValue.FromInt64(-123), "-123"];
+        yield return [MvtValue.FromUInt64(123), "123"];
+        yield return [MvtValue.FromUInt64(ulong.MaxValue), "18446744073709552000"];
+        yield return [MvtValue.FromSInt64(-42), "-42"];
+        yield return [MvtValue.FromBool(true), "true"];
+        yield return [MvtValue.FromBool(false), "false"];
+        foreach (var (number, text) in new (double, string)[]
+        {
+            (1.5,"1.5"), (1,"1"), (1e21,"1e+21"), (1e20,"100000000000000000000"),
+            (1e-7,"1e-7"), (1e-6,"0.000001"), (-0.0,"0"), (-1.5e-7,"-1.5e-7"),
+            (double.NaN,"NaN"), (double.PositiveInfinity,"Infinity"), (double.NegativeInfinity,"-Infinity"),
+            (double.Epsilon,"5e-324"), (double.MaxValue,"1.7976931348623157e+308"),
+            (0.0000012,"0.0000012"), (9.99e-7,"9.99e-7"), (1.5e20,"150000000000000000000"),
+            (999999999999999900000d,"999999999999999900000"),
+        }) yield return [MvtValue.FromDouble(number), text];
+    }
+
+    [Theory]
+    [MemberData(nameof(TokenValues))]
+    public void A5_ValuesMatchEcmaScriptUnderNonEnglishCultures(MvtValue value, string expected)
+    {
+        var original = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            foreach (var culture in new[] { "de-DE", "fr-FR" })
+            {
+                System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo(culture);
+                var feature = Feature(new Dictionary<string, MvtValue> { ["value"] = value });
+                var result = Resolve("v_{value}/{value}", feature, 0);
+                Assert.True(result.IsSuccess);
+                Assert.Equal($"v_{expected}/{expected}", result.Value);
+            }
+        }
+        finally { System.Globalization.CultureInfo.CurrentCulture = original; }
     }
 
     [Fact]

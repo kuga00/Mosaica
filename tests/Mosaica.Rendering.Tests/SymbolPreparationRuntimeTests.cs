@@ -1198,7 +1198,7 @@ public sealed class SymbolPreparationRuntimeTests
             context, new FakeResolver(), GlyphBitmapLayout.Create(0, 0), static () => { });
         var points = new MvtPointGeometry(new[] { new TileLocalPoint(0, 0), new TileLocalPoint(1, 1), new TileLocalPoint(2, 2) });
         var decoded = Tile(new DecodedFeature(null, points,
-            new Dictionary<string, MvtValue> { ["icon"] = MvtValue.FromDouble(3) }));
+            new Dictionary<string, MvtValue> { ["missing"] = default, ["icon"] = default }));
 
         using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0), decoded, new TileContentRevision(1));
         Assert.Empty(prepared.Labels);
@@ -1214,10 +1214,8 @@ public sealed class SymbolPreparationRuntimeTests
     {
         var cases = new[]
         {
-            ("{missing}", "", new Dictionary<string, MvtValue>(), "text-field", "PropertyMissing"),
-            ("{name}", "", new Dictionary<string, MvtValue> { ["name"] = MvtValue.FromDouble(1) }, "text-field", "PropertyTypeMismatch"),
-            ("", "{missing}", new Dictionary<string, MvtValue>(), "icon-image", "PropertyMissing"),
-            ("", "{icon}", new Dictionary<string, MvtValue> { ["icon"] = MvtValue.FromDouble(1) }, "icon-image", "PropertyTypeMismatch"),
+            ("{name}", "", new Dictionary<string, MvtValue> { ["name"] = default }, "text-field", "PropertyTypeMismatch"),
+            ("", "{icon}", new Dictionary<string, MvtValue> { ["icon"] = default }, "icon-image", "PropertyTypeMismatch"),
         };
 
         foreach (var (text, icon, properties, pathRole, failureName) in cases)
@@ -1231,6 +1229,12 @@ public sealed class SymbolPreparationRuntimeTests
             Assert.Contains($"layout.{pathRole}", entry.Diagnostic.JsonPath);
             Assert.Contains(failureName, entry.Diagnostic.Message);
         }
+        await using var missingRuntime = new SymbolPreparationRuntime(
+            Style("{missing}", "{icon}"), new FakeResolver(), GlyphBitmapLayout.Create(0, 0), static () => { });
+        using var missingPrepared = missingRuntime.PrepareTile("src", new TileId(0, 0, 0), Tile(
+            new DecodedFeature(null, new MvtPointGeometry(new[] { new TileLocalPoint(0, 0) }),
+                new Dictionary<string, MvtValue>())), new TileContentRevision(1));
+        Assert.Empty(missingRuntime.Collector.GetSnapshot());
     }
 
     [Fact]
@@ -1245,7 +1249,7 @@ public sealed class SymbolPreparationRuntimeTests
 
         using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0), Tile(
             new DecodedFeature(null, new MvtPointGeometry(points),
-                new Dictionary<string, MvtValue>())), new TileContentRevision(1));
+                new Dictionary<string, MvtValue> { ["missing"] = default })), new TileContentRevision(1));
 
         var entry = Assert.Single(runtime.Collector.GetSnapshot());
         Assert.Equal(100_000, entry.OccurrenceCount);
@@ -1546,7 +1550,7 @@ public sealed class SymbolPreparationRuntimeTests
 
         using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0), Tile(
             new DecodedFeature(null, new MvtPointGeometry(new[] { new TileLocalPoint(0, 0) }),
-                new Dictionary<string, MvtValue>())), new TileContentRevision(1));
+                new Dictionary<string, MvtValue> { ["missing"] = default })), new TileContentRevision(1));
         Assert.True(entered.IsSet);
         await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
@@ -1840,7 +1844,7 @@ public sealed class SymbolPreparationRuntimeTests
             Style("{missing}", ""), new FakeResolver(), GlyphBitmapLayout.Create(0, 0), static () => { }, sink);
         var prepareTask = Task.Run(() => runtime.PrepareTile("src", new TileId(0, 0, 0), Tile(
             new DecodedFeature(null, new MvtPointGeometry(new[] { new TileLocalPoint(0, 0) }),
-                new Dictionary<string, MvtValue>())), new TileContentRevision(1)));
+                new Dictionary<string, MvtValue> { ["missing"] = default })), new TileContentRevision(1)));
         Assert.True(sink.Entered.Wait(TimeSpan.FromSeconds(2)));
         var disposeTask = runtime.DisposeAsync().AsTask();
         await Task.Delay(50);

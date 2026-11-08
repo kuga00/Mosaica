@@ -1,5 +1,6 @@
 using Mosaica.Core.Mvt;
 using System.Text;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 
 [assembly: InternalsVisibleTo("Mosaica.Style.Tests")]
@@ -257,18 +258,57 @@ internal sealed class FeatureTokenStyleValue : StyleValue<string>
 
             if (!feature.Properties.TryGetValue(segment.Text, out var property))
             {
-                return EvaluationResult<string>.Failed(FailureKind.PropertyMissing);
+                continue;
             }
 
-            if (property.Kind != MvtValueKind.String)
+            var text = property.Kind switch
+            {
+                MvtValueKind.String => property.StringValue,
+                MvtValueKind.Double => FormatNumber(property.DoubleValue),
+                MvtValueKind.Float => FormatNumber((double)property.FloatValue),
+                MvtValueKind.Int64 => FormatNumber((double)property.Int64Value),
+                MvtValueKind.UInt64 => FormatNumber((double)property.UInt64Value),
+                MvtValueKind.SInt64 => FormatNumber((double)property.SInt64Value),
+                MvtValueKind.Bool => property.BoolValue ? "true" : "false",
+                _ => null,
+            };
+            if (text is null)
             {
                 return EvaluationResult<string>.Failed(FailureKind.PropertyTypeMismatch);
             }
 
-            builder.Append(property.StringValue);
+            builder.Append(text);
         }
 
         return EvaluationResult<string>.Success(builder.ToString());
+    }
+
+    // Normalize the invariant shortest round-trip digits to Number::toString's
+    // decimal/exponential thresholds. Float and integer inputs are widened first.
+    private static string FormatNumber(double value)
+    {
+        if (value == 0) return "0";
+        if (!double.IsFinite(value)) return value.ToString(CultureInfo.InvariantCulture);
+        var sign = value < 0 ? "-" : "";
+        var raw = Math.Abs(value).ToString("R", CultureInfo.InvariantCulture);
+        var e = raw.IndexOf('E');
+        var exponent = e < 0 ? 0 : int.Parse(raw.AsSpan(e + 1), CultureInfo.InvariantCulture);
+        var mantissa = e < 0 ? raw : raw[..e];
+        var dot = mantissa.IndexOf('.');
+        var decimalPosition = (dot < 0 ? mantissa.Length : dot) + exponent;
+        var digits = mantissa.Replace(".", "", StringComparison.Ordinal);
+        var leading = digits.Length - digits.TrimStart('0').Length;
+        decimalPosition -= leading;
+        digits = digits[leading..].TrimEnd('0');
+        if (decimalPosition > 0 && decimalPosition <= 21)
+            return sign + (decimalPosition >= digits.Length
+                ? digits + new string('0', decimalPosition - digits.Length)
+                : digits.Insert(decimalPosition, "."));
+        if (decimalPosition <= 0 && decimalPosition > -6)
+            return sign + "0." + new string('0', -decimalPosition) + digits;
+        var power = decimalPosition - 1;
+        return sign + digits[0] + (digits.Length > 1 ? "." + digits[1..] : "")
+            + "e" + (power >= 0 ? "+" : "") + power.ToString(CultureInfo.InvariantCulture);
     }
 }
 

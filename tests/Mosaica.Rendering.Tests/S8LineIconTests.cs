@@ -584,7 +584,7 @@ public sealed class S8LineIconTests
     }
 
     [Fact]
-    public async Task A12_NumericFeatureTokenIconRemainsStructuredFailure()
+    public async Task A12_NumericFeatureTokenResolvesLineIconName()
     {
         await using var runtime = Runtime("", "unused", iconJson: "\"{ref}\"");
         using var prepared = Prepare(
@@ -592,7 +592,10 @@ public sealed class S8LineIconTests
             new TileId(0, 0, 0),
             Horizontal(),
             new Dictionary<string, MvtValue> { ["ref"] = MvtValue.FromInt64(12) });
-        Assert.Empty(prepared.Labels);
+        var label = Assert.Single(prepared.Labels);
+        Assert.True(label.Geometry.IsLine);
+        Assert.Equal("12", label.Icon.Image);
+        Assert.Equal(LineSymbolRoleSet.Icon, label.RequestedRoleSet);
         Assert.Empty(prepared.DeferredSymbols);
         Assert.Equal(0, prepared.RequestCount);
     }

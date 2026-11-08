@@ -612,9 +612,17 @@ public sealed class HeadlessMapRendererCoreTests
             Assert.IsType<string[]>(lineItemOrder));
         Assert.Equal(
             [
+                // Each line has x59,309. Registry assigns deeper x309 first:
+                // Y/X tile order and source A then B give B IDs2,4,6,8;
+                // x59 gets10,12,14,16. Draw order is X/Y tile order with
+                // x59 then309. B wins both A/B collisions in every tile.
+                "Registered:10:b:b-line",
                 "Registered:2:b:b-line",
+                "Registered:14:b:b-line",
                 "Registered:6:b:b-line",
+                "Registered:12:b:b-line",
                 "Registered:4:b:b-line",
+                "Registered:16:b:b-line",
                 "Registered:8:b:b-line",
             ],
             Assert.IsType<string[]>(lineWinners));

@@ -98,7 +98,7 @@ public sealed class S8LineIconTests
     }
 
     [Fact]
-    public async Task A7_AdjacentSeamDedupesTheWholeTextIconGroup()
+    public async Task A7_ClippedAdjacentTilesKeepDistinctTextIconGroups()
     {
         await using var runtime = Runtime("A", "shield");
         using var left = Prepare(runtime, new TileId(1, 0, 0), new MvtLineGeometry(new[]
@@ -124,7 +124,13 @@ public sealed class S8LineIconTests
         var rightOnly = planner.PrepareFrame([rightVisible], viewport, hosting);
         var combined = planner.PrepareFrame([rightVisible, leftVisible], viewport, hosting);
 
-        Assert.True(combined.Candidates.Count < leftOnly.Candidates.Count + rightOnly.Candidates.Count);
+        // Clipping removes the buffer alias. The left noncontinued segment
+        // starts7600 with offset(8/2+48)*16=832 normalized units; its clipped
+        // length592 cannot reach that offset, so middle retry296 is used.
+        // The right continued start uses800 normalized units, beyond408.
+        // Distinct surviving positions must not be merged by the seam registry.
+        Assert.NotEmpty(leftOnly.Candidates);
+        Assert.Equal(leftOnly.Candidates.Count + rightOnly.Candidates.Count, combined.Candidates.Count);
         Assert.Equal(combined.Candidates.Count, combined.IconCandidates.Count);
         Assert.Equal(
             combined.Candidates.Select(candidate => candidate.Candidate.GroupId).Order().ToArray(),
@@ -296,11 +302,18 @@ public sealed class S8LineIconTests
                 ? $"\"text-optional\":{optional.ToString().ToLowerInvariant()}"
                 : $"\"icon-optional\":{optional.ToString().ToLowerInvariant()}";
             await using var runtime = Runtime(
-                failText ? "AAAAAAAAAAAA" : "A",
+                "A",
                 "shield",
                 iconSize: failText ? 1 : 20,
-                textSize: failText ? 96 : 12,
-                extraLayout: edge + optionalJson);
+                textSize: 24,
+                // Width8 makes the getAnchors envelope fit. On the128px
+                // noncontinued path the anchor is52px from its start; +6em
+                // moves only text144px beyond the end. On the clipped edge
+                // path the continued anchor is50px; -5em crosses the edge.
+                // icon-size20 affects the later icon fit, not getAnchors width.
+                extraLayout: edge + optionalJson + (failText
+                    ? (failure == "path" ? ",\"text-offset\":[6,0]" : ",\"text-offset\":[-5,0]")
+                    : string.Empty));
             using var prepared = Prepare(runtime, geometry);
             var label = Assert.Single(prepared.Labels);
             var frame = new PointLabelCandidatePlanner(runtime).PrepareFrame(

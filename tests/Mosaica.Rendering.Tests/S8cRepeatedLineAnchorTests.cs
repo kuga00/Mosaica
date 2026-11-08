@@ -20,7 +20,7 @@ public sealed class S8cRepeatedLineAnchorTests
     }
 
     [Fact]
-    public async Task A1_CenterOutLatticeUsesSpacingAndPreservesRawOrdinals()
+    public async Task A1_TileAnchorsUseSpacingAndPreserveSourceOrdinals()
     {
         await using var runtime = CreateRuntime(spacing: 100);
         var geometry = HorizontalLine(4096);
@@ -38,7 +38,8 @@ public sealed class S8cRepeatedLineAnchorTests
         Assert.True(anchors.Length == 5);
         for (var index = 0; index < anchors.Length; index++)
         {
-            Assert.Equal(new[] { 256d, 156d, 356d, 56d, 456d }[index], anchors[index], 6);
+            // Continued offset=1600/2=800 normalized units=50 screen px.
+            Assert.Equal(new[] { 50d, 150d, 250d, 350d, 450d }[index], anchors[index], 6);
         }
         Assert.Equal(1, prepared.RequestCount);
         Assert.All(result.Candidates, static candidate => Assert.NotNull(candidate.Layout.SharedShapeTemplate));
@@ -150,7 +151,7 @@ public sealed class S8cRepeatedLineAnchorTests
     }
 
     [Fact]
-    public async Task A2_AllMultipartPartsUseLengthPriorityThenCenterRoundRobin()
+    public async Task A2_AllMultipartPartsUseSourceOrderThenTileDistance()
     {
         await using var runtime = CreateRuntime(spacing: 100);
         var geometry = new MvtLineGeometry(new[]
@@ -173,16 +174,20 @@ public sealed class S8cRepeatedLineAnchorTests
         });
         using var prepared = Prepare(runtime, geometry);
         var result = PrepareFrame(runtime, prepared, Viewport(0));
-        Assert.Equal(new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, result.Candidates
+        // Continued starts: x50,150,250 on the256px part, then
+        // x50,150,250,350,450 on the512px part. The first part's x250
+        // fails the padded glyph envelope, but its raw ordinal2 is retained.
+        Assert.Equal(new[] { 0, 1, 3, 4, 5, 6, 7 }, result.Candidates
             .Select(static candidate => candidate.Layout.RepeatOrdinal)
             .ToArray());
         var byOrdinal = result.Candidates.ToDictionary(static candidate => candidate.Layout.RepeatOrdinal);
-        Assert.Equal(256, byOrdinal[0].Candidate.ScreenAnchor.X, 6);
-        Assert.Equal(128, byOrdinal[1].Candidate.ScreenAnchor.X, 6);
-        Assert.Equal(156, byOrdinal[2].Candidate.ScreenAnchor.X, 6);
-        Assert.Equal(356, byOrdinal[3].Candidate.ScreenAnchor.X, 6);
-        Assert.Equal(28, byOrdinal[4].Candidate.ScreenAnchor.X, 6);
-        Assert.Equal(228, byOrdinal[5].Candidate.ScreenAnchor.X, 6);
+        Assert.Equal(50, byOrdinal[0].Candidate.ScreenAnchor.X, 6);
+        Assert.Equal(150, byOrdinal[1].Candidate.ScreenAnchor.X, 6);
+        Assert.Equal(50, byOrdinal[3].Candidate.ScreenAnchor.X, 6);
+        Assert.Equal(150, byOrdinal[4].Candidate.ScreenAnchor.X, 6);
+        Assert.Equal(250, byOrdinal[5].Candidate.ScreenAnchor.X, 6);
+        Assert.Equal(350, byOrdinal[6].Candidate.ScreenAnchor.X, 6);
+        Assert.Equal(450, byOrdinal[7].Candidate.ScreenAnchor.X, 6);
         Assert.True(result.Candidates.Count(candidate => candidate.Candidate.ScreenAnchor.Y < 256) > 0);
         Assert.True(result.Candidates.Count(candidate => candidate.Candidate.ScreenAnchor.Y > 256) > 0);
     }
@@ -359,7 +364,9 @@ public sealed class S8cRepeatedLineAnchorTests
 
             await RunCase(
                 generation: 10,
-                geometry: MultipartLine((2520, 1200), (2648, 2800)),
+                // z1: continued offset0; x20..620 (31), x20..660 (33).
+                // Left-anchored width8 fits the640/672px paths exactly.
+                geometry: MultipartLine((2560, 1200), (2688, 2800)),
                 viewport: Viewport(1),
                 spacing: 20,
                 options: new LineRepeatPlannerOptions(1024, 512, 4096),
@@ -369,8 +376,12 @@ public sealed class S8cRepeatedLineAnchorTests
 
             await RunCase(
                 generation: 11,
-                geometry: HorizontalLine(4096),
-                viewport: Viewport(0),
+                // Noncontinued start512. At z1 spacing8 widens to10px;
+                // offset104 %10=4. Anchors4..634 fit the648px path,
+                // while644 passes anchor fit but fails the left-aligned8px
+                // envelope: exactly64 successes and excluded raw ordinal64.
+                geometry: new MvtLineGeometry([[new TileLocalPoint(512,2048), new TileLocalPoint(3104,2048)]]),
+                viewport: Viewport(1),
                 spacing: 8,
                 options: new LineRepeatPlannerOptions(64, 512, 4096),
                 expectedCandidates: 64,
@@ -390,7 +401,11 @@ public sealed class S8cRepeatedLineAnchorTests
 
             await RunCase(
                 generation: 13,
-                geometry: MultipartLine((2555, 1200), (2575, 2800)),
+                // z4: noncontinued offset=(4+48)*1*16 %20=12;
+                // 256 anchors12..5112 fit each5120px path, exactly512 scans.
+                geometry: new MvtLineGeometry([
+                    [new TileLocalPoint(100,1200), new TileLocalPoint(2660,1200)],
+                    [new TileLocalPoint(100,2800), new TileLocalPoint(2660,2800)]]),
                 viewport: Viewport(4),
                 spacing: 20,
                 options: new LineRepeatPlannerOptions(1024, 512, 4096),
@@ -400,7 +415,12 @@ public sealed class S8cRepeatedLineAnchorTests
 
             await RunCase(
                 generation: 14,
-                geometry: MultipartLine((2555, 900), (2575, 3000), (10, 2048)),
+                // Same512 accepted anchors, plus a third usable part: its
+                // remaining raw work is excluded by the shared512 scan cap.
+                geometry: new MvtLineGeometry([
+                    [new TileLocalPoint(100,900), new TileLocalPoint(2660,900)],
+                    [new TileLocalPoint(100,3000), new TileLocalPoint(2660,3000)],
+                    [new TileLocalPoint(100,2048), new TileLocalPoint(300,2048)]]),
                 viewport: Viewport(4),
                 spacing: 20,
                 options: new LineRepeatPlannerOptions(1024, 512, 4096),
@@ -1364,9 +1384,11 @@ public sealed class S8cRepeatedLineAnchorTests
     }
 
     [Fact]
-    public async Task A6_CenterFitFailureBackfillsLaterLatticeAndAllFitFailureIsBounded()
+    public async Task A6_FirstAnchorFitFailureBackfillsLaterAnchorsAndAllFitFailureIsBounded()
     {
-        await using var runtime = CreateRuntime(spacing: 5, extraLayout: "\"text-anchor\":\"left\",\"text-offset\":[0.2,0]");
+        // Width8 widens spacing5 to9.25px. Continued first anchor4.625
+        // cannot fit left offset-4.8px, but next13.875 does fit the25px line.
+        await using var runtime = CreateRuntime(spacing: 5, extraLayout: "\"text-anchor\":\"left\",\"text-offset\":[-0.2,0]");
         using var prepared = Prepare(runtime, HorizontalLine(200));
         var result = PrepareFrame(runtime, prepared, Viewport(0));
         Assert.NotEmpty(result.Candidates);
@@ -1375,7 +1397,7 @@ public sealed class S8cRepeatedLineAnchorTests
 
         await using var scanRuntime = CreateRuntime(
             spacing: 5,
-            extraLayout: "\"text-anchor\":\"left\",\"text-offset\":[0.2,0]");
+            extraLayout: "\"text-anchor\":\"left\",\"text-offset\":[-0.2,0]");
         using var scanPrepared = Prepare(scanRuntime, HorizontalLine(200));
         var scanResult = new PointLabelCandidatePlanner(scanRuntime, new PointLabelCandidatePlannerTestHooks
         {
@@ -1599,7 +1621,7 @@ public sealed class S8cRepeatedLineAnchorTests
     }
 
     [Fact]
-    public async Task S8c2_A1_CandidatePipelineDedupesAdjacentSeamAndCarriesLosslessIdentity()
+    public async Task S8c2_A1_ClippedAdjacentTilesKeepDistinctPositionsAndLosslessIdentity()
     {
         await using var runtime = CreateRuntime(spacing: 20);
         using var left = PrepareGeometry(
@@ -1635,7 +1657,10 @@ public sealed class S8cRepeatedLineAnchorTests
 
         Assert.NotEmpty(leftOnly.Candidates);
         Assert.NotEmpty(rightOnly.Candidates);
-        Assert.True(combined.Candidates.Count < leftOnly.Candidates.Count + rightOnly.Candidates.Count);
+        // Clipped extent8192: left starts7600, offset832 %320=192,
+        // giving7792 then8112; right starts0, offset160, then480 is past408.
+        // Their world positions differ, so all surviving groups stay distinct.
+        Assert.Equal(leftOnly.Candidates.Count + rightOnly.Candidates.Count, combined.Candidates.Count);
         Assert.All(combined.Candidates, candidate =>
         {
             Assert.NotNull(candidate.Candidate.LineRepeatDisplayIdentity);

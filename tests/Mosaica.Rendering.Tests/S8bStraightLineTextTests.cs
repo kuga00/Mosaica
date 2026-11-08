@@ -81,7 +81,7 @@ public sealed class S8bStraightLineTextTests
     }
 
     [Fact]
-    public async Task A1_StraightTextLineUsesLongestPartMidpointAndUnprojectRoundTrip()
+    public async Task A1_StraightTextLineUsesTileAnchorsAndUnprojectRoundTrip()
     {
         await using var runtime = CreateRuntime("A", "");
         var shortPart = (IReadOnlyList<TileLocalPoint>)new[]
@@ -109,7 +109,9 @@ public sealed class S8bStraightLineTextTests
 
         var projector = new ScreenProjector(viewport);
         var expectedScreen = projector.Project(new RenderInputPoint.TileLocal(
-            new TileLocalPoint(2048, 2048),
+            // Continued line: default spacing250 * ratio16 / 2 =2000.
+            // In the original extent4096 grid this is x1000, or125 screen px.
+            new TileLocalPoint(1000, 2048),
             new TileGeometryContext(placement, 4096)));
         Assert.Equal(expectedScreen.X, candidate.Candidate.ScreenAnchor.X, 10);
         Assert.Equal(expectedScreen.Y, candidate.Candidate.ScreenAnchor.Y, 10);
@@ -144,7 +146,7 @@ public sealed class S8bStraightLineTextTests
     }
 
     [Fact]
-    public async Task A4_LineSamplingUsesS8aArcLengthForBentPart()
+    public async Task A4_TileAnchorsFollowArcLengthForBentPart()
     {
         await using var runtime = CreateRuntime("A", "");
         var geometry = new MvtLineGeometry(new[]
@@ -164,7 +166,9 @@ public sealed class S8bStraightLineTextTests
             geometry,
             new TileGeometryContext(placement, 4096),
             projector);
-        var expected = Assert.Single(path.Parts).Sample(path.Parts[0].TotalLengthLogical / 2.0).Position;
+        // Continued offset2000 normalized units =125 screen px. First segment
+        // is8px, so this anchor is117px down the second segment: (8,373).
+        var expected = Assert.Single(path.Parts).Sample(125).Position;
 
         var candidate = Assert.Single(
             new PointLabelCandidatePlanner(runtime).PrepareFrame(
@@ -213,6 +217,10 @@ public sealed class S8bStraightLineTextTests
     [Fact]
     public async Task A6_LineFitAcceptsExactEnvelopeAndRejectsOneLogicalPixelShort()
     {
+        // Noncontinued x1024 start. Normal offset832 (8192 grid) exceeds these
+        // short paths, so getAnchors retries at length/2. Extent4096 gives
+        // 8 tile units per logical pixel; the original exact/one-pixel fit
+        // lengths remain valid, without bypassing symbol-placement: line.
         static async Task<int> RunAsync(int tileLength)
         {
             await using var runtime = CreateRuntime("A", "");
@@ -220,8 +228,8 @@ public sealed class S8bStraightLineTextTests
             {
                 (IReadOnlyList<TileLocalPoint>)new[]
                 {
-                    new TileLocalPoint(0, 2048),
-                    new TileLocalPoint(tileLength, 2048),
+                    new TileLocalPoint(1024, 2048),
+                    new TileLocalPoint(1024 + tileLength, 2048),
                 },
             }));
             return new PointLabelCandidatePlanner(runtime).PrepareFrame(
@@ -239,8 +247,8 @@ public sealed class S8bStraightLineTextTests
         {
             (IReadOnlyList<TileLocalPoint>)new[]
             {
-                new TileLocalPoint(0, 2048),
-                new TileLocalPoint(144, 2048),
+                new TileLocalPoint(1024, 2048),
+                new TileLocalPoint(1024 + 144, 2048),
             },
         }));
         Assert.Empty(new PointLabelCandidatePlanner(anchorRuntime).PrepareFrame(
@@ -252,8 +260,8 @@ public sealed class S8bStraightLineTextTests
         {
             (IReadOnlyList<TileLocalPoint>)new[]
             {
-                new TileLocalPoint(0, 2048),
-                new TileLocalPoint(96, 2048),
+                new TileLocalPoint(1024, 2048),
+                new TileLocalPoint(1024 + 96, 2048),
             },
         }));
         Assert.Empty(new PointLabelCandidatePlanner(offsetRuntime).PrepareFrame(
@@ -289,6 +297,10 @@ public sealed class S8bStraightLineTextTests
         int tileLength,
         bool expectedCandidate)
     {
+        // Noncontinued x1024 start. Normal offset832 (8192 grid) exceeds these
+        // short paths, so getAnchors retries at length/2. Extent4096 gives
+        // 8 tile units per logical pixel; the original exact/one-pixel fit
+        // lengths remain valid, without bypassing symbol-placement: line.
         var extra = string.Concat(
             "\"text-anchor\":\"", anchor,
             "\",\"text-offset\":[", offsetX.ToString(System.Globalization.CultureInfo.InvariantCulture), ",0]",
@@ -298,8 +310,8 @@ public sealed class S8bStraightLineTextTests
         {
             (IReadOnlyList<TileLocalPoint>)new[]
             {
-                new TileLocalPoint(0, 2048),
-                new TileLocalPoint(tileLength, 2048),
+                new TileLocalPoint(1024, 2048),
+                new TileLocalPoint(1024 + tileLength, 2048),
             },
         }));
         var candidates = new PointLabelCandidatePlanner(runtime).PrepareFrame(
@@ -311,6 +323,10 @@ public sealed class S8bStraightLineTextTests
     [Fact]
     public async Task A6_LinePlacementMismatchAndRotatedEnvelopeDoNotBecomeCandidates()
     {
+        // Noncontinued x1024 start. Normal offset832 (8192 grid) exceeds these
+        // short paths, so getAnchors retries at length/2. Extent4096 gives
+        // 8 tile units per logical pixel; the original exact/one-pixel fit
+        // lengths remain valid, without bypassing symbol-placement: line.
         await using var mismatchRuntime = CreateRuntime(
             "A",
             "",
@@ -336,8 +352,8 @@ public sealed class S8bStraightLineTextTests
         {
             (IReadOnlyList<TileLocalPoint>)new[]
             {
-                new TileLocalPoint(0, 2048),
-                new TileLocalPoint(160, 2048),
+                new TileLocalPoint(1024, 2048),
+                new TileLocalPoint(1024 + 160, 2048),
             },
         }));
         // The unrotated width would fit this segment, while the rotated
@@ -354,8 +370,8 @@ public sealed class S8bStraightLineTextTests
         {
             (IReadOnlyList<TileLocalPoint>)new[]
             {
-                new TileLocalPoint(0, 2048),
-                new TileLocalPoint(400, 2048),
+                new TileLocalPoint(1024, 2048),
+                new TileLocalPoint(1024 + 400, 2048),
             },
         }));
         var boundsCandidate = Assert.Single(new PointLabelCandidatePlanner(boundsRuntime).PrepareFrame(
@@ -400,9 +416,10 @@ public sealed class S8bStraightLineTextTests
         var result = new PointLabelCandidatePlanner(runtime).PrepareFrame(
             [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
             Viewport(0, new WorldXY(0, 0)));
-        Assert.Equal(6, result.Candidates.Count);
+        // Continued offset125 and spacing250 give x125,375 for each A/B.
+        Assert.Equal(4, result.Candidates.Count);
         var resolved = LabelCandidateResolver.Resolve(result.AllCandidates, new LabelCollisionIndex());
-        Assert.Equal(3, resolved.Count);
+        Assert.Equal(2, resolved.Count);
     }
 
     [Fact]
@@ -1322,7 +1339,9 @@ public sealed class S8bStraightLineTextTests
                 [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
                 viewport,
                 frame);
-            Assert.Equal(6, result.Candidates.Count);
+            // Two continued anchors x125,375 per distinct text; markers still
+            // belong to the two prepared features, not to the four anchors.
+            Assert.Equal(4, result.Candidates.Count);
             presentation.CompletePresentation(LabelPresentationTerminalReason.RenderCompleted);
 
             var markers = collector.GetSnapshot()

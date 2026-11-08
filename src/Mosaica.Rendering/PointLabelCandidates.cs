@@ -1034,6 +1034,7 @@ internal sealed class PointLabelCandidatePlanner
         var candidateOwners = new List<PreparedSymbolTileData>();
         var iconCandidateOwners = new List<PreparedSymbolTileData>();
         var lineBatches = new List<LineRepeatCandidateBatch>();
+        var tileRepeatIndex = new TileAnchorRepeatIndex();
         var linePhaseInputSettled = true;
 
         var frameIconIdentities = frameIconIntents.Values
@@ -1148,6 +1149,7 @@ internal sealed class PointLabelCandidatePlanner
                         hostingFrame,
                         presentationLease,
                         repeatStyle,
+                        tileRepeatIndex,
                         out var labelPrerequisitesSettled);
                     linePhaseInputSettled &= labelPrerequisitesSettled;
                     if (repeatBatch is not null)
@@ -1361,8 +1363,10 @@ internal sealed class PointLabelCandidatePlanner
 
         try
         {
-            var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
-            var path = LineLabelPathBuilder.Build(label.Geometry.LineParts, geometry, projector);
+            var tileParts = placementMode == SymbolPlacement.Line
+                ? TileLineAnchors.Clip(label.Geometry.LineParts, label.Geometry.Extent) : null;
+            var geometry = new TileGeometryContext(placement, tileParts is null ? label.Geometry.Extent : 8192);
+            var path = LineLabelPathBuilder.Build(tileParts ?? label.Geometry.LineParts, geometry, projector);
             if (path.Parts.Count == 0)
             {
                 RecordLineFrameDiagnostic(
@@ -1378,9 +1382,10 @@ internal sealed class PointLabelCandidatePlanner
                 return null;
             }
 
-            var repeatPlan = placementMode == SymbolPlacement.LineCenter
-                ? BuildLineCenterPlan(path)
-                : LineRepeatPlanner.Build(path, spacing, repeatOptions);
+            // Admission only needs a path/seed; actual line anchors require ready glyph widths.
+            var repeatPlan = placementMode == SymbolPlacement.Line && (!double.IsFinite(spacing) || spacing < 1)
+                ? new LineRepeatFramePlan([], [], hasRemainingRawInstances: false, invalidSpacing: true)
+                : BuildLineCenterPlan(path);
             if (repeatPlan.InvalidSpacing)
             {
                 RecordLineFrameDiagnostic(
@@ -1416,7 +1421,8 @@ internal sealed class PointLabelCandidatePlanner
                 repeatPlan,
                 path,
                 placementMode,
-                primary.DistanceLogical);
+                primary.DistanceLogical,
+                tileParts);
         }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or OverflowException)
         {
@@ -1473,6 +1479,7 @@ internal sealed class PointLabelCandidatePlanner
         HostingFrameId? hostingFrame,
         LabelPathPresentationLease? presentationLease,
         FrameSymbolStyle? style,
+        TileAnchorRepeatIndex repeatIndex,
         out bool prerequisitesSettled)
     {
         prerequisitesSettled = true;
@@ -1608,6 +1615,14 @@ internal sealed class PointLabelCandidatePlanner
 
         if (shape is null && iconShape is null) return null;
 
+        if (style.Placement == SymbolPlacement.Line)
+        {
+            var selection = BuildTileLineSelection(prepared, label, placement, viewport, projector,
+                lineSelection, style, shape, iconShape, repeatIndex);
+            if (selection is null) return null;
+            lineSelection = selection.Value;
+        }
+
         var (primarySortKey, _, _) = ResolveOrder(style, lineSelection.ScreenAnchor.Y);
         var partLengths = lineSelection.RepeatPlan.Parts.ToDictionary(
             static part => part.SourcePartOrdinal,
@@ -1627,11 +1642,7 @@ internal sealed class PointLabelCandidatePlanner
                 label.Identity.FeatureStableOrdinal,
                 label.Identity.LabelInstanceOrdinal,
                 compositeIdentity?.Source.BindingId ?? default),
-            primarySortKey)
-        {
-            RepeatPlacement = style.Placement,
-            RepeatSpacing = style.Spacing,
-        };
+            primarySortKey);
 
         var scanned = 0;
         var fitSuccesses = 0;
@@ -1704,7 +1715,7 @@ internal sealed class PointLabelCandidatePlanner
                         prerequisiteSnapshotDigest,
                         textRequested,
                         iconRequested,
-                        iconIntent?.Name ?? string.Empty), instance.DistanceLogical));
+                        iconIntent?.Name ?? string.Empty)));
                 fitSuccesses++;
                 continue;
             }
@@ -1745,7 +1756,8 @@ internal sealed class PointLabelCandidatePlanner
                     "no repeated line anchor fits the shaped text envelope");
             }
 
-            return null;
+            // An empty batch must survive so a prerequisite retry rebuilds it too.
+            return style.Placement == SymbolPlacement.Line ? batch : null;
         }
 
         if (style.Placement == SymbolPlacement.Line && hostingFrame is { } repeatedFrame)
@@ -1775,7 +1787,7 @@ internal sealed class PointLabelCandidatePlanner
 
     // Create this closure outside PrepareFrame's scope so it cannot retain the
     // invocation-local style dictionary through a compiler-generated display class.
-    private Func<LineRepeatCandidateBuildResult> CreateLineRepeatRebuild(
+    private Func<TileAnchorRepeatIndex, LineRepeatCandidateBuildResult> CreateLineRepeatRebuild(
         LineRepeatCandidateBatch seed,
         ViewportSnapshot viewport,
         ScreenProjector projector,
@@ -1784,11 +1796,11 @@ internal sealed class PointLabelCandidatePlanner
         FrameIconIntent? iconIntent,
         HostingFrameId? hostingFrame,
         LabelPathPresentationLease? presentationLease,
-        FrameSymbolStyle? style) => () =>
+        FrameSymbolStyle? style) => repeatIndex =>
         {
             var rebuilt = RebuildLineRepeatCandidateBatch(
                 seed, viewport, projector, textAdmission, spriteRatio, iconIntent,
-                hostingFrame, presentationLease, style, out var settled);
+                hostingFrame, presentationLease, style, repeatIndex, out var settled);
             return new LineRepeatCandidateBuildResult(rebuilt, settled);
         };
 
@@ -1802,6 +1814,7 @@ internal sealed class PointLabelCandidatePlanner
         HostingFrameId? hostingFrame,
         LabelPathPresentationLease? presentationLease,
         FrameSymbolStyle? style,
+        TileAnchorRepeatIndex repeatIndex,
         out bool prerequisitesSettled)
     {
         prerequisitesSettled = true;
@@ -1838,34 +1851,77 @@ internal sealed class PointLabelCandidatePlanner
             hostingFrame,
             presentationLease,
             style,
+            repeatIndex,
             out prerequisitesSettled);
         if (rebuilt is not null) rebuilt.Rebuild = seed.Rebuild;
         return rebuilt;
     }
 
-    private static void ThinLineRepeatBatches(IReadOnlyList<LineRepeatCandidateBatch> batches)
+    private sealed class TileAnchorRepeatIndex
     {
-        var positions = new Dictionary<(PreparedSymbolTileData, TilePlacement, int, string), List<ScreenPoint>>();
-        foreach (var batch in batches)
+        private readonly Dictionary<(PreparedSymbolTileData, TilePlacement, int, string), List<TileLocalPoint>> _positions = [];
+        internal bool Admit(PreparedSymbolTileData prepared, PreparedLabelData label, TilePlacement placement,
+            TileLocalPoint point, double limit)
         {
-            if (batch.RepeatPlacement != SymbolPlacement.Line
-                || batch.Label.Text is not { ResolvedText.Length: > 0 } text) continue;
-            var key = (batch.Prepared, batch.Placement, batch.Label.Layer.DocumentLayerIndex, text.ResolvedText);
-            if (!positions.TryGetValue(key, out var prior)) positions[key] = prior = [];
-            var retained = new List<LineRepeatCandidateEntry>();
-            var limit = batch.RepeatSpacing / 2;
-            foreach (var entry in batch.Pairs.OrderBy(p => p.Descriptor.SourcePartOrdinal)
-                         .ThenBy(p => p.DistanceLogical))
-            {
-                var anchor = entry.Descriptor.Support.AnchorScreen;
-                if (prior.Any(p => (p.X - anchor.X) * (p.X - anchor.X)
-                    + (p.Y - anchor.Y) * (p.Y - anchor.Y) < limit * limit)) continue;
-                prior.Add(anchor);
-                retained.Add(entry);
-            }
-            batch.Pairs.Clear();
-            batch.Pairs.AddRange(retained);
+            if (label.Text is not { ResolvedText.Length: > 0 } text) return true;
+            var key = (prepared, placement, label.Layer.DocumentLayerIndex, text.ResolvedText);
+            if (!_positions.TryGetValue(key, out var prior)) _positions[key] = prior = [];
+            if (prior.Any(p => (p.X - point.X) * (p.X - point.X) + (p.Y - point.Y) * (p.Y - point.Y) < limit * limit)) return false;
+            prior.Add(point);
+            return true;
         }
+    }
+
+    private LineFrameSelection? BuildTileLineSelection(PreparedSymbolTileData prepared, PreparedLabelData label,
+        TilePlacement placement, ViewportSnapshot viewport, ScreenProjector projector, LineFrameSelection seed,
+        FrameSymbolStyle style, LineTextShapeTemplate? shape, LineIconShapeTemplate? icon,
+        TileAnchorRepeatIndex repeatIndex)
+    {
+        var maxSize = label.Layer.Symbol!.TextSize.Evaluate(new StyleEvaluationContext(18, label.Feature));
+        if (!maxSize.IsSuccess || !double.IsFinite(maxSize.Value) || maxSize.Value <= 0) return null;
+        var overscaling = Math.Pow(2, Math.Max(placement.Tile.Z, Math.Floor(viewport.Camera.Zoom)) - placement.Tile.Z);
+        var ratio = 8192 / (512 * overscaling);
+        var scale = 512 * Math.Pow(2, viewport.Camera.Zoom - placement.Tile.Z) / 8192;
+        var width = Math.Max(shape is null ? 0 : shape.LineWidths.DefaultIfEmpty(0).Max() * 24 / style.TextSize,
+            icon is null ? 0 : icon.Slice.PixelWidth / icon.Slice.PixelRatio);
+        var instances = new List<LineRepeatInstance>();
+        var parts = new List<LineRepeatPartPlan>();
+        var remaining = _lineRepeatOptions.MaxLineRepeatLatticeScansPerLabel;
+        var more = false;
+        var tileParts = seed.TileParts!;
+        var ordinal = 0;
+        foreach (var pathPart in seed.Path.Parts.OrderBy(p => p.SourcePartOrdinal))
+        {
+            if (remaining == 0) { more = true; break; }
+            var anchors = TileLineAnchors.Build(tileParts[pathPart.SourcePartOrdinal], style.Spacing, width, maxSize.Value,
+                overscaling, shape is not null, style.TextMaxAngle, remaining);
+            remaining -= anchors.Scanned;
+            more |= anchors.HasMore;
+            var partInstances = new List<LineRepeatInstance>();
+            foreach (var anchor in anchors.Anchors)
+            {
+                if (!repeatIndex.Admit(prepared, label, placement, anchor.Point, ratio * style.Spacing / 2)) continue;
+                var position = projector.Project(new RenderInputPoint.TileLocal(anchor.Point, new TileGeometryContext(placement, 8192)));
+                var distance = anchor.Distance * scale;
+                var tangent = pathPart.Sample(Math.Clamp(distance, 0, pathPart.TotalLengthLogical)).TangentDegreesScreen;
+                var instance = new LineRepeatInstance(ordinal++, pathPart.SourcePartOrdinal, partInstances.Count,
+                    distance, position, tangent);
+                partInstances.Add(instance); instances.Add(instance);
+            }
+            parts.Add(new LineRepeatPartPlan(pathPart.SourcePartOrdinal, pathPart.TotalLengthLogical, partInstances));
+        }
+        var plan = new LineRepeatFramePlan(parts, instances, more);
+        if (instances.Count == 0) return seed with { RepeatPlan = plan };
+        var primary = instances[0];
+        return seed with
+        {
+            RepeatPlan = plan,
+            ScreenAnchor = primary.ScreenAnchor,
+            TangentDegreesScreen = primary.TangentDegreesScreen,
+            SourcePartOrdinal = primary.SourcePartOrdinal,
+            DistanceLogical = primary.DistanceLogical,
+            TotalLengthLogical = parts.First(p => p.SourcePartOrdinal == primary.SourcePartOrdinal).TotalLengthLogical
+        };
     }
 
     private LineRepeatPhaseFramePermit? CommitLineRepeatBatches(
@@ -1882,7 +1938,6 @@ internal sealed class PointLabelCandidatePlanner
         attemptResult = LinePhaseAttemptResult.NoDescriptors;
         if (batches.Count == 0) return null;
         var attemptBatches = batches.ToArray();
-        ThinLineRepeatBatches(attemptBatches);
         var attemptSnapshot = CreateLineRepeatAttemptSnapshot(
             attemptBatches,
             linePhaseInputSettled);
@@ -1922,10 +1977,11 @@ internal sealed class PointLabelCandidatePlanner
                         }
 
                         LineRepeatCandidateBuildResult[] rebuilt;
+                        var repeatIndex = new TileAnchorRepeatIndex();
                         try
                         {
                             rebuilt = attemptBatches
-                                .Select(static batch => batch.Rebuild?.Invoke())
+                                .Select(batch => batch.Rebuild?.Invoke(repeatIndex))
                                 .Where(static result => result is not null)
                                 .Select(static result => result!)
                                 .ToArray();
@@ -1942,7 +1998,6 @@ internal sealed class PointLabelCandidatePlanner
 
                         attemptBatches = rebuilt.Select(static result => result.Batch!).ToArray();
                         _testHooks?.BeforeLineRepeatAttemptSnapshot?.Invoke(attempt + 1);
-                        ThinLineRepeatBatches(attemptBatches);
                         attemptSnapshot = CreateLineRepeatAttemptSnapshot(
                             attemptBatches,
                             rebuilt.All(static result => result.PrerequisitesSettled));
@@ -4603,14 +4658,12 @@ internal sealed class PointLabelCandidatePlanner
         internal MapPresentationOrigin Origin { get; }
         internal StableGroupOrderKey StableGroupOrderKey { get; }
         internal double? SortKey { get; }
-        internal SymbolPlacement RepeatPlacement { get; init; }
-        internal double RepeatSpacing { get; init; }
         internal List<LineRepeatCandidateEntry> Pairs { get; } = [];
         internal bool LabelOverflow { get; set; }
         internal bool ScanOverflow { get; set; }
         internal bool FrameOverflow { get; set; }
         internal int ScannedCount { get; set; }
-        internal Func<LineRepeatCandidateBuildResult>? Rebuild { get; set; }
+        internal Func<TileAnchorRepeatIndex, LineRepeatCandidateBuildResult>? Rebuild { get; set; }
 
         internal void Add(LineRepeatCandidateEntry pair)
         {
@@ -4621,8 +4674,7 @@ internal sealed class PointLabelCandidatePlanner
 
     private sealed record LineRepeatCandidateEntry(
         CandidatePair Pair,
-        LineRepeatPhaseDescriptor Descriptor,
-        double DistanceLogical);
+        LineRepeatPhaseDescriptor Descriptor);
 
     private sealed record LineRepeatCandidateBuildResult(
         LineRepeatCandidateBatch? Batch,
@@ -4719,7 +4771,8 @@ internal sealed class PointLabelCandidatePlanner
         LineRepeatFramePlan RepeatPlan,
         LineLabelScreenPath Path,
         SymbolPlacement Placement,
-        double DistanceLogical);
+        double DistanceLogical,
+        IReadOnlyList<IReadOnlyList<TileLocalPoint>>? TileParts = null);
 
     private sealed record CandidatePair(PointTextCandidate? Text, PointIconCandidate? Icon);
 

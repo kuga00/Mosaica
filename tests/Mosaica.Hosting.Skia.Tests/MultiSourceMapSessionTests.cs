@@ -1589,71 +1589,48 @@ public sealed class MultiSourceMapSessionTests
         else Assert.Empty(queue.Events);
     }
 
-    // Auto without overlap draws in stable tile order: X first, then Y.
-    // For these four tiles that is NW, SW, NE, SE; early holds NW back.
-    private static readonly IReadOnlyList<string> CanonicalEarlyEvents =
-    [
-        "Registered/-149.47555555555573/297.947962183305/1/a/line/0/Text",
-        "Registered/362.5244444444447/-214.0520378166948/1/a/line/0/Text",
-        "Registered/362.5244444444447/297.947962183305/1/a/line/0/Text",
-    ];
+    // Hand oracle: each tile contains a line10..502 at y256 and a point256.
+    // Extent512 normalizes by16. Width2 gives offset(1+48)*16=784,
+    // so the two line anchors are x59,309 (spacing250); point256 no longer
+    // collides with either. Four tiles therefore have8 line descriptors and
+    // 12 placements; withholding NW leaves6 descriptors and9 placements.
+    // Draw order is document layer (point before line), then stable X/Y tile
+    // order. Expected anchors below are projected from these hand-picked tile
+    // coordinates, never captured from the implementation's candidate output.
+    private static IReadOnlyList<CanonicalReadinessProofEntry> CanonicalEntries(bool early)
+    {
+        var tiles = new[] { new TileId(3,6,2), new TileId(3,6,3), new TileId(3,7,2), new TileId(3,7,3) };
+        var selected = early ? tiles.Skip(1).ToArray() : tiles;
+        var projector = new ScreenProjector(HeadlessRenderTests.Viewport());
+        var entries = new List<CanonicalReadinessProofEntry>();
+        var attempt = new LinePhaseAttemptResult(early ? 6 : 8, LinePhaseAttemptOutcome.Committed);
+        foreach (var point in new[] { true, false })
+        foreach (var tile in selected)
+        foreach (var x in point ? new[] { 256d } : new[] { 59d, 309d })
+        {
+            var screen = projector.Project(new RenderInputPoint.TileLocal(
+                new TileLocalPoint(x,256), new TileGeometryContext(new TilePlacement(tile,0),512)));
+            entries.Add(new CanonicalReadinessProofEntry(point ? "Point" : "Registered",
+                CanonicalAnchor(screen), attempt, 1, point ? "a/point/1/Text" : "a/line/0/Text"));
+        }
+        return entries;
+    }
 
-    private static readonly IReadOnlyList<string> CanonicalLateEvents =
-    [
-        "Registered/-149.47555555555573/-214.0520378166948/1/a/line/0/Text",
-        "Registered/-149.47555555555573/297.947962183305/1/a/line/0/Text",
-        "Registered/362.5244444444447/-214.0520378166948/1/a/line/0/Text",
-        "Registered/362.5244444444447/297.947962183305/1/a/line/0/Text",
-    ];
+    private static string CanonicalAnchor(ScreenPoint anchor) =>
+        FormattableString.Invariant($"{Math.Round(anchor.X,6):F6}/{Math.Round(anchor.Y,6):F6}");
+
+    private static readonly IReadOnlyList<CanonicalReadinessProofEntry> CanonicalEarlyEntries = CanonicalEntries(true);
+    private static readonly IReadOnlyList<CanonicalReadinessProofEntry> CanonicalLateEntries = CanonicalEntries(false);
+    private static readonly IReadOnlyList<CanonicalReadinessProofEntry> CanonicalMultiEntries = CanonicalLateEntries;
+    private static readonly IReadOnlyList<string> CanonicalEarlyEvents = CanonicalEarlyEntries
+        .Select(e => $"{e.Identity}/{e.Anchor}/{e.GlyphCount}/{e.DiagnosticLabels}").ToArray();
+    private static readonly IReadOnlyList<string> CanonicalLateEvents = CanonicalLateEntries
+        .Select(e => $"{e.Identity}/{e.Anchor}/{e.GlyphCount}/{e.DiagnosticLabels}").ToArray();
 
     private static readonly HostingFrameId CanonicalMapEarlyHostingFrame =
         HostingFrameId.Create(3, 1, 3, HeadlessRenderTests.Viewport());
     private static readonly HostingFrameId CanonicalMapLateHostingFrame =
         HostingFrameId.Create(3, 1, 4, HeadlessRenderTests.Viewport());
-    private static readonly IReadOnlyList<CanonicalReadinessProofEntry> CanonicalEarlyEntries =
-    [
-        new("Registered", "-149.47555555555573/297.947962183305",
-            new LinePhaseAttemptResult(3, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-        new("Registered", "362.5244444444447/-214.0520378166948",
-            new LinePhaseAttemptResult(3, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-        new("Registered", "362.5244444444447/297.947962183305",
-            new LinePhaseAttemptResult(3, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-    ];
-
-    private static readonly IReadOnlyList<CanonicalReadinessProofEntry> CanonicalLateEntries =
-    [
-        new("Registered", "-149.47555555555573/-214.0520378166948",
-            new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-        new("Registered", "-149.47555555555573/297.947962183305",
-            new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-        new("Registered", "362.5244444444447/-214.0520378166948",
-            new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-        new("Registered", "362.5244444444447/297.947962183305",
-            new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-    ];
-
-    private static readonly IReadOnlyList<CanonicalReadinessProofEntry> CanonicalMultiEntries =
-    [
-        new("Registered", "-149.47555555555573/-214.0520378166948",
-            new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-        new("Registered", "-149.47555555555573/297.947962183305",
-            new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-        new("Registered", "362.5244444444447/-214.0520378166948",
-            new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-        new("Registered", "362.5244444444447/297.947962183305",
-            new LinePhaseAttemptResult(4, LinePhaseAttemptOutcome.Committed),
-            1, "a/line/0/Text"),
-    ];
 
     [Fact]
     public async Task R0_B2b1_Records_each_committed_submission_and_captures_frame_origin()
@@ -3115,8 +3092,9 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(single.FinalDescriptorCount, multi.FinalDescriptorCount);
         Assert.Equal(single.FinalPlacements, multi.FinalPlacements);
         Assert.Equal(single.FinalPixels, multi.FinalPixels);
-        Assert.Equal(4, single.FinalDescriptorCount);
-        Assert.Equal(4, single.FinalPlacements.Length);
+        // Four tiles, two line anchors59/309 per tile, no point layer.
+        Assert.Equal(8, single.FinalDescriptorCount);
+        Assert.Equal(8, single.FinalPlacements.Length);
         Assert.Equal(1UL, single.CommitEpoch);
         Assert.Equal(1UL, multi.CommitEpoch);
         Assert.Equal(0, single.ActiveFrameKeyCount);
@@ -3386,7 +3364,8 @@ public sealed class MultiSourceMapSessionTests
         AssertCanonicalProofEntries(proof);
         Assert.All(proof.EarlyEntries, entry =>
         {
-            Assert.Equal(3, entry.Attempt.DescriptorCount);
+            // Three ready tiles, two line anchors59/309 per tile.
+            Assert.Equal(6, entry.Attempt.DescriptorCount);
             Assert.Equal(LinePhaseAttemptOutcome.Committed, entry.Attempt.Outcome);
             Assert.NotEqual(entry.GlyphCount, entry.Attempt.DescriptorCount);
             Assert.Equal(FormatHostingFrameKey(entry.HostingFrame), entry.FrameKey);
@@ -3394,7 +3373,7 @@ public sealed class MultiSourceMapSessionTests
         });
         Assert.All(proof.LateEntries.Concat(proof.MultiEntries), entry =>
         {
-            Assert.Equal(4, entry.Attempt.DescriptorCount);
+            Assert.Equal(8, entry.Attempt.DescriptorCount);
             Assert.Equal(LinePhaseAttemptOutcome.Committed, entry.Attempt.Outcome);
             Assert.NotEqual(entry.GlyphCount, entry.Attempt.DescriptorCount);
             Assert.Equal(FormatHostingFrameKey(entry.HostingFrame), entry.FrameKey);
@@ -3582,7 +3561,8 @@ public sealed class MultiSourceMapSessionTests
             var acceptedTask = AcquireCommittedMapFrameAsync(
                 session,
                 readiness,
-                readiness.Targets.Length,
+                // Two line anchors plus one point per ready tile.
+                3 * readiness.Targets.Length,
                 beforeCandidateAcceptance: _ =>
                 {
                     session.SetSource(replacement);
@@ -3748,10 +3728,10 @@ public sealed class MultiSourceMapSessionTests
             var rejected = 0;
             var observed = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
-            var partialPlacementCount = 3;
+            // Three ready tiles, each with two line anchors and one point.
+            var partialPlacementCount = 9;
             var acquisition = AcquireCommittedMultiFrameAsync(
                 session,
-                partialPlacementCount,
                 candidateRejected: candidate =>
                 {
                     if (!candidate.IsComplete
@@ -6357,10 +6337,10 @@ public sealed class MultiSourceMapSessionTests
                         Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "a"),
                         mixed ? new PointLineGeometrySource("a") : new LineGeometrySource("a"))]);
                 session.Start();
-                var frame = await AcquireCommittedMultiFrameAsync(
-                    session,
-                    expectedPlacementCount: 4);
+                var frame = await AcquireCommittedMultiFrameAsync(session);
                 plan = frame.LabelPlanForTesting;
+                // Each of4 tiles: line anchors59/309; mixed adds point256.
+                Assert.Equal(mixed ? 12 : 8, plan.Placements.Count);
                 hostingFrame = frame.HostingFrame;
                 using (frame)
                 using (var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics))
@@ -6386,8 +6366,9 @@ public sealed class MultiSourceMapSessionTests
                 var accepted = await AcquireCommittedMapFrameAsync(
                     session,
                     readiness,
-                    readiness.Targets.Length);
+                    (mixed ? 3 : 2) * readiness.Targets.Length);
                 plan = GetMapFramePlan(accepted);
+                Assert.Equal(mixed ? 12 : 8, plan.Placements.Count);
                 hostingFrame = Assert.IsType<HostingFrameId>(accepted.HostingFrame);
                 using (accepted)
                 using (var surface = SkiaRenderSurface.CreateOwned(accepted.Viewport.Metrics))
@@ -6466,7 +6447,7 @@ public sealed class MultiSourceMapSessionTests
             await handle.WaitForOutcomeAsync(tile).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         }
 
-        var early = await AcquireCommittedMapFrameAsync(session, expectedEarly.Count);
+        var early = await AcquireCommittedMapFrameAsync(session, targets.Length - 1, 3 * (targets.Length - 1));
         try
         {
             using (var surface = SkiaRenderSurface.CreateOwned(early.Viewport.Metrics))
@@ -6477,9 +6458,10 @@ public sealed class MultiSourceMapSessionTests
             var mapEarly = NormalizeLinePlacementsForProbe(earlyPlan);
             var earlyHosting = Assert.NotNull(early.HostingFrame);
             var earlyObservation = CaptureReadinessFrame(earlyPlan, earlyHosting);
-            Assert.True(targets.Length > mapEarly.Length);
+            // Width2 line anchors59/309 plus point256: three per ready tile.
+            Assert.Equal(3 * (targets.Length - 1), mapEarly.Length);
 
-            var lateFrameAfterRelease = AcquireCommittedMapFrameAsync(session, expectedLate.Count);
+            var lateFrameAfterRelease = AcquireCommittedMapFrameAsync(session, targets.Length, 3 * targets.Length);
             await Task.Yield();
             Assert.False(lateFrameAfterRelease.IsCompleted);
             using var lateInvalidations = new SemaphoreSlim(0);
@@ -6503,6 +6485,7 @@ public sealed class MultiSourceMapSessionTests
                     }
                     var latePlan = GetMapFramePlan(late);
                     var mapLate = NormalizeLinePlacementsForProbe(latePlan);
+                    Assert.Equal(3 * targets.Length, mapLate.Length);
                     var lateHosting = Assert.NotNull(late.HostingFrame);
                     var lateObservation = CaptureReadinessFrame(latePlan, lateHosting);
                     return new ControlledReadinessAttempt(
@@ -6599,7 +6582,7 @@ public sealed class MultiSourceMapSessionTests
             }
         }
 
-        var completeFrameAfterRelease = AcquireCommittedMultiFrameAsync(session, expectedLate.Count);
+        var completeFrameAfterRelease = AcquireCommittedMultiFrameAsync(session);
         await Task.Yield();
         Assert.False(completeFrameAfterRelease.IsCompleted);
         source.Release(heldTile);
@@ -6824,6 +6807,7 @@ public sealed class MultiSourceMapSessionTests
 
     private static async Task<MapFrame> AcquireCommittedMapFrameAsync(
         MapSession session,
+        int expectedTargetCount,
         int expectedPlacementCount)
     {
         using var invalidations = new SemaphoreSlim(0);
@@ -6839,6 +6823,10 @@ public sealed class MultiSourceMapSessionTests
                 {
                     var plan = GetMapFramePlan(candidate);
                     if (plan.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed
+                        && candidate.OriginsForTesting.Count == expectedTargetCount
+                        // Committed line phase can precede point-glyph readiness.
+                        // This count is hand-calculated by the caller (3 per
+                        // tile), never the obsolete fixed four-placement rule.
                         && plan.Placements.Count == expectedPlacementCount)
                     {
                         return candidate;
@@ -6903,6 +6891,7 @@ public sealed class MultiSourceMapSessionTests
                         && postCapture is not null
                         && IsSameMapReadiness(readiness, postCapture)
                         && plan.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed
+                        && candidate.OriginsForTesting.Count == readiness.Targets.Length
                         && plan.Placements.Count == expectedPlacementCount)
                     {
                         return candidate;
@@ -6961,7 +6950,6 @@ public sealed class MultiSourceMapSessionTests
 
     private static async Task<MultiSourceMapFrame> AcquireCommittedMultiFrameAsync(
         MultiSourceMapSession session,
-        int expectedPlacementCount,
         Action<MultiSourceMapFrame>? candidateRejected = null,
         CancellationToken cancellationToken = default)
     {
@@ -6978,15 +6966,16 @@ public sealed class MultiSourceMapSessionTests
                 if (candidate is not null)
                 {
                     var plan = candidate.LabelPlanForTesting;
-                    var completePlacementSet = candidate.IsComplete
-                        && plan.Placements.Count == expectedPlacementCount;
-                    if (completePlacementSet
+                    // Wait for target/asset readiness (IsComplete) and the
+                    // committed line phase. Callers assert placement counts separately.
+                    var targetsAndAssetsReady = candidate.IsComplete;
+                    if (targetsAndAssetsReady
                         && plan.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed)
                     {
                         return candidate;
                     }
 
-                    if (!completePlacementSet)
+                    if (!targetsAndAssetsReady)
                     {
                         candidateRejected?.Invoke(candidate);
                     }
@@ -6997,7 +6986,7 @@ public sealed class MultiSourceMapSessionTests
             }
 
             throw new TimeoutException(
-                $"MultiSourceMapSession did not produce a complete committed {expectedPlacementCount}-placement frame.");
+                "MultiSourceMapSession did not produce a target/asset-complete frame with a committed line phase.");
         }
         finally
         {
@@ -7023,7 +7012,7 @@ public sealed class MultiSourceMapSessionTests
         ResolvedLabelFramePlan<SkiaPreparedTile> plan) =>
         plan.Placements.Select(static placement => new ReadinessPlacementSnapshot(
             placement.LineRepeatDisplayIdentity?.Kind.ToString() ?? "Point",
-            $"{placement.ScreenPosition.X:R}/{placement.ScreenPosition.Y:R}",
+            CanonicalAnchor(placement.ScreenPosition),
             placement.Glyphs.Count,
             string.Join(",", placement.DiagnosticLabels.Select(static label =>
                 $"{label.Prepared.SourceId}/{label.Prepared.StyleLayerId}/{label.Prepared.FeatureStableOrdinal}/{label.Role}")))).ToArray();
@@ -7468,7 +7457,10 @@ public sealed class MultiSourceMapSessionTests
             committedPlan.LinePhaseAttempt.DescriptorCount,
             HasDrawable: committedPlan.Placements.Count > 0,
             IsComplete: committed.OriginsForTesting.Count == targets.Length);
-        Assert.True(AcceptProgression([provisionalSnapshot, committedSnapshot], targets.Length));
+        // AcceptProgression compares descriptor count, not target count:
+        // four tiles * two anchors59/309 =8 (old center-out had4).
+        Assert.Equal(2 * targets.Length, committedSnapshot.DescriptorCount);
+        Assert.True(AcceptProgression([provisionalSnapshot, committedSnapshot], 2 * targets.Length));
         var finalPlacements = NormalizeLinePlacementsForProbe(committedPlan);
         var finalPixels = RenderSingleFramePixels(committed);
         var finalPinCount = committedPlan.PinCountForTesting;
@@ -7569,7 +7561,8 @@ public sealed class MultiSourceMapSessionTests
             committedPlan.LinePhaseAttempt.DescriptorCount,
             HasDrawable: committedPlan.Placements.Count > 0,
             IsComplete: committed.IsComplete);
-        Assert.True(AcceptProgression([provisionalSnapshot, committedSnapshot], targets.Length));
+        Assert.Equal(2 * targets.Length, committedSnapshot.DescriptorCount);
+        Assert.True(AcceptProgression([provisionalSnapshot, committedSnapshot], 2 * targets.Length));
         var finalPlacements = NormalizeLinePlacementsForProbe(committedPlan);
         var finalPixels = RenderMultiSourceFramePixels(committed);
         var finalPinCount = committedPlan.PinCountForTesting;

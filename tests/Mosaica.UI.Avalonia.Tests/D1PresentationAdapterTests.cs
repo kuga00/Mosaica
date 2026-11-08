@@ -6402,7 +6402,9 @@ public sealed class D1PresentationAdapterTests
             {
             // Public 256px viewport has fixed 500px margins: the session renders 1256px.
             // At z0 the world is 512 logical pixels. In the centered buffer,
-            // MVT extent 512 has origin (372,372): point=(628,692), line midpoint=(628,564).
+            // MVT extent512 has origin(372,372). Noncontinued line starts192,
+            // shaped width2: offset=(2/2+48)=49px; anchor241, buffer x613.
+            // Point remains(628,692), line anchor is(613,564).
             // Top-left anchor, size 24, line-height 1, glyph left/top 0 and 2x2 bitmap:
             // baseline Y=12-17=-5, so ink is [628,630)x[687,689) and [628,630)x[559,561).
             // The support boxes below allow one pixel for sampling/rounding on each side.
@@ -6440,7 +6442,7 @@ public sealed class D1PresentationAdapterTests
                 Assert.NotNull(directPixels);
                 Assert.Equal(ownedPixels, directPixels);
                 AssertSupport(ownedPixels, red: true, new SKRectI(627, 686, 631, 690));
-                AssertSupport(ownedPixels, red: false, new SKRectI(627, 558, 631, 562));
+                AssertSupport(ownedPixels, red: false, new SKRectI(612, 558, 616, 562));
             }
             finally { await control.DisposeAsync(); }
             }
@@ -6485,7 +6487,7 @@ public sealed class D1PresentationAdapterTests
                         supported++;
                     }
                     if (!expected.Contains(i % 1256, i / 1256)
-                        && !new SKRectI(627, red ? 558 : 686, 631, red ? 562 : 690).Contains(i % 1256, i / 1256))
+                        && !(red ? new SKRectI(612, 558, 616, 562) : new SKRectI(627, 686, 631, 690)).Contains(i % 1256, i / 1256))
                         Assert.Equal(SKColors.White, pixel);
                 }
                 Assert.True(supported > 0, $"Expected {(red ? "point A" : "line B")} ink in {expected}.");
@@ -6528,7 +6530,9 @@ public sealed class D1PresentationAdapterTests
                     var presented = await CaptureStablePresentationAsync(model.Snapshot.Revision);
                     // Buffer1256 -> visible256 crops 500px on each side.
                     AssertWindowInk(presented, true, new SKRectI(127, 186, 131, 190));
-                    AssertWindowInk(presented, false, new SKRectI(127, 58, 131, 62));
+                    // Noncontinued192 + (width2/2+48)=241; centered window
+                    // world origin is-128, so anchor113 (not midpoint128).
+                    AssertWindowInk(presented, false, new SKRectI(112, 58, 116, 62));
 
                     // z0 world512: 11.25/360*512 = 16px east; fixed features move 16px left.
                     var movedCamera = new MapCamera(new LngLat(11.25, 0), 0);
@@ -6537,10 +6541,11 @@ public sealed class D1PresentationAdapterTests
                     Assert.Equal(movedCamera.Center, control.Center);
                     Assert.Equal(movedCamera.Zoom, control.Zoom);
                     AssertWindowInk(moved, true, new SKRectI(111, 186, 115, 190));
-                    AssertWindowInk(moved, false, new SKRectI(111, 58, 115, 62));
+                    AssertWindowInk(moved, false, new SKRectI(96, 58, 100, 62));
 
                     // Same data zoom 0; world512 * 1.125 = 576. Center is 18px east.
-                    // Anchors: X110, pointY200, lineY56; baseline adds -5 logical px.
+                    // PointX110; lineX=110-15*1.125=93.125. PointY200,
+                    // lineY56; baseline adds -5 logical px.
                     // These support boxes check position, not exact glyph bitmap dimensions.
                     var zoomedCamera = new MapCamera(movedCamera.Center, Math.Log2(1.125));
                     var zoomedRevision = model.SetCamera(zoomedCamera);
@@ -6551,7 +6556,7 @@ public sealed class D1PresentationAdapterTests
                     Assert.Equal(new CameraState(WebMercator.Project(zoomedCamera.Center),
                         zoomedCamera.Zoom, 0, Insets.Zero), zoomedViewport.Camera);
                     AssertWindowInk(zoomed, true, new SKRectI(109, 194, 113, 198));
-                    AssertWindowInk(zoomed, false, new SKRectI(109, 50, 113, 54));
+                    AssertWindowInk(zoomed, false, new SKRectI(92, 50, 97, 54));
 
                     // After zoom: 10/360*576 = another 16px east, so fixed labels move left16.
                     var afterZoomCamera = new MapCamera(new LngLat(21.25, 0), zoomedCamera.Zoom);
@@ -6562,7 +6567,7 @@ public sealed class D1PresentationAdapterTests
                     Assert.Equal(new CameraState(WebMercator.Project(afterZoomCamera.Center),
                         afterZoomCamera.Zoom, 0, Insets.Zero), adapter.SessionForTesting.ViewportForTesting.Camera);
                     AssertWindowInk(afterZoom, true, new SKRectI(93, 194, 97, 198));
-                    AssertWindowInk(afterZoom, false, new SKRectI(93, 50, 97, 54));
+                    AssertWindowInk(afterZoom, false, new SKRectI(76, 50, 81, 54));
 
                     var beforeDragRevision = model.Snapshot.Revision;
                     var beforeDragSequence = adapter.InputSequenceForTesting;
@@ -6586,7 +6591,7 @@ public sealed class D1PresentationAdapterTests
                             var draggingPixels = Enumerable.Range(0, 256 * 256)
                                 .Select(i => draggingBitmap.GetPixel(i % 256, i / 256)).ToArray();
                             AssertWindowInk(draggingPixels, true, new SKRectI(109, 194, 113, 198));
-                            AssertWindowInk(draggingPixels, false, new SKRectI(109, 50, 113, 54));
+                            AssertWindowInk(draggingPixels, false, new SKRectI(92, 50, 97, 54));
                         }
                         window.MouseUp(new Point(144, 128), MouseButton.Left);
                         pointerDown = false;
@@ -6599,7 +6604,7 @@ public sealed class D1PresentationAdapterTests
                         Assert.Equal(afterZoomCamera.Zoom, releasedSnapshot.Camera.Zoom);
                         var released = await CaptureStablePresentationAsync(releasedSnapshot.Revision);
                         AssertWindowInk(released, true, new SKRectI(109, 194, 113, 198));
-                        AssertWindowInk(released, false, new SKRectI(109, 50, 113, 54));
+                        AssertWindowInk(released, false, new SKRectI(92, 50, 97, 54));
                     }
                     finally
                     {
@@ -6665,7 +6670,7 @@ public sealed class D1PresentationAdapterTests
                         Assert.Equal(bufferCamera.Zoom, bufferReleased.Camera.Zoom);
                         var bufferReleasedPixels = await CaptureStablePresentationAsync(bufferReleased.Revision);
                         AssertWindowInk(bufferReleasedPixels, true, new SKRectI(157, 194, 161, 198));
-                        AssertWindowInk(bufferReleasedPixels, false, new SKRectI(157, 50, 161, 54));
+                        AssertWindowInk(bufferReleasedPixels, false, new SKRectI(140, 50, 145, 54));
 
                         void AssertFirstReversalCapture(int left, int right)
                         {
@@ -6686,7 +6691,9 @@ public sealed class D1PresentationAdapterTests
                             Assert.Equal(acceptedBeforeBuffer, control.AdapterFrameIdentityForTesting);
                             Assert.Same(attributionBeforeBuffer, control.CurrentAttribution);
                             AssertWindowInk(pixels, true, new SKRectI(left, 194, right, 198));
-                            AssertWindowInk(pixels, false, new SKRectI(left, 50, right, 54));
+                            // Blue anchor remains15*1.125=16.875px left of
+                            // the red point through preview, handoff and reversal.
+                            AssertWindowInk(pixels, false, new SKRectI(left - 17, 50, right - 16, 54));
                         }
 
                         bool InspectBufferCapture(bool immediate)
@@ -6739,7 +6746,7 @@ public sealed class D1PresentationAdapterTests
                             if (immediate || ready)
                             {
                                 AssertWindowInk(pixels, true, new SKRectI(157, 194, 161, 198));
-                                AssertWindowInk(pixels, false, new SKRectI(157, 50, 161, 54));
+                                AssertWindowInk(pixels, false, new SKRectI(140, 50, 145, 54));
                             }
                             return ready;
                         }

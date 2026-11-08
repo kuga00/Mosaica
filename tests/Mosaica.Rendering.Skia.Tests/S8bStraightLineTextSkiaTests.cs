@@ -87,9 +87,9 @@ public sealed class S8bStraightLineTextSkiaTests
             static _ => { });
         var viewport = new ViewportSnapshot(
             new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
-            new ViewportMetrics(new SizeD(64, 64), 1));
+            new ViewportMetrics(new SizeD(512, 512), 1));
         var renderer = new SkiaTileRenderer();
-        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(64, 64), 1);
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(512, 512), 1);
         using var frame = renderer.BeginFrame(surface, viewport);
         var framePlanner = new PointTextLabelFramePlanner<SkiaPreparedTile>(
             new PointLabelCandidatePlanner(runtime),
@@ -99,7 +99,12 @@ public sealed class S8bStraightLineTextSkiaTests
             viewport,
             CancellationToken.None);
 
-        var placement = Assert.Single(plan.Placements);
+        // Continued line: ratio16, spacing250 -> offset2000 normalized units,
+        // then4000. These project to x125 and375, not the old midpoint256.
+        Assert.Equal(new[] { 125d, 375d }, plan.Placements.Select(p => Math.Round(p.ScreenPosition.X, 8)).Order().ToArray());
+        Assert.Equal(2, plan.Placements.Count);
+        foreach (var placement in plan.Placements)
+        {
         Assert.Equal(30, placement.RotationDegreesScreen, 8);
         Assert.True(placement.IsCurved);
         Assert.Equal(new[] { 30d }, placement.GlyphRotations);
@@ -108,10 +113,13 @@ public sealed class S8bStraightLineTextSkiaTests
         Assert.Equal(1, pinCount);
         var expectedScreen = new ScreenProjector(viewport).Project(
             new RenderInputPoint.TileLocal(
-                new TileLocalPoint(2048, 2048),
+                new TileLocalPoint(placement.ScreenPosition.X * 8, 2048),
                 new TileGeometryContext(new TilePlacement(tileId, 0), 4096)));
         Assert.Equal(expectedScreen.X, placement.ScreenPosition.X, 8);
         Assert.Equal(expectedScreen.Y, placement.ScreenPosition.Y, 8);
+        }
+        // Both placements share the single prepared-tile draw pin.
+        Assert.Equal(1, pinCount);
 
         renderer.DrawLabels(frame, plan);
         using var snapshot = surface.OwnedSurface!.Snapshot();

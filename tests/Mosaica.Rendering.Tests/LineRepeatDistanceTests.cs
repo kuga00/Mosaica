@@ -10,18 +10,18 @@ namespace Mosaica.Rendering.Tests;
 public sealed class LineRepeatDistanceTests
 {
     [Theory]
-    [InlineData("near", 1)]
-    [InlineData("far", 2)]
-    [InlineData("different", 2)]
-    [InlineData("icon", 2)]
-    [InlineData("tile", 2)]
-    [InlineData("layer", 2)]
-    [InlineData("boundary", 2)]
-    [InlineData("spacing80", 6)]
+    [InlineData("near", 2)]
+    [InlineData("far", 4)]
+    [InlineData("different", 4)]
+    [InlineData("icon", 4)]
+    [InlineData("tile", 3)]
+    [InlineData("layer", 4)]
+    [InlineData("boundary", 4)]
+    [InlineData("spacing80", 8)]
     [InlineData("center", 2)]
     [InlineData("fold", 3)]
-    [InlineData("retry", 1)]
-    public async Task ScreenDistanceThinsOnlySameBucketTextOnEveryAttempt(string name, int expectedCount)
+    [InlineData("retry", 2)]
+    public async Task TileDistanceThinsOnlySameBucketTextOnEveryAttempt(string name, int expectedCount)
     {
         var spacing = name == "spacing80" ? 80 : 200;
         var placement = name == "center" ? "line-center" : "line";
@@ -45,6 +45,12 @@ public sealed class LineRepeatDistanceTests
                 EnsureAtlasRequested = ratio => SpriteEnsureResult.Accepted(new SpriteAtlasIdentity(resolver,context.Base,context.Style.Sprite!,ratio)),
                 TryGetSprite = (ratio,id) => new SpriteImageSlice(id,ratio,1,8,4,Enumerable.Repeat((byte)255,128).ToArray(),false),
             });
+        // At z0, extent8192/512=16: width8 gives offset=(8/2+48)*16=832,
+        // or 52 screen pixels from the noncontinued start. The first line
+        // therefore has x152,352 (spacing200), or 152,232,312,392 (spacing80).
+        // Repeat exclusion distance is spacing/2 in the tile grid. Different
+        // text/layer/tile buckets and icon-only labels remain independent.
+        // For the z1 tile at z0, x350/2 + 52/2=201; the next anchor cannot fit.
         var gap = name is "boundary" ? 100 : name == "far" ? 150 : name == "spacing80" ? 80 : 50;
         var paths = name == "fold"
             ? new[] { Line((50,200),(450,200),(450,220),(50,220)) }
@@ -86,15 +92,18 @@ public sealed class LineRepeatDistanceTests
             Assert.Equal(expectedCount,snapshot.Length);
             if (name is "near" or "retry")
             {
-                var anchor = Assert.Single(snapshot).Support.AnchorScreen;
-                Assert.Equal(250,anchor.X,6);
-                Assert.Equal(200,anchor.Y,6);
+                Assert.Equal(new[] { 152d, 352d }, snapshot.Select(d => d.Support.AnchorScreen.X).ToArray());
+                Assert.All(snapshot, d => Assert.Equal(200, d.Support.AnchorScreen.Y, 6));
             }
             if (name == "fold")
             {
                 var anchors = snapshot.Select(d=>d.Support.AnchorScreen).OrderBy(p=>p.X).ToArray();
-                Assert.Equal(new[] {60.0,260.0,450.0},anchors.Select(p=>Math.Round(p.X,6)));
-                Assert.Equal(new[] {200.0,200.0,210.0},anchors.Select(p=>Math.Round(p.Y,6)));
+                // Arc distances52,252,452,652: x102,302,418,218. The last
+                // is within100 of x302,y200, so is excluded. At d452 the
+                // two right-angle corners are32 and52 away, outside the
+                // width8 angle span. Thus the three retained positions below.
+                Assert.Equal(new[] {102.0,302.0,418.0},anchors.Select(p=>Math.Round(p.X,6)));
+                Assert.Equal(new[] {200.0,200.0,220.0},anchors.Select(p=>Math.Round(p.Y,6)));
             }
         }
         Assert.Equal(expectedCount,frame.IconCandidates.Count);

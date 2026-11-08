@@ -3574,6 +3574,7 @@ internal sealed class PointLabelCandidatePlanner
         PointIconLayout? iconLayout = null;
         var iconBounds = default(CollisionBounds);
         var iconReady = false;
+        var iconNameMissing = false;
         if (iconIntent is not null && spriteRatio is { } ratio)
         {
             iconReady = TryBuildIconLayout(
@@ -3589,7 +3590,8 @@ internal sealed class PointLabelCandidatePlanner
                 drawOrder,
                 iconIntent.Name,
                 out iconLayout,
-                out iconBounds);
+                out iconBounds,
+                out iconNameMissing);
             if (iconReady)
             {
                 // The icon and text are one transaction and must share the
@@ -3602,7 +3604,7 @@ internal sealed class PointLabelCandidatePlanner
             }
         }
 
-        var iconRequested = iconIntent is not null;
+        var iconRequested = iconIntent is not null && !iconNameMissing;
         if (!textRequested && !iconRequested) return null;
         if (!textReady && (!iconReady || !style.TextOptional))
         {
@@ -3724,10 +3726,12 @@ internal sealed class PointLabelCandidatePlanner
         double? viewportYDrawOrder,
         string name,
         out PointIconLayout? layout,
-        out CollisionBounds bounds)
+        out CollisionBounds bounds,
+        out bool missingName)
     {
         layout = null;
         bounds = default;
+        missingName = false;
         if (!double.IsFinite(style.IconSize) || style.IconSize <= 0.0
             || !double.IsFinite(style.IconRotate)
             || style.IconOffset.Count != 2
@@ -3750,16 +3754,19 @@ internal sealed class PointLabelCandidatePlanner
             return false;
         }
 
-        if (!_runtime.TryGetSprite(prepared, ratio, name, out var slice))
+        var lookup = _runtime.LookupSprite(prepared, ratio, name, out var slice);
+        if (lookup != SpriteLookupResult.Found)
         {
-            if (_runtime.IsSpriteAtlasReady(ratio))
+            if (lookup == SpriteLookupResult.MissingName)
             {
+                missingName = true;
                 _runtime.RecordIconCapabilityOnce(
                     prepared,
                     label.Identity,
                     ratio,
                     IconCapability.MissingName,
-                    name);
+                    name,
+                    DiagnosticDisposition.DefaultProperty);
             }
 
             return false;

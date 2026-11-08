@@ -101,6 +101,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     private readonly int _glyphReadyCapacity;
     private readonly Func<SpritePixelRatio, SpriteEnsureResult>? _ensureAtlasRequested;
     private readonly Func<SpritePixelRatio, string, SpriteImageSlice?>? _tryGetSprite;
+    private readonly Func<SpritePixelRatio, string, SpriteImageSlice?>? _spriteLookupOverride;
     private readonly Func<SpritePixelRatio, SpriteFailureSnapshot?>? _tryGetSpriteFailure;
     private readonly object _ownerToken = new();
     private readonly HashSet<PreparedSymbolTileData> _live =
@@ -195,6 +196,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         _tryGetSprite = _spriteManager is null
             ? null
             : testHooks?.TryGetSprite ?? ((ratio, name) => _spriteManager.TryGetSprite(ratio, name, out var slice) ? slice : null);
+        _spriteLookupOverride = testHooks?.TryGetSprite;
         _tryGetSpriteFailure = _spriteManager is null
             ? null
             : testHooks?.TryGetSpriteFailure ?? (ratio => _spriteManager.TryGetFailure(ratio, out var failure) ? failure : null);
@@ -782,6 +784,34 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal bool IsSpriteAtlasReady(SpritePixelRatio ratio) =>
         _spriteManager is not null && _spriteManager.TryGetAtlasForTesting(ratio) is not null;
 
+    internal SpriteLookupResult LookupSprite(PreparedSymbolTileData prepared, SpritePixelRatio ratio,
+        string name, out SpriteImageSlice slice)
+    {
+        slice = null!;
+        ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(name);
+        if (_spriteManager is null || !IsOwnedPrepared(prepared) || prepared.IsDisposed || !TryEnterOperation())
+            return SpriteLookupResult.Unavailable;
+        try
+        {
+            if (prepared.IsDisposed || !IsOperational()) return SpriteLookupResult.Unavailable;
+            var result = SpriteLookupResult.Unavailable;
+            if (_spriteLookupOverride is { } lookup)
+            {
+                slice = lookup(ratio, name)!;
+                if (slice is not null) result = SpriteLookupResult.Found;
+            }
+            else result = _spriteManager.LookupSprite(ratio, name, out slice);
+            if (prepared.IsDisposed || !IsOperational())
+            {
+                slice = null!;
+                return SpriteLookupResult.Unavailable;
+            }
+            return result;
+        }
+        finally { LeaveOperation(); }
+    }
+
     internal bool TryGetSpriteFailure(SpritePixelRatio ratio, out SpriteFailureSnapshot failure)
     {
         failure = null!;
@@ -835,7 +865,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         PreparedLabelIdentity identity,
         SpritePixelRatio ratio,
         IconCapability capability,
-        string? detail = null)
+        string? detail = null,
+        DiagnosticDisposition disposition = DiagnosticDisposition.SkipLabel)
     {
         ArgumentNullException.ThrowIfNull(prepared);
         if (!Enum.IsDefined(ratio))
@@ -877,7 +908,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 $"layers[{identity.DocumentLayerIndex}].layout.icon-image",
                 message,
                 RecoveryScope.Feature,
-                DiagnosticDisposition.SkipLabel),
+                disposition),
             identity));
         return true;
     }

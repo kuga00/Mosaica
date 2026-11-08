@@ -458,7 +458,7 @@ public sealed class GlyphAssetManagerTests
     public async Task A12_M17_DefaultPendingFailureAndSuppressedCapsAreExact()
     {
         Assert.Equal(64, GlyphAssetManagerOptions.DefaultMaxPendingFlights);
-        Assert.Equal(64, GlyphAssetManagerOptions.DefaultMaxReadyEntries);
+        Assert.Equal(512, GlyphAssetManagerOptions.DefaultMaxReadyEntries);
         Assert.Equal(128, GlyphAssetManagerOptions.DefaultMaxFailureStates);
         Assert.Equal(256, GlyphAssetManagerOptions.DefaultMaxSuppressedKeys);
 
@@ -487,7 +487,7 @@ public sealed class GlyphAssetManagerTests
     }
 
     [Fact]
-    public async Task A12_M17_DefaultReadyCapStaysAt64WithLruEviction()
+    public async Task A12_M17_DefaultReadyCapIsBoundedWithLruEviction()
     {
         var resolver = new DelegateResolver((request, _) =>
         {
@@ -495,16 +495,17 @@ public sealed class GlyphAssetManagerTests
             return new(StyleAssetResult.FromFound(Pbf("Noto Sans", id, [1, 2, 3, 4])));
         });
         await using var manager = Create(resolver, new DiagnosticSink());
-        for (var index = 0; index < 64; index++)
+        var capacity = GlyphAssetManagerOptions.DefaultMaxReadyEntries;
+        for (var index = 0; index < capacity; index++)
             Assert.Equal(GlyphLoadResultKind.Ready,
                 (await manager.LoadRangeAsync(["Noto Sans"], CodePoint(index), CancellationToken.None)).Kind);
         Assert.True(manager.TryGetGlyph(["Noto Sans"], CodePoint(0), out _));
         Assert.Equal(GlyphLoadResultKind.Ready,
-            (await manager.LoadRangeAsync(["Noto Sans"], CodePoint(64), CancellationToken.None)).Kind);
+            (await manager.LoadRangeAsync(["Noto Sans"], CodePoint(capacity), CancellationToken.None)).Kind);
         Assert.False(manager.TryGetGlyph(["Noto Sans"], CodePoint(1), out _));
         Assert.True(manager.TryGetGlyph(["Noto Sans"], CodePoint(0), out _));
-        Assert.True(manager.TryGetGlyph(["Noto Sans"], CodePoint(64), out _));
-        Assert.Equal(65, resolver.Calls);
+        Assert.True(manager.TryGetGlyph(["Noto Sans"], CodePoint(capacity), out _));
+        Assert.Equal(capacity + 1, resolver.Calls);
     }
 
     [Fact]
@@ -593,7 +594,7 @@ public sealed class GlyphAssetManagerTests
     [Fact]
     public async Task A1_P9_7b1_ReadyBitmapBudgetEvictsByteLruAndPreservesHeldRange()
     {
-        Assert.Equal(64L * 1024 * 1024, GlyphAssetManagerOptions.DefaultMaxReadyBitmapBytes);
+        Assert.Equal(128L * 1024 * 1024, GlyphAssetManagerOptions.DefaultMaxReadyBitmapBytes);
         var resolver = new DelegateResolver((request, _) =>
         {
             var result = request.Range switch

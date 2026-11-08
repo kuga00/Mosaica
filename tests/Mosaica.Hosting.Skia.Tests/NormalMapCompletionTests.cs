@@ -307,6 +307,13 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
 
     [Fact]
     public async Task SessionDoesNotRequestCapacityExcludedPointText()
+        => await VerifyPointTextWorkingSet(useDefaultCapacity: false);
+
+    [Fact]
+    public async Task DefaultCapacitySelectsCompletesAndDrawsAll65PointTextRanges()
+        => await VerifyPointTextWorkingSet(useDefaultCapacity: true);
+
+    private async Task VerifyPointTextWorkingSet(bool useDefaultCapacity)
     {
         // Same one-tile geometry/icon fixture; only point text demand is expanded.
         var layers = new List<object>
@@ -342,7 +349,9 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var registration));
         var view = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(256, 256), 1));
-        await using var session = new MultiSourceMapSession(view);
+        await using var session = useDefaultCapacity
+            ? new MultiSourceMapSession(view)
+            : new MultiSourceMapSession(view, glyphOptions: new GlyphAssetManagerOptions { MaxReadyEntries = 64 });
         var delivered = new ConcurrentQueue<(long Generation, long Submission, long Sequence)>();
         session.FrameInvalidated += (_, e) => delivered.Enqueue((e.Generation, e.SubmissionRevision, e.Sequence));
         try
@@ -359,7 +368,7 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
             Assert.NotNull(lease);
             using var pin = lease.AcquireDrawPin();
             Assert.Equal(65, pin.Raw.PreparedSymbols!.RequestCount);
-            Assert.Equal(64, session.RuntimeForTesting!.GlyphReadyCapacity);
+            if (!useDefaultCapacity) Assert.Equal(64, session.RuntimeForTesting!.GlyphReadyCapacity);
             using (var first = session.TryAcquireFrame())
             {
                 Assert.NotNull(first);
@@ -367,10 +376,16 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
             }
             var excluded = collector.GetSnapshot().SelectMany(p => p.Events)
                 .Where(e => e.Reason == LabelDiagnosticReason.TextWorkingSetCapacityExcluded).ToArray();
-            var exclusion = Assert.Single(excluded);
-            Assert.Equal("letter-0", exclusion.Label!.Value.Prepared.StyleLayerId);
-            Assert.Equal(LabelRole.Text, exclusion.Label.Value.Role);
-            output.WriteLine("tile Ready; prepared ranges=65/capacity=64; stable selection excludes letter-0 (U+0041, range 0-255)");
+            if (useDefaultCapacity) Assert.Empty(excluded);
+            else
+            {
+                var exclusion = Assert.Single(excluded);
+                Assert.Equal("letter-0", exclusion.Label!.Value.Prepared.StyleLayerId);
+                Assert.Equal(LabelRole.Text, exclusion.Label.Value.Role);
+            }
+            var firstSelected = useDefaultCapacity ? 0 : 1;
+            var selectedCount = 65 - firstSelected;
+            output.WriteLine($"tile Ready; prepared ranges=65; selected={selectedCount}");
             // All responses remain blocked. Observe the first forbidden admission directly,
             // rather than waiting for a full frame or manufacturing a cache-thrash loop.
             await Until(() => resolver.Calls.Contains("glyph:0-255")
@@ -378,23 +393,27 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
                 "initial glyph flights arrived");
             output.WriteLine($"initial resolver requests={string.Join(',', resolver.Calls.Order())}");
             Assert.Empty(sink.Events);
-            Assert.DoesNotContain("glyph:0-255", resolver.Calls);
-            await Until(() => resolver.Calls.Count == 65, "64 selected glyphs and sprite JSON arrived");
-            var expectedKeys = Enumerable.Range(1, 64).Select(index =>
+            if (!useDefaultCapacity) Assert.DoesNotContain("glyph:0-255", resolver.Calls);
+            if (!useDefaultCapacity)
+                await Until(() => resolver.Calls.Count == 65, "64 selected glyphs and sprite JSON arrived");
+            var expectedKeys = Enumerable.Range(firstSelected, selectedCount).Select(index =>
                 $"glyph:{GlyphAssetManager.GenerateRange(65 + index * 256)}").Append("sprite:Json").Order().ToArray();
-            Assert.Equal(expectedKeys, resolver.Calls.Order());
+            if (!useDefaultCapacity) Assert.Equal(expectedKeys, resolver.Calls.Order());
             var runtime = session.RuntimeForTesting!;
             var generation = session.Generation;
             var revision = session.SubmissionRevision;
-            foreach (var index in Enumerable.Range(1, 64))
+            foreach (var index in Enumerable.Range(firstSelected, selectedCount))
             {
                 var cp = 65 + index * 256;
+                await Until(() => resolver.Calls.Contains($"glyph:{GlyphAssetManager.GenerateRange(cp)}"), "selected range requested");
                 var before = session.InvalidationSequence;
                 resolver.Release($"glyph:{GlyphAssetManager.GenerateRange(cp)}", GlyphPbf((uint)cp));
                 await Until(() => runtime.TryGetGlyph(pin.Raw.PreparedSymbols!, ["Test"], cp, out _)
                     && delivered.Any(e => e.Generation == generation && e.Submission == revision && e.Sequence > before)
                     && !session.IsInvalidationDispatcherRunningForTesting, $"selected glyph {cp} notification delivered");
             }
+            await Until(() => resolver.Calls.Count == selectedCount + 1, "selected glyph ranges and sprite JSON requested");
+            Assert.Equal(expectedKeys, resolver.Calls.Order());
             resolver.Release("sprite:Json", Encoding.UTF8.GetBytes(
                 "{\"marker\":{\"x\":0,\"y\":0,\"width\":8,\"height\":8,\"pixelRatio\":1}}"));
             await Until(() => resolver.Calls.Contains("sprite:Png"), "PNG requested");
@@ -417,16 +436,16 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
             Assert.DoesNotContain(currentEvents, e => e.Reason == LabelDiagnosticReason.CollisionBlocked);
             foreach (var e in currentEvents.Where(e => e.Reason == LabelDiagnosticReason.CollisionBlocked))
                 output.WriteLine($"collision label={e.Label?.Prepared.StyleLayerId}/{e.Label?.Role} blocker={e.BlockingLabel?.Prepared.StyleLayerId}/{e.BlockingLabel?.Role}");
-            foreach (var index in Enumerable.Range(1, 64).Where(index => !placements.Any(p =>
+            foreach (var index in Enumerable.Range(firstSelected, selectedCount).Where(index => !placements.Any(p =>
                          p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == $"letter-{index}"))))
             {
                 var reasons = currentEvents.Where(e => e.Label?.Prepared.StyleLayerId == $"letter-{index}")
                     .Select(e => e.Reason).Distinct();
                 output.WriteLine($"missing=letter-{index}; anchor=({28 + index % 9 * 24},{28 + index / 9 * 24}); reasons={string.Join(',', reasons)}");
             }
-            Assert.Equal(65, placements.Count);
+            Assert.Equal(selectedCount + 1, placements.Count);
             var pixels = Render(complete);
-            foreach (var index in Enumerable.Range(1, 64))
+            foreach (var index in Enumerable.Range(firstSelected, selectedCount))
             {
                 var label = Assert.Single(placements, p => p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == $"letter-{index}"));
                 Assert.Equal(LabelRole.Text, Assert.Single(label.DiagnosticLabels).Role);
@@ -458,7 +477,10 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
                     Assert.Equal(255, pixel.Color.Alpha);
                 }
             }
-            Assert.DoesNotContain(placements, p => p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == "letter-0"));
+            if (!useDefaultCapacity)
+                Assert.DoesNotContain(placements, p => p.DiagnosticLabels.Any(d => d.Prepared.StyleLayerId == "letter-0"));
+            Assert.DoesNotContain(currentEvents, e => useDefaultCapacity
+                && e.Reason == LabelDiagnosticReason.TextWorkingSetCapacityExcluded);
             var marker = Assert.Single(placements, p => p.Icon is not null);
             Assert.Equal("marker", Assert.Single(marker.DiagnosticLabels).Prepared.StyleLayerId);
             Assert.Equal("marker", marker.Icon!.Name);
@@ -472,12 +494,12 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
                 Assert.Null(next);
                 Assert.Equal(pixels, Render(complete));
                 Assert.Equal(baseline, session.InvalidationSequence);
-                Assert.Equal(66, resolver.Calls.Count);
-                Assert.DoesNotContain("glyph:0-255", resolver.Calls);
+                Assert.Equal(selectedCount + 2, resolver.Calls.Count);
+                if (!useDefaultCapacity) Assert.DoesNotContain("glyph:0-255", resolver.Calls);
                 Assert.False(runtime.HasAssetWorkInFlight);
             }
             Assert.Empty(sink.Events);
-            output.WriteLine("selected 64: Ready/identity-codepoint/region pixels/complete verified; excluded 1 never fetched; 10 idle repetitions stable");
+            output.WriteLine($"selected {selectedCount}: Ready/identity-codepoint/region pixels/complete verified; 10 idle repetitions stable");
         }
         finally
         {

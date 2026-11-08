@@ -7,8 +7,8 @@ namespace Mosaica.Rendering;
 internal sealed class GlyphAssetManagerOptions
 {
     internal const int DefaultMaxPendingFlights = 64;
-    internal const int DefaultMaxReadyEntries = 64;
-    internal const long DefaultMaxReadyBitmapBytes = 64L * 1024 * 1024;
+    internal const int DefaultMaxReadyEntries = 512;
+    internal const long DefaultMaxReadyBitmapBytes = 128L * 1024 * 1024;
     internal const int DefaultMaxFailureStates = 128;
     internal const int DefaultMaxSuppressedKeys = 256;
 

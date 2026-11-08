@@ -4,6 +4,8 @@ using Mosaica.Style;
 
 namespace Mosaica.Rendering;
 
+internal enum SpriteLookupResult { Unavailable, Found, MissingName }
+
 /// <summary>Owns one immutable JSON/PNG sprite atlas pair per pixel ratio.</summary>
 internal sealed class SpriteAssetManager : IAsyncDisposable
 {
@@ -193,6 +195,9 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
     }
 
     internal bool TryGetSprite(SpritePixelRatio ratio, string name, out SpriteImageSlice slice)
+        => LookupSprite(ratio, name, out slice) == SpriteLookupResult.Found;
+
+    internal SpriteLookupResult LookupSprite(SpritePixelRatio ratio, string name, out SpriteImageSlice slice)
     {
         var identity = IdentityFor(ratio);
         ArgumentNullException.ThrowIfNull(name);
@@ -203,8 +208,9 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 || !_entries.TryGetValue(ratio, out var entry)
                 || entry.State != EntryState.Ready
                 || entry.Atlas is null)
-                return false;
-            return entry.Atlas.TryGetSprite(name, out slice!);
+                return SpriteLookupResult.Unavailable;
+            return entry.Atlas.TryGetSprite(name, out slice!)
+                ? SpriteLookupResult.Found : SpriteLookupResult.MissingName;
         }
     }
 

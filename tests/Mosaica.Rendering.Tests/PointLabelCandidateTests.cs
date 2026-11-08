@@ -4419,6 +4419,76 @@ public sealed class PointLabelCandidateTests
         Assert.Equal(SpritePixelRatio.OneX, icon.Layout.PixelRatio);
     }
 
+    [Theory]
+    [InlineData("missing", false)]
+    [InlineData("pending", false)]
+    [InlineData("pending", true)]
+    [InlineData("found", false)]
+    [InlineData("disposed", false)]
+    [InlineData("foreign", false)]
+    public async Task PointIconLookupPreservesTextOnlyForMissingReadyName(string state, bool optional)
+    {
+        var json = StyleJson("A", "marker", extraLayout: $"\"icon-optional\":{optional.ToString().ToLowerInvariant()}")
+            .Replace("{\"version\":8,", "{\"version\":8,\"sprite\":\"opaque-sprite\",", StringComparison.Ordinal);
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var resolver = new PointIconAssets(state == "found");
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = (_, cp) => new GlyphRecord((uint)cp, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, 8),
+            EnsureAtlasRequested = _ => SpriteEnsureResult.Accepted(
+                new SpriteAtlasIdentity(resolver, context.Base, context.Style.Sprite!, SpritePixelRatio.OneX)),
+        };
+        await using var runtime = new SymbolPreparationRuntime(context, resolver, GlyphBitmapLayout.Create(0, 0),
+            static () => { }, testHooks: hooks);
+        if (state != "pending")
+            Assert.Equal(SpriteLoadResultKind.Ready,
+                (await runtime.SpriteManager!.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None)).Kind);
+        using var prepared = Prepare(runtime, "A");
+        if (state == "disposed") prepared.Dispose();
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var visible = new[] { new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0)) };
+        var view = Viewport(0, new WorldXY(0, 0));
+        if (state == "foreign")
+        {
+            await using var other = new SymbolPreparationRuntime(context, resolver, GlyphBitmapLayout.Create(0, 0), static () => { });
+            Assert.Equal(SpriteLookupResult.Unavailable,
+                other.LookupSprite(prepared, SpritePixelRatio.OneX, "marker", out _));
+            Assert.Throws<ArgumentException>(() => new PointLabelCandidatePlanner(other).PrepareFrame(visible, view));
+            return;
+        }
+        for (var repeat = 0; repeat < 3; repeat++)
+        {
+            var result = planner.PrepareFrame(visible, view);
+            if (state is "missing" or "found" || state == "pending" && optional)
+                Assert.Single(result.Candidates);
+            else Assert.Empty(result.Candidates);
+            if (state == "found") Assert.Single(result.IconCandidates);
+            else Assert.Empty(result.IconCandidates);
+        }
+        var diagnostics = runtime.Collector.GetSnapshot();
+        if (state == "missing")
+        {
+            var diagnostic = Assert.Single(diagnostics);
+            Assert.Equal(DiagnosticDisposition.DefaultProperty, diagnostic.Diagnostic.Disposition);
+            Assert.Contains("marker", diagnostic.Diagnostic.Message);
+            Assert.Equal(1, diagnostic.OccurrenceCount);
+        }
+        else Assert.Empty(diagnostics);
+        if (state == "disposed") Assert.Equal(SpriteLookupResult.Unavailable,
+            runtime.LookupSprite(prepared, SpritePixelRatio.OneX, "marker", out _));
+    }
+
+    private sealed class PointIconAssets(bool found) : IStyleAssetResolver
+    {
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
+            => throw new InvalidOperationException("Glyphs are supplied by the existing glyph hook.");
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken)
+            => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromFound(request.ArtifactKind == SpriteArtifactKind.Json
+                ? Encoding.UTF8.GetBytes(found ? "{\"marker\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1}}" : "{}")
+                : Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")));
+    }
+
     [Fact]
     public async Task PrepareFrame_AvoidEdgesUsesTileLocalInverseAndNonDefaultExtent()
     {

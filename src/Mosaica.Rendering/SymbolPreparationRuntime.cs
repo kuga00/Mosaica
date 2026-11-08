@@ -1651,6 +1651,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                         layer: layerTrace,
                         decodedLayer: decodedTrace));
                 }
+                var labelStart = labels.Count;
                 for (var featureOrdinal = 0; featureOrdinal < decodedLayer.Features.Count; featureOrdinal++)
                 {
                     var feature = decodedLayer.Features[featureOrdinal];
@@ -1734,6 +1735,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                         }
                     }
                 }
+                PreparedLineMerger.Merge(labels, labelStart, tile.Z);
             }
 
             if (!matchedSourceLayer)
@@ -1777,6 +1779,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             foreach (var decodedLayer in decoded.Layers)
             {
                 if (!string.Equals(decodedLayer.Name, layer.SourceLayer, StringComparison.Ordinal)) continue;
+                var labelStart = labels.Count;
                 for (var featureOrdinal = 0; featureOrdinal < decodedLayer.Features.Count; featureOrdinal++)
                 {
                     var feature = decodedLayer.Features[featureOrdinal];
@@ -1832,6 +1835,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                         }
                     }
                 }
+                PreparedLineMerger.Merge(labels, labelStart, tile.Z);
             }
         }
 

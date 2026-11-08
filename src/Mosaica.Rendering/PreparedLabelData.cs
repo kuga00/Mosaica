@@ -192,6 +192,11 @@ internal abstract class PreparedLabelGeometry
         return new LineValue(geometry, extent);
     }
 
+    // Prepared-only line parts: do not construct or mutate a decoded Core geometry.
+    internal static PreparedLabelGeometry MergedLine(
+        IReadOnlyList<IReadOnlyList<TileLocalPoint>> parts, uint extent) =>
+        new MergedLineValue(parts, extent);
+
     internal static PreparedLabelGeometry Polygon(
         IReadOnlyList<IReadOnlyList<TileLocalPoint>> rings,
         uint extent)
@@ -210,6 +215,12 @@ internal abstract class PreparedLabelGeometry
         : PreparedLabelGeometry(GeometryKind.Line, extent)
     {
         internal override MvtLineGeometry LineGeometry => geometry;
+    }
+
+    private sealed class MergedLineValue(IReadOnlyList<IReadOnlyList<TileLocalPoint>> parts, uint extent)
+        : PreparedLabelGeometry(GeometryKind.Line, extent)
+    {
+        internal override IReadOnlyList<IReadOnlyList<TileLocalPoint>> LineParts => parts;
     }
 
     private sealed class PolygonValue(IReadOnlyList<IReadOnlyList<TileLocalPoint>> rings, uint extent)

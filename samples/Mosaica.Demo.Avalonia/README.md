@@ -166,6 +166,23 @@ Styleのlayerには影響しません。
 サンプル内でsymbolレイヤーだけを一時的に除外します。入力ファイルは変更せず、
 背景・fill・lineおよび常設の出典表示は維持します。通常起動では元のStyleを表示します。
 
+## Local PMTiles verification cache
+
+After a successful full SHA256 verification, the sample stores a small, versioned
+cache at `%LOCALAPPDATA%\Mosaica\Demo\pmtiles-digests.json` (the local application
+data directory on other systems). It contains the **full local file path**, byte
+length, UTC creation and modification timestamps, and verified SHA256. Do not
+commit or share this file with logs or test results. It holds at most 16 entries
+and 64 KiB. Deleting it is safe; the next launch verifies the whole archive again.
+
+Add `--verify-pmtiles-full` to bypass cached verification. Normal launches reuse
+verification only when all recorded metadata and the manifest digest match.
+Metadata matching can miss changes (for example, restored timestamps or a modified
+cache); it is not cryptographic proof of the current file contents. Always use
+`--verify-pmtiles-full` when strict re-verification is required. Missing, invalid,
+or unwritable cache files do not prevent full verification and startup. The startup
+message reports whether verification was reused or completed in full, without paths.
+
 ## ownership と終了
 
 caller が source、Style JSON、PMTiles reader、必要 asset、resolver、attribution manifest を所有します。

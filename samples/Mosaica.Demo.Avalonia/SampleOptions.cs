@@ -16,7 +16,8 @@ internal sealed record SampleOptions(
     bool NoSymbols = false,
     string? RawCapturePath = null,
     bool RetainedTiles = false,
-    bool RetainedTileOuterRing = false)
+    bool RetainedTileOuterRing = false,
+    bool VerifyPmTilesFull = false)
 {
     internal const string StyleOption = "--style";
     internal const string PmTilesOption = "--pmtiles";
@@ -30,6 +31,7 @@ internal sealed record SampleOptions(
     internal const string RawCaptureOption = "--r0-raw";
     internal const string RetainedTilesOption = "--retained-tiles";
     internal const string OuterRingOption = "--retained-tiles-outer-ring";
+    internal const string VerifyPmTilesFullOption = "--verify-pmtiles-full";
 
     internal static bool TryParse(
         IReadOnlyList<string> args,
@@ -45,9 +47,16 @@ internal sealed record SampleOptions(
         var noSymbols = false;
         var retainedTiles = false;
         var outerRing = false;
+        var verifyFull = false;
         for (var index = 0; index < args.Count; index++)
         {
             var name = args[index];
+            if (name == VerifyPmTilesFullOption)
+            {
+                if (verifyFull) { error = $"Duplicate option '{name}'."; return false; }
+                verifyFull = true;
+                continue;
+            }
             if (name == OuterRingOption)
             {
                 if (outerRing) { error = $"Duplicate option '{name}'."; return false; }
@@ -185,7 +194,8 @@ internal sealed record SampleOptions(
             noSymbols,
             rawCapturePath,
             retainedTiles || outerRing,
-            outerRing);
+            outerRing,
+            verifyFull);
         return true;
     }
 

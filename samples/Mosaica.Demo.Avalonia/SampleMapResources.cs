@@ -153,11 +153,14 @@ internal sealed class SampleMapResources : ISampleComposedResources
                 : originalContext;
 
             reader = FileRandomAccessReader.Open(options.PmTilesPath);
-            await SampleAttributionManifest.ValidatePmTilesBindingAsync(
+            var digestReused = await new SamplePmTilesDigestCache().ValidateAsync(
                     manifest,
                     reader,
+                    options.PmTilesPath,
+                    options.VerifyPmTilesFull,
                     cancellationToken)
                 .ConfigureAwait(false);
+            Console.WriteLine(digestReused ? "PMTiles digest: cached verification reused." : "PMTiles digest: full verification completed.");
             source = await PmTilesTileSource.OpenAsync(
                     reader,
                     options.SourceId,

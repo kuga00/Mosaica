@@ -29,6 +29,38 @@ public sealed class PmTilesTileSourceTests
     }
 
     [Fact]
+    public async Task ArchiveEntryCountDoesNotLimitOpeningIndividualDirectories()
+    {
+        var archive = new PmTilesArchiveBuilder()
+            .WithZoomRange(1, 14)
+            .ForceLeafDirectories(2)
+            .AddTile(1, 0, 0, [1])
+            .AddTile(1, 0, 1, [2])
+            .AddTile(1, 1, 0, [3])
+            .Build();
+
+        // Set the archive-wide header counts without allocating millions of fixture entries.
+        const long archiveEntryCount = 2_000_001;
+        BinaryPrimitives.WriteInt64LittleEndian(archive.AsSpan(72), archiveEntryCount);
+        BinaryPrimitives.WriteInt64LittleEndian(archive.AsSpan(80), archiveEntryCount);
+
+        var header = PmTilesHeader.Parse(archive);
+        Assert.Equal(archiveEntryCount, header.NumAddressedTiles);
+        Assert.Equal(archiveEntryCount, header.NumTileEntries);
+
+        await using var source = await PmTilesTileSource.OpenAsync(
+            new CountingReader(archive),
+            "archive-count",
+            new PmTilesTileSourceOptions(maxDirectoryEntries: 2),
+            CancellationToken.None);
+
+        var first = Assert.IsType<MvtFetchResult.Data>(await source.FetchAsync(new TileId(1, 0, 0), CancellationToken.None));
+        var last = Assert.IsType<MvtFetchResult.Data>(await source.FetchAsync(new TileId(1, 1, 0), CancellationToken.None));
+        Assert.Equal(new byte[] { 1 }, first.Payload.ToArray());
+        Assert.Equal(new byte[] { 3 }, last.Payload.ToArray());
+    }
+
+    [Fact]
     public async Task OutOfRangeFetchDoesNotReadTheReader()
     {
         var archive = new PmTilesArchiveBuilder()

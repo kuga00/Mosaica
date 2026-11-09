@@ -201,11 +201,6 @@ public sealed class PmTilesHeader
                 "The root directory does not fit in the first 16 KiB of the archive.");
         }
 
-        if (tileEntries > 2_000_000)
-        {
-            throw new PmTilesArchiveException("The directory entry count exceeds the parser limit.");
-        }
-
         var clusteredByte = source[96];
         if (clusteredByte > 1)
         {

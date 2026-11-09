@@ -279,13 +279,17 @@ public sealed class PmTilesHeaderTests
         Assert.Throws<PmTilesArchiveException>(() => PmTilesHeader.Parse(archive));
     }
 
-    [Fact]
-    public void HeaderEntryCountLimitIsRejected()
+    [Theory]
+    [InlineData(72, "addressed tile count")]
+    [InlineData(80, "tile entry count")]
+    [InlineData(88, "tile content count")]
+    public void ArchiveCountsAboveInt64AreRejected(int fieldOffset, string fieldName)
     {
         var archive = new PmTilesArchiveBuilder().AddTile(0, 0, 0, [1]).Build();
-        BinaryPrimitives.WriteUInt64LittleEndian(archive.AsSpan(80), 2_000_001);
+        BinaryPrimitives.WriteUInt64LittleEndian(archive.AsSpan(fieldOffset), MaxInt64PlusOne);
 
-        Assert.Throws<PmTilesArchiveException>(() => PmTilesHeader.Parse(archive));
+        var exception = Assert.Throws<PmTilesArchiveException>(() => PmTilesHeader.Parse(archive));
+        Assert.Contains(fieldName, exception.Message);
     }
 
     [Fact]

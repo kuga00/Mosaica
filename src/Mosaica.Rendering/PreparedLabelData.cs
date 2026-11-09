@@ -281,6 +281,8 @@ internal sealed class PreparedLabelData
     }
 
     internal PreparedLabelIdentity Identity { get; }
+    // Only split line labels set this: ownership stays with the data tile.
+    internal TilePlacement? DataPlacement { get; init; }
     internal CompiledLayer Layer { get; }
     internal DecodedFeature Feature { get; }
     internal PreparedLabelGeometry Geometry { get; }
@@ -373,7 +375,8 @@ internal sealed class PreparedSymbolTileData : IDisposable
         IReadOnlyList<PreparedGlyphRequest> requests,
         object? ownerToken = null,
         Action<PreparedSymbolTileData>? onDispose = null,
-        IReadOnlyList<PreparedDeferredSymbolData>? deferredSymbols = null)
+        IReadOnlyList<PreparedDeferredSymbolData>? deferredSymbols = null,
+        IReadOnlyList<PreparedLabelData>? unmergedLineLabels = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
         ArgumentNullException.ThrowIfNull(labels);
@@ -395,6 +398,7 @@ internal sealed class PreparedSymbolTileData : IDisposable
         }
 
         Labels = Array.AsReadOnly(labelSnapshot);
+        UnmergedLineLabels = Array.AsReadOnly((unmergedLineLabels ?? Array.Empty<PreparedLabelData>()).ToArray());
         DeferredSymbols = Array.AsReadOnly(deferredSnapshot);
         var capabilityOwners = checked((long)Labels.Count + DeferredSymbols.Count);
         var capabilityLimit = checked(capabilityOwners * 2L);
@@ -429,6 +433,9 @@ internal sealed class PreparedSymbolTileData : IDisposable
     internal TileContentRevision ContentRevision { get; }
     internal long StyleRevision { get; }
     internal IReadOnlyList<PreparedLabelData> Labels { get; }
+    // Keep original feature ownership and all line parts for slice-before-merge.
+    // These share the parent's immutable requests and lifetime, not another lease.
+    internal IReadOnlyList<PreparedLabelData> UnmergedLineLabels { get; }
     internal IReadOnlyList<PreparedDeferredSymbolData> DeferredSymbols { get; }
     internal object? OwnerToken => _ownerToken;
     internal bool IsDisposed { get { lock (_gate) return _disposed; } }

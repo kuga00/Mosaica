@@ -140,8 +140,9 @@ public readonly record struct LabelFrameItem<TPrepared>
     internal LabelFrameItem(
         TilePlacement Placement,
         PreparedTileLease<TPrepared> Lease,
-        MapPresentationOrigin origin)
-        : this(Placement, Lease, origin, null, pointOnly: false)
+        MapPresentationOrigin origin,
+        int? sourceMaxZoom = null)
+        : this(Placement, Lease, origin, null, pointOnly: false, sourceMaxZoom)
     {
     }
 
@@ -150,12 +151,14 @@ public readonly record struct LabelFrameItem<TPrepared>
         PreparedTileLease<TPrepared> Lease,
         MapPresentationOrigin origin,
         CompositeSourceIdentity? compositeSource,
-        bool pointOnly)
+        bool pointOnly,
+        int? sourceMaxZoom = null)
         : this(Placement, Lease)
     {
         Origin = origin;
         CompositeSource = compositeSource;
         PointOnly = pointOnly;
+        SourceMaxZoom = sourceMaxZoom;
     }
 
     public TilePlacement Placement { get; }
@@ -163,6 +166,7 @@ public readonly record struct LabelFrameItem<TPrepared>
     internal MapPresentationOrigin Origin { get; }
     internal CompositeSourceIdentity? CompositeSource { get; }
     internal bool PointOnly { get; }
+    internal int? SourceMaxZoom { get; }
 
     public void Deconstruct(
         out TilePlacement Placement,
@@ -664,7 +668,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                         item.Placement,
                         item.Origin,
                         item.CompositeSource,
-                        item.PointOnly));
+                        item.PointOnly,
+                        item.SourceMaxZoom));
                 }
             }
 

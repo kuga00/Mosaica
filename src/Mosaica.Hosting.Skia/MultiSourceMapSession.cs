@@ -849,7 +849,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     item.Lease,
                     MapPresentationOrigin.Target,
                     pair.Branch.Binding.Identity,
-                    pointOnly: false)))
+                    pointOnly: false,
+                    pair.Branch.Binding.Descriptor.Pyramid.MaxZoom)))
                 .OrderBy(static item => item.Placement.Tile.Z)
                 .ThenBy(static item => item.Placement.Tile.Y)
                 .ThenBy(static item => item.Placement.UnwrappedX)

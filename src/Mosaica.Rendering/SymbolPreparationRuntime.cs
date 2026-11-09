@@ -527,7 +527,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 build.Requests,
                 _ownerToken,
                 OnPreparedDisposed,
-                build.DeferredSymbols);
+                build.DeferredSymbols,
+                build.UnmergedLineLabels);
             var registered = false;
             try
             {
@@ -599,7 +600,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             build.Requests,
             _ownerToken,
             OnPreparedDisposed,
-            build.DeferredSymbols);
+            build.DeferredSymbols,
+            build.UnmergedLineLabels);
         var registered = false;
         try
         {
@@ -1586,6 +1588,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
 
         var labels = new List<PreparedLabelData>();
+        var unmergedLineLabels = new List<PreparedLabelData>();
         var requests = new List<PreparedGlyphRequest>();
         var deferredSymbols = new List<PreparedDeferredSymbolData>();
         var requestMap = new Dictionary<PreparedGlyphRequest, PreparedGlyphRequest>();
@@ -1735,6 +1738,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                         }
                     }
                 }
+                unmergedLineLabels.AddRange(labels.Skip(labelStart).Where(static label =>
+                    label.Geometry.Kind == PreparedLabelGeometry.GeometryKind.Line));
                 PreparedLineMerger.Merge(labels, labelStart, tile.Z);
             }
 
@@ -1755,7 +1760,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             throw new InvalidOperationException("The style does not define a glyphs descriptor.");
         }
 
-        return new PreparedBuild(labels, requests, requestIndex, occurrences, deferredSymbols);
+        return new PreparedBuild(labels, requests, requestIndex, occurrences, deferredSymbols, unmergedLineLabels);
     }
 
     private PreparedBuild BuildPreparedWithoutDiagnostics(
@@ -1765,6 +1770,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         TileContentRevision contentRevision)
     {
         var labels = new List<PreparedLabelData>();
+        var unmergedLineLabels = new List<PreparedLabelData>();
         var requests = new List<PreparedGlyphRequest>();
         var deferredSymbols = new List<PreparedDeferredSymbolData>();
         var requestMap = new Dictionary<PreparedGlyphRequest, PreparedGlyphRequest>();
@@ -1835,6 +1841,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                         }
                     }
                 }
+                unmergedLineLabels.AddRange(labels.Skip(labelStart).Where(static label =>
+                    label.Geometry.Kind == PreparedLabelGeometry.GeometryKind.Line));
                 PreparedLineMerger.Merge(labels, labelStart, tile.Z);
             }
         }
@@ -1844,7 +1852,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             throw new InvalidOperationException("The style does not define a glyphs descriptor.");
         }
 
-        return new PreparedBuild(labels, requests, requestIndex, occurrences, deferredSymbols);
+        return new PreparedBuild(labels, requests, requestIndex, occurrences, deferredSymbols, unmergedLineLabels);
     }
 
     private static bool TryGetLineGeometry(
@@ -2910,7 +2918,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         IReadOnlyList<PreparedGlyphRequest> Requests,
         IReadOnlyDictionary<PreparedGlyphRequest, int> RequestIndex,
         IReadOnlyList<RuntimeDiagnosticOccurrence> SymbolOccurrences,
-        IReadOnlyList<PreparedDeferredSymbolData> DeferredSymbols);
+        IReadOnlyList<PreparedDeferredSymbolData> DeferredSymbols,
+        IReadOnlyList<PreparedLabelData> UnmergedLineLabels);
 
     private sealed record PointBuild(
         PreparedLabelData? Label,

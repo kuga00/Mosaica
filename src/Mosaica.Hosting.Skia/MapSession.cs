@@ -706,7 +706,8 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
                 _currentLinePhaseToken,
                 requestCorrelation,
                 _style,
-                backgrounds);
+                backgrounds,
+                _source?.Descriptor.Pyramid.MaxZoom);
         }
 
         if (mismatchedCorrelation is { } mismatch)
@@ -780,10 +781,11 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
             {
                 var labelItems = items
                     .OrderByDescending(static item => item.Origin)
-                    .Select(static item => new LabelFrameItem<SkiaPreparedTile>(
+                    .Select(item => new LabelFrameItem<SkiaPreparedTile>(
                         item.Placement,
                         item.Lease,
-                        item.Origin))
+                        item.Origin,
+                        capture.SourceMaxZoom))
                     .ToArray();
                 labelOrigins = items
                     .OrderByDescending(static item => item.Origin)
@@ -1806,7 +1808,8 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
         LinePhasePresentationToken? LinePhaseToken,
         R0SubmissionCapture? RequestCorrelation,
         CompiledStyle Style,
-        BackgroundPaint[] Backgrounds);
+        BackgroundPaint[] Backgrounds,
+        int? SourceMaxZoom);
 
     private sealed record SuccessfulSubmissionCorrelation(
         TileSnapshotHandle<SkiaPreparedTile> Handle,

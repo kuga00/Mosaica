@@ -26,7 +26,8 @@ internal readonly record struct StableGroupOrderKey(
     TilePlacement TilePlacement,
     long FeatureStableOrdinal,
     int LabelInstanceOrdinal,
-    Guid BindingId = default) : IComparable<StableGroupOrderKey>
+    Guid BindingId = default,
+    TilePlacement? LineLayoutPlacement = null) : IComparable<StableGroupOrderKey>
 {
     internal StableGroupOrderKey(
         string sourceId,
@@ -73,6 +74,18 @@ internal readonly record struct StableGroupOrderKey(
         if (result != 0)
         {
             return result;
+        }
+
+        // Keep the key a total order even for a data-driven layer mixing
+        // split lines with an unsplit point/line-center branch.
+        result = LineLayoutPlacement.HasValue.CompareTo(other.LineLayoutPlacement.HasValue);
+        if (result != 0) return result;
+        if (LineLayoutPlacement is { } child && other.LineLayoutPlacement is { } otherChild)
+        {
+            result = otherChild.Tile.Y.CompareTo(child.Tile.Y);
+            if (result != 0) return result;
+            result = otherChild.Tile.X.CompareTo(child.Tile.X);
+            if (result != 0) return result;
         }
 
         result = FeatureStableOrdinal.CompareTo(other.FeatureStableOrdinal);

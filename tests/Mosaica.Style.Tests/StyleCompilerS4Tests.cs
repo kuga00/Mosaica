@@ -100,7 +100,6 @@ public sealed class StyleCompilerS4Tests
     [InlineData("[-1,2]", StyleErrorCode.InvalidValue)]
     [InlineData("[0,0]", StyleErrorCode.InvalidValue)]
     [InlineData("[1,\"bad\"]", StyleErrorCode.InvalidValue)]
-    [InlineData("[\"literal\",[2,1]]", StyleErrorCode.Unsupported)]
     [InlineData("{\"stops\":[[0,[2,1]]]}" , StyleErrorCode.Unsupported)]
     public void InvalidDashArrayUsesDefaultPropertyRecovery(string value, StyleErrorCode code)
     {

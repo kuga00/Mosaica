@@ -423,7 +423,8 @@ public sealed partial class SkiaTileRenderer :
                             : batch.Features,
                         evaluatedPaint.Value,
                         evaluatedOutline,
-                        cameraDependent);
+                        cameraDependent,
+                        viewport.Camera.Zoom);
                     var localScale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, viewport.Camera.Zoom);
                     var localScaleFloat = RenderMath.RequirePositiveFiniteFloat(localScale, nameof(batch));
                     var useDeviceSpaceGeometry = NeedsDeviceSpaceGeometry(resolvedFeatures, localScaleFloat);
@@ -582,7 +583,8 @@ public sealed partial class SkiaTileRenderer :
         outline = null;
         if (layer.Type == StyleLayerType.Fill)
         {
-            var result = layer.EvaluateFill(context);
+            var result = layer.PaintClass is ExpressionClass.Data or ExpressionClass.Composite
+                ? EvaluationResult<FillPaint>.Success(layer.EvaluateSharedFill(context)) : layer.EvaluateFill(context);
             if (!result.IsSuccess)
             {
                 return null;
@@ -600,7 +602,8 @@ public sealed partial class SkiaTileRenderer :
                 : null;
         }
 
-        var line = layer.EvaluateLine(context);
+        var line = layer.PaintClass is ExpressionClass.Data or ExpressionClass.Composite
+            ? EvaluationResult<LinePaint>.Success(layer.EvaluateSharedLine(context)) : layer.EvaluateLine(context);
         return line.IsSuccess
             ? new SkiaPaintDescriptor(
                 line.Value.Color,
@@ -616,12 +619,23 @@ public sealed partial class SkiaTileRenderer :
         IReadOnlyList<SkiaPreparedFeature> features,
         SkiaPaintDescriptor fallbackPaint,
         SkiaPaintDescriptor? fallbackOutline,
-        bool useEvaluation)
+        bool useEvaluation,
+        double displayZoom)
     {
         var resolved = new ResolvedFeaturePaint[features.Count];
         for (var index = 0; index < features.Count; index++)
         {
             var feature = features[index];
+            if (feature.FeaturePaint is { } bound)
+            {
+                var bucket = Math.Floor(displayZoom);
+                var opacity = bound.Opacity(fallbackPaint.Opacity, displayZoom, bucket);
+                resolved[index] = new ResolvedFeaturePaint(feature,
+                    new SkiaPaintDescriptor(bound.Color(fallbackPaint.Color, displayZoom, bucket), opacity,
+                        bound.Width(fallbackPaint.Width, displayZoom, bucket), fallbackPaint.Cap, fallbackPaint.Join, fallbackPaint.DashArray),
+                    fallbackOutline is { } outline ? new SkiaPaintDescriptor(bound.Outline(outline.Color, displayZoom, bucket), opacity, outline.Width) : null);
+                continue;
+            }
             resolved[index] = new ResolvedFeaturePaint(
                 feature,
                 useEvaluation ? fallbackPaint : feature.Paint ?? fallbackPaint,

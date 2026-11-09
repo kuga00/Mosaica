@@ -1782,6 +1782,11 @@ public static class StyleCompiler
         // before validating the numeric-array shape.
         if (items[0].ValueKind == JsonValueKind.String)
         {
+            if (items.Length == 2 && items[0].GetString() == "literal" && items[1].ValueKind == JsonValueKind.Array)
+            {
+                if (items[1].EnumerateArray().Any(item => item.ValueKind != JsonValueKind.Number)) return false;
+                return TryParseDashArray(items[1], $"{path}[1]", out value, out code, out message);
+            }
             code = StyleErrorCode.Unsupported;
             message = "Expression 'line-dasharray' values are unsupported; the default is used.";
             return false;
@@ -2499,8 +2504,9 @@ public static class StyleCompiler
     {
         var expression = StyleExpression.Parse(element, path, type);
         expression.ValidatePropertyZoom(path);
-        if ((expression.Dependencies & ~StyleDependencies.Zoom) != 0)
-            throw Error(StyleErrorCode.Unsupported, path, "Data and Composite paint expressions are not connected to drawing yet.");
+        if ((expression.Dependencies & ~StyleDependencies.Zoom) != 0
+            && path[(path.LastIndexOf('.') + 1)..] is not ("fill-color" or "fill-opacity" or "line-color" or "line-width" or "line-opacity"))
+            throw Error(StyleErrorCode.Unsupported, path, "Feature-dependent expressions are unsupported for this property.");
         return new ExpressionStyleValue<T>(expression, fallback, convert);
     }
 

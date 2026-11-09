@@ -665,7 +665,6 @@ public class StyleCompilerTests
     [Theory]
     [InlineData("""["feature-state","selected"]""")]
     [InlineData("""["global-state","theme"]""")]
-    [InlineData("""["interpolate",["linear"],["zoom"],0,["get","x"],10,2]""")]
     public void DynamicPaintExpressions_AreRecognizedAndRejected(string expression)
     {
         var exception = Assert.Throws<StyleCompileException>(() =>

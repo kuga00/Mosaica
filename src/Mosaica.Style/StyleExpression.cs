@@ -15,6 +15,9 @@ internal sealed class StyleExpression
     internal IReadOnlyList<StyleExpression> Children { get; }
     internal object? Literal { get; }
     internal StyleDependencies Dependencies { get; }
+    // Set by property validation before the compiled value is published.
+    // null denotes no interpolated zoom curve (including step).
+    private double? _interpolationBase;
 
     private StyleExpression(string operation, ExpressionType type, StyleExpression[] children, object? literal = null,
         StyleDependencies dependencies = StyleDependencies.None)
@@ -226,8 +229,17 @@ internal sealed class StyleExpression
     internal void ValidatePropertyZoom(string path)
     {
         if (!Dependencies.HasFlag(StyleDependencies.Zoom)) return;
-        if (FindZoomCurve(this, path) is null)
+        var curve = FindZoomCurve(this, path);
+        if (curve is null)
             throw Invalid(path, "zoom requires a top-level step/interpolate (optionally wrapped in let).");
+        _interpolationBase = curve.Operation == "interpolate" ? (double)curve.Literal! : null;
+    }
+
+    internal double InterpolationFactor(double zoom, double lower, double upper)
+    {
+        if (_interpolationBase is not { } basis) return 0;
+        return basis == 1 ? (zoom - lower) / (upper - lower)
+            : (Math.Pow(basis, zoom - lower) - 1) / (Math.Pow(basis, upper - lower) - 1);
     }
 
     private static StyleExpression? FindZoomCurve(StyleExpression node, string path)
@@ -418,6 +430,7 @@ internal readonly record struct ExpressionColor(double R, double G, double B, do
 
 internal sealed class ExpressionStyleValue<T>(StyleExpression expression, T fallback, Func<object?, T> convert) : StyleValue<T>
 {
+    internal override double InterpolationFactor(double zoom, double lower, double upper) => expression.InterpolationFactor(zoom, lower, upper);
     internal override StyleDependencies Dependencies => expression.Dependencies;
     internal override bool IsConstant => Dependencies == StyleDependencies.None;
     internal override bool TryGetConstant(out T value)

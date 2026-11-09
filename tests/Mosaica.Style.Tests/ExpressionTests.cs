@@ -65,12 +65,11 @@ public sealed class ExpressionTests
     }
 
     [Fact]
-    public void FeatureDependentPaintExpressionsRemainUnsupported()
+    public void FeatureDependentLinePaintExpressionsAreAccepted()
     {
         foreach (var value in new[] {"[\"get\",\"width\"]", "[\"interpolate\",[\"linear\"],[\"zoom\"],10,[\"get\",\"width\"],14,3]"})
-            Assert.Equal(StyleErrorCode.Unsupported, Assert.Throws<StyleCompileException>(() =>
-                StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(
-                    ",\"paint\":{\"line-width\":" + value + "}", "line"))).Code);
+            Assert.Empty(StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(
+                ",\"paint\":{\"line-width\":" + value + "}", "line")).Diagnostics);
     }
 
     [Theory]

@@ -659,6 +659,22 @@ public sealed class CompiledLayer
 
     internal bool MatchesAtBucketZoom(DecodedFeature feature, double bucketZoom) => Filter.Matches(feature, bucketZoom);
 
+    internal FeaturePaintValues? BindFeaturePaint(DecodedFeature feature) => PaintClass is not (ExpressionClass.Data or ExpressionClass.Composite)
+        ? null : Type == StyleLayerType.Fill ? new(feature, _fillColor!, _fillOpacity!, outline: _fillOutlineColor)
+        : Type == StyleLayerType.Line ? new(feature, _lineColor!, _lineOpacity!, _lineWidth) : null;
+
+    internal FillPaint EvaluateSharedFill(StyleEvaluationContext context) => new(
+        Shared(_fillColor!, context, new StyleColor(0, 0, 0, 255)), Shared(_fillOpacity!, context, 1d),
+        Shared(_fillOutlineColor!, context, new StyleColor(0, 0, 0, 255)));
+
+    internal LinePaint EvaluateSharedLine(StyleEvaluationContext context) => new(
+        Shared(_lineColor!, context, new StyleColor(0, 0, 0, 255)), Shared(_lineOpacity!, context, 1d),
+        Shared(_lineWidth!, context, 1d), _lineCap!.Evaluate(context).Value, _lineJoin!.Evaluate(context).Value,
+        _lineDashArray!.Evaluate(context).Value);
+
+    private static T Shared<T>(StyleValue<T> value, StyleEvaluationContext context, T fallback) =>
+        value.Class is ExpressionClass.Data or ExpressionClass.Composite ? fallback : value.Evaluate(context).Value;
+
     private static bool TryGetConstant<T>(StyleValue<T>? value, out T constant)
     {
         if (value is not null)

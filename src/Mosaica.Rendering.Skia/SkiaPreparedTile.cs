@@ -51,6 +51,8 @@ public sealed class SkiaPreparedFeature
     public SkiaPaintDescriptor? Outline { get; }
     internal DecodedFeature? FilterFeature { get; init; }
     internal FeaturePaintValues? FeaturePaint { get; init; }
+    internal IReadOnlyList<TileLocalPoint> RoundJoinVertices { get; init; } = Array.Empty<TileLocalPoint>();
+    internal double? RoundLimit { get; init; }
 }
 
 /// <summary>One decoded layer/extent drawing batch.</summary>
@@ -282,6 +284,9 @@ internal static class SkiaPathBuilder
 
         if (feature.Geometry is MvtLineGeometry line && layer.Type == StyleLayerType.Line)
         {
+            var roundLimit = layer.TryGetConstantLineJoin(out var join) && join == LineJoin.Round && layer.LineRoundLimit > 1.05
+                ? layer.LineRoundLimit : (double?)null;
+            var vertices = roundLimit is { } limit ? FindRoundJoinVertices(line, limit) : Array.Empty<TileLocalPoint>();
             var paint = layer.TryGetConstantLineColor(out var lineColor)
                 && layer.TryGetConstantLineOpacity(out var lineOpacity)
                 && layer.TryGetConstantLineWidth(out var lineWidth)
@@ -298,7 +303,9 @@ internal static class SkiaPathBuilder
                 null)
             {
                 FilterFeature = layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom) ? feature : null,
-                FeaturePaint = layer.BindFeaturePaint(feature)
+                FeaturePaint = layer.BindFeaturePaint(feature),
+                RoundLimit = roundLimit,
+                RoundJoinVertices = vertices,
             };
         }
 
@@ -324,6 +331,27 @@ internal static class SkiaPathBuilder
             path.Dispose();
             throw;
         }
+    }
+
+    private static IReadOnlyList<TileLocalPoint> FindRoundJoinVertices(MvtLineGeometry line, double roundLimit)
+    {
+        var vertices = new List<TileLocalPoint>();
+        foreach (var part in line.Lines)
+        {
+            var points = new List<TileLocalPoint>();
+            foreach (var point in part)
+                if (points.Count == 0 || points[^1] != point) points.Add(point);
+            for (var i = 1; i + 1 < points.Count; i++)
+            {
+                var a = points[i - 1]; var b = points[i]; var c = points[i + 1];
+                var ux = b.X - a.X; var uy = b.Y - a.Y;
+                var vx = c.X - b.X; var vy = c.Y - b.Y;
+                var dot = (ux * vx + uy * vy) / (Math.Sqrt(ux * ux + uy * uy) * Math.Sqrt(vx * vx + vy * vy));
+                var halfCos = Math.Sqrt(Math.Max(0, (1 + Math.Clamp(dot, -1, 1)) / 2));
+                if (halfCos == 0 || 1 / halfCos >= roundLimit) vertices.Add(b);
+            }
+        }
+        return vertices.AsReadOnly();
     }
 
     private static SKPath CreateLinePath(MvtLineGeometry line)

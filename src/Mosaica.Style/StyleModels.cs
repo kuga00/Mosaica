@@ -204,7 +204,9 @@ public sealed class CompiledLayer
         StyleValue<IReadOnlyList<double>>? lineDashArray,
         CompiledSymbolStyle? symbol = null,
         int documentLayerIndex = -1,
-        CompiledFillExtrusionStyle? fillExtrusion = null)
+        CompiledFillExtrusionStyle? fillExtrusion = null,
+        StyleValue<double>? lineSortKey = null,
+        double lineRoundLimit = 1.05)
     {
         Id = id;
         Type = type;
@@ -223,6 +225,8 @@ public sealed class CompiledLayer
         _lineCap = lineCap;
         _lineJoin = lineJoin;
         _lineDashArray = lineDashArray;
+        LineSortKey = lineSortKey;
+        LineRoundLimit = lineRoundLimit;
         _symbol = symbol;
         _fillExtrusion = fillExtrusion;
         DocumentLayerIndex = documentLayerIndex;
@@ -375,7 +379,9 @@ public sealed class CompiledLayer
         LineCap cap,
         LineJoin join,
         StyleValue<IReadOnlyList<double>> dashArray,
-        int documentLayerIndex = -1)
+        int documentLayerIndex = -1,
+        StyleValue<double>? sortKey = null,
+        double roundLimit = 1.05)
     {
         var line = TryCreateConstantLine(color, opacity, width, cap, join, dashArray);
         return new CompiledLayer(
@@ -398,7 +404,9 @@ public sealed class CompiledLayer
             StyleValue<LineCap>.Constant(cap),
             StyleValue<LineJoin>.Constant(join),
             dashArray,
-            documentLayerIndex: documentLayerIndex);
+            documentLayerIndex: documentLayerIndex,
+            lineSortKey: sortKey,
+            lineRoundLimit: roundLimit);
     }
 
     internal static CompiledLayer CreateSymbol(
@@ -617,6 +625,9 @@ public sealed class CompiledLayer
     internal bool TryGetConstantLineOpacity(out double value) => TryGetConstant(_lineOpacity, out value);
 
     internal bool TryGetConstantLineWidth(out double value) => TryGetConstant(_lineWidth, out value);
+
+    internal StyleValue<double>? LineSortKey { get; }
+    internal double LineRoundLimit { get; }
 
     internal bool TryGetConstantLineCap(out LineCap value) => TryGetConstant(_lineCap, out value);
 

@@ -168,13 +168,13 @@ public sealed partial class SkiaTileRenderer :
                         var features = new List<SkiaPreparedFeature>();
                         try
                         {
-                            foreach (var feature in decodedLayer.Features)
+                            IEnumerable<DecodedFeature> orderedFeatures = decodedLayer.Features;
+                            if (layer.LineSortKey is { } sortKey)
+                                orderedFeatures = orderedFeatures.Where(layer.MatchesForPreparation)
+                                    .OrderBy(feature => sortKey.Evaluate(new(0, feature)).Value);
+                            foreach (var feature in orderedFeatures)
                             {
-                                if (!layer.MatchesForPreparation(feature))
-                                {
-                                    continue;
-                                }
-
+                                if (layer.LineSortKey is null && !layer.MatchesForPreparation(feature)) continue;
                                 features.Add(SkiaPathBuilder.CreateFeature(feature, layer));
                             }
                         }
@@ -657,11 +657,25 @@ public sealed partial class SkiaTileRenderer :
             var featureStyle = feature.Kind == MvtGeometryKind.LineString
                 ? SKPaintStyle.Stroke
                 : SKPaintStyle.Fill;
+            var descriptor = resolved.Paint;
+            var miterLimit = 2f;
+            var effectiveColor = feature.RoundJoinVertices.Count > 0 ? ToColor(descriptor.Color, descriptor.Opacity) : default;
+            var compositeRoundJoin = feature.RoundJoinVertices.Count > 0 && effectiveColor.Alpha < 255;
+            if (feature.RoundLimit is { } roundLimit)
+            {
+                descriptor = new SkiaPaintDescriptor(descriptor.Color, descriptor.Opacity, descriptor.Width,
+                    descriptor.Cap, LineJoin.Miter, descriptor.DashArray);
+                miterLimit = (float)Math.Min(roundLimit, 2);
+                if (compositeRoundJoin)
+                    descriptor = new SkiaPaintDescriptor(new StyleColor(descriptor.Color.R, descriptor.Color.G, descriptor.Color.B, 255),
+                        1, descriptor.Width, descriptor.Cap, descriptor.Join, descriptor.DashArray);
+            }
             var paint = resources.GetPaint(
-                resolved.Paint,
+                descriptor,
                 paintScale,
                 featureStyle,
-                resolved.DashIntervals);
+                resolved.DashIntervals,
+                miterLimit);
             PaintSnapshotForTesting?.Invoke(paint.Snapshot);
 
             SkiaTileRenderer.PaintLease? outlinePaint = null;
@@ -677,13 +691,54 @@ public sealed partial class SkiaTileRenderer :
 
             foreach (var path in feature.Paths)
             {
-                DrawPath(path, paint.Paint, transform, canvas, resources);
-                if (outlinePaint is not null)
+                using var layerPaint = compositeRoundJoin ? new SKPaint { Color = SKColors.White.WithAlpha(effectiveColor.Alpha) } : null;
+                var checkpoint = layerPaint is not null ? canvas.Save() : (int?)null;
+                try
                 {
-                    DrawPath(path, outlinePaint.Paint, transform, canvas, resources);
+                    if (layerPaint is not null)
+                    {
+                        var bounds = RoundJoinCompositeBounds(path, paint.Paint.StrokeWidth, transform, canvas.TotalMatrix);
+                        if (bounds.IsEmpty) continue;
+                        canvas.ClipRect(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+                        if (canvas.DeviceClipBounds.IsEmpty) continue;
+                        canvas.SaveLayer(layerPaint);
+                    }
+                    DrawPath(path, paint.Paint, transform, canvas, resources);
+                    if (feature.RoundJoinVertices.Count > 0)
+                    {
+                        using var circles = new SKPath();
+                        var scale = transform.UseDeviceSpaceGeometry ? transform.LocalScale : 1f;
+                        var radius = ToPaintStrokeWidth(descriptor.Width, paintScale) / 2;
+                        foreach (var point in feature.RoundJoinVertices)
+                            circles.AddCircle((float)point.X * scale, (float)point.Y * scale, radius);
+                        var fill = resources.GetPaint(descriptor, paintScale, SKPaintStyle.Fill, null);
+                        resources.DrawSubmit();
+                        canvas.DrawPath(circles, fill.Paint);
+                    }
+                    if (outlinePaint is not null)
+                        DrawPath(path, outlinePaint.Paint, transform, canvas, resources);
                 }
+                finally { if (checkpoint is { } count) canvas.RestoreToCount(count); }
             }
         }
+    }
+
+    private static SKRect RoundJoinCompositeBounds(
+        SKPath path, float strokeWidth, PreparedBatchTransform transform, SKMatrix currentMatrix)
+    {
+        var scale = transform.UseDeviceSpaceGeometry ? (double)transform.LocalScale : 1;
+        var bounds = path.Bounds;
+        var deviceScale = Math.Sqrt((double)currentMatrix.ScaleX * currentMatrix.ScaleX
+            + (double)currentMatrix.SkewY * currentMatrix.SkewY);
+        // A miter is at most twice the half-width. This also contains square
+        // caps and the added circles. Allow two device pixels for antialiasing.
+        var padding = strokeWidth + (deviceScale > 0 ? 2 / deviceScale : 2);
+        var left = Math.Max(0, bounds.Left * scale - padding);
+        var top = Math.Max(0, bounds.Top * scale - padding);
+        var right = Math.Min(transform.ClipExtent, bounds.Right * scale + padding);
+        var bottom = Math.Min(transform.ClipExtent, bounds.Bottom * scale + padding);
+        return right <= left || bottom <= top ? SKRect.Empty
+            : new SKRect((float)left, (float)top, (float)right, (float)bottom);
     }
 
     private static void DrawPath(
@@ -859,7 +914,8 @@ public sealed partial class SkiaTileRenderer :
         float localScale,
         SKPaintStyle style,
         float[]? dashIntervals,
-        SkiaGeometryDrawResourceDiagnostics? diagnostics = null)
+        SkiaGeometryDrawResourceDiagnostics? diagnostics = null,
+        float miterLimit = 2)
     {
         var paint = new SKPaint
         {
@@ -871,7 +927,7 @@ public sealed partial class SkiaTileRenderer :
                 : 0,
             StrokeCap = ToStrokeCap(descriptor.Cap),
             StrokeJoin = ToStrokeJoin(descriptor.Join),
-            StrokeMiter = 2,
+            StrokeMiter = miterLimit,
         };
         SKPathEffect? effect = null;
         try

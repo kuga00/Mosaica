@@ -5,6 +5,7 @@ namespace Mosaica.Rendering.Skia;
 internal interface ICanvasAdapter
 {
     int Save();
+    int SaveLayer(SKPaint paint) => throw new NotSupportedException("This canvas adapter does not support compositing layers.");
     void RestoreToCount(int count);
     void Translate(float x, float y);
     void Scale(float scale);
@@ -29,6 +30,7 @@ internal sealed class SkiaCanvasAdapter(SKCanvas canvas, Action<SKImage>? before
 {
     internal SKCanvas Canvas => canvas;
     public int Save() => canvas.Save();
+    public int SaveLayer(SKPaint paint) => canvas.SaveLayer(paint);
     public void RestoreToCount(int count) => canvas.RestoreToCount(count);
     public void Translate(float x, float y) => canvas.Translate(x, y);
     public void Scale(float scale) => canvas.Scale(scale);

@@ -44,6 +44,12 @@ internal sealed class TestCanvasAdapter : ICanvasAdapter
         return _saveCount++;
     }
 
+    public int SaveLayer(SKPaint paint)
+    {
+        Operations.Add($"save-layer:{paint.Color.Alpha}");
+        return _saveCount++;
+    }
+
     public void RestoreToCount(int count)
     {
         Operations.Add($"restore:{count}");

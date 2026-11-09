@@ -670,6 +670,13 @@ public static class StyleCompiler
         }
 
         var parsedLine = linePaint ?? ParsedLinePaint.Default;
+        if (lineLayout.Join == LineJoin.Round && lineLayout.RoundLimit > 1.05
+            && (!parsedLine.DashArray.TryGetConstant(out var dash) || dash.Count > 0))
+        {
+            AddSkipLayerDiagnostic(diagnostics, StyleErrorCode.Unsupported, $"{path}.layout.line-round-limit",
+                "A round limit above 1.05 with round joins and dashes is unsupported; the layer was skipped.");
+            return null;
+        }
         return CompiledLayer.CreateLine(
             id,
             sourceId,
@@ -684,7 +691,9 @@ public static class StyleCompiler
             lineLayout.Cap,
             lineLayout.Join,
             parsedLine.DashArray,
-            documentLayerIndex);
+            documentLayerIndex,
+            lineLayout.SortKey,
+            lineLayout.RoundLimit);
     }
 
     private static ParsedLineLayout ParseLayout(
@@ -699,10 +708,34 @@ public static class StyleCompiler
         var visible = true;
         var cap = LineCap.Butt;
         var join = LineJoin.Miter;
+        StyleValue<double>? sortKey = null;
+        var roundLimit = 1.05;
         foreach (var property in layout.EnumerateObject())
         {
             switch (property.Name)
             {
+                case "line-sort-key" when acceptLinePaint:
+                case "line-round-limit" when acceptLinePaint:
+                    try
+                    {
+                        var propertyPath = $"{path}.{property.Name}";
+                        if (property.Name == "line-sort-key")
+                        {
+                            sortKey = ParseSymbolValue(property.Value, propertyPath, ExpressionType.Number, 0.0,
+                                SymbolNumber, allowZoom: false);
+                        }
+                        else
+                        {
+                            var value = ParseConstantNumeric(property.Value, propertyPath, 0, double.MaxValue);
+                            value.TryGetConstant(out roundLimit);
+                        }
+                    }
+                    catch (StyleCompileException exception)
+                    {
+                        AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+                        skipLayer = true;
+                    }
+                    break;
                 case "visibility":
                     if (property.Value.ValueKind != JsonValueKind.String)
                     {
@@ -755,7 +788,7 @@ public static class StyleCompiler
             }
         }
 
-        return new ParsedLineLayout(visible, cap, join);
+        return new ParsedLineLayout(visible, cap, join, sortKey, roundLimit);
     }
 
     private static void ParseFillExtrusionLayout(
@@ -1304,7 +1337,7 @@ public static class StyleCompiler
     {
         var expression = StyleExpression.Parse(element, path, type);
         if (!allowZoom && expression.Dependencies.HasFlag(StyleDependencies.Zoom))
-            throw Error(StyleErrorCode.Unsupported, path, "Zoom-dependent text and font selection are unsupported.");
+            throw Error(StyleErrorCode.Unsupported, path, "Zoom-dependent expressions are unsupported for this property.");
         expression.ValidatePropertyZoom(path, allowInterpolation);
         return new ExpressionStyleValue<T>(expression, fallback, convert);
     }
@@ -3198,7 +3231,9 @@ public static class StyleCompiler
     private readonly record struct ParsedLineLayout(
         bool Visible,
         LineCap Cap,
-        LineJoin Join)
+        LineJoin Join,
+        StyleValue<double>? SortKey = null,
+        double RoundLimit = 1.05)
     {
         internal static ParsedLineLayout Default => new(true, LineCap.Butt, LineJoin.Miter);
     }

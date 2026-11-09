@@ -57,7 +57,8 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
         SkiaPaintDescriptor descriptor,
         float paintScale,
         SKPaintStyle style,
-        float[]? dashIntervals)
+        float[]? dashIntervals,
+        float miterLimit = 2)
     {
         ThrowIfDisposed();
         if (!_nativePhase)
@@ -77,6 +78,7 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             strokeWidth,
             SkiaTileRenderer.ToStrokeCap(descriptor.Cap),
             SkiaTileRenderer.ToStrokeJoin(descriptor.Join),
+            miterLimit,
             style == SKPaintStyle.Stroke && dashIntervals is { Length: > 0 }
                 ? new FloatSequenceKey(dashIntervals)
                 : null);
@@ -92,7 +94,8 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             paintScale,
             style,
             dashIntervals,
-            _diagnostics);
+            _diagnostics,
+            miterLimit);
         _paints.Add(key, created);
         _paintOrder.Add(created);
         return created;
@@ -196,6 +199,7 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
         private readonly float _strokeWidth;
         private readonly SKStrokeCap _cap;
         private readonly SKStrokeJoin _join;
+        private readonly float _miterLimit;
         private readonly FloatSequenceKey? _dash;
         private readonly int _hashCode;
 
@@ -206,6 +210,7 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             float strokeWidth,
             SKStrokeCap cap,
             SKStrokeJoin join,
+            float miterLimit,
             FloatSequenceKey? dash)
         {
             _style = style;
@@ -217,6 +222,7 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             _strokeWidth = strokeWidth;
             _cap = cap;
             _join = join;
+            _miterLimit = miterLimit;
             _dash = dash;
             var hash = new HashCode();
             hash.Add(_style);
@@ -228,6 +234,7 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             hash.Add(BitConverter.SingleToInt32Bits(_strokeWidth));
             hash.Add(_cap);
             hash.Add(_join);
+            hash.Add(_miterLimit);
             hash.Add(_dash);
             _hashCode = hash.ToHashCode();
         }
@@ -244,6 +251,7 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
                 == BitConverter.SingleToInt32Bits(other._strokeWidth)
             && _cap == other._cap
             && _join == other._join
+            && _miterLimit == other._miterLimit
             && Equals(_dash, other._dash);
 
         public override bool Equals(object? obj) => obj is PaintKey other && Equals(other);

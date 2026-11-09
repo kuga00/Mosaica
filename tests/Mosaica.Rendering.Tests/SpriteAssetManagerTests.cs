@@ -11,6 +11,34 @@ namespace Mosaica.Rendering.Tests;
 
 public sealed class SpriteAssetManagerTests
 {
+    [Fact]
+    public async Task DuplicateSpriteNamesRemainReadyAndReportOneNonFatalRuntimeDiagnostic()
+    {
+        var json = Encoding.UTF8.GetBytes(
+            "{\"icon\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1},\"icon\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1}}");
+        var resolver = new RecordingResolver(StyleAssetResult.FromFound(json),
+            StyleAssetResult.FromFound(Png(1, 1, [10, 20, 30, 255])));
+        await using var runtime = new SymbolPreparationRuntime(Context(), resolver,
+            GlyphBitmapLayout.Create(0, 0), static () => { });
+        var manager = Assert.IsType<SpriteAssetManager>(runtime.SpriteManager);
+        Assert.Equal(SpriteLoadResultKind.Ready,
+            (await manager.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None)).Kind);
+        Assert.Equal(SpriteLoadResultKind.Ready,
+            (await manager.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None)).Kind);
+        Assert.False(runtime.TryGetSpriteFailure(SpritePixelRatio.OneX, out _));
+        var entry = Assert.Single(runtime.Collector.GetSnapshot());
+        Assert.Equal(1, entry.OccurrenceCount);
+        Assert.Equal(StyleErrorCode.DuplicateProperty, entry.Diagnostic.Code);
+        Assert.Equal("sprite", entry.Diagnostic.JsonPath);
+        Assert.Equal(DiagnosticDisposition.DefaultProperty, entry.Diagnostic.Disposition);
+        Assert.Contains("count: 1", entry.Diagnostic.Message);
+        var occurrence = Assert.Single(runtime.Collector.GetOccurrenceSnapshot());
+        Assert.Null(occurrence.Failure);
+        Assert.Null(occurrence.FailureEpoch);
+        Assert.Null(occurrence.RetryDisposition);
+        Assert.Null(occurrence.FeatureIdentity);
+    }
+
     [Theory]
     [InlineData(0.75, SpritePixelRatio.OneX)]
     [InlineData(1, SpritePixelRatio.OneX)]

@@ -1638,6 +1638,17 @@ public sealed class SampleLifecycleTests
     }
 
     [Fact]
+    public void SpriteDuplicateWarningIsCountedWithoutChangingSummaryFormat()
+    {
+        var sink = new SampleDiagnosticSink();
+        sink.Report(new RuntimeDiagnosticEventForTests(new StyleDiagnostic(
+            StyleErrorCode.DuplicateProperty, "sprite",
+            "Duplicate sprite names were replaced by later entries (count: 1).",
+            RecoveryScope.Property, DiagnosticDisposition.DefaultProperty)).Value);
+        Assert.Equal("Symbol/DuplicateProperty/1", sink.FormatSummary());
+    }
+
+    [Fact]
     public void DiagnosticSinkAggregatesDeterministicallyAndRetiresLateEvents()
     {
         var sink = new SampleDiagnosticSink();

@@ -154,11 +154,32 @@ public sealed class SpriteIndexDecoderTests
     }
 
     [Fact]
-    public void A4_DuplicateRootIconNameIsRejected()
+    public void DuplicateNamesUseTheLastEntryAndRetainOtherOrdinalNames()
     {
         var json = Encoding.UTF8.GetBytes(
-            "{\"a\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1},\"a\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1}}");
-        Assert.Throws<SpriteIndexDecodeException>(() => new SpriteIndexDecoder().Decode(json, SpritePixelRatio.OneX));
+            "{\"a\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1},\"A\":{\"x\":7,\"y\":8,\"width\":1,\"height\":1,\"pixelRatio\":1},\"a\":{\"x\":2,\"y\":3,\"width\":4,\"height\":5,\"pixelRatio\":1}}");
+        var model = new SpriteIndexDecoder().Decode(json, SpritePixelRatio.OneX);
+        Assert.Equal(2, model.Count);
+        Assert.Equal(1, model.DuplicateNameCount);
+        var entry = model.Entries["a"];
+        Assert.Equal((2, 3, 4, 5), (entry.X, entry.Y, entry.Width, entry.Height));
+        Assert.Equal(7, model.Entries["A"].X);
+    }
+
+    [Fact]
+    public void DuplicateEntriesStillCountTowardInputAndAggregateLimits()
+    {
+        var json = Encoding.UTF8.GetBytes(
+            "{\"é\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1,\"stretchX\":[[0,1]]},\"é\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1,\"stretchX\":[[0,1]]}}");
+        var decoder = new SpriteIndexDecoder();
+        Assert.Equal(1, decoder.Decode(json, SpritePixelRatio.OneX,
+            SpriteIndexDecoderOptions.Create(maxEntries: 2, maxTotalNameBytes: 4, maxStretchSegmentsTotal: 2)).Count);
+        Assert.Throws<SpriteIndexDecodeException>(() => decoder.Decode(json, SpritePixelRatio.OneX,
+            SpriteIndexDecoderOptions.Create(maxEntries: 1)));
+        Assert.Throws<SpriteIndexDecodeException>(() => decoder.Decode(json, SpritePixelRatio.OneX,
+            SpriteIndexDecoderOptions.Create(maxTotalNameBytes: 3)));
+        Assert.Throws<SpriteIndexDecodeException>(() => decoder.Decode(json, SpritePixelRatio.OneX,
+            SpriteIndexDecoderOptions.Create(maxStretchSegmentsTotal: 1)));
     }
 
     [Fact]

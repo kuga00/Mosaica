@@ -734,15 +734,16 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         {
             return;
         }
-        CompleteReady(flight, atlas, retained);
+        CompleteReady(flight, atlas, retained, index.DuplicateNameCount);
     }
 
-    private void CompleteReady(Flight flight, SpriteAtlas atlas, long retained)
+    private void CompleteReady(Flight flight, SpriteAtlas atlas, long retained, int duplicateNameCount)
     {
         SpriteLoadResult result;
         TaskCompletionSource<SpriteLoadResult>? tcs;
         Action? invalidate;
         SpriteAssetMemorySnapshot? readySnapshot = null;
+        SpriteAssetDiagnostic? warning = null;
         lock (_gate)
         {
             if (!_entries.TryGetValue(flight.Ratio, out var entry) || !ReferenceEquals(entry.Flight, flight)) return;
@@ -760,6 +761,12 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 _totalRetainedCharge = checked(_totalRetainedCharge + retained);
                 entry.State = EntryState.Ready;
                 entry.Atlas = atlas;
+                if (duplicateNameCount > 0)
+                    warning = new SpriteAssetDiagnostic(
+                        new StyleDiagnostic(StyleErrorCode.DuplicateProperty, "sprite",
+                            $"Duplicate sprite names were replaced by later entries (count: {duplicateNameCount}).",
+                            RecoveryScope.Property, DiagnosticDisposition.DefaultProperty),
+                        new SpriteAssetIdentity(flight.Identity, SpriteArtifactKind.Json), null, null, null);
                 entry.Flight = null;
                 result = SpriteLoadResult.Ready(flight.Identity, atlas);
                 _demandDiagnostics?.RecordSpriteAtlasReadyPublish();
@@ -772,6 +779,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
             }
         }
         if (readySnapshot is not null) InvokeMemoryObserver(readySnapshot);
+        if (warning is not null) InvokeDiagnostic(warning);
         InvokeCallback(invalidate, isDispose: false);
         tcs?.TrySetResult(result);
     }

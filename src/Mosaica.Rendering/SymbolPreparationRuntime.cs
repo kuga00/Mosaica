@@ -177,7 +177,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 context,
                 resolver,
                 InvalidateLineLabelPrerequisites,
-                NullSpriteAssetDiagnosticSink.Instance,
+                new RuntimeSpriteAssetDiagnosticSink(_collector),
                 OnSpriteControlEvent,
                 spriteOptions,
                 _demandDiagnostics);
@@ -2831,6 +2831,18 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 isNotFound ? LabelDiagnosticReason.NotFound : LabelDiagnosticReason.Failure,
                 LabelDiagnosticOutcome.Terminal,
                 failureEpoch);
+        }
+    }
+
+    private sealed class RuntimeSpriteAssetDiagnosticSink(RuntimeDiagnosticCollector collector) : ISpriteAssetDiagnosticSink
+    {
+        public void RecordState(SpriteAssetDiagnostic diagnostic)
+        {
+            // Failure snapshots still use the existing per-feature, epoch-aware path.
+            if (diagnostic.Diagnostic.Disposition != DiagnosticDisposition.DefaultProperty
+                || diagnostic.AssetIdentity is not { } identity || diagnostic.Failure is not null) return;
+            collector.RecordOccurrence(RuntimeDiagnosticOccurrence.Sprite(
+                diagnostic.Diagnostic, identity, null, null, null, false));
         }
     }
 

@@ -112,15 +112,17 @@ internal sealed class SpriteIndexEntry
 
 internal sealed class SpriteIndexModel
 {
-    internal SpriteIndexModel(IReadOnlyDictionary<string, SpriteIndexEntry> entries, long metadataChargeBytes)
+    internal SpriteIndexModel(IReadOnlyDictionary<string, SpriteIndexEntry> entries, long metadataChargeBytes, int duplicateNameCount = 0)
     {
         Entries = new System.Collections.ObjectModel.ReadOnlyDictionary<string, SpriteIndexEntry>(
             new Dictionary<string, SpriteIndexEntry>(entries, StringComparer.Ordinal));
         MetadataChargeBytes = metadataChargeBytes;
+        DuplicateNameCount = duplicateNameCount;
     }
 
     internal IReadOnlyDictionary<string, SpriteIndexEntry> Entries { get; }
     internal long MetadataChargeBytes { get; }
+    internal int DuplicateNameCount { get; }
     internal int Count => Entries.Count;
 }
 
@@ -159,6 +161,8 @@ internal sealed class SpriteIndexDecoder
             long totalNameBytes = 0;
             long totalNameChars = 0;
             var totalStretchSegments = 0;
+            var entryCount = 0;
+            var duplicateNameCount = 0;
             while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
             {
                 if (reader.TokenType != JsonTokenType.PropertyName)
@@ -173,9 +177,10 @@ internal sealed class SpriteIndexDecoder
                     throw new SpriteIndexDecodeException("Sprite names exceed the aggregate byte limit.");
                 if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
                     throw new SpriteIndexDecodeException("A sprite entry must be an object.");
-                if (!entries.TryAdd(name, ParseEntry(ref reader, name, requestedRatio, options, ref totalStretchSegments)))
-                    throw new SpriteIndexDecodeException("Duplicate sprite name.");
-                if (entries.Count > options.MaxEntries)
+                var entry = ParseEntry(ref reader, name, requestedRatio, options, ref totalStretchSegments);
+                if (entries.ContainsKey(name)) duplicateNameCount++;
+                entries[name] = entry;
+                if (++entryCount > options.MaxEntries)
                     throw new SpriteIndexDecodeException("The sprite entry count exceeds the limit.");
             }
 
@@ -183,7 +188,7 @@ internal sealed class SpriteIndexDecoder
                 throw new SpriteIndexDecodeException("Trailing JSON data is not allowed.");
 
             var charge = ComputeMetadataCharge(entries.Values, totalNameChars, totalStretchSegments);
-            return new SpriteIndexModel(entries, charge);
+            return new SpriteIndexModel(entries, charge, duplicateNameCount);
         }
         catch (SpriteIndexDecodeException)
         {

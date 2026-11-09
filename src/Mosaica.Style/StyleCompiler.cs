@@ -37,11 +37,12 @@ public static class StyleCompiler
 
         using (document)
         {
-            return ParseRoot(document.RootElement);
+            using var normalized = new StyleJsonNormalization(document.RootElement);
+            return ParseRoot(normalized.Root, normalized);
         }
     }
 
-    private static CompiledStyle ParseRoot(JsonElement root)
+    private static CompiledStyle ParseRoot(JsonElement root, StyleJsonNormalization normalized)
     {
         RequireKind(root, JsonValueKind.Object, "$");
         var properties = ReadObject(root, "$");
@@ -93,7 +94,7 @@ public static class StyleCompiler
         return new CompiledStyle(
             ReadOnly(sources),
             ReadOnly(layers),
-            ReadOnly(diagnostics),
+            ReadOnly(normalized.MergeDiagnostics(diagnostics)),
             glyphs,
             sprite,
             ReadOnly(backgrounds));

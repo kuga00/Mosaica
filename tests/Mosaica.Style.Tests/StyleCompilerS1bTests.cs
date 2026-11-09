@@ -69,7 +69,7 @@ public sealed class StyleCompilerS1bTests
     [InlineData("\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"],\"scheme\":\"tms\"}", StyleErrorCode.Unsupported, "sources.s.scheme", RecoveryScope.Source, DiagnosticDisposition.SkipSource, false)]
     [InlineData("\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"],\"encoding\":\"mlt\"}", StyleErrorCode.Unsupported, "sources.s.encoding", RecoveryScope.Source, DiagnosticDisposition.SkipSource, false)]
     [InlineData("\"s\":{\"type\":\"vector\",\"tiles\":[\"x\"],\"unknown\":1}", StyleErrorCode.Unsupported, "sources.s.unknown", RecoveryScope.Source, DiagnosticDisposition.SkipSource, false)]
-    [InlineData("\"s\":{\"type\":\"vector\",\"url\":\"x\",\"type\":\"vector\"}", StyleErrorCode.DuplicateProperty, "sources.s.type", RecoveryScope.Source, DiagnosticDisposition.SkipSource, false)]
+    [InlineData("\"s\":{\"type\":\"vector\",\"url\":\"x\",\"type\":\"vector\"}", StyleErrorCode.DuplicateProperty, "sources.s.type", RecoveryScope.Property, DiagnosticDisposition.DefaultProperty, true)]
     [InlineData("\"s\":{\"type\":\"vector\",\"url\":\"x\",\"attribution\":42}", StyleErrorCode.InvalidValue, "sources.s.attribution", RecoveryScope.Property, DiagnosticDisposition.DefaultProperty, true)]
     public void SourceContract_UsesExactFirstDiagnostic(
         string sourceEntry,
@@ -131,9 +131,12 @@ public sealed class StyleCompilerS1bTests
                 (diagnostic.Code, diagnostic.JsonPath, diagnostic.Scope, diagnostic.Disposition)));
 
         var duplicate = """{"version":8,"sources":{"bad":{"type":"raster","url":"x"},"bad":{"type":"vector","url":"y"}},"layers":[]}""";
-        var exception = Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(duplicate));
-        Assert.Equal(StyleErrorCode.DuplicateProperty, exception.Code);
-        Assert.Equal("sources.bad", exception.JsonPath);
+        var retained = StyleCompiler.Compile(duplicate);
+        Assert.Single(retained.Sources);
+        var duplicateDiagnostic = Assert.Single(retained.Diagnostics);
+        Assert.Equal(StyleErrorCode.DuplicateProperty, duplicateDiagnostic.Code);
+        Assert.Equal("sources.bad", duplicateDiagnostic.JsonPath);
+        Assert.Equal(DiagnosticDisposition.DefaultProperty, duplicateDiagnostic.Disposition);
     }
 
     [Theory]

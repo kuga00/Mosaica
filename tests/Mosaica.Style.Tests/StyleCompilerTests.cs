@@ -711,11 +711,13 @@ public class StyleCompilerTests
     [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"},"s":{"type":"vector","url":"y"}},"layers":[]}""")]
     [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","id":"b","type":"fill","source":"s","source-layer":"x"}]}""")]
     [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s","source-layer":"x","paint":{"fill-color":"#000000","fill-color":"#ffffff"}}]}""")]
-    public void DuplicateJsonProperties_AreRejected(string json)
+    public void DuplicateJsonProperties_UseLastValueWithDiagnostic(string json)
     {
-        Assert.Equal(
-            StyleErrorCode.DuplicateProperty,
-            Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json)).Code);
+        var style = StyleCompiler.Compile(json);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Equal(StyleErrorCode.DuplicateProperty, diagnostic.Code);
+        Assert.Equal(RecoveryScope.Property, diagnostic.Scope);
+        Assert.Equal(DiagnosticDisposition.DefaultProperty, diagnostic.Disposition);
     }
 
     [Fact]

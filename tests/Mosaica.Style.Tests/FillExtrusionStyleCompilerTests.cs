@@ -117,8 +117,9 @@ public sealed class FillExtrusionStyleCompilerTests
     public void A4_DuplicatesAndDiagnosticOrderAreDocumentOrdered()
     {
         var duplicate = StyleCompiler.Compile(Style("\"id\":\"x\",\"type\":\"fill-extrusion\",\"source\":\"s\",\"source-layer\":\"b\",\"paint\":{\"fill-extrusion-color\":\"#fff\",\"fill-extrusion-color\":\"#000\"}"));
-        Assert.Empty(duplicate.Layers);
+        Assert.Single(duplicate.Layers);
         Assert.Equal(StyleErrorCode.DuplicateProperty, Assert.Single(duplicate.Diagnostics).Code);
+        Assert.Equal(DiagnosticDisposition.DefaultProperty, duplicate.Diagnostics[0].Disposition);
 
         var ordered = StyleCompiler.Compile(Style("\"id\":\"x\",\"type\":\"fill-extrusion\",\"source\":\"s\",\"source-layer\":\"b\",\"paint\":{\"unknown-first\":1,\"unknown-second\":2}"));
         Assert.Equal(["layers[0].paint.unknown-first", "layers[0].paint.unknown-second"], ordered.Diagnostics.Select(static diagnostic => diagnostic.JsonPath));

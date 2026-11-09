@@ -408,8 +408,8 @@ public sealed class SymbolStyleCompilerTests
             ? $",\"layout\":{{\"{property}\":1,\"{property}\":2}}"
             : $",\"paint\":{{\"{property}\":1,\"{property}\":0.5}}";
         var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(groups, "symbol"));
-        var diagnostic = Assert.Single(style.Diagnostics, d => d.Disposition == DiagnosticDisposition.SkipLayer);
-        Assert.Empty(style.Layers);
+        var diagnostic = Assert.Single(style.Diagnostics, d => d.Disposition == DiagnosticDisposition.DefaultProperty);
+        Assert.Single(style.Layers);
         Assert.Equal(StyleErrorCode.DuplicateProperty, diagnostic.Code);
         Assert.Equal($"layers[0].{group}.{property}", diagnostic.JsonPath);
     }

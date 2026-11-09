@@ -282,11 +282,11 @@ internal static class SkiaPathBuilder
             }
         }
 
-        if (feature.Geometry is MvtLineGeometry line && layer.Type == StyleLayerType.Line)
+        if (layer.Type == StyleLayerType.Line && feature.Geometry is MvtLineGeometry or MvtPolygonGeometry)
         {
             var roundLimit = layer.TryGetConstantLineJoin(out var join) && join == LineJoin.Round && layer.LineRoundLimit > 1.05
                 ? layer.LineRoundLimit : (double?)null;
-            var vertices = roundLimit is { } limit ? FindRoundJoinVertices(line, limit) : Array.Empty<TileLocalPoint>();
+            var vertices = roundLimit.HasValue ? new List<TileLocalPoint>() : null;
             var paint = layer.TryGetConstantLineColor(out var lineColor)
                 && layer.TryGetConstantLineOpacity(out var lineOpacity)
                 && layer.TryGetConstantLineWidth(out var lineWidth)
@@ -297,15 +297,15 @@ internal static class SkiaPathBuilder
                 : (SkiaPaintDescriptor?)null;
 
             return new SkiaPreparedFeature(
-                MvtGeometryKind.LineString,
-                [CreateLinePath(line)],
+                feature.Kind,
+                [CreateStrokePath(feature.Geometry, roundLimit, vertices)],
                 paint,
                 null)
             {
                 FilterFeature = layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom) ? feature : null,
                 FeaturePaint = layer.BindFeaturePaint(feature),
                 RoundLimit = roundLimit,
-                RoundJoinVertices = vertices,
+                RoundJoinVertices = vertices is null ? Array.Empty<TileLocalPoint>() : vertices.AsReadOnly(),
             };
         }
 
@@ -333,54 +333,90 @@ internal static class SkiaPathBuilder
         }
     }
 
-    private static IReadOnlyList<TileLocalPoint> FindRoundJoinVertices(MvtLineGeometry line, double roundLimit)
+    private static void AddRoundJoinVertices(
+        IReadOnlyList<TileLocalPoint> points, int count, bool closed, double roundLimit, List<TileLocalPoint> vertices)
     {
-        var vertices = new List<TileLocalPoint>();
-        foreach (var part in line.Lines)
+        for (var i = closed ? 0 : 1; i < (closed ? count : count - 1); i++)
         {
-            var points = new List<TileLocalPoint>();
-            foreach (var point in part)
-                if (points.Count == 0 || points[^1] != point) points.Add(point);
-            for (var i = 1; i + 1 < points.Count; i++)
-            {
-                var a = points[i - 1]; var b = points[i]; var c = points[i + 1];
-                var ux = b.X - a.X; var uy = b.Y - a.Y;
-                var vx = c.X - b.X; var vy = c.Y - b.Y;
-                var dot = (ux * vx + uy * vy) / (Math.Sqrt(ux * ux + uy * uy) * Math.Sqrt(vx * vx + vy * vy));
-                var halfCos = Math.Sqrt(Math.Max(0, (1 + Math.Clamp(dot, -1, 1)) / 2));
-                if (halfCos == 0 || 1 / halfCos >= roundLimit) vertices.Add(b);
-            }
+            var a = points[i == 0 ? count - 1 : i - 1];
+            var b = points[i];
+            var c = points[i + 1 == count ? 0 : i + 1];
+            var ux = b.X - a.X; var uy = b.Y - a.Y;
+            var vx = c.X - b.X; var vy = c.Y - b.Y;
+            var dot = (ux * vx + uy * vy) / (Math.Sqrt(ux * ux + uy * uy) * Math.Sqrt(vx * vx + vy * vy));
+            var halfCos = Math.Sqrt(Math.Max(0, (1 + Math.Clamp(dot, -1, 1)) / 2));
+            if (halfCos == 0 || 1 / halfCos >= roundLimit) vertices.Add(b);
         }
-        return vertices.AsReadOnly();
     }
 
-    private static SKPath CreateLinePath(MvtLineGeometry line)
+    private static SKPath CreateStrokePath(MvtGeometry geometry, double? roundLimit, List<TileLocalPoint>? vertices)
     {
         var path = new SKPath();
         try
         {
             PathCreatedForTesting?.Invoke(path);
-            foreach (var part in line.Lines)
+            if (geometry is MvtLineGeometry line)
             {
-                if (part.Count == 0)
+                foreach (var part in line.Lines)
                 {
-                    continue;
+                    if (part.Count == 0) continue;
+                    path.MoveTo(ToFloat(part[0].X), ToFloat(part[0].Y));
+                    for (var index = 1; index < part.Count; index++)
+                        path.LineTo(ToFloat(part[index].X), ToFloat(part[index].Y));
+                    if (roundLimit is { } limit)
+                    {
+                        var points = WithoutAdjacentDuplicates(part);
+                        AddRoundJoinVertices(points, points.Count, false, limit, vertices!);
+                    }
                 }
-
-                path.MoveTo(ToFloat(part[0].X), ToFloat(part[0].Y));
-                for (var index = 1; index < part.Count; index++)
+            }
+            else if (geometry is MvtPolygonGeometry polygon)
+            {
+                foreach (var item in polygon.Polygons)
                 {
-                    path.LineTo(ToFloat(part[index].X), ToFloat(part[index].Y));
+                    AddStrokeRing(item.Exterior);
+                    foreach (var hole in item.Holes) AddStrokeRing(hole);
                 }
             }
 
             return path;
+
+            void AddStrokeRing(IReadOnlyList<TileLocalPoint> ring)
+            {
+                var points = WithoutAdjacentDuplicates(ring);
+                var count = points.Count;
+                if (count > 1 && points[0] == points[count - 1]) count--;
+                if (count < 3) return;
+
+                // Start the dash distance at the last real vertex, as the
+                // closing edge precedes the first vertex in MapLibre's distances.
+                path.MoveTo(ToFloat(points[count - 1].X), ToFloat(points[count - 1].Y));
+                for (var index = 0; index < count - 1; index++)
+                    path.LineTo(ToFloat(points[index].X), ToFloat(points[index].Y));
+                path.Close();
+                if (roundLimit is { } limit)
+                    AddRoundJoinVertices(points, count, true, limit, vertices!);
+            }
         }
         catch
         {
             path.Dispose();
             throw;
         }
+    }
+
+    private static IReadOnlyList<TileLocalPoint> WithoutAdjacentDuplicates(IReadOnlyList<TileLocalPoint> points)
+    {
+        for (var index = 1; index < points.Count; index++)
+        {
+            if (points[index] != points[index - 1]) continue;
+            var distinct = new List<TileLocalPoint>(points.Count);
+            for (var prior = 0; prior < index; prior++) distinct.Add(points[prior]);
+            for (; index < points.Count; index++)
+                if (points[index] != distinct[^1]) distinct.Add(points[index]);
+            return distinct;
+        }
+        return points;
     }
 
     private static void AddClosedContour(SKPath path, IReadOnlyList<TileLocalPoint> points)

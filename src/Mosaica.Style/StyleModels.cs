@@ -648,25 +648,20 @@ public sealed class CompiledLayer
     public bool Matches(DecodedFeature feature)
     {
         ArgumentNullException.ThrowIfNull(feature);
-
-        var geometryMatches = Type switch
-        {
-            StyleLayerType.Fill => feature.Kind == MvtGeometryKind.Polygon,
-            StyleLayerType.Line => feature.Kind == MvtGeometryKind.LineString,
-            StyleLayerType.Symbol => true,
-            StyleLayerType.FillExtrusion => feature.Kind == MvtGeometryKind.Polygon,
-            _ => false,
-        };
-
-        return geometryMatches && Filter.Matches(feature);
+        return (Type == StyleLayerType.Symbol || MatchesGeometry(feature.Kind)) && Filter.Matches(feature);
     }
 
     // Preserve every geometry-compatible feature until a bucket zoom is known.
     internal bool MatchesForPreparation(DecodedFeature feature) =>
-        Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
-            ? (Type == StyleLayerType.Symbol || Type == StyleLayerType.Line && feature.Kind == MvtGeometryKind.LineString
-                || Type is StyleLayerType.Fill or StyleLayerType.FillExtrusion && feature.Kind == MvtGeometryKind.Polygon)
-            : Matches(feature);
+        (Type == StyleLayerType.Symbol || MatchesGeometry(feature.Kind))
+        && (Filter.Dependencies.HasFlag(StyleDependencies.Zoom) || Filter.Matches(feature));
+
+    private bool MatchesGeometry(MvtGeometryKind kind) => Type switch
+    {
+        StyleLayerType.Line => kind is MvtGeometryKind.LineString or MvtGeometryKind.Polygon,
+        StyleLayerType.Fill or StyleLayerType.FillExtrusion => kind == MvtGeometryKind.Polygon,
+        _ => false,
+    };
 
     internal bool MatchesAtBucketZoom(DecodedFeature feature, double bucketZoom) => Filter.Matches(feature, bucketZoom);
 

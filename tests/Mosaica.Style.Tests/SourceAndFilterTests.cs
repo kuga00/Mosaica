@@ -225,7 +225,8 @@ public class SourceAndFilterTests
         Assert.True(fill.Matches(StyleTestData.Feature(MvtGeometryKind.Polygon)));
         Assert.False(fill.Matches(StyleTestData.Feature(MvtGeometryKind.LineString)));
         Assert.True(line.Matches(StyleTestData.Feature(MvtGeometryKind.LineString)));
-        Assert.False(line.Matches(StyleTestData.Feature(MvtGeometryKind.Polygon)));
+        Assert.True(line.Matches(StyleTestData.Feature(MvtGeometryKind.Polygon)));
+        Assert.False(line.Matches(StyleTestData.Feature(MvtGeometryKind.Point)));
     }
 
     [Theory]

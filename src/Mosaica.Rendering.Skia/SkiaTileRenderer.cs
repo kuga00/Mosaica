@@ -415,6 +415,7 @@ public sealed partial class SkiaTileRenderer :
 
                 foreach (var batch in drawable.Batches)
                 {
+                    var stroke = drawable.Layer.Type == StyleLayerType.Line;
                     var cameraDependent = drawable.Layer.PaintDependencies.HasFlag(StyleDependencies.Zoom);
                     var resolvedFeatures = ResolveFeatures(
                         drawable.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
@@ -427,10 +428,10 @@ public sealed partial class SkiaTileRenderer :
                         viewport.Camera.Zoom);
                     var localScale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, viewport.Camera.Zoom);
                     var localScaleFloat = RenderMath.RequirePositiveFiniteFloat(localScale, nameof(batch));
-                    var useDeviceSpaceGeometry = NeedsDeviceSpaceGeometry(resolvedFeatures, localScaleFloat);
+                    var useDeviceSpaceGeometry = NeedsDeviceSpaceGeometry(resolvedFeatures, localScaleFloat, stroke);
                     if (useDeviceSpaceGeometry)
                     {
-                        ValidateDeviceSpaceStrokeWidths(resolvedFeatures);
+                        ValidateDeviceSpaceStrokeWidths(resolvedFeatures, stroke);
                     }
 
                     // All dash conversion and value validation remains managed-only
@@ -651,12 +652,11 @@ public sealed partial class SkiaTileRenderer :
         SkiaGeometryDrawResourceScope resources)
     {
         var paintScale = transform.UseDeviceSpaceGeometry ? 1.0f : transform.LocalScale;
+        var featureStyle = transform.Drawable.Layer.Type == StyleLayerType.Line ? SKPaintStyle.Stroke : SKPaintStyle.Fill;
         foreach (var resolved in transform.Features)
         {
             var feature = resolved.Feature;
-            var featureStyle = feature.Kind == MvtGeometryKind.LineString
-                ? SKPaintStyle.Stroke
-                : SKPaintStyle.Fill;
+            if (featureStyle == SKPaintStyle.Stroke && resolved.Paint.Width == 0) continue;
             var descriptor = resolved.Paint;
             var miterLimit = 2f;
             var effectiveColor = feature.RoundJoinVertices.Count > 0 ? ToColor(descriptor.Color, descriptor.Opacity) : default;
@@ -762,18 +762,18 @@ public sealed partial class SkiaTileRenderer :
 
     private static bool NeedsDeviceSpaceGeometry(
         IReadOnlyList<ResolvedFeaturePaint> features,
-        float localScale)
+        float localScale,
+        bool stroke)
     {
         foreach (var resolved in features)
         {
-            var feature = resolved.Feature;
-            if (feature.Kind == MvtGeometryKind.LineString
+            if (stroke
                 && !CanRepresentStrokeWidth(resolved.Paint.Width, localScale))
             {
                 return true;
             }
 
-            if (feature.Kind == MvtGeometryKind.LineString
+            if (stroke
                 && !CanRepresentDashIntervals(resolved.Paint.DashArray, resolved.Paint.Width, localScale))
             {
                 return true;
@@ -795,12 +795,11 @@ public sealed partial class SkiaTileRenderer :
         return false;
     }
 
-    private static void ValidateDeviceSpaceStrokeWidths(IReadOnlyList<ResolvedFeaturePaint> features)
+    private static void ValidateDeviceSpaceStrokeWidths(IReadOnlyList<ResolvedFeaturePaint> features, bool stroke)
     {
         foreach (var resolved in features)
         {
-            var feature = resolved.Feature;
-            if (feature.Kind == MvtGeometryKind.LineString)
+            if (stroke)
             {
                 RequireRepresentableDeviceSpaceStrokeWidth(resolved.Paint.Width);
             }

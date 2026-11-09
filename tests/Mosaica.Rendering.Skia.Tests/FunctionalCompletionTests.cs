@@ -75,15 +75,7 @@ public sealed class FunctionalCompletionTests
         var matchingLine = new MvtLineGeometry([
             [new TileLocalPoint(0, 0), new TileLocalPoint(10, 10)],
         ]);
-        var mismatchedPolygon = new MvtPolygonGeometry([
-            new MvtPolygon(
-                [
-                    new TileLocalPoint(0, 0),
-                    new TileLocalPoint(10, 0),
-                    new TileLocalPoint(10, 10),
-                ],
-                MvtPolygon.NoHoles),
-        ]);
+        var mismatchedPoint = new MvtPointGeometry([new TileLocalPoint(10, 10)]);
         var decoded = new DecodedVectorTile([
             new DecodedLayer(
                 "roads",
@@ -92,7 +84,7 @@ public sealed class FunctionalCompletionTests
                 [
                     new DecodedFeature(null, matchingLine, major),
                     new DecodedFeature(null, matchingLine, minor),
-                    new DecodedFeature(null, mismatchedPolygon, major),
+                    new DecodedFeature(null, mismatchedPoint, major),
                 ]),
             new DecodedLayer(
                 "other",

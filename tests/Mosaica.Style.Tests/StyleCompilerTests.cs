@@ -399,7 +399,7 @@ public class StyleCompilerTests
     {
         var style = StyleCompiler.Compile(
             StyleTestData.StyleWithLayerFields(
-                ",\"filter\":[\"==\",[\"get\",\"x\"],[\"get\",\"y\"]]"));
+                ",\"filter\":[\"==\",[\"get\",\"x\"],[\"feature-state\",\"y\"]]"));
         var diagnostic = Assert.Single(style.Diagnostics);
 
         Assert.Empty(style.Layers);
@@ -663,7 +663,6 @@ public class StyleCompilerTests
     }
 
     [Theory]
-    [InlineData("""["interpolate",["linear"],["zoom"],0,1,10,2]""")]
     [InlineData("""["feature-state","selected"]""")]
     [InlineData("""["global-state","theme"]""")]
     [InlineData("""["interpolate",["linear"],["zoom"],0,["get","x"],10,2]""")]

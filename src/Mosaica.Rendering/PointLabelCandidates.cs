@@ -860,6 +860,7 @@ internal sealed class PointLabelCandidatePlanner
         }
 
         _testHooks?.BeforeRetry?.Invoke();
+        visible = FilterAtBucketZoom(visible, viewport);
         visible = ExpandLineLayoutTiles(visible, viewport);
         using var compositeIdentityScope = CompositeLabelIdentityContext.Enter(visible);
         var projector = new ScreenProjector(viewport);
@@ -1355,6 +1356,31 @@ internal sealed class PointLabelCandidatePlanner
         return string.IsNullOrEmpty(name) ? null : new FrameIconIntent(label, name);
     }
 
+    private static IReadOnlyList<VisiblePreparedSymbolTile> FilterAtBucketZoom(
+        IReadOnlyList<VisiblePreparedSymbolTile> visible, ViewportSnapshot viewport)
+    {
+        if (!visible.Any(item => item.Prepared.HasZoomDependentFilters))
+            return visible;
+        var bucketZoom = Math.Floor(viewport.Camera.Zoom);
+        return visible.Select(item =>
+        {
+            var labels = new List<PreparedLabelData>();
+            foreach (var group in item.Labels.GroupBy(label => label.Layer.DocumentLayerIndex))
+            {
+                var layer = group.First().Layer;
+                var start = labels.Count;
+                if (layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom))
+                {
+                    labels.AddRange(group.Where(label => layer.MatchesAtBucketZoom(label.Feature, bucketZoom)));
+                    PreparedLineMerger.Merge(labels, start, (int)bucketZoom);
+                }
+                else labels.AddRange(group);
+            }
+            return new VisiblePreparedSymbolTile(item.Prepared, item.Placement, item.Origin, item.CompositeSource,
+                item.PointOnly, item.SourceMaxZoom) { FrameLabels = labels, IsLineSlice = item.IsLineSlice };
+        }).ToArray();
+    }
+
     private static IReadOnlyList<VisiblePreparedSymbolTile> ExpandLineLayoutTiles(
         IReadOnlyList<VisiblePreparedSymbolTile> visible, ViewportSnapshot viewport)
     {
@@ -1378,7 +1404,7 @@ internal sealed class PointLabelCandidatePlanner
                 && label.Layer.Symbol?.Placement.Evaluate(new StyleEvaluationContext(viewport.Camera.Zoom, label.Feature))
                     is { IsSuccess: true, Value: SymbolPlacement.Line };
             expanded.Add(new VisiblePreparedSymbolTile(parent, item.Placement, item.Origin, item.CompositeSource,
-                item.PointOnly, maxZoom) { FrameLabels = parent.Labels.Where(label => !IsLine(label)).ToArray() });
+                item.PointOnly, maxZoom) { FrameLabels = item.Labels.Where(label => !IsLine(label)).ToArray() });
             if (!coverage.TryGetValue(z, out var children))
             {
                 children = TileCoverage.ComputeNorthUp(viewport.Camera.CenterWorld, viewport.Camera.Zoom,
@@ -1393,7 +1419,9 @@ internal sealed class PointLabelCandidatePlanner
                 if (!cache.TryGetValue((parent, child.Tile), out var labels))
                 {
                     var sliced = new List<PreparedLabelData>();
-                    foreach (var label in parent.UnmergedLineLabels.Where(IsLine))
+                    foreach (var label in parent.UnmergedLineLabels.Where(label => IsLine(label)
+                        && (!label.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
+                            || label.Layer.MatchesAtBucketZoom(label.Feature, Math.Floor(viewport.Camera.Zoom)))))
                     {
                         var parts = LineLabelTileSlice.Slice(label.Geometry.LineParts, label.Extent, parent.Tile, child.Tile);
                         if (parts.Count == 0) continue;

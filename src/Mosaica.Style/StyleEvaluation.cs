@@ -285,7 +285,7 @@ internal sealed class FeatureTokenStyleValue : StyleValue<string>
 
     // Normalize the invariant shortest round-trip digits to Number::toString's
     // decimal/exponential thresholds. Float and integer inputs are widened first.
-    private static string FormatNumber(double value)
+    internal static string FormatNumber(double value)
     {
         if (value == 0) return "0";
         if (!double.IsFinite(value)) return value.ToString(CultureInfo.InvariantCulture);

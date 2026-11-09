@@ -170,7 +170,7 @@ public sealed partial class SkiaTileRenderer :
                         {
                             foreach (var feature in decodedLayer.Features)
                             {
-                                if (!layer.Matches(feature))
+                                if (!layer.MatchesForPreparation(feature))
                                 {
                                     continue;
                                 }
@@ -417,7 +417,10 @@ public sealed partial class SkiaTileRenderer :
                 {
                     var cameraDependent = drawable.Layer.PaintDependencies.HasFlag(StyleDependencies.Zoom);
                     var resolvedFeatures = ResolveFeatures(
-                        batch.Features,
+                        drawable.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
+                            ? batch.Features.Where(feature => feature.FilterFeature is { } original
+                                && drawable.Layer.MatchesAtBucketZoom(original, Math.Floor(viewport.Camera.Zoom))).ToArray()
+                            : batch.Features,
                         evaluatedPaint.Value,
                         evaluatedOutline,
                         cameraDependent);

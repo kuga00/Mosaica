@@ -280,12 +280,33 @@ public sealed class TileLineAnchorTests
             new Dictionary<string, MvtValue>())).ToArray();
         return runtime.PrepareTile("src", new TileId(0, 0, 0), new DecodedVectorTile(new[] { new DecodedLayer("roads", 2, 8192, features) }), new TileContentRevision(1));
     }
+    [Theory]
+    [InlineData(2.75, false)]
+    [InlineData(3.0, true)]
+    [InlineData(3.75, true)]
+    [InlineData(4.0, false)]
+    public async Task ZoomFilterIsAppliedBeforeChildLineMergeAndDoesNotRemoveParent(double zoom, bool expected)
+    {
+        await using var runtime = Runtime(filter: """["all",[">=",["zoom"],3],["<",["zoom"],3.5]]""");
+        using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0),
+            new DecodedVectorTile([new DecodedLayer("roads", 2, 8192, [new DecodedFeature(null,
+                new MvtLineGeometry([[new(0, 4200), new(8192, 4200)]]), new Dictionary<string, MvtValue>())])]), new TileContentRevision(1));
+        Assert.NotEmpty(prepared.Labels);
+        var planner = new PointLabelCandidatePlanner(runtime);
+        PointLabelFrameResult Frame(double z) => planner.PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0), sourceMaxZoom: 0)], Viewport(z));
+        Assert.Equal(expected, Frame(zoom).Candidates.Count > 0);
+        Assert.NotEmpty(Frame(3).Candidates);
+        Assert.Empty(Frame(2).Candidates);
+        Assert.NotEmpty(Frame(3).Candidates);
+    }
+
     private static SymbolPreparationRuntime Runtime(string sizeJson = "24", Func<int, GlyphRecord?>? glyph = null,
-        bool icon = false, int density = 1, int iconSize = 1, string extraLayout = "")
+        bool icon = false, int density = 1, int iconSize = 1, string extraLayout = "", string filter = "true")
     {
         var json = $$$"""
             {"version":8,"glyphs":"glyphs","sprite":"sprite","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[
-            {"id":"line","type":"symbol","source":"src","source-layer":"roads","layout":{
+            {"id":"line","type":"symbol","source":"src","source-layer":"roads","filter":{{{filter}}},"layout":{
             "symbol-placement":"line","symbol-spacing":100,"text-field":"{{{(icon ? "" : "A")}}}","text-font":["A"],
             "text-size":{{{sizeJson}}},"text-max-width":0,"text-rotation-alignment":"viewport",
             "icon-image":"{{{(icon ? "shield" : "")}}}","icon-size":{{{iconSize}}},"icon-rotation-alignment":"viewport"{{{extraLayout}}}

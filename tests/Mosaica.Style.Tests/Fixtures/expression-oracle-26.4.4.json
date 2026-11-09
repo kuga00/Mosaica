@@ -1,0 +1,1725 @@
+{
+  "version": "26.4.4",
+  "cases": [
+    {
+      "name": "get",
+      "expression": [
+        "get",
+        "rank"
+      ],
+      "type": "number",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 3
+    },
+    {
+      "name": "missing-get-fallback",
+      "expression": [
+        "get",
+        "missing"
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 9
+    },
+    {
+      "name": "wrong-get-fallback",
+      "expression": [
+        "get",
+        "rank"
+      ],
+      "type": "number",
+      "properties": {
+        "rank": "3"
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 9
+    },
+    {
+      "name": "has",
+      "expression": [
+        "has",
+        "rank"
+      ],
+      "type": "boolean",
+      "properties": {
+        "rank": 0
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "missing-has",
+      "expression": [
+        "has",
+        "rank"
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": false
+    },
+    {
+      "name": "literal",
+      "expression": [
+        "literal",
+        [
+          5,
+          5
+        ]
+      ],
+      "type": "array",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": [],
+      "expected": [
+        5,
+        5
+      ]
+    },
+    {
+      "name": "literal-object",
+      "expression": [
+        "get",
+        "x",
+        [
+          "literal",
+          {
+            "x": 4
+          }
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 4
+    },
+    {
+      "name": "case",
+      "expression": [
+        "case",
+        [
+          ">=",
+          [
+            "get",
+            "rank"
+          ],
+          3
+        ],
+        8,
+        2
+      ],
+      "type": "number",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 8
+    },
+    {
+      "name": "case-lazy",
+      "expression": [
+        "case",
+        true,
+        9,
+        [
+          "get",
+          "missing"
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 9
+    },
+    {
+      "name": "match",
+      "expression": [
+        "match",
+        [
+          "get",
+          "kind"
+        ],
+        [
+          "road",
+          "rail"
+        ],
+        8,
+        2
+      ],
+      "type": "number",
+      "properties": {
+        "kind": "road"
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 8
+    },
+    {
+      "name": "match-type",
+      "expression": [
+        "match",
+        [
+          "get",
+          "kind"
+        ],
+        "3",
+        8,
+        2
+      ],
+      "type": "number",
+      "properties": {
+        "kind": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 2
+    },
+    {
+      "name": "match-numeric",
+      "expression": [
+        "match",
+        [
+          "get",
+          "rank"
+        ],
+        3,
+        8,
+        2
+      ],
+      "type": "number",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 8
+    },
+    {
+      "name": "match-labels-mixed-invalid",
+      "expression": [
+        "match",
+        [
+          "get",
+          "rank"
+        ],
+        "3",
+        8,
+        3,
+        4,
+        2
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Expected string but found number instead."
+      ]
+    },
+    {
+      "name": "let",
+      "expression": [
+        "let",
+        "a",
+        3,
+        [
+          "+",
+          [
+            "var",
+            "a"
+          ],
+          5
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 8
+    },
+    {
+      "name": "let-scope",
+      "expression": [
+        "let",
+        "a",
+        3,
+        "b",
+        [
+          "var",
+          "a"
+        ],
+        [
+          "var",
+          "b"
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Unknown variable \"a\". Make sure \"a\" has been bound in an enclosing \"let\" expression before using it."
+      ]
+    },
+    {
+      "name": "var-invalid",
+      "expression": [
+        "var",
+        "absent"
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Unknown variable \"absent\". Make sure \"absent\" has been bound in an enclosing \"let\" expression before using it."
+      ]
+    },
+    {
+      "name": "linear",
+      "expression": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        2,
+        14,
+        10
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 6
+    },
+    {
+      "name": "exponential",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          2
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        2,
+        14,
+        10
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 3.6
+    },
+    {
+      "name": "linear-low",
+      "expression": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        2,
+        14,
+        10
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 9,
+      "property": false,
+      "default": 9,
+      "expected": 2
+    },
+    {
+      "name": "linear-high",
+      "expression": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        2,
+        14,
+        10
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 15,
+      "property": false,
+      "default": 9,
+      "expected": 10
+    },
+    {
+      "name": "let-curve",
+      "expression": [
+        "let",
+        "a",
+        2,
+        [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          10,
+          [
+            "var",
+            "a"
+          ],
+          14,
+          10
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": true,
+      "default": 9,
+      "expected": 6
+    },
+    {
+      "name": "nested-zoom-invalid",
+      "expression": [
+        "+",
+        2,
+        [
+          "zoom"
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": true,
+      "default": 9,
+      "errors": [
+        "\"zoom\" expression may only be used as input to a top-level \"step\" or \"interpolate\" expression."
+      ]
+    },
+    {
+      "name": "zoom-in-output-as-upstream",
+      "expression": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        [
+          "zoom"
+        ],
+        14,
+        10
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": true,
+      "default": 9,
+      "expected": 11
+    },
+    {
+      "name": "nested-curve-invalid",
+      "expression": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          10,
+          1,
+          14,
+          2
+        ],
+        14,
+        10
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": true,
+      "default": 9,
+      "errors": [
+        "Only one zoom-based \"step\" or \"interpolate\" subexpression may be used in an expression."
+      ]
+    },
+    {
+      "name": "step-below",
+      "expression": [
+        "step",
+        [
+          "zoom"
+        ],
+        1,
+        12,
+        3,
+        14,
+        6
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 11.99,
+      "property": false,
+      "default": 9,
+      "expected": 1
+    },
+    {
+      "name": "step-at",
+      "expression": [
+        "step",
+        [
+          "zoom"
+        ],
+        1,
+        12,
+        3,
+        14,
+        6
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 3
+    },
+    {
+      "name": "step-above",
+      "expression": [
+        "step",
+        [
+          "zoom"
+        ],
+        1,
+        12,
+        3,
+        14,
+        6
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 15,
+      "property": false,
+      "default": 9,
+      "expected": 6
+    },
+    {
+      "name": "stops-invalid",
+      "expression": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        12,
+        1,
+        10,
+        2
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Input/output pairs for \"interpolate\" expressions must be arranged with input values in strictly ascending order."
+      ]
+    },
+    {
+      "name": "add",
+      "expression": [
+        "+",
+        1,
+        2,
+        3
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 6
+    },
+    {
+      "name": "multiply",
+      "expression": [
+        "*",
+        2,
+        3,
+        4
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 24
+    },
+    {
+      "name": "subtract",
+      "expression": [
+        "-",
+        7,
+        4
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 3
+    },
+    {
+      "name": "negate",
+      "expression": [
+        "-",
+        7
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": -7
+    },
+    {
+      "name": "divide",
+      "expression": [
+        "/",
+        7,
+        2
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 3.5
+    },
+    {
+      "name": "zero-divide",
+      "expression": [
+        "/",
+        0,
+        0
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 9
+    },
+    {
+      "name": "remainder",
+      "expression": [
+        "%",
+        -7,
+        3
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": -1
+    },
+    {
+      "name": "power",
+      "expression": [
+        "^",
+        2,
+        5
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 32
+    },
+    {
+      "name": "number",
+      "expression": [
+        "to-number",
+        [
+          "get",
+          "rank"
+        ]
+      ],
+      "type": "number",
+      "properties": {
+        "rank": "3"
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 3
+    },
+    {
+      "name": "number-fallback",
+      "expression": [
+        "to-number",
+        "not a number",
+        5
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 5
+    },
+    {
+      "name": "number-null",
+      "expression": [
+        "to-number",
+        [
+          "get",
+          "missing"
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 0
+    },
+    {
+      "name": "number-hex",
+      "expression": [
+        "to-number",
+        "0x10"
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 16
+    },
+    {
+      "name": "number-empty",
+      "expression": [
+        "to-number",
+        "  "
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 0
+    },
+    {
+      "name": "number-constant-invalid",
+      "expression": [
+        "to-number",
+        "not a number"
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Could not convert \"not a number\" to number."
+      ]
+    },
+    {
+      "name": "number-array",
+      "expression": [
+        "to-number",
+        [
+          "literal",
+          [
+            4
+          ]
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 4
+    },
+    {
+      "name": "number-array-empty",
+      "expression": [
+        "to-number",
+        [
+          "literal",
+          []
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 0
+    },
+    {
+      "name": "to-string",
+      "expression": [
+        "to-string",
+        [
+          "get",
+          "rank"
+        ]
+      ],
+      "type": "string",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "3"
+    },
+    {
+      "name": "to-string-null",
+      "expression": [
+        "to-string",
+        [
+          "get",
+          "missing"
+        ]
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": ""
+    },
+    {
+      "name": "to-string-small",
+      "expression": [
+        "to-string",
+        1e-7
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "1e-7"
+    },
+    {
+      "name": "geometry",
+      "expression": [
+        "geometry-type"
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "LineString"
+    },
+    {
+      "name": "in",
+      "expression": [
+        "in",
+        [
+          "get",
+          "rank"
+        ],
+        [
+          "literal",
+          [
+            1,
+            3,
+            5
+          ]
+        ]
+      ],
+      "type": "boolean",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "in-type",
+      "expression": [
+        "in",
+        [
+          "get",
+          "rank"
+        ],
+        [
+          "literal",
+          [
+            1,
+            3,
+            5
+          ]
+        ]
+      ],
+      "type": "boolean",
+      "properties": {
+        "rank": "3"
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": false
+    },
+    {
+      "name": "in-string",
+      "expression": [
+        "in",
+        "京",
+        "東京都"
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "in-number-string",
+      "expression": [
+        "in",
+        1,
+        "123"
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "in-null-string",
+      "expression": [
+        "in",
+        null,
+        "null-value"
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "in-missing-negation",
+      "expression": [
+        "!",
+        [
+          "in",
+          [
+            "get",
+            "needle"
+          ],
+          [
+            "get",
+            "missing"
+          ]
+        ]
+      ],
+      "type": "boolean",
+      "properties": {
+        "needle": 1
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "in-missing-case",
+      "expression": [
+        "case",
+        [
+          "in",
+          [
+            "get",
+            "needle"
+          ],
+          [
+            "get",
+            "missing"
+          ]
+        ],
+        7,
+        8
+      ],
+      "type": "number",
+      "properties": {
+        "needle": 1
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 8
+    },
+    {
+      "name": "in-false-negation",
+      "expression": [
+        "!",
+        [
+          "in",
+          1,
+          false
+        ]
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "in-zero-negation",
+      "expression": [
+        "!",
+        [
+          "in",
+          1,
+          0
+        ]
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "in-null-negation",
+      "expression": [
+        "!",
+        [
+          "in",
+          1,
+          null
+        ]
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "in-nonzero-haystack-error",
+      "expression": [
+        "!",
+        [
+          "in",
+          [
+            "get",
+            "needle"
+          ],
+          [
+            "get",
+            "haystack"
+          ]
+        ]
+      ],
+      "type": "boolean",
+      "properties": {
+        "needle": 1,
+        "haystack": 2
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": false
+    },
+    {
+      "name": "rail-string-ordering",
+      "expression": [
+        "all",
+        [
+          ">=",
+          [
+            "get",
+            "vt_railstate"
+          ],
+          "橋・高架"
+        ],
+        [
+          "==",
+          [
+            "get",
+            "vt_lvorder"
+          ],
+          4
+        ]
+      ],
+      "type": "boolean",
+      "properties": {
+        "vt_railstate": "橋・高架",
+        "vt_lvorder": 4
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "get-get",
+      "expression": [
+        "==",
+        [
+          "get",
+          "a"
+        ],
+        [
+          "get",
+          "b"
+        ]
+      ],
+      "type": "boolean",
+      "properties": {
+        "a": 3,
+        "b": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "base-string-invalid",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          "bad"
+        ],
+        [
+          "zoom"
+        ],
+        0,
+        1,
+        10,
+        11
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Exponential interpolation requires a numeric base."
+      ]
+    },
+    {
+      "name": "base-bool-invalid",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          true
+        ],
+        [
+          "zoom"
+        ],
+        0,
+        1,
+        10,
+        11
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Exponential interpolation requires a numeric base."
+      ]
+    },
+    {
+      "name": "base-null-invalid",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          null
+        ],
+        [
+          "zoom"
+        ],
+        0,
+        1,
+        10,
+        11
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Exponential interpolation requires a numeric base."
+      ]
+    },
+    {
+      "name": "base-zero",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          0
+        ],
+        [
+          "zoom"
+        ],
+        0,
+        1,
+        10,
+        11
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 5,
+      "property": false,
+      "default": 9,
+      "expected": 11
+    },
+    {
+      "name": "base-negative",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          -2
+        ],
+        [
+          "zoom"
+        ],
+        0,
+        1,
+        10,
+        11
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 5,
+      "property": false,
+      "default": 9,
+      "expected": 0.6774193548387097
+    },
+    {
+      "name": "base-negative-nan",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          -2
+        ],
+        [
+          "zoom"
+        ],
+        0,
+        1,
+        10,
+        11
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 0.5,
+      "property": false,
+      "default": 9,
+      "expected": 9
+    },
+    {
+      "name": "base-negative-upper-stop",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          -1
+        ],
+        [
+          "zoom"
+        ],
+        0,
+        1,
+        2,
+        11
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 2,
+      "property": false,
+      "default": 9,
+      "expected": 11
+    },
+    {
+      "name": "base-negative-above-stop",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          -1
+        ],
+        [
+          "zoom"
+        ],
+        0,
+        1,
+        2,
+        11
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 3,
+      "property": false,
+      "default": 9,
+      "expected": 11
+    },
+    {
+      "name": "base-large-upper-stop",
+      "expression": [
+        "interpolate",
+        [
+          "exponential",
+          1e+300
+        ],
+        [
+          "zoom"
+        ],
+        0,
+        1,
+        2,
+        11
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 2,
+      "property": false,
+      "default": 9,
+      "expected": 11
+    },
+    {
+      "name": "division-infinity",
+      "expression": [
+        "/",
+        1,
+        0
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expectedNonFinite": "Infinity"
+    },
+    {
+      "name": "eq",
+      "expression": [
+        "==",
+        [
+          "get",
+          "rank"
+        ],
+        3
+      ],
+      "type": "boolean",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "neq",
+      "expression": [
+        "!=",
+        [
+          "get",
+          "rank"
+        ],
+        3
+      ],
+      "type": "boolean",
+      "properties": {
+        "rank": "3"
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "null-eq",
+      "expression": [
+        "==",
+        [
+          "get",
+          "missing"
+        ],
+        null
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "static-null-number-invalid",
+      "expression": [
+        "==",
+        null,
+        3
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "errors": [
+        "Cannot compare types 'null' and 'number'."
+      ]
+    },
+    {
+      "name": "static-array-comparison-invalid",
+      "expression": [
+        "==",
+        [
+          "literal",
+          [
+            1
+          ]
+        ],
+        [
+          "literal",
+          [
+            1
+          ]
+        ]
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "errors": [
+        "\"==\" comparisons are not supported for type 'array<number, 1>'."
+      ]
+    },
+    {
+      "name": "less",
+      "expression": [
+        "<",
+        [
+          "get",
+          "rank"
+        ],
+        4
+      ],
+      "type": "boolean",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "less-equal",
+      "expression": [
+        "<=",
+        [
+          "get",
+          "rank"
+        ],
+        3
+      ],
+      "type": "boolean",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "greater",
+      "expression": [
+        ">",
+        [
+          "get",
+          "rank"
+        ],
+        2
+      ],
+      "type": "boolean",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "greater-equal",
+      "expression": [
+        ">=",
+        [
+          "get",
+          "rank"
+        ],
+        3
+      ],
+      "type": "boolean",
+      "properties": {
+        "rank": 3
+      },
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "boolean",
+      "expression": [
+        "all",
+        [
+          "!",
+          false
+        ],
+        [
+          "any",
+          false,
+          true
+        ]
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "short-circuit",
+      "expression": [
+        "any",
+        true,
+        [
+          "<",
+          [
+            "get",
+            "missing"
+          ],
+          0
+        ]
+      ],
+      "type": "boolean",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "filter-zoom",
+      "expression": [
+        "all",
+        [
+          ">=",
+          [
+            "zoom"
+          ],
+          15
+        ],
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "road"
+        ]
+      ],
+      "type": "boolean",
+      "properties": {
+        "kind": "road"
+      },
+      "zoom": 15,
+      "property": false,
+      "default": false,
+      "expected": true
+    },
+    {
+      "name": "color-string",
+      "expression": [
+        "case",
+        true,
+        "#ff0000",
+        "#000000"
+      ],
+      "type": "color",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "#000000",
+      "expected": [
+        255,
+        0,
+        0,
+        255
+      ]
+    },
+    {
+      "name": "color-interpolation",
+      "expression": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        "rgba(255,0,0,1)",
+        14,
+        "#0000ff"
+      ],
+      "type": "color",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "#000000",
+      "expected": [
+        127.5,
+        0,
+        127.5,
+        255
+      ]
+    },
+    {
+      "name": "color-alpha",
+      "expression": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        "rgba(255,0,0,0.5)",
+        14,
+        "rgba(0,0,255,0)"
+      ],
+      "type": "color",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "#000000",
+      "expected": [
+        127.5,
+        0,
+        127.5,
+        63.75
+      ]
+    },
+    {
+      "name": "hsl-alpha",
+      "expression": [
+        "case",
+        true,
+        "hsla(36,40%,60%,0.5)",
+        "#000000"
+      ],
+      "type": "color",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "#000000",
+      "expected": [
+        193.8,
+        161.15999999999997,
+        112.19999999999999,
+        127.5
+      ]
+    }
+  ]
+}

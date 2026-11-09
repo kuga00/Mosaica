@@ -398,6 +398,7 @@ internal sealed class PreparedSymbolTileData : IDisposable
         }
 
         Labels = Array.AsReadOnly(labelSnapshot);
+        HasZoomDependentFilters = labelSnapshot.Any(label => label.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom));
         UnmergedLineLabels = Array.AsReadOnly((unmergedLineLabels ?? Array.Empty<PreparedLabelData>()).ToArray());
         DeferredSymbols = Array.AsReadOnly(deferredSnapshot);
         var capabilityOwners = checked((long)Labels.Count + DeferredSymbols.Count);
@@ -433,6 +434,7 @@ internal sealed class PreparedSymbolTileData : IDisposable
     internal TileContentRevision ContentRevision { get; }
     internal long StyleRevision { get; }
     internal IReadOnlyList<PreparedLabelData> Labels { get; }
+    internal bool HasZoomDependentFilters { get; }
     // Keep original feature ownership and all line parts for slice-before-merge.
     // These share the parent's immutable requests and lifetime, not another lease.
     internal IReadOnlyList<PreparedLabelData> UnmergedLineLabels { get; }

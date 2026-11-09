@@ -22,17 +22,36 @@ public sealed class CompiledFilter
     public ExpressionClass Class { get; }
     public StyleDependencies Dependencies { get; }
 
+    /// <summary>Evaluates a filter that does not depend on zoom. Check <see cref="Dependencies"/> for <see cref="StyleDependencies.Zoom"/> before using this overload.</summary>
+    /// <exception cref="InvalidOperationException">The filter depends on zoom; this feature-only overload has no bucket zoom context.</exception>
     public bool Matches(DecodedFeature feature)
     {
         ArgumentNullException.ThrowIfNull(feature);
+        if (Dependencies.HasFlag(StyleDependencies.Zoom))
+            throw new InvalidOperationException("A zoom-dependent filter requires the internal bucket evaluation context.");
         return _root.Evaluate(feature);
     }
+
+    internal bool Matches(DecodedFeature feature, double bucketZoom) =>
+        _root.Evaluate(new StyleEvaluationContext(bucketZoom, feature));
 }
 
 internal abstract class FilterNode
 {
     internal abstract StyleDependencies Dependencies { get; }
     internal abstract bool Evaluate(DecodedFeature feature);
+    internal virtual bool Evaluate(StyleEvaluationContext context) => Evaluate(context.Feature!);
+}
+
+internal sealed class ExpressionFilterNode(StyleExpression expression) : FilterNode
+{
+    internal override StyleDependencies Dependencies => expression.Dependencies;
+    internal override bool Evaluate(DecodedFeature feature) => Evaluate(new StyleEvaluationContext(0, feature));
+    internal override bool Evaluate(StyleEvaluationContext context)
+    {
+        try { return expression.Evaluate(context) is true; }
+        catch (ExpressionEvaluationException) { return false; }
+    }
 }
 
 internal sealed class ConstantFilterNode(bool value) : FilterNode

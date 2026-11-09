@@ -1659,7 +1659,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 {
                     var feature = decodedLayer.Features[featureOrdinal];
                     var featureTrace = new FeatureTraceId(layerTrace, featureOrdinal);
-                    if (!layer.Matches(feature))
+                    if (!layer.MatchesForPreparation(feature))
                     {
                         pathScope?.Record(new LabelPathDiagnosticEvent(
                             0,
@@ -1740,7 +1740,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 }
                 unmergedLineLabels.AddRange(labels.Skip(labelStart).Where(static label =>
                     label.Geometry.Kind == PreparedLabelGeometry.GeometryKind.Line));
-                PreparedLineMerger.Merge(labels, labelStart, tile.Z);
+                if (!layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom))
+                    PreparedLineMerger.Merge(labels, labelStart, tile.Z);
             }
 
             if (!matchedSourceLayer)
@@ -1789,7 +1790,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 for (var featureOrdinal = 0; featureOrdinal < decodedLayer.Features.Count; featureOrdinal++)
                 {
                     var feature = decodedLayer.Features[featureOrdinal];
-                    if (!layer.Matches(feature)) continue;
+                    if (!layer.MatchesForPreparation(feature)) continue;
 
                     if (TryGetLineGeometry(feature.Geometry, out var lineGeometry, out var polygonRings))
                     {
@@ -1843,7 +1844,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 }
                 unmergedLineLabels.AddRange(labels.Skip(labelStart).Where(static label =>
                     label.Geometry.Kind == PreparedLabelGeometry.GeometryKind.Line));
-                PreparedLineMerger.Merge(labels, labelStart, tile.Z);
+                if (!layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom))
+                    PreparedLineMerger.Merge(labels, labelStart, tile.Z);
             }
         }
 

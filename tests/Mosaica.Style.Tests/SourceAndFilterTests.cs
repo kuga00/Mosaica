@@ -229,12 +229,10 @@ public class SourceAndFilterTests
     }
 
     [Theory]
-    [InlineData("""["==",["get","x"],["get","y"]]""")]
     [InlineData("""["==",["geometry-type"],true]""")]
     [InlineData("""["==","x"]""")]
     [InlineData("""["!",true,false]""")]
     [InlineData("""["get"]""")]
-    [InlineData("""["!",["get","x"]]""")]
     [InlineData("""["literal",["x"]]""")]
     public void UnsupportedOrMalformedFilters_AreDiagnosed(string expression)
     {

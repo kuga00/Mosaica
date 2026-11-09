@@ -1832,6 +1832,13 @@ public static class StyleCompiler
         code = StyleErrorCode.InvalidValue;
         message = "Color is invalid; the layer was skipped.";
 
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            value = ParsePaintExpression(element, path, ExpressionType.Color, Black,
+                static result => result is ExpressionColor color ? color.ToStyleColor() : throw new ExpressionEvaluationException());
+            return true;
+        }
+
         if (element.ValueKind == JsonValueKind.Object)
         {
             return TryParseColorStops(element, path, out value, out errorPath, out code, out message);
@@ -1860,6 +1867,13 @@ public static class StyleCompiler
         errorPath = path;
         code = StyleErrorCode.InvalidValue;
         message = "Numeric value is invalid; the layer was skipped.";
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            value = ParsePaintExpression(element, path, ExpressionType.Number, 1d,
+                static result => result is double number && double.IsFinite(number) ? number : throw new ExpressionEvaluationException());
+            return true;
+        }
 
         if (element.ValueKind == JsonValueKind.Object)
         {
@@ -2394,6 +2408,17 @@ public static class StyleCompiler
 
     private static FilterNode ParseFilter(JsonElement element, string path)
     {
+        if (NeedsExpressionFilter(element))
+        {
+            try { return new ExpressionFilterNode(StyleExpression.Parse(element, path, ExpressionType.Boolean)); }
+            catch (StyleCompileException exception) when (exception.Code == StyleErrorCode.InvalidValue)
+            {
+                // Keep the existing diagnostic category for forms that cannot
+                // be used as boolean filters (e.g. bare zoom or boolean interpolate).
+                throw Error(StyleErrorCode.Unsupported, exception.JsonPath, exception.Message);
+            }
+        }
+
         if (element.ValueKind is JsonValueKind.True or JsonValueKind.False)
         {
             return new ConstantFilterNode(element.GetBoolean());
@@ -2429,6 +2454,82 @@ public static class StyleCompiler
             "get" => throw Error(StyleErrorCode.Unsupported, path, "A bare get expression is not a boolean expression."),
             _ => throw Error(StyleErrorCode.Unsupported, path, $"Unknown filter operator '{operation}'."),
         };
+    }
+
+    private static bool NeedsExpressionFilter(JsonElement element) => ClassifyFilter(element) != FilterSyntax.Legacy;
+
+    private enum FilterSyntax { Legacy, Neutral, Expression }
+
+    // Mirrors style-spec 26.4.4 feature_filter/classifyFilter. Neutral nodes
+    // (boolean and has) must not decide the syntax of an all/any tree.
+    private static FilterSyntax ClassifyFilter(JsonElement element)
+    {
+        if (element.ValueKind is JsonValueKind.True or JsonValueKind.False) return FilterSyntax.Neutral;
+        if (element.ValueKind != JsonValueKind.Array) return FilterSyntax.Legacy;
+        var items = element.EnumerateArray().ToArray();
+        if (items.Length == 0 || items[0].ValueKind != JsonValueKind.String) return FilterSyntax.Legacy;
+        switch (items[0].GetString())
+        {
+            case "has":
+                if (items.Length < 2 || items[1].ValueKind == JsonValueKind.String && items[1].GetString() is "$id" or "$type")
+                    return FilterSyntax.Legacy;
+                return items.Length == 2 ? FilterSyntax.Neutral : FilterSyntax.Expression;
+            case "in":
+                return items.Length >= 3 && (items[1].ValueKind != JsonValueKind.String || items[2].ValueKind == JsonValueKind.Array)
+                    ? FilterSyntax.Expression : FilterSyntax.Legacy;
+            case "!in": case "!has": case "none": return FilterSyntax.Legacy;
+            case "==": case "!=": case "<": case "<=": case ">": case ">=":
+                return items.Length != 3 || items[1].ValueKind == JsonValueKind.Array || items[2].ValueKind == JsonValueKind.Array
+                    ? FilterSyntax.Expression : FilterSyntax.Legacy;
+            case "all": case "any":
+                var sawLegacy = false;
+                foreach (var child in items.Skip(1))
+                {
+                    var syntax = ClassifyFilter(child);
+                    if (syntax == FilterSyntax.Expression) return syntax;
+                    sawLegacy |= syntax == FilterSyntax.Legacy;
+                }
+                return sawLegacy ? FilterSyntax.Legacy : FilterSyntax.Neutral;
+            default: return FilterSyntax.Expression;
+        }
+    }
+
+    private static StyleValue<T> ParsePaintExpression<T>(JsonElement element, string path,
+        ExpressionType type, T fallback, Func<object?, T> convert)
+    {
+        var expression = StyleExpression.Parse(element, path, type);
+        expression.ValidatePropertyZoom(path);
+        if ((expression.Dependencies & ~StyleDependencies.Zoom) != 0)
+            throw Error(StyleErrorCode.Unsupported, path, "Data and Composite paint expressions are not connected to drawing yet.");
+        return new ExpressionStyleValue<T>(expression, fallback, convert);
+    }
+
+    internal static ExpressionColor? ParseExpressionColor(string text)
+    {
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(text));
+        if (!TryParseColor(json.RootElement, "$", out var color, out _, out _)) return null;
+        var open = text.IndexOf('(');
+        if (open > 0 && text.EndsWith(')') && TrySplitColorArguments(text[(open + 1)..^1], out var parts))
+        {
+            var function = text[..open].Trim();
+            var alpha = parts.Length == 4 ? double.Parse(parts[3], CultureInfo.InvariantCulture) : 1;
+            if (function.Equals("rgb", StringComparison.OrdinalIgnoreCase) || function.Equals("rgba", StringComparison.OrdinalIgnoreCase))
+                return new ExpressionColor(double.Parse(parts[0], CultureInfo.InvariantCulture), double.Parse(parts[1], CultureInfo.InvariantCulture),
+                    double.Parse(parts[2], CultureInfo.InvariantCulture), alpha * 255);
+            if (function.Equals("hsl", StringComparison.OrdinalIgnoreCase) || function.Equals("hsla", StringComparison.OrdinalIgnoreCase))
+            {
+                var h = ((double.Parse(parts[0], CultureInfo.InvariantCulture) % 360) + 360) % 360 / 60;
+                var s = double.Parse(parts[1][..^1], CultureInfo.InvariantCulture) / 100;
+                var l = double.Parse(parts[2][..^1], CultureInfo.InvariantCulture) / 100;
+                var chroma = (1 - Math.Abs(2 * l - 1)) * s;
+                var x = chroma * (1 - Math.Abs(h % 2 - 1));
+                var m = l - chroma / 2;
+                var (r, g, b) = h switch { < 1 => (chroma, x, 0d), < 2 => (x, chroma, 0d), < 3 => (0d, chroma, x),
+                    < 4 => (0d, x, chroma), < 5 => (x, 0d, chroma), _ => (chroma, 0d, x) };
+                return new ExpressionColor((r + m) * 255, (g + m) * 255, (b + m) * 255, alpha * 255);
+            }
+        }
+        return new ExpressionColor(color.R, color.G, color.B, color.A);
     }
 
     private static FilterNode ParseAggregate(bool all, JsonElement[] items, string path)

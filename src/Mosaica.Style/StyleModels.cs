@@ -632,6 +632,8 @@ public sealed class CompiledLayer
         TryGetConstant(_fillExtrusion?.Opacity, out value);
 
     /// <summary>Matches geometry plus filter for fill/line/fill-extrusion layers, and filter only for symbol layers.</summary>
+    /// <remarks>Check <see cref="CompiledFilter.Dependencies"/> on <see cref="Filter"/> for <see cref="StyleDependencies.Zoom"/> before using this feature-only overload.</remarks>
+    /// <exception cref="InvalidOperationException">The filter depends on zoom; this overload has no bucket zoom context.</exception>
     public bool Matches(DecodedFeature feature)
     {
         ArgumentNullException.ThrowIfNull(feature);
@@ -647,6 +649,15 @@ public sealed class CompiledLayer
 
         return geometryMatches && Filter.Matches(feature);
     }
+
+    // Preserve every geometry-compatible feature until a bucket zoom is known.
+    internal bool MatchesForPreparation(DecodedFeature feature) =>
+        Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
+            ? (Type == StyleLayerType.Symbol || Type == StyleLayerType.Line && feature.Kind == MvtGeometryKind.LineString
+                || Type is StyleLayerType.Fill or StyleLayerType.FillExtrusion && feature.Kind == MvtGeometryKind.Polygon)
+            : Matches(feature);
+
+    internal bool MatchesAtBucketZoom(DecodedFeature feature, double bucketZoom) => Filter.Matches(feature, bucketZoom);
 
     private static bool TryGetConstant<T>(StyleValue<T>? value, out T constant)
     {

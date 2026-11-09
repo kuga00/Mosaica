@@ -49,6 +49,7 @@ public sealed class SkiaPreparedFeature
     public IReadOnlyList<SKPath> Paths { get; }
     public SkiaPaintDescriptor? Paint { get; }
     public SkiaPaintDescriptor? Outline { get; }
+    internal DecodedFeature? FilterFeature { get; init; }
 }
 
 /// <summary>One decoded layer/extent drawing batch.</summary>
@@ -261,7 +262,7 @@ internal static class SkiaPathBuilder
                     MvtGeometryKind.Polygon,
                     paths.AsReadOnly(),
                     paint,
-                    outline);
+                    outline) { FilterFeature = layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom) ? feature : null };
             }
             catch
             {
@@ -289,7 +290,7 @@ internal static class SkiaPathBuilder
                 MvtGeometryKind.LineString,
                 [CreateLinePath(line)],
                 paint,
-                null);
+                null) { FilterFeature = layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom) ? feature : null };
         }
 
         throw new InvalidOperationException("The feature geometry does not match its style layer.");

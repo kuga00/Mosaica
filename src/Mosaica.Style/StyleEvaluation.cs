@@ -66,6 +66,7 @@ internal abstract class StyleValue<T>
 
     internal abstract EvaluationResult<T> Evaluate(StyleEvaluationContext context);
     internal virtual double InterpolationFactor(double zoom, double lower, double upper) => 0;
+    internal virtual IReadOnlyList<double> ZoomStops => [];
 
     internal static StyleValue<T> Constant(T value) => new ConstantStyleValue<T>(value);
 

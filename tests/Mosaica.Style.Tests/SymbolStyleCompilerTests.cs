@@ -159,6 +159,16 @@ public sealed class SymbolStyleCompilerTests
     }
 
     [Theory]
+    [InlineData("symbol-sort-key")]
+    [InlineData("icon-image")]
+    public void NonInterpolatedSymbolLayoutRejectsInterpolatedZoomCurve(string property)
+    {
+        AssertSymbolSkip(
+            $$"""{"{{property}}":["interpolate",["linear"],["zoom"],12,1,14,3]}""",
+            null, $"layers[0].layout.{property}", StyleErrorCode.InvalidValue);
+    }
+
+    [Theory]
     [InlineData("symbol-spacing", "0")]
     [InlineData("text-size", "-1")]
     [InlineData("icon-size", "-1")]
@@ -477,7 +487,6 @@ public sealed class SymbolStyleCompilerTests
     [InlineData("icon-opacity", "{\"stops\":[[1,0.5]]}")]
     [InlineData("text-color", "{\"stops\":[[1,\"#fff\"]]}")]
     [InlineData("text-opacity", "[\"zoom\"]")]
-    [InlineData("text-halo-color", "[\"get\",\"x\"]")]
     [InlineData("text-halo-width", "{\"stops\":[[1,1]]}")]
     [InlineData("text-halo-blur", "[\"zoom\"]")]
     public void EverySymbolPaintSlot_RejectsCameraOrExpression(string property, string value)

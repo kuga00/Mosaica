@@ -18,6 +18,7 @@ internal sealed class StyleExpression
     // Set by property validation before the compiled value is published.
     // null denotes no interpolated zoom curve (including step).
     private double? _interpolationBase;
+    internal IReadOnlyList<double> ZoomStops { get; private set; } = [];
 
     private StyleExpression(string operation, ExpressionType type, StyleExpression[] children, object? literal = null,
         StyleDependencies dependencies = StyleDependencies.None)
@@ -210,6 +211,10 @@ internal sealed class StyleExpression
             case "+": case "*": case "-": case "/": case "%": case "^":
                 Arity(op is "+" or "*" ? 0 : op == "-" ? 1 : 2, op is "+" or "*" ? int.MaxValue : 2);
                 result = Node(ExpressionType.Number, Enumerable.Range(1, items.Length - 1).Select(i => Arg(i, ExpressionType.Number)).ToArray()); break;
+            case "round":
+                Arity(1, 1);
+                result = Node(ExpressionType.Number, Arg(1, ExpressionType.Number));
+                break;
             case "to-string": case "to-number":
                 Arity(1, op == "to-string" ? 1 : int.MaxValue);
                 result = Node(op == "to-string" ? ExpressionType.String : ExpressionType.Number,
@@ -226,13 +231,18 @@ internal sealed class StyleExpression
         return result;
     }
 
-    internal void ValidatePropertyZoom(string path)
+    internal void ValidatePropertyZoom(string path, bool allowInterpolation = true)
     {
         if (!Dependencies.HasFlag(StyleDependencies.Zoom)) return;
         var curve = FindZoomCurve(this, path);
         if (curve is null)
             throw Invalid(path, "zoom requires a top-level step/interpolate (optionally wrapped in let).");
+        if (!allowInterpolation && curve.Operation == "interpolate")
+            throw Invalid(path, "This property does not support interpolated zoom expressions. Use step instead.");
         _interpolationBase = curve.Operation == "interpolate" ? (double)curve.Literal! : null;
+        var start = curve.Operation == "interpolate" ? 1 : 2;
+        var stops = curve.Children.Skip(start).Where((_, index) => index % 2 == 0).Select(stop => (double)stop.Literal!);
+        ZoomStops = Array.AsReadOnly((start == 2 ? stops.Prepend(double.NegativeInfinity) : stops).ToArray());
     }
 
     internal double InterpolationFactor(double zoom, double lower, double upper)
@@ -351,6 +361,7 @@ internal sealed class StyleExpression
             case "/": return N(0) / N(1);
             case "%": return N(0) % N(1);
             case "^": return Math.Pow(N(0), N(1));
+            case "round": return Math.Round(N(0), MidpointRounding.AwayFromZero);
             case "to-string": return StringValue(E(0));
             case "to-number":
                 for (var i = 0; i < Children.Count; i++) if (TryNumber(E(i), out var number)) return number;
@@ -386,7 +397,7 @@ internal sealed class StyleExpression
         return !double.IsNaN(number);
     }
 
-    private static string StringValue(object? value) => value switch
+    internal static string StringValue(object? value) => value switch
     {
         null => "", bool b => b ? "true" : "false", string s => s,
         double n => FeatureTokenStyleValue.FormatNumber(n),
@@ -431,6 +442,7 @@ internal readonly record struct ExpressionColor(double R, double G, double B, do
 internal sealed class ExpressionStyleValue<T>(StyleExpression expression, T fallback, Func<object?, T> convert) : StyleValue<T>
 {
     internal override double InterpolationFactor(double zoom, double lower, double upper) => expression.InterpolationFactor(zoom, lower, upper);
+    internal override IReadOnlyList<double> ZoomStops => expression.ZoomStops;
     internal override StyleDependencies Dependencies => expression.Dependencies;
     internal override bool IsConstant => Dependencies == StyleDependencies.None;
     internal override bool TryGetConstant(out T value)

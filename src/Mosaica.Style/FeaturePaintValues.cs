@@ -64,7 +64,7 @@ internal sealed class FeaturePaintValues
 
     // GL's paint attributes store premultiplied RGBA, whereas StyleColor is
     // straight RGBA. Do not change the legacy camera-expression interpolation.
-    private static StyleColor CompositeColor(StyleColor lower, StyleColor upper, double t)
+    internal static StyleColor CompositeColor(StyleColor lower, StyleColor upper, double t)
     {
         var alpha = lower.A + t * (upper.A - lower.A);
         if (alpha <= 0) return new(0, 0, 0, 0);

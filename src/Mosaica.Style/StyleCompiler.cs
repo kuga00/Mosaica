@@ -1010,7 +1010,10 @@ public static class StyleCompiler
                         values.AvoidEdges = StyleValue<bool>.Constant(ReadBoolean(property.Value, propertyPath));
                         break;
                     case "symbol-sort-key":
-                        values.SortKey = ParseConstantNullableNumeric(property.Value, propertyPath);
+                        values.SortKey = property.Value.ValueKind == JsonValueKind.Array
+                            ? ParseSymbolValue<double?>(property.Value, propertyPath, ExpressionType.Number, null,
+                                v => SymbolNumber(v), allowInterpolation: false)
+                            : ParseConstantNullableNumeric(property.Value, propertyPath);
                         break;
                     case "symbol-z-order":
                         values.ZOrder = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolZOrder>(StringComparer.Ordinal)
@@ -1019,13 +1022,19 @@ public static class StyleCompiler
                         });
                         break;
                     case "text-field":
-                        values.TextField = ParseTemplate(property.Value, propertyPath);
+                        values.TextField = property.Value.ValueKind == JsonValueKind.Array
+                            ? ParseSymbolValue(property.Value, propertyPath, ExpressionType.Value, string.Empty, StyleExpression.StringValue, allowZoom: false)
+                            : ParseTemplate(property.Value, propertyPath);
                         break;
                     case "text-font":
-                        values.TextFont = ParseFont(property.Value, propertyPath);
+                        values.TextFont = IsFontExpression(property.Value)
+                            ? ParseSymbolValue<IReadOnlyList<string>>(property.Value, propertyPath, ExpressionType.Array, values.TextFont.Evaluate(new(0, null)).Value, ConvertFontExpression, allowZoom: false)
+                            : ParseFont(property.Value, propertyPath);
                         break;
                     case "text-size":
-                        values.TextSize = ParseRequiredNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        values.TextSize = property.Value.ValueKind == JsonValueKind.Array
+                            ? ParseSymbolNumber(property.Value, propertyPath, 16, 0)
+                            : ParseRequiredNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
                         break;
                     case "text-max-width":
                         values.TextMaxWidth = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
@@ -1043,7 +1052,7 @@ public static class StyleCompiler
                         });
                         break;
                     case "text-anchor":
-                        values.TextAnchor = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolAnchor>(StringComparer.Ordinal)
+                        values.TextAnchor = ParseTextAnchor(property.Value, propertyPath, new Dictionary<string, SymbolAnchor>(StringComparer.Ordinal)
                         {
                             ["center"] = SymbolAnchor.Center, ["top"] = SymbolAnchor.Top, ["bottom"] = SymbolAnchor.Bottom,
                             ["left"] = SymbolAnchor.Left, ["right"] = SymbolAnchor.Right, ["top-left"] = SymbolAnchor.TopLeft,
@@ -1087,13 +1096,20 @@ public static class StyleCompiler
                         values.TextOptional = StyleValue<bool>.Constant(ReadBoolean(property.Value, propertyPath));
                         break;
                     case "icon-image":
-                        values.IconImage = ParseIconImage(property.Value, propertyPath);
+                        values.IconImage = property.Value.ValueKind == JsonValueKind.Array
+                            ? ParseSymbolValue(property.Value, propertyPath, ExpressionType.Value, string.Empty,
+                                StyleExpression.StringValue, allowInterpolation: false)
+                            : ParseIconImage(property.Value, propertyPath);
                         break;
                     case "icon-size":
-                        values.IconSize = ParseRequiredNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        values.IconSize = property.Value.ValueKind == JsonValueKind.Array
+                            ? ParseSymbolNumber(property.Value, propertyPath, 1, 0)
+                            : ParseRequiredNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
                         break;
                     case "icon-rotate":
-                        values.IconRotate = ParseConstantNumeric(property.Value, propertyPath, double.MinValue, double.MaxValue);
+                        values.IconRotate = property.Value.ValueKind == JsonValueKind.Array
+                            ? ParseSymbolNumber(property.Value, propertyPath, 0)
+                            : ParseConstantNumeric(property.Value, propertyPath, double.MinValue, double.MaxValue);
                         break;
                     case "icon-keep-upright":
                         values.IconKeepUpright = ParseConstantBoolean(property.Value, propertyPath);
@@ -1171,16 +1187,22 @@ public static class StyleCompiler
                 switch (property.Name)
                 {
                     case "icon-opacity":
-                        values.IconOpacity = ParseConstantNumeric(property.Value, propertyPath, 0.0, 1.0);
+                        values.IconOpacity = property.Value.ValueKind == JsonValueKind.Array
+                            ? ParseSymbolNumber(property.Value, propertyPath, 1, 0, 1)
+                            : ParseConstantNumeric(property.Value, propertyPath, 0.0, 1.0);
                         break;
                     case "text-opacity":
                         values.TextOpacity = ParseConstantNumeric(property.Value, propertyPath, 0.0, 1.0);
                         break;
                     case "text-color":
-                        values.TextColor = ParseConstantColor(property.Value, propertyPath);
+                        values.TextColor = property.Value.ValueKind == JsonValueKind.Array
+                            ? ParseSymbolValue(property.Value, propertyPath, ExpressionType.Color, Black, v => ((ExpressionColor)v!).ToStyleColor())
+                            : ParseConstantColor(property.Value, propertyPath);
                         break;
                     case "text-halo-color":
-                        values.TextHaloColor = ParseConstantColor(property.Value, propertyPath);
+                        values.TextHaloColor = property.Value.ValueKind == JsonValueKind.Array
+                            ? ParseSymbolValue(property.Value, propertyPath, ExpressionType.Color, new StyleColor(0, 0, 0, 0), v => ((ExpressionColor)v!).ToStyleColor())
+                            : ParseConstantColor(property.Value, propertyPath);
                         break;
                     case "text-halo-width":
                         values.TextHaloWidth = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
@@ -1275,6 +1297,45 @@ public static class StyleCompiler
         }
 
         return StyleValue<StyleColor>.Constant(color);
+    }
+
+    private static StyleValue<T> ParseSymbolValue<T>(JsonElement element, string path, ExpressionType type, T fallback, Func<object?, T> convert,
+        bool allowZoom = true, bool allowInterpolation = true)
+    {
+        var expression = StyleExpression.Parse(element, path, type);
+        if (!allowZoom && expression.Dependencies.HasFlag(StyleDependencies.Zoom))
+            throw Error(StyleErrorCode.Unsupported, path, "Zoom-dependent text and font selection are unsupported.");
+        expression.ValidatePropertyZoom(path, allowInterpolation);
+        return new ExpressionStyleValue<T>(expression, fallback, convert);
+    }
+
+    private static double SymbolNumber(object? value) => value is double number && double.IsFinite(number)
+        ? number : throw new ExpressionEvaluationException();
+
+    private static StyleValue<double> ParseSymbolNumber(JsonElement element, string path, double fallback,
+        double min = double.MinValue, double max = double.MaxValue) =>
+        ParseSymbolValue(element, path, ExpressionType.Number, fallback, value =>
+        {
+            var number = SymbolNumber(value);
+            return number >= min && number <= max ? number : throw new ExpressionEvaluationException();
+        });
+
+    private static StyleValue<SymbolAnchor> ParseTextAnchor(JsonElement element, string path, IReadOnlyDictionary<string, SymbolAnchor> values) =>
+        element.ValueKind == JsonValueKind.Array
+            ? ParseSymbolValue(element, path, ExpressionType.String, SymbolAnchor.Center,
+                value => value is string name && values.TryGetValue(name, out var anchor) ? anchor : throw new ExpressionEvaluationException(),
+                allowInterpolation: false)
+            : ParseEnum(element, path, values);
+
+    private static bool IsFontExpression(JsonElement element) => element.ValueKind == JsonValueKind.Array
+        && element.GetArrayLength() > 1 && element[0].ValueKind == JsonValueKind.String
+        && element[0].GetString() is "match" or "case" or "let" or "step" or "literal" or "get";
+
+    private static IReadOnlyList<string> ConvertFontExpression(object? value)
+    {
+        if (value is not object?[] { Length: > 0 } names || names.Any(name => name is not string s || string.IsNullOrWhiteSpace(s)))
+            throw new ExpressionEvaluationException();
+        return Array.AsReadOnly(names.Cast<string>().ToArray());
     }
 
     private static StyleValue<string> ParseTemplate(JsonElement element, string path)

@@ -14,6 +14,117 @@ namespace Mosaica.Rendering.Tests;
 public sealed class PointLabelCandidateTests
 {
     [Theory]
+    [InlineData(12.25, 1, true)]
+    [InlineData(12.75, 1, true)]
+    [InlineData(13, 2, false)]
+    public async Task CameraLayoutUsesIntegerBucketAcrossFractionalStop(double zoom, double expectedKey, bool anchorsLeft)
+    {
+        const string style = """
+            {"version":8,"glyphs":"glyphs","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[
+            {"id":"symbol","type":"symbol","source":"src","source-layer":"places","layout":{
+              "text-field":"A","text-font":["Font A"],"text-padding":0,
+              "text-anchor":["step",["zoom"],"left",12.5,"right"],
+              "symbol-sort-key":["step",["zoom"],1,12.5,2]}}]}
+            """;
+        await using var runtime = CreateRuntimeFromStyle(style,
+            glyphFactory: cp => new GlyphRecord((uint)cp, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, 24));
+        using var prepared = runtime.PrepareTile("src", new(0, 0, 0), new DecodedVectorTile(
+            [new DecodedLayer("places", 2, 512, [new DecodedFeature(null,
+                new MvtPointGeometry([new TileLocalPoint(256, 256)]), new Dictionary<string, MvtValue>())])]), new(1));
+        var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(zoom, new WorldXY(0, 0))).Candidates);
+        Assert.Equal(expectedKey, candidate.Candidate.SortKey);
+        var bounds = candidate.Candidate.CollisionBounds;
+        var anchor = candidate.Candidate.ScreenAnchor;
+        Assert.Equal(anchor.X, anchorsLeft ? bounds.Left : bounds.Right, 8);
+    }
+
+    [Fact]
+    public async Task ExpressionsCarryFeatureValuesToLayoutAndUseBucketCollisionSize()
+    {
+        const string style = """
+            {"version":8,"glyphs":"glyphs","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[
+            {"id":"symbol","type":"symbol","source":"src","source-layer":"places","layout":{
+              "text-field":["to-string",["round",["get","text"]]],
+              "text-font":["match",["get","rank"],1,["literal",["Font A"]],["literal",["Font B"]]],
+              "text-size":["interpolate",["linear"],["zoom"],0,["get","size"],1,["*",2,["get","size"]]],
+              "symbol-sort-key":["get","rank"]},
+             "paint":{"text-color":["match",["get","rank"],1,"#ff0000","#0000ff"]}}]}
+            """;
+        await using var runtime = CreateRuntimeFromStyle(style,
+            glyphFactory: cp => new GlyphRecord((uint)cp, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, 24));
+        DecodedFeature Feature(double x, int rank, double size, double value) => new(null,
+            new MvtPointGeometry([new TileLocalPoint(x, 256)]), new Dictionary<string, MvtValue>
+            {
+                ["rank"] = MvtValue.FromDouble(rank), ["size"] = MvtValue.FromDouble(size),
+                ["text"] = MvtValue.FromDouble(value)
+            });
+        using var prepared = runtime.PrepareTile("src", new(0, 0, 0), new DecodedVectorTile(
+            [new DecodedLayer("places", 2, 512, [Feature(249, 2, 20, 2.5), Feature(263, 1, 10, 1.5)])]), new(1));
+        var candidates = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(0.5, new WorldXY(0, 0))).Candidates;
+        Assert.Equal(2, candidates.Count);
+        var first = Assert.Single(candidates, item => item.Candidate.SortKey == 1);
+        var second = Assert.Single(candidates, item => item.Candidate.SortKey == 2);
+        Assert.Equal("2", first.Layout.Text);
+        Assert.Equal("3", second.Layout.Text);
+        Assert.Equal("Font A", Assert.Single(first.Layout.FontStack));
+        Assert.Equal("Font B", Assert.Single(second.Layout.FontStack));
+        Assert.Equal(15, first.Layout.TextSizeLogical, 8);
+        Assert.Equal(30, second.Layout.TextSizeLogical, 8);
+        Assert.Equal((byte)255, first.Layout.Color.R);
+        Assert.Equal((byte)255, second.Layout.Color.B);
+        var bounds = first.Candidate.CollisionBounds;
+        Assert.Equal(24, bounds.Right - bounds.Left, 8); // bucket+1 size 20, two 2px paddings
+        var winner = Assert.Single(LabelCandidateResolver.Resolve(
+            candidates.Select(item => item.Candidate).ToArray(), new LabelCollisionIndex()));
+        Assert.Equal(1, winner.Candidate.SortKey);
+    }
+
+    [Theory]
+    [InlineData(false, 0.75, "A", "B")]
+    [InlineData(true, 0.75, "A", "B")]
+    [InlineData(true, 1, "C", "D")]
+    public async Task IconExpressionsResolveNameSizeAngleAndOpacityPerFeature(bool composite, double zoom, string a, string b)
+    {
+        var data = """["get","name"]""";
+        var name = composite ? """["step",["zoom"],["get","name"],1,["get","next"]]""" : data;
+        var json = $$$"""
+            {"version":8,"sprite":"sprite","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[
+            {"id":"symbol","type":"symbol","source":"src","source-layer":"places","layout":{
+              "icon-image":{{{name}}},"icon-size":["get","size"],"icon-rotate":["get","angle"]},
+             "paint":{"icon-opacity":["get","opacity"]}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var resolver = new NoopResolver();
+        await using var runtime = new SymbolPreparationRuntime(context, resolver, GlyphBitmapLayout.Create(0, 0), static () => { },
+            testHooks: new SymbolPreparationRuntimeTestHooks
+            {
+                EnsureAtlasRequested = ratio => SpriteEnsureResult.Accepted(new SpriteAtlasIdentity(resolver, context.Base, context.Style.Sprite!, ratio)),
+                TryGetSprite = (ratio, id) => new SpriteImageSlice(id, ratio, 1, 2, 2, new byte[16], false),
+            });
+        DecodedFeature Feature(double x, string first, string next, double size, double angle, double opacity) => new(null,
+            new MvtPointGeometry([new TileLocalPoint(x, 256)]), new Dictionary<string, MvtValue>
+            {
+                ["name"] = MvtValue.FromString(first), ["next"] = MvtValue.FromString(next),
+                ["size"] = MvtValue.FromDouble(size), ["angle"] = MvtValue.FromDouble(angle),
+                ["opacity"] = MvtValue.FromDouble(opacity)
+            });
+        using var prepared = runtime.PrepareTile("src", new(0, 0, 0), new DecodedVectorTile(
+            [new DecodedLayer("places", 2, 512, [Feature(240, "A", "C", 2, 10, 0.5), Feature(272, "B", "D", 3, 25, 0.75)])]), new(1));
+        var icons = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+            Viewport(zoom, new WorldXY(0, 0))).IconCandidates;
+        Assert.Equal(2, icons.Count);
+        var first = Assert.Single(icons, item => item.Layout.Name == a).Layout;
+        var second = Assert.Single(icons, item => item.Layout.Name == b).Layout;
+        Assert.Equal((4d, 10d, 0.5), (first.WidthLogical, first.RotationDegreesScreen, first.Opacity));
+        Assert.Equal((6d, 25d, 0.75), (second.WidthLogical, second.RotationDegreesScreen, second.Opacity));
+    }
+
+    [Theory]
     [InlineData("A", 10, 1.2, "center", "auto", "AA", 13, 0, -7.0833333333, -5.4166666667, 0)]
     [InlineData("B", 16, 2, "left", "auto", "A", 24, 1, -11.3333333333, 16, 0)]
     [InlineData("C", 24, 1.2, "top", "center", "AA\nA", 24, 0, -2.6, -24, 26.2)]

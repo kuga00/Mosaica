@@ -75,7 +75,7 @@ internal static class PreparedLineMerger
                 parts[0] = chain.Materialize();
                 label = new PreparedLabelData(label.Identity, label.Layer, label.Feature,
                     PreparedLabelGeometry.MergedLine(Array.AsReadOnly(parts), label.Extent),
-                    label.Text, label.Icon, label.IconRequested);
+                    label.Text, label.Icon, label.IconRequested, label.FeatureValues);
             }
             labels[write++] = label;
         }

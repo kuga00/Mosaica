@@ -11,6 +11,49 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class SkiaLabelRenderingTests
 {
     [Fact]
+    public async Task SymbolExpressionSizeAndColorReachRenderedPixels()
+    {
+        const string styleJson = """
+            {"version":8,"glyphs":"glyphs","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[
+            {"id":"labels","type":"symbol","source":"src","source-layer":"places",
+             "layout":{"text-field":"A","text-font":["A"],"text-size":["get","size"]},
+             "paint":{"text-color":["match",["get","size"],24,"#ff0000","#0000ff"]}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(styleJson), new StyleBaseLocation("symbol-expression"));
+        var glyph = new GlyphRecord('A', Enumerable.Repeat((byte)255, 64).ToArray(), 8, 8, 8, 8, 0, 8, 8);
+        await using var runtime = new SymbolPreparationRuntime(context, new FixtureGlyphResolver([]),
+            GlyphBitmapLayout.Create(0, 0), static () => { }, testHooks: new SymbolPreparationRuntimeTestHooks
+            {
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                TryGetGlyph = (_, codePoint) => codePoint == 'A' ? glyph : null,
+            });
+        DecodedFeature Feature(double x, int size) => new(null,
+            new MvtPointGeometry([new TileLocalPoint(x, 256)]),
+            new Dictionary<string, MvtValue> { ["size"] = MvtValue.FromDouble(size) });
+        var renderer = new SkiaTileRenderer();
+        using var tile = new SkiaSymbolTilePreparer(renderer, runtime).PrepareTile("src", new(0, 0, 0),
+            new DecodedVectorTile([new DecodedLayer("places", 2, 512, [Feature(226, 24), Feature(286, 48)])]),
+            context.Style, new TileContentRevision(1));
+        using var lease = new PreparedTileLease<SkiaPreparedTile>(tile.Key,
+            _ => new LeaseDrawPin<SkiaPreparedTile>(tile, static () => { }), static _ => { });
+        var viewport = SkiaTestFixtures.Viewport(new SizeD(128, 128));
+        var planner = new PointTextLabelFramePlanner<SkiaPreparedTile>(new PointLabelCandidatePlanner(runtime),
+            prepared => prepared.PreparedSymbols);
+        using var plan = planner.PrepareFrame(
+            [new LabelFrameItem<SkiaPreparedTile>(new TilePlacement(tile.Key.Tile, 0), lease)], viewport, CancellationToken.None);
+        Assert.Equal(2, plan.Placements.Count);
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(128, 128), 1);
+        using var frame = renderer.BeginFrame(surface, viewport);
+        renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var bitmap = SKBitmap.FromImage(image);
+        var red = bitmap.Pixels.Count(pixel => pixel.Red == 255 && pixel.Blue == 0 && pixel.Alpha == 255);
+        var blue = bitmap.Pixels.Count(pixel => pixel.Blue == 255 && pixel.Red == 0 && pixel.Alpha == 255);
+        Assert.True(red > 0, "The smaller feature must draw red pixels.");
+        Assert.True(blue > red * 2, "The larger feature must draw substantially more blue pixels.");
+    }
+
+    [Fact]
     public void A1_SkiaRendererImplementsExactLabelInterface()
     {
         Assert.Contains(

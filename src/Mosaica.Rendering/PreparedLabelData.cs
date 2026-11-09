@@ -244,11 +244,13 @@ internal sealed class PreparedLabelData
         PreparedLabelGeometry geometry,
         PreparedTextData? text,
         PreparedIconValue icon,
-        bool iconRequested = false)
+        bool iconRequested = false,
+        SymbolFeatureValues? featureValues = null)
     {
         Identity = identity;
         Layer = layer ?? throw new ArgumentNullException(nameof(layer));
         Feature = feature ?? throw new ArgumentNullException(nameof(feature));
+        FeatureValues = featureValues ?? SymbolFeatureValues.Create(layer.Symbol, feature);
         Geometry = geometry ?? throw new ArgumentNullException(nameof(geometry));
         Text = text;
         Icon = icon ?? throw new ArgumentNullException(nameof(icon));
@@ -285,6 +287,7 @@ internal sealed class PreparedLabelData
     internal TilePlacement? DataPlacement { get; init; }
     internal CompiledLayer Layer { get; }
     internal DecodedFeature Feature { get; }
+    internal SymbolFeatureValues? FeatureValues { get; }
     internal PreparedLabelGeometry Geometry { get; }
     internal TileLocalPoint Anchor => Geometry.PointAnchor;
     internal uint Extent => Geometry.Extent;

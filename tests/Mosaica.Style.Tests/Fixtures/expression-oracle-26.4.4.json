@@ -698,6 +698,50 @@
       "expected": 32
     },
     {
+      "name": "round-positive-half",
+      "expression": [
+        "round",
+        2.5
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 3
+    },
+    {
+      "name": "round-negative-half",
+      "expression": [
+        "round",
+        -2.5
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": -3
+    },
+    {
+      "name": "round-feature-negative",
+      "expression": [
+        "round",
+        [
+          "get",
+          "rank"
+        ]
+      ],
+      "type": "number",
+      "properties": {
+        "rank": -2.4
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": -2
+    },
+    {
       "name": "number",
       "expression": [
         "to-number",

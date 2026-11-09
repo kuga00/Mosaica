@@ -866,7 +866,9 @@ internal sealed class PointLabelCandidatePlanner
         var projector = new ScreenProjector(viewport);
         var frameStyles = new Dictionary<CompiledSymbolStyle, FrameSymbolStyle?>(
             ReferenceComparer<CompiledSymbolStyle>.Instance);
-        FrameSymbolStyle? EvaluateStyle(CompiledSymbolStyle symbol)
+        Dictionary<SymbolFeatureValues, FrameSymbolStyle>? featureFrameStyles = null;
+        var bucketZoom = Math.Floor(viewport.Camera.Zoom);
+        FrameSymbolStyle? EvaluateSharedStyle(CompiledSymbolStyle symbol)
         {
             if (!frameStyles.TryGetValue(symbol, out var style))
             {
@@ -874,6 +876,30 @@ internal sealed class PointLabelCandidatePlanner
                 frameStyles.Add(symbol, style);
             }
             return style;
+        }
+        FrameSymbolStyle? EvaluateStyle(PreparedLabelData label)
+        {
+            var symbol = label.Layer.Symbol!;
+            var style = EvaluateSharedStyle(symbol);
+            if (style is null || label.FeatureValues is not { } values) return style;
+            featureFrameStyles ??= new();
+            if (featureFrameStyles.TryGetValue(values, out var featureStyle)) return featureStyle;
+            featureStyle = style with
+            {
+                SortKey = EvaluateLayout(symbol.SortKey, values, bucketZoom, style.SortKey),
+                TextAnchor = EvaluateLayout(symbol.TextAnchor, values, bucketZoom, style.TextAnchor),
+                IconRotate = EvaluateLayout(symbol.IconRotate, values, bucketZoom, style.IconRotate),
+                TextSize = EvaluateSymbolSize(symbol.TextSize, values, viewport.Camera.Zoom, bucketZoom, style.TextSize),
+                ShapingTextSize = EvaluateLayout(symbol.TextSize, values, bucketZoom, style.ShapingTextSize ?? style.TextSize),
+                IconSize = EvaluateSymbolSize(symbol.IconSize, values, viewport.Camera.Zoom, bucketZoom, style.IconSize),
+                CollisionTextSize = EvaluateCollisionSize(symbol.TextSize, values, bucketZoom, style.CollisionTextSize),
+                CollisionIconSize = EvaluateCollisionSize(symbol.IconSize, values, bucketZoom, style.CollisionIconSize),
+                TextColor = EvaluateSymbolPaint(symbol.TextColor, values, viewport.Camera.Zoom, bucketZoom, style.TextColor, FeaturePaintValues.CompositeColor),
+                TextHaloColor = EvaluateSymbolPaint(symbol.TextHaloColor, values, viewport.Camera.Zoom, bucketZoom, style.TextHaloColor, FeaturePaintValues.CompositeColor),
+                IconOpacity = EvaluateSymbolPaint(symbol.IconOpacity, values, viewport.Camera.Zoom, bucketZoom, style.IconOpacity, StyleValueInterpolation.Number),
+            };
+            featureFrameStyles.Add(values, featureStyle);
+            return featureStyle;
         }
         var textBundles = new List<TextGlyphBundle>();
         // A line path is frame-local.  Build and sample it exactly once for
@@ -927,8 +953,8 @@ internal sealed class PointLabelCandidatePlanner
                 if (label.Geometry.IsLine)
                 {
                     FrameSymbolStyle? frameStyle = null;
-                    if (label.Layer.Symbol is { } lineSymbol
-                        && EvaluateStyle(lineSymbol) is { } evaluatedStyle)
+                    if (label.Layer.Symbol is not null
+                        && EvaluateStyle(label) is { } evaluatedStyle)
                     {
                         frameStyle = evaluatedStyle;
                     }
@@ -1003,7 +1029,10 @@ internal sealed class PointLabelCandidatePlanner
                     }
                 }
 
-                var intent = ResolveFrameIconIntent(label, viewport.Camera.Zoom);
+                var symbol = label.Layer.Symbol;
+                var cameraIconName = label.Icon.IsDeferredCamera && symbol is not null && IsCameraExpression(symbol.IconImage)
+                    ? EvaluateSharedStyle(symbol)?.CameraIconName : null;
+                var intent = ResolveFrameIconIntent(label, viewport.Camera.Zoom, cameraIconName);
                 if (intent is not null)
                 {
                     frameIconIntents.TryAdd(label, intent);
@@ -1143,7 +1172,7 @@ internal sealed class PointLabelCandidatePlanner
                 // required label-level round-robin order.
                 if (label.Geometry.IsLine && candidateLineSelection is { } repeatSelection)
                 {
-                    var repeatStyle = label.Layer.Symbol is { } repeatSymbol ? EvaluateStyle(repeatSymbol) : null;
+                    var repeatStyle = label.Layer.Symbol is not null ? EvaluateStyle(label) : null;
                     var repeatBatch = BuildLineRepeatCandidateBatch(
                         item.Prepared,
                         label,
@@ -1306,7 +1335,8 @@ internal sealed class PointLabelCandidatePlanner
 
     private FrameIconIntent? ResolveFrameIconIntent(
         PreparedLabelData label,
-        double zoom)
+        double zoom,
+        string? cameraIconName)
     {
         if (!label.IconRequested) return null;
 
@@ -1331,9 +1361,16 @@ internal sealed class PointLabelCandidatePlanner
                 return null;
             }
 
-            var evaluated = symbol.IconImage.Evaluate(context);
-            if (!evaluated.IsSuccess) return null;
-            name = evaluated.Value;
+            if (IsCameraExpression(symbol.IconImage))
+                name = cameraIconName;
+            else if (label.FeatureValues is { } values && symbol.IconImage is ExpressionStyleValue<string>)
+                name = values.IconName(Math.Floor(zoom));
+            else
+            {
+                var evaluated = symbol.IconImage.Evaluate(context);
+                if (!evaluated.IsSuccess) return null;
+                name = evaluated.Value;
+            }
         }
         else
         {
@@ -1429,7 +1466,7 @@ internal sealed class PointLabelCandidatePlanner
                             new TileLocalPoint(TileLineAnchors.Round(p.X * 8192 / label.Extent),
                                 TileLineAnchors.Round(p.Y * 8192 / label.Extent))).ToArray()).ToArray();
                         sliced.Add(new PreparedLabelData(label.Identity, label.Layer, label.Feature,
-                            PreparedLabelGeometry.MergedLine(normalized, 8192), label.Text, label.Icon, label.IconRequested));
+                            PreparedLabelGeometry.MergedLine(normalized, 8192), label.Text, label.Icon, label.IconRequested, label.FeatureValues));
                     }
                     // Merge independently per layer, preserving original feature order.
                     var merged = new List<PreparedLabelData>();
@@ -1443,7 +1480,7 @@ internal sealed class PointLabelCandidatePlanner
                     cache.Add((parent, child.Tile), labels);
                 }
                 var placed = labels.Select(label => new PreparedLabelData(label.Identity, label.Layer, label.Feature,
-                    label.Geometry, label.Text, label.Icon, label.IconRequested) { DataPlacement = item.Placement }).ToArray();
+                    label.Geometry, label.Text, label.Icon, label.IconRequested, label.FeatureValues) { DataPlacement = item.Placement }).ToArray();
                 expanded.Add(new VisiblePreparedSymbolTile(parent, child, item.Origin, item.CompositeSource,
                     false, maxZoom) { FrameLabels = placed, IsLineSlice = true });
             }
@@ -1982,8 +2019,11 @@ internal sealed class PointLabelCandidatePlanner
         FrameSymbolStyle style, LineTextShapeTemplate? shape, LineIconShapeTemplate? icon,
         TileAnchorRepeatIndex repeatIndex)
     {
-        var maxSize = label.Layer.Symbol!.TextSize.Evaluate(new StyleEvaluationContext(18, label.Feature));
-        if (!maxSize.IsSuccess || !double.IsFinite(maxSize.Value) || maxSize.Value <= 0) return null;
+        var textSize = label.Layer.Symbol!.TextSize;
+        var maxSize = label.FeatureValues is { } values && IsFeatureExpression(textSize)
+            ? values.At(textSize, Math.Floor(viewport.Camera.Zoom), 18)
+            : textSize.Evaluate(new StyleEvaluationContext(18, label.Feature)).Value;
+        if (!double.IsFinite(maxSize) || maxSize <= 0) return null;
         var overscaling = Math.Pow(2, Math.Max(placement.Tile.Z, Math.Floor(viewport.Camera.Zoom)) - placement.Tile.Z);
         var ratio = 8192 / (512 * overscaling);
         var scale = 512 * Math.Pow(2, viewport.Camera.Zoom - placement.Tile.Z) / 8192;
@@ -1998,7 +2038,7 @@ internal sealed class PointLabelCandidatePlanner
         foreach (var pathPart in seed.Path.Parts.OrderBy(p => p.SourcePartOrdinal))
         {
             if (remaining == 0) { more = true; break; }
-            var anchors = TileLineAnchors.Build(tileParts[pathPart.SourcePartOrdinal], style.Spacing, width, maxSize.Value,
+            var anchors = TileLineAnchors.Build(tileParts[pathPart.SourcePartOrdinal], style.Spacing, width, maxSize,
                 overscaling, shape is not null, style.TextMaxAngle, remaining);
             remaining -= anchors.Scanned;
             more |= anchors.HasMore;
@@ -2663,7 +2703,8 @@ internal sealed class PointLabelCandidatePlanner
             drawable.Add(new GlyphItem(codePoint, glyph, codePoint == 0x0020));
         }
 
-        var lines = WrapLines(drawable, style.TextMaxWidth * style.TextSize, scale, letterGap);
+        var shapingSize = style.ShapingTextSize ?? style.TextSize;
+        var lines = WrapLines(drawable, style.TextMaxWidth * shapingSize, shapingSize / 24.0, style.TextLetterSpacing * shapingSize);
         if (lines.Count != 1 || lines[0].Count == 0)
         {
             lineFailureReason = lines.Count != 1
@@ -2920,6 +2961,8 @@ internal sealed class PointLabelCandidatePlanner
             var textBounds = curved
                 ? textFootprint?.UnionBounds ?? default
                 : rigidTextBounds;
+            if (hasBounds && !curved)
+                textBounds = ResizeCollisionBox(textBounds, screenAnchor, style.TextSize, style.CollisionTextSize, 0);
             if (!hasBounds
                 || (style.AvoidEdges && !InsideTileEdges(textBounds, viewport, geometry, projector)))
             {
@@ -2977,6 +3020,7 @@ internal sealed class PointLabelCandidatePlanner
             }
             else
             {
+                iconBounds = ResizeCollisionBox(iconBounds, screenAnchor, style.IconSize, style.CollisionIconSize, 0);
                 var layout = new PointIconLayout(
                     label.Identity, placement, groupId, iconShape.Name, iconShape.PixelRatio,
                     iconShape.Slice, iconShape.WidthLogical, iconShape.HeightLogical, iconAngle,
@@ -3405,7 +3449,7 @@ internal sealed class PointLabelCandidatePlanner
         ViewportSnapshot viewport,
         ScreenProjector projector,
         LineFrameSelection? lineSelection,
-        Func<CompiledSymbolStyle, FrameSymbolStyle?> evaluateStyle,
+        Func<PreparedLabelData, FrameSymbolStyle?> evaluateStyle,
         out TextGlyphBundle bundle)
     {
         bundle = null!;
@@ -3418,7 +3462,7 @@ internal sealed class PointLabelCandidatePlanner
 
         var symbol = label.Layer.Symbol;
         if (symbol is null
-            || evaluateStyle(symbol) is not { } style
+            || evaluateStyle(label) is not { } style
             || (label.Geometry.IsPoint && style.Placement != SymbolPlacement.Point)
             || (label.Geometry.IsLine
                 && ((label.Geometry.IsPolygon
@@ -3615,11 +3659,11 @@ internal sealed class PointLabelCandidatePlanner
         MapPresentationOrigin origin,
         HostingFrameId? hostingFrame,
         LabelPathPresentationLease? presentationLease,
-        Func<CompiledSymbolStyle, FrameSymbolStyle?> evaluateStyle)
+        Func<PreparedLabelData, FrameSymbolStyle?> evaluateStyle)
     {
         var symbol = label.Layer.Symbol;
         if (symbol is null) return null;
-        if (evaluateStyle(symbol) is not { } style)
+        if (evaluateStyle(label) is not { } style)
         {
             if (hostingFrame is { } styleFrame)
             {
@@ -4026,6 +4070,7 @@ internal sealed class PointLabelCandidatePlanner
             screenAnchor.Y + minY - style.IconPadding,
             screenAnchor.X + maxX + style.IconPadding,
             screenAnchor.Y + maxY + style.IconPadding);
+        bounds = ResizeCollisionBox(bounds, screenAnchor, style.IconSize, style.CollisionIconSize, style.IconPadding);
         if (style.AvoidEdges
             && !InsideTileEdges(
                 bounds,
@@ -4103,7 +4148,8 @@ internal sealed class PointLabelCandidatePlanner
             drawable.Add(new GlyphItem(codePoint, glyph, codePoint == 0x0020));
         }
 
-        var lines = WrapLines(drawable, style.TextMaxWidth * style.TextSize, scale, letterGap);
+        var shapingSize = style.ShapingTextSize ?? style.TextSize;
+        var lines = WrapLines(drawable, style.TextMaxWidth * shapingSize, shapingSize / 24.0, style.TextLetterSpacing * shapingSize);
         if (lines.Count == 0) return false;
         if (lineSelection is not null && lines.Count != 1)
         {
@@ -4243,6 +4289,7 @@ internal sealed class PointLabelCandidatePlanner
             screenAnchor.Y + collisionMinY - style.TextPadding,
             screenAnchor.X + collisionMaxX + style.TextPadding,
             screenAnchor.Y + collisionMaxY + style.TextPadding);
+        bounds = ResizeCollisionBox(bounds, screenAnchor, style.TextSize, style.CollisionTextSize, style.TextPadding);
         if (style.AvoidEdges && !InsideTileEdges(bounds, viewport, geometry, projector)) return false;
 
         layout = new PointTextLayout(
@@ -4350,7 +4397,9 @@ internal sealed class PointLabelCandidatePlanner
             || style.IconAllowOverlap
             || style.TextIgnorePlacement
             || style.IconIgnorePlacement;
-        // Supported sort keys are constants: they do not reorder features.
+        if (style.UseExpressionSortKey && style.SortKey is { } key && style.ZOrder != SymbolZOrder.ViewportY)
+            return (key, PointLabelOrderMode.ExplicitSortKey, null);
+        // Legacy constant sort keys do not reorder features.
         double? placementKey = style.ZOrder == SymbolZOrder.ViewportY ? -screenY : null;
         var drawByY = style.ZOrder != SymbolZOrder.Source && canOverlap;
         return (placementKey, drawByY ? PointLabelOrderMode.ViewportY : PointLabelOrderMode.Source,
@@ -4364,6 +4413,53 @@ internal sealed class PointLabelCandidatePlanner
         return result.IsSuccess ? result.Value : SymbolPlacement.Point;
     }
 
+    private static bool IsFeatureExpression<T>(StyleValue<T> value) =>
+        SymbolFeatureValues.IsFeatureExpression(value);
+
+    private static T EvaluateLayout<T>(StyleValue<T> value, SymbolFeatureValues values, double bucket, T shared) =>
+        IsFeatureExpression(value) ? values.At(value, bucket, bucket) : shared;
+
+    private static double? EvaluateCollisionSize(StyleValue<double> value, SymbolFeatureValues values, double bucket, double? shared) =>
+        IsFeatureExpression(value) ? values.At(value, bucket, bucket + 1) : shared;
+
+    private static CollisionBounds ResizeCollisionBox(CollisionBounds bounds, ScreenPoint anchor, double displaySize,
+        double? collisionSize, double padding)
+    {
+        if (collisionSize is not { } size || size == displaySize || displaySize <= 0) return bounds;
+        var scale = size / displaySize;
+        return new(
+            anchor.X + (bounds.Left + padding - anchor.X) * scale - padding,
+            anchor.Y + (bounds.Top + padding - anchor.Y) * scale - padding,
+            anchor.X + (bounds.Right - padding - anchor.X) * scale + padding,
+            anchor.Y + (bounds.Bottom - padding - anchor.Y) * scale + padding);
+    }
+
+    private static T EvaluateSymbolPaint<T>(StyleValue<T> value, SymbolFeatureValues values, double zoom, double bucket,
+        T shared, Func<T, T, double, T> interpolate)
+    {
+        if (value is not ExpressionStyleValue<T> || value.Class is ExpressionClass.Constant or ExpressionClass.Camera) return shared;
+        var lower = values.At(value, bucket, bucket);
+        if (value.Class == ExpressionClass.Data) return lower;
+        var t = Math.Clamp(value.InterpolationFactor(zoom, bucket, bucket + 1), 0, 1);
+        return double.IsFinite(t) ? interpolate(lower, values.At(value, bucket, bucket + 1), t) : lower;
+    }
+
+    private static double EvaluateSymbolSize(StyleValue<double> value, SymbolFeatureValues values, double zoom, double bucket, double shared)
+    {
+        if (!IsFeatureExpression(value)) return shared;
+        if (value.Class == ExpressionClass.Data) return values.At(value, bucket, bucket);
+        var stops = value.ZoomStops;
+        var lower = 0;
+        while (lower + 1 < stops.Count && stops[lower + 1] <= bucket) lower++;
+        var upper = lower;
+        while (upper + 1 < stops.Count && stops[upper] < bucket + 1) upper++;
+        var lowerZoom = double.IsNegativeInfinity(stops[lower]) ? stops[lower + 1] - 1 : stops[lower];
+        var a = values.At(value, bucket, lowerZoom);
+        if (lower == upper) return a;
+        var t = Math.Clamp(value.InterpolationFactor(zoom, lowerZoom, stops[upper]), 0, 1);
+        return double.IsFinite(t) ? StyleValueInterpolation.Number(a, values.At(value, bucket, stops[upper]), t) : a;
+    }
+
     private bool TryEvaluateFrameStyle(
         CompiledSymbolStyle symbol,
         double zoom,
@@ -4371,17 +4467,21 @@ internal sealed class PointLabelCandidatePlanner
     {
         _testHooks?.BeforeFrameStyleEvaluation?.Invoke();
         var context = new StyleEvaluationContext(zoom, null);
+        var bucket = Math.Floor(zoom);
+        var bucketContext = new StyleEvaluationContext(bucket, null);
+        bool TryLayout<T>(StyleValue<T> value, out T result) =>
+            Try(value, IsCameraExpression(value) ? bucketContext : context, out result);
         if (!Try(symbol.Placement, context, out var placement)
             || !Try(symbol.Spacing, context, out var spacing)
             || !Try(symbol.AvoidEdges, context, out var avoidEdges)
-            || !Try(symbol.SortKey, context, out var sortKey)
+            || !TryLayout(symbol.SortKey, out var sortKey)
             || !Try(symbol.ZOrder, context, out var zOrder)
             || !Try(symbol.TextSize, context, out var textSize)
             || !Try(symbol.TextMaxWidth, context, out var textMaxWidth)
             || !Try(symbol.TextLineHeight, context, out var textLineHeight)
             || !Try(symbol.TextLetterSpacing, context, out var textLetterSpacing)
             || !Try(symbol.TextJustify, context, out var textJustify)
-            || !Try(symbol.TextAnchor, context, out var textAnchor)
+            || !TryLayout(symbol.TextAnchor, out var textAnchor)
             || !Try(symbol.TextOffset, context, out var textOffset)
             || !Try(symbol.TextRotate, context, out var textRotate)
             || !Try(symbol.TextMaxAngle, context, out var textMaxAngle)
@@ -4392,7 +4492,7 @@ internal sealed class PointLabelCandidatePlanner
             || !Try(symbol.TextIgnorePlacement, context, out var textIgnorePlacement)
             || !Try(symbol.TextOptional, context, out var textOptional)
             || !Try(symbol.IconSize, context, out var iconSize)
-            || !Try(symbol.IconRotate, context, out var iconRotate)
+            || !TryLayout(symbol.IconRotate, out var iconRotate)
             || !Try(symbol.IconKeepUpright, context, out var iconKeepUpright)
             || !Try(symbol.IconAnchor, context, out var iconAnchor)
             || !Try(symbol.IconOffset, context, out var iconOffset)
@@ -4412,14 +4512,22 @@ internal sealed class PointLabelCandidatePlanner
             return false;
         }
 
+        double? CameraCollisionSize(StyleValue<double> value) => value is ExpressionStyleValue<double> && value.Class == ExpressionClass.Camera
+            ? value.Evaluate(new(bucket + 1, null)).Value : null;
+        var collisionTextSize = CameraCollisionSize(symbol.TextSize);
+        var collisionIconSize = CameraCollisionSize(symbol.IconSize);
         style = new FrameSymbolStyle(
             placement, spacing, avoidEdges, sortKey, zOrder,
-            textSize, textMaxWidth, textLineHeight, textLetterSpacing,
+            Math.Min(textSize, collisionTextSize ?? textSize), textMaxWidth, textLineHeight, textLetterSpacing,
             textJustify, textAnchor, textOffset, textRotate, textMaxAngle, textKeepUpright, textPadding,
             textRotationAlignment, textAllowOverlap, textIgnorePlacement, textOptional,
-            iconSize, iconRotate, iconKeepUpright, iconAnchor, iconOffset, iconPadding, iconRotationAlignment,
+            Math.Min(iconSize, collisionIconSize ?? iconSize), iconRotate, iconKeepUpright, iconAnchor, iconOffset, iconPadding, iconRotationAlignment,
             iconAllowOverlap, iconIgnorePlacement, iconOptional,
-            textColor, textOpacity, textHaloColor, textHaloWidth, textHaloBlur, iconOpacity);
+            textColor, textOpacity, textHaloColor, textHaloWidth, textHaloBlur, iconOpacity)
+        { CollisionTextSize = collisionTextSize, CollisionIconSize = collisionIconSize,
+            ShapingTextSize = collisionTextSize.HasValue ? symbol.TextSize.Evaluate(bucketContext).Value : null,
+            CameraIconName = IsCameraExpression(symbol.IconImage) ? symbol.IconImage.Evaluate(bucketContext).Value : null,
+            UseExpressionSortKey = symbol.SortKey is ExpressionStyleValue<double?> };
         return true;
     }
 
@@ -4429,6 +4537,9 @@ internal sealed class PointLabelCandidatePlanner
         result = evaluation.Value;
         return evaluation.IsSuccess;
     }
+
+    private static bool IsCameraExpression<T>(StyleValue<T> value) =>
+        value is ExpressionStyleValue<T> && value.Class == ExpressionClass.Camera;
 
     private static List<List<GlyphItem>> WrapLines(
         IReadOnlyList<GlyphItem> values,
@@ -4834,7 +4945,14 @@ internal sealed class PointLabelCandidatePlanner
         StyleColor TextHaloColor,
         double TextHaloWidth,
         double TextHaloBlur,
-        double IconOpacity);
+        double IconOpacity)
+    {
+        internal double? CollisionTextSize { get; init; }
+        internal double? CollisionIconSize { get; init; }
+        internal double? ShapingTextSize { get; init; }
+        internal string? CameraIconName { get; init; }
+        internal bool UseExpressionSortKey { get; init; }
+    }
 
     private sealed class GlyphItem
     {

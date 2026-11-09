@@ -1119,6 +1119,14 @@ public static class StyleCompiler
                             static anchor => anchor is "center" or "left" or "right" or "top" or "bottom"
                                 or "top-left" or "top-right" or "bottom-left" or "bottom-right");
                         variableAnchorOrdinal = ordinal;
+                        values.TextVariableAnchors = property.Value.EnumerateArray().Select(anchor => anchor.GetString() switch
+                        {
+                            "top" => SymbolAnchor.Top, "bottom" => SymbolAnchor.Bottom,
+                            "left" => SymbolAnchor.Left, "right" => SymbolAnchor.Right,
+                            "top-left" => SymbolAnchor.TopLeft, "top-right" => SymbolAnchor.TopRight,
+                            "bottom-left" => SymbolAnchor.BottomLeft, "bottom-right" => SymbolAnchor.BottomRight,
+                            _ => SymbolAnchor.Center,
+                        }).ToArray();
                         break;
                     case "text-radial-offset":
                         radialOffset = ReadFiniteDouble(property.Value, propertyPath);
@@ -1165,6 +1173,10 @@ public static class StyleCompiler
                             ? ParseSymbolValue(property.Value, propertyPath, ExpressionType.Value, string.Empty,
                                 StyleExpression.StringValue, allowInterpolation: false)
                             : ParseIconImage(property.Value, propertyPath);
+                        break;
+                    case "icon-text-fit":
+                        if (property.Value.ValueKind != JsonValueKind.String || property.Value.GetString() != "none")
+                            throw Error(StyleErrorCode.Unsupported, propertyPath, "Only icon-text-fit 'none' is supported.");
                         break;
                     case "icon-size":
                         values.IconSize = property.Value.ValueKind == JsonValueKind.Array
@@ -1221,7 +1233,10 @@ public static class StyleCompiler
                 (layoutDiagnostics ??= []).Add((ordinal, new StyleDiagnostic(exception.Code,
                     exception.JsonPath, exception.Message, RecoveryScope.Layer, DiagnosticDisposition.SkipLayer)));
                 if (property.Name == "symbol-placement") placementValid = false;
-                if (property.Name is "text-variable-anchor" or "text-radial-offset" or "text-offset" or "text-rotation-alignment")
+                if (property.Name is "text-variable-anchor" or "text-radial-offset" or "text-offset" or "text-rotation-alignment"
+                    or "text-size" or "text-rotate" or "text-anchor" or "text-writing-mode" or "icon-text-fit"
+                    or "text-allow-overlap" or "icon-allow-overlap" or "text-optional" or "icon-optional"
+                    or "text-ignore-placement" or "icon-ignore-placement")
                     anchorInputsValid = false;
                 skipLayer = true;
             }
@@ -1236,15 +1251,30 @@ public static class StyleCompiler
                     && values.TextRotationAlignment.TryGetConstant(out var alignment)
                     && (alignment is SymbolRotationAlignment.Map or SymbolRotationAlignment.Auto);
                 var zeroTextOffset = values.TextOffset.TryGetConstant(out var offset) && offset[0] == 0 && offset[1] == 0;
-                if (!alongLine || !zeroTextOffset || (!variableAnchorOrdinal.HasValue && radialOffset != 0))
+                bool IsFalse(StyleValue<bool> value) => value.TryGetConstant(out var flag) && !flag;
+                var pointVariable = constantPlacement && placement == SymbolPlacement.Point && variableAnchorOrdinal.HasValue
+                    && !verticalWritingOrdinal.HasValue && zeroTextOffset
+                    && !layout.TryGetProperty("text-anchor", out _)
+                    && values.TextRotate.TryGetConstant(out var rotation) && rotation == 0
+                    && values.TextRotationAlignment.TryGetConstant(out var pointAlignment)
+                    && pointAlignment is SymbolRotationAlignment.Auto or SymbolRotationAlignment.Viewport
+                    && IsFalse(values.TextAllowOverlap) && IsFalse(values.IconAllowOverlap)
+                    && IsFalse(values.TextOptional) && IsFalse(values.IconOptional)
+                    && IsFalse(values.TextIgnorePlacement) && IsFalse(values.IconIgnorePlacement);
+                var legacySize = pointVariable && values.TextSize is CameraStopsStyleValue<double>;
+                if (legacySize || (!pointVariable && (!alongLine || !zeroTextOffset || (!variableAnchorOrdinal.HasValue && radialOffset != 0))))
                 {
                     var property = variableAnchorOrdinal.HasValue ? "text-variable-anchor" : "text-radial-offset";
                     (layoutDiagnostics ??= []).Add((variableAnchorOrdinal ?? radialOffsetOrdinal,
                         new StyleDiagnostic(StyleErrorCode.Unsupported, $"{path}.{property}",
-                            $"This use of '{property}' can change label placement and is unsupported; the layer was skipped.",
+                            legacySize
+                                ? "text-variable-anchor with legacy stops text-size is unsupported because its collision size does not match MapLibre; the layer was skipped."
+                                : $"This use of '{property}' can change label placement and is unsupported; the layer was skipped.",
                             RecoveryScope.Layer, DiagnosticDisposition.SkipLayer)));
                     skipLayer = true;
                 }
+                if (pointVariable && !legacySize) values.TextRadialOffset = radialOffset ?? 0;
+                else values.TextVariableAnchors = [];
             }
 
             // Nonconstant legacy placement may also place point labels.
@@ -3233,6 +3263,8 @@ public static class StyleCompiler
         internal StyleValue<double> TextLetterSpacing { get; set; } = StyleValue<double>.Constant(0.0);
         internal StyleValue<SymbolJustify> TextJustify { get; set; } = StyleValue<SymbolJustify>.Constant(SymbolJustify.Center);
         internal StyleValue<SymbolAnchor> TextAnchor { get; set; } = StyleValue<SymbolAnchor>.Constant(SymbolAnchor.Center);
+        internal IReadOnlyList<SymbolAnchor> TextVariableAnchors { get; set; } = [];
+        internal double TextRadialOffset { get; set; }
         internal StyleValue<IReadOnlyList<double>> TextOffset { get; set; } = StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(new[] { 0.0, 0.0 }));
         internal StyleValue<double> TextRotate { get; set; } = StyleValue<double>.Constant(0.0);
         internal StyleValue<double> TextMaxAngle { get; set; } = StyleValue<double>.Constant(45.0);
@@ -3264,7 +3296,8 @@ public static class StyleCompiler
             TextTransform, TextAllowOverlap, TextIgnorePlacement, TextOptional,
             IconImage, IconSize, IconRotate, IconKeepUpright, IconAnchor, IconOffset, IconPadding, IconRotationAlignment,
             IconAllowOverlap, IconIgnorePlacement, IconOptional,
-            paint.TextColor, paint.TextOpacity, paint.TextHaloColor, paint.TextHaloWidth, paint.TextHaloBlur, paint.IconOpacity);
+            paint.TextColor, paint.TextOpacity, paint.TextHaloColor, paint.TextHaloWidth, paint.TextHaloBlur, paint.IconOpacity,
+            TextVariableAnchors, TextRadialOffset);
     }
 
     private sealed class ParsedSymbolPaint

@@ -94,7 +94,9 @@ internal sealed class CompiledSymbolStyle
         StyleValue<StyleColor> textHaloColor,
         StyleValue<double> textHaloWidth,
         StyleValue<double> textHaloBlur,
-        StyleValue<double> iconOpacity)
+        StyleValue<double> iconOpacity,
+        IReadOnlyList<SymbolAnchor>? textVariableAnchors = null,
+        double textRadialOffset = 0)
     {
         Placement = placement;
         Spacing = spacing;
@@ -109,6 +111,8 @@ internal sealed class CompiledSymbolStyle
         TextLetterSpacing = textLetterSpacing;
         TextJustify = textJustify;
         TextAnchor = textAnchor;
+        TextVariableAnchors = Array.AsReadOnly((textVariableAnchors ?? []).ToArray());
+        TextRadialOffset = textRadialOffset;
         TextOffset = SnapshotStyleValue(textOffset);
         TextRotate = textRotate;
         TextMaxAngle = textMaxAngle;
@@ -189,6 +193,8 @@ internal sealed class CompiledSymbolStyle
     internal StyleValue<double> TextLetterSpacing { get; }
     internal StyleValue<SymbolJustify> TextJustify { get; }
     internal StyleValue<SymbolAnchor> TextAnchor { get; }
+    internal IReadOnlyList<SymbolAnchor> TextVariableAnchors { get; }
+    internal double TextRadialOffset { get; }
     internal StyleValue<IReadOnlyList<double>> TextOffset { get; }
     internal StyleValue<double> TextRotate { get; }
     internal StyleValue<double> TextMaxAngle { get; }

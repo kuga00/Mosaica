@@ -11,7 +11,7 @@ using Mosaica.Style;
 namespace Mosaica.Rendering.Tests;
 
 [Collection("P0cD3Serial")]
-public sealed class PointLabelCandidateTests
+public sealed partial class PointLabelCandidateTests
 {
     [Theory]
     [InlineData(12.25, 1, true)]

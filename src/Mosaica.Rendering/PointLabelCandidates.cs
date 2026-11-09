@@ -1201,7 +1201,7 @@ internal sealed class PointLabelCandidatePlanner
                     continue;
                 }
 
-                var candidate = BuildCandidate(
+                var primaryCandidate = BuildCandidate(
                     item.Prepared,
                     label,
                     item.Placement,
@@ -1215,55 +1215,60 @@ internal sealed class PointLabelCandidatePlanner
                     hostingFrame,
                     presentationLease,
                     EvaluateStyle);
-                candidate = AttachCompositeIdentity(candidate, item.CompositeSource, label.Identity);
-                if (candidate is not null && hostingFrame is { } candidateFrame)
+                foreach (var variant in ExpandPointVariants(primaryCandidate, label,
+                             label.Layer.Symbol?.TextVariableAnchors.Count > 0 ? EvaluateStyle(label) : null,
+                             item.Placement, viewport, projector))
                 {
-                    if (candidate.Text is not null)
+                    var candidate = AttachCompositeIdentity(variant, item.CompositeSource, label.Identity);
+                    if (candidate is not null && hostingFrame is { } candidateFrame)
                     {
-                        RecordFrame(
-                            presentationLease,
-                            candidateFrame,
-                            LabelDiagnosticOutcome.Reached,
-                            LabelDiagnosticReason.CandidateBuilt,
-                            count: 1,
-                            groupId: candidate.Text.Candidate.GroupId,
-                            label: LabelTraceId.Create(
-                                label.Identity,
-                                item.Placement,
-                                item.Origin,
-                                LabelRole.Text),
-                            detail: $"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal};role=text");
+                        if (candidate.Text is not null)
+                        {
+                            RecordFrame(
+                                presentationLease,
+                                candidateFrame,
+                                LabelDiagnosticOutcome.Reached,
+                                LabelDiagnosticReason.CandidateBuilt,
+                                count: 1,
+                                groupId: candidate.Text.Candidate.GroupId,
+                                label: LabelTraceId.Create(
+                                    label.Identity,
+                                    item.Placement,
+                                    item.Origin,
+                                    LabelRole.Text),
+                                detail: $"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal};role=text");
+                        }
+
+                        if (candidate.Icon is not null)
+                        {
+                            RecordFrame(
+                                presentationLease,
+                                candidateFrame,
+                                LabelDiagnosticOutcome.Reached,
+                                LabelDiagnosticReason.CandidateBuilt,
+                                count: 1,
+                                groupId: candidate.Icon.Candidate.GroupId,
+                                label: LabelTraceId.Create(
+                                    label.Identity,
+                                    item.Placement,
+                                    item.Origin,
+                                    LabelRole.Icon),
+                                detail: $"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal};role=icon");
+                        }
+                    }
+                    if (candidate?.Text is not null)
+                    {
+                        RecordCandidateMaterialization(candidate.Text.Candidate);
+                        candidates.Add(candidate.Text);
+                        candidateOwners.Add(item.Prepared);
                     }
 
-                    if (candidate.Icon is not null)
+                    if (candidate?.Icon is not null)
                     {
-                        RecordFrame(
-                            presentationLease,
-                            candidateFrame,
-                            LabelDiagnosticOutcome.Reached,
-                            LabelDiagnosticReason.CandidateBuilt,
-                            count: 1,
-                            groupId: candidate.Icon.Candidate.GroupId,
-                            label: LabelTraceId.Create(
-                                label.Identity,
-                                item.Placement,
-                                item.Origin,
-                                LabelRole.Icon),
-                            detail: $"layer={label.Identity.DocumentLayerIndex};feature={label.Identity.FeatureStableOrdinal};role=icon");
+                        RecordCandidateMaterialization(candidate.Icon.Candidate);
+                        iconCandidates.Add(candidate.Icon);
+                        iconCandidateOwners.Add(item.Prepared);
                     }
-                }
-                if (candidate?.Text is not null)
-                {
-                    RecordCandidateMaterialization(candidate.Text.Candidate);
-                    candidates.Add(candidate.Text);
-                    candidateOwners.Add(item.Prepared);
-                }
-
-                if (candidate?.Icon is not null)
-                {
-                    RecordCandidateMaterialization(candidate.Icon.Candidate);
-                    iconCandidates.Add(candidate.Icon);
-                    iconCandidateOwners.Add(item.Prepared);
                 }
             }
 
@@ -4290,7 +4295,8 @@ internal sealed class PointLabelCandidatePlanner
             screenAnchor.X + collisionMaxX + style.TextPadding,
             screenAnchor.Y + collisionMaxY + style.TextPadding);
         bounds = ResizeCollisionBox(bounds, screenAnchor, style.TextSize, style.CollisionTextSize, style.TextPadding);
-        if (style.AvoidEdges && !InsideTileEdges(bounds, viewport, geometry, projector)) return false;
+        if (style.AvoidEdges && label.Layer.Symbol!.TextVariableAnchors.Count == 0
+            && !InsideTileEdges(bounds, viewport, geometry, projector)) return false;
 
         layout = new PointTextLayout(
             label.Identity,
@@ -4421,6 +4427,95 @@ internal sealed class PointLabelCandidatePlanner
 
     private static double? EvaluateCollisionSize(StyleValue<double> value, SymbolFeatureValues values, double bucket, double? shared) =>
         IsFeatureExpression(value) ? values.At(value, bucket, bucket + 1) : shared;
+
+    private static IEnumerable<CandidatePair> ExpandPointVariants(
+        CandidatePair? primary, PreparedLabelData label, FrameSymbolStyle? style,
+        TilePlacement placement, ViewportSnapshot viewport, ScreenProjector projector)
+    {
+        static bool FiniteCoordinates(double a, double b, double c, double d) =>
+            double.IsFinite(a) && double.IsFinite(b) && double.IsFinite(c) && double.IsFinite(d);
+
+        if (primary is null) yield break;
+        var symbol = label.Layer.Symbol!;
+        if (primary.Text is not { } text || style is null || symbol.TextVariableAnchors.Count == 0)
+        {
+            yield return primary;
+            yield break;
+        }
+
+        var source = text.Layout;
+        var collisionSize = style.CollisionTextSize ?? style.TextSize;
+        var layoutSize = collisionSize;
+        var bounds = text.Candidate.CollisionBounds;
+        var widthEm = (bounds.Right - bounds.Left - 2 * style.TextPadding) / collisionSize;
+        var heightEm = (bounds.Bottom - bounds.Top - 2 * style.TextPadding) / collisionSize;
+        var radial = Math.Max(0, symbol.TextRadialOffset);
+        var width = source.LineWidths.Max();
+        var height = source.LineAdvance * source.LineWidths.Count;
+        var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
+
+        for (var variantId = 0; variantId < symbol.TextVariableAnchors.Count; variantId++)
+        {
+            var anchor = symbol.TextVariableAnchors[variantId];
+            var (anchorX, anchorY) = AnchorOffset(anchor, 1, 1);
+            var horizontal = 0.5 + anchorX;
+            var vertical = 0.5 + anchorY;
+            var diagonal = horizontal != 0 && vertical != 0;
+            var distance = diagonal ? radial / Math.Sqrt(2) : radial;
+            var offsetX = Math.Sign(horizontal) * distance;
+            var offsetY = Math.Sign(vertical) * (distance - 7.0 / 24);
+            var shiftXEm = horizontal * (widthEm + 2 * style.TextPadding / layoutSize) + offsetX;
+            var shiftYEm = vertical * (heightEm + 2 * style.TextPadding / layoutSize) + offsetY;
+            var dx = style.TextSize * shiftXEm;
+            var dy = style.TextSize * shiftYEm;
+            var left = bounds.Left + collisionSize * shiftXEm;
+            var top = bounds.Top + collisionSize * shiftYEm;
+            var right = bounds.Right + collisionSize * shiftXEm;
+            var bottom = bounds.Bottom + collisionSize * shiftYEm;
+            if (!FiniteCoordinates(shiftXEm, shiftYEm, dx, dy)
+                || !FiniteCoordinates(left, top, right, bottom)) continue;
+            var collisionBounds = new CollisionBounds(left, top, right, bottom);
+            if (style.AvoidEdges && !InsideTileEdges(collisionBounds, viewport, geometry, projector)) continue;
+
+            // Reuse the shaped lines and glyph assets. Only their baselines change;
+            // line breaking and resource acquisition are independent of the anchor.
+            var glyphs = new List<PositionedGlyph>(source.Glyphs.Count);
+            var drawMinX = -width / 2 + dx;
+            var drawMaxX = width / 2 + dx;
+            var drawMinY = -height / 2 + dy;
+            var drawMaxY = height / 2 + dy;
+            var scale = style.TextSize / 24;
+            var finiteGlyphs = true;
+            foreach (var glyph in source.Glyphs)
+            {
+                var justifyShift = style.TextJustify == SymbolJustify.Auto
+                    ? horizontal * (source.LineWidths[glyph.LineIndex] - width) : 0;
+                var x = glyph.BaselineX + dx + justifyShift;
+                var y = glyph.BaselineY + dy;
+                if (!FiniteCoordinates(x, y, 0, 0))
+                {
+                    finiteGlyphs = false;
+                    break;
+                }
+                glyphs.Add(new PositionedGlyph(glyph.CodePoint, glyph.Glyph, x, y, glyph.LineIndex, glyph.LogicalCell));
+                drawMinX = Math.Min(drawMinX, x + glyph.Glyph.Left * scale);
+                drawMaxX = Math.Max(drawMaxX, x + (glyph.Glyph.Left + glyph.Glyph.Width) * scale);
+                drawMinY = Math.Min(drawMinY, y - glyph.Glyph.Top * scale);
+                drawMaxY = Math.Max(drawMaxY, y + (glyph.Glyph.Height - glyph.Glyph.Top) * scale);
+            }
+            if (!finiteGlyphs || !FiniteCoordinates(drawMinX, drawMinY, drawMaxX, drawMaxY)) continue;
+            var layout = new PointTextLayout(source.LabelIdentity, source.Placement, source.GroupId,
+                source.Text, source.FontStack, glyphs, source.TextSizeLogical, source.RotationDegreesScreen,
+                source.Color, source.HaloColor, source.Opacity, source.HaloWidth, source.HaloBlur,
+                source.OrderMode, source.ViewportYDrawOrder, source.LineWidths, source.LineAdvance,
+                new CollisionBounds(drawMinX, drawMinY, drawMaxX, drawMaxY));
+            var candidate = text.Candidate with { VariantId = variantId, CollisionBounds = collisionBounds };
+            var icon = primary.Icon is { } fixedIcon
+                ? new PointIconCandidate(fixedIcon.Candidate with { VariantId = variantId }, fixedIcon.Layout, fixedIcon.Origin)
+                : null;
+            yield return new CandidatePair(new PointTextCandidate(candidate, layout, text.Origin), icon);
+        }
+    }
 
     private static CollisionBounds ResizeCollisionBox(CollisionBounds bounds, ScreenPoint anchor, double displaySize,
         double? collisionSize, double padding)

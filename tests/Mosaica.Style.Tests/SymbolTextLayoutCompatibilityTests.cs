@@ -57,7 +57,7 @@ public sealed class SymbolTextLayoutCompatibilityTests
     [InlineData(""" "text-writing-mode":["literal",["horizontal"]] """, "text-writing-mode")]
     [InlineData(""" "symbol-placement":"line","text-anchor":"top","text-radial-offset":0.5 """, "text-radial-offset")]
     [InlineData(""" "symbol-placement":"line","text-rotation-alignment":"viewport","text-variable-anchor":["center"] """, "text-variable-anchor")]
-    [InlineData(""" "symbol-placement":"point","text-variable-anchor":["center"] """, "text-variable-anchor")]
+    [InlineData(""" "symbol-placement":"point","text-variable-anchor":["center"],"text-rotate":1 """, "text-variable-anchor")]
     [InlineData(""" "symbol-placement":{"stops":[[0,"line"],[16,"line-center"]]},"text-variable-anchor":["center"] """, "text-variable-anchor")]
     [InlineData(""" "symbol-placement":"line","text-variable-anchor":[] """, "text-variable-anchor")]
     [InlineData(""" "symbol-placement":"line","text-variable-anchor":["unknown"] """, "text-variable-anchor")]

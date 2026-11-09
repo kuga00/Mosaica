@@ -13,6 +13,53 @@ namespace Mosaica.Rendering.Tests;
 public sealed class S8bStraightLineTextTests
 {
     [Theory]
+    [InlineData(""" "text-writing-mode":["horizontal"] """, false)]
+    [InlineData(""" "text-writing-mode":["vertical"] """, false)]
+    [InlineData(""" "text-pitch-alignment":"viewport" """, true)]
+    [InlineData("""
+        "text-writing-mode":["horizontal","vertical"],"text-pitch-alignment":"viewport",
+        "text-variable-anchor":["center"],"text-radial-offset":0.5
+        """, true)]
+    public async Task AcceptedTextCompatibilityPropertiesPreserveCandidatePosition(string extra, bool line)
+    {
+        async Task<(ScreenPoint Anchor, CollisionBounds Bounds, (double X, double Y)[] Glyphs)> Candidate(string properties)
+        {
+            var placement = line ? "line-center" : "point";
+            var json = $$$"""
+                {"version":8,"glyphs":"glyphs","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[
+                {"id":"label","type":"symbol","source":"src","source-layer":"roads","layout":{
+                {{{properties}}}
+                "symbol-placement":"{{{placement}}}","text-field":"AA","text-font":["A"],"text-size":10}}]}
+                """;
+            var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+            await using var runtime = new SymbolPreparationRuntime(context, new NoopResolver(), GlyphBitmapLayout.Create(0, 0),
+                static () => { }, testHooks: new SymbolPreparationRuntimeTestHooks
+                {
+                    EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                    TryGetGlyph = (_, cp) => new GlyphRecord((uint)cp, ReadOnlyMemory<byte>.Empty, 7, 17, 7, 17, 2, -9, 13),
+                });
+            MvtGeometry geometry = line
+                ? new MvtLineGeometry([[new(0, 2048), new(4096, 2048)]])
+                : new MvtPointGeometry([new(2048, 2048)]);
+            var tile = new DecodedVectorTile([new DecodedLayer("roads", 2, 4096,
+                [new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>())])]);
+            using var prepared = runtime.PrepareTile("src", new(0, 0, 0), tile, new(1));
+            var candidate = Assert.Single(new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(0, new WorldXY(0, 0))).Candidates);
+            return (candidate.Candidate.ScreenAnchor, candidate.Candidate.CollisionBounds,
+                candidate.Layout.Glyphs.Select(glyph => (glyph.BaselineX, glyph.BaselineY)).ToArray());
+        }
+
+        var baseline = await Candidate("");
+        var compatible = await Candidate(extra + ",");
+        Assert.Equal(baseline.Anchor, compatible.Anchor);
+        Assert.Equal(baseline.Bounds, compatible.Bounds);
+        Assert.NotEmpty(compatible.Glyphs);
+        Assert.Equal(baseline.Glyphs, compatible.Glyphs);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task BaselineLineTableAAndCurvedLogicalBox(bool curved)

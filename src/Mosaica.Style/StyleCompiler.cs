@@ -1023,8 +1023,17 @@ public static class StyleCompiler
             return;
         }
 
+        int? verticalWritingOrdinal = null;
+        int? variableAnchorOrdinal = null;
+        var radialOffsetOrdinal = 0;
+        double? radialOffset = null;
+        var placementValid = true;
+        var anchorInputsValid = true;
+        var ordinal = 0;
+        List<(int Ordinal, StyleDiagnostic Diagnostic)>? layoutDiagnostics = null;
         foreach (var property in layout.EnumerateObject())
         {
+            ordinal++;
             var propertyPath = $"{path}.{property.Name}";
             try
             {
@@ -1091,6 +1100,29 @@ public static class StyleCompiler
                             ["left"] = SymbolAnchor.Left, ["right"] = SymbolAnchor.Right, ["top-left"] = SymbolAnchor.TopLeft,
                             ["top-right"] = SymbolAnchor.TopRight, ["bottom-left"] = SymbolAnchor.BottomLeft, ["bottom-right"] = SymbolAnchor.BottomRight,
                         });
+                        break;
+                    case "text-pitch-alignment":
+                        // Without camera pitch, all three alignments produce the same geometry.
+                        if (property.Value.ValueKind != JsonValueKind.String
+                            || property.Value.GetString() is not ("map" or "viewport" or "auto"))
+                            throw Error(StyleErrorCode.InvalidValue, propertyPath,
+                                "text-pitch-alignment must be the constant 'map', 'viewport', or 'auto'.");
+                        break;
+                    case "text-writing-mode":
+                        ValidateSymbolLayoutStrings(property.Value, propertyPath, "text-writing-mode",
+                            static mode => mode is "horizontal" or "vertical");
+                        if (property.Value.EnumerateArray().Any(mode => mode.GetString() == "vertical"))
+                            verticalWritingOrdinal = ordinal;
+                        break;
+                    case "text-variable-anchor":
+                        ValidateSymbolLayoutStrings(property.Value, propertyPath, "text-variable-anchor",
+                            static anchor => anchor is "center" or "left" or "right" or "top" or "bottom"
+                                or "top-left" or "top-right" or "bottom-left" or "bottom-right");
+                        variableAnchorOrdinal = ordinal;
+                        break;
+                    case "text-radial-offset":
+                        radialOffset = ReadFiniteDouble(property.Value, propertyPath);
+                        radialOffsetOrdinal = ordinal;
                         break;
                     case "text-offset":
                         values.TextOffset = ParseOffset(property.Value, propertyPath);
@@ -1186,11 +1218,54 @@ public static class StyleCompiler
             }
             catch (StyleCompileException exception)
             {
-                AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+                (layoutDiagnostics ??= []).Add((ordinal, new StyleDiagnostic(exception.Code,
+                    exception.JsonPath, exception.Message, RecoveryScope.Layer, DiagnosticDisposition.SkipLayer)));
+                if (property.Name == "symbol-placement") placementValid = false;
+                if (property.Name is "text-variable-anchor" or "text-radial-offset" or "text-offset" or "text-rotation-alignment")
+                    anchorInputsValid = false;
                 skipLayer = true;
             }
         }
 
+        if (placementValid && (verticalWritingOrdinal.HasValue || variableAnchorOrdinal.HasValue || radialOffset.HasValue))
+        {
+            var constantPlacement = values.Placement.TryGetConstant(out var placement);
+            if (anchorInputsValid && (variableAnchorOrdinal.HasValue || radialOffset.HasValue))
+            {
+                var alongLine = constantPlacement && (placement is SymbolPlacement.Line or SymbolPlacement.LineCenter)
+                    && values.TextRotationAlignment.TryGetConstant(out var alignment)
+                    && (alignment is SymbolRotationAlignment.Map or SymbolRotationAlignment.Auto);
+                var zeroTextOffset = values.TextOffset.TryGetConstant(out var offset) && offset[0] == 0 && offset[1] == 0;
+                if (!alongLine || !zeroTextOffset || (!variableAnchorOrdinal.HasValue && radialOffset != 0))
+                {
+                    var property = variableAnchorOrdinal.HasValue ? "text-variable-anchor" : "text-radial-offset";
+                    (layoutDiagnostics ??= []).Add((variableAnchorOrdinal ?? radialOffsetOrdinal,
+                        new StyleDiagnostic(StyleErrorCode.Unsupported, $"{path}.{property}",
+                            $"This use of '{property}' can change label placement and is unsupported; the layer was skipped.",
+                            RecoveryScope.Layer, DiagnosticDisposition.SkipLayer)));
+                    skipLayer = true;
+                }
+            }
+
+            // Nonconstant legacy placement may also place point labels.
+            if (verticalWritingOrdinal is { } writingOrdinal && (!constantPlacement || placement == SymbolPlacement.Point))
+                (layoutDiagnostics ??= []).Add((writingOrdinal,
+                    new StyleDiagnostic(StyleErrorCode.Unsupported, $"{path}.text-writing-mode",
+                        "Vertical text is drawn horizontally.", RecoveryScope.Property, DiagnosticDisposition.DefaultProperty)));
+        }
+
+        if (layoutDiagnostics is not null)
+            foreach (var (_, diagnostic) in layoutDiagnostics.OrderBy(static entry => entry.Ordinal))
+                diagnostics.Add(diagnostic);
+    }
+
+    private static void ValidateSymbolLayoutStrings(
+        JsonElement value, string path, string property, Func<string?, bool> isAllowed)
+    {
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() == 0
+            || value.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String || !isAllowed(item.GetString())))
+            throw Error(StyleErrorCode.InvalidValue, path,
+                $"'{property}' must be a non-empty constant array of supported names.");
     }
 
     private static void ParseSymbolPaint(

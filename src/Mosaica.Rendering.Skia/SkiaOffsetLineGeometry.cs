@@ -12,6 +12,7 @@ internal sealed class SkiaOffsetLineGeometry : IDisposable
     private readonly object _gate = new();
     private SKPath? _path;
     private IReadOnlyList<TileLocalPoint> _round = [];
+    private IReadOnlyList<int> _contourRoundJoinCounts = [];
     private double _offset;
     private float _scale;
     private bool _disposed;
@@ -75,11 +76,13 @@ internal sealed class SkiaOffsetLineGeometry : IDisposable
             {
                 var replacement = new SKPath();
                 var round = new List<TileLocalPoint>();
+                var contourRoundJoinCounts = new List<int>();
                 try
                 {
                     foreach (var contour in _contours)
                     {
                         var points = new TileLocalPoint[contour.Points.Length];
+                        var before = round.Count;
                         for (var i = 0; i < points.Length; i++)
                         {
                             points[i] = new(contour.Points[i].X + contour.Normals[i].X * offset / scale,
@@ -91,16 +94,18 @@ internal sealed class SkiaOffsetLineGeometry : IDisposable
                         for (var i = contour.Closed ? 0 : 1; i < (contour.Closed ? points.Length - 1 : points.Length); i++)
                             replacement.LineTo(ToFloat(points[i].X), ToFloat(points[i].Y));
                         if (contour.Closed) replacement.Close();
+                        contourRoundJoinCounts.Add(round.Count - before);
                     }
                 }
                 catch { replacement.Dispose(); throw; }
                 _path?.Dispose();
                 _path = replacement;
                 _round = round.AsReadOnly();
+                _contourRoundJoinCounts = contourRoundJoinCounts.AsReadOnly();
                 _offset = offset;
                 _scale = scale;
             }
-            return new Lease(_gate, _path, _round);
+            return new Lease(_gate, _path, _round, _contourRoundJoinCounts);
         }
         catch { Monitor.Exit(_gate); throw; }
     }
@@ -118,10 +123,12 @@ internal sealed class SkiaOffsetLineGeometry : IDisposable
         }
     }
 
-    internal sealed class Lease(object gate, SKPath path, IReadOnlyList<TileLocalPoint> round) : IDisposable
+    internal sealed class Lease(object gate, SKPath path, IReadOnlyList<TileLocalPoint> round,
+        IReadOnlyList<int> contourRoundJoinCounts) : IDisposable
     {
         internal IReadOnlyList<SKPath> Paths { get; } = [path];
         internal IReadOnlyList<TileLocalPoint> RoundJoinVertices { get; } = round;
+        internal IReadOnlyList<int> ContourRoundJoinCounts { get; } = contourRoundJoinCounts;
         public void Dispose() => Monitor.Exit(gate);
     }
 }

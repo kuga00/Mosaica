@@ -34,8 +34,9 @@ public sealed class LineOffsetGapStyleTests
     [InlineData("\"line-offset\":[\"get\",\"distance\"],\"line-dasharray\":[1,1]", "", "line-offset")]
     [InlineData("\"line-gap-width\":2", "\"line-cap\":\"square\"", "line-gap-width")]
     [InlineData("\"line-gap-width\":2", "\"line-cap\":\"round\"", "line-gap-width")]
-    [InlineData("\"line-gap-width\":2", "\"line-join\":\"round\",\"line-round-limit\":1.57", "line-gap-width")]
-    [InlineData("\"line-dasharray\":[5,5]", "\"line-join\":\"round\",\"line-round-limit\":1.57", "line-round-limit")]
+    [InlineData("\"line-gap-width\":2", "\"line-join\":\"round\",\"line-round-limit\":1.57,\"line-cap\":\"round\"", "line-gap-width")]
+    [InlineData("\"line-dasharray\":[5,5]", "\"line-join\":\"round\",\"line-round-limit\":1.57,\"line-cap\":\"square\"", "line-round-limit")]
+    [InlineData("\"line-dasharray\":[5,5]", "\"line-join\":\"round\",\"line-round-limit\":1.57,\"line-cap\":\"round\"", "line-round-limit")]
     public void UnsupportedCombinationsRemainSkipped(string paint, string layout, string property)
     {
         var style = Compile(paint, layout);

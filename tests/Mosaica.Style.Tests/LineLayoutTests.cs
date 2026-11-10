@@ -20,7 +20,7 @@ public sealed class LineLayoutTests
     [InlineData("\"line-sort-key\":[\"interpolate\",[\"linear\"],[\"zoom\"],10,[\"get\",\"order\"],14,3]", "line-sort-key")]
     [InlineData("\"line-round-limit\":[\"get\",\"limit\"]", "line-round-limit")]
     [InlineData("\"line-round-limit\":-1", "line-round-limit")]
-    [InlineData("\"line-round-limit\":1.57,\"line-join\":\"round\"", "line-round-limit", "\"line-dasharray\":[2,1]")]
+    [InlineData("\"line-round-limit\":1.57,\"line-join\":\"round\",\"line-cap\":\"round\"", "line-round-limit", "\"line-dasharray\":[2,1]")]
     public void UnsupportedLineLayoutSkipsWithPropertyDiagnostic(string layout, string property, string paint = "")
     {
         var style = Compile(layout, paint);

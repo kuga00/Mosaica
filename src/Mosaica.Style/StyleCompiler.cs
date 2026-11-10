@@ -674,8 +674,7 @@ public static class StyleCompiler
         var hasDash = !parsedLine.DashArray.TryGetConstant(out var lineDashes) || lineDashes.Count > 0;
         var hasOffset = !parsedLine.Offset.TryGetConstant(out var lineOffset) || lineOffset != 0;
         var hasGap = !parsedLine.GapWidth.TryGetConstant(out var lineGap) || lineGap != 0;
-        if ((hasOffset && hasDash) || (hasGap && (lineLayout.Cap != LineCap.Butt
-            || (lineLayout.Join == LineJoin.Round && lineLayout.RoundLimit > 1.05))))
+        if ((hasOffset && hasDash) || (hasGap && lineLayout.Cap != LineCap.Butt))
         {
             var property = hasOffset && hasDash ? "line-offset" : "line-gap-width";
             AddSkipLayerDiagnostic(diagnostics, StyleErrorCode.Unsupported, $"{path}.paint.{property}",
@@ -683,10 +682,10 @@ public static class StyleCompiler
             return null;
         }
         if (lineLayout.Join == LineJoin.Round && lineLayout.RoundLimit > 1.05
-            && (!parsedLine.DashArray.TryGetConstant(out var dash) || dash.Count > 0))
+            && hasDash && lineLayout.Cap != LineCap.Butt)
         {
             AddSkipLayerDiagnostic(diagnostics, StyleErrorCode.Unsupported, $"{path}.layout.line-round-limit",
-                "A round limit above 1.05 with round joins and dashes is unsupported; the layer was skipped.");
+                "A round limit above 1.05 with round joins and dashes requires butt caps; the layer was skipped.");
             return null;
         }
         return CompiledLayer.CreateLine(

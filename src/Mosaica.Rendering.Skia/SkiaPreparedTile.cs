@@ -58,6 +58,7 @@ public sealed class SkiaPreparedFeature
     internal DecodedFeature? FilterFeature { get; init; }
     internal FeaturePaintValues? FeaturePaint { get; init; }
     internal IReadOnlyList<TileLocalPoint> RoundJoinVertices { get; init; } = Array.Empty<TileLocalPoint>();
+    internal IReadOnlyList<int> ContourRoundJoinCounts { get; init; } = [];
     internal double? RoundLimit { get; init; }
     internal SkiaOffsetLineGeometry? OffsetGeometry { get; init; }
 }
@@ -299,6 +300,10 @@ internal static class SkiaPathBuilder
             var roundLimit = layer.TryGetConstantLineJoin(out var join) && join == LineJoin.Round && layer.LineRoundLimit > 1.05
                 ? layer.LineRoundLimit : (double?)null;
             var vertices = roundLimit.HasValue ? new List<TileLocalPoint>() : null;
+            List<int>? contourRoundJoinCounts = roundLimit.HasValue
+                && ((!layer.TryGetConstantLineGapWidth(out var fixedGap) || fixedGap > 0)
+                    || (!layer.TryGetConstantLineDashArray(out var fixedDash) || fixedDash.Count > 0))
+                ? [] : null;
             var paint = layer.TryGetConstantLineColor(out var lineColor)
                 && layer.TryGetConstantLineOpacity(out var lineOpacity)
                 && layer.TryGetConstantLineWidth(out var lineWidth)
@@ -311,7 +316,7 @@ internal static class SkiaPathBuilder
 
             return new SkiaPreparedFeature(
                 feature.Kind,
-                [CreateStrokePath(feature.Geometry, roundLimit, vertices)],
+                [CreateStrokePath(feature.Geometry, roundLimit, vertices, contourRoundJoinCounts)],
                 paint,
                 null)
             {
@@ -319,6 +324,7 @@ internal static class SkiaPathBuilder
                 FeaturePaint = layer.BindFeaturePaint(feature),
                 RoundLimit = roundLimit,
                 RoundJoinVertices = vertices is null ? Array.Empty<TileLocalPoint>() : vertices.AsReadOnly(),
+                ContourRoundJoinCounts = contourRoundJoinCounts is null ? [] : contourRoundJoinCounts.AsReadOnly(),
                 OffsetGeometry = layer.TryGetConstantLineOffset(out var fixedOffset) && fixedOffset == 0
                     ? null : new SkiaOffsetLineGeometry(feature.Geometry, roundLimit),
             };
@@ -364,7 +370,8 @@ internal static class SkiaPathBuilder
         }
     }
 
-    private static SKPath CreateStrokePath(MvtGeometry geometry, double? roundLimit, List<TileLocalPoint>? vertices)
+    private static SKPath CreateStrokePath(MvtGeometry geometry, double? roundLimit,
+        List<TileLocalPoint>? vertices, List<int>? contourRoundJoinCounts)
     {
         var path = new SKPath();
         try
@@ -374,14 +381,16 @@ internal static class SkiaPathBuilder
             {
                 foreach (var part in line.Lines)
                 {
-                    if (part.Count == 0) continue;
+                    // An isolated move can be replaced by the next move in Skia.
+                    // It has no butt stroke and must not occupy a contour index.
+                    if (part.Count == 0 || (contourRoundJoinCounts is not null && part.Count == 1)) continue;
                     path.MoveTo(ToFloat(part[0].X), ToFloat(part[0].Y));
                     for (var index = 1; index < part.Count; index++)
                         path.LineTo(ToFloat(part[index].X), ToFloat(part[index].Y));
                     if (roundLimit is { } limit)
                     {
                         var points = WithoutAdjacentDuplicates(part);
-                        AddRoundJoinVertices(points, points.Count, false, limit, vertices!);
+                        RecordRoundJoins(points, points.Count, false, limit);
                     }
                 }
             }
@@ -410,7 +419,14 @@ internal static class SkiaPathBuilder
                     path.LineTo(ToFloat(points[index].X), ToFloat(points[index].Y));
                 path.Close();
                 if (roundLimit is { } limit)
-                    AddRoundJoinVertices(points, count, true, limit, vertices!);
+                    RecordRoundJoins(points, count, true, limit);
+            }
+
+            void RecordRoundJoins(IReadOnlyList<TileLocalPoint> points, int count, bool closed, double limit)
+            {
+                var before = vertices!.Count;
+                AddRoundJoinVertices(points, count, closed, limit, vertices);
+                contourRoundJoinCounts?.Add(vertices.Count - before);
             }
         }
         catch

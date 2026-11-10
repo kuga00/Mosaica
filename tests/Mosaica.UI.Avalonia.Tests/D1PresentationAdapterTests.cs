@@ -12751,7 +12751,10 @@ public sealed class D1PresentationAdapterTests
               {"id":"line-b","type":"symbol","source":"a","source-layer":"roads","layout":{"symbol-placement":"line","symbol-spacing":512,"text-field":"B","text-font":["Test"],"text-size":24,"text-line-height":1,"text-anchor":"top-left"},"paint":{"text-color":"#0000ff"}}]}
             """;
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
-        Assert.Empty(context.Style.Diagnostics);
+        var diagnostic = Assert.Single(context.Style.Diagnostics);
+        Assert.Equal(DiagnosticDisposition.DefaultProperty, diagnostic.Disposition);
+        Assert.Equal("layers[1].layout", diagnostic.JsonPath);
+        Assert.Equal("Vertical line text is drawn horizontally.", diagnostic.Message);
         var runtime = new StyleRuntimeBinding(context, new FoundGlyphResolver(), diagnosticSink: sink);
         var payload = MvtTile("points", 512,
                 MvtFeature(1, [MoveTo(1), ZigZag(256), ZigZag(320)]))

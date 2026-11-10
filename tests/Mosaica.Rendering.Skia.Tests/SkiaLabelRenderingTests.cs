@@ -43,25 +43,78 @@ public sealed class SkiaLabelRenderingTests
         Assert.Equal(cjk.Pixels, (await RenderPointWritingMode("日本語", "horizontal")).Pixels);
     }
 
+    [Fact]
+    public async Task VerticalLineGlyphCommandsHaveReferenceBitmapCorners()
+    {
+        var rendered = await RenderPointWritingMode("山a", null, line: true);
+        var glyphs = rendered.Placement.Glyphs;
+        Assert.Equal(2, glyphs.Count);
+        Assert.Equal([0d, 90d], rendered.Placement.GlyphRotations);
+        AssertCorners(0, -9, -25, 5, -1);
+        AssertCorners(1, -8, 3, 16, 17);
+        Assert.Contains(rendered.Pixels, pixel => pixel.Alpha > 0);
+
+        void AssertCorners(int i, double left, double top, double right, double bottom)
+        {
+            var glyph = glyphs[i];
+            var rect = SkiaTileRenderer.ComputeGlyphDestination(glyph, 1, paddingX: 3, paddingY: 3);
+            var theta = rendered.Placement.GlyphRotations[i] * Math.PI / 180;
+            var points = new[] { (rect.Left, rect.Top), (rect.Right, rect.Top), (rect.Right, rect.Bottom), (rect.Left, rect.Bottom) }
+                .Select(p =>
+                {
+                    var x = p.Item1 - glyph.BaselineX;
+                    var y = p.Item2 - glyph.BaselineY;
+                    return (X: glyph.BaselineX + x * Math.Cos(theta) - y * Math.Sin(theta),
+                        Y: glyph.BaselineY + x * Math.Sin(theta) + y * Math.Cos(theta));
+                }).ToArray();
+            Assert.Equal(left, points.Min(p => p.X), 6);
+            Assert.Equal(top, points.Min(p => p.Y), 6);
+            Assert.Equal(right, points.Max(p => p.X), 6);
+            Assert.Equal(bottom, points.Max(p => p.Y), 6);
+        }
+    }
+
+    [Theory]
+    [InlineData("123")]
+    [InlineData("ABC")]
+    public async Task HorizontalLinePixelsAreUnchangedForLabelsWithoutAVerticalAlternative(string text)
+    {
+        var actual = await RenderPointWritingMode(text, null, line: true);
+        var expected = await RenderPointWritingMode(text, null, line: true, keepUpright: false);
+        // The fixture's source path is downward; compare against the same shape
+        // with the path reversed so the existing horizontal flip is preserved.
+        Assert.Contains(actual.Pixels, pixel => pixel.Alpha > 0);
+        Assert.Equal(expected.Pixels, actual.Pixels);
+    }
+
     private static async Task<(LabelPlacementResult Placement, SKColor[] Pixels)> RenderPointWritingMode(
-        string text, string? mode)
+        string text, string? mode, bool line = false, bool keepUpright = true)
     {
         var writingMode = mode is null ? "" : $",\"text-writing-mode\":[\"{mode}\"]";
+        var lineLayout = line ? $",\"symbol-placement\":\"line-center\",\"text-keep-upright\":{(keepUpright ? "true" : "false")}" : "";
+        var anchor = line ? "center" : "top-left";
         var style = $$$"""
             {"version":8,"glyphs":"glyphs","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[
             {"id":"labels","type":"symbol","source":"src","source-layer":"places",
              "layout":{"text-field":"{{{text}}}","text-font":["A"],"text-size":24,"text-padding":0,
-             "text-line-height":1,"text-anchor":"top-left"{{{writingMode}}}}}]}
+             "text-line-height":1,"text-anchor":"{{{anchor}}}"{{{writingMode}}}{{{lineLayout}}}}}]}
             """;
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(style), new StyleBaseLocation("point-writing-mode"));
-        var bitmapBytes = Enumerable.Repeat((byte)255, 96).ToArray();
+        var bitmapBytes = Enumerable.Repeat((byte)255, line ? 14 * 24 : 96).ToArray();
         await using var runtime = new SymbolPreparationRuntime(context, new FixtureGlyphResolver([]),
-            GlyphBitmapLayout.Create(0, 0), static () => { }, testHooks: new SymbolPreparationRuntimeTestHooks
+            GlyphBitmapLayout.Create(line ? 3 : 0, line ? 3 : 0), static () => { }, testHooks: new SymbolPreparationRuntimeTestHooks
             {
                 EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
-                TryGetGlyph = (_, codePoint) => new GlyphRecord((uint)codePoint, bitmapBytes, 8, 12, 8, 12, 3, -2, 8),
+                TryGetGlyph = (_, codePoint) => line
+                    ? new GlyphRecord((uint)codePoint, bitmapBytes, 14, 24, 8, 18, 1, -4, 14)
+                    : new GlyphRecord((uint)codePoint, bitmapBytes, 8, 12, 8, 12, 3, -2, 8),
             });
-        var feature = new DecodedFeature(null, new MvtPointGeometry([new TileLocalPoint(256, 256)]),
+        MvtGeometry geometry = line
+            ? keepUpright
+                ? new MvtLineGeometry([[new(256, 176), new(256, 336)]])
+                : new MvtLineGeometry([[new(256, 336), new(256, 176)]])
+            : new MvtPointGeometry([new TileLocalPoint(256, 256)]);
+        var feature = new DecodedFeature(null, geometry,
             new Dictionary<string, MvtValue>());
         var renderer = new SkiaTileRenderer();
         using var tile = new SkiaSymbolTilePreparer(renderer, runtime).PrepareTile("src", new(0, 0, 0),

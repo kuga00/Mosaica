@@ -199,6 +199,19 @@ internal sealed class DiscreteStopsStyleValue<T> : StyleValue<T>
         return false;
     }
 
+    internal bool AnyReachableValue(Predicate<T> matches)
+    {
+        // The first declaration also applies below the first zoom.
+        if (matches(_stops[0].Value)) return true;
+        for (var i = 1; i < _stops.Count; i++)
+        {
+            // At a duplicate zoom only the last declaration can be selected.
+            if (i + 1 < _stops.Count && _stops[i].Zoom == _stops[i + 1].Zoom) continue;
+            if (matches(_stops[i].Value)) return true;
+        }
+        return false;
+    }
+
     internal override EvaluationResult<T> Evaluate(StyleEvaluationContext context)
     {
         var value = _stops[0].Value;

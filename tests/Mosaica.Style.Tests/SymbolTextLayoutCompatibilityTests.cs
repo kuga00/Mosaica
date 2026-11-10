@@ -3,6 +3,53 @@ namespace Mosaica.Style.Tests;
 public sealed class SymbolTextLayoutCompatibilityTests
 {
     [Theory]
+    [InlineData(""" "symbol-placement":"line" """, true, false)]
+    [InlineData(""" "symbol-placement":"line-center","text-rotation-alignment":"map","text-writing-mode":["horizontal"] """, true, false)]
+    [InlineData(""" "symbol-placement":"line-center","text-variable-anchor":["center"],"text-radial-offset":0.5 """, true, false)]
+    [InlineData(""" "symbol-placement":"line","text-keep-upright":false """, false, false)]
+    [InlineData(""" "symbol-placement":"line","text-rotation-alignment":"viewport","icon-image":"marker" """, false, false)]
+    [InlineData(""" "symbol-placement":"line","text-rotate":10 """, false, true)]
+    [InlineData(""" "symbol-placement":"line","text-anchor":"left" """, false, true)]
+    [InlineData(""" "symbol-placement":"line","text-anchor":["match",["get","kind"],"centered","center","left"] """, false, true)]
+    [InlineData(""" "symbol-placement":"line","text-offset":[0,0.15] """, false, true)]
+    [InlineData(""" "symbol-placement":"line","icon-image":"marker","text-offset":[0,0.15] """, false, true)]
+    public void VerticalLineWritingModeAdmitsOnlyCenteredMapAlignedText(string layout, bool vertical, bool warns)
+    {
+        var style = Compile(layout + """, "text-field":"山" """);
+        Assert.Equal(vertical, Assert.Single(style.Layers).Symbol!.VerticalLineText);
+        if (warns)
+        {
+            var diagnostic = Assert.Single(style.Diagnostics);
+            Assert.Equal(DiagnosticDisposition.DefaultProperty, diagnostic.Disposition);
+            Assert.Equal("Vertical line text is drawn horizontally.", diagnostic.Message);
+        }
+        else Assert.Empty(style.Diagnostics);
+    }
+
+    [Theory]
+    [InlineData(""" [[0,"point"],[10,"line"]] """, "map", true, "")]
+    [InlineData(""" [[0,"point"],[10,"line-center"]] """, "auto", true, "")]
+    [InlineData(""" [[0,"point"],[10,"line"]] """, "viewport", false, "")]
+    [InlineData(""" [[0,"point"],[10,"line"],[10,"point"]] """, "map", false, "")]
+    [InlineData(""" [[0,"point"],[0,"line"],[0,"point"]] """, "map", false, "")]
+    [InlineData(""" [[0,"line"],[0,"point"]] """, "map", true, "")]
+    [InlineData(""" [[0,"point"],[10,"line"]] """, "map", true, """, "text-offset":[0,0.15]""")]
+    public void VerticalLineStopsWarnOnceOnlyForAReachableLinePlacement(string stops, string alignment, bool warns, string extra)
+    {
+        var style = Compile($$$"""
+            "symbol-placement":{"stops":{{{stops}}}},"text-rotation-alignment":"{{{alignment}}}","text-field":"山"{{{extra}}}
+            """);
+        Assert.False(Assert.Single(style.Layers).Symbol!.VerticalLineText);
+        if (warns)
+        {
+            var diagnostic = Assert.Single(style.Diagnostics);
+            Assert.Equal(DiagnosticDisposition.DefaultProperty, diagnostic.Disposition);
+            Assert.Equal("Vertical line text is drawn horizontally.", diagnostic.Message);
+        }
+        else Assert.Empty(style.Diagnostics);
+    }
+
+    [Theory]
     [InlineData("map")]
     [InlineData("viewport")]
     [InlineData("auto")]

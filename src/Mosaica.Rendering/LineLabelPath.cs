@@ -122,6 +122,12 @@ internal sealed class LineLabelScreenPart
 
     internal LineLabelSample TrySample(double distanceLogical) => Sample(distanceLogical);
 
+    internal ScreenPoint SegmentEndAt(double distanceLogical)
+    {
+        ValidateDistance(distanceLogical);
+        return _segments[FindSegment(distanceLogical)].End;
+    }
+
     private void ValidateDistance(double distanceLogical)
     {
         if (!double.IsFinite(distanceLogical)

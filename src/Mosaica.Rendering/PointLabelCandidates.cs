@@ -1676,6 +1676,7 @@ internal sealed class PointLabelCandidatePlanner
         var prerequisiteSnapshotDigest = 14695981039346656037UL;
         var textPrerequisiteDigest = 0UL;
         int? missingCodePoint = null;
+        int? missingVerticalCodePoint = null;
         LabelDiagnosticReason? lineFailureReason = null;
         if (textRequested && textAdmission == TextWorkingSetAdmission.Selected
             && !TryBuildLineTextShapeTemplate(
@@ -1685,6 +1686,7 @@ internal sealed class PointLabelCandidatePlanner
                 out shape,
                 out textPrerequisiteDigest,
                 out missingCodePoint,
+                out missingVerticalCodePoint,
                 out lineFailureReason))
         {
             if (missingCodePoint is { } unresolvedCodePoint && lineFailureReason is null)
@@ -1730,6 +1732,14 @@ internal sealed class PointLabelCandidatePlanner
         else if (shape is not null)
         {
             prerequisiteSnapshotDigest = HashUInt64(textPrerequisiteDigest, prerequisiteSnapshotDigest);
+            if (missingVerticalCodePoint is { } codePoint && (hostingFrame is not null || presentationLease is not null))
+            {
+                RecordFrame(presentationLease, hostingFrame, LabelDiagnosticOutcome.Rejected,
+                    LabelDiagnosticReason.MissingVerticalLineGlyph,
+                    label: LabelTraceId.Create(label.Identity, placement, origin, LabelRole.Text),
+                    detail: "vertical line glyph is unavailable in the label's horizontal glyph ranges",
+                    assetRequest: FormatGlyphRequest(text!, codePoint), missingCodePoint: codePoint);
+            }
         }
 
         LineIconShapeTemplate? iconShape = null;
@@ -2032,7 +2042,7 @@ internal sealed class PointLabelCandidatePlanner
         var overscaling = Math.Pow(2, Math.Max(placement.Tile.Z, Math.Floor(viewport.Camera.Zoom)) - placement.Tile.Z);
         var ratio = 8192 / (512 * overscaling);
         var scale = 512 * Math.Pow(2, viewport.Camera.Zoom - placement.Tile.Z) / 8192;
-        var width = Math.Max(shape is null ? 0 : shape.LineWidths.DefaultIfEmpty(0).Max() * 24 / style.TextSize,
+        var width = Math.Max(shape is null ? 0 : (shape.Vertical?.AnchorWidth ?? shape.LineWidths.DefaultIfEmpty(0).Max()) * 24 / style.TextSize,
             icon is null ? 0 : icon.Slice.PixelWidth / icon.Slice.PixelRatio);
         var instances = new List<LineRepeatInstance>();
         var parts = new List<LineRepeatPartPlan>();
@@ -2655,11 +2665,13 @@ internal sealed class PointLabelCandidatePlanner
         out LineTextShapeTemplate template,
         out ulong prerequisiteSnapshotDigest,
         out int? missingCodePoint,
+        out int? missingVerticalCodePoint,
         out LabelDiagnosticReason? lineFailureReason)
     {
         template = null!;
         prerequisiteSnapshotDigest = 14695981039346656037UL;
         missingCodePoint = null;
+        missingVerticalCodePoint = null;
         lineFailureReason = null;
         var text = label.Text!;
         if (!double.IsFinite(style.TextSize) || style.TextSize <= 0.0
@@ -2791,6 +2803,9 @@ internal sealed class PointLabelCandidatePlanner
                 record.CodePoint, record.Glyph, x, y, record.LineIndex, record.LogicalCell));
         }
 
+        var vertical = label.Layer.Symbol!.VerticalLineText && VerticalPointText.HasUprightCharacter(text.CodePoints)
+            ? BuildVerticalLineShape(prepared, text, drawable, scale, letterGap, out missingVerticalCodePoint)
+            : null;
         template = new LineTextShapeTemplate(
             text.ResolvedText,
             text.FontStack,
@@ -2813,8 +2828,37 @@ internal sealed class PointLabelCandidatePlanner
                 drawMinX - logicalMinX + logicalAnchorX + offsetX,
                 drawMinY - logicalMinY + logicalAnchorY + offsetY,
                 drawMaxX - logicalMinX + logicalAnchorX + offsetX,
-                drawMaxY - logicalMinY + logicalAnchorY + offsetY));
+                drawMaxY - logicalMinY + logicalAnchorY + offsetY),
+            vertical);
         return true;
+    }
+
+    private VerticalLineText.Shape? BuildVerticalLineShape(PreparedSymbolTileData prepared, PreparedTextData text,
+        IReadOnlyList<GlyphItem> horizontal, double scale, double letterGap, out int? missingCodePoint)
+    {
+        missingCodePoint = null;
+        var characters = VerticalLineText.Analyze(text.CodePoints);
+        var glyphs = new GlyphRecord[characters.Length];
+        var resolved = new Dictionary<int, GlyphRecord>();
+        foreach (var item in horizontal) resolved.TryAdd(item.CodePoint, item.Glyph);
+        for (var i = 0; i < characters.Length; i++)
+        {
+            var codePoint = characters[i].CodePoint;
+            if (!resolved.TryGetValue(codePoint, out var glyph))
+            {
+                var range = GlyphAssetManager.GenerateRange(codePoint);
+                // Never let a ready range belonging to another label enlarge this label's requirements.
+                if (!text.GlyphRequests.Any(request => string.Equals(request.Range, range, StringComparison.Ordinal))
+                    || !_runtime.TryGetGlyph(prepared, text.FontStack, codePoint, out glyph))
+                {
+                    missingCodePoint = codePoint;
+                    return null;
+                }
+                resolved.Add(codePoint, glyph);
+            }
+            glyphs[i] = glyph;
+        }
+        return VerticalLineText.Build(characters, glyphs, scale, letterGap);
     }
 
     private bool TryBuildLineIconShapeTemplate(
@@ -2975,6 +3019,18 @@ internal sealed class PointLabelCandidatePlanner
             }
             else
             {
+                if (shape.Vertical is { } vertical)
+                {
+                    var scale = style.TextSize / 24;
+                    if (!VerticalLineText.TryGetHorizontalDirection(shape.Glyphs, screenPart,
+                            instance.DistanceLogical, scale, out var steep)
+                        || (steep && !VerticalLineText.TryPlace(vertical, screenPart,
+                            instance.DistanceLogical, screenAnchor, scale, out curvedGlyphs)))
+                    {
+                        curveFailureReason = LabelDiagnosticReason.CurvedTextPathTooShort;
+                        return false;
+                    }
+                }
                 var layout = new PointTextLayout(
                     label.Identity, placement, groupId, shape.Text, shape.FontStack, shape.Glyphs,
                     style.TextSize, angle, style.TextColor, style.TextHaloColor, style.TextOpacity,
@@ -4960,7 +5016,8 @@ internal sealed class PointLabelCandidatePlanner
             double logicalAnchorY,
             double offsetX,
             double offsetY,
-            CollisionBounds unrotatedBounds)
+            CollisionBounds unrotatedBounds,
+            VerticalLineText.Shape? vertical)
         {
             Text = text ?? throw new ArgumentNullException(nameof(text));
             FontStack = Snapshot(fontStack);
@@ -4997,6 +5054,7 @@ internal sealed class PointLabelCandidatePlanner
             OffsetX = offsetX;
             OffsetY = offsetY;
             UnrotatedBounds = unrotatedBounds;
+            Vertical = vertical;
         }
 
         internal string Text { get; }
@@ -5017,6 +5075,7 @@ internal sealed class PointLabelCandidatePlanner
         internal double OffsetX { get; }
         internal double OffsetY { get; }
         internal CollisionBounds UnrotatedBounds { get; }
+        internal VerticalLineText.Shape? Vertical { get; }
 
         private static IReadOnlyList<T> Snapshot<T>(IReadOnlyList<T> values)
         {

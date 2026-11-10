@@ -1310,6 +1310,27 @@ public static class StyleCompiler
             }
         }
 
+        static bool IsLine(SymbolPlacement placement) => placement is SymbolPlacement.Line or SymbolPlacement.LineCenter;
+        var constantLine = values.Placement.TryGetConstant(out var linePlacement) && IsLine(linePlacement);
+        var placementStops = values.Placement as DiscreteStopsStyleValue<SymbolPlacement>;
+        if (!skipLayer && (constantLine || placementStops is not null)
+            && values.TextRotationAlignment.TryGetConstant(out var lineAlignment)
+            && lineAlignment is SymbolRotationAlignment.Auto or SymbolRotationAlignment.Map
+            && values.TextKeepUpright.TryGetConstant(out var keepLineUpright) && keepLineUpright
+            && (!values.TextField.TryGetConstant(out var lineText) || lineText.Length != 0))
+        {
+            var compatibleGeometry = values.TextRotate.TryGetConstant(out var lineRotate) && lineRotate == 0
+                && values.TextOffset.TryGetConstant(out var lineOffset) && lineOffset[0] == 0 && lineOffset[1] == 0
+                && values.IconImage.TryGetConstant(out var lineIcon) && lineIcon.Length == 0;
+            values.VerticalLineText = constantLine && compatibleGeometry
+                && values.TextAnchor.TryGetConstant(out var lineAnchor) && lineAnchor == SymbolAnchor.Center;
+            var lineFromStops = placementStops?.AnyReachableValue(IsLine) == true;
+            if ((constantLine && !values.VerticalLineText) || lineFromStops)
+                (layoutDiagnostics ??= []).Add((ordinal + 1,
+                    new StyleDiagnostic(StyleErrorCode.Unsupported, path,
+                        "Vertical line text is drawn horizontally.", RecoveryScope.Property, DiagnosticDisposition.DefaultProperty)));
+        }
+
         if (layoutDiagnostics is not null)
             foreach (var (_, diagnostic) in layoutDiagnostics.OrderBy(static entry => entry.Ordinal))
                 diagnostics.Add(diagnostic);
@@ -3313,6 +3334,7 @@ public static class StyleCompiler
         internal IReadOnlyList<SymbolAnchor> TextVariableAnchors { get; set; } = [];
         internal double TextRadialOffset { get; set; }
         internal bool VerticalPointText { get; set; }
+        internal bool VerticalLineText { get; set; }
         internal StyleValue<IReadOnlyList<double>> TextOffset { get; set; } = StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(new[] { 0.0, 0.0 }));
         internal StyleValue<double> TextRotate { get; set; } = StyleValue<double>.Constant(0.0);
         internal StyleValue<double> TextMaxAngle { get; set; } = StyleValue<double>.Constant(45.0);
@@ -3345,7 +3367,7 @@ public static class StyleCompiler
             IconImage, IconSize, IconRotate, IconKeepUpright, IconAnchor, IconOffset, IconPadding, IconRotationAlignment,
             IconAllowOverlap, IconIgnorePlacement, IconOptional,
             paint.TextColor, paint.TextOpacity, paint.TextHaloColor, paint.TextHaloWidth, paint.TextHaloBlur, paint.IconOpacity,
-            TextVariableAnchors, TextRadialOffset, VerticalPointText);
+            TextVariableAnchors, TextRadialOffset, VerticalPointText, VerticalLineText);
     }
 
     private sealed class ParsedSymbolPaint

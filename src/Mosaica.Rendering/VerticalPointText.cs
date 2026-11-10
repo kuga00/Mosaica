@@ -6,7 +6,7 @@ internal static class VerticalPointText
     internal static bool HasUprightCharacter(IReadOnlyList<int> codePoints)
     {
         foreach (var codePoint in codePoints)
-            if (Contains(Upright, codePoint)) return true;
+            if (IsUprightCharacter(codePoint)) return true;
         return false;
     }
 
@@ -29,9 +29,15 @@ internal static class VerticalPointText
 
     // ECMAScript whitespace and Script=Arabic match the reference point shaping.
     internal static bool StaysUpright(int codePoint) =>
-        codePoint is not (>= 0x9 and <= 0xD or 0x20 or 0xA0 or 0x1680 or >= 0x2000 and <= 0x200A
-            or 0x2028 or 0x2029 or 0x202F or 0x205F or 0x3000 or 0xFEFF)
-        && !Contains(Arabic, codePoint);
+        !IsWhitespace(codePoint) && !IsComplexShaping(codePoint);
+
+    internal static bool IsWhitespace(int codePoint) =>
+        codePoint is >= 0x9 and <= 0xD or 0x20 or 0xA0 or 0x1680 or >= 0x2000 and <= 0x200A
+            or 0x2028 or 0x2029 or 0x202F or 0x205F or 0x3000 or 0xFEFF;
+
+    internal static bool IsComplexShaping(int codePoint) => Contains(Arabic, codePoint);
+
+    internal static bool IsUprightCharacter(int codePoint) => Contains(Upright, codePoint);
 
     private static bool AllowsPunctuationReplacement(int codePoint) =>
         Contains(Upright, codePoint) || Contains(Neutral, codePoint) || VerticalPunctuation(codePoint) != codePoint;
@@ -52,7 +58,7 @@ internal static class VerticalPointText
     }
 
     // Compatibility mappings from MapLibre GL JS v6.16.0, src/util/verticalize_punctuation.ts.
-    private static int VerticalPunctuation(int codePoint) => codePoint switch
+    internal static int VerticalPunctuation(int codePoint) => codePoint switch
     {
         0x21 => 0xFE15,
         0x23 => 0xFF03,

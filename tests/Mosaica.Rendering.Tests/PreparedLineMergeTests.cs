@@ -69,7 +69,17 @@ public sealed class PreparedLineMergeTests
             "symbol-placement":PLACEMENT,"text-field":"{name}","text-font":["A"],"text-transform":"TRANSFORM","icon-image":"{icon}"}}]}
             """.Replace("PLACEMENT", placement, StringComparison.Ordinal).Replace("TRANSFORM", transform, StringComparison.Ordinal);
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
-        Assert.Empty(context.Style.Diagnostics);
+        if (placement != "\"point\"")
+        {
+            // The line placements warn about the horizontal fallback without changing merge behavior.
+            var diagnostic = Assert.Single(context.Style.Diagnostics);
+            Assert.Equal(DiagnosticDisposition.DefaultProperty, diagnostic.Disposition);
+            Assert.Equal("Vertical line text is drawn horizontally.", diagnostic.Message);
+        }
+        else
+        {
+            Assert.Empty(context.Style.Diagnostics);
+        }
         var sink = new Sink();
         var collector = new LabelPathDiagnosticCollector();
         LabelPathDiagnosticRegistrationToken? registration = null;

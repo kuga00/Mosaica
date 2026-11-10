@@ -109,6 +109,7 @@ internal enum LabelDiagnosticReason
     NoRenderBeforeRetire,
     ObserverFault,
     InconclusiveTruncated,
+    MissingVerticalLineGlyph,
 }
 
 /// <summary>Terminal state of one presentation lifetime, kept separate from stage events.</summary>

@@ -49,21 +49,18 @@ public class StyleCompilerTests
     }
 
     [Theory]
-    [InlineData("2")]
     [InlineData("-1")]
     [InlineData("\"0\"")]
     [InlineData("null")]
     [InlineData("false")]
-    [InlineData("{\"stops\":[[0,0],[20,0]]}")]
-    [InlineData("[\"literal\",0]")]
-    public void UnsupportedLineGapStillSkipsLayer(string gap)
+    public void InvalidLineGapStillSkipsLayer(string gap)
     {
         var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(
             ",\"paint\":{\"line-gap-width\":" + gap + "}", "line"));
         Assert.Empty(style.Layers);
         var diagnostic = Assert.Single(style.Diagnostics);
         Assert.Equal("layers[0].paint.line-gap-width", diagnostic.JsonPath);
-        Assert.Equal(StyleErrorCode.Unsupported, diagnostic.Code);
+        Assert.Equal(StyleErrorCode.InvalidValue, diagnostic.Code);
         Assert.Equal(RecoveryScope.Layer, diagnostic.Scope);
         Assert.Equal(DiagnosticDisposition.SkipLayer, diagnostic.Disposition);
     }

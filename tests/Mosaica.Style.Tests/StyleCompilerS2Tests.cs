@@ -260,8 +260,9 @@ public sealed class StyleCompilerS2Tests
         Assert.Equal(["road_minor"], restored);
         Assert.Equal("road_minor", sourceLayers[70]["id"]!.GetValue<string>());
         Assert.Contains(compiledFillLine, layer => layer.Id == "road_minor");
-        Assert.Equal(109, compiledFillLine.Count(layer => layer.Id != "road_minor"));
-        Assert.Equal(110, compiledFillLine.Length);
+        Assert.Contains(compiledFillLine, layer => layer.Id == "waterway-bridge-case");
+        Assert.Equal(110, compiledFillLine.Count(layer => layer.Id != "road_minor"));
+        Assert.Equal(111, compiledFillLine.Length);
         Assert.DoesNotContain(style.Diagnostics, d =>
             d.Disposition == DiagnosticDisposition.SkipLayer
             && d.JsonPath.Contains(".filter", StringComparison.Ordinal));
@@ -292,13 +293,12 @@ public sealed class StyleCompilerS2Tests
                 layer["paint"] is JsonObject paint && paint.ContainsKey("line-gap-width") && IsFillOrLine(layer)
                     ? new[] { $"layers[{index}].paint.line-gap-width" } : [])
             .Where(path => !expectedPaintSkipPaths.Contains(path, StringComparer.Ordinal)).ToArray();
-        Assert.Equal(["layers[70].paint.line-gap-width"], oldGapSkipPaths);
+        Assert.Equal(["layers[70].paint.line-gap-width", "layers[82].paint.line-gap-width"], oldGapSkipPaths);
     }
 
     private static bool IsUnsupportedPaint(JsonObject layer, KeyValuePair<string, JsonNode?> property) =>
         property.Key == "fill-pattern" || property.Key == "line-gap-width"
-        && !(layer["type"]?.GetValue<string>() == "line" && property.Value is JsonValue number
-            && number.TryGetValue<double>(out var gap) && double.IsFinite(gap) && gap == 0);
+        && layer["type"]?.GetValue<string>() != "line";
 
     [Fact]
     public void FilterDiagnosticsFollowPropertyOccurrenceOrderAndLayerIsSkippedOnce()

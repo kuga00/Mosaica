@@ -48,15 +48,20 @@ internal sealed class FeaturePaintValues
     private readonly BoundPaintValue<StyleColor>? _outline;
     private readonly BoundPaintValue<double>? _opacity;
     private readonly BoundPaintValue<double>? _width;
+    private readonly BoundPaintValue<double>? _offset;
+    private readonly BoundPaintValue<double>? _gapWidth;
 
     internal FeaturePaintValues(DecodedFeature feature, StyleValue<StyleColor> color, StyleValue<double> opacity,
-        StyleValue<double>? width = null, StyleValue<StyleColor>? outline = null)
+        StyleValue<double>? width = null, StyleValue<StyleColor>? outline = null,
+        StyleValue<double>? offset = null, StyleValue<double>? gapWidth = null)
     {
         _color = Bind(color, feature, new StyleColor(0, 0, 0, 255), CompositeColor);
         _outline = ReferenceEquals(outline, color) ? _color
             : outline is null ? null : Bind(outline, feature, new StyleColor(0, 0, 0, 255), CompositeColor);
         _opacity = Bind(opacity, feature, 1d, StyleValueInterpolation.Number);
         _width = width is null ? null : Bind(width, feature, 1d, StyleValueInterpolation.Number);
+        _offset = offset is null ? null : Bind(offset, feature, 0d, StyleValueInterpolation.Number);
+        _gapWidth = gapWidth is null ? null : Bind(gapWidth, feature, 0d, StyleValueInterpolation.Number);
     }
 
     private static BoundPaintValue<T>? Bind<T>(StyleValue<T> value, DecodedFeature feature, T fallback, Func<T, T, double, T> interpolate) =>
@@ -78,4 +83,6 @@ internal sealed class FeaturePaintValues
     internal StyleColor Outline(StyleColor shared, double zoom, double bucket) => _outline?.Evaluate(zoom, bucket) ?? shared;
     internal double Opacity(double shared, double zoom, double bucket) => _opacity?.Evaluate(zoom, bucket) ?? shared;
     internal double Width(double shared, double zoom, double bucket) => _width?.Evaluate(zoom, bucket) ?? shared;
+    internal double Offset(double shared, double zoom, double bucket) => _offset?.Evaluate(zoom, bucket) ?? shared;
+    internal double GapWidth(double shared, double zoom, double bucket) => Math.Max(0, _gapWidth?.Evaluate(zoom, bucket) ?? shared);
 }

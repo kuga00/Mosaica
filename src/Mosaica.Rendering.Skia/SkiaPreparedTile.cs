@@ -17,17 +17,23 @@ public readonly record struct SkiaPaintDescriptor(StyleColor Color, double Opaci
         double width,
         LineCap cap,
         LineJoin join,
-        IReadOnlyList<double>? dashArray)
+        IReadOnlyList<double>? dashArray,
+        double offset = 0,
+        double gapWidth = 0)
         : this(color, opacity, width)
     {
         Cap = cap;
         Join = join;
         DashArray = dashArray ?? Array.Empty<double>();
+        Offset = offset;
+        GapWidth = Math.Max(0, gapWidth);
     }
 
     internal LineCap Cap { get; } = LineCap.Butt;
     internal LineJoin Join { get; } = LineJoin.Miter;
     internal IReadOnlyList<double> DashArray { get; } = Array.Empty<double>();
+    internal double Offset { get; }
+    internal double GapWidth { get; }
 }
 
 /// <summary>A prepared feature. Native paths are never modified during drawing.</summary>
@@ -53,6 +59,7 @@ public sealed class SkiaPreparedFeature
     internal FeaturePaintValues? FeaturePaint { get; init; }
     internal IReadOnlyList<TileLocalPoint> RoundJoinVertices { get; init; } = Array.Empty<TileLocalPoint>();
     internal double? RoundLimit { get; init; }
+    internal SkiaOffsetLineGeometry? OffsetGeometry { get; init; }
 }
 
 /// <summary>One decoded layer/extent drawing batch.</summary>
@@ -168,6 +175,11 @@ public sealed class SkiaPreparedTile : IPreparedTile
                 for (var featureIndex = batch.Features.Count - 1; featureIndex >= 0; featureIndex--)
                 {
                     var feature = batch.Features[featureIndex];
+                    try { feature.OffsetGeometry?.Dispose(); }
+                    catch (Exception exception) when (!IsProcessFatal(exception))
+                    {
+                        firstFailure ??= ExceptionDispatchInfo.Capture(exception);
+                    }
                     for (var pathIndex = feature.Paths.Count - 1; pathIndex >= 0; pathIndex--)
                     {
                         var path = feature.Paths[pathIndex];
@@ -293,7 +305,8 @@ internal static class SkiaPathBuilder
                 && layer.TryGetConstantLineCap(out var lineCap)
                 && layer.TryGetConstantLineJoin(out var lineJoin)
                 && layer.TryGetConstantLineDashArray(out var dashArray)
-                ? new SkiaPaintDescriptor(lineColor, lineOpacity, lineWidth, lineCap, lineJoin, dashArray)
+                && layer.TryGetConstantLineOffset(out var offset) && layer.TryGetConstantLineGapWidth(out var gapWidth)
+                ? new SkiaPaintDescriptor(lineColor, lineOpacity, lineWidth, lineCap, lineJoin, dashArray, offset, gapWidth)
                 : (SkiaPaintDescriptor?)null;
 
             return new SkiaPreparedFeature(
@@ -306,6 +319,8 @@ internal static class SkiaPathBuilder
                 FeaturePaint = layer.BindFeaturePaint(feature),
                 RoundLimit = roundLimit,
                 RoundJoinVertices = vertices is null ? Array.Empty<TileLocalPoint>() : vertices.AsReadOnly(),
+                OffsetGeometry = layer.TryGetConstantLineOffset(out var fixedOffset) && fixedOffset == 0
+                    ? null : new SkiaOffsetLineGeometry(feature.Geometry, roundLimit),
             };
         }
 

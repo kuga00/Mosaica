@@ -260,11 +260,11 @@ public sealed class StyleCompilerS1bTests
 
     [Theory]
     [InlineData(
-        "{\"line-cap\":\"round\",\"line-blur\":1,\"line-gap-width\":2}",
-        "layers[0].paint.line-cap|layers[0].paint.line-blur|layers[0].paint.line-gap-width")]
+        "{\"line-cap\":\"round\",\"line-blur\":1,\"fill-pattern\":\"x\"}",
+        "layers[0].paint.line-cap|layers[0].paint.line-blur|layers[0].paint.fill-pattern")]
     [InlineData(
-        "{\"line-cap\":\"round\",\"line-gap-width\":2,\"line-blur\":1}",
-        "layers[0].paint.line-cap|layers[0].paint.line-gap-width")]
+        "{\"line-cap\":\"round\",\"fill-pattern\":\"x\",\"line-blur\":1}",
+        "layers[0].paint.line-cap|layers[0].paint.fill-pattern")]
     public void PaintSkip_PreservesPriorDiagnosticsInBothPropertyOrders(
         string paint,
         string expectedPaths)
@@ -282,7 +282,6 @@ public sealed class StyleCompilerS1bTests
     [InlineData("paint", "{\"fill-antialias\":false}", DiagnosticDisposition.DefaultProperty, true)]
     [InlineData("paint", "{\"line-blur\":1}", DiagnosticDisposition.DefaultProperty, true)]
     [InlineData("paint", "{\"fill-pattern\":\"x\"}", DiagnosticDisposition.SkipLayer, false)]
-    [InlineData("paint", "{\"line-gap-width\":2}", DiagnosticDisposition.SkipLayer, false)]
     [InlineData("paint", "{\"made-up\":1}", DiagnosticDisposition.SkipLayer, false)]
     [InlineData("paint", "{\"fill-translate\":[1,2],\"fill-translate-anchor\":\"map\"}", DiagnosticDisposition.SkipLayer, false)]
     public void PaintAndLayoutProperties_UseIndividualRecovery(

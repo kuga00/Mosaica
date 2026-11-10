@@ -612,7 +612,7 @@ public sealed partial class SkiaTileRenderer :
                 line.Value.Width,
                 line.Value.Cap,
                 line.Value.Join,
-                line.Value.DashArray)
+                line.Value.DashArray, line.Value.Offset, line.Value.GapWidth)
             : null;
     }
 
@@ -633,7 +633,8 @@ public sealed partial class SkiaTileRenderer :
                 var opacity = bound.Opacity(fallbackPaint.Opacity, displayZoom, bucket);
                 resolved[index] = new ResolvedFeaturePaint(feature,
                     new SkiaPaintDescriptor(bound.Color(fallbackPaint.Color, displayZoom, bucket), opacity,
-                        bound.Width(fallbackPaint.Width, displayZoom, bucket), fallbackPaint.Cap, fallbackPaint.Join, fallbackPaint.DashArray),
+                        bound.Width(fallbackPaint.Width, displayZoom, bucket), fallbackPaint.Cap, fallbackPaint.Join, fallbackPaint.DashArray,
+                        bound.Offset(fallbackPaint.Offset, displayZoom, bucket), bound.GapWidth(fallbackPaint.GapWidth, displayZoom, bucket)),
                     fallbackOutline is { } outline ? new SkiaPaintDescriptor(bound.Outline(outline.Color, displayZoom, bucket), opacity, outline.Width) : null);
                 continue;
             }
@@ -657,10 +658,19 @@ public sealed partial class SkiaTileRenderer :
         {
             var feature = resolved.Feature;
             if (featureStyle == SKPaintStyle.Stroke && resolved.Paint.Width == 0) continue;
+            using var offsetLease = featureStyle == SKPaintStyle.Stroke
+                ? feature.OffsetGeometry?.Acquire(resolved.Paint.Offset, transform.LocalScale) : null;
+            var paths = offsetLease?.Paths ?? feature.Paths;
+            var roundVertices = offsetLease?.RoundJoinVertices ?? feature.RoundJoinVertices;
+            if (featureStyle == SKPaintStyle.Stroke && resolved.Paint.GapWidth > 0)
+            {
+                DrawGap(paths, resolved, transform, canvas, resources);
+                continue;
+            }
             var descriptor = resolved.Paint;
             var miterLimit = 2f;
-            var effectiveColor = feature.RoundJoinVertices.Count > 0 ? ToColor(descriptor.Color, descriptor.Opacity) : default;
-            var compositeRoundJoin = feature.RoundJoinVertices.Count > 0 && effectiveColor.Alpha < 255;
+            var effectiveColor = roundVertices.Count > 0 ? ToColor(descriptor.Color, descriptor.Opacity) : default;
+            var compositeRoundJoin = roundVertices.Count > 0 && effectiveColor.Alpha < 255;
             if (feature.RoundLimit is { } roundLimit)
             {
                 descriptor = new SkiaPaintDescriptor(descriptor.Color, descriptor.Opacity, descriptor.Width,
@@ -689,7 +699,7 @@ public sealed partial class SkiaTileRenderer :
                 PaintSnapshotForTesting?.Invoke(outlinePaint.Snapshot);
             }
 
-            foreach (var path in feature.Paths)
+            foreach (var path in paths)
             {
                 using var layerPaint = compositeRoundJoin ? new SKPaint { Color = SKColors.White.WithAlpha(effectiveColor.Alpha) } : null;
                 var checkpoint = layerPaint is not null ? canvas.Save() : (int?)null;
@@ -704,12 +714,12 @@ public sealed partial class SkiaTileRenderer :
                         canvas.SaveLayer(layerPaint);
                     }
                     DrawPath(path, paint.Paint, transform, canvas, resources);
-                    if (feature.RoundJoinVertices.Count > 0)
+                    if (roundVertices.Count > 0)
                     {
                         using var circles = new SKPath();
                         var scale = transform.UseDeviceSpaceGeometry ? transform.LocalScale : 1f;
                         var radius = ToPaintStrokeWidth(descriptor.Width, paintScale) / 2;
-                        foreach (var point in feature.RoundJoinVertices)
+                        foreach (var point in roundVertices)
                             circles.AddCircle((float)point.X * scale, (float)point.Y * scale, radius);
                         var fill = resources.GetPaint(descriptor, paintScale, SKPaintStyle.Fill, null);
                         resources.DrawSubmit();
@@ -741,6 +751,42 @@ public sealed partial class SkiaTileRenderer :
             : new SKRect((float)left, (float)top, (float)right, (float)bottom);
     }
 
+    private static void DrawGap(IReadOnlyList<SKPath> paths, PreparedFeaturePaint resolved,
+        PreparedBatchTransform transform, ICanvasAdapter canvas, SkiaGeometryDrawResourceScope resources)
+    {
+        var descriptor = resolved.Paint;
+        var paintScale = transform.UseDeviceSpaceGeometry ? 1f : transform.LocalScale;
+        var opaque = new StyleColor(descriptor.Color.R, descriptor.Color.G, descriptor.Color.B, 255);
+        var outerDescriptor = new SkiaPaintDescriptor(opaque, 1, descriptor.GapWidth + 2 * descriptor.Width,
+            descriptor.Cap, descriptor.Join, descriptor.DashArray);
+        var innerDescriptor = new SkiaPaintDescriptor(opaque, 1, descriptor.GapWidth,
+            descriptor.Cap, descriptor.Join, descriptor.DashArray);
+        // Both strokes retain the original line-width's dash distances and phase.
+        var outer = resources.GetPaint(outerDescriptor, paintScale, SKPaintStyle.Stroke, resolved.DashIntervals);
+        var inner = resources.GetPaint(innerDescriptor, paintScale, SKPaintStyle.Stroke, resolved.DashIntervals);
+        using var erase = inner.Paint.Clone();
+        erase.BlendMode = SKBlendMode.DstOut;
+        using var layerPaint = new SKPaint { Color = ToColor(descriptor.Color, descriptor.Opacity) };
+        // SaveLayer paint must only scale alpha, not tint the already colored strokes.
+        layerPaint.Color = SKColors.White.WithAlpha(layerPaint.Color.Alpha);
+        using var contours = new SkiaGapContours(paths);
+        foreach (var path in contours.Paths)
+        {
+            var bounds = RoundJoinCompositeBounds(path, outer.Paint.StrokeWidth, transform, canvas.TotalMatrix);
+            if (bounds.IsEmpty) continue;
+            var checkpoint = canvas.Save();
+            try
+            {
+                canvas.ClipRect(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+                if (canvas.DeviceClipBounds.IsEmpty) continue;
+                canvas.SaveLayer(layerPaint);
+                DrawPath(path, outer.Paint, transform, canvas, resources);
+                DrawPath(path, erase, transform, canvas, resources);
+            }
+            finally { canvas.RestoreToCount(checkpoint); }
+        }
+    }
+
     private static void DrawPath(
         SKPath path,
         SKPaint paint,
@@ -768,10 +814,13 @@ public sealed partial class SkiaTileRenderer :
         foreach (var resolved in features)
         {
             if (stroke
-                && !CanRepresentStrokeWidth(resolved.Paint.Width, localScale))
+                && !CanRepresentStrokeWidth(resolved.Paint.GapWidth > 0
+                    ? resolved.Paint.GapWidth + 2 * resolved.Paint.Width : resolved.Paint.Width, localScale))
             {
                 return true;
             }
+            if (stroke && resolved.Paint.GapWidth > 0
+                && !CanRepresentStrokeWidth(resolved.Paint.GapWidth, localScale)) return true;
 
             if (stroke
                 && !CanRepresentDashIntervals(resolved.Paint.DashArray, resolved.Paint.Width, localScale))
@@ -801,7 +850,9 @@ public sealed partial class SkiaTileRenderer :
         {
             if (stroke)
             {
-                RequireRepresentableDeviceSpaceStrokeWidth(resolved.Paint.Width);
+                RequireRepresentableDeviceSpaceStrokeWidth(resolved.Paint.GapWidth > 0
+                    ? resolved.Paint.GapWidth + 2 * resolved.Paint.Width : resolved.Paint.Width);
+                if (resolved.Paint.GapWidth > 0) RequireRepresentableDeviceSpaceStrokeWidth(resolved.Paint.GapWidth);
             }
 
             if (resolved.Outline is { } outline)

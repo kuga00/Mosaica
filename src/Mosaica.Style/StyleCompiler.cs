@@ -671,6 +671,17 @@ public static class StyleCompiler
         }
 
         var parsedLine = linePaint ?? ParsedLinePaint.Default;
+        var hasDash = !parsedLine.DashArray.TryGetConstant(out var lineDashes) || lineDashes.Count > 0;
+        var hasOffset = !parsedLine.Offset.TryGetConstant(out var lineOffset) || lineOffset != 0;
+        var hasGap = !parsedLine.GapWidth.TryGetConstant(out var lineGap) || lineGap != 0;
+        if ((hasOffset && hasDash) || (hasGap && (lineLayout.Cap != LineCap.Butt
+            || (lineLayout.Join == LineJoin.Round && lineLayout.RoundLimit > 1.05))))
+        {
+            var property = hasOffset && hasDash ? "line-offset" : "line-gap-width";
+            AddSkipLayerDiagnostic(diagnostics, StyleErrorCode.Unsupported, $"{path}.paint.{property}",
+                $"This combination of '{property}', caps, joins, or dashes is unsupported; the layer was skipped.");
+            return null;
+        }
         if (lineLayout.Join == LineJoin.Round && lineLayout.RoundLimit > 1.05
             && (!parsedLine.DashArray.TryGetConstant(out var dash) || dash.Count > 0))
         {
@@ -694,7 +705,9 @@ public static class StyleCompiler
             parsedLine.DashArray,
             documentLayerIndex,
             lineLayout.SortKey,
-            lineLayout.RoundLimit);
+            lineLayout.RoundLimit,
+            parsedLine.Offset,
+            parsedLine.GapWidth);
     }
 
     private static ParsedLineLayout ParseLayout(
@@ -1765,6 +1778,8 @@ public static class StyleCompiler
         var opacity = StyleValue<double>.Constant(1.0);
         var width = StyleValue<double>.Constant(1.0);
         var dashArray = StyleValue<IReadOnlyList<double>>.Constant(Array.Empty<double>());
+        var offset = StyleValue<double>.Constant(0);
+        var gapWidth = StyleValue<double>.Constant(0);
         foreach (var property in paint.EnumerateObject())
         {
             var propertyPath = $"{path}.{property.Name}";
@@ -1821,20 +1836,37 @@ public static class StyleCompiler
                     break;
                 case "fill-translate-anchor":
                     break;
-                case "line-gap-width" when property.Value.ValueKind == JsonValueKind.Number
-                    && property.Value.TryGetDouble(out var gap) && double.IsFinite(gap) && gap == 0:
-                    // The omitted property's default is zero: no inner gap.
-                    // Continue parsing so later paint validation is not bypassed.
+                case "line-offset":
+                case "line-gap-width":
+                    try
+                    {
+                        if (TryParseNumericValue(property.Value, propertyPath,
+                            property.Name == "line-gap-width" ? 0 : double.MinValue, double.MaxValue,
+                            out var distance, out var distancePath, out var distanceCode, out var distanceMessage, fallback: 0))
+                        {
+                            if (property.Name == "line-offset") offset = distance;
+                            else gapWidth = distance;
+                        }
+                        else
+                        {
+                            AddSkipLayerDiagnostic(diagnostics, distanceCode, distancePath, distanceMessage);
+                            skipLayer = true;
+                        }
+                    }
+                    catch (StyleCompileException exception)
+                    {
+                        AddSkipLayerDiagnostic(diagnostics, exception.Code, exception.JsonPath, exception.Message);
+                        skipLayer = true;
+                    }
                     break;
                 case "fill-pattern":
-                case "line-gap-width":
                     AddSkipLayerDiagnostic(
                         diagnostics,
                         StyleErrorCode.Unsupported,
                         propertyPath,
                         $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
                     skipLayer = true;
-                    return new ParsedLinePaint(color, opacity, width, dashArray);
+                    return new ParsedLinePaint(color, opacity, width, dashArray, offset, gapWidth);
                 case "fill-translate":
                     AddSkipLayerDiagnostic(
                         diagnostics,
@@ -1854,7 +1886,7 @@ public static class StyleCompiler
             }
         }
 
-        return new ParsedLinePaint(color, opacity, width, dashArray);
+        return new ParsedLinePaint(color, opacity, width, dashArray, offset, gapWidth);
     }
 
     private static bool TryParseLineCap(
@@ -2066,7 +2098,8 @@ public static class StyleCompiler
         out StyleValue<double> value,
         out string errorPath,
         out StyleErrorCode code,
-        out string message)
+        out string message,
+        double fallback = 1)
     {
         value = StyleValue<double>.Constant(0.0);
         errorPath = path;
@@ -2075,7 +2108,7 @@ public static class StyleCompiler
 
         if (element.ValueKind == JsonValueKind.Array)
         {
-            value = ParsePaintExpression(element, path, ExpressionType.Number, 1d,
+            value = ParsePaintExpression(element, path, ExpressionType.Number, fallback,
                 static result => result is double number && double.IsFinite(number) ? number : throw new ExpressionEvaluationException());
             return true;
         }
@@ -2705,7 +2738,8 @@ public static class StyleCompiler
         var expression = StyleExpression.Parse(element, path, type);
         expression.ValidatePropertyZoom(path);
         if ((expression.Dependencies & ~StyleDependencies.Zoom) != 0
-            && path[(path.LastIndexOf('.') + 1)..] is not ("fill-color" or "fill-opacity" or "line-color" or "line-width" or "line-opacity"))
+            && path[(path.LastIndexOf('.') + 1)..] is not ("fill-color" or "fill-opacity" or "line-color" or "line-width" or "line-opacity"
+                or "line-offset" or "line-gap-width"))
             throw Error(StyleErrorCode.Unsupported, path, "Feature-dependent expressions are unsupported for this property.");
         return new ExpressionStyleValue<T>(expression, fallback, convert);
     }
@@ -3328,13 +3362,16 @@ public static class StyleCompiler
         StyleValue<StyleColor> Color,
         StyleValue<double> Opacity,
         StyleValue<double> Width,
-        StyleValue<IReadOnlyList<double>> DashArray)
+        StyleValue<IReadOnlyList<double>> DashArray,
+        StyleValue<double> Offset,
+        StyleValue<double> GapWidth)
     {
         internal static ParsedLinePaint Default => new(
             StyleValue<StyleColor>.Constant(Black),
             StyleValue<double>.Constant(1.0),
             StyleValue<double>.Constant(1.0),
-            StyleValue<IReadOnlyList<double>>.Constant(Array.Empty<double>()));
+            StyleValue<IReadOnlyList<double>>.Constant(Array.Empty<double>()),
+            StyleValue<double>.Constant(0), StyleValue<double>.Constant(0));
     }
 
     private readonly record struct ParsedLineLayout(

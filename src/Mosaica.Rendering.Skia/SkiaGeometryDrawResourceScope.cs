@@ -81,7 +81,7 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             miterLimit,
             style == SKPaintStyle.Stroke && dashIntervals is { Length: > 0 }
                 ? new FloatSequenceKey(dashIntervals)
-                : null);
+                : null, descriptor.Offset, descriptor.GapWidth);
 
         if (_paints.TryGetValue(key, out var existing))
         {
@@ -201,6 +201,8 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
         private readonly SKStrokeJoin _join;
         private readonly float _miterLimit;
         private readonly FloatSequenceKey? _dash;
+        private readonly double _offset;
+        private readonly double _gapWidth;
         private readonly int _hashCode;
 
         internal PaintKey(
@@ -211,7 +213,7 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             SKStrokeCap cap,
             SKStrokeJoin join,
             float miterLimit,
-            FloatSequenceKey? dash)
+            FloatSequenceKey? dash, double offset, double gapWidth)
         {
             _style = style;
             _red = color.Red;
@@ -224,6 +226,8 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             _join = join;
             _miterLimit = miterLimit;
             _dash = dash;
+            _offset = offset;
+            _gapWidth = gapWidth;
             var hash = new HashCode();
             hash.Add(_style);
             hash.Add(_red);
@@ -236,6 +240,8 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             hash.Add(_join);
             hash.Add(_miterLimit);
             hash.Add(_dash);
+            hash.Add(_offset);
+            hash.Add(_gapWidth);
             _hashCode = hash.ToHashCode();
         }
 
@@ -252,7 +258,8 @@ internal sealed class SkiaGeometryDrawResourceScope : IDisposable
             && _cap == other._cap
             && _join == other._join
             && _miterLimit == other._miterLimit
-            && Equals(_dash, other._dash);
+            && Equals(_dash, other._dash)
+            && _offset == other._offset && _gapWidth == other._gapWidth;
 
         public override bool Equals(object? obj) => obj is PaintKey other && Equals(other);
         public override int GetHashCode() => _hashCode;

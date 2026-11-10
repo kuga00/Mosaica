@@ -148,7 +148,9 @@ public sealed class LinePaint
         double width,
         LineCap cap = LineCap.Butt,
         LineJoin join = LineJoin.Miter,
-        IReadOnlyList<double>? dashArray = null)
+        IReadOnlyList<double>? dashArray = null,
+        double offset = 0,
+        double gapWidth = 0)
     {
         Color = color;
         Opacity = opacity;
@@ -156,6 +158,8 @@ public sealed class LinePaint
         Cap = cap;
         Join = join;
         DashArray = dashArray ?? Array.Empty<double>();
+        Offset = offset;
+        GapWidth = Math.Max(0, gapWidth);
     }
 
     public StyleColor Color { get; }
@@ -165,6 +169,8 @@ public sealed class LinePaint
     internal LineCap Cap { get; }
     internal LineJoin Join { get; }
     internal IReadOnlyList<double> DashArray { get; }
+    internal double Offset { get; }
+    internal double GapWidth { get; }
 }
 
 /// <summary>A validated, immutable style layer.</summary>
@@ -176,6 +182,8 @@ public sealed class CompiledLayer
     private readonly StyleValue<StyleColor>? _lineColor;
     private readonly StyleValue<double>? _lineOpacity;
     private readonly StyleValue<double>? _lineWidth;
+    private readonly StyleValue<double> _lineOffset;
+    private readonly StyleValue<double> _lineGapWidth;
     private readonly StyleValue<LineCap>? _lineCap;
     private readonly StyleValue<LineJoin>? _lineJoin;
     private readonly StyleValue<IReadOnlyList<double>>? _lineDashArray;
@@ -206,7 +214,9 @@ public sealed class CompiledLayer
         int documentLayerIndex = -1,
         CompiledFillExtrusionStyle? fillExtrusion = null,
         StyleValue<double>? lineSortKey = null,
-        double lineRoundLimit = 1.05)
+        double lineRoundLimit = 1.05,
+        StyleValue<double>? lineOffset = null,
+        StyleValue<double>? lineGapWidth = null)
     {
         Id = id;
         Type = type;
@@ -222,6 +232,8 @@ public sealed class CompiledLayer
         _lineColor = lineColor;
         _lineOpacity = lineOpacity;
         _lineWidth = lineWidth;
+        _lineOffset = lineOffset ?? StyleValue<double>.Constant(0);
+        _lineGapWidth = lineGapWidth ?? StyleValue<double>.Constant(0);
         _lineCap = lineCap;
         _lineJoin = lineJoin;
         _lineDashArray = lineDashArray;
@@ -237,6 +249,7 @@ public sealed class CompiledLayer
         paintDependencies |= lineColor?.Dependencies ?? StyleDependencies.None;
         paintDependencies |= lineOpacity?.Dependencies ?? StyleDependencies.None;
         paintDependencies |= lineWidth?.Dependencies ?? StyleDependencies.None;
+        paintDependencies |= _lineOffset.Dependencies | _lineGapWidth.Dependencies;
         paintDependencies |= _lineCap?.Dependencies ?? StyleDependencies.None;
         paintDependencies |= _lineJoin?.Dependencies ?? StyleDependencies.None;
         paintDependencies |= _lineDashArray?.Dependencies ?? StyleDependencies.None;
@@ -381,9 +394,13 @@ public sealed class CompiledLayer
         StyleValue<IReadOnlyList<double>> dashArray,
         int documentLayerIndex = -1,
         StyleValue<double>? sortKey = null,
-        double roundLimit = 1.05)
+        double roundLimit = 1.05,
+        StyleValue<double>? offset = null,
+        StyleValue<double>? gapWidth = null)
     {
-        var line = TryCreateConstantLine(color, opacity, width, cap, join, dashArray);
+        offset ??= StyleValue<double>.Constant(0);
+        gapWidth ??= StyleValue<double>.Constant(0);
+        var line = TryCreateConstantLine(color, opacity, width, cap, join, dashArray, offset, gapWidth);
         return new CompiledLayer(
             id,
             StyleLayerType.Line,
@@ -406,7 +423,9 @@ public sealed class CompiledLayer
             dashArray,
             documentLayerIndex: documentLayerIndex,
             lineSortKey: sortKey,
-            lineRoundLimit: roundLimit);
+            lineRoundLimit: roundLimit,
+            lineOffset: offset,
+            lineGapWidth: gapWidth);
     }
 
     internal static CompiledLayer CreateSymbol(
@@ -577,8 +596,12 @@ public sealed class CompiledLayer
             return EvaluationResult<LinePaint>.Failed(dashArray.Failure);
         }
 
+        var offset = _lineOffset.Evaluate(context);
+        var gap = _lineGapWidth.Evaluate(context);
+        if (!offset.IsSuccess) return EvaluationResult<LinePaint>.Failed(offset.Failure);
+        if (!gap.IsSuccess) return EvaluationResult<LinePaint>.Failed(gap.Failure);
         return EvaluationResult<LinePaint>.Success(
-            new LinePaint(color.Value, opacity.Value, width.Value, cap.Value, join.Value, dashArray.Value));
+            new LinePaint(color.Value, opacity.Value, width.Value, cap.Value, join.Value, dashArray.Value, offset.Value, gap.Value));
     }
 
     internal EvaluatedSymbolStyle EvaluateSymbol(StyleEvaluationContext context)
@@ -625,6 +648,8 @@ public sealed class CompiledLayer
     internal bool TryGetConstantLineOpacity(out double value) => TryGetConstant(_lineOpacity, out value);
 
     internal bool TryGetConstantLineWidth(out double value) => TryGetConstant(_lineWidth, out value);
+    internal bool TryGetConstantLineOffset(out double value) => TryGetConstant(_lineOffset, out value);
+    internal bool TryGetConstantLineGapWidth(out double value) => TryGetConstant(_lineGapWidth, out value);
 
     internal StyleValue<double>? LineSortKey { get; }
     internal double LineRoundLimit { get; }
@@ -667,7 +692,8 @@ public sealed class CompiledLayer
 
     internal FeaturePaintValues? BindFeaturePaint(DecodedFeature feature) => PaintClass is not (ExpressionClass.Data or ExpressionClass.Composite)
         ? null : Type == StyleLayerType.Fill ? new(feature, _fillColor!, _fillOpacity!, outline: _fillOutlineColor)
-        : Type == StyleLayerType.Line ? new(feature, _lineColor!, _lineOpacity!, _lineWidth) : null;
+        : Type == StyleLayerType.Line ? new(feature, _lineColor!, _lineOpacity!, _lineWidth,
+            offset: _lineOffset, gapWidth: _lineGapWidth) : null;
 
     internal FillPaint EvaluateSharedFill(StyleEvaluationContext context) => new(
         Shared(_fillColor!, context, new StyleColor(0, 0, 0, 255)), Shared(_fillOpacity!, context, 1d),
@@ -676,7 +702,7 @@ public sealed class CompiledLayer
     internal LinePaint EvaluateSharedLine(StyleEvaluationContext context) => new(
         Shared(_lineColor!, context, new StyleColor(0, 0, 0, 255)), Shared(_lineOpacity!, context, 1d),
         Shared(_lineWidth!, context, 1d), _lineCap!.Evaluate(context).Value, _lineJoin!.Evaluate(context).Value,
-        _lineDashArray!.Evaluate(context).Value);
+        _lineDashArray!.Evaluate(context).Value, Shared(_lineOffset, context, 0d), Shared(_lineGapWidth, context, 0d));
 
     private static T Shared<T>(StyleValue<T> value, StyleEvaluationContext context, T fallback) =>
         value.Class is ExpressionClass.Data or ExpressionClass.Composite ? fallback : value.Evaluate(context).Value;
@@ -713,13 +739,18 @@ public sealed class CompiledLayer
         StyleValue<double> width,
         LineCap cap,
         LineJoin join,
-        StyleValue<IReadOnlyList<double>> dashArray)
+        StyleValue<IReadOnlyList<double>> dashArray,
+        StyleValue<double>? offset = null,
+        StyleValue<double>? gapWidth = null)
     {
+        offset ??= StyleValue<double>.Constant(0);
+        gapWidth ??= StyleValue<double>.Constant(0);
         return color.TryGetConstant(out var colorValue)
             && opacity.TryGetConstant(out var opacityValue)
             && width.TryGetConstant(out var widthValue)
             && dashArray.TryGetConstant(out var dashValue)
-            ? new LinePaint(colorValue, opacityValue, widthValue, cap, join, dashValue)
+            && offset.TryGetConstant(out var offsetValue) && gapWidth.TryGetConstant(out var gapValue)
+            ? new LinePaint(colorValue, opacityValue, widthValue, cap, join, dashValue, offsetValue, gapValue)
             : null;
     }
 }

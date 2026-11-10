@@ -2,7 +2,7 @@ namespace Mosaica.Rendering;
 
 internal readonly record struct IconLocalBox(double Left, double Top, double Right, double Bottom);
 
-/// <summary>One finalized glyph mapped to a frame-local line path.</summary>
+/// <summary>One finalized glyph with a frame-local baseline and its own rotation.</summary>
 internal sealed class CurvedGlyphLayout
 {
     internal CurvedGlyphLayout(

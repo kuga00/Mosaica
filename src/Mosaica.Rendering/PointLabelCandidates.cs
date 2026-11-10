@@ -4156,6 +4156,9 @@ internal sealed class PointLabelCandidatePlanner
         var shapingSize = style.ShapingTextSize ?? style.TextSize;
         var lines = WrapLines(drawable, style.TextMaxWidth * shapingSize, shapingSize / 24.0, style.TextLetterSpacing * shapingSize);
         if (lines.Count == 0) return false;
+        if (text.Vertical)
+            return TryBuildVerticalPointLayout(label, style, groupId, placement, viewport, projector,
+                lines, scale, lineAdvance, letterGap, out layout, out bounds);
         if (lineSelection is not null && lines.Count != 1)
         {
             lineFailureReason = LabelDiagnosticReason.MultilineLineText;
@@ -4322,6 +4325,94 @@ internal sealed class PointLabelCandidatePlanner
                 drawMaxX - logicalMinX + logicalAnchorX + offsetX,
                 drawMaxY - logicalMinY + logicalAnchorY + offsetY));
         return true;
+    }
+
+    private static bool TryBuildVerticalPointLayout(
+        PreparedLabelData label,
+        FrameSymbolStyle style,
+        string groupId,
+        TilePlacement placement,
+        ViewportSnapshot viewport,
+        ScreenProjector projector,
+        IReadOnlyList<List<GlyphItem>> lines,
+        double scale,
+        double lineAdvance,
+        double letterGap,
+        out PointTextLayout layout,
+        out CollisionBounds bounds)
+    {
+        layout = null!;
+        bounds = default;
+        var text = label.Text!;
+        var widths = new double[lines.Count];
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var line = lines[i];
+            widths[i] = line.Sum(item => Advance(item, scale))
+                + Math.Max(0, line.Count - 1) * letterGap;
+        }
+
+        var width = widths.Max();
+        var height = lines.Count * lineAdvance;
+        if (!double.IsFinite(width) || !double.IsFinite(height)) return false;
+        var (left, top) = AnchorOffset(style.TextAnchor, width, height);
+        // Rotate the logical envelope clockwise around the anchor. Ink overhangs
+        // and halo are separate from the collision envelope.
+        var localBounds = new CollisionBounds(-(top + height), left, -top, left + width);
+        var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
+        var anchor = projector.Project(new RenderInputPoint.TileLocal(label.Anchor, geometry));
+        var padding = style.TextPadding;
+        bounds = new CollisionBounds(
+            anchor.X + localBounds.Left - padding, anchor.Y + localBounds.Top - padding,
+            anchor.X + localBounds.Right + padding, anchor.Y + localBounds.Bottom + padding);
+        bounds = ResizeCollisionBox(bounds, anchor, style.TextSize, style.CollisionTextSize, padding);
+        if (style.AvoidEdges && !InsideTileEdges(bounds, viewport, geometry, projector)) return false;
+
+        var glyphs = new List<PositionedGlyph>();
+        var positioned = new List<CurvedGlyphLayout>();
+        var drawMinX = localBounds.Left;
+        var drawMinY = localBounds.Top;
+        var drawMaxX = localBounds.Right;
+        var drawMaxY = localBounds.Bottom;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var columnCenter = top + (i + 0.5) * lineAdvance;
+            var pen = left;
+            foreach (var item in lines[i])
+            {
+                var upright = VerticalPointText.StaysUpright(item.CodePoint);
+                var advance = Advance(item, scale);
+                var halfAdvance = item.Glyph.Advance * scale / 2;
+                // Bake both rotations into screen space. For upright glyphs the
+                // quad's counter-rotation cancels the block rotation, but its
+                // pivot and half-width correction still shift the baseline.
+                // The reference 24-unit quad reduces to (-center-halfAdvance, pen-7).
+                var x = upright ? -columnCenter - halfAdvance : -columnCenter + 17 * scale;
+                var y = upright ? pen - 7 * scale : pen;
+                var glyph = new PositionedGlyph(item.CodePoint, item.Glyph, x, y, i);
+                glyphs.Add(glyph);
+                positioned.Add(new CurvedGlyphLayout(glyph, x, y, upright ? 0 : 90));
+
+                var inkLeft = item.Glyph.Left * scale;
+                var inkTop = -item.Glyph.Top * scale;
+                var inkRight = inkLeft + item.Glyph.Width * scale;
+                var inkBottom = inkTop + item.Glyph.Height * scale;
+                var ink = upright
+                    ? new RectD(x + inkLeft, y + inkTop, x + inkRight, y + inkBottom)
+                    : new RectD(x - inkBottom, y + inkLeft, x - inkTop, y + inkRight);
+                AddRect(ink, ref drawMinX, ref drawMinY, ref drawMaxX, ref drawMaxY);
+                pen += advance + letterGap;
+            }
+        }
+
+        layout = new PointTextLayout(label.Identity, placement, groupId, text.ResolvedText, text.FontStack,
+            glyphs, style.TextSize, 0, style.TextColor, style.TextHaloColor, style.TextOpacity, style.TextHaloWidth,
+            style.TextHaloBlur, PointLabelOrderMode.Source, null, widths, lineAdvance,
+            new CollisionBounds(drawMinX, drawMinY, drawMaxX, drawMaxY), curvedGlyphs: positioned);
+        return true;
+
+        static double Advance(GlyphItem item, double scale) =>
+            (VerticalPointText.StaysUpright(item.CodePoint) ? 24 : item.Glyph.Advance) * scale;
     }
 
     private static double ComputeLineRotation(

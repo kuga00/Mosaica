@@ -1037,6 +1037,7 @@ public static class StyleCompiler
         }
 
         int? verticalWritingOrdinal = null;
+        var verticalOnly = false;
         int? variableAnchorOrdinal = null;
         var radialOffsetOrdinal = 0;
         double? radialOffset = null;
@@ -1125,7 +1126,10 @@ public static class StyleCompiler
                         ValidateSymbolLayoutStrings(property.Value, propertyPath, "text-writing-mode",
                             static mode => mode is "horizontal" or "vertical");
                         if (property.Value.EnumerateArray().Any(mode => mode.GetString() == "vertical"))
+                        {
                             verticalWritingOrdinal = ordinal;
+                            verticalOnly = property.Value.EnumerateArray().All(mode => mode.GetString() == "vertical");
+                        }
                         break;
                     case "text-variable-anchor":
                         ValidateSymbolLayoutStrings(property.Value, propertyPath, "text-variable-anchor",
@@ -1292,9 +1296,18 @@ public static class StyleCompiler
 
             // Nonconstant legacy placement may also place point labels.
             if (verticalWritingOrdinal is { } writingOrdinal && (!constantPlacement || placement == SymbolPlacement.Point))
-                (layoutDiagnostics ??= []).Add((writingOrdinal,
-                    new StyleDiagnostic(StyleErrorCode.Unsupported, $"{path}.text-writing-mode",
-                        "Vertical text is drawn horizontally.", RecoveryScope.Property, DiagnosticDisposition.DefaultProperty)));
+            {
+                values.VerticalPointText = constantPlacement && verticalOnly && !variableAnchorOrdinal.HasValue
+                    && values.IconImage.TryGetConstant(out var icon) && icon.Length == 0
+                    && values.TextOffset.TryGetConstant(out var offset) && offset[0] == 0 && offset[1] == 0
+                    && values.TextRotate.TryGetConstant(out var rotation) && rotation == 0
+                    && values.TextRotationAlignment.TryGetConstant(out var alignment)
+                    && alignment is SymbolRotationAlignment.Auto or SymbolRotationAlignment.Viewport;
+                if (!values.VerticalPointText)
+                    (layoutDiagnostics ??= []).Add((writingOrdinal,
+                        new StyleDiagnostic(StyleErrorCode.Unsupported, $"{path}.text-writing-mode",
+                            "Vertical text is drawn horizontally.", RecoveryScope.Property, DiagnosticDisposition.DefaultProperty)));
+            }
         }
 
         if (layoutDiagnostics is not null)
@@ -3299,6 +3312,7 @@ public static class StyleCompiler
         internal StyleValue<SymbolAnchor> TextAnchor { get; set; } = StyleValue<SymbolAnchor>.Constant(SymbolAnchor.Center);
         internal IReadOnlyList<SymbolAnchor> TextVariableAnchors { get; set; } = [];
         internal double TextRadialOffset { get; set; }
+        internal bool VerticalPointText { get; set; }
         internal StyleValue<IReadOnlyList<double>> TextOffset { get; set; } = StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(new[] { 0.0, 0.0 }));
         internal StyleValue<double> TextRotate { get; set; } = StyleValue<double>.Constant(0.0);
         internal StyleValue<double> TextMaxAngle { get; set; } = StyleValue<double>.Constant(45.0);
@@ -3331,7 +3345,7 @@ public static class StyleCompiler
             IconImage, IconSize, IconRotate, IconKeepUpright, IconAnchor, IconOffset, IconPadding, IconRotationAlignment,
             IconAllowOverlap, IconIgnorePlacement, IconOptional,
             paint.TextColor, paint.TextOpacity, paint.TextHaloColor, paint.TextHaloWidth, paint.TextHaloBlur, paint.IconOpacity,
-            TextVariableAnchors, TextRadialOffset);
+            TextVariableAnchors, TextRadialOffset, VerticalPointText);
     }
 
     private sealed class ParsedSymbolPaint

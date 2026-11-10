@@ -91,7 +91,8 @@ internal sealed class PreparedTextData
         string resolvedText,
         IReadOnlyList<int> codePoints,
         IReadOnlyList<string> fontStack,
-        IReadOnlyList<PreparedGlyphRequest> glyphRequests)
+        IReadOnlyList<PreparedGlyphRequest> glyphRequests,
+        bool vertical = false)
     {
         ArgumentNullException.ThrowIfNull(resolvedText);
         ArgumentNullException.ThrowIfNull(codePoints);
@@ -101,12 +102,14 @@ internal sealed class PreparedTextData
         CodePoints = Snapshot(codePoints);
         FontStack = Snapshot(fontStack);
         GlyphRequests = Snapshot(glyphRequests);
+        Vertical = vertical;
     }
 
     internal string ResolvedText { get; }
     internal IReadOnlyList<int> CodePoints { get; }
     internal IReadOnlyList<string> FontStack { get; }
     internal IReadOnlyList<PreparedGlyphRequest> GlyphRequests { get; }
+    internal bool Vertical { get; }
 
     private static IReadOnlyList<T> Snapshot<T>(IReadOnlyList<T> values) =>
         Array.AsReadOnly(values.ToArray());

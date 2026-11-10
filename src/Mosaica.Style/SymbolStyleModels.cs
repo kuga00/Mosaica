@@ -96,7 +96,8 @@ internal sealed class CompiledSymbolStyle
         StyleValue<double> textHaloBlur,
         StyleValue<double> iconOpacity,
         IReadOnlyList<SymbolAnchor>? textVariableAnchors = null,
-        double textRadialOffset = 0)
+        double textRadialOffset = 0,
+        bool verticalPointText = false)
     {
         Placement = placement;
         Spacing = spacing;
@@ -113,6 +114,7 @@ internal sealed class CompiledSymbolStyle
         TextAnchor = textAnchor;
         TextVariableAnchors = Array.AsReadOnly((textVariableAnchors ?? []).ToArray());
         TextRadialOffset = textRadialOffset;
+        VerticalPointText = verticalPointText;
         TextOffset = SnapshotStyleValue(textOffset);
         TextRotate = textRotate;
         TextMaxAngle = textMaxAngle;
@@ -195,6 +197,7 @@ internal sealed class CompiledSymbolStyle
     internal StyleValue<SymbolAnchor> TextAnchor { get; }
     internal IReadOnlyList<SymbolAnchor> TextVariableAnchors { get; }
     internal double TextRadialOffset { get; }
+    internal bool VerticalPointText { get; }
     internal StyleValue<IReadOnlyList<double>> TextOffset { get; }
     internal StyleValue<double> TextRotate { get; }
     internal StyleValue<double> TextMaxAngle { get; }

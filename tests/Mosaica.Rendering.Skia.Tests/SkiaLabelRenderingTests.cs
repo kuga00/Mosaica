@@ -11,6 +11,78 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class SkiaLabelRenderingTests
 {
     [Fact]
+    public async Task VerticalPointGlyphPixelsUseTheReferenceQuadPivotAndKeepTheBitmapUpright()
+    {
+        var rendered = await RenderPointWritingMode("日", "vertical");
+        var anchor = rendered.Placement.ScreenPosition;
+        var glyph = Assert.Single(rendered.Placement.Glyphs);
+        Assert.Equal(0, Assert.Single(rendered.Placement.GlyphRotations));
+        Assert.Equal(-16, glyph.BaselineX, 8);
+        Assert.Equal(-7, glyph.BaselineY, 8);
+        var ink = rendered.Pixels.Select((pixel, index) => (pixel, x: index % 128, y: index / 128))
+            .Where(value => value.pixel.Alpha > 0).ToArray();
+        Assert.NotEmpty(ink);
+        // Width 8, height 12, left 3 and top -2 relative to the translated baseline.
+        Assert.Equal(anchor.X - 13, ink.Min(value => value.x), 8);
+        Assert.Equal(anchor.X - 6, ink.Max(value => value.x), 8);
+        Assert.Equal(anchor.Y - 5, ink.Min(value => value.y), 8);
+        Assert.Equal(anchor.Y + 6, ink.Max(value => value.y), 8);
+    }
+
+    [Fact]
+    public async Task HorizontalPointPixelsAreUnchangedAndIneligibleVerticalTextUsesTheSamePath()
+    {
+        var original = await RenderPointWritingMode("A19", null);
+        foreach (var mode in new[] { "horizontal", "vertical" })
+        {
+            var rendered = await RenderPointWritingMode("A19", mode);
+            Assert.Equal(original.Pixels, rendered.Pixels);
+            Assert.Empty(rendered.Placement.GlyphRotations);
+        }
+        var cjk = await RenderPointWritingMode("日本語", null);
+        Assert.Equal(cjk.Pixels, (await RenderPointWritingMode("日本語", "horizontal")).Pixels);
+    }
+
+    private static async Task<(LabelPlacementResult Placement, SKColor[] Pixels)> RenderPointWritingMode(
+        string text, string? mode)
+    {
+        var writingMode = mode is null ? "" : $",\"text-writing-mode\":[\"{mode}\"]";
+        var style = $$$"""
+            {"version":8,"glyphs":"glyphs","sources":{"src":{"type":"vector","tiles":["x"]}},"layers":[
+            {"id":"labels","type":"symbol","source":"src","source-layer":"places",
+             "layout":{"text-field":"{{{text}}}","text-font":["A"],"text-size":24,"text-padding":0,
+             "text-line-height":1,"text-anchor":"top-left"{{{writingMode}}}}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(style), new StyleBaseLocation("point-writing-mode"));
+        var bitmapBytes = Enumerable.Repeat((byte)255, 96).ToArray();
+        await using var runtime = new SymbolPreparationRuntime(context, new FixtureGlyphResolver([]),
+            GlyphBitmapLayout.Create(0, 0), static () => { }, testHooks: new SymbolPreparationRuntimeTestHooks
+            {
+                EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+                TryGetGlyph = (_, codePoint) => new GlyphRecord((uint)codePoint, bitmapBytes, 8, 12, 8, 12, 3, -2, 8),
+            });
+        var feature = new DecodedFeature(null, new MvtPointGeometry([new TileLocalPoint(256, 256)]),
+            new Dictionary<string, MvtValue>());
+        var renderer = new SkiaTileRenderer();
+        using var tile = new SkiaSymbolTilePreparer(renderer, runtime).PrepareTile("src", new(0, 0, 0),
+            new DecodedVectorTile([new DecodedLayer("places", 2, 512, [feature])]), context.Style, new(1));
+        using var lease = new PreparedTileLease<SkiaPreparedTile>(tile.Key,
+            _ => new LeaseDrawPin<SkiaPreparedTile>(tile, static () => { }), static _ => { });
+        var viewport = SkiaTestFixtures.Viewport(new SizeD(128, 128));
+        var planner = new PointTextLabelFramePlanner<SkiaPreparedTile>(new PointLabelCandidatePlanner(runtime),
+            prepared => prepared.PreparedSymbols);
+        using var plan = planner.PrepareFrame(
+            [new LabelFrameItem<SkiaPreparedTile>(new TilePlacement(tile.Key.Tile, 0), lease)], viewport, CancellationToken.None);
+        var placement = Assert.Single(plan.Placements);
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(128, 128), 1);
+        using var frame = renderer.BeginFrame(surface, viewport);
+        renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var bitmap = SKBitmap.FromImage(image);
+        return (placement, bitmap.Pixels);
+    }
+
+    [Fact]
     public async Task SymbolExpressionSizeAndColorReachRenderedPixels()
     {
         const string styleJson = """

@@ -1972,6 +1972,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     feature: featureTrace,
                     resolvedText: resolved));
                 var codePoints = EnumerateScalars(resolved);
+                var vertical = symbol.VerticalPointText && VerticalPointText.HasUprightCharacter(codePoints);
+                if (vertical) codePoints = VerticalPointText.ReplacePunctuation(codePoints);
                 var labelRequests = new List<PreparedGlyphRequest>();
                 var seen = new HashSet<PreparedGlyphRequest>();
                 foreach (var codePoint in codePoints)
@@ -1992,7 +1994,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     labelRequests.Add(canonical);
                 }
 
-                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests);
+                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests, vertical);
             }
         }
         else
@@ -2412,6 +2414,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             {
                 var resolved = ApplyTransform(textField.Value, transform.Value);
                 var codePoints = EnumerateScalars(resolved);
+                var vertical = symbol.VerticalPointText && VerticalPointText.HasUprightCharacter(codePoints);
+                if (vertical) codePoints = VerticalPointText.ReplacePunctuation(codePoints);
                 var labelRequests = new List<PreparedGlyphRequest>();
                 var seen = new HashSet<PreparedGlyphRequest>();
                 foreach (var codePoint in codePoints)
@@ -2433,7 +2437,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     labelRequests.Add(canonical);
                 }
 
-                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests);
+                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests, vertical);
             }
         }
         else

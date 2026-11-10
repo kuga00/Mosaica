@@ -14,15 +14,21 @@ public sealed class SymbolTextLayoutCompatibilityTests
     }
 
     [Theory]
-    [InlineData(""" "text-writing-mode":["horizontal"] """, false)]
-    [InlineData(""" "text-writing-mode":["vertical"] """, true)]
-    [InlineData(""" "text-writing-mode":["horizontal","vertical","vertical"] """, true)]
-    [InlineData(""" "text-writing-mode":["vertical"],"symbol-placement":"line" """, false)]
-    [InlineData(""" "symbol-placement":"line-center","text-writing-mode":["horizontal","vertical"] """, false)]
-    public void WritingModeOnlyWarnsOnceForVerticalPointText(string layout, bool warns)
+    [InlineData(""" "text-writing-mode":["horizontal"] """, false, false)]
+    [InlineData(""" "text-writing-mode":["vertical"] """, true, false)]
+    [InlineData(""" "text-writing-mode":["vertical","vertical"],"text-offset":[0,0],"text-rotate":0,"text-rotation-alignment":"viewport" """, true, false)]
+    [InlineData(""" "text-writing-mode":["horizontal","vertical","vertical"] """, false, true)]
+    [InlineData(""" "text-writing-mode":["vertical","horizontal"] """, false, true)]
+    [InlineData(""" "text-writing-mode":["vertical"],"icon-image":"marker" """, false, true)]
+    [InlineData(""" "text-writing-mode":["vertical"],"text-offset":[1,0] """, false, true)]
+    [InlineData(""" "text-writing-mode":["vertical"],"text-rotate":1 """, false, true)]
+    [InlineData(""" "text-writing-mode":["vertical"],"text-rotation-alignment":"map" """, false, true)]
+    [InlineData(""" "text-writing-mode":["vertical"],"symbol-placement":"line" """, false, false)]
+    [InlineData(""" "symbol-placement":"line-center","text-writing-mode":["horizontal","vertical"] """, false, false)]
+    public void WritingModeAdmitsOnlyTheSupportedVerticalPointSubset(string layout, bool vertical, bool warns)
     {
         var style = Compile(layout);
-        Assert.Single(style.Layers);
+        Assert.Equal(vertical, Assert.Single(style.Layers).Symbol!.VerticalPointText);
         if (warns)
         {
             var diagnostic = Assert.Single(style.Diagnostics);

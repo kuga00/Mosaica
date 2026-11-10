@@ -110,7 +110,7 @@ public sealed class LinePaintRenderingTests
         var atZoom0 = Capture(renderer, prepared, zoom: 0);
         var atZoom1 = Capture(renderer, prepared, zoom: 1);
 
-        Assert.Equal(SKStrokeCap.Square, atZoom0.Snapshot.StrokeCap);
+        Assert.Equal(SKStrokeCap.Butt, atZoom0.Snapshot.StrokeCap);
         Assert.Equal(SKStrokeJoin.Round, atZoom0.Snapshot.StrokeJoin);
         Assert.Equal(atZoom0.Snapshot.StrokeCap, atZoom1.Snapshot.StrokeCap);
         Assert.Equal(atZoom0.Snapshot.StrokeJoin, atZoom1.Snapshot.StrokeJoin);
@@ -144,13 +144,77 @@ public sealed class LinePaintRenderingTests
         var atZoom0 = Capture(renderer, prepared, zoom: 0);
         var atZoom1 = Capture(renderer, prepared, zoom: 1);
 
-        Assert.Equal(SKStrokeCap.Square, atZoom0.Snapshot.StrokeCap);
+        Assert.Equal(SKStrokeCap.Butt, atZoom0.Snapshot.StrokeCap);
         Assert.Equal(SKStrokeJoin.Round, atZoom0.Snapshot.StrokeJoin);
         Assert.Equal(atZoom0.Snapshot.StrokeCap, atZoom1.Snapshot.StrokeCap);
         Assert.Equal(atZoom0.Snapshot.StrokeJoin, atZoom1.Snapshot.StrokeJoin);
         Assert.Equal(6f, atZoom0.Snapshot.DashIntervals[0]);
         Assert.Equal(6f, atZoom1.Snapshot.DashIntervals[0]);
         Assert.Equal(12f, atZoom1.Snapshot.DashIntervals[0] * atZoom1.Matrix.ScaleX);
+    }
+
+    [Fact]
+    public void SquareDashKeepsBothGapsOpenAndRepeatsAtTheOriginalPeriod()
+    {
+        var style = CompileLineStyle(
+            """{"line-cap":"square"}""",
+            """{"line-width":2,"line-color":"#ff0000","line-dasharray":[4,1,1,5]}""");
+        Assert.Empty(style.Diagnostics);
+
+        const int start = 32;
+        const int row = 256;
+        const int period = 22;
+        var renderer = new SkiaTileRenderer();
+        using var prepared = renderer.PrepareTile(
+            "s", new TileId(0, 0, 0), SkiaTestFixtures.LineTile(start, row, 400, row), style, default);
+        var size = new SizeD(512, 512);
+        using var surface = SkiaRenderSurface.CreateOwned(size, 1);
+        surface.OwnedSurface!.Canvas.Clear(SKColors.Transparent);
+        using (var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(size)))
+        {
+            renderer.DrawTile(frame, prepared, new TilePlacement(new TileId(0, 0, 0), 0));
+        }
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var bitmap = SKBitmap.FromImage(image);
+
+        // At this phase each interior period is 8 on, 2 off, 2 on, 10 off.
+        for (var cycle = 2; cycle <= 4; cycle++)
+        {
+            for (var offset = 0; offset < period; offset++)
+            {
+                var pixel = bitmap.GetPixel(start + cycle * period + offset, row);
+                if (offset < 8 || offset is >= 10 and < 12)
+                    Assert.Equal(SKColors.Red, pixel);
+                else
+                    Assert.Equal(0, pixel.Alpha);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("square", true, SKStrokeCap.Butt)]
+    [InlineData("square", false, SKStrokeCap.Square)]
+    [InlineData("round", true, SKStrokeCap.Round)]
+    [InlineData("butt", true, SKStrokeCap.Butt)]
+    public void CreatePaintChangesOnlyTheCapOfSquareDashes(string styleCap, bool dashed, SKStrokeCap expected)
+    {
+        var style = CompileLineStyle(
+            $$"""{"line-cap":"{{styleCap}}","line-join":"bevel"}""",
+            dashed ? """{"line-width":2,"line-dasharray":[4,1,1,5]}""" : """{"line-width":2}""");
+        var renderer = new SkiaTileRenderer();
+        using var prepared = renderer.PrepareTile(
+            "s", new TileId(0, 0, 0), SkiaTestFixtures.LineTile(), style, default);
+        var batch = Assert.Single(Assert.Single(prepared.TypedDrawables).Batches);
+        var descriptor = Assert.IsType<SkiaPaintDescriptor>(Assert.Single(batch.Features).Paint);
+        float[]? intervals = dashed ? [8, 2, 2, 10] : null;
+        using var lease = SkiaTileRenderer.CreatePaint(descriptor, 1, SKPaintStyle.Stroke, intervals);
+
+        Assert.Equal(expected, lease.Paint.StrokeCap);
+        Assert.Equal(SKStrokeJoin.Bevel, lease.Paint.StrokeJoin);
+        Assert.Equal(dashed, lease.Snapshot.HasPathEffect);
+        Assert.Equal(intervals ?? [], lease.Snapshot.DashIntervals);
+        Assert.Equal(0, lease.Snapshot.DashPhase);
+        Assert.Equal(styleCap, descriptor.Cap.ToString().ToLowerInvariant());
     }
 
     [Fact]

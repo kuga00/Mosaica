@@ -1064,6 +1064,9 @@ public sealed partial class SkiaTileRenderer :
         SkiaGeometryDrawResourceDiagnostics? diagnostics = null,
         float miterLimit = 2)
     {
+        var applyDash = style == SKPaintStyle.Stroke
+            && dashIntervals is { Length: > 0 }
+            && descriptor.Width > 0;
         var paint = new SKPaint
         {
             IsAntialias = true,
@@ -1072,7 +1075,10 @@ public sealed partial class SkiaTileRenderer :
             StrokeWidth = style == SKPaintStyle.Stroke
                 ? ToPaintStrokeWidth(descriptor.Width, localScale)
                 : 0,
-            StrokeCap = ToStrokeCap(descriptor.Cap),
+            // Square extends the ends of a solid line, not each dash in its pattern.
+            StrokeCap = applyDash && descriptor.Cap == LineCap.Square
+                ? SKStrokeCap.Butt
+                : ToStrokeCap(descriptor.Cap),
             StrokeJoin = ToStrokeJoin(descriptor.Join),
             StrokeMiter = miterLimit,
         };
@@ -1082,11 +1088,9 @@ public sealed partial class SkiaTileRenderer :
             diagnostics?.PaintCreate();
             ThrowGeometryResourceFaultForTesting(SkiaGeometryDrawResourceFaultPoint.PaintCreate);
 
-            if (style == SKPaintStyle.Stroke
-                && dashIntervals is { Length: > 0 }
-                && descriptor.Width > 0)
+            if (applyDash)
             {
-                effect = SKPathEffect.CreateDash(dashIntervals, 0);
+                effect = SKPathEffect.CreateDash(dashIntervals!, 0);
                 paint.PathEffect = effect;
                 diagnostics?.PathEffectCreate();
                 ThrowGeometryResourceFaultForTesting(SkiaGeometryDrawResourceFaultPoint.PathEffectCreate);

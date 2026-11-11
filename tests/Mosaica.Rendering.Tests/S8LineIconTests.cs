@@ -8,6 +8,69 @@ namespace Mosaica.Rendering.Tests;
 
 public sealed class S8LineIconTests
 {
+    [Theory]
+    [InlineData(false, "map", -0.125, false)]
+    [InlineData(false, "map", 0, true)]
+    [InlineData(false, "map", 0.125, true)]
+    [InlineData(false, "map", 7, true)]
+    [InlineData(false, "viewport", -0.125, false)]
+    [InlineData(false, "viewport", 0, true)]
+    [InlineData(false, "viewport", 0.125, true)]
+    [InlineData(false, "viewport", 7, true)]
+    [InlineData(true, "map", -0.125, false)]
+    [InlineData(true, "map", 0, true)]
+    [InlineData(true, "map", 0.125, true)]
+    [InlineData(true, "map", 7, true)]
+    [InlineData(true, "viewport", -0.125, false)]
+    [InlineData(true, "viewport", 0, true)]
+    [InlineData(true, "viewport", 0.125, true)]
+    [InlineData(true, "viewport", 7, true)]
+    public async Task LineCenterFitExcludesPaddingButCollisionBoundsRetainIt(
+        bool icon, string alignment, double extraLength, bool fits)
+    {
+        const double padding = 3;
+        var width = icon ? 8 : 16; // The sprite is 8x4; two synthetic glyph advances are 8 each.
+        var height = icon ? 4 : 24;
+        var length = width + extraLength;
+        await using var runtime = Runtime(
+            text: icon ? "" : "AA", icon: icon ? "shield" : "", alignment: alignment,
+            extraLayout: $"\"text-padding\":3,\"icon-padding\":3,\"text-rotation-alignment\":\"{alignment}\"",
+            placementJson: "\"line-center\"");
+        using var prepared = Prepare(runtime,
+            Segment(2048 - length * 4, 2048, 2048 + length * 4, 2048));
+        using var longPrepared = Prepare(runtime, Horizontal());
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var viewport = Viewport(0, 1);
+        var frame = planner.PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))], viewport);
+        if (!fits)
+        {
+            Assert.Empty(frame.Candidates);
+            Assert.Empty(frame.IconCandidates);
+            return;
+        }
+
+        var candidate = icon
+            ? Assert.Single(frame.IconCandidates).Candidate
+            : Assert.Single(frame.Candidates).Candidate;
+        var baseline = planner.PrepareFrame(
+            [new VisiblePreparedSymbolTile(longPrepared, new TilePlacement(longPrepared.Tile, 0))], viewport);
+        var baselineCandidate = icon
+            ? Assert.Single(baseline.IconCandidates).Candidate
+            : Assert.Single(baseline.Candidates).Candidate;
+        Assert.Equal(baselineCandidate.ScreenAnchor, candidate.ScreenAnchor);
+        Assert.Equal(baselineCandidate.CollisionBounds.Left, candidate.CollisionBounds.Left, 8);
+        Assert.Equal(baselineCandidate.CollisionBounds.Top, candidate.CollisionBounds.Top, 8);
+        Assert.Equal(baselineCandidate.CollisionBounds.Right, candidate.CollisionBounds.Right, 8);
+        Assert.Equal(baselineCandidate.CollisionBounds.Bottom, candidate.CollisionBounds.Bottom, 8);
+        var anchor = candidate.ScreenAnchor;
+        var bounds = candidate.CollisionBounds;
+        Assert.Equal(anchor.X - width / 2d - padding, bounds.Left, 8);
+        Assert.Equal(anchor.X + width / 2d + padding, bounds.Right, 8);
+        Assert.Equal(anchor.Y - height / 2d - padding, bounds.Top, 8);
+        Assert.Equal(anchor.Y + height / 2d + padding, bounds.Bottom, 8);
+    }
+
     [Fact]
     public async Task A1_A5_IconOnlyLineIsPreparedAndRepeatedWithoutBareDeferred()
     {
@@ -485,7 +548,9 @@ public sealed class S8LineIconTests
         var paddedFrame = new PointLabelCandidatePlanner(paddedRuntime).PrepareFrame(
             [new VisiblePreparedSymbolTile(paddedPrepared, new TilePlacement(paddedPrepared.Tile, 0))],
             Viewport(0, 1));
-        Assert.Empty(paddedFrame.IconCandidates);
+        // The 8px icon fits the 20px line; its 10px collision padding does not consume line length.
+        var paddedIcon = Assert.Single(paddedFrame.IconCandidates);
+        Assert.Equal(28, paddedIcon.Candidate.CollisionBounds.Right - paddedIcon.Candidate.CollisionBounds.Left, 8);
     }
 
     [Fact]

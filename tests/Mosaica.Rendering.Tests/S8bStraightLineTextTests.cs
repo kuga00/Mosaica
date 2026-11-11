@@ -266,8 +266,8 @@ public sealed class S8bStraightLineTextTests
     {
         // Noncontinued x1024 start. Normal offset832 (8192 grid) exceeds these
         // short paths, so getAnchors retries at length/2. Extent4096 gives
-        // 8 tile units per logical pixel; the original exact/one-pixel fit
-        // lengths remain valid, without bypassing symbol-placement: line.
+        // 8 tile units per logical pixel; fit excludes collision padding,
+        // without bypassing symbol-placement: line.
         static async Task<int> RunAsync(int tileLength)
         {
             await using var runtime = CreateRuntime("A", "");
@@ -284,10 +284,9 @@ public sealed class S8bStraightLineTextTests
                 Viewport(0, new WorldXY(0, 0))).Candidates.Count;
         }
 
-        // At zoom 0 and extent 4096, 96 tile units are exactly 12 logical
-        // pixels: the shaped logical envelope for this fixture glyph.
-        Assert.Equal(1, await RunAsync(96));
-        Assert.Equal(0, await RunAsync(88));
+        // The glyph advance is 8px; the two 2px collision paddings are not part of fit.
+        Assert.Equal(1, await RunAsync(64));
+        Assert.Equal(0, await RunAsync(56));
 
         await using var anchorRuntime = CreateRuntime("A", "", "\"text-anchor\":\"left\"");
         using var anchorPrepared = Prepare(anchorRuntime, new MvtLineGeometry(new[]
@@ -295,7 +294,7 @@ public sealed class S8bStraightLineTextTests
             (IReadOnlyList<TileLocalPoint>)new[]
             {
                 new TileLocalPoint(1024, 2048),
-                new TileLocalPoint(1024 + 144, 2048),
+                new TileLocalPoint(1024 + 120, 2048),
             },
         }));
         Assert.Empty(new PointLabelCandidatePlanner(anchorRuntime).PrepareFrame(
@@ -317,20 +316,20 @@ public sealed class S8bStraightLineTextTests
     }
 
     [Theory]
-    [InlineData("center", 0.0, 0.0, 96, true)]
-    [InlineData("center", 0.0, 0.0, 88, false)]
-    [InlineData("left", 0.0, 0.0, 192, true)]
-    [InlineData("left", 0.0, 0.0, 152, false)]
-    [InlineData("right", 0.0, 0.0, 192, true)]
-    [InlineData("right", 0.0, 0.0, 152, false)]
-    [InlineData("center", 0.25, 0.0, 192, true)]
-    [InlineData("center", 0.25, 0.0, 184, false)]
-    [InlineData("center", -0.25, 0.0, 192, true)]
-    [InlineData("center", -0.25, 0.0, 184, false)]
-    [InlineData("left", 0.25, 0.0, 288, true)]
-    [InlineData("left", 0.25, 0.0, 248, false)]
-    [InlineData("right", -0.25, 0.0, 288, true)]
-    [InlineData("right", -0.25, 0.0, 248, false)]
+    [InlineData("center", 0.0, 0.0, 64, true)]
+    [InlineData("center", 0.0, 0.0, 56, false)]
+    [InlineData("left", 0.0, 0.0, 128, true)]
+    [InlineData("left", 0.0, 0.0, 120, false)]
+    [InlineData("right", 0.0, 0.0, 128, true)]
+    [InlineData("right", 0.0, 0.0, 120, false)]
+    [InlineData("center", 0.25, 0.0, 160, true)]
+    [InlineData("center", 0.25, 0.0, 152, false)]
+    [InlineData("center", -0.25, 0.0, 160, true)]
+    [InlineData("center", -0.25, 0.0, 152, false)]
+    [InlineData("left", 0.25, 0.0, 224, true)]
+    [InlineData("left", 0.25, 0.0, 216, false)]
+    [InlineData("right", -0.25, 0.0, 224, true)]
+    [InlineData("right", -0.25, 0.0, 216, false)]
     // Known MapLibre difference: MapLibre places glyphs along the line using
     // glyph x only, rotating just the quad for text-rotate. TryBuildCurvedGlyphs
     // rotates the baseline point before computing distance, so the new baseline

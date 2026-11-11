@@ -176,13 +176,14 @@ public sealed class S8cRepeatedLineAnchorTests
         var result = PrepareFrame(runtime, prepared, Viewport(0));
         // Continued starts: x50,150,250 on the256px part, then
         // x50,150,250,350,450 on the512px part. The first part's x250
-        // fails the padded glyph envelope, but its raw ordinal2 is retained.
-        Assert.Equal(new[] { 0, 1, 3, 4, 5, 6, 7 }, result.Candidates
+        // fits the glyph envelope now that collision padding is excluded from fit.
+        Assert.Equal(new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, result.Candidates
             .Select(static candidate => candidate.Layout.RepeatOrdinal)
             .ToArray());
         var byOrdinal = result.Candidates.ToDictionary(static candidate => candidate.Layout.RepeatOrdinal);
         Assert.Equal(50, byOrdinal[0].Candidate.ScreenAnchor.X, 6);
         Assert.Equal(150, byOrdinal[1].Candidate.ScreenAnchor.X, 6);
+        Assert.Equal(250, byOrdinal[2].Candidate.ScreenAnchor.X, 6);
         Assert.Equal(50, byOrdinal[3].Candidate.ScreenAnchor.X, 6);
         Assert.Equal(150, byOrdinal[4].Candidate.ScreenAnchor.X, 6);
         Assert.Equal(250, byOrdinal[5].Candidate.ScreenAnchor.X, 6);

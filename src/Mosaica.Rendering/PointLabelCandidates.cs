@@ -2977,10 +2977,11 @@ internal sealed class PointLabelCandidatePlanner
                 instance.TangentDegreesScreen,
                 style.TextRotate);
             var rigidFits = TryComputeLineComponentBounds(
-                shape.LogicalMinX - style.TextPadding,
-                shape.LogicalMinY - style.TextPadding,
-                shape.LogicalMaxX + style.TextPadding,
-                shape.LogicalMaxY + style.TextPadding,
+                shape.LogicalMinX,
+                shape.LogicalMinY,
+                shape.LogicalMaxX,
+                shape.LogicalMaxY,
+                style.TextPadding,
                 shape.LogicalMinX,
                 shape.LogicalMinY,
                 shape.LogicalAnchorX + shape.OffsetX,
@@ -3060,10 +3061,11 @@ internal sealed class PointLabelCandidatePlanner
             var iconLeft = iconBox.Left;
             var iconTop = iconBox.Top;
             if (!TryComputeLineComponentBounds(
-                    iconLeft - style.IconPadding,
-                    iconTop - style.IconPadding,
-                    iconLeft + iconShape.WidthLogical + style.IconPadding,
-                    iconTop + iconShape.HeightLogical + style.IconPadding,
+                    iconLeft,
+                    iconTop,
+                    iconLeft + iconShape.WidthLogical,
+                    iconTop + iconShape.HeightLogical,
+                    style.IconPadding,
                     0.0,
                     0.0,
                     0.0,
@@ -3105,6 +3107,7 @@ internal sealed class PointLabelCandidatePlanner
         double fitMinY,
         double fitMaxX,
         double fitMaxY,
+        double collisionPadding,
         double collisionMinX,
         double collisionMinY,
         double localAnchorX,
@@ -3146,7 +3149,10 @@ internal sealed class PointLabelCandidatePlanner
         var minY = double.PositiveInfinity;
         var maxX = double.NegativeInfinity;
         var maxY = double.NegativeInfinity;
-        foreach (var corner in BoxCorners(fitMinX, fitMinY, fitMaxX, fitMaxY))
+        // Collision padding does not consume space along the source line.
+        foreach (var corner in BoxCorners(
+                     fitMinX - collisionPadding, fitMinY - collisionPadding,
+                     fitMaxX + collisionPadding, fitMaxY + collisionPadding))
         {
             AddPoint(
                 Rotate(

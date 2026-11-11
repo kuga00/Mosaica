@@ -15,6 +15,30 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class MultiSourceMapSessionTests
 {
+    [Fact]
+    public async Task RequestedAcquisitionDoesNotConsumeAReplacementSubmission()
+    {
+        var viewport = HeadlessRenderTests.Viewport();
+        var context = GlobalLineContext(singleSource: true);
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new FoundGlyphResolver()),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new LineGeometrySource("a"))]);
+        session.Start();
+        using var initial = await AcquireAsync(session, static frame => frame.IsComplete);
+        var old = session.GetFrameRequest()!.Value;
+        var moved = new ViewportSnapshot(new CameraState(new WorldXY(1, 0), viewport.Camera.Zoom,
+            0, Insets.Zero), viewport.Metrics);
+        session.SetViewport(moved);
+        var runtime = session.RuntimeForTesting!;
+        var permits = runtime.FramePermitGateAcquireCount;
+        Assert.Null(session.TryAcquireRequestedFrame(old.Generation, old.Submission));
+        Assert.Equal(permits, runtime.FramePermitGateAcquireCount);
+        Assert.False(session.RetryFrameRequest(old.Generation, old.Submission, old.Sequence));
+        using var current = await AcquireAsync(session, frame => frame.IsComplete && frame.Viewport == moved);
+        Assert.NotEqual(initial.Generation, current.Generation);
+        Assert.Equal(moved, current.Viewport);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -101,6 +101,7 @@ public sealed partial class MapControl
 
     private void InvalidatePanBufferGeneration()
     {
+        InvalidateFrameAcquisition();
         RetireTilePreview();
         Volatile.Read(ref _panBufferWork)?.Invalidate();
         InvalidateSeparatedFrameGeneration();

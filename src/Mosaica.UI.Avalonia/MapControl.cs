@@ -1838,6 +1838,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             _presentationAdapter?.RequestCamera(new MapCamera(finalCenter, Zoom));
         var pointer = _activePointer;
         _isPanning = false;
+        _panFinalFramePending = hadPreview && _panPreviewImage is not null;
+        _panFinalCamera = new MapCamera(finalInputCenter ?? _panPreviewCenter ?? Center, Zoom);
         _panPreviewMovementDisabled = false;
         _panInputCenter = null;
         _activePointer = null;
@@ -1886,6 +1888,13 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     }
 
     internal void RetireTemporaryPanPreviewForAppliedSnapshot(MapSnapshot snapshot)
+    {
+        var finalCameraPending = _panFinalFramePending && snapshot.Camera == _panFinalCamera;
+        RetirePanPreviewForAppliedSnapshot(snapshot);
+        if (finalCameraPending && _panPreviewImage is not null) _panFinalFramePending = true;
+    }
+
+    private void RetirePanPreviewForAppliedSnapshot(MapSnapshot snapshot)
     {
         var prior = _panReleaseSnapshot;
         if (prior is not null && snapshot.IsRunning && snapshot.Camera == _panReleaseCamera

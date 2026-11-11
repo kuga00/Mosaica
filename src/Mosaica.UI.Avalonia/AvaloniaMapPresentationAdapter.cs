@@ -741,19 +741,78 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     internal MultiSourceMapFrame? TryAcquireFrame() => TryAcquireFrameCandidate()?.Frame;
 
-    internal AdapterFrameCandidate? TryAcquireFrameCandidate()
+    internal readonly record struct AcquisitionRequest(
+        long Generation, long Submission, long Sequence, MapSnapshot Snapshot);
+
+    internal AcquisitionRequest? GetAcquisitionRequest()
     {
         lock (_gate)
         {
-            if (_disposed || _unavailable || _stopped || _snapshot?.IsRunning != true || _content is null)
+            if (_disposed || _unavailable || _stopped || !_attached
+                || _activeApplyRevision is not null
+                || _snapshot is not { IsRunning: true } snapshot || _content is null
+                || _session.GetFrameRequest() is not { } frame) return null;
+            return new AcquisitionRequest(frame.Generation, frame.Submission, frame.Sequence, snapshot);
+        }
+    }
+
+    internal bool RetryAcquisition(AcquisitionRequest request)
+    {
+        lock (_gate)
+            return GetAcquisitionRequest() == request
+                && _session.RetryFrameRequest(request.Generation, request.Submission, request.Sequence);
+    }
+
+    internal void AbandonPanBuffer(long? generation)
+    {
+        if (generation is { } value) CompletePanBufferCandidate(value);
+    }
+
+    internal long? PanBufferGeneration { get { lock (_gate) return _panBufferGeneration; } }
+
+    internal AdapterFrameCandidate? TryAcquireFrameCandidate() => AcquireFrameCandidate(null);
+
+    internal AdapterFrameCandidate? TryAcquireRequestedCandidate(AcquisitionRequest request)
+        => AcquireFrameCandidate(request);
+
+    private AdapterFrameCandidate? AcquireFrameCandidate(AcquisitionRequest? expectedRequest)
+    {
+        MapSnapshot capturedSnapshot;
+        long capturedGeneration;
+        long capturedSubmission;
+        lock (_gate)
+        {
+            if (_disposed || _unavailable || _stopped || _snapshot?.IsRunning != true || _content is null
+                || expectedRequest is not null && (_activeApplyRevision is not null
+                    || GetAcquisitionRequest() != expectedRequest))
             {
                 return null;
             }
+            capturedSnapshot = _snapshot;
+            capturedGeneration = _sessionGeneration;
+            capturedSubmission = _session.SubmissionRevision;
         }
 
-        var frame = _session.TryAcquireFrame();
+        var frame = expectedRequest is { } expected
+            ? _session.TryAcquireRequestedFrame(expected.Generation, expected.Submission)
+            : _session.TryAcquireFrame();
         if (frame is null) return null;
-        AfterFrameAcquiredForTesting?.Invoke();
+        try { AfterFrameAcquiredForTesting?.Invoke(); }
+        catch
+        {
+            frame.Dispose();
+            throw;
+        }
+        // A background caller owns an immutable request. Return its tuple even
+        // if Apply overtook the build; UI admission will discard it and can
+        // explicitly renew a consumed sequence rather than silently lose it.
+        if (expectedRequest is not null)
+            return new AdapterFrameCandidate(frame,
+                new AdapterFrameIdentity(capturedSnapshot.Revision, frame.Generation,
+                    frame.SubmissionRevision, frame.InvalidationSequence, frame.IsComplete,
+                    frame.Items.Count, frame.LabelPlanForTesting.Placements.Count,
+                    capturedSnapshot.Content!.Sources.Select(static source => source.ResourceKey.BindingId).ToArray()),
+                capturedSnapshot.Attribution, capturedSnapshot);
         var stale = false;
         lock (_gate)
         {
@@ -775,7 +834,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         var rejected = false;
         lock (_gate)
         {
-            if (_acceptedRevision is not { } revision || _content is null)
+            if (_acceptedRevision is not { } revision || _content is null
+                || !ReferenceEquals(capturedSnapshot, _snapshot)
+                || capturedGeneration != _sessionGeneration || frame.Generation != capturedGeneration
+                || frame.SubmissionRevision != capturedSubmission)
             {
                 rejected = true;
             }
@@ -1246,6 +1308,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             if (IsCurrentApplyLocked(applyAttempt))
                 _activeApplyRevision = null;
         }
+        _control.ResumeFrameAcquisition();
     }
 
     private bool IsCurrentApply(long applyAttempt)
@@ -2004,6 +2067,14 @@ public sealed partial class MapControl
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
         DrainPanWork();
+        if (_frameAcquisition is { } acquisition && acquisition.Task?.IsCompleted != true
+            && !CanDisplayAcquisitionPreview())
+        {
+            // Do not race the in-flight acquisition or submit obsolete pixels
+            // through an earlier retained/separated presentation branch.
+            acquisition.Invalidate(abandonBuffer: true);
+            return true;
+        }
 
         // A compositor/sink callback may synchronously request another render.
         // While an accepted transaction is in flight the candidate admission
@@ -2057,7 +2128,9 @@ public sealed partial class MapControl
         var traceRequestIdentity = _frameTraceCollector is null
             ? default
             : _presentationAdapter!.GetFrameTraceRequestIdentity();
-        var candidate = _presentationAdapter!.TryAcquireFrameCandidate();
+        if (!TryAcquirePanFrame(out var candidate))
+            candidate = _presentationAdapter!.TryAcquireFrameCandidate();
+        if (_acquisitionDisplayUnavailable) return true;
         var candidateTraceKind = _frameTraceCollector is null || candidate is null
             ? FrameTraceKind.Request
             : _panPreviewImage is not null && (_isPanning || !candidate.Identity.IsComplete)
@@ -2108,7 +2181,7 @@ public sealed partial class MapControl
             && candidate.Identity.IsComplete
             && candidate.Identity.SnapshotRevision == _adapterFrameIdentity?.SnapshotRevision
             && candidate.Frame.Viewport.Camera.Zoom == _panPreviewImage.Viewport.Camera.Zoom
-            && (_presentationAdapter.IsPanBufferCandidate(candidate)
+            && (_presentationAdapter!.IsPanBufferCandidate(candidate)
                 || (candidate.Frame.Viewport == _panPreviewImage.Viewport
                     && (candidateTraceContext is { } currentTrace1
                         ? IsFrameCurrentWithTrace(candidate.Identity, currentTrace1)
@@ -2177,7 +2250,7 @@ public sealed partial class MapControl
         {
             candidateCurrentForDecision = candidateTraceContext is { } currentTrace2
                 ? IsFrameCurrentWithTrace(progressCandidate.Identity, currentTrace2)
-                : _presentationAdapter.IsFrameCurrent(progressCandidate.Identity);
+                : _presentationAdapter!.IsFrameCurrent(progressCandidate.Identity);
             if (candidateCurrentForDecision.Value)
             {
                 var previewMatches = _frameTraceCollector is null
@@ -2257,7 +2330,7 @@ public sealed partial class MapControl
             {
                 candidateCurrentForDecision = candidateTraceContext is { } currentTrace3
                     ? IsFrameCurrentWithTrace(candidate.Identity, currentTrace3)
-                    : _presentationAdapter.IsFrameCurrent(candidate.Identity);
+                    : _presentationAdapter!.IsFrameCurrent(candidate.Identity);
                 retainOlderPreview = !candidateCurrentForDecision.Value;
                 if (retainOlderPreview)
                     decisionReason = FrameTracePreviewReason.CandidateStale;

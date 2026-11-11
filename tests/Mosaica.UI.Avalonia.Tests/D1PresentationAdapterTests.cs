@@ -24,7 +24,7 @@ using SkiaSharp;
 namespace Mosaica.UI.Avalonia.Tests;
 
 [Collection("AvaloniaHeadless")]
-public sealed class D1PresentationAdapterTests
+public sealed partial class D1PresentationAdapterTests
 {
     [Theory]
     [InlineData(false)]
@@ -6705,7 +6705,8 @@ public sealed class D1PresentationAdapterTests
                             var readyBeforeCapture = beforeImage is not null
                                 && !ReferenceEquals(oldPreview, beforeImage)
                                 && beforeViewport == requestViewport
-                                && !control.PanBufferGenerationPendingForTesting;
+                                && !control.PanBufferGenerationPendingForTesting
+                                && AcquisitionSettled(control, adapter);
                             control.InvalidateVisual();
                             using var capture = window.CaptureRenderedFrame();
                             var afterImage = control.PanPreviewImageForTesting;

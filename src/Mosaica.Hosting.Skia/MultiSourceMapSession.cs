@@ -118,6 +118,23 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     internal long Generation { get { lock (_gate) return _generation; } }
     internal long SubmissionRevision { get { lock (_gate) return _submissionRevision; } }
     internal long InvalidationSequence { get { lock (_gate) return _invalidationSequence; } }
+    internal (long Generation, long Submission, long Sequence)? GetFrameRequest()
+    {
+        lock (_gate)
+            return !_disposed && _running && _hasCurrentSubmission
+                ? (_generation, _submissionRevision, _invalidationSequence) : null;
+    }
+
+    internal bool RetryFrameRequest(long generation, long submission, long sequence)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_running || generation != _generation
+                || submission != _submissionRevision || sequence != _invalidationSequence) return false;
+            QueueInvalidation(generation);
+            return true;
+        }
+    }
     internal ViewportSnapshot ViewportForTesting { get { lock (_gate) return _viewport; } }
     internal bool IsRunningForTesting { get { lock (_gate) return _running; } }
     internal bool IsInvalidationDispatcherRunningForTesting
@@ -740,7 +757,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         transitionFailure?.Throw();
     }
 
-    internal MultiSourceMapFrame? TryAcquireFrame()
+    internal MultiSourceMapFrame? TryAcquireFrame() => AcquireFrame(null);
+
+    internal MultiSourceMapFrame? TryAcquireRequestedFrame(long generation, long submission)
+        => AcquireFrame((generation, submission));
+
+    private MultiSourceMapFrame? AcquireFrame((long Generation, long Submission)? expectedRequest)
     {
         SourceTileBranch[] branches;
         SourceTileBranch.SubmissionSnapshot[] branchSubmissions;
@@ -765,6 +787,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             viewport = _viewport;
             generation = _generation;
             revision = _submissionRevision;
+            if (expectedRequest is { } expected
+                && (generation != expected.Generation || revision != expected.Submission)) return null;
             sequence = _invalidationSequence;
             runtime = _runtime;
             labelPass = _labelPass!;

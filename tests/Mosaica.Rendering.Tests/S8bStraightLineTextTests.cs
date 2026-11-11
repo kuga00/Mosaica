@@ -1004,15 +1004,19 @@ public sealed class S8bStraightLineTextTests
         var waterByLayer = candidates
             .Where(candidate => candidate.Layout.LabelIdentity.StyleLayerId is "water_name_line" or "water_name_line-ja")
             .ToArray();
-        Assert.Equal(2, waterByLayer.Length);
-        var waterLatin = Assert.Single(
-            waterByLayer,
-            candidate => candidate.Layout.LabelIdentity.StyleLayerId == "water_name_line");
-        var waterJapanese = Assert.Single(
-            waterByLayer,
-            candidate => candidate.Layout.LabelIdentity.StyleLayerId == "water_name_line-ja");
-        Assert.Equal("River Latin", waterLatin.Layout.Text);
-        Assert.Equal("川-日本語", waterJapanese.Layout.Text);
+        // Continued full-width line: normalized length8192, spacing4000,
+        // offset2000 gives two anchors (2000,6000) per source label.
+        Assert.Equal(4, waterByLayer.Length);
+        var waterLatinCandidates = waterByLayer.Where(candidate =>
+            candidate.Layout.LabelIdentity.StyleLayerId == "water_name_line").ToArray();
+        var waterJapaneseCandidates = waterByLayer.Where(candidate =>
+            candidate.Layout.LabelIdentity.StyleLayerId == "water_name_line-ja").ToArray();
+        Assert.Equal(2, waterLatinCandidates.Length);
+        Assert.Equal(2, waterJapaneseCandidates.Length);
+        Assert.All(waterLatinCandidates, candidate => Assert.Equal("River Latin", candidate.Layout.Text));
+        Assert.All(waterJapaneseCandidates, candidate => Assert.Equal("川-日本語", candidate.Layout.Text));
+        var waterLatin = waterLatinCandidates[0];
+        var waterJapanese = waterJapaneseCandidates[0];
         Assert.Contains(prepared.Labels, label => label.Layer.Id == "water_name_line");
         Assert.Contains(prepared.Labels, label => label.Layer.Id == "water_name_line-ja");
         var waterMarkers = collector.GetSnapshot()

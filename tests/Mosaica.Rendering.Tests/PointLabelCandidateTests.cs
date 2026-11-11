@@ -4947,16 +4947,8 @@ public sealed partial class PointLabelCandidateTests
             })
             .ToArray();
         Assert.Equal(45, typedFlags.Length);
-        Assert.All(typedFlags, flags => Assert.True(
-            flags.TextAllowOverlap
-                || flags.IconAllowOverlap
-                || !flags.TextIgnorePlacement
-                || !flags.IconIgnorePlacement,
-            $"{flags.Id} must participate in viewport-y ordering."));
-        Assert.Equal(43, typedFlags.Count(flags =>
-            !flags.TextAllowOverlap
-            && !flags.IconAllowOverlap
-            && (!flags.TextIgnorePlacement || !flags.IconIgnorePlacement)));
+        // Fixture facts: 43 layers disallow overlap and do not ignore placement;
+        // two allow overlap. These flags select drawing order, not auto placement.
         Assert.Equal(43, typedFlags.Count(flags =>
             !flags.TextAllowOverlap
             && !flags.IconAllowOverlap
@@ -4965,6 +4957,9 @@ public sealed partial class PointLabelCandidateTests
             !flags.TextAllowOverlap
             && !flags.IconAllowOverlap
             && !flags.IconIgnorePlacement));
+        Assert.Equal(2, typedFlags.Count(flags =>
+            flags.TextAllowOverlap || flags.IconAllowOverlap
+                || flags.TextIgnorePlacement || flags.IconIgnorePlacement));
 
         var pointFeature = new DecodedFeature(
             null,
@@ -4987,7 +4982,14 @@ public sealed partial class PointLabelCandidateTests
             Viewport(10, new WorldXY(0, 0))).Candidates;
         Assert.NotEmpty(pointCandidates);
         Assert.Contains(pointCandidates, candidate => candidate.Layout.Text == "Fixture name");
-        Assert.All(pointCandidates, candidate => Assert.Equal(PointLabelOrderMode.ViewportY, candidate.Layout.OrderMode));
+        // auto places in source order; without canOverlap it also draws in source order.
+        Assert.All(pointCandidates, candidate =>
+        {
+            Assert.Equal(PointLabelOrderMode.Source, candidate.Layout.OrderMode);
+            Assert.Null(candidate.Candidate.SortKey);
+            Assert.False(candidate.Candidate.ViewportYPlacement);
+            Assert.Null(candidate.Layout.ViewportYDrawOrder);
+        });
 
         var lineGeometry = new MvtLineGeometry(new[]
         {
@@ -5016,30 +5018,41 @@ public sealed partial class PointLabelCandidateTests
                 new DecodedLayer("transportation_name", 2, 4096, lineFeatures),
             }),
             new TileContentRevision(1));
-        // The synthetic feature intentionally does not satisfy any of the
-        // fixture's line-layer filters.  S8b must therefore keep it out of
-        // both the straight-text labels and the deferred icon groups.
-        Assert.Empty(linePrepared.Labels);
+        // ref_length=2, LineString, network=local matches highway-shield.
+        // At display z10 the fixture evaluates symbol-placement to point.
+        // Current Mosaica does not support LineString + point: it emits a
+        // placement-mismatch diagnostic and no candidate (MapLibre anchors
+        // each line at its first point). This section pins that existing
+        // limitation and one-time diagnostics, not MapLibre-equivalent behavior.
+        Assert.Equal(2, linePrepared.Labels.Count);
+        Assert.All(linePrepared.Labels, label =>
+        {
+            Assert.Equal("highway-shield", label.Layer.Id);
+            Assert.Equal("road_2", label.Icon!.Image);
+        });
+        Assert.Equal(new[] { "12", "34" }, linePrepared.Labels.Select(label => label.Text!.ResolvedText));
         Assert.Empty(linePrepared.DeferredSymbols);
         var linePlacement = new TilePlacement(linePrepared.Tile, 0);
         var first = planner.PrepareFrame(
             new[] { new VisiblePreparedSymbolTile(linePrepared, linePlacement) },
             Viewport(10, new WorldXY(0, 0)));
         var before = runtime.Collector.GetSnapshot()
-            .Where(entry => entry.Diagnostic.Message == "LineString symbol placement is deferred to S8")
+            .Where(entry => entry.Diagnostic.Message == "LineString geometry requires symbol-placement=line")
             .ToArray();
         var second = planner.PrepareFrame(
             new[] { new VisiblePreparedSymbolTile(linePrepared, linePlacement) },
             Viewport(10, new WorldXY(0, 0)));
         var after = runtime.Collector.GetSnapshot()
-            .Where(entry => entry.Diagnostic.Message == "LineString symbol placement is deferred to S8")
+            .Where(entry => entry.Diagnostic.Message == "LineString geometry requires symbol-placement=line")
             .ToArray();
 
         Assert.Empty(first.Candidates);
         Assert.Empty(second.Candidates);
-        Assert.Empty(before);
-        Assert.Empty(after);
-        Assert.Equal(0, linePrepared.CapabilityLedgerCount);
+        Assert.Equal(2, before.Length);
+        Assert.Equal(2, after.Length);
+        Assert.Equal(before.Select(entry => (entry.Diagnostic, entry.OccurrenceCount)),
+            after.Select(entry => (entry.Diagnostic, entry.OccurrenceCount)));
+        Assert.Equal(2, linePrepared.CapabilityLedgerCount);
     }
 
     [Fact]

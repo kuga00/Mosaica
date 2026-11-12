@@ -22,6 +22,7 @@ public sealed class SampleLifecycleTests
     public Task InitialWindowDefaultsFitMapAndKeepNormalStatusAndResizeLayout() => RunOnUiThread(async () =>
     {
         var window = new MainWindow(null, null);
+        Assert.True(window.MapForTesting.RetainedTileExperiment);
         var status = window.FindControl<TextBlock>("Status")!;
         var grid = Assert.IsType<Grid>(window.Content);
         status.Text = "Loading…";
@@ -59,16 +60,16 @@ public sealed class SampleLifecycleTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public Task RetainedTileOptionIsSetBeforeMainWindowAdapterCreation(bool enabled) => RunOnUiThread(async () =>
+    public Task CurrentPathOptionIsSetBeforeMainWindowAdapterCreation(bool currentPath) => RunOnUiThread(async () =>
     {
-        var options = new SampleOptions("unused", "unused", "s", 139.75, 35.68, 14, RetainedTiles: enabled);
+        var options = new SampleOptions("unused", "unused", "s", 139.75, 35.68, 14, CurrentPath: currentPath);
         var window = new MainWindow(options, null);
         try
         {
-            Assert.Equal(enabled, window.MapForTesting.RetainedTileExperiment);
+            Assert.Equal(!currentPath, window.MapForTesting.RetainedTileExperiment);
             await using var adapter = window.MapForTesting.CreatePresentationAdapterForTesting();
-            Assert.Equal(enabled, window.MapForTesting.RetainedTileDiagnostics is not null);
-            Assert.Contains(enabled ? "tiles=on" : "tiles=off", window.MapForTesting.RetainedTileSummary);
+            Assert.Equal(!currentPath, window.MapForTesting.RetainedTileDiagnostics is not null);
+            Assert.Contains(currentPath ? "tiles=off" : "tiles=on", window.MapForTesting.RetainedTileSummary);
         }
         finally { window.Close(); await window.MapForTesting.DisposeAsync(); }
     });
@@ -976,12 +977,29 @@ public sealed class SampleLifecycleTests
                 showOverlays: true);
             try
             {
+                window.Width = 480;
+                window.Height = 320;
                 window.Show();
-                Layout(window, 320, 240);
+                Layout(window, 480, 320);
                 await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
-                DrainPendingPosts(pendingPosts);
-                postThreads.Clear();
                 var map = window.MapForTesting;
+                // Status wraps in an Auto row. Startup completion does not mean
+                // that its layout and the model's viewport have caught up yet.
+                bool ViewportMatchesLayout() => pendingPosts.Count == 0
+                    && map.IsMeasureValid && map.IsArrangeValid
+                    && window.SnapshotViewportWidthForTesting == map.Bounds.Width
+                    && window.SnapshotViewportHeightForTesting == map.Bounds.Height;
+                for (var attempt = 0; attempt < 100; attempt++)
+                {
+                    await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        DrainPendingPosts(pendingPosts);
+                        window.UpdateLayout();
+                    }, global::Avalonia.Threading.DispatcherPriority.Background);
+                    if (ViewportMatchesLayout()) break;
+                }
+                Assert.True(ViewportMatchesLayout(), "Status layout and snapshot viewport did not converge.");
+                postThreads.Clear();
                 var beforeCenter = window.SnapshotCenterForTesting;
                 var beforeRenders = GetRenderPassCountForTesting(map);
 

@@ -16,6 +16,9 @@ public sealed class TileSubregionRasterTests
     [InlineData(15.25, 1.5)]
     [InlineData(17, 1)]
     [InlineData(17, 1.5)]
+    [InlineData(17, 1.25)]
+    [InlineData(17, 1.75)]
+    [InlineData(17, 2)]
     public void FixedGridUsesIndependentSharedEdgesAndBoundedBacking(double zoom, double dpi)
     {
         var divisions = 1 << ((int)Math.Floor(zoom) - 14);
@@ -38,8 +41,12 @@ public sealed class TileSubregionRasterTests
             Assert.Equal(new SKRect(2, 2, layout.PixelWidth - 2, layout.PixelHeight - 2), layout.SourceCore);
             Assert.Equal((left + right) / 2.0 / (Math.Pow(2, zoom - 14) * dpi), layout.CenterLocal.X);
             Assert.Equal((top + bottom) / 2.0 / (Math.Pow(2, zoom - 14) * dpi), layout.CenterLocal.Y);
-            Assert.Equal(layout.PixelWidth / dpi, layout.LogicalBacking.Width);
-            Assert.Equal(layout.PixelHeight / dpi, layout.LogicalBacking.Height);
+            Assert.InRange(layout.LogicalBacking.Width,
+                Math.BitDecrement(layout.PixelWidth / dpi), layout.PixelWidth / dpi);
+            Assert.InRange(layout.LogicalBacking.Height,
+                Math.BitDecrement(layout.PixelHeight / dpi), layout.PixelHeight / dpi);
+            Assert.Equal(layout.PixelWidth, Math.Ceiling(layout.LogicalBacking.Width * dpi));
+            Assert.Equal(layout.PixelHeight, Math.Ceiling(layout.LogicalBacking.Height * dpi));
             Assert.True(layout.PixelWidth < 1600);
             if (column > 0) Assert.Equal(new TileSubregionLayout(zoom, 14, dpi, column - 1, row).Right, layout.Left);
             if (row > 0) Assert.Equal(new TileSubregionLayout(zoom, 14, dpi, column, row - 1).Bottom, layout.Top);
@@ -57,6 +64,9 @@ public sealed class TileSubregionRasterTests
     [InlineData(17, 1.5, 7, 7)]
     [InlineData(17, 1, 2, 5)]
     [InlineData(17, 1.5, 2, 5)]
+    [InlineData(17, 1.25, 2, 5)]
+    [InlineData(17, 1.75, 2, 5)]
+    [InlineData(17, 2, 2, 5)]
     public void SubregionDrawsParentGeometryAtCurrentPaintAndOwnsOnlyOneSmallImage(double zoom, double dpi, int column, int row)
     {
         var layout = new TileSubregionLayout(zoom, 14, dpi, column, row);

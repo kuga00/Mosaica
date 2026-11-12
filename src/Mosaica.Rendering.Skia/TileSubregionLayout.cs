@@ -27,7 +27,18 @@ internal sealed class TileSubregionLayout
     internal long PixelBytes => (long)PixelWidth * PixelHeight * 4;
     internal SKRect SourceCore => new(Gutter, Gutter, PixelWidth - Gutter, PixelHeight - Gutter);
     internal TileLocalPoint CenterLocal { get; }
-    internal SizeD LogicalBacking => new(PixelWidth / DeviceScale, PixelHeight / DeviceScale);
+    internal SizeD LogicalBacking => new(LogicalExtent(PixelWidth), LogicalExtent(PixelHeight));
+
+    private double LogicalExtent(int pixels)
+    {
+        var logical = pixels / DeviceScale;
+        // BeginFrame rounds logical * DPI upward. Division followed by multiplication
+        // can land just above the known backing (900 / 1.75 * 1.75, for example).
+        // Adjust only that representation, leaving physical ownership and gutters intact.
+        while (logical * DeviceScale > pixels)
+            logical = Math.BitDecrement(logical);
+        return logical;
+    }
 
     internal TileSubregionLayout(double zoom, int dataZoom, double deviceScale, int column, int row)
     {

@@ -50,6 +50,8 @@ public sealed partial class MapControl
     }
 
     internal Task? SeparatedFrameTaskForTesting => _separatedFrameWork?.Task;
+    internal (Task? Task, MapCamera Camera)? SeparatedWorkForTesting =>
+        _separatedFrameWork is { } work ? (work.Task, work.Candidate.Snapshot.Camera) : null;
     internal bool SeparatedFramePendingForTesting => _separatedFrameWork is not null;
     internal long SeparatedPixelsForTesting => _separatedImageBudget.Used;
     internal Action<AcceptedFrameLifetime>? BeforeSeparatedGenerationForTesting { get; set; }

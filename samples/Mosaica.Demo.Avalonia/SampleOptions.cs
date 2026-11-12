@@ -15,8 +15,7 @@ internal sealed record SampleOptions(
     bool ShowOverlays = false,
     bool NoSymbols = false,
     string? RawCapturePath = null,
-    bool RetainedTiles = false,
-    bool RetainedTileOuterRing = false,
+    bool CurrentPath = false,
     bool VerifyPmTilesFull = false)
 {
     internal const string StyleOption = "--style";
@@ -29,8 +28,7 @@ internal sealed record SampleOptions(
     internal const string ShowOverlaysOption = "--show-overlays";
     internal const string NoSymbolsOption = "--no-symbols";
     internal const string RawCaptureOption = "--r0-raw";
-    internal const string RetainedTilesOption = "--retained-tiles";
-    internal const string OuterRingOption = "--retained-tiles-outer-ring";
+    internal const string CurrentPathOption = "--current-path";
     internal const string VerifyPmTilesFullOption = "--verify-pmtiles-full";
 
     internal static bool TryParse(
@@ -45,8 +43,7 @@ internal sealed record SampleOptions(
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         var showOverlays = false;
         var noSymbols = false;
-        var retainedTiles = false;
-        var outerRing = false;
+        var currentPath = false;
         var verifyFull = false;
         for (var index = 0; index < args.Count; index++)
         {
@@ -57,16 +54,10 @@ internal sealed record SampleOptions(
                 verifyFull = true;
                 continue;
             }
-            if (name == OuterRingOption)
+            if (name == CurrentPathOption)
             {
-                if (outerRing) { error = $"Duplicate option '{name}'."; return false; }
-                outerRing = true;
-                continue;
-            }
-            if (name == RetainedTilesOption)
-            {
-                if (retainedTiles) { error = $"Duplicate option '{name}'."; return false; }
-                retainedTiles = true;
+                if (currentPath) { error = $"Duplicate option '{name}'."; return false; }
+                currentPath = true;
                 continue;
             }
             if (name == ShowOverlaysOption)
@@ -193,8 +184,7 @@ internal sealed record SampleOptions(
             showOverlays,
             noSymbols,
             rawCapturePath,
-            retainedTiles || outerRing,
-            outerRing,
+            currentPath,
             verifyFull);
         return true;
     }

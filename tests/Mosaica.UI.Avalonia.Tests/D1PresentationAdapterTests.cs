@@ -825,10 +825,10 @@ public sealed partial class D1PresentationAdapterTests
     [InlineData(1, 3)]
     [InlineData(1.75, 3)]
     [InlineData(2, 5.25)]
-    public async Task FractionalOuterRingWheelPanAndReverseAdoptRetainedScenes(double dpi, double initialZoom)
+    public async Task DefaultRetainedWheelPanAndReverseAdoptRetainedScenes(double dpi, double initialZoom)
         => await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl { RetainedTileExperiment = true, RetainedTileOuterRing = true };
+            var control = new MapControl();
             var window = new Window { Width = 320, Height = 320, Content = control };
             var setup = CreatePixelContent("fractional-wheel-pan", "#ff0000", "credit");
             var adapter = control.CreatePresentationAdapterForTesting();
@@ -854,7 +854,7 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.NotNull(reference);
                     var frame = control.AdapterFrameLifetimeForTesting.Frame;
                     if (initialZoom > 5)
-                        Assert.Equal(PanBufferViewport.Create(model.Snapshot,true).Metrics.LogicalSize,
+                        Assert.Equal(PanBufferViewport.Create(model.Snapshot).Metrics.LogicalSize,
                             frame.Viewport.Metrics.LogicalSize);
                     using var target = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
                     frame.Render(target);
@@ -882,14 +882,14 @@ public sealed partial class D1PresentationAdapterTests
         });
 
     [Theory]
-    [InlineData(3, false)]
-    [InlineData(3.137, true)]
-    [InlineData(3.25, true)]
-    public async Task RetainedDpiChangeKeepsDisplayedMapUntilReplacementAndReleasesOldLifetime(double zoom, bool outerRing)
+    [InlineData(3)]
+    [InlineData(3.137)]
+    [InlineData(3.25)]
+    public async Task RetainedDpiChangeKeepsDisplayedMapUntilReplacementAndReleasesOldLifetime(double zoom)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control=new MapControl { RetainedTileExperiment=true, RetainedTileOuterRing=outerRing };
+            var control=new MapControl();
             var window=new Window { Width=320,Height=320,Content=control };
             var setup=CreatePixelContent("dpi-handoff","#ff0000","credit");
             var adapter=control.CreatePresentationAdapterForTesting();
@@ -1216,14 +1216,13 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task RetainedTiles_PointerReleasePreservesOverlappingPreparedBranch(bool pauseReturnCapture, bool outerRing)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetainedTiles_PointerReleasePreservesOverlappingPreparedBranch(bool pauseReturnCapture)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl { RetainedTileExperiment = true, RetainedTileOuterRing = outerRing };
+            var control = new MapControl();
             var window = new Window { Width = 768, Height = 320, Content = control };
             var setup = CreatePixelContent("cached-reverse", "#ff0000", "credit",
                 MvtTile("roads", 512, MvtFeature(2,
@@ -3004,7 +3003,8 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            // Isolate two-plane image composition from retained geometry rasterization.
+            var control = new MapControl { RetainedTileExperiment = false };
             var adapter = control.CreatePresentationAdapterForTesting();
             var deferred = new A1DeferredAdapter(adapter);
             adapter.SetAttached(true);
@@ -4069,7 +4069,14 @@ public sealed partial class D1PresentationAdapterTests
                 }
                 Assert.True(obsolete.IsFrameDisposedForTesting);
                 Assert.Equal(1, obsolete.BaseDisposeCountForTesting);
-                Assert.False(control.SeparatedFramePendingForTesting);
+                // Completion may already have woken the latest job. The obsolete
+                // job must be gone, not necessarily the shared slot left empty.
+                if (control.SeparatedWorkForTesting is { } pending)
+                {
+                    Assert.NotNull(pending.Task);
+                    Assert.NotSame(oldTask, pending.Task);
+                    Assert.Equal(latestTarget, pending.Camera);
+                }
                 // Completion must wake the UI on its own. Calling Invalidate
                 // or forcing a new request here would conceal lost progress.
                 await Eventually(() => control.InvalidateRequestCount > beforeCompletion);
@@ -5074,7 +5081,8 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            // This worker-stop ownership test must not hold the retained cache gate.
+            var control = new MapControl { RetainedTileExperiment = false };
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
@@ -12205,35 +12213,31 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Fact]
-    public void FixedMarginsAreIndependentOfOuterFlagZoomAndWindowSize()
+    public void FixedMarginsAreIndependentOfZoomAndWindowSize()
     {
         var setup = CreatePixelContent("outer-ring", "#ff0000", "credit");
         var camera = new MapCamera(new LngLat(0, 0), 3);
         var input = new MapViewport(1200, 900, 1);
-        var buffered = PanBufferViewport.Create(camera, input, setup.Content, outerTileRing: true);
+        var buffered = PanBufferViewport.Create(camera, input, setup.Content);
         Assert.Equal(new SizeD(2200, 1900), buffered.Metrics.LogicalSize);
         Assert.Equal(WebMercator.Project(camera.Center), buffered.Camera.CenterWorld);
         Assert.Equal(1200, input.Width);
         Assert.Equal(900, input.Height);
         Assert.Equal(new SizeD(1320, 1320), PanBufferViewport.Create(new MapCamera(camera.Center,12),
-            new MapViewport(320, 320, 1), setup.Content, true).Metrics.LogicalSize);
+            new MapViewport(320, 320, 1), setup.Content).Metrics.LogicalSize);
         Assert.Equal(1.75, PanBufferViewport.Create(camera,
-            new MapViewport(1200, 900, 1.75), setup.Content, true).Metrics.DeviceScale);
-        var fractional = PanBufferViewport.Create(new MapCamera(camera.Center, 3.25), input, setup.Content, true);
-        var ordinaryFractional=PanBufferViewport.Create(new MapCamera(camera.Center,3.25),input,setup.Content);
-        Assert.Equal(ordinaryFractional,fractional);
+            new MapViewport(1200, 900, 1.75), setup.Content).Metrics.DeviceScale);
+        var fractional = PanBufferViewport.Create(new MapCamera(camera.Center, 3.25), input, setup.Content);
         Assert.Equal(new SizeD(2200,1900),fractional.Metrics.LogicalSize);
         var overzoom = new MapCamera(camera.Center, 12);
-        Assert.Equal(PanBufferViewport.Create(overzoom, input, setup.Content).Metrics,
-            PanBufferViewport.Create(overzoom, input, setup.Content, true).Metrics);
+        Assert.Equal(new SizeD(2200,1900), PanBufferViewport.Create(overzoom, input, setup.Content).Metrics.LogicalSize);
         Assert.Equal(new SizeD(4898, 4898), PanBufferViewport.Create(camera,
-            new MapViewport(4000, 4000, 1), setup.Content, true).Metrics.LogicalSize);
+            new MapViewport(4000, 4000, 1), setup.Content).Metrics.LogicalSize);
         foreach(var zoom in new[]{15.25,17.0,20.0})
         foreach(var dpi in new[]{1.0,1.5,2.0})
         {
             var ordinary=PanBufferViewport.Create(new MapCamera(camera.Center,zoom),new MapViewport(1200,900,dpi),setup.Content);
-            var outer=PanBufferViewport.Create(new MapCamera(camera.Center,zoom),new MapViewport(1200,900,dpi),setup.Content,true);
-            Assert.Equal(new SizeD(2200,1900),ordinary.Metrics.LogicalSize);Assert.Equal(ordinary,outer);
+            Assert.Equal(new SizeD(2200,1900),ordinary.Metrics.LogicalSize);
         }
         Assert.Equal(new SizeD(1100,1100),PanBufferViewport.Create(new MapCamera(camera.Center,12),new MapViewport(100,100,1),setup.Content).Metrics.LogicalSize);
         // Crossing tile boundaries must not shrink a fixed margin through a relative tile budget.
@@ -12257,7 +12261,7 @@ public sealed partial class D1PresentationAdapterTests
         var setup = CreatePixelContent("margin-fallback", "#ff0000", "credit");
         var camera = new MapCamera(new LngLat(0, 0), 12); // data max4 => ring must be rejected without allocation.
         var input = new MapViewport(visibleSide, visibleSide, 1);
-        var result = PanBufferViewport.Create(camera, input, setup.Content, true);
+        var result = PanBufferViewport.Create(camera, input, setup.Content);
         Assert.Equal(new SizeD(expectedSide, expectedSide), result.Metrics.LogicalSize);
         Assert.Equal(camera.Zoom, result.Camera.Zoom);
         Assert.Equal(WebMercator.Project(camera.Center), result.Camera.CenterWorld);
@@ -12273,16 +12277,16 @@ public sealed partial class D1PresentationAdapterTests
         var setup = CreatePixelContent("dpi-margin", "#ff0000", "credit");
         var camera = new MapCamera(new LngLat(0, 0), 3.999);
         var expected = new SizeD(2200,1900);
-        var at150 = PanBufferViewport.Create(camera, new MapViewport(1200, 900, 1.5), setup.Content, true);
+        var at150 = PanBufferViewport.Create(camera, new MapViewport(1200, 900, 1.5), setup.Content);
         Assert.Equal(expected, at150.Metrics.LogicalSize);
         Assert.True(Math.Ceiling(expected.Width * 1.5) * Math.Ceiling(expected.Height * 1.5) <= 24_000_000);
-        var at200 = PanBufferViewport.Create(camera, new MapViewport(1200, 900, 2), setup.Content, true);
+        var at200 = PanBufferViewport.Create(camera, new MapViewport(1200, 900, 2), setup.Content);
         Assert.Equal(expected, at200.Metrics.LogicalSize);
         Assert.Equal(2, at200.Metrics.DeviceScale);
         Assert.Equal(at150.Camera, at200.Camera);
-        var exact = PanBufferViewport.Create(new MapCamera(camera.Center, 3), new MapViewport(5000, 3000, 1), setup.Content, true);
+        var exact = PanBufferViewport.Create(new MapCamera(camera.Center, 3), new MapViewport(5000, 3000, 1), setup.Content);
         Assert.Equal(new SizeD(6000, 4000), exact.Metrics.LogicalSize);
-        var justOver = PanBufferViewport.Create(new MapCamera(camera.Center, 3), new MapViewport(5000.001, 3000, 1), setup.Content, true);
+        var justOver = PanBufferViewport.Create(new MapCamera(camera.Center, 3), new MapViewport(5000.001, 3000, 1), setup.Content);
         Assert.Equal(new SizeD(5998.001,3998), justOver.Metrics.LogicalSize);
         Assert.True(Math.Ceiling(justOver.Metrics.PhysicalSize.Width) * Math.Ceiling(justOver.Metrics.PhysicalSize.Height) <= 24_000_000);
     }

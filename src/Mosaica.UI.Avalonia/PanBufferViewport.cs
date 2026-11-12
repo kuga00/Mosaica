@@ -8,16 +8,14 @@ internal static class PanBufferViewport
 {
     internal const int MarginLogicalPixels = 500;
 
-    internal static ViewportSnapshot Create(MapSnapshot snapshot, bool outerTileRing = false)
+    internal static ViewportSnapshot Create(MapSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        return Create(snapshot.Camera, snapshot.Viewport, snapshot.Content, outerTileRing);
+        return Create(snapshot.Camera, snapshot.Viewport, snapshot.Content);
     }
 
-    internal static ViewportSnapshot Create(MapCamera camera, MapViewport viewport, MapContent? content,
-        bool outerTileRing = false)
+    internal static ViewportSnapshot Create(MapCamera camera, MapViewport viewport, MapContent? content)
     {
-        // The flag still controls cache policy at its callers, not this common margin rule.
         var visible = new ViewportSnapshot(
             new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(viewport.Width, viewport.Height), viewport.DeviceScale));

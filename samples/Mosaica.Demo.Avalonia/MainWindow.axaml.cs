@@ -55,11 +55,10 @@ public sealed partial class MainWindow : Window
         _hitTestObserver = hitTestObserver;
         _rawCaptureFactory = rawCaptureFactory;
         InitializeComponent();
-        Map.RetainedTileExperiment = options?.RetainedTiles == true;
-        Map.RetainedTileOuterRing = options?.RetainedTileOuterRing == true;
-        if (options?.RetainedTiles == true)
+        Map.RetainedTileExperiment = options?.CurrentPath != true;
+        if (Map.RetainedTileExperiment)
         {
-            // Comparison mode only: pick up worker completion after the last snapshot notification.
+            // Pick up retained-worker completion after the last snapshot notification.
             _tileStatusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             _tileStatusTimer.Tick += (_, _) =>
             {

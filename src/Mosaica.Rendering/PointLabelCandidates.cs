@@ -2896,10 +2896,8 @@ internal sealed class PointLabelCandidatePlanner
             }
             return false;
         }
-        var expectedPixelRatio = ratio == SpritePixelRatio.OneX ? 1d : 2d;
         if (!string.Equals(slice.Name, name, StringComparison.Ordinal)
-            || slice.RequestedRatio != ratio
-            || slice.PixelRatio != expectedPixelRatio)
+            || slice.RequestedRatio != ratio)
         {
             return false;
         }
@@ -4081,10 +4079,8 @@ internal sealed class PointLabelCandidatePlanner
 
             return false;
         }
-        var expectedPixelRatio = ratio == SpritePixelRatio.OneX ? 1d : 2d;
         if (!string.Equals(slice.Name, name, StringComparison.Ordinal)
-            || slice.RequestedRatio != ratio
-            || slice.PixelRatio != expectedPixelRatio)
+            || slice.RequestedRatio != ratio)
         {
             return false;
         }

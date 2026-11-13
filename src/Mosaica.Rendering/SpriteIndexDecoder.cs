@@ -273,9 +273,8 @@ internal sealed class SpriteIndexDecoder
                     if (reader.TokenType != JsonTokenType.Number || !reader.TryGetDouble(out pixelRatio)
                         || !double.IsFinite(pixelRatio)
                         || (pixelRatio != 1d && pixelRatio != 2d)
-                        || pixelRatio != (int)requestedRatio
                         )
-                        throw new SpriteIndexDecodeException("Sprite pixelRatio does not match the requested ratio.");
+                        throw new SpriteIndexDecodeException("Sprite pixelRatio must be finite and either 1 or 2.");
                     hasPixelRatio = true;
                     break;
                 case "sdf":

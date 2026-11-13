@@ -11,6 +11,49 @@ namespace Mosaica.Rendering.Tests;
 
 public sealed class SpriteAssetManagerTests
 {
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Style04_RequestOwnershipAndActualRatioSurviveDifferentAtlasPacking(int twoActual)
+    {
+        static byte[] Index(int x, int size, int actual) => Encoding.UTF8.GetBytes(
+            $"{{\"神社\":{{\"x\":{x},\"y\":1,\"width\":{size},\"height\":{size},\"pixelRatio\":{actual},\"visible\":true}}}}");
+        static byte[] Image(int x, int size, byte red)
+        {
+            var width = x + size + 1;
+            var raw = new byte[(width * 4 + 1) * (size + 2)];
+            for (var y = 1; y <= size; y++)
+                for (var col = x; col < x + size; col++)
+                {
+                    var offset = y * (width * 4 + 1) + 1 + col * 4;
+                    raw[offset] = red;
+                    raw[offset + 3] = 255;
+                }
+            return PngScanlines(width, size + 2, raw);
+        }
+        var resolver = new RecordingResolver(
+            StyleAssetResult.FromFound(Index(1, 64, 1)), StyleAssetResult.FromFound(Image(1, 64, 80)),
+            StyleAssetResult.FromFound(Index(3, 64 * twoActual, twoActual)),
+            StyleAssetResult.FromFound(Image(3, 64 * twoActual, 160)));
+        await using var manager = new SpriteAssetManager(Context(), resolver);
+        foreach (var requested in new[] { SpritePixelRatio.OneX, SpritePixelRatio.TwoX })
+        {
+            Assert.Equal(SpriteLoadResultKind.Ready, (await manager.LoadAtlasAsync(requested, CancellationToken.None)).Kind);
+            Assert.True(manager.TryGetSprite(requested, "神社", out var slice));
+            Assert.Equal(requested, slice.RequestedRatio);
+            var actual = requested == SpritePixelRatio.OneX ? 1 : twoActual;
+            Assert.Equal(actual, slice.PixelRatio);
+            Assert.Equal(64, slice.PixelWidth / slice.PixelRatio);
+            Assert.Equal(64, slice.PixelHeight / slice.PixelRatio);
+            var pixels = slice.PremultipliedRgba.ToArray();
+            for (var i = 0; i < pixels.Length; i += 4)
+                Assert.Equal(new byte[] { requested == SpritePixelRatio.OneX ? (byte)80 : (byte)160, 0, 0, 255 }, pixels[i..(i + 4)]);
+        }
+        Assert.Equal(4, resolver.Requests.Count);
+        Assert.Equal(new[] { SpritePixelRatio.OneX, SpritePixelRatio.OneX, SpritePixelRatio.TwoX, SpritePixelRatio.TwoX },
+            resolver.Requests.Select(request => request.PixelRatio));
+    }
+
     [Fact]
     public async Task DuplicateSpriteNamesRemainReadyAndReportOneNonFatalRuntimeDiagnostic()
     {

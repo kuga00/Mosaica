@@ -44,10 +44,31 @@ public sealed class SpriteIndexDecoderTests
     [InlineData("{\"a\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1}}")]
     [InlineData("{\"a\":{\"x\":0,\"y\":0,\"width\":0,\"height\":1,\"pixelRatio\":1}}")]
     [InlineData("{\"a\":{\"x\":0,\"y\":0,\"width\":1.5,\"height\":1,\"pixelRatio\":1}}")]
-    [InlineData("{\"a\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":2}}")]
     [InlineData("{\"a\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"pixelRatio\":1,\"textFitWidth\":\"StretchOnly\"}}")]
     public void A4_StrictShapeRejectsInvalidAndDuplicateFields(string json) =>
         Assert.Throws<SpriteIndexDecodeException>(() => new SpriteIndexDecoder().Decode(Encoding.UTF8.GetBytes(json), SpritePixelRatio.OneX));
+
+    [Theory]
+    [InlineData(SpritePixelRatio.OneX, 2)]
+    [InlineData(SpritePixelRatio.TwoX, 1)]
+    public void Style04_ActualRatioIsIndependentOfRequestedRatio(SpritePixelRatio requested, int actual)
+    {
+        var json = Encoding.UTF8.GetBytes($"{{\"神社\":{{\"x\":0,\"y\":0,\"width\":64,\"height\":64,\"pixelRatio\":{actual},\"visible\":true}}}}");
+        var entry = Assert.Single(new SpriteIndexDecoder().Decode(json, requested).Entries).Value;
+        Assert.Equal(actual, entry.PixelRatio);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-1")]
+    [InlineData("1.5")]
+    [InlineData("3")]
+    [InlineData("1e999")]
+    public void Style04_InvalidActualRatioIsStillRejected(string actual)
+    {
+        var json = Encoding.UTF8.GetBytes($"{{\"神社\":{{\"x\":0,\"y\":0,\"width\":64,\"height\":64,\"pixelRatio\":{actual}}}}}");
+        Assert.Throws<SpriteIndexDecodeException>(() => new SpriteIndexDecoder().Decode(json, SpritePixelRatio.TwoX));
+    }
 
     [Theory]
     [InlineData("[[2,1]]")]

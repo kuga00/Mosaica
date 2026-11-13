@@ -10,6 +10,64 @@ namespace Mosaica.Rendering.Skia.Tests;
 public sealed class S8LineIconSkiaTests
 {
     [Theory]
+    [InlineData(false, 1, 1)]
+    [InlineData(false, 1.5, 1)]
+    [InlineData(false, 2, 1)]
+    [InlineData(false, 1.5, 2)]
+    [InlineData(false, 2, 2)]
+    [InlineData(true, 1, 1)]
+    [InlineData(true, 1.5, 1)]
+    [InlineData(true, 2, 1)]
+    [InlineData(true, 1.5, 2)]
+    [InlineData(true, 2, 2)]
+    public async Task Style04_PointAndLineRenderActualRatioAtEveryDpi(bool line, double dpi, int actual)
+    {
+        var placement = line ? "line-center" : "point";
+        var json = $$$"""
+            {"version":8,"sprite":"sprites","sources":{"src":{"type":"vector","tiles":["x"]}},
+            "layers":[{"id":"icons","type":"symbol","source":"src","source-layer":"roads",
+            "layout":{"symbol-placement":"{{{placement}}}","icon-image":"神社","icon-size":1.25,"icon-padding":0}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var resolver = new NoopResolver();
+        var rgba = new byte[64 * actual * 64 * actual * 4];
+        for (var i = 0; i < rgba.Length; i += 4) { rgba[i] = 160; rgba[i + 3] = 255; }
+        var hooks = new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureAtlasRequested = ratio => SpriteEnsureResult.Accepted(new SpriteAtlasIdentity(resolver, context.Base, context.Style.Sprite!, ratio)),
+            TryGetSprite = (ratio, name) => new SpriteImageSlice(name, ratio, actual, 64 * actual, 64 * actual, rgba, false),
+        };
+        await using var runtime = new SymbolPreparationRuntime(context, resolver, GlyphBitmapLayout.Create(0, 0), static () => { }, testHooks: hooks);
+        MvtGeometry geometry = line
+            ? new MvtLineGeometry(new[] { (IReadOnlyList<TileLocalPoint>)new[] { new TileLocalPoint(0, 2048), new TileLocalPoint(4096, 2048) } })
+            : new MvtPointGeometry(new[] { new TileLocalPoint(2048, 2048) });
+        using var prepared = runtime.PrepareTile("src", new TileId(0, 0, 0),
+            new DecodedVectorTile(new[] { new DecodedLayer("roads", 2, 4096, new[] { new DecodedFeature(null, geometry, new Dictionary<string, MvtValue>()) }) }), new TileContentRevision(1));
+        var viewport = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero), new ViewportMetrics(new SizeD(512, 512), dpi));
+        var candidates = new PointLabelCandidatePlanner(runtime).PrepareFrame([new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))], viewport);
+        var icon = Assert.Single(candidates.IconCandidates);
+        var command = new LabelPlacementResult(icon.Candidate.GroupId, icon.Candidate.ScreenAnchor, 1, 0, default, default, 1, 0, 0,
+            Array.Empty<LabelGlyphDrawCommand>(), new LabelIconDrawCommand(icon.Layout));
+        using var plan = new ResolvedLabelFramePlan<SkiaPreparedTile>([command], Array.Empty<LeaseDrawPin<SkiaPreparedTile>>());
+        using var surface = SkiaRenderSurface.CreateOwned(new SizeD(512, 512), dpi);
+        var renderer = new SkiaTileRenderer();
+        using var frame = renderer.BeginFrame(surface, viewport);
+        renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var pixels = image.PeekPixels();
+        var count = 0;
+        for (var y = 0; y < image.Height; y++)
+            for (var x = 0; x < image.Width; x++)
+            {
+                var color = pixels!.GetPixelColor(x, y);
+                if (color.Alpha == 0) continue;
+                Assert.Equal(new SKColor(160, 0, 0, 255), color);
+                count++;
+            }
+        Assert.Equal((int)(80 * dpi * 80 * dpi), count);
+    }
+
+    [Theory]
     [InlineData("", "oneway", 90)]
     [InlineData("A", "shield", 37)]
     public async Task A13_LineCandidateJoinsFramePlanAndProducesRotatedSkiaPixels(

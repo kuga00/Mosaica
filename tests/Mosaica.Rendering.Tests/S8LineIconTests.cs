@@ -9,6 +9,39 @@ namespace Mosaica.Rendering.Tests;
 public sealed class S8LineIconTests
 {
     [Theory]
+    [InlineData(false, 1, 1)]
+    [InlineData(false, 1.5, 1)]
+    [InlineData(false, 2, 1)]
+    [InlineData(false, 1.5, 2)]
+    [InlineData(false, 2, 2)]
+    [InlineData(true, 1, 1)]
+    [InlineData(true, 1.5, 1)]
+    [InlineData(true, 2, 1)]
+    [InlineData(true, 1.5, 2)]
+    [InlineData(true, 2, 2)]
+    public async Task Style04_ActualRatioControlsPointAndLineSizeAndCollision(bool line, double dpi, int actual)
+    {
+        await using var runtime = Runtime("", "神社", iconSize: 1.25,
+            extraLayout: "\"icon-padding\":0", placementJson: line ? "\"line\"" : "\"point\"",
+            spriteLookup: (requested, name) => new SpriteImageSlice(name, requested, actual,
+                64 * actual, 64 * actual, new byte[64 * actual * 64 * actual * 4], false));
+        using var prepared = line ? Prepare(runtime, Horizontal()) : PreparePoint(runtime);
+        var frame = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))], Viewport(0, dpi));
+        Assert.NotEmpty(frame.IconCandidates);
+        Assert.All(frame.IconCandidates, icon =>
+        {
+            Assert.Equal(SpriteAssetManager.SelectPixelRatio(dpi), icon.Layout.PixelRatio);
+            Assert.Equal(actual, icon.Layout.Slice.PixelRatio);
+            Assert.Equal(80, icon.Layout.WidthLogical, 8);
+            Assert.Equal(80, icon.Layout.HeightLogical, 8);
+            var bounds = icon.Candidate.CollisionBounds;
+            Assert.Equal(80, bounds.Right - bounds.Left, 8);
+            Assert.Equal(80, bounds.Bottom - bounds.Top, 8);
+        });
+    }
+
+    [Theory]
     [InlineData(false, "map", -0.125, false)]
     [InlineData(false, "map", 0, true)]
     [InlineData(false, "map", 0.125, true)]

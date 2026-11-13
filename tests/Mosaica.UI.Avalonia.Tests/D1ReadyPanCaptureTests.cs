@@ -39,7 +39,6 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 model.SetContent(CreatePixelContent("ready-pan-gate", "#ff0000", "credit", PixelLineTileAtY(0)).Content);
-                ReadyPanField(control, "_separatedImageBudget").SetValue(control, new RetainedImageBudget(1));
                 await model.StartAsync();
                 await Eventually(() =>
                 {
@@ -47,6 +46,7 @@ public sealed partial class D1PresentationAdapterTests
                     return control.AdapterFrameIdentityForTesting?.IsComplete == true;
                 });
                 FreezeReadyPanPresentation(control, window);
+                ReadyPanField(control, "_separatedImageBudget").SetValue(control, new RetainedImageBudget(1));
                 lifetime = control.AdapterFrameLifetimeForTesting!;
                 Assert.False(lifetime.IsSeparated);
                 pin = lifetime.TryAcquirePresentationReference()!;
@@ -123,7 +123,6 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 model.SetContent(CreatePixelContent("ready-pan-retry", "#ff0000", "credit", PixelLineTileAtY(0)).Content);
-                ReadyPanField(control, "_separatedImageBudget").SetValue(control, new RetainedImageBudget(1));
                 await model.StartAsync();
                 await Eventually(() =>
                 {
@@ -131,6 +130,7 @@ public sealed partial class D1PresentationAdapterTests
                     return control.AdapterFrameIdentityForTesting?.IsComplete == true;
                 });
                 FreezeReadyPanPresentation(control, window);
+                ReadyPanField(control, "_separatedImageBudget").SetValue(control, new RetainedImageBudget(1));
                 lifetime = control.AdapterFrameLifetimeForTesting!;
                 Assert.False(lifetime.IsSeparated);
                 pin = lifetime.TryAcquirePresentationReference()!;
@@ -226,6 +226,9 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 model.SetContent(CreatePixelContent("ready-pan-overlay", "#ff0000", "credit", PixelLineTileAtY(0)).Content);
+                // This gate test manually removes/restores pixels and admits a
+                // replacement during the same drag; keep its legacy direct seam.
+                control.DirectAdapterFramesForTesting = true;
                 model.AddOverlay(new MapMarker("marker", new LngLat(0,0), new MapOverlayColor(0,255,0,255)));
                 await model.StartAsync();
                 await Eventually(() =>

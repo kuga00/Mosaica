@@ -71,6 +71,7 @@ internal sealed class AcceptedFrameLifetime
     private SKImage? _bufferedImage;
     private SKImage? _labelImage;
     private readonly RetainedImageBudget? _imageBudget;
+    private readonly bool _isSeparated;
     private RetainedImageBudget.Reservation? _imageReservation;
     private bool _separatedGenerationStarted;
     private bool _preferCleanupFault;
@@ -83,13 +84,44 @@ internal sealed class AcceptedFrameLifetime
         _frame = frame ?? throw new ArgumentNullException(nameof(frame));
 
     internal AcceptedFrameLifetime(MultiSourceMapFrame frame, RetainedImageBudget budget,
-        RetainedImageBudget.Reservation reservation) : this(frame)
+        RetainedImageBudget.Reservation reservation, bool separated = true) : this(frame)
     {
         _imageBudget = budget;
         _imageReservation = reservation;
+        _isSeparated = separated;
     }
 
-    internal bool IsSeparated => _imageBudget is not null;
+    internal bool IsSeparated => _isSeparated;
+    internal bool IsWorkerImage => _imageBudget is not null;
+    internal RetainedImageBudget.Reservation? ImageReservation => _imageReservation;
+
+    internal void GenerateSingleImage(Func<bool> isObsolete)
+    {
+        lock (_renderGate)
+        {
+            if (IsSeparated || _imageBudget is null || _separatedGenerationStarted)
+                throw new InvalidOperationException("Single generation is a single attempt.");
+            _separatedGenerationStarted = true;
+            _preferCleanupFault = true;
+            SKImage? image = null;
+            try
+            {
+                FrameRenderObsolescence.Check(isObsolete);
+                using (var surface = SkiaRenderSurface.CreateOwned(Frame.Viewport.Metrics))
+                {
+                    FrameRenderObsolescence.Check(isObsolete);
+                    Frame.Render(surface);
+                    surface.Canvas.Flush();
+                    image = surface.OwnedSurface!.Snapshot();
+                }
+                FrameRenderObsolescence.Check(isObsolete);
+                _imageReservation!.ReduceTo(checked((long)image.Width * image.Height));
+                _bufferedImage = image;
+                image = null;
+            }
+            finally { image?.Dispose(); }
+        }
+    }
     // Cheap readiness hint only. The caller must still acquire a presentation
     // reference and use TryGetReadyImages before borrowing any pixels.
     internal bool HasReadyImages => Volatile.Read(ref _bufferedImage) is not null
@@ -289,6 +321,8 @@ internal sealed class AcceptedFrameLifetime
             if (IsSeparated)
                 throw new InvalidOperationException("Separated frames cannot generate a single raster.");
             if (_bufferedImage is not null) return _bufferedImage;
+            if (_imageBudget is not null)
+                throw new InvalidOperationException("Worker single image is not ready.");
             var viewport = Frame.Viewport;
             using var surface = SkiaRenderSurface.CreateOwned(viewport.Metrics);
             Frame.Render(surface);
@@ -423,6 +457,7 @@ internal sealed class AcceptedFrameReference : IDisposable
         (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).TryGetReadyImages(out geometry, out labels);
 
     internal bool IsSeparated => (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).IsSeparated;
+    internal bool IsWorkerImage => (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).IsWorkerImage;
 
     internal RetainedImageBudget.Reservation? ReservePanCapture(long pixels) =>
         (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).ReservePanCapture(pixels);
@@ -916,7 +951,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         {
             if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
             if (multiSourceFrame is not null
-                && (_acceptedFrameReference!.IsSeparated || _acceptedVisibleSize is { } crop
+                && (_acceptedFrameReference!.IsWorkerImage || _acceptedVisibleSize is { } crop
                     && (crop.Width < _viewport.Metrics.LogicalSize.Width
                         || crop.Height < _viewport.Metrics.LogicalSize.Height)))
             {

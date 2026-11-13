@@ -27,11 +27,17 @@ public sealed partial class D1PresentationAdapterTests
             MapModel? model = null;
             ResolvedLabelFramePlan<SkiaPreparedTile>? plan = null;
             using var release = new ManualResetEventSlim();
+            using var singleRelease = new ManualResetEventSlim();
+            var singleEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Task? task = null;
+            Task? singleTask = null;
+            AdapterFrameCandidate? reservedCandidate = null;
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
+                Func<bool>? invalidate = null;
+                adapter.SessionForTesting.RuntimeInvalidationCreatedForTesting = callback => invalidate = callback;
                 model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 2), new MapViewport(320, 320, 1));
                 model.SetContent(CreatePixelContent("acquire-fault", "#ff0000", "credit", PixelLineTileAtY(0)).Content);
                 await model.StartAsync();
@@ -40,6 +46,17 @@ public sealed partial class D1PresentationAdapterTests
                     using var frame = window.CaptureRenderedFrame();
                     return control.AdapterFrameIdentityForTesting is { IsComplete: true };
                 });
+                if (!afterFrame)
+                {
+                    var transferGate = typeof(MapControl).GetField("_adapterTransferInProgress", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    transferGate.SetValue(control, true);
+                    try
+                    {
+                        Assert.True(invalidate!());
+                        await Eventually(() => (reservedCandidate ??= adapter.TryAcquireFrameCandidate()) is not null);
+                    }
+                    finally { transferGate.SetValue(control, false); }
+                }
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 window.MouseMove(new Point(170, 160));
                 using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
@@ -63,9 +80,34 @@ public sealed partial class D1PresentationAdapterTests
                 task = AcquisitionTask(control);
                 Assert.NotNull(task);
                 var runtime = session.RuntimeForTesting!;
+                if (!afterFrame)
+                {
+                    control.BeforeSingleGenerationForTesting = _ =>
+                    {
+                        singleEntered.TrySetResult();
+                        if (!singleRelease.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                    };
+                    var start = typeof(MapControl).GetMethod("TryStartSeparatedFrame", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    Assert.True((bool)start.Invoke(control, [reservedCandidate])!);
+                    reservedCandidate = null; // The real worker now owns it.
+                    singleTask = control.SeparatedFrameTaskForTesting;
+                    await singleEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
                 release.Set();
                 await task.WaitAsync(TimeSpan.FromSeconds(5));
-                using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
+                if (!afterFrame)
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    Assert.False(singleTask!.IsCompleted);
+                    Assert.Null(adapter.FaultForTesting); // Drain is held by the running Single.
+                    singleRelease.Set();
+                    await singleTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return adapter.FaultForTesting is not null;
+                });
                 Assert.Same(fault, adapter.FaultForTesting);
                 Assert.Null(adapter.PanBufferGenerationForTesting);
                 Assert.Equal(0, runtime.ActiveFramePermitCount);
@@ -94,7 +136,10 @@ public sealed partial class D1PresentationAdapterTests
             finally
             {
                 release.Set();
+                singleRelease.Set();
                 if (task is not null) await task.WaitAsync(TimeSpan.FromSeconds(5));
+                if (singleTask is not null) await singleTask.WaitAsync(TimeSpan.FromSeconds(5));
+                reservedCandidate?.Frame.Dispose();
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();

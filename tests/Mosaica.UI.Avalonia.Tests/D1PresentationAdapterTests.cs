@@ -583,14 +583,11 @@ public sealed partial class D1PresentationAdapterTests
                 {
                     setup.Sources[0].ReleaseHeldTile();
                     control.InvalidateVisual();
-                    await Eventually(() =>
-                    {
-                        using var rendered = window.CaptureRenderedFrame();
-                        return control.AdapterFrameIdentityForTesting is { IsComplete: true } current
-                            && current.SnapshotRevision == model.Snapshot.Revision && !control.SeparatedFramePendingForTesting;
-                    });
-                    Assert.False(worker.IsCompleted); // Complete adoption must not wait for this progress worker.
-                    attribution = control.CurrentAttribution; // Normal complete adoption legitimately publishes its attribution.
+                    using var rendered = window.CaptureRenderedFrame();
+                    // B2 serializes heavy generation through progress cleanup;
+                    // the UI presents the old image instead of waiting here.
+                    Assert.False(worker.IsCompleted);
+                    Assert.Same(attribution, control.CurrentAttribution);
                 }
                 if (scenario == "detach") window.Close();
                 if (scenario == "bounds")
@@ -647,6 +644,16 @@ public sealed partial class D1PresentationAdapterTests
                     cleanupRelease.Set();
                 }
                 await worker.WaitAsync(TimeSpan.FromSeconds(10));
+                if (scenario == "complete")
+                {
+                    await Eventually(() =>
+                    {
+                        using var rendered = window.CaptureRenderedFrame();
+                        return control.AdapterFrameIdentityForTesting is { IsComplete: true } current
+                            && current.SnapshotRevision == model.Snapshot.Revision && !control.SeparatedFramePendingForTesting;
+                    });
+                    attribution = control.CurrentAttribution;
+                }
                 if (scenario == "transfer-failure")
                 {
                     global::Avalonia.Threading.Dispatcher.UIThread.RunJobs();
@@ -680,7 +687,7 @@ public sealed partial class D1PresentationAdapterTests
                 if (scenario == "cleanup-fault")
                 {
                     Assert.Same(previous, control.PanPreviewImageForTesting);
-                    typeof(MapControl).GetMethod("ClearPanPreview", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [false]);
+                    typeof(MapControl).GetMethod("ClearPanPreview", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [false, false]);
                     window.Close();
                     await Eventually(() => !previous.HasImage);
                     Assert.Equal(0, lifetime.ReferenceCountForTesting);
@@ -690,7 +697,7 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Equal(0, rejectedBudget.Used);
                     Assert.Same(previous, control.PanPreviewImageForTesting);
                     // Compositor operations have their own references. Retire both UI and queued display owners.
-                    typeof(MapControl).GetMethod("ClearPanPreview", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [false]);
+                    typeof(MapControl).GetMethod("ClearPanPreview", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [false, false]);
                     window.Close();
                     await Eventually(() => !previous.HasImage);
                 }
@@ -1752,6 +1759,22 @@ public sealed partial class D1PresentationAdapterTests
                 var visual = control.PanPreviewVisualCenterForTesting;
                 Assert.False(control.PanBufferGenerationPendingForTesting);
                 control.PanPreviewCustomSinkForTesting = operations.Add;
+                double RowWithEligibility(SKBitmap pixels, PanPreviewDrawOperation operation, string boundary)
+                {
+                    var rows = RedRowsAtX(pixels, 160);
+                    if (rows.Length != 0) return rows.Average();
+                    var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                    var source = (PanPreviewImage)typeof(PanPreviewDrawOperation).GetField("_preview", flags)!.GetValue(operation)!;
+                    var mapping = (PreviewRenderMapping?)typeof(PanPreviewDrawOperation).GetField("_mapping", flags)!.GetValue(operation);
+                    var display = (ReadyPreviewDisplay?)typeof(PanPreviewDrawOperation).GetField("_display", flags)!.GetValue(operation);
+                    Assert.Fail($"boundary={boundary} no red pixels; resultFirst={resultFirst} zoomFirst={zoomFirst}; "
+                        + $"source={System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(source)} sourceEligible={source.IsDisplayEligible} sourceHasImage={source.HasImage} sourceViewport={source.Viewport}; "
+                        + $"mappingToken={mapping?.Eligibility.IsEligible} mappingSourceToken={mapping?.SourceEligibility.IsEligible} displayToken={display?.Eligibility.IsEligible}; "
+                        + $"sameControlPreview={ReferenceEquals(source, control.PanPreviewImageForTesting)} controlPreviewEligible={control.PanPreviewImageForTesting?.IsDisplayEligible}; "
+                        + $"adapterState={typeof(AvaloniaMapPresentationAdapter).GetField("_imageInputState", flags)!.GetValue(adapter)} input={typeof(AvaloniaMapPresentationAdapter).GetField("_inputSequence", flags)!.GetValue(adapter)} "
+                        + $"applied={adapter.SnapshotForTesting?.Revision}/{adapter.SnapshotForTesting?.Camera} accepted={control.AdapterFrameIdentityForTesting} requested={model.Snapshot.Revision}/{model.Snapshot.Camera}");
+                    return double.NaN;
+                }
                 SKBitmap DrawBoundary(string boundary)
                 {
                     var count = operations.Count;
@@ -1769,8 +1792,9 @@ public sealed partial class D1PresentationAdapterTests
                     pixelsTarget.Save(stream, PngBitmapEncoderOptions.Default); stream.Position = 0;
                     var pixels = SKBitmap.Decode(stream)!;
                     var expectedRow = 160 - 36 * Math.Pow(2, beforeCamera.Zoom - 3) + 20;
-                    Assert.True(Math.Abs(RedRowCenterAtX(pixels, 160) - expectedRow) <= 2,
-                        $"boundary={boundary} row={RedRowCenterAtX(pixels, 160)} expected={expectedRow}; "
+                    var row = RowWithEligibility(pixels, operations.Last(), boundary);
+                    Assert.True(Math.Abs(row - expectedRow) <= 2,
+                        $"boundary={boundary} row={row} expected={expectedRow}; "
                         + $"request={model.Snapshot.Revision}/{model.Snapshot.Camera} applied={adapter.SnapshotForTesting?.Revision}; "
                         + $"previewCamera={pixelViewport.Camera} visual={visual}");
                     return pixels;
@@ -1788,7 +1812,7 @@ public sealed partial class D1PresentationAdapterTests
                 if (resultFirst) await adapter.ApplyAsync(releaseSnapshot, CancellationToken.None);
                 else adapter.DeliverInputOriginResultForTesting(releaseResult);
                 using var aligned = DrawBoundary("aligned");
-                var releasedRow = RedRowCenterAtX(aligned, 160);
+                var releasedRow = RowWithEligibility(aligned, operations.Last(), "aligned-result");
                 Assert.True(adapter.RequestCamera(new MapCamera(releaseSnapshot.Camera.Center, beforeCamera.Zoom + 0.25)));
                 adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
                 await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
@@ -1802,7 +1826,8 @@ public sealed partial class D1PresentationAdapterTests
                 using var zoomStream = new MemoryStream();
                 zoomPixelsTarget.Save(zoomStream, PngBitmapEncoderOptions.Default); zoomStream.Position = 0;
                 using var zoomPixels = SKBitmap.Decode(zoomStream)!;
-                Assert.InRange(RedRowCenterAtX(zoomPixels, 160),
+                var zoomRow = RowWithEligibility(zoomPixels, zoomOperation, "following-zoom");
+                Assert.InRange(zoomRow,
                     160 + (releasedRow - 160) * Math.Pow(2, 0.25) - 2,
                     160 + (releasedRow - 160) * Math.Pow(2, 0.25) + 2);
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
@@ -1813,7 +1838,7 @@ public sealed partial class D1PresentationAdapterTests
                 using var downStream = new MemoryStream();
                 downPixelsTarget.Save(downStream, PngBitmapEncoderOptions.Default); downStream.Position = 0;
                 using var downPixels = SKBitmap.Decode(downStream)!;
-                Assert.InRange(RedRowCenterAtX(downPixels, 160) - RedRowCenterAtX(zoomPixels, 160), -2, 2);
+                Assert.InRange(RowWithEligibility(downPixels, operations.Last(), "following-press") - zoomRow, -2, 2);
             }
             finally
             {
@@ -3410,7 +3435,8 @@ public sealed partial class D1PresentationAdapterTests
                         // publication and shutdown: this is an unadopted job.
                         Assert.True(SpinWait.SpinUntil(() => task!.IsCompleted, TimeSpan.FromSeconds(5)));
                         await task!;
-                        Assert.True(control.SeparatedFramePendingForTesting);
+                        Assert.True(control.SeparatedFramePendingForTesting,
+                            $"ready publication lost: disposed={generated!.IsFrameDisposedForTesting} fault={adapter.FaultForTesting} sequence={adapter.SessionForTesting.InvalidationSequence} accepted={control.AdapterFrameIdentityForTesting} task={task!.Status}");
                         Assert.False(generated!.IsFrameDisposedForTesting);
                     }
                     else dispatcher.Abort();
@@ -3661,9 +3687,11 @@ public sealed partial class D1PresentationAdapterTests
                 var target = new MapCamera(new LngLat(0.01, 0), 1);
                 var targetViewport = PanBufferViewport.Create(target, model.Snapshot.Viewport, setup.Content);
                 var attempts = 0;
+                var attemptFrames = new ConcurrentQueue<string>();
                 control.BeforeSeparatedGenerationForTesting = lifetime =>
                 {
                     Interlocked.Increment(ref attempts);
+                    attemptFrames.Enqueue($"frame={lifetime.Frame.InvalidationSequence} current={adapter.SessionForTesting.InvalidationSequence} camera={lifetime.Frame.Viewport.Camera}");
                 };
                 var acquisitions = 0;
                 adapter.AfterFrameAcquiredForTesting = () => acquisitions++;
@@ -3736,7 +3764,7 @@ public sealed partial class D1PresentationAdapterTests
                         && !control.SeparatedFramePendingForTesting;
                 });
                 Assert.Equal(revision, model.Snapshot.Revision);
-                Assert.Equal(1, attempts);
+                Assert.True(attempts == 1, $"attempts={attempts}; {string.Join("; ", attemptFrames)}; waiting={latestWaiting?.Identity}; adopted={control.AdapterFrameIdentityForTesting}");
                 Assert.NotNull(latestWaiting);
                 Assert.Same(latestWaiting.Frame, control.AdapterFrameLifetimeForTesting!.Frame);
                 Assert.Equal(latestWaiting.Identity.InvalidationSequence,
@@ -5318,6 +5346,7 @@ public sealed partial class D1PresentationAdapterTests
                 var adapter = control.CreatePresentationAdapterForTesting();
                 model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0), new MapViewport(64, 64, 1));
                 model.SetContent(CreatePixelContent("blocked-worker-raster", "#ff0000", "worker-credit").Content);
+                control.DirectAdapterFramesForTesting = true;
                 control.CustomSinkForTesting = sink.Accept;
                 await model.StartAsync();
                 await Eventually(() => sink.AcceptCount > 0 && control.AdapterFrameLifetimeForTesting is not null);
@@ -7573,7 +7602,11 @@ public sealed partial class D1PresentationAdapterTests
                     model.SetContent(setup.Content);
                     await model.StartAsync();
                     await Eventually(() => adapter.IsInputEnabled);
-                    using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
+                    await Eventually(() =>
+                    {
+                        using var frame = window.CaptureRenderedFrame();
+                        return adapter.FaultForTesting is not null;
+                    });
                     Assert.IsType<OperationCanceledException>(adapter.FaultForTesting);
                     Assert.NotNull(control.AdapterFrameLifetimeForTesting);
                 }
@@ -8554,7 +8587,8 @@ public sealed partial class D1PresentationAdapterTests
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
-                    return stages.Contains("map-labels") && stages.Contains("attribution");
+                    return stages.Contains("map-labels") && stages.Contains("attribution")
+                        && ReferenceEquals(model.Snapshot.Attribution, control.CurrentAttribution);
                 });
 
                 Assert.Same(first, adapter.FaultForTesting);
@@ -11637,6 +11671,36 @@ public sealed partial class D1PresentationAdapterTests
                     var oldPreview = control.PanPreviewImageForTesting;
                     var oldOwner = control.AdapterFrameLifetimeForTesting;
                     var used = control.SeparatedPixelsForTesting;
+                    // Snapshot identities and pixel-derived sizes BEFORE input.
+                    // Never derive the lower bound from mutable reservation.Pixels
+                    // after the operation which might have returned it too soon.
+                    var required = new Dictionary<RetainedImageBudget.Reservation, long>();
+                    var ownerReservation = oldOwner!.ImageReservation;
+                    var previewReservation = oldPreview!.ImageReservation;
+                    var retainedBase = (PanPreviewImage?)typeof(MapControl).GetField("_panPreviewRetainedBase",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control);
+                    var baseReservation = retainedBase?.ImageReservation;
+                    void Remember(RetainedImageBudget.Reservation? reservation, long pixels)
+                    {
+                        if (reservation is null) return;
+                        Assert.Equal(pixels, reservation.Pixels);
+                        if (required.TryGetValue(reservation, out var prior)) Assert.Equal(prior, pixels);
+                        else required.Add(reservation, pixels);
+                    }
+                    var metrics = oldOwner.Frame.Viewport.Metrics;
+                    var imagePixels = checked((long)Math.Ceiling(metrics.PhysicalSize.Width) * (long)Math.Ceiling(metrics.PhysicalSize.Height));
+                    Remember(ownerReservation, imagePixels * (oldOwner.IsSeparated ? 2 : 1));
+                    Remember(previewReservation, checked((long)oldPreview.Image.Width * oldPreview.Image.Height));
+                    if (retainedBase is not null) Remember(baseReservation, checked((long)retainedBase.Image.Width * retainedBase.Image.Height));
+                    var requiredPixels = required.Values.Sum();
+                    void AssertHeldReservations(long upperBound)
+                    {
+                        Assert.Same(ownerReservation, oldOwner.ImageReservation);
+                        Assert.Same(previewReservation, oldPreview.ImageReservation);
+                        if (retainedBase is not null) Assert.Same(baseReservation, retainedBase.ImageReservation);
+                        foreach (var pair in required) Assert.Equal(pair.Value, pair.Key.Pixels);
+                        Assert.InRange(control.SeparatedPixelsForTesting, requiredPixels, upperBound);
+                    }
                     SKImage? rejectedImage = null;
                     var fault = new InvalidOperationException("press normalization failed");
                     control.AfterDisplayedPanCaptureForTesting = completed =>
@@ -11664,10 +11728,13 @@ public sealed partial class D1PresentationAdapterTests
                         Assert.Equal(secondInputCamera, model.Snapshot.Camera);
                         Assert.Same(oldPreview, control.PanPreviewImageForTesting);
                         Assert.Same(oldOwner, control.AdapterFrameLifetimeForTesting);
-                        Assert.Equal(used, control.SeparatedPixelsForTesting);
+                        // Input pumps compositor retirement too; only
+                        // temporary old reservations may disappear here.
+                        AssertHeldReservations(used);
                         Assert.False((bool)typeof(MapControl).GetField("_panPreviewMovementDisabled",
                             BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!);
                     }
+                    used = control.SeparatedPixelsForTesting;
                     control.AfterDisplayedPanCaptureForTesting = completed =>
                     {
                         control.AfterDisplayedPanCaptureForTesting = null;
@@ -11679,7 +11746,7 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Equal(IntPtr.Zero, rejectedImage.Handle);
                     Assert.Same(oldPreview, control.PanPreviewImageForTesting);
                     Assert.Same(oldOwner, control.AdapterFrameLifetimeForTesting);
-                    Assert.Equal(used, control.SeparatedPixelsForTesting);
+                    AssertHeldReservations(used);
                     Assert.Equal(secondInputCamera, model.Snapshot.Camera);
                     var visualBefore = control.PanPreviewVisualCenterForTesting;
                     window.MouseMove(new Point(160, 180));
@@ -11689,7 +11756,7 @@ public sealed partial class D1PresentationAdapterTests
                     window.MouseUp(new Point(160, 180), MouseButton.Left);
                     AssertCameraNear(expectedSecondCenter, secondZoom, model.Snapshot.Camera);
                     Assert.Same(oldPreview, control.PanPreviewImageForTesting);
-                    Assert.Equal(used, control.SeparatedPixelsForTesting);
+                    AssertHeldReservations(used);
                     return;
                 }
                 window.MouseDown(new Point(160, 160), MouseButton.Left);

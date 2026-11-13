@@ -19,6 +19,31 @@ namespace Mosaica.Demo.Avalonia.Tests;
 public sealed class SampleLifecycleTests
 {
     [Fact]
+    public Task B2_CapacityStateNotificationReachesExistingStatus() => RunOnUiThread(async () =>
+    {
+        var pendingPosts = new List<Action>();
+        var backend = new RecordingCompositionBackend();
+        var window = new MainWindow(new SampleOptions("style.json", "map.pmtiles", "source", 0, 0, 1), null,
+            compositionBackend: backend, dispatcherPost: pendingPosts.Add);
+        try
+        {
+            window.Show();
+            Layout(window, 320, 240);
+            await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(5));
+            DrainPendingPosts(pendingPosts);
+            var map = window.MapForTesting;
+            var notify = typeof(MapControl).GetMethod("SetImageGenerationState", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            notify.Invoke(map, [ImageGenerationState.CapacityRejected]);
+            DrainPendingPosts(pendingPosts);
+            Assert.Contains("画像生成の容量不足・旧画像なし", window.StatusTextForTesting, StringComparison.Ordinal);
+            notify.Invoke(map, [ImageGenerationState.None]);
+            DrainPendingPosts(pendingPosts);
+            Assert.DoesNotContain("画像生成の容量不足", window.StatusTextForTesting, StringComparison.Ordinal);
+        }
+        finally { await CloseSampleWindow(window); }
+    });
+
+    [Fact]
     public Task InitialWindowDefaultsFitMapAndKeepNormalStatusAndResizeLayout() => RunOnUiThread(async () =>
     {
         var window = new MainWindow(null, null);

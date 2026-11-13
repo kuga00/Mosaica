@@ -55,6 +55,8 @@ public sealed partial class MainWindow : Window
         _hitTestObserver = hitTestObserver;
         _rawCaptureFactory = rawCaptureFactory;
         InitializeComponent();
+        Map.ImageGenerationStateChanged += OnImageGenerationStateChanged;
+        Closed += (_, _) => Map.ImageGenerationStateChanged -= OnImageGenerationStateChanged;
         Map.RetainedTileExperiment = options?.CurrentPath != true;
         if (Map.RetainedTileExperiment)
         {
@@ -341,6 +343,8 @@ public sealed partial class MainWindow : Window
 
     private void OnSnapshotChanged(object? sender, MapSnapshotChangedEventArgs e) => PostStatusUpdate();
 
+    private void OnImageGenerationStateChanged(object? sender, EventArgs e) => PostStatusUpdate();
+
     private void PostDiagnosticUpdate() => PostStatusUpdate();
 
     private void PostStatusUpdate()
@@ -373,7 +377,8 @@ public sealed partial class MainWindow : Window
                             $"Ready revision={snapshot.Revision} camera=({snapshot.Camera.Center.Longitude:F6}, {snapshot.Camera.Center.Latitude:F6}) z={snapshot.Camera.Zoom:F2} "
                             + $"source={source} attribution={snapshot.Attribution.ComplianceState} hit={_lastHitId} "
                             + (_resources?.DiagnosticSink.FormatSummary() ?? string.Empty)
-                            + " " + Map.RetainedTileSummary;
+                            + " " + Map.RetainedTileSummary
+                            + " " + Map.ImageGenerationSummary;
                     }
                 }
                 catch

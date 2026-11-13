@@ -89,6 +89,7 @@ internal sealed class PanPreviewImage : IDisposable
     internal Rect RasterBounds { get; }
     internal FrameTraceContext? TraceContext { get; }
     internal bool HasImage { get { lock (_gate) return _image is not null; } }
+    internal RetainedImageBudget.Reservation? ImageReservation => _imageReservation ?? _pixelOwner?.ImageReservation;
     internal bool IsDisplayEligible => _displayEligibility?.IsEligible ?? true;
 
     internal bool TryDrawIfEligible(Action draw) =>

@@ -897,6 +897,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         _panInteractionEpoch = new object();
+        PreserveReadyImageForSinglePan();
         InvalidatePanBufferGeneration();
         _presentationAdapter?.ClearDrawnMappingForPan();
         _panPreviewMovementDisabled = !TryPrepareRetainedPreviewForPress();
@@ -1817,7 +1818,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage)
     {
-        InvalidatePanBufferGeneration();
+        // Ending a pan changes acquisition rights, not necessarily the final
+        // Single's immutable rendering inputs. Request outcome decides that.
+        InvalidatePanBufferGeneration(preserveSingle: _isPanning && !_disposed);
         var finalInputCenter = _panInputCenter;
         var hadPreview = _panPreviewImage is not null && !_panPreviewMovementDisabled;
         if (hadPreview)
@@ -1877,19 +1880,19 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         eligibility.Invalidate();
     }
 
-    internal void RetireTemporaryPanPreviewForNewRequest()
+    internal void RetireTemporaryPanPreviewForNewRequest(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false)
     {
-        InvalidatePanBufferGeneration();
+        InvalidatePanBufferGeneration(reappliedSnapshot, preserveSingle);
         if (Dispatcher.UIThread.CheckAccess() && _panReleaseRequestInProgress) return;
         if (Dispatcher.UIThread.CheckAccess() && _panReleaseSnapshot is not null)
         {
-            ClearPanPreview();
+            ClearPanPreview(preserveSingle: preserveSingle);
             return;
         }
         if (global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
             && (_panPreviewCandidateIdentity is not null || _panPreviewHeldForBuffer))
         {
-            ClearPanPreview();
+            ClearPanPreview(preserveSingle: preserveSingle);
             return;
         }
         RevokeTemporaryPanPreviewForNewRequest();
@@ -1914,7 +1917,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             ClearPanPreview();
             return;
         }
-        RetireTemporaryPanPreviewForNewRequest();
+        RetireTemporaryPanPreviewForNewRequest(snapshot);
     }
 
     private void HoldVisiblePreviewForPanRelease(MapCamera camera)

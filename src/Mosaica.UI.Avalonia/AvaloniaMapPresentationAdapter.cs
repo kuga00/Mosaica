@@ -223,9 +223,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         lock (_gate)
         {
             if (_disposed || _unavailable || !_attached || _stopped
-                || result.InputSequence != _inputSequence || _imageInputState == ImageInputState.Suppressed)
+                || result.InputSequence != _inputSequence)
                 return;
-            if (result.Outcome != HostingInputOriginOutcome.Changed
+            if (_imageInputState == ImageInputState.Suppressed)
+            {
+                // Display eligibility can already be revoked by apply, while
+                // the immutable Single still needs its matching input result.
+            }
+            else if (result.Outcome != HostingInputOriginOutcome.Changed
                 || (_imageInputResult is { } prior && prior != result)
                 || (_imageAppliedSnapshot is { } applied && applied.Revision >= result.Revision
                     && !ImageOriginMatches(applied, result)))
@@ -242,7 +247,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             lock (_gate)
             {
                 if (_disposed || _unavailable || !_attached || _stopped) return;
+                if (result.InputSequence != _inputSequence) return;
             }
+            _control.ResolveSingleInput(result);
             _control.RequestAdapterInvalidate();
         });
     }
@@ -1424,7 +1431,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (originLoss > 0) _control.RecordR0RequestCorrelationLoss(originLoss);
         if (sequenceExhausted) return false;
 
-        _control.RetireTemporaryPanPreviewForNewRequest();
+        _control.BeginSingleInput(sequence, viewport is not null);
+        _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
 
         if (camera is { } cameraValue)
         {
@@ -2100,22 +2108,42 @@ public sealed partial class MapControl
             return true;
         }
 
-        if (TryResumeCapacityCandidate(context)) return true;
-
+        if (_readySingleWork is { } held)
+        {
+            if (_singlePendingInput is not null)
+            { RenderRetainedOrPanPreview(context); return true; }
+            if (!IsSeparatedWorkCurrent(held))
+            { _readySingleWork = null; FinishSeparatedFrame(held); }
+            else if (!_isPanning)
+            {
+                return AdoptAdapterFrame(context, held.Candidate, CreateFrameTraceContext(held.Candidate.Identity), held);
+            }
+        }
         if (_separatedFrameWork is { } separated)
         {
-            if (!separated.Ready)
+            if (!separated.Ready || separated.Task?.IsCompleted != true)
             {
                 RenderRetainedOrPanPreview(context);
                 return true;
             }
             if (IsSeparatedWorkCurrent(separated))
             {
+                if (!separated.Lifetime.IsSeparated && _singlePendingInput is not null)
+                { RenderRetainedOrPanPreview(context); return true; }
+                if (!separated.Lifetime.IsSeparated && _isPanning)
+                {
+                    _separatedFrameWork = null;
+                    _readySingleWork = separated;
+                    RenderRetainedOrPanPreview(context);
+                    return true;
+                }
                 var trace = CreateFrameTraceContext(separated.Candidate.Identity);
                 return AdoptAdapterFrame(context, separated.Candidate, trace, separated);
             }
             FinishSeparatedFrame(separated);
         }
+
+        if (TryResumeCapacityCandidate(context)) return true;
 
         // An in-flight candidate belongs exclusively to the worker. Do not
         // acquire more session frames or wait on its raster lock from the UI.
@@ -2384,14 +2412,23 @@ public sealed partial class MapControl
         var committed = false;
         var transferAttempted = false;
         var transferSucceeded = false;
+        var keepSeparated = false;
         try
         {
+            if (separated is { Lifetime.IsSeparated: false } && _singlePendingInput is not null)
+            {
+                keepSeparated = true;
+                RenderRetainedOrPanPreview(context);
+                return true;
+            }
             lifetime = separated?.Lifetime ?? new AcceptedFrameLifetime(candidate.Frame);
-            owner = new FrameDrawOperation(separated?.TakeOwner() ?? lifetime.AcquireOwnerReference());
+            // A worker retains its original owner through the reentrant boundary.
+            // Transfer it only after the final pending/current checks pass.
+            if (separated is null) owner = new FrameDrawOperation(lifetime.AcquireOwnerReference());
             if (!CanAdmitAdapterFrame(candidate, candidateTraceContext)
                 || separated is not null && !IsSeparatedWorkCurrent(separated))
             {
-                owner.Dispose();
+                owner?.Dispose();
                 owner = null;
                 lifetime = null;
                 RenderRetainedOrPanPreview(context);
@@ -2435,7 +2472,7 @@ public sealed partial class MapControl
                 || separated is not null && !IsSeparatedWorkCurrent(separated))
             {
                 presentationOperation.Dispose();
-                owner.Dispose();
+                owner?.Dispose();
                 owner = null;
                 lifetime = null;
                 var retry = _adapterPendingRender;
@@ -2445,6 +2482,18 @@ public sealed partial class MapControl
                 return true;
             }
 
+            if (separated is { Lifetime.IsSeparated: false } && _singlePendingInput is not null)
+            {
+                // Keep the original worker ownership and consumed sequence.
+                keepSeparated = true;
+                presentationOperation.Dispose();
+                owner?.Dispose();
+                owner = null;
+                lifetime = null;
+                RenderRetainedOrPanPreview(context);
+                return true;
+            }
+            owner ??= new FrameDrawOperation(separated!.TakeOwner());
             var candidateOverlay = CreateAdapterOverlay(candidate.Snapshot);
             var previous = _adapterDrawOperation;
             var previousLifetime = _adapterFrameOwner;
@@ -2560,6 +2609,14 @@ public sealed partial class MapControl
             }
             if (transferAttempted && !transferSucceeded && !processFatal)
             {
+                // The observer's existing contract is post-cleanup. A worker
+                // still owns the candidate when its pre-handoff hook fails.
+                if (separated is not null)
+                {
+                    try { FinishSeparatedFrame(separated); }
+                    catch (Exception cleanup) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(cleanup))
+                    { _presentationAdapter?.RecordRenderStageFault(cleanup); }
+                }
                 InvokeTransferFailureObserverNoThrow(exception);
             }
             if (!processFatal && _panPreviewImage is not null)
@@ -2575,7 +2632,7 @@ public sealed partial class MapControl
         }
         finally
         {
-            if (separated is not null) FinishSeparatedFrame(separated);
+            if (separated is not null && !keepSeparated) FinishSeparatedFrame(separated);
         }
         return true;
     }
@@ -2763,10 +2820,10 @@ public sealed partial class MapControl
         finally { captured?.Dispose(); }
     }
 
-    private void ClearPanPreview(bool suppressAcceptedFrame = true)
+    private void ClearPanPreview(bool suppressAcceptedFrame = true, bool preserveSingle = false)
     {
         RetireTilePreview();
-        InvalidatePanBufferGeneration();
+        InvalidatePanBufferGeneration(preserveSingle: preserveSingle);
         var preview = _panPreviewImage;
         var retainedBase = _panPreviewRetainedBase;
         var displayEligibility = System.Threading.Interlocked.Exchange(
@@ -3474,6 +3531,7 @@ public sealed partial class MapControl
     internal void RetireAdapterFrame()
     {
         EnsureUiThread();
+        _singlePendingInput = null;
         _presentationAdapter?.RevokeRetainedImageDisplay();
         ClearPanPreview();
         if (_adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active } transaction)

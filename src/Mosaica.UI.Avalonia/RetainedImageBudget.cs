@@ -1,8 +1,8 @@
 namespace Mosaica.UI.Avalonia;
 
-// This bounds only allocations introduced by separated accepted images and
-// their pan captures. Existing single-image resources and Skia internals are
-// deliberately not represented as a process-wide memory guarantee.
+// This bounds accepted worker images (Single/Separated) and their pan captures.
+// Legacy direct-render resources and Skia internals are deliberately excluded;
+// this is not a process-wide memory guarantee.
 internal sealed class RetainedImageBudget(long limit = 6 * RetainedImageBudget.MaxImagePixels)
 {
     // One backing image; the default ledger admits old accepted 2N + generation 4N.
@@ -59,6 +59,7 @@ internal sealed class RetainedImageBudget(long limit = 6 * RetainedImageBudget.M
         private RetainedImageBudget? _budget;
         private long _pixels;
         internal RetainedImageBudget Budget { get; }
+        internal long Pixels { get { lock (_gate) return _pixels; } }
         internal Reservation(RetainedImageBudget budget, long pixels) { Budget = budget; _budget = budget; _pixels = pixels; }
         internal void ReduceTo(long pixels)
         {

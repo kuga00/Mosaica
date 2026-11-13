@@ -99,12 +99,12 @@ public sealed partial class MapControl
         internal void OnDispatcherShutdown(object? sender, EventArgs args) => Invalidate();
     }
 
-    private void InvalidatePanBufferGeneration()
+    private void InvalidatePanBufferGeneration(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false)
     {
         InvalidateFrameAcquisition();
         RetireTilePreview();
         Volatile.Read(ref _panBufferWork)?.Invalidate();
-        InvalidateSeparatedFrameGeneration();
+        InvalidateSeparatedFrameGeneration(reappliedSnapshot, preserveSingle);
         if (Dispatcher.UIThread.CheckAccess()) ClearPendingProgress();
         else Interlocked.Exchange(ref _pendingProgressCancellation, 1);
     }
@@ -135,6 +135,7 @@ public sealed partial class MapControl
 
     private void DrainPanWork()
     {
+        if (_separatedFrameWork is not null) return;
         if (Interlocked.Exchange(ref _pendingProgressCancellation, 0) != 0) ClearPendingProgress();
         if (Interlocked.Exchange(ref _panDrainPostFailed, 0) != 0)
         {

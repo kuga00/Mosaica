@@ -269,6 +269,7 @@ public sealed class R0InternalCorrelationTests
             var attributionBefore = control.CurrentAttribution;
             // This test covers the legacy late-render strategy, not worker
             // image generation. The small viewport also prevents pan cropping.
+            control.DirectAdapterFramesForTesting = true;
             harness.Model.AddOverlay(new MapMarker("single-strategy", new LngLat(0, 0),
                 new MapOverlayColor(0, 0, 0, 255), diameter: 4));
             control.CustomSinkForTesting = presentations.Enqueue;
@@ -407,8 +408,10 @@ public sealed class R0InternalCorrelationTests
         }
     }
 
-    [Fact]
-    public async Task Pair_generation_acceptance_and_late_presentation_have_distinct_diagnostics()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Pair_generation_acceptance_and_late_presentation_have_distinct_diagnostics(bool separated)
     {
         var observed = new ConcurrentQueue<R0InternalEvent>();
         var queued = new List<FrameDrawOperation>();
@@ -434,20 +437,21 @@ public sealed class R0InternalCorrelationTests
                     control.EnableR0Correlation(observed.Enqueue);
                     var collector = control.R0CorrelationCollectorForTesting!;
                     model.SetContent(CreateRenderableContent(source));
+                    if (!separated) model.AddOverlay(new MapMarker("single", new LngLat(80, 0), new MapOverlayColor(0, 0, 0, 255), 4));
                     await model.StartAsync();
                     await EventuallyAsync(() => control.AdapterFrameIdentityForTesting?.IsComplete == true
                         && !control.SeparatedFramePendingForTesting);
                     control.CustomSinkForTesting = submitted =>
                     {
                         var lifetime = submitted.AcceptedFrameLifetimeForTesting!;
-                        if (!lifetime.IsSeparated) { submitted.Dispose(); return; }
+                        if (lifetime.IsSeparated != separated) { submitted.Dispose(); return; }
                         // Keep the operation exactly as wired by production.
                         queued.Add(submitted);
                     };
                     var cameraA = new MapCamera(new LngLat(0.1, 0.1), 0.25);
                     Assert.True(adapter.RequestCamera(cameraA));
                     await EventuallyAsync(() => control.AdapterAcceptedSnapshotForTesting?.Camera == cameraA
-                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == separated
                         && !control.SeparatedFramePendingForTesting);
                     var lifetimeA = control.AdapterFrameLifetimeForTesting!;
                     var a = queued.Last(item => ReferenceEquals(item.AcceptedFrameLifetimeForTesting, lifetimeA));
@@ -456,7 +460,7 @@ public sealed class R0InternalCorrelationTests
                     var cameraB = new MapCamera(new LngLat(0.2, 0.2), 0.5);
                     Assert.True(adapter.RequestCamera(cameraB));
                     await EventuallyAsync(() => control.AdapterAcceptedSnapshotForTesting?.Camera == cameraB
-                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == true
+                        && control.AdapterFrameLifetimeForTesting?.IsSeparated == separated
                         && !control.SeparatedFramePendingForTesting);
                     var lifetimeB = control.AdapterFrameLifetimeForTesting!;
                     var b = queued.Last(item => ReferenceEquals(item.AcceptedFrameLifetimeForTesting, lifetimeB));
@@ -487,6 +491,14 @@ public sealed class R0InternalCorrelationTests
                                 or FrameTraceStage.RenderEnd or FrameTraceStage.RenderException).ToArray();
                     Assert.Empty(PresentationTrace(traceA));
                     Assert.Empty(PresentationTrace(traceB));
+                    // No worker-created operation ID may masquerade as a
+                    // presentation of either accepted frame before real draw.
+                    Assert.DoesNotContain(control.FrameTraceRecordsForTesting, record =>
+                        record.Stage is FrameTraceStage.Draw or FrameTraceStage.RenderEnd
+                        && new[] { traceA, traceB }.Any(frame =>
+                            frame.Generation == record.Context.Generation
+                            && frame.SubmissionRevision == record.Context.SubmissionRevision
+                            && frame.InvalidationSequence == record.Context.InvalidationSequence));
                     var eventCount = observed.Count;
                     using var feature = new CorrelationSkiaFeature(128, 96);
                     var before = feature.SnapshotPixels();

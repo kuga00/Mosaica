@@ -2683,11 +2683,13 @@ public sealed partial class MapControl
     // Borrowed completed image; tests must not dispose or retain ownership.
     internal Action<PanPreviewImage>? AfterDisplayedPanCaptureForTesting { get; set; }
 
-    private void TryCapturePanPreview()
+    private enum PanPreviewCaptureResult { Captured, Deferred, Faulted }
+
+    private PanPreviewCaptureResult TryCapturePanPreview()
     {
         if (_presentationMode != MapPresentationMode.AdapterLive
             || _adapterFrameOwner is not { } lifetime)
-            return;
+            return PanPreviewCaptureResult.Deferred;
 
         FrameTraceContext? traceContext = null;
         PanPreviewImage? captured = null;
@@ -2697,7 +2699,7 @@ public sealed partial class MapControl
                 ? CreateFrameTraceContext(identity, kind: FrameTraceKind.Preview)
                 : null;
             using var reference = lifetime.TryAcquirePresentationReference();
-            if (reference is null) return;
+            if (reference is null) return PanPreviewCaptureResult.Deferred;
             InvalidatePanBufferGeneration();
             var display = _presentationAdapter?.TryGetReadyImageDisplay(reference, _adapterAcceptedSnapshot, Bounds.Size);
             if (display is not null)
@@ -2706,19 +2708,25 @@ public sealed partial class MapControl
                 AfterDisplayedPanCaptureForTesting?.Invoke(captured);
                 if (!ReferenceEquals(lifetime, _adapterFrameOwner)
                     || _disposed || _presentationMode != MapPresentationMode.AdapterLive
-                    || _presentationAdapter?.IsReadyImageDisplayCurrent(display) != true) return;
+                    || _presentationAdapter?.IsReadyImageDisplayCurrent(display) != true) return PanPreviewCaptureResult.Deferred;
             }
             else
             {
                 // Never turn a pending scaled presentation back into an
                 // unscaled capture merely because its ready gate is closed.
                 if (_adapterAcceptedSnapshot is not { } accepted || accepted.Camera.Center != Center
-                    || accepted.Camera.Zoom != Zoom) return;
-                captured = PanPreviewImage.Capture(lifetime, accepted, traceContext);
+                    || accepted.Camera.Zoom != Zoom) return PanPreviewCaptureResult.Deferred;
+                captured = PanPreviewImage.TryCaptureReady(reference, accepted, traceContext);
+                if (captured is null)
+                {
+                    // A ready hint may race a compositor draw holding the gate.
+                    // Retry on a later move; never generate or wait in input.
+                    return PanPreviewCaptureResult.Deferred;
+                }
                 if (!ReferenceEquals(lifetime, _adapterFrameOwner) || _disposed
                     || _presentationMode != MapPresentationMode.AdapterLive
                     || !ReferenceEquals(accepted, _adapterAcceptedSnapshot)
-                    || accepted.Camera.Center != Center || accepted.Camera.Zoom != Zoom) return;
+                    || accepted.Camera.Center != Center || accepted.Camera.Zoom != Zoom) return PanPreviewCaptureResult.Deferred;
             }
             // Publish without an external callback between the final check and
             // exchange. Retire the old pixels/tokens only after the new tuple.
@@ -2740,6 +2748,7 @@ public sealed partial class MapControl
             if (previousWasTemporary) previous?.InvalidateDisplayEligibility();
             previous?.Dispose();
             retainedBase?.Dispose();
+            return PanPreviewCaptureResult.Captured;
         }
         catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
         {
@@ -2749,6 +2758,7 @@ public sealed partial class MapControl
                     FrameTraceReason.ImageAbsent,
                     error: FrameTraceClassification.Classify(exception)));
             _presentationAdapter?.RecordRenderStageFault(exception);
+            return PanPreviewCaptureResult.Faulted;
         }
         finally { captured?.Dispose(); }
     }

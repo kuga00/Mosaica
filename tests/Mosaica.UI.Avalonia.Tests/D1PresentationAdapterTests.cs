@@ -2918,6 +2918,10 @@ public sealed partial class D1PresentationAdapterTests
                 using var preview = PanPreviewImage.Capture(lifetime, null);
                 using var actual = SKBitmap.FromImage(preview.Image);
                 Assert.Equal(expected.Pixels, actual.Pixels);
+                using var readyPreview = PanPreviewImage.TryCaptureReady(reference, null);
+                Assert.NotNull(readyPreview);
+                using var readyPixels = SKBitmap.FromImage(readyPreview.Image);
+                Assert.Equal(expected.Pixels, readyPixels.Pixels);
                 Assert.False(lifetime.IsSeparated);
             }
             finally { await control.DisposeAsync(); }
@@ -13202,6 +13206,14 @@ public sealed partial class D1PresentationAdapterTests
             var hasRedPixel = ContainsColor(pixels, IsRed);
             if (exercisePreview)
             {
+                // Missing-Skia/disposed-operation fixtures intentionally never
+                // execute the compositor draw. Input now borrows ready pixels
+                // only, so prepare the source explicitly outside input.
+                if (control.AdapterFrameLifetimeForTesting is { IsSeparated: false, HasReadyImages: false } source)
+                {
+                    using var readySource = source.TryAcquirePresentationReference()!;
+                    _ = readySource.GetBufferedImage();
+                }
                 window.MouseDown(new Point(32, 32), MouseButton.Left);
                 window.MouseMove(new Point(32, 40));
                 Assert.True(control.PanPreviewActiveForTesting);

@@ -937,11 +937,19 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _panInputCenter = requestedCenter;
         if (_presentationMode == MapPresentationMode.AdapterLive
             && _panPreviewImage is null
+            && _adapterFrameOwner?.HasReadyImages == true
             && System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) == 0
             && !_panPreviewCaptureAttempted && !_panPreviewMovementDisabled)
         {
             _panPreviewCaptureAttempted = true;
-            TryCapturePanPreview();
+            // Keep reentrant input guarded while capturing, but a temporarily
+            // unusable target is not a permanent refusal for this drag.
+            _panPreviewCaptureAttempted = TryCapturePanPreview() != PanPreviewCaptureResult.Deferred;
+            // A capture may have been deferred for earlier moves in this same
+            // drag. Position its pixels at the input center before this delta,
+            // rather than discarding the movement already sent to the camera.
+            if (_panPreviewImage is not null)
+                _panPreviewVisualCenter = WebMercator.Unproject(viewport.Camera.CenterWorld);
         }
         if (_panPreviewImage is not null && !_panPreviewMovementDisabled)
         {

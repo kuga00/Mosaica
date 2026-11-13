@@ -90,6 +90,10 @@ internal sealed class AcceptedFrameLifetime
     }
 
     internal bool IsSeparated => _imageBudget is not null;
+    // Cheap readiness hint only. The caller must still acquire a presentation
+    // reference and use TryGetReadyImages before borrowing any pixels.
+    internal bool HasReadyImages => Volatile.Read(ref _bufferedImage) is not null
+        && (!IsSeparated || Volatile.Read(ref _labelImage) is not null);
     // Borrowed resources, for instance-local boundary tests only. Callbacks
     // must not dispose them; normal generation has no callback installed.
     internal Action<SkiaRenderSurface, SkiaRenderSurface>? BeforeSeparatedSnapshotsForTesting { get; set; }

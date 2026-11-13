@@ -125,6 +125,23 @@ internal sealed class PanPreviewImage : IDisposable
     {
         using var reference = lifetime.TryAcquirePresentationReference()
             ?? throw new InvalidOperationException("The accepted frame was retired before pan capture.");
+        return CaptureCore(reference, snapshot, traceContext, displayEligibility);
+    }
+
+    // The caller keeps this reference alive through the entire copy. All images
+    // are borrowed; a miss returns before allocating any raster or rendering.
+    internal static PanPreviewImage? TryCaptureReady(AcceptedFrameReference reference,
+        MapSnapshot? snapshot, FrameTraceContext? traceContext = null)
+    {
+        if (!reference.TryGetReadyImages(out var geometry, out var labels)) return null;
+        return CaptureCore(reference, snapshot, traceContext, null, geometry, labels);
+    }
+
+    private static PanPreviewImage CaptureCore(AcceptedFrameReference reference, MapSnapshot? snapshot,
+        FrameTraceContext? traceContext, PanPreviewDisplayEligibility? displayEligibility,
+        SKImage? readyGeometry = null, SKImage? readyLabels = null)
+    {
+        var lifetime = reference.Lifetime;
         var viewport = reference.Frame.Viewport;
         var size = viewport.Metrics.PhysicalSize;
         if (!double.IsFinite(size.Width) || !double.IsFinite(size.Height)
@@ -146,7 +163,17 @@ internal sealed class PanPreviewImage : IDisposable
         raster.Canvas.Scale((float)viewport.Metrics.DeviceScale);
         var destination = SKRect.Create(0, 0, (float)viewport.Metrics.LogicalSize.Width,
             (float)viewport.Metrics.LogicalSize.Height);
-        if (reference.IsSeparated)
+        if (readyGeometry is not null)
+        {
+            if (reference.IsSeparated)
+            {
+                var source = SKRect.Create(0, 0, (float)size.Width, (float)size.Height);
+                raster.Canvas.DrawImage(readyGeometry, source, destination);
+                raster.Canvas.DrawImage(readyLabels!, source, destination);
+            }
+            else raster.Canvas.DrawImage(readyGeometry, destination);
+        }
+        else if (reference.IsSeparated)
             reference.DrawBuffered(raster.Canvas,
                 SKRect.Create(0, 0, (float)size.Width, (float)size.Height), destination);
         else

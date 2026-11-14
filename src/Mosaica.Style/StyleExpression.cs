@@ -10,6 +10,9 @@ internal enum ExpressionType { Value, Null, Number, Boolean, String, Array, Obje
 
 internal sealed class StyleExpression
 {
+    private static readonly object True = true;
+    private static readonly object False = false;
+    private static object Box(bool value) => value ? True : False;
     internal string Operation { get; }
     internal ExpressionType Type { get; }
     internal IReadOnlyList<StyleExpression> Children { get; }
@@ -285,7 +288,7 @@ internal sealed class StyleExpression
         bool B(int i) => E(i) is bool b ? b : throw new ExpressionEvaluationException();
         switch (Operation)
         {
-            case "constant": return Literal;
+            case "constant": return Literal is bool literalBool ? Box(literalBool) : Literal;
             case "zoom": return context.Zoom;
             case "geometry-type": return context.Feature is { } f ? FilterValueHelpers.GeometryTypeName(f.Kind) : "Unknown";
             case "var": return E(0);
@@ -306,37 +309,43 @@ internal sealed class StyleExpression
                 else
                 {
                     exists = context.Feature is { } feature && feature.Properties.TryGetValue(key, out var _);
-                    if (exists && Operation == "get") found = FromMvt(context.Feature!.Properties[key]);
+                    if (exists && Operation == "get")
+                    {
+                        var value = context.Feature!.Properties[key];
+                        found = value.Kind == MvtValueKind.Bool ? Box(value.BoolValue) : FromMvt(value);
+                    }
                 }
-                return Operation == "has" ? exists : found;
-            case "!": return !B(0);
-            case "all": for (var i = 0; i < Children.Count; i++) if (!B(i)) return false; return true;
-            case "any": for (var i = 0; i < Children.Count; i++) if (B(i)) return true; return false;
-            case "==": return Equal(E(0), E(1));
-            case "!=": return !Equal(E(0), E(1));
+                return Operation == "has" ? Box(exists) : found is bool foundBool ? Box(foundBool) : found;
+            case "!": return Box(!B(0));
+            case "all": for (var i = 0; i < Children.Count; i++) if (!B(i)) return False; return True;
+            case "any": for (var i = 0; i < Children.Count; i++) if (B(i)) return True; return False;
+            case "==": return Box(Equal(E(0), E(1)));
+            case "!=": return Box(!Equal(E(0), E(1)));
             case "<": case "<=": case ">": case ">=":
                 var a = E(0); var b = E(1);
-                if (a is double nanA && double.IsNaN(nanA) || b is double nanB && double.IsNaN(nanB)) return false;
+                if (a is double nanA && double.IsNaN(nanA) || b is double nanB && double.IsNaN(nanB)) return False;
                 var compare = a is double an && b is double bn ? an.CompareTo(bn)
                     : a is string sa && b is string sb ? string.CompareOrdinal(sa, sb) : throw new ExpressionEvaluationException();
-                return Operation switch { "<" => compare < 0, "<=" => compare <= 0, ">" => compare > 0, _ => compare >= 0 };
+                return Box(Operation switch { "<" => compare < 0, "<=" => compare <= 0, ">" => compare > 0, _ => compare >= 0 });
             case "in":
                 var input = E(0); var haystack = E(1);
-                if (haystack is null or false or "" || haystack is double h && (h == 0 || double.IsNaN(h))) return false;
+                if (haystack is null or false or "" || haystack is double h && (h == 0 || double.IsNaN(h))) return False;
                 if (input is not (null or bool or double or string)) throw new ExpressionEvaluationException();
-                return haystack switch
+                if (haystack is object?[] array)
                 {
-                    object?[] array => array.Any(v => Equal(v, input)),
-                    string text => text.Contains(input is null ? "null" : StringValue(input), StringComparison.Ordinal),
-                    _ => throw new ExpressionEvaluationException()
-                };
+                    foreach (var value in array) if (Equal(value, input)) return True;
+                    return False;
+                }
+                if (haystack is string text)
+                    return Box(text.Contains(input is null ? "null" : StringValue(input), StringComparison.Ordinal));
+                throw new ExpressionEvaluationException();
             case "case":
                 for (var i = 0; i < Children.Count - 1; i += 2) if (B(i)) return E(i + 1);
                 return E(Children.Count - 1);
             case "match":
                 var match = E(0);
                 for (var i = 1; i < Children.Count - 1; i += 2)
-                    if (((object?[])E(i)!).Any(label => Equal(label, match))) return E(i + 1);
+                    foreach (var label in (object?[])E(i)!) if (Equal(label, match)) return E(i + 1);
                 return E(Children.Count - 1);
             case "step":
                 var x = N(0); var selected = 1;
@@ -355,8 +364,14 @@ internal sealed class StyleExpression
                     return Interpolate(E(i - 1), E(i + 1), t);
                 }
                 return E(Children.Count - 1);
-            case "+": return Enumerable.Range(0, Children.Count).Sum(N);
-            case "*": return Enumerable.Range(0, Children.Count).Aggregate(1d, (v, i) => v * N(i));
+            case "+":
+                var sum = 0d;
+                for (var i = 0; i < Children.Count; i++) sum += N(i);
+                return sum;
+            case "*":
+                var product = 1d;
+                for (var i = 0; i < Children.Count; i++) product *= N(i);
+                return product;
             case "-": return Children.Count == 1 ? -N(0) : N(0) - N(1);
             case "/": return N(0) / N(1);
             case "%": return N(0) % N(1);

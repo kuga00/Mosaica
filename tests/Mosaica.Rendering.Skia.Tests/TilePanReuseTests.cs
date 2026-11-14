@@ -9,7 +9,7 @@ using Xunit.Abstractions;
 namespace Mosaica.Rendering.Skia.Tests;
 
 /// <summary>Test-only: one fill layer, fixed zoom 2/DPI 1, no symbols or I/O.</summary>
-public sealed class TilePanReuseTests(ITestOutputHelper output)
+public sealed partial class TilePanReuseTests(ITestOutputHelper output)
 {
     [Theory]
     [InlineData(false)]

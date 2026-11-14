@@ -6,7 +6,7 @@ using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia.Tests;
 
-public sealed class TileGroupCacheTests
+public sealed partial class TileGroupCacheTests
 {
     [Theory]
     [InlineData(1)]

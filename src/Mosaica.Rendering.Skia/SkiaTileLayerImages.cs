@@ -328,6 +328,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         long reserved = 0;
         foreach (var key in keys)
         {
+            if (key.Prepared.IsDisposed) continue;
             if (required.Contains(key)) continue;
             if (bounded && key.Layout.PixelBytes > _maxRetainedPixelBytes - reserved) continue;
             required.Add(key); currentOrder.Add(key);
@@ -338,6 +339,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
         if (bounded && retainOffscreen)
             foreach (var key in _recency)
             {
+                if (key.Prepared.IsDisposed) continue;
                 if (key.Layout.PixelBytes > _maxRetainedPixelBytes - reserved) continue;
                 if (_images.ContainsKey(key) && retained.Add(key))
                 {

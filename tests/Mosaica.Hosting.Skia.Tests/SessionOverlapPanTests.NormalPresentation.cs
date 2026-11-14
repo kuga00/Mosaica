@@ -375,12 +375,12 @@ public sealed partial class SessionOverlapPanTests
             Assert.False(partial.IsComplete);
             Assert.Equal(new[] { B }, partial.Items.Select(item => item.Placement.Tile).Distinct());
             Check(partial, 640, false);
-            // B is current; A remains offscreen within the available budget.
-            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
+            // B is current; A's prepared has been disposed and is no longer reusable.
+            Assert.Equal((2, 1L * 1024 * 1024), context.DiagnosticsForTesting);
             using var g = SkiaRenderSurface.CreateOwned(partial.Viewport.Metrics);
             using var l = SkiaRenderSurface.CreateOwned(partial.Viewport.Metrics);
             Assert.Throws<ObsoleteFrameRenderException>(() => partial.RenderSeparated(g, l, static () => true));
-            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 1L * 1024 * 1024), context.DiagnosticsForTesting);
         }
         var next = At(640);
         var metersPerPixel = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0);
@@ -391,7 +391,7 @@ public sealed partial class SessionOverlapPanTests
         {
             Assert.False(partial.IsComplete);
             Check(partial, 640.25, false);
-            Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal((2, 1L * 1024 * 1024), context.DiagnosticsForTesting);
         }
         Assert.False(cWait.IsCompleted);
         Assert.False(fixture.ReleaseC.Task.IsCompleted);
@@ -409,7 +409,7 @@ public sealed partial class SessionOverlapPanTests
         using var final = Assert.IsType<MultiSourceMapFrame>(arrived);
         Assert.True(final.IsComplete);
         Check(final, 640.25, true);
-        Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((3, 2L * 1024 * 1024), context.DiagnosticsForTesting);
 
         void Check(MultiSourceMapFrame frame, double left, bool complete)
         {
@@ -514,7 +514,7 @@ public sealed partial class SessionOverlapPanTests
         session.SetViewport(At(640));
         await fixture.Ready();
         Check();
-        Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((3, 2L * 1024 * 1024), context.DiagnosticsForTesting);
 
         void Check()
         {
@@ -818,7 +818,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
         initial.Dispose();
         CheckNormalPixels(final, fixture.Context, 640, [B, C]);
-        Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
+        Assert.Equal((3, 2L * 1024 * 1024), context.DiagnosticsForTesting);
         await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal((3, 0L), context.DiagnosticsForTesting);
         Assert.Equal(0, session.LiveBranchMonitorCountForTesting);

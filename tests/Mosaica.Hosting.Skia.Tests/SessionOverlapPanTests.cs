@@ -157,11 +157,11 @@ public sealed partial class SessionOverlapPanTests
             {
                 Assert.True(middle.IsComplete);
                 Draw(middle, 640, (B, 256), (C, 320));
-                Assert.Equal((3, 3L * 1024 * 1024), context.DiagnosticsForTesting);
+                Assert.Equal((3, (!residency && !holdInitial ? 2L : 3L) * 1024 * 1024), context.DiagnosticsForTesting);
                 Assert.Equal(3, fixture.Decodes);
             }
             clock.Advance(expire ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(4));
-            Assert.All(oldImages, image => Assert.NotEqual(IntPtr.Zero, image.Handle));
+            Assert.Equal(!residency && !holdInitial, oldImages.Any(image => image.Handle == IntPtr.Zero));
             session.SetViewport(At(128));
             await fixture.Ready();
             await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
@@ -175,11 +175,14 @@ public sealed partial class SessionOverlapPanTests
             Assert.Equal(hit ? 3 : 4, fixture.Decodes);
             Assert.Equal(hit, first.Key == last.Key);
             Assert.Equal(hit, ReferenceEquals(first.Raw, last.Raw));
-            // Initial images must still exist when the new payload is presented.
-            Assert.All(oldImages, image => Assert.NotEqual(IntPtr.Zero, image.Handle));
+            // Images of already-disposed prepared tiles were removed in the middle selection.
+            Assert.Equal(!residency && !holdInitial, oldImages.Any(image => image.Handle == IntPtr.Zero));
             Draw(returned, 128, (A, hit ? 128 : 192), (B, 256));
-            Assert.Equal((hit ? 3 : 4, (hit ? 3L : 4L) * 1024 * 1024), context.DiagnosticsForTesting);
-            Assert.All(oldImages, image => Assert.NotEqual(IntPtr.Zero, image.Handle));
+            // Obsolete prepared keys are released at the next selection; a
+            // held initial frame protects old A; residency can also protect C.
+            var retained = hit ? 3L : !residency && !holdInitial ? 2L : residency && holdInitial ? 4L : 3L;
+            Assert.Equal((hit ? 3 : 4, retained * 1024 * 1024), context.DiagnosticsForTesting);
+            Assert.Equal(!hit && !holdInitial, oldImages.Any(image => image.Handle == IntPtr.Zero));
             Assert.True(context.PathCountsForTesting.Admitted >= 3);
             Assert.Equal(0, context.PathCountsForTesting.Fallback);
         }

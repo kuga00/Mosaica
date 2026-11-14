@@ -238,17 +238,18 @@ public sealed partial class MapControl
                         {
                             if (work.IsValid) BeforeProgressCaptureForTesting?.Invoke(work.Lifetime);
                             if (work.IsValid) work.Store(PanPreviewImage.CaptureProgress(work.Lifetime,
-                                progress.Basis!, progress.Output, progress.PreviousOffset, progress.CandidateOffset, trace));
+                                progress.Basis!, progress.Output, progress.PreviousOffset, progress.CandidateOffset, trace, () => !work.IsValid));
                         }
                         else
                         {
                             if (work.IsValid) BeforePanBufferCaptureForTesting?.Invoke(work.Lifetime);
-                            if (work.IsValid) work.Store(PanPreviewImage.Capture(work.Lifetime, work.Candidate.Snapshot, trace));
+                            if (work.IsValid) work.Store(PanPreviewImage.Capture(work.Lifetime, work.Candidate.Snapshot, trace, isObsolete: () => !work.IsValid));
                         }
                     }
                     finally { owner.Dispose(); }
                 }).ConfigureAwait(false);
             }
+            catch (ObsoleteFrameRenderException) { /* Normal retirement; cleanup faults still propagate. */ }
             catch (Exception error) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(error))
             {
                 work.Error = error;

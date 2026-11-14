@@ -12,6 +12,58 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class SubregionHostingTests
 {
+    [Fact]
+    public void C1_DirectSingleStopsBeforeNextUnitAndLabels()
+    {
+        using var fixture = new FixedFrame(14, labels: true);
+        using var target = SkiaRenderSurface.CreateOwned(fixture.Frame.Viewport.Metrics);
+        var prior = MultiSourceMapFrame.RenderStageObserverForTesting;
+        var units = 0; var labels = 0; var obsolete = false;
+        MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+        {
+            if (stage == "DrawTileLayerSlice") { units++; obsolete = true; }
+            if (stage == "DrawLabels") labels++;
+        };
+        try
+        {
+            Assert.Throws<ObsoleteFrameRenderException>(() => fixture.Frame.Render(target, () => obsolete));
+            Assert.Equal(1, units);
+            Assert.Equal(0, labels);
+            Assert.False(target.IsFrameActive);
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = prior; }
+    }
+
+    [Fact]
+    public void C1_SubregionSingleStopsAndReusesCompletedTile()
+    {
+        using var fixture = new FixedFrame(17, 1.5, labels: true, width: 800);
+        using var cache = new TileLayerPresentationContext(new SkiaTileRenderer(), SKColorType.Rgba8888);
+        using var oracle = new TileLayerPresentationContext(new SkiaTileRenderer(), SKColorType.Rgba8888);
+        using var target = SkiaRenderSurface.CreateOwned(fixture.Frame.Viewport.Metrics);
+        using var expected = SkiaRenderSurface.CreateOwned(fixture.Frame.Viewport.Metrics);
+        Assert.True(oracle.TryPresent(fixture.Frame, expected));
+        var fullCount = oracle.DiagnosticsForTesting.GeneratedImages;
+        Assert.True(fullCount > 1);
+        var obsolete = false; var labels = 0;
+        var prior = MultiSourceMapFrame.RenderStageObserverForTesting;
+        MultiSourceMapFrame.RenderStageObserverForTesting = stage => { if (stage == "DrawLabels") labels++; };
+        cache.SubregionRasterHooksForTesting = new SkiaTileRasterTestHooks { AfterSnapshot = _ => obsolete = true };
+        try
+        {
+            Assert.Throws<ObsoleteFrameRenderException>(() => cache.TryPresent(fixture.Frame, target, () => obsolete));
+            Assert.Equal(1, cache.DiagnosticsForTesting.GeneratedImages);
+            Assert.Equal(0, labels);
+            Assert.False(target.IsFrameActive);
+            cache.SubregionRasterHooksForTesting = null;
+            Assert.True(cache.TryPresent(fixture.Frame, target));
+            Assert.Equal(fullCount, cache.DiagnosticsForTesting.GeneratedImages);
+            Assert.True(cache.TryPresent(fixture.Frame, target));
+            Assert.Equal(fullCount, cache.DiagnosticsForTesting.GeneratedImages);
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = prior; }
+    }
+
     [Theory]
     [InlineData(15.25,1)]
     [InlineData(15.25,1.5)]

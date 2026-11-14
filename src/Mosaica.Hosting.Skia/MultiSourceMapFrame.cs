@@ -166,10 +166,10 @@ internal sealed class MultiSourceMapFrame : IDisposable
         }
     }
 
-    internal void Render(SkiaRenderSurface surface)
+    internal void Render(SkiaRenderSurface surface, Func<bool>? isObsolete = null)
     {
-        if (surface is not null && _tileLayerContext?.TryPresent(this, surface) == true) return;
-        RenderCore(surface!, null);
+        if (surface is not null && _tileLayerContext?.TryPresent(this, surface, isObsolete) == true) return;
+        RenderCore(surface!, null, isObsolete: isObsolete);
     }
 
     /// <summary>
@@ -219,10 +219,10 @@ internal sealed class MultiSourceMapFrame : IDisposable
     // Fixed identity/origin-zero/DPI-1 surface experiment only. Caller owns the owner;
     // no default path or session lifetime is changed by this explicit test entry point.
     internal void RenderWithRetainedTilesForTesting(SkiaRenderSurface surface, SkiaTileLayerImages owner,
-        bool bounded = false, IReadOnlyList<SkiaTileGroupLeaseItem>? groups = null)
+        bool bounded = false, IReadOnlyList<SkiaTileGroupLeaseItem>? groups = null, Func<bool>? isObsolete = null)
     {
         ArgumentNullException.ThrowIfNull(owner);
-        RenderCore(surface, owner, bounded: bounded, groups: groups);
+        RenderCore(surface, owner, isObsolete: isObsolete, bounded: bounded, groups: groups);
     }
 
     // Targets have already passed RenderSeparated's validation. Context holds

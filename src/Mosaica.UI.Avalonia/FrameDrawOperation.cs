@@ -69,6 +69,7 @@ internal sealed class AcceptedFrameLifetime
     private readonly object _renderGate = new();
     private MultiSourceMapFrame? _frame;
     private SKImage? _bufferedImage;
+    private bool _bufferedGenerationAborted;
     private SKImage? _labelImage;
     private readonly RetainedImageBudget? _imageBudget;
     private readonly bool _isSeparated;
@@ -110,7 +111,7 @@ internal sealed class AcceptedFrameLifetime
                 using (var surface = SkiaRenderSurface.CreateOwned(Frame.Viewport.Metrics))
                 {
                     FrameRenderObsolescence.Check(isObsolete);
-                    Frame.Render(surface);
+                    Frame.Render(surface, isObsolete);
                     surface.Canvas.Flush();
                     image = surface.OwnedSurface!.Snapshot();
                 }
@@ -314,20 +315,50 @@ internal sealed class AcceptedFrameLifetime
         }
     }
 
-    internal SKImage GetBufferedImage()
+    internal SKImage GetBufferedImage() => GetBufferedImage(null);
+
+    internal SKImage GetBufferedImage(Func<bool>? isObsolete)
     {
         lock (_renderGate)
         {
+            if (_bufferedGenerationAborted) throw new ObsoleteFrameRenderException();
             if (IsSeparated)
                 throw new InvalidOperationException("Separated frames cannot generate a single raster.");
             if (_bufferedImage is not null) return _bufferedImage;
             if (_imageBudget is not null)
                 throw new InvalidOperationException("Worker single image is not ready.");
-            var viewport = Frame.Viewport;
-            using var surface = SkiaRenderSurface.CreateOwned(viewport.Metrics);
-            Frame.Render(surface);
-            surface.Canvas.Flush();
-            return _bufferedImage = surface.OwnedSurface!.Snapshot();
+            if (isObsolete is null)
+            {
+                using var direct = SkiaRenderSurface.CreateOwned(Frame.Viewport.Metrics);
+                Frame.Render(direct);
+                direct.Canvas.Flush();
+                return _bufferedImage = direct.OwnedSurface!.Snapshot();
+            }
+            SKImage? image = null;
+            ExceptionDispatchInfo? failure = null;
+            SkiaRenderSurface? surface = null;
+            try
+            {
+                FrameRenderObsolescence.Check(isObsolete);
+                surface = SkiaRenderSurface.CreateOwned(Frame.Viewport.Metrics);
+                FrameRenderObsolescence.Check(isObsolete);
+                Frame.Render(surface, isObsolete);
+                surface.Canvas.Flush();
+                image = surface.OwnedSurface!.Snapshot();
+                FrameRenderObsolescence.Check(isObsolete);
+            }
+            catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); }
+            finally
+            {
+                if (surface is not null) FrameRenderObsolescence.Cleanup(ref failure, surface.Dispose, isObsolete is not null);
+            }
+            if (failure is not null)
+            {
+                if (isObsolete is not null) _bufferedGenerationAborted = true;
+                if (image is not null) FrameRenderObsolescence.Cleanup(ref failure, image.Dispose, isObsolete is not null);
+                failure!.Throw();
+            }
+            return _bufferedImage = image!;
         }
     }
 
@@ -449,6 +480,9 @@ internal sealed class AcceptedFrameReference : IDisposable
 
     internal SKImage GetBufferedImage() =>
         (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).GetBufferedImage();
+
+    internal SKImage GetBufferedImage(Func<bool>? isObsolete) =>
+        (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).GetBufferedImage(isObsolete);
 
     internal bool TryGetAlreadyBufferedImage(out SKImage? image) =>
         (_lifetime ?? throw new ObjectDisposedException(nameof(AcceptedFrameReference))).TryGetAlreadyBufferedImage(out image);

@@ -122,11 +122,11 @@ internal sealed class PanPreviewImage : IDisposable
         AcceptedFrameLifetime lifetime,
         MapSnapshot? snapshot,
         FrameTraceContext? traceContext = null,
-        PanPreviewDisplayEligibility? displayEligibility = null)
+        PanPreviewDisplayEligibility? displayEligibility = null, Func<bool>? isObsolete = null)
     {
         using var reference = lifetime.TryAcquirePresentationReference()
             ?? throw new InvalidOperationException("The accepted frame was retired before pan capture.");
-        return CaptureCore(reference, snapshot, traceContext, displayEligibility);
+        return CaptureCore(reference, snapshot, traceContext, displayEligibility, isObsolete: isObsolete);
     }
 
     // The caller keeps this reference alive through the entire copy. All images
@@ -140,7 +140,7 @@ internal sealed class PanPreviewImage : IDisposable
 
     private static PanPreviewImage CaptureCore(AcceptedFrameReference reference, MapSnapshot? snapshot,
         FrameTraceContext? traceContext, PanPreviewDisplayEligibility? displayEligibility,
-        SKImage? readyGeometry = null, SKImage? readyLabels = null)
+        SKImage? readyGeometry = null, SKImage? readyLabels = null, Func<bool>? isObsolete = null)
     {
         var lifetime = reference.Lifetime;
         var viewport = reference.Frame.Viewport;
@@ -180,7 +180,7 @@ internal sealed class PanPreviewImage : IDisposable
         else
             // Preserve the single-image mapping: the owned raster includes the
             // ceil physical extent, unlike the pair's raw-physical crop contract.
-            raster.Canvas.DrawImage(reference.GetBufferedImage(), destination);
+            raster.Canvas.DrawImage(reference.GetBufferedImage(isObsolete), destination);
         using var surface = SkiaRenderSurface.Borrow(
             raster.Canvas,
             size,
@@ -308,7 +308,7 @@ internal sealed class PanPreviewImage : IDisposable
         ViewportSnapshot outputViewport,
         Point previousOffset,
         Point candidateOffset,
-        FrameTraceContext? traceContext = null)
+        FrameTraceContext? traceContext = null, Func<bool>? isObsolete = null)
     {
         ArgumentNullException.ThrowIfNull(previous);
         using var reference = lifetime.TryAcquirePresentationReference()
@@ -338,7 +338,7 @@ internal sealed class PanPreviewImage : IDisposable
         raster.Canvas.Translate((float)-layout.X, (float)-layout.Y);
         var width = (float)outputViewport.Metrics.LogicalSize.Width;
         var height = (float)outputViewport.Metrics.LogicalSize.Height;
-        CompositeProgress(raster.Canvas, previous.Image, reference.GetBufferedImage(),
+        CompositeProgress(raster.Canvas, previous.Image, reference.GetBufferedImage(isObsolete),
             SKRect.Create((float)(previousOffset.X + layout.X), (float)(previousOffset.Y + layout.Y),
                 (float)layout.Width, (float)layout.Height),
             SKRect.Create((float)candidateOffset.X, (float)candidateOffset.Y, width, height));

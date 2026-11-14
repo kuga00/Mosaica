@@ -123,8 +123,8 @@ internal sealed class TileLayerPresentationContext : IDisposable
             throw new InvalidOperationException("Session disposal cannot reenter its active presentation.");
     }
 
-    internal bool TryPresent(MultiSourceMapFrame frame, SkiaRenderSurface surface)
-        => TryPresentCore(frame, surface, null, null);
+    internal bool TryPresent(MultiSourceMapFrame frame, SkiaRenderSurface surface, Func<bool>? isObsolete = null)
+        => TryPresentCore(frame, surface, null, isObsolete);
 
     internal bool TryPresentSeparated(MultiSourceMapFrame frame, SkiaRenderSurface geometrySurface,
         SkiaRenderSurface labelSurface, Func<bool>? isObsolete)
@@ -268,7 +268,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 Action? checkCurrent = isObsolete is null ? null : () => FrameRenderObsolescence.Check(isObsolete);
                 if (groups is null) _images.PrepareBoundedWorkingSet(items, checkCurrent, retainOffscreen: true);
                 else _images.PrepareBoundedGroupWorkingSet(groups, checkCurrent, retainOffscreen: true);
-                if (labelSurface is null) frame.RenderWithRetainedTilesForTesting(surface, _images, bounded: true, groups: groups);
+                if (labelSurface is null) frame.RenderWithRetainedTilesForTesting(surface, _images, bounded: true, groups: groups, isObsolete: isObsolete);
                 else frame.RenderSeparatedWithRetainedTiles(surface, labelSurface, _images, isObsolete, groups);
             }
             finally { Volatile.Write(ref _activeThreadId, 0); _active = false; }

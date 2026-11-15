@@ -157,8 +157,16 @@ public sealed partial class D1PresentationAdapterTests
             window.Show();
             MapModel? model = null;
             using var release = new ManualResetEventSlim();
+            using var latestRelease = new ManualResetEventSlim();
+            var latestEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Task? task = null;
+            Task? latestWorker = null;
+            Task? latestAcquisition = null;
+            var priorCapture = control.BeforePanBufferCaptureForTesting;
+            var priorHandoff = control.PanHandoffForTesting;
+            Action? restoreAcquisitionHook = null;
+            var uiThread = Environment.CurrentManagedThreadId;
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
@@ -174,6 +182,8 @@ public sealed partial class D1PresentationAdapterTests
                 window.MouseMove(new Point(170, 160));
                 using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
                 var count = 0;
+                var priorAcquisitionHook = adapter.AfterFrameAcquiredForTesting;
+                restoreAcquisitionHook = () => adapter.AfterFrameAcquiredForTesting = priorAcquisitionHook;
                 adapter.AfterFrameAcquiredForTesting = () =>
                 {
                     if (Interlocked.Increment(ref count) != 1) return;
@@ -200,12 +210,42 @@ public sealed partial class D1PresentationAdapterTests
                 control.BeforePanBufferCaptureForTesting = lifetime =>
                 {
                     lock (captures) captures.Add(lifetime.Frame.InvalidationSequence);
+                    if (lifetime.Frame.InvalidationSequence <= staleSequence) return;
+                    Assert.NotEqual(uiThread, Environment.CurrentManagedThreadId);
+                    latestEntered.TrySetResult();
+                    if (!latestRelease.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("latest capture not released");
+                };
+                var handoffObserved = new TaskCompletionSource<(long? Before, long? After)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                control.PanHandoffForTesting = async finish =>
+                {
+                    await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        var before = adapter.PanBufferGenerationForTesting;
+                        finish();
+                        handoffObserved.TrySetResult((before, adapter.PanBufferGenerationForTesting));
+                    });
                 };
                 control.InvalidateVisual();
                 using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
+                await Eventually(() =>
+                {
+                    using var heldFrame = window.CaptureRenderedFrame();
+                    return latestEntered.Task.IsCompleted;
+                });
+                latestAcquisition = AcquisitionTask(control);
+                latestWorker = control.PanBufferGenerationTaskForTesting;
+                Assert.NotNull(latestWorker);
+                Assert.False(latestWorker.IsCompleted);
+                using (var heldFrame = window.CaptureRenderedFrame()) Assert.NotNull(heldFrame);
+                Assert.False(latestRelease.IsSet);
                 Assert.Equal(1, candidate.Frame.DisposeCountForTesting);
                 Assert.Equal(generation, adapter.PanBufferGenerationForTesting);
                 Assert.Same(oldImage, control.PanPreviewImageForTesting);
+                latestRelease.Set();
+                await latestWorker.WaitAsync(TimeSpan.FromSeconds(5));
+                var completedHandoff = await handoffObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(generation, completedHandoff.Before);
+                Assert.Null(completedHandoff.After);
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
@@ -220,10 +260,25 @@ public sealed partial class D1PresentationAdapterTests
             finally
             {
                 release.Set();
-                if (task is not null) await task.WaitAsync(TimeSpan.FromSeconds(5));
-                window.Close();
-                if (model is not null) await model.DisposeAsync();
-                await control.DisposeAsync();
+                latestRelease.Set();
+                try
+                {
+                    if (task is not null) await task.WaitAsync(TimeSpan.FromSeconds(5));
+                    latestAcquisition ??= AcquisitionTask(control);
+                    if (latestAcquisition is not null) await latestAcquisition.WaitAsync(TimeSpan.FromSeconds(5));
+                    latestWorker ??= control.PanBufferGenerationTaskForTesting;
+                    if (latestWorker is not null) await latestWorker.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                finally
+                {
+                    // Restored before disposal so no callback keeps a test gate alive.
+                    control.BeforePanBufferCaptureForTesting = priorCapture;
+                    control.PanHandoffForTesting = priorHandoff;
+                    restoreAcquisitionHook?.Invoke();
+                    window.Close();
+                    if (model is not null) await model.DisposeAsync();
+                    await control.DisposeAsync();
+                }
             }
         });
     }

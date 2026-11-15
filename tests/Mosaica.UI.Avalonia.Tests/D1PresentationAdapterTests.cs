@@ -5121,6 +5121,12 @@ public sealed partial class D1PresentationAdapterTests
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var prior = MultiSourceMapFrame.RenderStageObserverForTesting;
             Task? worker = null;
+            using var finalRelease = new ManualResetEventSlim();
+            var finalEntered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finalFrames = new ConcurrentQueue<(long Generation, long Submission, long Sequence)>();
+            Task? finalWorker = null;
+            var priorSingle = control.BeforeSingleGenerationForTesting;
+            var priorSeparated = control.BeforeSeparatedGenerationForTesting;
             var uiThread = Environment.CurrentManagedThreadId;
             try
             {
@@ -5162,7 +5168,31 @@ public sealed partial class D1PresentationAdapterTests
                 long? newerGeneration = null;
                 switch (action)
                 {
-                    case "release": window.MouseUp(refreshPoint, MouseButton.Left); break;
+                    case "release":
+                        window.MouseUp(refreshPoint, MouseButton.Left);
+                        // The old pan worker still owns the sole raster slot.
+                        // Settle the final request before installing a hook: no
+                        // callback ever guesses that the first job is the final one.
+                        await Eventually(() => adapter.GetAcquisitionRequest() is { } request
+                            && request.Generation != oldGeneration
+                            && request.Snapshot.Camera == model.Snapshot.Camera);
+                        var finalRequest = adapter.GetAcquisitionRequest()!.Value;
+                        void HoldFinal(AcceptedFrameLifetime value)
+                        {
+                            var frame = value.Frame;
+                            if (frame.Generation != finalRequest.Generation
+                                || frame.SubmissionRevision != finalRequest.Submission
+                                || frame.Viewport.Camera.CenterWorld != WebMercator.Project(finalRequest.Snapshot.Camera.Center)
+                                || frame.Viewport.Camera.Zoom != finalRequest.Snapshot.Camera.Zoom) return;
+                            Assert.NotEqual(uiThread, Environment.CurrentManagedThreadId);
+                            // All matching candidates are held, not just the first.
+                            finalFrames.Enqueue((frame.Generation, frame.SubmissionRevision, frame.InvalidationSequence));
+                            finalEntered.TrySetResult(value);
+                            if (!finalRelease.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("final raster not released");
+                        }
+                        control.BeforeSingleGenerationForTesting = HoldFinal;
+                        control.BeforeSeparatedGenerationForTesting = HoldFinal;
+                        break;
                     case "new-generation":
                         model.SetCamera(new MapCamera(new LngLat(0, 0), 1));
                         await Eventually(() => adapter.SnapshotForTesting?.Camera.Zoom == 1);
@@ -5184,11 +5214,39 @@ public sealed partial class D1PresentationAdapterTests
                 release.TrySetResult();
                 await worker.WaitAsync(TimeSpan.FromSeconds(5));
                 await Eventually(() => !control.PanBufferGenerationPendingForTesting);
+                if (action == "release")
+                {
+                    await Eventually(() =>
+                    {
+                        using var heldFrame = window.CaptureRenderedFrame();
+                        return finalEntered.Task.IsCompleted;
+                    });
+                    finalWorker = control.SeparatedFrameTaskForTesting;
+                    Assert.NotNull(finalWorker);
+                    Assert.False(finalWorker.IsCompleted);
+                    // A real UI render completes while raster generation is held.
+                    using var heldFrame = window.CaptureRenderedFrame();
+                    Assert.False(finalRelease.IsSet);
+                }
                 Assert.Same(previewBeforeCompletion, control.PanPreviewImageForTesting);
                 Assert.Equal(acceptedBeforeCompletion, control.AdapterFrameIdentityForTesting);
                 Assert.Equal(cameraBeforeCompletion, model.Snapshot.Camera);
                 Assert.Equal(0, lifetime.ReferenceCountForTesting);
                 Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
+                if (action == "release")
+                {
+                    finalRelease.Set();
+                    await finalWorker!.WaitAsync(TimeSpan.FromSeconds(5));
+                    await Eventually(() =>
+                    {
+                        using var finalFrame = window.CaptureRenderedFrame();
+                        return control.PanPreviewImageForTesting is null
+                            && control.AdapterFrameIdentityForTesting is { IsComplete: true } identity
+                            && finalFrames.Contains((identity.SessionGeneration, identity.SubmissionRevision, identity.InvalidationSequence));
+                    });
+                    Assert.Equal(cameraBeforeCompletion, control.AdapterAcceptedSnapshotForTesting!.Camera);
+                    Assert.Null(adapter.FaultForTesting);
+                }
                 if (newerGeneration is not null)
                     Assert.Equal(newerGeneration, adapter.PanBufferGenerationForTesting);
                 if (action == "failure")
@@ -5204,9 +5262,17 @@ public sealed partial class D1PresentationAdapterTests
             finally
             {
                 release.TrySetResult();
-                try { if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(5)); }
+                finalRelease.Set();
+                try
+                {
+                    if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(5));
+                    finalWorker ??= action == "release" ? control.SeparatedFrameTaskForTesting : null;
+                    if (finalWorker is not null) await finalWorker.WaitAsync(TimeSpan.FromSeconds(5));
+                }
                 finally
                 {
+                    control.BeforeSingleGenerationForTesting = priorSingle;
+                    control.BeforeSeparatedGenerationForTesting = priorSeparated;
                     MultiSourceMapFrame.RenderStageObserverForTesting = prior;
                     window.Close();
                     if (model is not null) await model.DisposeAsync();

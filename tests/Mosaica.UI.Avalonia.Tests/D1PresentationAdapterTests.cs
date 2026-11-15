@@ -3387,6 +3387,19 @@ public sealed partial class D1PresentationAdapterTests
                     return control.AdapterFrameIdentityForTesting?.IsComplete == true
                         && !control.SeparatedFramePendingForTesting;
                 });
+                if (boundary == "ready")
+                {
+                    // Completion of tiles is earlier than the monitor's final
+                    // notification. Wait for producers first, then their drain.
+                    await adapter.SessionForTesting.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+                    await Eventually(() => !adapter.SessionForTesting.IsInvalidationDispatcherRunningForTesting);
+                    await Eventually(() =>
+                    {
+                        using var capture = window.CaptureRenderedFrame();
+                        return control.AdapterFrameIdentityForTesting?.IsComplete == true
+                            && !control.SeparatedFramePendingForTesting;
+                    });
+                }
                 var original = control.AdapterFrameLifetimeForTesting;
                 var originalPixels = control.SeparatedPixelsForTesting;
                 control.SeparatedDispatcher = dispatcher;
@@ -3408,7 +3421,27 @@ public sealed partial class D1PresentationAdapterTests
                     entered.Set();
                     if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
                 };
-                model.SetCamera(target);
+                if (boundary == "ready")
+                {
+                    // Hold candidate admission, not the UI thread, while the
+                    // target submission's own producers and drain finish.
+                    var transferGate = typeof(MapControl).GetField("_adapterTransferInProgress", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    transferGate.SetValue(control, true);
+                    try
+                    {
+                        model.SetCamera(target);
+                        await Eventually(() => adapter.GetAcquisitionRequest() is { } request
+                            && request.Snapshot.Camera == target);
+                        var settled = adapter.GetAcquisitionRequest()!.Value;
+                        await adapter.SessionForTesting.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+                        await Eventually(() => !adapter.SessionForTesting.IsInvalidationDispatcherRunningForTesting);
+                        Assert.Equal(settled.Generation, adapter.SessionForTesting.Generation);
+                        Assert.Equal(settled.Submission, adapter.SessionForTesting.SubmissionRevision);
+                    }
+                    finally { transferGate.SetValue(control, false); }
+                    control.InvalidateVisual();
+                }
+                else model.SetCamera(target);
                 await Eventually(() =>
                 {
                     using var capture = window.CaptureRenderedFrame();
@@ -3429,6 +3462,7 @@ public sealed partial class D1PresentationAdapterTests
                     await Eventually(() => dispatcher.Pending is not null);
                     if (boundary == "ready")
                     {
+                        Assert.Equal(generated!.Frame.InvalidationSequence, adapter.SessionForTesting.InvalidationSequence);
                         dispatcher.Complete();
                         // Do not yield to a compositor pass between Ready
                         // publication and shutdown: this is an unadopted job.

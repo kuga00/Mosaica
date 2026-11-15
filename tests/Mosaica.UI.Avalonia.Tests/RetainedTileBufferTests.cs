@@ -74,11 +74,10 @@ public sealed class RetainedTileBufferTests
     }
 
     [Fact]
-    public async Task DefaultRetainedPolicyIsPassedToAdapterAndCurrentPathIsExplicit()
+    public async Task RetainedPolicyIsAlwaysPassedToAdapter()
         => await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             await using var control = new MapControl();
-            Assert.True(control.RetainedTileExperiment);
             await using var adapter = control.CreatePresentationAdapterForTesting();
             Assert.NotNull(adapter.SessionForTesting.TileLayerContextForTesting);
             const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
@@ -107,12 +106,6 @@ public sealed class RetainedTileBufferTests
                 Assert.Contains("tiles=on", control.RetainedTileSummary);
             }
             finally { release.Set(); await blocked; }
-            Assert.Throws<InvalidOperationException>(() => control.RetainedTileExperiment = false);
-            await using var standard = new MapControl { RetainedTileExperiment = false };
-            await using var defaultAdapter = standard.CreatePresentationAdapterForTesting();
-            Assert.Null(defaultAdapter.SessionForTesting.TileLayerContextForTesting);
-            Assert.Null(typeof(MultiSourceMapSession).GetField("_coordinatorOptions", flags)!.GetValue(defaultAdapter.SessionForTesting));
-            Assert.Equal("tiles=off", standard.RetainedTileSummary);
         });
 
     private sealed class Source : IMvtTileSource, IStyleAssetResolver

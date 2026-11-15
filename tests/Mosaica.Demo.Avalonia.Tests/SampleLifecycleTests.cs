@@ -47,7 +47,6 @@ public sealed class SampleLifecycleTests
     public Task InitialWindowDefaultsFitMapAndKeepNormalStatusAndResizeLayout() => RunOnUiThread(async () =>
     {
         var window = new MainWindow(null, null);
-        Assert.True(window.MapForTesting.RetainedTileExperiment);
         var status = window.FindControl<TextBlock>("Status")!;
         var grid = Assert.IsType<Grid>(window.Content);
         status.Text = "Loading…";
@@ -82,19 +81,16 @@ public sealed class SampleLifecycleTests
         finally { window.Close(); await window.MapForTesting.DisposeAsync(); }
     });
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task CurrentPathOptionIsSetBeforeMainWindowAdapterCreation(bool currentPath) => RunOnUiThread(async () =>
+    [Fact]
+    public Task MainWindowUsesRetainedPresentation() => RunOnUiThread(async () =>
     {
-        var options = new SampleOptions("unused", "unused", "s", 139.75, 35.68, 14, CurrentPath: currentPath);
+        var options = new SampleOptions("unused", "unused", "s", 139.75, 35.68, 14);
         var window = new MainWindow(options, null);
         try
         {
-            Assert.Equal(!currentPath, window.MapForTesting.RetainedTileExperiment);
             await using var adapter = window.MapForTesting.CreatePresentationAdapterForTesting();
-            Assert.Equal(!currentPath, window.MapForTesting.RetainedTileDiagnostics is not null);
-            Assert.Contains(currentPath ? "tiles=off" : "tiles=on", window.MapForTesting.RetainedTileSummary);
+            Assert.NotNull(window.MapForTesting.RetainedTileDiagnostics);
+            Assert.Contains("tiles=on", window.MapForTesting.RetainedTileSummary);
         }
         finally { window.Close(); await window.MapForTesting.DisposeAsync(); }
     });

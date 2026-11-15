@@ -12,7 +12,7 @@ namespace Mosaica.Demo.Avalonia;
 // Offline fixed fill-only material. Not a map style or a real-map performance result.
 internal sealed class RetainedTileExperimentWindow : Window
 {
-    private readonly MapControl _map = new() { RetainedTileExperiment = true };
+    private readonly MapControl _map = new();
     private readonly TextBlock _status = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private MapModel? _model;

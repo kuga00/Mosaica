@@ -57,8 +57,6 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         Map.ImageGenerationStateChanged += OnImageGenerationStateChanged;
         Closed += (_, _) => Map.ImageGenerationStateChanged -= OnImageGenerationStateChanged;
-        Map.RetainedTileExperiment = options?.CurrentPath != true;
-        if (Map.RetainedTileExperiment)
         {
             // Pick up retained-worker completion after the last snapshot notification.
             _tileStatusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };

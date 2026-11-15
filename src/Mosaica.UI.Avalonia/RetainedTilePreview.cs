@@ -61,7 +61,7 @@ public sealed partial class MapControl
     private bool TryRenderRetainedTilePreview(DrawingContext context)
     {
         var work = _panBufferWork;
-        if (!RetainedTileExperiment || !_isPanning || _panPreviewMovementDisabled
+        if (!_isPanning || _panPreviewMovementDisabled
             || work is null || !work.IsValid || _presentationAdapter is not { } adapter
             || !ReferenceEquals(work.Adapter, adapter) || !work.Candidate.Identity.IsComplete)
             return false;

@@ -16,7 +16,7 @@ public sealed partial class D1PresentationAdapterTests
     [Fact]
     public Task C1_CachedSingleCancelsBeforeLabelsAndReleasesSlotBeforePan() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
-        var control = new MapControl { RetainedTileExperiment = true };
+        var control = new MapControl();
         var window = new Window { Width = 320, Height = 320, Content = control };
         var adapter = control.CreatePresentationAdapterForTesting();
         await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 2), new MapViewport(320, 320, 1));

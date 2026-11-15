@@ -15,7 +15,6 @@ internal sealed record SampleOptions(
     bool ShowOverlays = false,
     bool NoSymbols = false,
     string? RawCapturePath = null,
-    bool CurrentPath = false,
     bool VerifyPmTilesFull = false)
 {
     internal const string StyleOption = "--style";
@@ -28,7 +27,6 @@ internal sealed record SampleOptions(
     internal const string ShowOverlaysOption = "--show-overlays";
     internal const string NoSymbolsOption = "--no-symbols";
     internal const string RawCaptureOption = "--r0-raw";
-    internal const string CurrentPathOption = "--current-path";
     internal const string VerifyPmTilesFullOption = "--verify-pmtiles-full";
 
     internal static bool TryParse(
@@ -43,7 +41,6 @@ internal sealed record SampleOptions(
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         var showOverlays = false;
         var noSymbols = false;
-        var currentPath = false;
         var verifyFull = false;
         for (var index = 0; index < args.Count; index++)
         {
@@ -52,12 +49,6 @@ internal sealed record SampleOptions(
             {
                 if (verifyFull) { error = $"Duplicate option '{name}'."; return false; }
                 verifyFull = true;
-                continue;
-            }
-            if (name == CurrentPathOption)
-            {
-                if (currentPath) { error = $"Duplicate option '{name}'."; return false; }
-                currentPath = true;
                 continue;
             }
             if (name == ShowOverlaysOption)
@@ -184,7 +175,6 @@ internal sealed record SampleOptions(
             showOverlays,
             noSymbols,
             rawCapturePath,
-            currentPath,
             verifyFull);
         return true;
     }

@@ -1057,7 +1057,7 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl { RetainedTileExperiment = true };
+            var control = new MapControl();
             var window = new Window { Width = 768, Height = 320, Content = control };
             var setup = CreatePixelContent("tile-terminal", "#ff0000", "credit", includeEmptySymbol: boundary == "symbol");
             using var release = new ManualResetEventSlim();
@@ -1179,7 +1179,6 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Theory]
-    [InlineData("off")]
     [InlineData("multi")]
     [InlineData("zoom")]
     [InlineData("viewport")]
@@ -1188,7 +1187,7 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl { RetainedTileExperiment = change != "off" };
+            var control = new MapControl();
             var window = new Window { Width = 100, Height = 80, Content = control };
             window.Show();
             try
@@ -3032,8 +3031,8 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            // Isolate two-plane image composition from retained geometry rasterization.
-            var control = new MapControl { RetainedTileExperiment = false };
+            // Multiple sources exercise the remaining direct-render entry.
+            var control = new MapControl();
             var adapter = control.CreatePresentationAdapterForTesting();
             var deferred = new A1DeferredAdapter(adapter);
             adapter.SetAttached(true);
@@ -3046,7 +3045,7 @@ public sealed partial class D1PresentationAdapterTests
             {
                 // Keep data coverage bounded across both camera zooms. This test checks
                 // plane capture/composition, not changes to the source-tile margin budget.
-                model.SetContent(CreatePixelContent("two-plane", "#ff0000", "credit", PixelLineTileAtY(0),
+                model.SetContent(CreateTwoSourcePixelContent(tile: PixelLineTileAtY(0),
                     pyramid: new TilePyramidSpec(0, 0, true)).Content);
                 await model.StartAsync();
                 var initial = model.Snapshot;
@@ -5113,8 +5112,8 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            // This worker-stop ownership test must not hold the retained cache gate.
-            var control = new MapControl { RetainedTileExperiment = false };
+            // A multi-source frame uses direct rendering without holding the retained cache gate.
+            var control = new MapControl();
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
@@ -5127,7 +5126,7 @@ public sealed partial class D1PresentationAdapterTests
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
                 model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 0), new MapViewport(320, 320, 1));
-                model.SetContent(CreatePixelContent("background-stop-" + action, "#ff0000", "credit").Content);
+                model.SetContent(CreateTwoSourcePixelContent().Content);
                 await model.StartAsync();
                 await Eventually(() =>
                 {
@@ -5975,7 +5974,7 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl { RetainedTileExperiment = retainedPan };
+            var control = new MapControl();
             var window = new Window { Width = 100, Height = 80, Content = control };
             window.Show();
             try
@@ -6111,7 +6110,7 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl { RetainedTileExperiment = retainedPan };
+            var control = new MapControl();
             var window = new Window { Width = 100, Height = 80, Content = control };
             window.Show();
             try
@@ -13361,7 +13360,8 @@ public sealed partial class D1PresentationAdapterTests
         Assert.True(renderEnd > renderAction);
     }
 
-    private static Setup CreateTwoSourcePixelContent(bool includeCredits = false, byte[]? tile = null)
+    private static Setup CreateTwoSourcePixelContent(bool includeCredits = false, byte[]? tile = null,
+        TilePyramidSpec? pyramid = null)
     {
         const string json = """
             {"version":8,"sources":{"blue":{"type":"vector","tiles":["x"]},"red":{"type":"vector","tiles":["x"]}},
@@ -13370,7 +13370,7 @@ public sealed partial class D1PresentationAdapterTests
                {"id":"red-line","type":"line","source":"red","source-layer":"roads","paint":{"line-color":"#ff0000","line-width":8}}]}
             """;
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
-        var sources = new[] { new Source("blue", tile ?? PixelLineTile()), new Source("red", tile ?? PixelLineTile()) };
+        var sources = new[] { new Source("blue", tile ?? PixelLineTile(), pyramid), new Source("red", tile ?? PixelLineTile(), pyramid) };
         var bindings = sources.Select(source =>
         {
             IReadOnlyList<AttributionDeclarationInput> attribution = includeCredits

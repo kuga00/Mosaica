@@ -8,6 +8,7 @@ public sealed class SampleOptionsTests
     [Theory]
     [InlineData("--retained-tiles")]
     [InlineData("--retained-tiles-outer-ring")]
+    [InlineData("--current-path")]
     public void RemovedRetainedOptionsAreRejectedAsUnknown(string name)
     {
         using var files = FixtureFiles.Create();
@@ -30,22 +31,8 @@ public sealed class SampleOptionsTests
         Assert.Equal(files.AttributionPath, options.AttributionManifestPath);
         Assert.False(options.ShowOverlays);
         Assert.False(options.NoSymbols);
-        Assert.False(options.CurrentPath);
     }
 
-    [Fact]
-    public void CurrentPathRequiresExplicitUniqueFlag()
-    {
-        using var files = FixtureFiles.Create();
-        var args = files.Args("source", "135.5", "34.8", "14");
-        Assert.True(SampleOptions.TryParse(args.Concat([SampleOptions.CurrentPathOption]).ToArray(),
-            out var options, out var error), error);
-        Assert.True(options!.CurrentPath);
-        Assert.False(options.NoSymbols);
-        Assert.False(SampleOptions.TryParse(args.Concat([SampleOptions.CurrentPathOption,
-            SampleOptions.CurrentPathOption]).ToArray(), out _, out var duplicate));
-        Assert.Equal("Duplicate option '--current-path'.", duplicate);
-    }
 
     [Fact]
     public void SymbolFreeComparisonIsExplicitAndRejectsDuplicateFlag()

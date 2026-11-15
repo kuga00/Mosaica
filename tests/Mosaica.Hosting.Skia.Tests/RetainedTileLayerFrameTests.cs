@@ -14,6 +14,63 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class RetainedTileLayerFrameTests
 {
     [Theory]
+    [InlineData("multi-source")]
+    [InlineData("image-budget")]
+    [InlineData("hosting-default")]
+    public async Task RemainingDirectRenderEntriesDrawGeometry(string entry)
+    {
+        var ids = entry == "multi-source" ? new[] { "s", "t" } : new[] { "s" };
+        var sourcesJson = string.Join(",", ids.Select(id => $"\"{id}\":{{\"type\":\"vector\",\"tiles\":[\"unused\"]}}"));
+        var layersJson = string.Join(",", ids.Select(id =>
+            $"{{\"id\":\"{id}\",\"type\":\"fill\",\"source\":\"{id}\",\"source-layer\":\"land\",\"paint\":{{\"fill-color\":\"#ff0000\"}}}}"));
+        var style = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(
+            $"{{\"version\":8,\"sources\":{{{sourcesJson}}},\"layers\":[{layersJson}]}}"), new StyleBaseLocation("base"));
+        var span = 2 * WebMercator.WorldExtentMeters / 16384;
+        var viewport = new ViewportSnapshot(
+            new CameraState(new WorldXY(272.0 / 512 * span, -176.0 / 512 * span), 14, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(64, 64), 1));
+        var options = new TileLoadCoordinatorOptions(1, 1, 2) { Decoder = static _ => Geometry() };
+        // The default is asserted below, rather than silently using it as test setup.
+        await using var session = entry == "hosting-default"
+            ? new MultiSourceMapSession(viewport, coordinatorOptions: options)
+            : new MultiSourceMapSession(viewport, coordinatorOptions: options,
+                enableRetainedTilePresentation: true, retainedTilePixelBudget: entry == "image-budget" ? 1 : 64L * 1024 * 1024);
+        Assert.Equal(entry != "hosting-default", session.TileLayerContextForTesting is not null);
+        session.SetContent(style.Style, new StyleRuntimeBinding(style, new NoAssets()),
+            ids.Select(id => new MultiSourceBranchBinding(new CompositeSourceIdentity(Guid.NewGuid(), id), new Source(id))).ToArray());
+        session.Start();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        foreach (var branch in session.BranchesForTesting)
+            foreach (var target in branch.CurrentSubmission.Targets)
+                Assert.Equal(TileLoadOutcomeKind.Ready,
+                    (await branch.CurrentSubmission.Handle!.WaitForOutcomeAsync(target.Tile, timeout.Token)).Kind);
+        using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        Assert.True(frame.IsComplete);
+        Assert.NotEmpty(frame.Items);
+        var directBegins = 0;
+        var previous = MultiSourceMapFrame.RenderStageObserverForTesting;
+        try
+        {
+            MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+            { if (stage == "BeginFrame") directBegins++; };
+            using var surface = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+            frame.Render(surface);
+            Assert.Equal(1, directBegins);
+            using var image = surface.OwnedSurface!.Snapshot();
+            using var bitmap = SKBitmap.FromImage(image);
+            Assert.Contains(bitmap.Pixels, pixel => pixel.Red > 200 && pixel.Green < 20 && pixel.Alpha > 200);
+            if (entry == "image-budget")
+            {
+                Assert.Equal((0L, 1L), session.TileLayerContextForTesting!.PathCountsForTesting);
+                Assert.Contains("Budget", session.TileLayerContextForTesting.AdmissionDiagnosticForTesting);
+            }
+            if (entry == "multi-source")
+                Assert.Equal((0L, 0L), session.TileLayerContextForTesting!.PathCountsForTesting);
+        }
+        finally { MultiSourceMapFrame.RenderStageObserverForTesting = previous; }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task SeparatePanFramesReuseTileImagesAtEachRequestedViewport(bool bounded)
@@ -283,9 +340,9 @@ public sealed class RetainedTileLayerFrameTests
     private static DecodedVectorTile Geometry() => MvtDecoder.Decode(Convert.FromHexString(
         "1A1E0A046C616E6412111803220D098004C0021A400000407F000F2880047802"));
 
-    private sealed class Source : IMvtTileSource
+    private sealed class Source(string id = "s") : IMvtTileSource
     {
-        public MvtTileSourceDescriptor Descriptor { get; } = new("s", new TilePyramidSpec(14, 14, false));
+        public MvtTileSourceDescriptor Descriptor { get; } = new(id, new TilePyramidSpec(14, 14, false));
         public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
             => new(MvtFetchResult.FromData(tile, [1]));
     }

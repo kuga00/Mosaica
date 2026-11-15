@@ -177,12 +177,12 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         _control = control ?? throw new ArgumentNullException(nameof(control));
         _attached = attached;
         _session = new MultiSourceMapSession(CreateViewport(new MapCamera(new LngLat(0, 0), 0), new MapViewport(0, 0, 1)),
-            coordinatorOptions: control.RetainedTileExperiment ? new TileLoadCoordinatorOptions
+            coordinatorOptions: new TileLoadCoordinatorOptions
             {
                 MaxOffscreenReadyTiles = RetainedTileCachePolicy.MaxOffscreenReadyTiles,
                 OffscreenReadyLifetime = RetainedTileCachePolicy.OffscreenReadyLifetime
-            } : null,
-            enableRetainedTilePresentation: control.RetainedTileExperiment,
+            },
+            enableRetainedTilePresentation: true,
             retainedTilePixelBudget: RetainedTileCachePolicy.TileImageBytes,
             retainedScenePixelBudget: RetainedTileCachePolicy.SceneProtectionBytes);
         _session.FrameInvalidated += OnFrameInvalidated;
@@ -1348,8 +1348,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             && !overlayOnly
             && !sessionContentRetired
             && !forceSetContentAfterFailure
-            && (!panBufferActive || (_control.RetainedTileExperiment
-                && snapshot.Content?.Sources.Count == 1
+            && (!panBufferActive || (snapshot.Content?.Sources.Count == 1
                 && previous is not null && previous.Camera.Zoom == snapshot.Camera.Zoom
                 && previous.Viewport == snapshot.Viewport))
             && _sessionContentReuseEligible

@@ -88,10 +88,10 @@ public sealed class RetainedTileBufferTests
             Assert.Equal(TimeSpan.FromSeconds(30), options.OffscreenReadyLifetime);
             Assert.Contains("累積", control.RetainedTileSummary);
             var context = adapter.SessionForTesting.TileLayerContextForTesting!;
-            Assert.Equal(8L * 1024 * 1024 * 1024,
+            Assert.Equal(1L * 1024 * 1024 * 1024,
                 typeof(TileLayerPresentationContext).GetField("_maxRetainedPixelBytes", flags)!.GetValue(context));
             var sceneBudget = typeof(TileLayerPresentationContext).GetField("_sceneBudget", flags)!.GetValue(context)!;
-            const long sceneLimit = 16L * 1024 * 1024 * 1024;
+            const long sceneLimit = 1L * 1024 * 1024 * 1024;
             var reserve = sceneBudget.GetType().GetMethod("TryReserve", flags)!;
             using (var reservation = Assert.IsAssignableFrom<IDisposable>(reserve.Invoke(sceneBudget, [sceneLimit])))
                 Assert.Null(reserve.Invoke(sceneBudget, [1L]));

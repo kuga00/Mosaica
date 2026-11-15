@@ -187,6 +187,7 @@ public sealed partial class D1PresentationAdapterTests
                 adapter.AfterFrameAcquiredForTesting = () =>
                 {
                     if (Interlocked.Increment(ref count) != 1) return;
+                    Assert.NotEqual(uiThread, Environment.CurrentManagedThreadId);
                     entered.TrySetResult();
                     release.Wait();
                 };
@@ -199,18 +200,19 @@ public sealed partial class D1PresentationAdapterTests
                     return entered.Task.IsCompleted;
                 });
                 task = AcquisitionTask(control);
-                release.Set();
-                if (task is not null) await task.WaitAsync(TimeSpan.FromSeconds(5));
-                var slot = typeof(MapControl).GetField("_frameAcquisition", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!;
-                var candidate = (AdapterFrameCandidate)slot.GetType().GetField("_candidate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(slot)!;
-                var staleSequence = candidate.Identity.InvalidationSequence;
+                Assert.NotNull(task);
+                // The frame has already been acquired but cannot return to
+                // UI admission until release. Advance the request first.
+                var issuedWork = typeof(MapControl).GetField("_frameAcquisition", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!;
+                Assert.Same(task, issuedWork.GetType().GetProperty("Task", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(issuedWork));
+                var sequenceBeforeAdvance = adapter.SessionForTesting.InvalidationSequence;
                 adapter.SessionForTesting.QueueInvalidationForTesting(generation!.Value);
-                await Eventually(() => adapter.SessionForTesting.InvalidationSequence > staleSequence);
+                await Eventually(() => adapter.SessionForTesting.InvalidationSequence > sequenceBeforeAdvance);
                 var captures = new List<long>();
                 control.BeforePanBufferCaptureForTesting = lifetime =>
                 {
                     lock (captures) captures.Add(lifetime.Frame.InvalidationSequence);
-                    if (lifetime.Frame.InvalidationSequence <= staleSequence) return;
+                    if (lifetime.Frame.InvalidationSequence <= sequenceBeforeAdvance) return;
                     Assert.NotEqual(uiThread, Environment.CurrentManagedThreadId);
                     latestEntered.TrySetResult();
                     if (!latestRelease.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("latest capture not released");
@@ -225,6 +227,21 @@ public sealed partial class D1PresentationAdapterTests
                         handoffObserved.TrySetResult((before, adapter.PanBufferGenerationForTesting));
                     });
                 };
+                // Both generation and handoff hooks are installed before
+                // the issued frame is allowed to reach the UI.
+                release.Set();
+                Assert.True(SpinWait.SpinUntil(() => task.IsCompleted, TimeSpan.FromSeconds(5)),
+                    "issued acquisition did not finish without UI dispatch");
+                Assert.True(task.IsCompletedSuccessfully, $"issued acquisition task ended as {task.Status}");
+                Assert.Null(issuedWork.GetType().GetProperty("Error", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(issuedWork));
+                var candidate = Assert.IsType<AdapterFrameCandidate>(issuedWork.GetType()
+                    .GetField("_candidate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(issuedWork));
+                var issuedIdentity = Assert.IsType<AdapterFrameIdentity>(issuedWork.GetType()
+                    .GetProperty("IssuedIdentity", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(issuedWork));
+                Assert.Equal(issuedIdentity, candidate.Identity);
+                var staleSequence = candidate.Identity.InvalidationSequence;
+                Assert.True(staleSequence < adapter.SessionForTesting.InvalidationSequence,
+                    "issued frame must be obsolete before UI admission");
                 control.InvalidateVisual();
                 using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
                 await Eventually(() =>

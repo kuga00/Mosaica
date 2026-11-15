@@ -3588,6 +3588,8 @@ public sealed partial class D1PresentationAdapterTests
                     return control.AdapterFrameIdentityForTesting?.IsComplete == true
                         && !control.SeparatedFramePendingForTesting;
                 });
+                if (boundary == "handoff")
+                    await SettleSeparatedInitialFrame(window, control, adapter);
                 var original = control.AdapterFrameLifetimeForTesting;
                 var target = new MapCamera(new LngLat(0.01, 0), 1);
                 var viewport = PanBufferViewport.Create(target, model.Snapshot.Viewport, setup.Content);
@@ -3610,13 +3612,16 @@ public sealed partial class D1PresentationAdapterTests
                     if (boundary != "handoff" || invalidated
                         || !ReferenceEquals(operation.AcceptedFrameLifetimeForTesting, obsolete)) return;
                     Assert.NotNull(invalidateRuntime);
+                    Assert.Equal(obsoleteFrame!.InvalidationSequence, adapter.SessionForTesting.InvalidationSequence);
                     Assert.True(invalidateRuntime());
                     invalidated = true;
                     Assert.True(SpinWait.SpinUntil(
                         () => adapter.SessionForTesting.InvalidationSequence > obsoleteFrame!.InvalidationSequence,
                         TimeSpan.FromSeconds(5)));
                 };
-                Assert.True(adapter.RequestCamera(target));
+                if (boundary == "handoff")
+                    await RequestSettledSeparatedTarget(control, adapter, target, () => Assert.True(adapter.RequestCamera(target)));
+                else Assert.True(adapter.RequestCamera(target));
                 var revision = model.Snapshot.Revision;
                 await Eventually(() =>
                 {
@@ -3849,6 +3854,8 @@ public sealed partial class D1PresentationAdapterTests
                     return control.AdapterFrameIdentityForTesting?.IsComplete == true
                         && !control.SeparatedFramePendingForTesting;
                 });
+                if (outcome == "handoff-fault")
+                    await SettleSeparatedInitialFrame(window, control, adapter);
                 var original = control.AdapterFrameLifetimeForTesting;
                 var originalPixels = control.SeparatedPixelsForTesting;
                 var target = new MapCamera(new LngLat(0.01, 0), 1);
@@ -3886,9 +3893,15 @@ public sealed partial class D1PresentationAdapterTests
                     control.TransferPresentationInjectionForTesting = operation =>
                     {
                         if (operation.AcceptedFrameReferenceForTesting?.Frame.Viewport.Camera == viewport.Camera)
+                        {
+                            Assert.Same(captured, operation.AcceptedFrameLifetimeForTesting);
+                            Assert.Equal(capturedFrame!.InvalidationSequence, adapter.SessionForTesting.InvalidationSequence);
                             throw expected;
+                        }
                     };
-                Assert.True(adapter.RequestCamera(target));
+                if (outcome == "handoff-fault")
+                    await RequestSettledSeparatedTarget(control, adapter, target, () => Assert.True(adapter.RequestCamera(target)));
+                else Assert.True(adapter.RequestCamera(target));
                 await Eventually(() =>
                 {
                     using var capture = window.CaptureRenderedFrame();
@@ -13848,6 +13861,40 @@ public sealed partial class D1PresentationAdapterTests
             new ViewportMetrics(new SizeD(80, 80), 1)),
         Array.Empty<FrameDrawItem>(),
         Array.Empty<PreparedTileLease<SkiaPreparedTile>>());
+
+    private static async Task SettleSeparatedInitialFrame(Window window, MapControl control,
+        AvaloniaMapPresentationAdapter adapter)
+    {
+        await adapter.SessionForTesting.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+        await Eventually(() => !adapter.SessionForTesting.IsInvalidationDispatcherRunningForTesting);
+        await Eventually(() =>
+        {
+            using var capture = window.CaptureRenderedFrame();
+            return control.AdapterFrameIdentityForTesting?.IsComplete == true
+                && !control.SeparatedFramePendingForTesting;
+        });
+    }
+
+    private static async Task RequestSettledSeparatedTarget(MapControl control,
+        AvaloniaMapPresentationAdapter adapter, MapCamera target, Action requestCamera)
+    {
+        // Fixture preparation only. This flag also suppresses retained drawing
+        // and defers invalidation; restore it before the test's injection boundary.
+        var transferGate = typeof(MapControl).GetField("_adapterTransferInProgress", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        transferGate.SetValue(control, true);
+        try
+        {
+            requestCamera();
+            await Eventually(() => adapter.GetAcquisitionRequest() is { } request && request.Snapshot.Camera == target);
+            var settled = adapter.GetAcquisitionRequest()!.Value;
+            await adapter.SessionForTesting.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+            await Eventually(() => !adapter.SessionForTesting.IsInvalidationDispatcherRunningForTesting);
+            Assert.Equal(settled.Generation, adapter.SessionForTesting.Generation);
+            Assert.Equal(settled.Submission, adapter.SessionForTesting.SubmissionRevision);
+        }
+        finally { transferGate.SetValue(control, false); }
+        control.InvalidateVisual();
+    }
 
     private static async Task Eventually(Func<bool> condition)
     {

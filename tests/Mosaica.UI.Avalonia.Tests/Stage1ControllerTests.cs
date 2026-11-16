@@ -28,21 +28,21 @@ public sealed class Stage1ControllerTests
         controller.Attach();
 
         var initialCamera = controller.Viewport.Camera;
-        var initialPlacements = controller.Placements.Count;
+        var initialPlacements = controller.SessionForTesting.TargetPlacementsForTesting.Count;
         var initialSubmits = controller.SubmitCount;
 
         controller.SetViewportMetrics(new ViewportMetrics(new SizeD(2048, 256), 1));
 
         Assert.Equal(initialCamera, controller.Viewport.Camera);
-        Assert.True(controller.Placements.Count > initialPlacements);
+        Assert.True(controller.SessionForTesting.TargetPlacementsForTesting.Count > initialPlacements);
         Assert.True(controller.SubmitCount > initialSubmits);
 
         var logicalResizeSubmits = controller.SubmitCount;
-        var logicalPlacements = controller.Placements.Count;
+        var logicalPlacements = controller.SessionForTesting.TargetPlacementsForTesting.Count;
         controller.SetViewportMetrics(new ViewportMetrics(new SizeD(2048, 256), 2));
 
         Assert.Equal(initialCamera, controller.Viewport.Camera);
-        Assert.Equal(logicalPlacements, controller.Placements.Count);
+        Assert.Equal(logicalPlacements, controller.SessionForTesting.TargetPlacementsForTesting.Count);
         Assert.Equal(logicalResizeSubmits + 1, controller.SubmitCount);
         Assert.Equal(2, controller.Viewport.Metrics.DeviceScale);
 

@@ -5354,7 +5354,9 @@ public sealed partial class D1PresentationAdapterTests
                     using var frame = window.CaptureRenderedFrame();
                     return control.AdapterFrameIdentityForTesting is { IsComplete: true };
                 });
+                await SettleSeparatedInitialFrame(window, control, adapter);
                 var identity = control.AdapterFrameIdentityForTesting;
+                Assert.Equal(identity!.Value.InvalidationSequence, adapter.SessionForTesting.InvalidationSequence);
                 var snapshot = control.AdapterAcceptedSnapshotForTesting;
                 var camera = model.Snapshot.Camera;
                 var attribution = control.CurrentAttribution;
@@ -5369,6 +5371,7 @@ public sealed partial class D1PresentationAdapterTests
 
                 // The first small move captures the existing accepted raster
                 // without requesting a recentered buffer yet.
+                Assert.Equal(identity!.Value.InvalidationSequence, adapter.SessionForTesting.InvalidationSequence);
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 window.MouseMove(new Point(160, 170));
                 using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);

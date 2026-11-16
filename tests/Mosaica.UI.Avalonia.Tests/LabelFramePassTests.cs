@@ -1397,10 +1397,17 @@ public sealed class LabelFramePassTests
                 Assert.True(oldRuntime.ExternalRetirementCompletion.IsCompleted);
                 Assert.NotNull(newRuntime);
                 Assert.NotSame(oldRuntime, newRuntime);
-                await WaitForReadyAsync(control);
-                using (var frame = HeadlessWindowExtensions.CaptureRenderedFrame(window))
+                using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
                 {
-                    Assert.NotNull(frame);
+                    while (!newDrawObserved && !timeout.IsCancellationRequested)
+                    {
+                        using var frame = HeadlessWindowExtensions.CaptureRenderedFrame(window);
+                        Assert.NotNull(frame);
+                        if (!newDrawObserved)
+                        {
+                            await Task.Delay(10);
+                        }
+                    }
                 }
 
                 Assert.True(newDrawObserved);

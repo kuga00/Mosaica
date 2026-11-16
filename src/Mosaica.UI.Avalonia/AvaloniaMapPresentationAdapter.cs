@@ -3497,6 +3497,8 @@ public sealed partial class MapControl
         InvokeRenderStageObserverNoThrow("overlay");
     }
 
+    private long _adapterCameraApplySequence;
+
     internal void ApplyAdapterCamera(MapCamera camera)
         => ApplyAdapterCamera(camera, requestKey: null);
 
@@ -3508,7 +3510,11 @@ public sealed partial class MapControl
         _cameraBatch = true;
         try
         {
+            var cameraApplySequence = checked(++_adapterCameraApplySequence);
             SetValue(CenterProperty, camera.Center);
+            // A synchronous property callback can complete a newer camera
+            // application, even when it restores this same Center value.
+            if (cameraApplySequence != _adapterCameraApplySequence) return;
             SetValue(ZoomProperty, camera.Zoom);
         }
         finally

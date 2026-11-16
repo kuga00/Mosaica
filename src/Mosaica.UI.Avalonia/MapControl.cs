@@ -898,7 +898,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         _panInteractionEpoch = new object();
         PreserveReadyImageForSinglePan();
-        InvalidatePanBufferGeneration();
+        // Without an accepted snapshot there are no old pixels to preserve;
+        // a no-op click must not cancel the only Single building the first image.
+        InvalidatePanBufferGeneration(preserveSingle: _adapterAcceptedSnapshot is null);
         _presentationAdapter?.ClearDrawnMappingForPan();
         _panPreviewMovementDisabled = !TryPrepareRetainedPreviewForPress();
         _isPanning = true;

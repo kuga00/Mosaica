@@ -194,6 +194,18 @@ public sealed class AvaloniaOverlayPresentationTests
                 model.SetContent(CreateContent("source", new AttributionEntry("provider", "credit", [])));
                 await model.StartAsync();
                 await Eventually(() => adapter.AcceptedRevision == model.Snapshot.Revision);
+                await adapter.SessionForTesting.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+                await Eventually(() => !adapter.SessionForTesting.IsInvalidationDispatcherRunningForTesting);
+                await Eventually(() =>
+                {
+                    using var captured = Capture(window);
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true } identity
+                        && !control.SeparatedFramePendingForTesting
+                        && identity.SessionGeneration == adapter.SessionForTesting.Generation
+                        && identity.SubmissionRevision == adapter.SessionForTesting.SubmissionRevision
+                        && identity.InvalidationSequence == adapter.SessionForTesting.InvalidationSequence;
+                });
+                var settledSequence = adapter.SessionForTesting.InvalidationSequence;
                 Assert.Null(control.AdapterOverlayOperationForTesting);
                 var retainedMap = EmptyAdapterOperation();
                 Assert.True(control.AdmitAdapterFrameForTesting(
@@ -237,6 +249,7 @@ public sealed class AvaloniaOverlayPresentationTests
                 };
                 OverlayDrawOperation.DrawCanvasMatrixForTesting = drawMatrices.Add;
 
+                Assert.Equal(settledSequence, adapter.SessionForTesting.InvalidationSequence);
                 targetRevision = model.ReplaceOverlays([
                     new MapMarker("extreme", new LngLat(1e100, 0), Red, 20),
                     new MapMarker("normal", default, Red, 20),

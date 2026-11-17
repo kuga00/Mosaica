@@ -791,6 +791,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         EnsureUiThread();
         var arranged = base.ArrangeOverride(finalSize);
+        ArrangeCompositionPresentation(arranged);
         UpdatePresentationViewport(new SizeD(arranged.Width, arranged.Height), GetRenderScaling());
         return arranged;
     }
@@ -859,7 +860,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         if (TryRenderPresentationAdapter(context))
         {
             RenderAdapterOverlay(context);
-            RenderAttributionOverlay(context);
+            if (!HasCompositionPresentationForTesting) RenderAttributionOverlay(context);
+            else QueueCompositionAttributionInvalidation();
             return;
         }
 
@@ -1072,6 +1074,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         StopPointerInteraction(refreshCoverage: false);
+        EndCompositionPresentation(PresentationInvalidation.Dispose);
         _disposed = true;
 
         NotifyPresentationControlDisposed();
@@ -1681,6 +1684,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private void UpdatePresentationViewport(SizeD logicalSize, double deviceScale)
     {
         if (_disposed) return;
+        ReframeCompositionMetrics(logicalSize, deviceScale);
         if (!RequestAdapterViewport(logicalSize, deviceScale, out var delivered))
         {
             UpdateViewportMetrics(logicalSize, deviceScale);

@@ -10,7 +10,7 @@ using SkiaSharp;
 namespace Mosaica.UI.Avalonia;
 
 internal sealed record PresentationMessage(PresentationStamp Stamp, PresentationPacket? Packet, bool Ended = false);
-internal sealed record PresentationDrawn(PresentationStamp Stamp, PresentationPosition Position);
+internal sealed record PresentationDrawn(PresentationStamp Stamp, PresentationPosition Position, PresentationPacket? Packet = null);
 
 internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn) : CompositionCustomVisualHandler
 {
@@ -19,6 +19,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn) : C
     private bool _ended;
     private long _postedRevision;
     internal Action? InvalidateForTesting { get; set; }
+    internal Action<Action>? PostForTesting { get; set; }
 
     // Post only. No adapter code or UI gate is invoked on the composition thread.
     private readonly Action<PresentationDrawn> _onDrawn = onDrawn;
@@ -67,11 +68,13 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn) : C
     }
 
     public override void OnRender(ImmediateDrawingContext context)
+        => RenderWithFeature(context.TryGetFeature<ISkiaSharpApiLeaseFeature>());
+
+    internal bool RenderWithFeature(ISkiaSharpApiLeaseFeature? feature)
     {
-        var feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
-        if (feature is null) { MissingSkiaCount++; return; }
+        if (feature is null) { MissingSkiaCount++; return false; }
         using var skia = feature.Lease();
-        Render(skia.SkCanvas);
+        return Render(skia.SkCanvas);
     }
 
     internal int MissingSkiaCount { get; private set; }
@@ -88,9 +91,10 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn) : C
         }
         if (packet.Stamp.Revision > _postedRevision)
         {
-            var drawn = new PresentationDrawn(packet.Stamp, packet.Position);
+            var drawn = new PresentationDrawn(packet.Stamp, packet.Position, packet);
             // Mark posted only after scheduling succeeds; a missed Post can retry.
-            Dispatcher.UIThread.Post(() => _onDrawn(drawn));
+            if (PostForTesting is { } post) post(() => _onDrawn(drawn));
+            else Dispatcher.UIThread.Post(() => _onDrawn(drawn));
             _postedRevision = packet.Stamp.Revision;
         }
         return true;
@@ -119,7 +123,7 @@ internal sealed class PresentationRegistry(Action<PresentationMessage> send)
             // message sharing the already-owned box must not close the active image.
             if (added)
             {
-                _boxes.Remove(box!);
+                _boxes?.Remove(box!); // a synchronous End may already have emptied the registry
                 box!.Close();
             }
             throw;

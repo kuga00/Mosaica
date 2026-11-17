@@ -26,6 +26,8 @@ internal sealed class PresentationSelectionState
     private PresentationPosition? _drawn;
 
     internal PresentationPosition? DrawnPosition => _drawn;
+    internal long DrawnRevision => _drawnRevision;
+    internal PresentationSelectionState Fork() => (PresentationSelectionState)MemberwiseClone();
     internal PresentationSelection Current => new(new(_epoch, _revision), _selected, _ended);
 
     internal PresentationSelection Select(PresentationCandidate candidate, bool ready)

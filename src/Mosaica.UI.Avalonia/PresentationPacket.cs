@@ -17,11 +17,18 @@ internal readonly record struct PresentationRect(double X, double Y, double Widt
 internal sealed class PresentationImages : IDisposable
 {
     private IDisposable? _reference;
-    internal SKImage Geometry { get; }
+    private readonly SKImage? _geometry;
+    internal SKImage Geometry => _geometry ?? throw new InvalidOperationException("A tile scene has no whole-frame image.");
     internal SKImage? Labels { get; }
+    internal SkiaTileImageScene.Reference? Scene { get; }
 
     private PresentationImages(IDisposable reference, SKImage geometry, SKImage? labels)
-    { _reference = reference; Geometry = geometry; Labels = labels; }
+    { _reference = reference; _geometry = geometry; Labels = labels; }
+
+    private PresentationImages(SkiaTileImageScene.Reference scene)
+    { _reference = scene; Scene = scene; }
+
+    internal static PresentationImages Create(SkiaTileImageScene scene) => new(scene.AcquireReference());
 
     internal static PresentationImages? TryCreate(AcceptedFrameLifetime lifetime)
     {
@@ -59,6 +66,22 @@ internal sealed record PresentationPacket(
     AttributionSnapshot Attribution,
     PresentationPosition Position)
 {
+    internal bool ShowLabels { get; init; } = true;
+    internal MapSnapshot? InputSnapshot { get; init; }
+    internal LngLat? InputVisualCenter { get; init; }
+    internal ProjectedOverlayPlan? OverlayPlan { get; init; }
+
+    internal static ProjectedOverlayPlan? PrepareOverlay(MapSnapshot? snapshot, ViewportSnapshot viewport)
+    {
+        if (snapshot is null) return null;
+        var camera = new MapCamera(WebMercator.Unproject(viewport.Camera.CenterWorld), viewport.Camera.Zoom);
+        var metrics = viewport.Metrics;
+        var mapViewport = new MapViewport(metrics.LogicalSize.Width, metrics.LogicalSize.Height, metrics.DeviceScale);
+        var projected = snapshot.Camera == camera && snapshot.Viewport == mapViewport ? snapshot
+            : MapSnapshot.Create(snapshot.Revision, snapshot.IsRunning, camera, mapViewport,
+                snapshot.Content, snapshot.VisibleSourceIds, snapshot.Attribution, snapshot.Overlays, snapshot.InputOriginSequence);
+        return SkiaOverlayRenderer.CreatePlan(projected);
+    }
     // Prepare overlays before publication. A preparation failure must not replace
     // the selected packet; the caller gets no candidate and retains the old one.
     internal static PresentationPacket? TryCreate(AcceptedFrameLifetime lifetime,
@@ -69,8 +92,9 @@ internal sealed record PresentationPacket(
         if (images is null) return null;
         try
         {
-            _ = SkiaOverlayRenderer.CreatePlan(overlay);
-            return new(stamp, new(images), source, destination, viewport, overlay, overlay.Attribution, position);
+            var plan = PrepareOverlay(overlay, viewport);
+            return new(stamp, new(images), source, destination, viewport, overlay, overlay.Attribution, position)
+            { OverlayPlan = plan };
         }
         catch { images.Dispose(); throw; }
     }
@@ -89,6 +113,7 @@ internal sealed record PresentationPacket(
 internal static class PresentationRenderer
 {
     internal static Action? AfterMapForTesting { get; set; }
+    internal static Action? BeforeLabelsForTesting { get; set; }
     internal static void Render(PresentationPacket packet,
         PresentationLifetime<PresentationImages>.Lease lease, SKCanvas canvas)
     {
@@ -97,16 +122,36 @@ internal static class PresentationRenderer
         {
             var size = packet.Position.LogicalSize;
             canvas.ClipRect(SKRect.Create(0, 0, (float)size.Width, (float)size.Height));
-            canvas.DrawImage(lease.Value.Geometry, packet.Source.ToSkia(), packet.Destination.ToSkia());
-            if (lease.Value.Labels is { } labels)
-                canvas.DrawImage(labels, packet.Source.ToSkia(), packet.Destination.ToSkia());
+            if (lease.Value.Scene is { } scene)
+            {
+                var sceneSave = canvas.Save();
+                try
+                {
+                    // Avalonia already supplies logical→physical DPI; scene.Draw
+                    // projects physical coordinates, exactly as the former scene operation.
+                    canvas.Scale((float)(1 / packet.Viewport.Metrics.DeviceScale));
+                    scene.Draw(canvas, packet.Viewport);
+                }
+                finally { canvas.RestoreToCount(sceneSave); }
+            }
+            else
+            {
+                canvas.DrawImage(lease.Value.Geometry, packet.Source.ToSkia(), packet.Destination.ToSkia());
+                if (packet.ShowLabels && lease.Value.Labels is { } labels)
+                {
+                    BeforeLabelsForTesting?.Invoke();
+                    canvas.DrawImage(labels, packet.Source.ToSkia(), packet.Destination.ToSkia());
+                }
+            }
             AfterMapForTesting?.Invoke();
             if (packet.Overlay is { } overlay)
             {
                 using var surface = SkiaRenderSurface.Borrow(canvas,
                     new SizeD(size.Width * packet.Position.DeviceScale, size.Height * packet.Position.DeviceScale),
                     new PhysicalPoint(0, 0), canvasHasDeviceScale: true);
-                SkiaOverlayRenderer.Render(surface, packet.Viewport, overlay);
+                if (packet.OverlayPlan is { } plan)
+                    SkiaOverlayRenderer.Render(surface, packet.Viewport, plan, overlay.Overlays);
+                else SkiaOverlayRenderer.Render(surface, packet.Viewport, overlay);
             }
         }
         finally { canvas.RestoreToCount(save); }

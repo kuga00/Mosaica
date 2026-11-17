@@ -220,10 +220,11 @@ public sealed partial class MapControl
 
     private void RenderAttributionOverlay(DrawingContext context)
     {
+        var displayed = _compositionDisplayedAttribution ?? _currentAttribution;
         if (AttributionDisplayMode != AttributionDisplayMode.Default
             || _presentationMode != MapPresentationMode.AdapterLive
             || _presentationAdapter?.IsStoppedForTesting != false
-            || _currentAttribution is not { Entries.Count: > 0 }
+            || displayed is not { Entries.Count: > 0 }
             || Bounds.Width <= 0
             || Bounds.Height <= 0)
         {
@@ -231,7 +232,7 @@ public sealed partial class MapControl
             return;
         }
 
-        var entries = _currentAttribution.Entries;
+        var entries = displayed.Entries;
         var lines = new FormattedText[entries.Count];
         var width = 0d;
         var height = AttributionPadding * 2;
@@ -262,7 +263,7 @@ public sealed partial class MapControl
             y += line.Height + AttributionLineGap;
         }
         _attributionHitTargets = targets.ToArray();
-        _renderedAttributionRevision = _currentAttribution.Revision;
+        _renderedAttributionRevision = displayed.Revision;
         InvokeRenderStageObserverNoThrow("attribution");
     }
 
@@ -302,7 +303,7 @@ public sealed partial class MapControl
             || AttributionDisplayMode != AttributionDisplayMode.Default
             || _presentationMode != MapPresentationMode.AdapterLive
             || _presentationAdapter?.IsStoppedForTesting != false
-            || _currentAttribution is not { } current
+            || (_compositionDisplayedAttribution ?? _currentAttribution) is not { } current
             || _renderedAttributionRevision != current.Revision)
         {
             return false;

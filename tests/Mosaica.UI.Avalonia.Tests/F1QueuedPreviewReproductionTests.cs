@@ -12,18 +12,17 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
-    // Baseline C witness. This describes the pre-S2 path, not the desired replacement behavior.
+    // The 544481e C witness and result are retained under artifacts/l4-f1-s2/.
+    // Keep its real drag/release, but now assert one selected pair on either side.
     [Fact]
-    public Task F1Baseline_QueuedReleasedPreviewIsRevokedBeforeReplacementExecutes() =>
+    public Task F1Composition_ReleasedPreviewRemainsUntilReplacementMessageApplies() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var control = new MapControl();
             var window = new Window { Width = 320, Height = 320, Content = control };
             var setup = CreateTwoSourcePixelContent(tile: PixelLineTileAtY(432));
             MapModel? model = null;
-            var previews = new List<PanPreviewDrawOperation>();
-            var candidates = new List<FrameDrawOperation>();
-            var lookup = PanPreviewDrawOperation.FeatureLookupForTesting;
+            var candidates = new List<PresentationMessage>();
             try
             {
                 window.Show();
@@ -48,57 +47,49 @@ public sealed partial class D1PresentationAdapterTests
                 window.MouseMove(new Point(160, 180));
                 window.MouseUp(new Point(160, 180), MouseButton.Left);
                 await Eventually(() => setup.Sources[1].GatedFetches > 0);
-                // An actual released-preview render creates mapping/source tokens.
-                control.PanPreviewCustomSinkForTesting = previews.Add;
-                using (var target = new RenderTargetBitmap(new PixelSize(320, 320)))
-                using (var drawing = target.CreateDrawingContext()) control.Render(drawing);
-                Assert.NotEmpty(previews);
-                var queued = previews.Last();
-                using (var feature = new InjectedSkiaFeature(320, 320, 1))
+                using (var capture = window.CaptureRenderedFrame()) { }
+                var handler = control.CompositionHandlerForTesting!;
+                var old = control.CompositionPacketForTesting!;
+                Assert.NotNull(old);
+                void CheckOnePair(PresentationPacket packet)
                 {
-                    PanPreviewDrawOperation.FeatureLookupForTesting = _ => feature;
-                    queued.Render(null!);
-                    using var pixels = feature.Snapshot();
-                    Assert.True(ContainsColor(pixels, IsRed));
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    using (var lease = feature.Lease()) Assert.True(handler.Render(lease.SkCanvas));
+                    using var actual = feature.Snapshot();
+                    Assert.True(ContainsColor(actual, IsRed));
+                    using var expected = SKSurface.Create(new SKImageInfo(320, 320))!;
+                    expected.Canvas.Clear(InjectedSkiaFeature.Sentinel);
+                    using var imageLease = packet.Images.TryAcquire()!;
+                    Assert.NotNull(imageLease);
+                    Assert.Null(imageLease.Value.Scene);
+                    expected.Canvas.DrawImage(imageLease.Value.Geometry, packet.Source.ToSkia(), packet.Destination.ToSkia());
+                    if (packet.ShowLabels && imageLease.Value.Labels is { } labels)
+                        expected.Canvas.DrawImage(labels, packet.Source.ToSkia(), packet.Destination.ToSkia());
+                    Assert.True(packet.Overlay is null || packet.Overlay.Overlays.Count == 0);
+                    using var expectedImage = expected.Snapshot();
+                    using var expectedPixels = SKBitmap.FromImage(expectedImage);
+                    Assert.Equal(expectedPixels.Pixels, actual.Pixels);
                 }
-                PanPreviewDrawOperation.FeatureLookupForTesting = lookup;
-                // Submit another operation and leave this one genuinely unexecuted.
-                using (var target = new RenderTargetBitmap(new PixelSize(320, 320)))
-                using (var drawing = target.CreateDrawingContext()) control.Render(drawing);
-                queued = previews.Last();
-                Assert.NotNull(typeof(PanPreviewDrawOperation).GetField("_mapping",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                    .GetValue(queued));
+                CheckOnePair(old);
                 var oldIdentity = control.AdapterFrameIdentityForTesting;
-                control.CustomSinkForTesting = candidates.Add;
+                control.PresentationMessageSinkForTesting = candidates.Add;
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
                     return control.AdapterFrameIdentityForTesting is { IsComplete: true } identity
-                        && identity != oldIdentity && candidates.Count > 0;
+                        && identity != oldIdentity && candidates.Any(message => message.Packet is not null);
                 });
-                using (var feature = new InjectedSkiaFeature(320, 320, 1))
-                {
-                    PanPreviewDrawOperation.FeatureLookupForTesting = _ => feature;
-                    queued.Render(null!);
-                    using var pixels = feature.Snapshot();
-                    Assert.All(pixels.Pixels, color => Assert.True(IsSentinel(color)));
-                }
-                using (var feature = new InjectedSkiaFeature(320, 320, 1))
-                {
-                    candidates.Last().RenderForTesting(feature);
-                    using var pixels = feature.Snapshot();
-                    Assert.True(ContainsColor(pixels, IsRed));
-                }
+                CheckOnePair(old); // new candidate admitted, but message not applied
+                foreach (var message in candidates) handler.Apply(message);
+                var latest = candidates.Last(message => message.Packet is not null).Packet!;
+                CheckOnePair(latest);
+                Assert.False(handler.Apply(new PresentationMessage(old.Stamp, old)));
+                CheckOnePair(latest); // a delayed old input cannot restore the old pair
             }
             finally
             {
-                PanPreviewDrawOperation.FeatureLookupForTesting = lookup;
-                control.PanPreviewCustomSinkForTesting = null;
-                control.CustomSinkForTesting = null;
-                foreach (var operation in previews) operation.Dispose();
-                foreach (var operation in candidates) operation.Dispose();
+                control.PresentationMessageSinkForTesting = null;
                 setup.Sources[1].ReleaseHeldTile();
                 window.Close();
                 if (model is not null) await model.DisposeAsync();

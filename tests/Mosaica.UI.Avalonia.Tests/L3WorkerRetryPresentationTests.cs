@@ -38,10 +38,10 @@ public sealed class L3WorkerRetryPresentationTests
             Task? task = null;
             object? work = null;
             var adoptedLifetimes = new List<AcceptedFrameLifetime>();
-            control.CustomSinkForTesting = operation =>
+            control.PresentationMessageSinkForTesting = message =>
             {
-                adoptedLifetimes.Add(operation.AcceptedFrameLifetimeForTesting!);
-                operation.Dispose();
+                if (message.Packet is not null && control.AdapterFrameLifetimeForTesting is { } lifetime)
+                    adoptedLifetimes.Add(lifetime);
             };
             const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
             control.BeforeSingleGenerationForTesting = lifetime =>

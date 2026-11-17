@@ -1,0 +1,418 @@
+using System.Numerics;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Media;
+using Avalonia.Rendering.Composition;
+using Avalonia.VisualTree;
+using Mosaica.Control;
+using Mosaica.Core;
+using Mosaica.Rendering.Skia;
+using SkiaSharp;
+using AvaloniaControl = Avalonia.Controls.Control;
+
+namespace Mosaica.UI.Avalonia;
+
+public sealed partial class MapControl
+{
+    // Siblings: the map's custom child is below the normal UI attribution.
+    // Neither host takes pointer hits; the existing MapControl input/link handling
+    // continues to receive coordinates in the original control's space.
+    private AvaloniaControl? _compositionMapHost;
+    private AttributionHost? _compositionAttributionHost;
+    private CompositionCustomVisual? _compositionMapVisual;
+    private PresentationHandler? _compositionHandler;
+    private PresentationRegistry? _compositionRegistry;
+    private PresentationSelectionState? _compositionSelection;
+    private bool _compositionAttributionInvalidationPending;
+    private object? _compositionSession;
+    private PresentationPacket? _compositionPacket;
+    private AttributionSnapshot? _compositionDisplayedAttribution;
+    private object? _compositionResourceIdentity;
+    private long _compositionResourceId;
+    internal Action<PresentationMessage>? PresentationMessageSinkForTesting { get; set; }
+
+    internal PresentationHandler? CompositionHandlerForTesting => _compositionHandler;
+    internal bool HasCompositionPresentationForTesting => _compositionMapVisual is not null;
+    internal PresentationPacket? CompositionPacketForTesting => _compositionPacket;
+    internal PresentationPosition? CompositionDrawnPositionForTesting => _compositionSelection?.DrawnPosition;
+    internal long CompositionDrawnRevisionForTesting => _compositionSelection?.DrawnRevision ?? 0;
+    internal int CompositionRegistryCountForTesting => _compositionRegistry?.Count ?? 0;
+
+    internal void OnCompositionAdapterAttachmentChanged(bool attached)
+    {
+        if (attached) EnsureCompositionPresentation();
+        else EndCompositionPresentation(PresentationInvalidation.Detach);
+    }
+
+    private void EnsureCompositionPresentation()
+    {
+        if (_compositionMapVisual is not null || _disposed
+            || _presentationMode != MapPresentationMode.AdapterLive || !this.IsAttachedToVisualTree()) return;
+        var element = ElementComposition.GetElementVisual(this);
+        if (element is null) return;
+        var selection = new PresentationSelectionState();
+        var session = _compositionSession = new object();
+        _compositionSelection = selection;
+        _compositionMapHost = new AvaloniaControl { IsHitTestVisible = false };
+        _compositionAttributionHost = new AttributionHost(this, session) { IsHitTestVisible = false };
+        VisualChildren.Add(_compositionMapHost);
+        VisualChildren.Add(_compositionAttributionHost);
+        _compositionHandler = new PresentationHandler(drawn =>
+        {
+            // A Post from an old detached handler must not touch the new session.
+            if (!ReferenceEquals(session, _compositionSession) || _disposed) return;
+            if (_compositionSelection?.AcceptDrawn(drawn.Stamp, drawn.Position) == true) OnCompositionPositionDrawn(drawn);
+        });
+        _compositionMapVisual = element.Compositor.CreateCustomVisual(_compositionHandler);
+        _compositionMapVisual.ClipToBounds = true;
+        ElementComposition.SetElementChildVisual(_compositionMapHost, _compositionMapVisual);
+        _compositionRegistry = new PresentationRegistry(message =>
+            (PresentationMessageSinkForTesting ?? _compositionMapVisual.SendHandlerMessage)(message));
+        ArrangeCompositionPresentation(Bounds.Size);
+        InvalidateMeasure();
+    }
+
+    private void ArrangeCompositionPresentation(Size size)
+    {
+        if (_compositionMapHost is null || _compositionAttributionHost is null) return;
+        _compositionMapHost.Measure(size);
+        _compositionAttributionHost.Measure(size);
+        _compositionMapHost.Arrange(new Rect(size));
+        _compositionAttributionHost.Arrange(new Rect(size));
+        if (_compositionMapVisual is { } visual)
+            visual.Size = new Vector2((float)Math.Max(0, size.Width), (float)Math.Max(0, size.Height));
+    }
+
+    private void EndCompositionPresentation(PresentationInvalidation reason)
+    {
+        var registry = _compositionRegistry;
+        var selection = _compositionSelection;
+        // Make late Posts inert before trying the End send or releasing resources.
+        _compositionRegistry = null;
+        _compositionSession = null;
+        _compositionPacket = null;
+        _compositionDisplayedAttribution = null;
+        _compositionResourceIdentity = null;
+        _compositionSelection = null;
+        _compositionHandler = null;
+        try
+        {
+            if (registry is not null && selection is not null)
+                registry.End(selection.Invalidate(reason).Stamp);
+        }
+        catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+        {
+            _presentationAdapter?.RecordRenderStageFault(exception);
+        }
+        finally
+        {
+            var map = _compositionMapHost;
+            var attribution = _compositionAttributionHost;
+            _compositionMapVisual = null;
+            _compositionMapHost = null;
+            _compositionAttributionHost = null;
+            // A send hook can detach during this control's UI Render. Resource
+            // End above is immediate; visual-tree mutation must wait until that
+            // render pass ends. Captured old hosts cannot remove a reattached one.
+            global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (map is not null)
+                {
+                    ElementComposition.SetElementChildVisual(map, null);
+                    VisualChildren.Remove(map);
+                }
+                if (attribution is not null) VisualChildren.Remove(attribution);
+            });
+        }
+    }
+
+    private void OnCompositionPositionDrawn(PresentationDrawn drawn)
+    {
+        if (drawn.Packet is { } displayed) _compositionDisplayedAttribution = displayed.Attribution;
+        if ((drawn.Packet ?? _compositionPacket) is { } packet && _compositionResourceIdentity is { } source)
+        {
+            if (source is SkiaTileImageScene)
+            {
+                RetainedTilePreviewDrawsForTesting++;
+                RetainedTilePreviewViewportForTesting = packet.Viewport;
+            }
+            _presentationAdapter?.RecordCompositionDrawn(source, packet.InputSnapshot ?? packet.Overlay ?? _adapterAcceptedSnapshot, packet, drawn,
+                packet.InputVisualCenter);
+        }
+        _compositionAttributionHost?.InvalidateVisual();
+    }
+
+    internal void InvalidateCompositionSelection(PresentationInvalidation reason)
+    {
+        if (_compositionRegistry is null || _compositionSelection is null) return;
+        var next = _compositionSelection.Fork();
+        var state = next.Invalidate(reason);
+        var before = _compositionSelection;
+        var packet = _compositionPacket;
+        var identity = _compositionResourceIdentity;
+        _compositionSelection = next;
+        _compositionPacket = null;
+        _compositionResourceIdentity = null;
+        try
+        {
+            if (_compositionRegistry.Send(new(state.Stamp, null)))
+            {
+                _compositionDisplayedAttribution = null;
+                QueueCompositionAttributionInvalidation();
+            }
+        }
+        catch
+        {
+            if (ReferenceEquals(_compositionSelection, next))
+            { _compositionSelection = before; _compositionPacket = packet; _compositionResourceIdentity = identity; }
+            throw;
+        }
+    }
+
+    internal void RequestCompositionInputInvalidation(ulong sequence, MapViewport? viewport)
+    {
+        var session = _compositionSession;
+        if (!global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+        {
+            global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (!_disposed && ReferenceEquals(session, _compositionSession)
+                    && _presentationAdapter?.InputSequenceForTesting == sequence)
+                    InvalidateInput();
+            });
+            return;
+        }
+        InvalidateInput();
+
+        void InvalidateInput()
+        {
+            // The UI metrics path has already selected a compatible new-epoch
+            // packet atomically. Do not erase it with a second empty message.
+            if (viewport is { } metrics && _compositionPacket is { } packet
+                && packet.Position.LogicalSize == new SizeD(metrics.Width, metrics.Height)
+                && packet.Position.DeviceScale == metrics.DeviceScale) return;
+            InvalidateCompositionSelection(PresentationInvalidation.Input);
+        }
+    }
+
+    private void ReframeCompositionMetrics(SizeD size, double dpi)
+    {
+        if (_compositionPacket is not { } packet || _compositionSelection is null || _compositionRegistry is null
+            || packet.Position.LogicalSize == size && packet.Position.DeviceScale == dpi) return;
+        var reason = packet.Position.DeviceScale != dpi ? PresentationInvalidation.DeviceScale : PresentationInvalidation.Resize;
+        // Only a complete, north-up CPU image with a finite nonempty logical
+        // raster can survive this shape change. A scene requires exact source DPI.
+        using var lease = packet.Images.TryAcquire();
+        if (lease is null || lease.Value.Scene is not null || size.Width <= 0 || size.Height <= 0
+            || !double.IsFinite(size.Width) || !double.IsFinite(size.Height) || !double.IsFinite(dpi) || dpi <= 0
+            || packet.Viewport.Camera.BearingDegrees != 0 || packet.Viewport.Camera.PaddingLogical != Insets.Zero
+            || packet.Source.Width <= 0 || packet.Source.Height <= 0)
+        { InvalidateCompositionSelection(reason); return; }
+        var sx = packet.Destination.Width / packet.Source.Width;
+        var sy = packet.Destination.Height / packet.Source.Height;
+        var destination = new PresentationRect(
+            packet.Destination.X - packet.Source.X * sx + (size.Width - packet.Position.LogicalSize.Width) / 2,
+            packet.Destination.Y - packet.Source.Y * sy + (size.Height - packet.Position.LogicalSize.Height) / 2,
+            lease.Value.Geometry.Width * sx, lease.Value.Geometry.Height * sy);
+        if (!double.IsFinite(sx) || !double.IsFinite(sy) || sx <= 0 || sy <= 0
+            || destination.X > 0 || destination.Y > 0
+            || destination.X + destination.Width < size.Width || destination.Y + destination.Height < size.Height)
+        { InvalidateCompositionSelection(reason); return; }
+        var position = packet.Position with { LogicalSize = size, DeviceScale = dpi };
+        var viewport = new ViewportSnapshot(packet.Viewport.Camera, new ViewportMetrics(size, dpi));
+        var overlayPlan = PresentationPacket.PrepareOverlay(packet.Overlay, viewport);
+        var next = _compositionSelection.Fork();
+        var state = next.Select(new(checked(++_compositionResourceId), 0, position), ready: true);
+        var reframed = packet with
+        {
+            Stamp = state.Stamp,
+            Source = new(0, 0, lease.Value.Geometry.Width, lease.Value.Geometry.Height),
+            Destination = destination,
+            Position = position,
+            Viewport = viewport,
+            OverlayPlan = overlayPlan,
+        };
+        // One atomic replacement message: no intermediate empty selection and no
+        // pixel copy. The shared box must not be closed by this epoch transition.
+        var before = _compositionSelection;
+        _compositionSelection = next;
+        _compositionPacket = reframed;
+        try
+        {
+            _compositionRegistry.Send(new(reframed.Stamp, reframed));
+        }
+        catch
+        {
+            if (ReferenceEquals(_compositionSelection, next))
+            { _compositionSelection = before; _compositionPacket = packet; }
+            throw;
+        }
+    }
+
+    private bool SendCompositionScene(SkiaTileImageScene scene, ViewportSnapshot target, MapSnapshot snapshot)
+    {
+        var size = new SizeD(Bounds.Width, Bounds.Height);
+        return SendCompositionPacket(PresentationImages.Create(scene), scene, default, default, target,
+            null, snapshot.Attribution, new(target.Camera.CenterWorld, target.Camera.Zoom, size, target.Metrics.DeviceScale));
+    }
+
+    private bool SendCompositionFrame(AcceptedFrameLifetime lifetime, MapSnapshot snapshot,
+        RetainedImageTransform? transform = null)
+    {
+        if (_compositionRegistry is null || _compositionSelection is null) return false;
+        var images = PresentationImages.TryCreate(lifetime);
+        if (images is null) return false;
+        var source = lifetime.Frame.Viewport;
+        var visible = new SizeD(Bounds.Width, Bounds.Height);
+        var dpi = source.Metrics.DeviceScale;
+        var target = new ViewportSnapshot(new CameraState(WebMercator.Project(snapshot.Camera.Center),
+            snapshot.Camera.Zoom, 0, Insets.Zero), new ViewportMetrics(visible, GetRenderScaling()));
+        PresentationRect crop, destination;
+        if (transform is { } scaled)
+        {
+            crop = new(0, 0, images.Geometry.Width, images.Geometry.Height);
+            var rect = scaled.Destination;
+            destination = new(rect.X, rect.Y, rect.Width, rect.Height);
+            target = CompositionTargetFromImage(source, destination, new(0, 0,
+                source.Metrics.LogicalSize.Width, source.Metrics.LogicalSize.Height), visible);
+        }
+        else
+        {
+            crop = new((source.Metrics.LogicalSize.Width - visible.Width) * dpi / 2,
+                (source.Metrics.LogicalSize.Height - visible.Height) * dpi / 2,
+                visible.Width * dpi, visible.Height * dpi);
+            destination = new(0, 0, visible.Width, visible.Height);
+        }
+        var position = new PresentationPosition(target.Camera.CenterWorld, target.Camera.Zoom, visible, target.Metrics.DeviceScale);
+        return SendCompositionPacket(images, lifetime, crop, destination, target, snapshot, snapshot.Attribution, position,
+            showLabels: transform is null || Math.Abs(target.Camera.Zoom - source.Camera.Zoom) <= 1);
+    }
+
+    private ViewportSnapshot CompositionTargetFromImage(ViewportSnapshot source, PresentationRect destination,
+        PresentationRect rasterBounds, SizeD visible)
+    {
+        var scale = destination.Width / rasterBounds.Width;
+        var zoom = source.Camera.Zoom + Math.Log2(scale);
+        var resolution = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, zoom));
+        var anchorX = destination.X + (source.Metrics.LogicalSize.Width / 2 - rasterBounds.X) * scale;
+        var anchorY = destination.Y + (source.Metrics.LogicalSize.Height / 2 - rasterBounds.Y) * scale;
+        var center = new WorldXY(source.Camera.CenterWorld.X + (visible.Width / 2 - anchorX) * resolution,
+            source.Camera.CenterWorld.Y - (visible.Height / 2 - anchorY) * resolution);
+        return new(new CameraState(center, zoom, 0, Insets.Zero), new ViewportMetrics(visible, GetRenderScaling()));
+    }
+
+    private bool SendCompositionPreview(PanPreviewImage preview, Rect rect)
+    {
+        var images = PresentationImages.TryCreate(preview);
+        if (images is null) return false;
+        var destination = new PresentationRect(rect.X, rect.Y, rect.Width, rect.Height);
+        var raster = preview.RasterBounds;
+        var visible = new SizeD(Bounds.Width, Bounds.Height);
+        var target = CompositionTargetFromImage(preview.Viewport, destination,
+            new(raster.X, raster.Y, raster.Width, raster.Height), visible);
+        var attribution = _adapterAcceptedSnapshot?.Attribution ?? _currentAttribution;
+        if (attribution is null) { images.Dispose(); return false; }
+        return SendCompositionPacket(images, preview, new(0, 0, images.Geometry.Width, images.Geometry.Height),
+            destination, target, null, attribution,
+            new(target.Camera.CenterWorld, target.Camera.Zoom, visible, target.Metrics.DeviceScale),
+            inputSnapshot: _adapterAcceptedSnapshot, inputVisualCenter: _panPreviewVisualCenter);
+    }
+
+    private bool SendCompositionPacket(PresentationImages images, object resourceIdentity,
+        PresentationRect source, PresentationRect destination, ViewportSnapshot viewport,
+        MapSnapshot? overlay, AttributionSnapshot attribution, PresentationPosition position,
+        bool showLabels = true, MapSnapshot? inputSnapshot = null, LngLat? inputVisualCenter = null)
+    {
+        if (_compositionRegistry is null || _compositionSelection is null) { images.Dispose(); return false; }
+        var previous = _compositionPacket;
+        var sameResource = ReferenceEquals(resourceIdentity, _compositionResourceIdentity)
+            && previous is not null && !previous.Images.IsClosed;
+        PresentationLifetime<PresentationImages> box;
+        if (sameResource) { images.Dispose(); box = previous!.Images; }
+        else box = new(images);
+        try
+        {
+            if (sameResource && previous!.Source == source && previous.Destination == destination
+                && previous.Viewport == viewport && ReferenceEquals(previous.Overlay, overlay)
+                && ReferenceEquals(previous.Attribution, attribution) && previous.ShowLabels == showLabels
+                && ReferenceEquals(previous.InputSnapshot, inputSnapshot) && previous.InputVisualCenter == inputVisualCenter) return true;
+            var overlayPlan = PresentationPacket.PrepareOverlay(overlay, viewport);
+            var next = _compositionSelection.Fork();
+            var sameSelection = sameResource && ReferenceEquals(previous!.Overlay, overlay)
+                && ReferenceEquals(previous.Attribution, attribution);
+            var decision = sameSelection
+                ? next.Move(position)
+                : next.Select(new(checked(++_compositionResourceId), 0, position), ready: true);
+            var packet = new PresentationPacket(decision.Stamp, box, source, destination, viewport, overlay, attribution, position)
+            { ShowLabels = showLabels, InputSnapshot = inputSnapshot, InputVisualCenter = inputVisualCenter, OverlayPlan = overlayPlan };
+            var before = _compositionSelection;
+            var previousIdentity = _compositionResourceIdentity;
+            // Reserve the stamp before the external send boundary so a reentrant
+            // Stop/input receives a strictly newer stamp and cannot be overwritten.
+            _compositionSelection = next;
+            _compositionPacket = packet;
+            _compositionResourceIdentity = resourceIdentity;
+            try
+            {
+                if (!TransferCompositionMessage(new(packet.Stamp, packet))) return false;
+            }
+            catch
+            {
+                if (ReferenceEquals(_compositionSelection, next))
+                {
+                    _compositionSelection = before;
+                    _compositionPacket = previous;
+                    _compositionResourceIdentity = previousIdentity;
+                }
+                throw;
+            }
+            return true;
+        }
+        catch
+        {
+            if (!sameResource) box.Close();
+            throw;
+        }
+    }
+
+    private bool TransferCompositionMessage(PresentationMessage message)
+    {
+        // Preserve the accepted-tuple transaction's reentry boundary. The sink
+        // can request another render, but that render must not admit C while B
+        // is still in its handoff (or recurse into B's sink).
+        var previous = _adapterTransferInProgress;
+        _adapterTransferInProgress = true;
+        try { return _compositionRegistry?.Send(message) == true; }
+        finally
+        {
+            _adapterTransferInProgress = previous;
+            if (!previous && _adapterPendingRender
+                && _adapterPresentationTransaction is not { Outcome: AdapterTransactionOutcome.Active })
+            {
+                _adapterPendingRender = false;
+                RequestAdapterInvalidateAfterRender();
+            }
+        }
+    }
+
+    private void QueueCompositionAttributionInvalidation()
+    {
+        if (_compositionAttributionInvalidationPending || _compositionAttributionHost is not { } host) return;
+        _compositionAttributionInvalidationPending = true;
+        global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            _compositionAttributionInvalidationPending = false;
+            if (!_disposed && ReferenceEquals(host, _compositionAttributionHost)) host.InvalidateVisual();
+        });
+    }
+
+    private sealed class AttributionHost(MapControl owner, object session) : AvaloniaControl
+    {
+        public override void Render(DrawingContext context)
+        {
+            base.Render(context);
+            if (!owner._disposed && ReferenceEquals(session, owner._compositionSession))
+                owner.RenderAttributionOverlay(context);
+        }
+    }
+}

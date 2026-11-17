@@ -55,10 +55,9 @@ public sealed partial class D1PresentationAdapterTests
                 generated ??= lifetime;
                 Interlocked.Increment(ref starts);
             };
-            control.CustomSinkForTesting = operation =>
+            control.PresentationMessageSinkForTesting = message =>
             {
-                if (ReferenceEquals(operation.AcceptedFrameLifetimeForTesting, generated)) adopted++;
-                operation.Dispose();
+                if (message.Packet is not null && ReferenceEquals(control.AdapterFrameLifetimeForTesting, generated)) adopted++;
             };
             if (atHandoff) control.TransferPresentationInjectionForTesting = operation =>
             {
@@ -109,6 +108,7 @@ public sealed partial class D1PresentationAdapterTests
         finally
         {
             control.TransferPresentationInjectionForTesting = null;
+            control.PresentationMessageSinkForTesting = null;
             await model.DisposeAsync(); await control.DisposeAsync();
             window.Close();
         }

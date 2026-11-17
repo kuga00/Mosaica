@@ -1857,6 +1857,27 @@ public sealed class SampleLifecycleTests
         await VisualHookGate.WaitAsync();
         try
         {
+            const System.Reflection.BindingFlags instance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            const System.Reflection.BindingFlags statics = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+            var packetProperty = typeof(MapControl).GetProperty("CompositionPacketForTesting", instance)!;
+            object? packet = null;
+            // Layout/status can finish during the first headless paint. Prepare
+            // a synchronized viewport before allocating the injected canvas;
+            // never compare a new packet against an earlier status-derived size.
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                ForceHeadlessPaint(window, window.MapForTesting, windowWidth, windowHeight);
+                using var frame = HeadlessWindowExtensions.CaptureRenderedFrame(window);
+                packet = packetProperty.GetValue(window.MapForTesting);
+                var position = packet?.GetType().GetProperty("Position")!.GetValue(packet);
+                var logicalSize = position?.GetType().GetProperty("LogicalSize")!.GetValue(position);
+                if (logicalSize is SizeD size && size.Width == window.SnapshotViewportWidthForTesting
+                    && size.Height == window.SnapshotViewportHeightForTesting
+                    && size.Width == window.MapForTesting.Bounds.Width && size.Height == window.MapForTesting.Bounds.Height) break;
+                packet = null;
+                await Task.Delay(10);
+            }
+            Assert.NotNull(packet);
             var viewportWidth = Assert.IsType<double>(window.SnapshotViewportWidthForTesting);
             var viewportHeight = Assert.IsType<double>(window.SnapshotViewportHeightForTesting);
             Assert.Equal(deviceScale, Assert.IsType<double>(window.SnapshotDeviceScaleForTesting));
@@ -1868,31 +1889,45 @@ public sealed class SampleLifecycleTests
             var stages = new List<string>();
             var frameMatrices = new List<(SKMatrix Matrix, SKRectI Clip, bool AfterBeginFrame)>();
             var overlayMatrices = new List<(SKMatrix Matrix, SKRectI Clip)>();
-            var previousFrameLookup = FrameDrawOperation.FeatureLookupForTesting;
-            var previousOverlayLookup = OverlayDrawOperation.FeatureLookupForTesting;
-            var previousFrameMatrix = FrameDrawOperation.CanvasMatrixForTesting;
-            var previousOverlayMatrix = OverlayDrawOperation.CanvasMatrixForTesting;
-            var previousFrameStages = FrameDrawOperation.RenderStageObserverForTesting;
-            var previousOverlayStages = OverlayDrawOperation.RenderStageObserverForTesting;
-            var previousPresentationStages = Mosaica.UI.Avalonia.MapControl.AttributionRenderStageObserverForTesting;
+            var rendererType = typeof(MapControl).Assembly.GetType("Mosaica.UI.Avalonia.PresentationRenderer")!;
+            var mapHook = rendererType.GetProperty("AfterMapForTesting", statics)!;
+            var previousMapHook = mapHook.GetValue(null);
+            var hosting = System.Reflection.Assembly.Load("Mosaica.Hosting.Skia");
+            var overlayType = hosting.GetType("Mosaica.Hosting.Skia.SkiaOverlayRenderer")!;
+            var overlayHooks = overlayType.GetProperty("HooksForTesting", statics)!;
+            var previousOverlayHooks = overlayHooks.GetValue(null);
             try
             {
-                FrameDrawOperation.FeatureLookupForTesting = _ => feature;
-                OverlayDrawOperation.FeatureLookupForTesting = provideOverlayFeature ? _ => feature : _ => null;
-                FrameDrawOperation.CanvasMatrixForTesting = (matrix, clip, after) =>
-                    frameMatrices.Add((matrix, clip, after));
-                OverlayDrawOperation.CanvasMatrixForTesting = (matrix, clip) =>
-                    overlayMatrices.Add((matrix, clip));
-                FrameDrawOperation.RenderStageObserverForTesting = stage => stages.Add("frame:" + stage);
-                OverlayDrawOperation.RenderStageObserverForTesting = stages.Add;
-                Mosaica.UI.Avalonia.MapControl.AttributionRenderStageObserverForTesting = stages.Add;
-
-                window.MapForTesting.InvalidateVisual();
-                ForceHeadlessPaint(window, window.MapForTesting, windowWidth, windowHeight);
-                using var rendered = HeadlessWindowExtensions.CaptureRenderedFrame(window);
-                Assert.NotNull(rendered);
-                for (var attempt = 0; attempt < 20 && feature.LeaseCount == 0; attempt++)
-                    await Task.Delay(10);
+                // Drive a pure handler with the real sample's ready packet, not
+                // the old independent map/overlay operations. Reflection keeps
+                // this test assembly from acquiring a new production friend API.
+                var handlerType = typeof(MapControl).Assembly.GetType("Mosaica.UI.Avalonia.PresentationHandler")!;
+                var drawnType = typeof(MapControl).Assembly.GetType("Mosaica.UI.Avalonia.PresentationDrawn")!;
+                var callbackType = typeof(Action<>).MakeGenericType(drawnType);
+                var parameter = System.Linq.Expressions.Expression.Parameter(drawnType);
+                var callback = System.Linq.Expressions.Expression.Lambda(callbackType,
+                    System.Linq.Expressions.Expression.Empty(), parameter).Compile();
+                var handler = Activator.CreateInstance(handlerType, callback)!;
+                var messageType = typeof(MapControl).Assembly.GetType("Mosaica.UI.Avalonia.PresentationMessage")!;
+                var stamp = packet.GetType().GetProperty("Stamp")!.GetValue(packet);
+                var message = Activator.CreateInstance(messageType, stamp, packet, false)!;
+                handlerType.GetMethod("Apply", instance)!.Invoke(handler, [message]);
+                mapHook.SetValue(null, (Action)(() =>
+                {
+                    stages.Add("map-labels");
+                    frameMatrices.Add((feature.Matrix, feature.Clip, false));
+                }));
+                var hooks = Activator.CreateInstance(hosting.GetType("Mosaica.Hosting.Skia.SkiaOverlayRendererTestHooks")!)!;
+                hooks.GetType().GetProperty("BeforeDraw", instance)!.SetValue(hooks,
+                    (Action<string, SKPath, SKPaint>)((_, _, _) =>
+                    {
+                        stages.Add("overlay");
+                        overlayMatrices.Add((feature.Matrix, feature.Clip));
+                    }));
+                overlayHooks.SetValue(null, hooks);
+                var successful = handlerType.GetMethod("RenderWithFeature", instance)!
+                    .Invoke(handler, [provideOverlayFeature ? feature : null]);
+                Assert.Equal(provideOverlayFeature, successful);
                 Assert.Equal(0, feature.ActiveLeases);
                 var bitmap = feature.SnapshotAfterLeasesReleased();
                 feature.Dispose();
@@ -1913,13 +1948,8 @@ public sealed class SampleLifecycleTests
             }
             finally
             {
-                FrameDrawOperation.FeatureLookupForTesting = previousFrameLookup;
-                OverlayDrawOperation.FeatureLookupForTesting = previousOverlayLookup;
-                FrameDrawOperation.CanvasMatrixForTesting = previousFrameMatrix;
-                OverlayDrawOperation.CanvasMatrixForTesting = previousOverlayMatrix;
-                FrameDrawOperation.RenderStageObserverForTesting = previousFrameStages;
-                OverlayDrawOperation.RenderStageObserverForTesting = previousOverlayStages;
-                Mosaica.UI.Avalonia.MapControl.AttributionRenderStageObserverForTesting = previousPresentationStages;
+                mapHook.SetValue(null, previousMapHook);
+                overlayHooks.SetValue(null, previousOverlayHooks);
             }
         }
         finally
@@ -2159,7 +2189,7 @@ public sealed class SampleLifecycleTests
                 AssertMatrixAndClip(matrix, clip, _deviceScale, Bitmap.Width, Bitmap.Height);
             Assert.Equal(0, _feature.ActiveLeases);
             Assert.Equal(_feature.LeaseCount, _feature.LeaseDisposeCount);
-            Assert.True(_feature.LeaseCount >= 2);
+            Assert.Equal(1, _feature.LeaseCount); // one native lease covers this packet's map and overlay
             Assert.Equal(1, _feature.FeatureDisposeCount);
             Assert.Equal(1, _feature.SurfaceDisposeCount);
         }
@@ -2204,6 +2234,8 @@ public sealed class SampleLifecycleTests
         internal int LeaseDisposeCount { get; private set; }
         internal int FeatureDisposeCount { get; private set; }
         internal int SurfaceDisposeCount { get; private set; }
+        internal SKMatrix Matrix => _surface.Canvas.TotalMatrix;
+        internal SKRectI Clip => _surface.Canvas.DeviceClipBounds;
         internal List<(SKMatrix Matrix, SKRectI Clip)> LeaseSnapshots { get; } = [];
 
         public ISkiaSharpApiLease Lease()

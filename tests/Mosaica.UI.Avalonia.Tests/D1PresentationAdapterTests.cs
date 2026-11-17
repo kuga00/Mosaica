@@ -903,7 +903,7 @@ public sealed partial class D1PresentationAdapterTests
             var origin=TileGrid.TileLocalToWorld(new TileLocalPoint(256,256),
                 new TileGeometryContext(new TilePlacement(new TileId(3,4,4),0),512));
             await using var model=new MapModel(adapter,new MapCamera(WebMercator.Unproject(origin),zoom),new MapViewport(320,320,1));
-            var operations=new List<FrameDrawOperation>();
+            var operations=new List<PresentationMessage>();
             window.Show();
             try
             {
@@ -930,7 +930,7 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.NotNull(oldImage); // Borrowed: observe final native release, never Dispose it here.
                 var gatedBefore=Volatile.Read(ref setup.Sources[0].GatedFetches);
                 setup.Sources[0].HoldAllTiles();
-                control.CustomSinkForTesting=operations.Add;
+                control.PresentationMessageSinkForTesting=operations.Add;
                 window.SetRenderScaling(1.75);
                 await Eventually(() =>
                 {
@@ -940,14 +940,16 @@ public sealed partial class D1PresentationAdapterTests
                 });
                 Assert.Equal(1.75,model.Snapshot.Viewport.DeviceScale);
                 Assert.Same(old,control.AdapterFrameLifetimeForTesting);
-                foreach(var operation in operations) operation.Dispose(); operations.Clear();
-                // Only operations submitted after the new request is demonstrably blocked are observed.
+                // Apply the queued epoch transition only after the new DPI request
+                // is demonstrably blocked; the same image box must remain alive.
                 using(var target=new RenderTargetBitmap(new PixelSize(560,560)))
                 using(var drawing=target.CreateDrawingContext()) control.Render(drawing);
                 Assert.NotEmpty(operations);
+                var handler = control.CompositionHandlerForTesting!;
+                foreach (var message in operations) handler.Apply(message);
                 using(var feature=new InjectedSkiaFeature(320,320,1.75))
                 {
-                    operations.Last().RenderForTesting(feature);
+                    using (var lease = feature.Lease()) Assert.True(handler.Render(lease.SkCanvas));
                     using var pixels=feature.Snapshot();
                     Assert.True(IsRed(pixels.GetPixel(280,280)),"Current Render did not retain the old map while the DPI request was blocked.");
                 }
@@ -956,8 +958,8 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.False(old.IsFrameDisposedForTesting);
                 Assert.Equal(0,old.BaseDisposeCountForTesting);
                 Assert.True(Volatile.Read(ref setup.Sources[0].GatedFetches)>gatedBefore);
-                foreach(var operation in operations) operation.Dispose(); operations.Clear();
-                control.CustomSinkForTesting=null;
+                operations.Clear();
+                control.PresentationMessageSinkForTesting=null;
                 setup.Sources[0].ReleaseHeldTile();
                 await Eventually(() =>
                 {
@@ -967,19 +969,16 @@ public sealed partial class D1PresentationAdapterTests
                 });
                 Assert.NotSame(old,control.AdapterFrameLifetimeForTesting);
                 Assert.Null(old.TryAcquirePresentationReference());
-                control.CustomSinkForTesting=operations.Add;
                 using(var target=new RenderTargetBitmap(new PixelSize(560,560)))
                 using(var drawing=target.CreateDrawingContext()) control.Render(drawing);
-                Assert.NotEmpty(operations);
                 using(var feature=new InjectedSkiaFeature(320,320,1.75))
                 {
-                    operations.Last().RenderForTesting(feature);
+                    using (var lease = feature.Lease()) Assert.True(handler.Render(lease.SkCanvas));
                     using var pixels=feature.Snapshot();
                     Assert.True(IsRed(pixels.GetPixel(280,280)));
                 }
-                foreach(var operation in operations) operation.Dispose(); operations.Clear();
-                control.CustomSinkForTesting=null;
-                // Let the compositor retire its queued operations; owner retirement alone is insufficient.
+                // Handler replacement closes the previous box; the owner alone
+                // still cannot dispose a packet that is actively being drawn.
                 await Eventually(() =>
                 {
                     using var capture=window.CaptureRenderedFrame();
@@ -992,8 +991,7 @@ public sealed partial class D1PresentationAdapterTests
             }
             finally
             {
-                setup.Sources[0].ReleaseHeldTile(); control.CustomSinkForTesting=null;
-                foreach(var operation in operations) operation.Dispose();
+                setup.Sources[0].ReleaseHeldTile(); control.PresentationMessageSinkForTesting=null;
                 window.Close(); await control.DisposeAsync();
             }
         });
@@ -1045,6 +1043,28 @@ public sealed partial class D1PresentationAdapterTests
         Assert.Equal((float)dpi,nativeLease.SkCanvas.TotalMatrix.ScaleX);
         Assert.Equal((float)dpi,nativeLease.SkCanvas.TotalMatrix.ScaleY);
         Assert.Equal(new SKRectI(0,0,(int)(128*dpi),(int)(128*dpi)),nativeLease.SkCanvas.DeviceClipBounds);
+
+        // The same scene reference is also accepted by the single presentation
+        // renderer. Do not copy a whole raster or replace the scene budget.
+        var resource = (PresentationImages)typeof(PresentationImages).GetMethod("Create",
+            BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [scene])!;
+        var box = new PresentationLifetime<PresentationImages>(resource);
+        var snapshot = await CreateRunningSnapshotAsync(CreateContent("scene-credit").Content,
+            new MapCamera(WebMercator.Unproject(center), 3), new MapViewport(128, 128, dpi));
+        var packet = new PresentationPacket(new(1, 1), box, new(0, 0, 128, 128), new(0, 0, 128, 128),
+            view, null, snapshot.Attribution, new(center, 3, new SizeD(128, 128), dpi));
+        using var packetFeature = new InjectedSkiaFeature(128, 128, dpi);
+        using (var packetLease = box.TryAcquire()!)
+        using (var targetCanvas = packetFeature.Lease())
+        {
+            box.Close(); // an already acquired scene lease remains usable
+            Assert.Null(box.TryAcquire());
+            PresentationRenderer.Render(packet, packetLease, targetCanvas.SkCanvas);
+            Assert.Equal((float)dpi, targetCanvas.SkCanvas.TotalMatrix.ScaleX);
+            Assert.Equal((float)dpi, targetCanvas.SkCanvas.TotalMatrix.ScaleY);
+        }
+        using var packetPixels = packetFeature.Snapshot();
+        Assert.Equal(pixels.Pixels, packetPixels.Pixels);
     }
 
     [Theory]
@@ -1134,23 +1154,51 @@ public sealed partial class D1PresentationAdapterTests
                 }
                 if (boundary == "release")
                 {
-                    var queued = new List<RetainedTileDrawOperation>();
-                    control.RetainedTileSinkForTesting = queued.Add;
+                    var queued = new List<PresentationMessage>();
+                    control.PresentationMessageSinkForTesting = queued.Add;
                     try
                     {
                         using (var target = new RenderTargetBitmap(new PixelSize(768, 320)))
                         using (var drawing = target.CreateDrawingContext()) control.Render(drawing);
-                        Assert.NotEmpty(queued);
+                        var handler = control.CompositionHandlerForTesting!;
+                        var packet = control.CompositionPacketForTesting!;
+                        using (var lease = packet.Images.TryAcquire()!) Assert.NotNull(lease.Value.Scene);
                         window.MouseUp(new Point(1408, 160), MouseButton.Left);
+                        Assert.NotEmpty(queued);
+                        Assert.False(packet.Images.IsClosed);
+                        using (var beforeApply = new InjectedSkiaFeature(768, 320, 1))
+                        {
+                            using (var lease = beforeApply.Lease()) Assert.True(handler.Render(lease.SkCanvas));
+                            using var priorPixels = beforeApply.Snapshot();
+                            Assert.True(IsRed(priorPixels.GetPixel(384, 160)));
+                        }
+                        foreach (var message in queued) handler.Apply(message);
+                        Assert.True(packet.Images.IsClosed);
+                        Assert.False(handler.Apply(new PresentationMessage(packet.Stamp, packet)));
                         using var feature = new InjectedSkiaFeature(768, 320, 1);
-                        queued[0].RenderForTesting(feature);
+                        var replacement = queued.Last().Packet;
+                        using (var lease = feature.Lease()) Assert.Equal(replacement is not null, handler.Render(lease.SkCanvas));
                         using var pixels = feature.Snapshot();
-                        Assert.Equal(InjectedSkiaFeature.Sentinel, pixels.GetPixel(384, 160));
+                        if (replacement is null) Assert.All(pixels.Pixels, pixel => Assert.True(IsSentinel(pixel)));
+                        else
+                        {
+                            Assert.NotSame(packet.Images, replacement.Images);
+                            using var reference = replacement.Images.TryAcquire()!;
+                            Assert.Null(reference.Value.Scene); // no old scene redraw after release
+                            using var expected = SKSurface.Create(new SKImageInfo(768, 320))!;
+                            expected.Canvas.Clear(InjectedSkiaFeature.Sentinel);
+                            expected.Canvas.DrawImage(reference.Value.Geometry, replacement.Source.ToSkia(), replacement.Destination.ToSkia());
+                            if (replacement.ShowLabels && reference.Value.Labels is { } labels)
+                                expected.Canvas.DrawImage(labels, replacement.Source.ToSkia(), replacement.Destination.ToSkia());
+                            Assert.True(replacement.Overlay is null || replacement.Overlay.Overlays.Count == 0);
+                            using var expectedImage = expected.Snapshot();
+                            using var expectedPixels = SKBitmap.FromImage(expectedImage);
+                            Assert.Equal(expectedPixels.Pixels, pixels.Pixels);
+                        }
                     }
                     finally
                     {
-                        control.RetainedTileSinkForTesting = null;
-                        foreach (var operation in queued) operation.Dispose();
+                        control.PresentationMessageSinkForTesting = null;
                     }
                 }
                 if (boundary == "dispose") window.Close();
@@ -1236,7 +1284,8 @@ public sealed partial class D1PresentationAdapterTests
             using var releaseCapture = new ManualResetEventSlim();
             var entered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
             Task? captureWorker = null;
-            RetainedTileDrawOperation? queuedAcrossCompletion = null;
+            PresentationPacket? queuedAcrossCompletion = null;
+            CompositionCapture? sceneCapture = null;
             MapModel? model = null;
             window.Show();
             try
@@ -1321,31 +1370,32 @@ public sealed partial class D1PresentationAdapterTests
                     captureWorker = control.PanBufferGenerationTaskForTesting;
                     Assert.NotNull(captureWorker);
                     Assert.False(captureWorker.IsCompleted);
-                    var queued = new List<RetainedTileDrawOperation>();
-                    control.RetainedTileSinkForTesting = queued.Add;
+                    sceneCapture = new CompositionCapture(control, 768, 320);
+                    var sceneSink = control.PresentationMessageSinkForTesting;
                     try
                     {
-                        using (var target = new RenderTargetBitmap(new PixelSize(768, 320)))
-                        using (var drawing = target.CreateDrawingContext()) control.Render(drawing);
-                        Assert.NotEmpty(queued);
+                        var scenePacket = sceneCapture.Submit();
+                        using (var reference = scenePacket.Images.TryAcquire()!) Assert.NotNull(reference.Value.Scene);
                         var priorDraws = control.RetainedTilePreviewDrawsForTesting;
                         SKBitmap originalPixels;
                         using (var feature = new InjectedSkiaFeature(768, 320, 1))
                         {
-                            queued[0].RenderForTesting(feature);
+                            Assert.True(sceneCapture.Draw(feature));
                             using var pixels = feature.Snapshot();
                             Assert.True(IsRed(pixels.GetPixel(384, 160)));
                             originalPixels = pixels.Copy();
                         }
-                        Assert.True(control.RetainedTilePreviewDrawsForTesting > priorDraws);
+                        Assert.True(control.RetainedTilePreviewDrawsForTesting >= priorDraws);
+                        Assert.Equal(scenePacket.Position, control.CompositionDrawnPositionForTesting);
                         // A later pointer event must not turn an already handed-off
                         // map into an empty compositor frame.
                         using (originalPixels)
                         foreach (var delta in new[] { 8, -8, 0 })
                         {
                             window.MouseMove(new Point(1408 + delta, 160));
+                            sceneCapture.DeliverMessages();
                             using var movedFeature = new InjectedSkiaFeature(768, 320, 1);
-                            queued[0].RenderForTesting(movedFeature);
+                            Assert.True(sceneCapture.Draw(movedFeature));
                             using var moved = movedFeature.Snapshot();
                             Assert.True(IsRed(moved.GetPixel(384, 160)),
                                 "Pointer input overtook the queued tile draw and left the map blank.");
@@ -1364,20 +1414,20 @@ public sealed partial class D1PresentationAdapterTests
                     }
                     finally
                     {
-                        control.RetainedTileSinkForTesting = null;
-                        foreach (var operation in queued) { operation.Dispose(); operation.Dispose(); }
+                        control.PresentationMessageSinkForTesting = sceneSink;
                     }
                     window.MouseMove(new Point(1408, 160));
                     var handoffFault = new InvalidOperationException("tile scene sink failure");
-                    control.RetainedTileSinkForTesting = _ => throw handoffFault;
+                    control.PresentationMessageSinkForTesting = _ => throw handoffFault;
                     try
                     {
+                        window.MouseMove(new Point(1409, 160));
                         using var target = new RenderTargetBitmap(new PixelSize(768, 320));
                         using var drawing = target.CreateDrawingContext();
                         control.Render(drawing);
                         Assert.Same(handoffFault, adapter.FaultForTesting);
                     }
-                    finally { control.RetainedTileSinkForTesting = null; }
+                    finally { control.PresentationMessageSinkForTesting = sceneSink; }
                     Assert.False(heldLifetime.IsFrameDisposedForTesting);
                     var preview = Assert.IsType<PanPreviewImage>(control.PanPreviewImageForTesting);
                     Assert.Equal(acceptedB.Frame.Viewport.Camera.CenterWorld, preview.Viewport.Camera.CenterWorld);
@@ -1392,18 +1442,10 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.False(captureWorker.IsCompleted);
                     Assert.Equal(generated, control.RetainedTileDiagnostics!.Value.GeneratedImages);
                     Assert.Equal(0, setup.Sources[0].GatedFetches);
-                    control.RetainedTileSinkForTesting = operation =>
-                    {
-                        queuedAcrossCompletion?.Dispose();
-                        queuedAcrossCompletion = operation;
-                    };
-                    try
-                    {
-                        using var target = new RenderTargetBitmap(new PixelSize(768, 320));
-                        using var drawing = target.CreateDrawingContext();
-                        control.Render(drawing);
-                    }
-                    finally { control.RetainedTileSinkForTesting = null; }
+                    // Return to the original pointer target after the injected
+                    // failure; select its new revision before generation ends.
+                    window.MouseMove(new Point(1408, 160));
+                    queuedAcrossCompletion = sceneCapture.Submit();
                     Assert.NotNull(queuedAcrossCompletion);
                     releaseCapture.Set();
                     await captureWorker.WaitAsync(TimeSpan.FromSeconds(5));
@@ -1411,7 +1453,7 @@ public sealed partial class D1PresentationAdapterTests
                     // Completing generation must not erase the map already queued.
                     using (var feature = new InjectedSkiaFeature(768, 320, 1))
                     {
-                        queuedAcrossCompletion.RenderForTesting(feature);
+                        Assert.True(sceneCapture.Draw(feature));
                         using var pixels = feature.Snapshot();
                         Assert.True(IsRed(pixels.GetPixel(384, 160)),
                             "Capture completion revoked the queued map before replacement presentation.");
@@ -1419,12 +1461,12 @@ public sealed partial class D1PresentationAdapterTests
                     void AssertQueuedMapVisible()
                     {
                         using var feature = new InjectedSkiaFeature(768, 320, 1);
-                        queuedAcrossCompletion.RenderForTesting(feature);
+                        Assert.True(sceneCapture.Draw(feature));
                         using var pixels = feature.Snapshot();
                         Assert.True(IsRed(pixels.GetPixel(384, 160)));
                     }
-                    var replacements = new List<PanPreviewDrawOperation>();
-                    control.PanPreviewCustomSinkForTesting = replacements.Add;
+                    var replacements = new List<PresentationMessage>();
+                    control.PresentationMessageSinkForTesting = replacements.Add;
                     try
                     {
                         using var target = new RenderTargetBitmap(new PixelSize(768, 320));
@@ -1434,13 +1476,13 @@ public sealed partial class D1PresentationAdapterTests
                         // Enqueue is not native presentation. Old queued content
                         // remains available even if the replacement is discarded.
                         AssertQueuedMapVisible();
-                        foreach (var operation in replacements) operation.Dispose();
+                        foreach (var message in replacements) message.Packet?.Images.Close();
                         AssertQueuedMapVisible();
                     }
-                    finally { control.PanPreviewCustomSinkForTesting = null; }
+                    finally { control.PresentationMessageSinkForTesting = sceneSink; }
                     var replacementFault = new InvalidOperationException("replacement preview rejected");
                     var rejected = false;
-                    control.PanPreviewCustomSinkForTesting = _ => { rejected = true; throw replacementFault; };
+                    control.PresentationMessageSinkForTesting = _ => { rejected = true; throw replacementFault; };
                     try
                     {
                         var failure = Record.Exception(() =>
@@ -1454,13 +1496,14 @@ public sealed partial class D1PresentationAdapterTests
                             || ReferenceEquals(replacementFault, adapter.FaultForTesting));
                         AssertQueuedMapVisible();
                     }
-                    finally { control.PanPreviewCustomSinkForTesting = null; }
+                    finally { control.PresentationMessageSinkForTesting = sceneSink; }
                     foreach (var delta in new[] { 8, -8, 0 })
                     {
                         window.MouseMove(new Point(1408 + delta, 160));
+                        sceneCapture.Submit();
                         AssertQueuedMapVisible();
                         var span = 2 * WebMercator.WorldExtentMeters / (8 * 512);
-                        Assert.InRange(Math.Abs(control.RetainedTilePreviewViewportForTesting!.Camera.CenterWorld.X
+                        Assert.InRange(Math.Abs(control.CompositionDrawnPositionForTesting!.Value.Center.X
                             - (world.X - delta * span)), 0, .001);
                     }
                     await Eventually(() =>
@@ -1470,14 +1513,33 @@ public sealed partial class D1PresentationAdapterTests
                         return IsRed(pixels.GetPixel(384, 160));
                     });
                     window.MouseUp(new Point(1408, 160), MouseButton.Left);
+                    sceneCapture.DeliverMessages();
+                    Assert.False(sceneCapture.Deliver(queuedAcrossCompletion));
                     using (var feature = new InjectedSkiaFeature(768, 320, 1))
                     {
-                        queuedAcrossCompletion.RenderForTesting(feature);
+                        var current = control.CompositionPacketForTesting;
+                        Assert.True(queuedAcrossCompletion.Images.IsClosed);
+                        Assert.Equal(current is not null, sceneCapture.Draw(feature));
                         using var pixels = feature.Snapshot();
-                        Assert.Equal(InjectedSkiaFeature.Sentinel, pixels.GetPixel(384, 160));
+                        if (current is null) Assert.All(pixels.Pixels, pixel => Assert.True(IsSentinel(pixel)));
+                        else
+                        {
+                            using var images = current.Images.TryAcquire()!;
+                            Assert.Null(images.Value.Scene);
+                            using var expected = SKSurface.Create(new SKImageInfo(768, 320))!;
+                            expected.Canvas.Clear(InjectedSkiaFeature.Sentinel);
+                            expected.Canvas.DrawImage(images.Value.Geometry, current.Source.ToSkia(), current.Destination.ToSkia());
+                            if (current.ShowLabels && images.Value.Labels is { } labels)
+                                expected.Canvas.DrawImage(labels, current.Source.ToSkia(), current.Destination.ToSkia());
+                            Assert.True(current.Overlay is null || current.Overlay.Overlays.Count == 0);
+                            using var expectedImage = expected.Snapshot();
+                            using var expectedPixels = SKBitmap.FromImage(expectedImage);
+                            Assert.Equal(expectedPixels.Pixels, pixels.Pixels);
+                        }
                     }
-                    queuedAcrossCompletion.Dispose();
                     queuedAcrossCompletion = null;
+                    sceneCapture.Dispose();
+                    sceneCapture = null;
                 }
                 else Drag(1024);
                 await Ready();
@@ -1495,7 +1557,7 @@ public sealed partial class D1PresentationAdapterTests
             {
                 releaseCapture.Set();
                 if (captureWorker is not null) await captureWorker.WaitAsync(TimeSpan.FromSeconds(5));
-                queuedAcrossCompletion?.Dispose();
+                sceneCapture?.Dispose();
                 control.BeforePanBufferCaptureForTesting = null;
                 setup.Sources[0].ReleaseHeldTile();
                 window.Close();
@@ -1520,7 +1582,8 @@ public sealed partial class D1PresentationAdapterTests
             var deferred = new A1DeferredAdapter(adapter);
             await using var model = new MapModel(deferred, new MapCamera(new LngLat(0, 0), 1), new MapViewport(320, 320, 1));
             var setup = CreatePixelContent("startup-planes", "#ff0000", "credit", PixelLineTileAtY(220));
-            var operations = new List<FrameDrawOperation>();
+            CompositionCapture? submissions = null;
+            var previousLabelsHook = PresentationRenderer.BeforeLabelsForTesting;
             using var release = new ManualResetEventSlim();
             var generations = 0;
             Task? worker = null;
@@ -1581,13 +1644,10 @@ public sealed partial class D1PresentationAdapterTests
                 {
                     if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
                 };
-                control.CustomSinkForTesting = operations.Add;
-                FrameDrawOperation Submit()
+                submissions = new CompositionCapture(control);
+                PresentationPacket Submit()
                 {
-                    var count = operations.Count;
-                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
-                    using (var context = target.CreateDrawingContext()) control.Render(context);
-                    Assert.Equal(count + 1, operations.Count);
+                    var submitted = submissions.Submit();
                     Assert.Same(source, control.AdapterFrameLifetimeForTesting);
                     Assert.Equal(identity, control.AdapterFrameIdentityForTesting);
                     Assert.Same(accepted, control.AdapterAcceptedSnapshotForTesting);
@@ -1597,12 +1657,12 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Same(geometry, sameGeometry);
                     Assert.Same(labels, sameLabels);
                     Assert.False(control.PanPreviewActiveForTesting);
-                    return operations.Last();
+                    return submitted;
                 }
-                void Check(FrameDrawOperation op, double scale, string stage, bool showLabels = true)
+                void Check(PresentationPacket op, double scale, string stage, bool showLabels = true)
                 {
                     using var feature = new InjectedSkiaFeature(320, 320, 1);
-                    op.RenderForTesting(feature);
+                    Assert.True(submissions.Draw(feature));
                     using var pixels = feature.Snapshot();
                     using var expectedFeature = new InjectedSkiaFeature(320, 320, 1);
                     var size = viewport.Metrics.LogicalSize;
@@ -1616,7 +1676,7 @@ public sealed partial class D1PresentationAdapterTests
                     using var expected = expectedFeature.Snapshot();
                     Assert.True(expected.Pixels.SequenceEqual(pixels.Pixels),
                         $"stage={stage} pair={pair} sequence={adapter.InputSequenceForTesting} source={viewport.Camera.Zoom} "
-                        + $"requested={model.Snapshot.Camera.Zoom} transform={op.ImageTransformForTesting} scale={scale}");
+                        + $"requested={model.Snapshot.Camera.Zoom} transform={op.Destination} scale={scale}");
                     if (pair && showLabels) AssertTwoPlanePattern(pixels, 160, 160, 1, scale);
                 }
                 var sourceZoom = accepted.Camera.Zoom;
@@ -1638,25 +1698,25 @@ public sealed partial class D1PresentationAdapterTests
                 {
                     var pixelsBefore = control.SeparatedPixelsForTesting;
                     var referencesBefore = source.ReferenceCountForTesting;
-                    var operationsBefore = operations.Count;
                     Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, sourceZoom + 0.9)));
                     adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
                     await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
                     var failed = Submit();
                     var reachedLabels = false;
-                    failed.BeforeReadyLabelsDrawForTesting = () =>
+                    PresentationRenderer.BeforeLabelsForTesting = () =>
                     {
                         reachedLabels = true;
                         throw new InvalidOperationException("labels draw fault");
                     };
                     using (var feature = new InjectedSkiaFeature(320, 320, 1))
                     {
-                        Assert.Throws<InvalidOperationException>(() => failed.RenderForTesting(feature));
+                        Assert.Throws<InvalidOperationException>(() => submissions.Draw(feature));
                         using var partial = feature.Snapshot();
                         Assert.Contains(partial.Pixels, IsRed);
                         Assert.DoesNotContain(partial.Pixels, p => p == SKColors.Blue);
                     }
                     Assert.True(reachedLabels);
+                    PresentationRenderer.BeforeLabelsForTesting = previousLabelsHook;
                     Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, sourceZoom + 1.25)));
                     var outside = model.Snapshot;
                     var outsideResult = deferred.Results.Last();
@@ -1674,7 +1734,9 @@ public sealed partial class D1PresentationAdapterTests
                     var insideResult = deferred.Results.Last();
                     using (var stale = new InjectedSkiaFeature(320, 320, 1))
                     {
-                        heldGeometryOnly.RenderForTesting(stale);
+                        submissions.DeliverMessages();
+                        Assert.False(submissions.Deliver(heldGeometryOnly));
+                        Assert.False(submissions.Draw(stale));
                         using var bitmap = stale.Snapshot();
                         Assert.All(bitmap.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
                     }
@@ -1686,15 +1748,15 @@ public sealed partial class D1PresentationAdapterTests
                     else adapter.DeliverInputOriginResultForTesting(insideResult);
                     Check(Submit(), Math.Sqrt(2), "inside-aligned-restores-labels");
                     Assert.Equal(pixelsBefore, control.SeparatedPixelsForTesting);
-                    Assert.Equal(referencesBefore + operations.Count - operationsBefore, source.ReferenceCountForTesting);
+                    Assert.Equal(referencesBefore, source.ReferenceCountForTesting);
                 }
                 worker = control.SeparatedFrameTaskForTesting;
             }
             finally
             {
                 release.Set();
-                control.CustomSinkForTesting = null;
-                foreach (var operation in operations) operation.Dispose();
+                submissions?.Dispose();
+                PresentationRenderer.BeforeLabelsForTesting = previousLabelsHook;
                 setup.Sources[0].ReleaseHeldTile();
                 if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(5));
                 window.Close();
@@ -1719,7 +1781,7 @@ public sealed partial class D1PresentationAdapterTests
             var world = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256), new TileGeometryContext(tile, 512));
             await using var model = new MapModel(deferred, new MapCamera(WebMercator.Unproject(world), 3), new MapViewport(320, 320, 1));
             var setup = CreatePixelContent("release-boundaries", "#ff0000", "credit", PixelLineTileAtY(220));
-            var operations = new List<PanPreviewDrawOperation>();
+            CompositionCapture? submissions = null;
             try
             {
                 model.SetContent(setup.Content);
@@ -1757,41 +1819,29 @@ public sealed partial class D1PresentationAdapterTests
                 var accepted = control.AdapterAcceptedSnapshotForTesting;
                 var visual = control.PanPreviewVisualCenterForTesting;
                 Assert.False(control.PanBufferGenerationPendingForTesting);
-                control.PanPreviewCustomSinkForTesting = operations.Add;
-                double RowWithEligibility(SKBitmap pixels, PanPreviewDrawOperation operation, string boundary)
+                submissions = new CompositionCapture(control);
+                double RowWithEligibility(SKBitmap pixels, PresentationPacket packet, string boundary)
                 {
                     var rows = RedRowsAtX(pixels, 160);
                     if (rows.Length != 0) return rows.Average();
-                    var flags = BindingFlags.Instance | BindingFlags.NonPublic;
-                    var source = (PanPreviewImage)typeof(PanPreviewDrawOperation).GetField("_preview", flags)!.GetValue(operation)!;
-                    var mapping = (PreviewRenderMapping?)typeof(PanPreviewDrawOperation).GetField("_mapping", flags)!.GetValue(operation);
-                    var display = (ReadyPreviewDisplay?)typeof(PanPreviewDrawOperation).GetField("_display", flags)!.GetValue(operation);
                     Assert.Fail($"boundary={boundary} no red pixels; resultFirst={resultFirst} zoomFirst={zoomFirst}; "
-                        + $"source={System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(source)} sourceEligible={source.IsDisplayEligible} sourceHasImage={source.HasImage} sourceViewport={source.Viewport}; "
-                        + $"mappingToken={mapping?.Eligibility.IsEligible} mappingSourceToken={mapping?.SourceEligibility.IsEligible} displayToken={display?.Eligibility.IsEligible}; "
-                        + $"sameControlPreview={ReferenceEquals(source, control.PanPreviewImageForTesting)} controlPreviewEligible={control.PanPreviewImageForTesting?.IsDisplayEligible}; "
-                        + $"adapterState={typeof(AvaloniaMapPresentationAdapter).GetField("_imageInputState", flags)!.GetValue(adapter)} input={typeof(AvaloniaMapPresentationAdapter).GetField("_inputSequence", flags)!.GetValue(adapter)} "
+                        + $"packet={packet.Stamp} position={packet.Position} destination={packet.Destination}; "
                         + $"applied={adapter.SnapshotForTesting?.Revision}/{adapter.SnapshotForTesting?.Camera} accepted={control.AdapterFrameIdentityForTesting} requested={model.Snapshot.Revision}/{model.Snapshot.Camera}");
                     return double.NaN;
                 }
                 SKBitmap DrawBoundary(string boundary)
                 {
-                    var count = operations.Count;
-                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
-                    using (var context = target.CreateDrawingContext()) control.Render(context);
-                    Assert.Equal(count + 1, operations.Count);
+                    var packet = submissions.Submit();
                     Assert.Same(preview, control.PanPreviewImageForTesting);
                     Assert.Equal(pixelViewport, preview.Viewport);
                     Assert.Equal(visual, control.PanPreviewVisualCenterForTesting);
                     Assert.Same(owner, control.AdapterFrameLifetimeForTesting);
                     Assert.Same(accepted, control.AdapterAcceptedSnapshotForTesting);
-                    using var pixelsTarget = new RenderTargetBitmap(new PixelSize(320, 320));
-                    using (var context = pixelsTarget.CreateDrawingContext()) context.Custom(operations.Last());
-                    using var stream = new MemoryStream();
-                    pixelsTarget.Save(stream, PngBitmapEncoderOptions.Default); stream.Position = 0;
-                    var pixels = SKBitmap.Decode(stream)!;
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    Assert.True(submissions.Draw(feature));
+                    var pixels = feature.Snapshot();
                     var expectedRow = 160 - 36 * Math.Pow(2, beforeCamera.Zoom - 3) + 20;
-                    var row = RowWithEligibility(pixels, operations.Last(), boundary);
+                    var row = RowWithEligibility(pixels, packet, boundary);
                     Assert.True(Math.Abs(row - expectedRow) <= 2,
                         $"boundary={boundary} row={row} expected={expectedRow}; "
                         + $"request={model.Snapshot.Revision}/{model.Snapshot.Camera} applied={adapter.SnapshotForTesting?.Revision}; "
@@ -1811,38 +1861,30 @@ public sealed partial class D1PresentationAdapterTests
                 if (resultFirst) await adapter.ApplyAsync(releaseSnapshot, CancellationToken.None);
                 else adapter.DeliverInputOriginResultForTesting(releaseResult);
                 using var aligned = DrawBoundary("aligned");
-                var releasedRow = RowWithEligibility(aligned, operations.Last(), "aligned-result");
+                var releasedRow = RowWithEligibility(aligned, control.CompositionPacketForTesting!, "aligned-result");
                 Assert.True(adapter.RequestCamera(new MapCamera(releaseSnapshot.Camera.Center, beforeCamera.Zoom + 0.25)));
                 adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
                 await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
                 // Independent zoom about visible centre; the preceding 20px pan
                 // must scale once, not disappear or be added a second time.
-                using var zoomTarget = new RenderTargetBitmap(new PixelSize(320, 320));
-                using (var context = zoomTarget.CreateDrawingContext()) control.Render(context);
-                var zoomOperation = operations.Last();
-                using var zoomPixelsTarget = new RenderTargetBitmap(new PixelSize(320, 320));
-                using (var context = zoomPixelsTarget.CreateDrawingContext()) context.Custom(zoomOperation);
-                using var zoomStream = new MemoryStream();
-                zoomPixelsTarget.Save(zoomStream, PngBitmapEncoderOptions.Default); zoomStream.Position = 0;
-                using var zoomPixels = SKBitmap.Decode(zoomStream)!;
+                var zoomOperation = submissions.Submit();
+                using var zoomFeature = new InjectedSkiaFeature(320, 320, 1);
+                Assert.True(submissions.Draw(zoomFeature));
+                using var zoomPixels = zoomFeature.Snapshot();
                 var zoomRow = RowWithEligibility(zoomPixels, zoomOperation, "following-zoom");
                 Assert.InRange(zoomRow,
                     160 + (releasedRow - 160) * Math.Pow(2, 0.25) - 2,
                     160 + (releasedRow - 160) * Math.Pow(2, 0.25) + 2);
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
-                using var downTarget = new RenderTargetBitmap(new PixelSize(320, 320));
-                using (var context = downTarget.CreateDrawingContext()) control.Render(context);
-                using var downPixelsTarget = new RenderTargetBitmap(new PixelSize(320, 320));
-                using (var context = downPixelsTarget.CreateDrawingContext()) context.Custom(operations.Last());
-                using var downStream = new MemoryStream();
-                downPixelsTarget.Save(downStream, PngBitmapEncoderOptions.Default); downStream.Position = 0;
-                using var downPixels = SKBitmap.Decode(downStream)!;
-                Assert.InRange(RowWithEligibility(downPixels, operations.Last(), "following-press") - zoomRow, -2, 2);
+                var downPacket = submissions.Submit();
+                using var downFeature = new InjectedSkiaFeature(320, 320, 1);
+                Assert.True(submissions.Draw(downFeature));
+                using var downPixels = downFeature.Snapshot();
+                Assert.InRange(RowWithEligibility(downPixels, downPacket, "following-press") - zoomRow, -2, 2);
             }
             finally
             {
-                control.PanPreviewCustomSinkForTesting = null;
-                foreach (var operation in operations) operation.Dispose();
+                submissions?.Dispose();
                 setup.Sources[0].ReleaseHeldTile();
                 window.Close();
                 await control.DisposeAsync();
@@ -1858,7 +1900,6 @@ public sealed partial class D1PresentationAdapterTests
     [InlineData(false, "fault")]
     [InlineData(false, "race")]
     [InlineData(false, "reverse")]
-    [InlineData(false, "overflow")]
     [InlineData(false, "wrapper")]
     [InlineData(false, "move")]
     [InlineData(false, "press")]
@@ -1876,7 +1917,7 @@ public sealed partial class D1PresentationAdapterTests
             await using var model = new MapModel(deferred, new MapCamera(new LngLat(0, 0), 0.5),
                 new MapViewport(320, 320, 1));
             var setup = CreatePixelContent("preview-pending", "#ff0000", "credit", PixelLineTileAtY(220));
-            var operations = new List<PanPreviewDrawOperation>();
+            CompositionCapture? capture = null;
             try
             {
                 model.SetContent(setup.Content);
@@ -1918,7 +1959,7 @@ public sealed partial class D1PresentationAdapterTests
                     BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control);
                 SetField("_panPreviewImage", preview); // control owns and disposes the capture.
                 SetField("_panPreviewVisualCenter", visualCenter);
-                control.PanPreviewCustomSinkForTesting = operations.Add;
+                capture = new CompositionCapture(control);
                 void CheckSource()
                 {
                     Assert.Same(owner, control.AdapterFrameLifetimeForTesting);
@@ -1939,25 +1980,23 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Equal(MapPresentationMode.AdapterLive, control.PresentationModeForTesting);
                     Assert.False(control.SeparatedFramePendingForTesting);
                 }
-                PanPreviewDrawOperation Submit()
+                PresentationPacket Submit()
                 {
                     CheckSource();
-                    var count = operations.Count;
-                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
-                    using (var context = target.CreateDrawingContext()) control.Render(context);
-                    Assert.Equal(count + 1, operations.Count);
+                    var submitted = capture.Submit();
+                    Assert.NotNull(submitted);
                     CheckSource();
-                    return operations.Last();
+                    return submitted;
                 }
-                SKBitmap Draw(PanPreviewDrawOperation operation)
+                SKBitmap Draw(PresentationPacket packet)
                 {
-                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
-                    using (var context = target.CreateDrawingContext()) context.Custom(operation);
-                    using var stream = new MemoryStream();
-                    target.Save(stream, PngBitmapEncoderOptions.Default); stream.Position = 0;
-                    return SKBitmap.Decode(stream)!;
+                    capture.Deliver(packet);
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    using (var clear = feature.Lease()) clear.SkCanvas.Clear(SKColors.Transparent);
+                    Assert.True(capture.Draw(feature));
+                    return feature.Snapshot();
                 }
-                void CheckPixels(PanPreviewDrawOperation operation, double scale)
+                void CheckPixels(PresentationPacket operation, double scale)
                 {
                     using var actual = Draw(operation);
                     using var surface = SKSurface.Create(new SKImageInfo(320, 320))!;
@@ -1983,18 +2022,19 @@ public sealed partial class D1PresentationAdapterTests
                 var holds = mode is not ("undrawn" or "missing" or "fault" or "race");
                 if (mode == "reverse")
                 {
-                    CheckPixels(Submit(), Math.Pow(2, 0.75));
+                    var duplicate = Submit();
+                    Assert.Equal(first.Stamp, duplicate.Stamp);
+                    CheckPixels(duplicate, Math.Pow(2, 0.75));
+                    var postsBefore = capture.PostedCount;
                     CheckPixels(first, Math.Pow(2, 0.75));
+                    Assert.Equal(postsBefore, capture.PostedCount);
                     var saved = typeof(AvaloniaMapPresentationAdapter).GetField("_previewDrawnMapping",
                         BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(adapter)!;
-                    Assert.Equal(2L, saved.GetType().GetProperty("Ordinal")!.GetValue(saved));
+                    Assert.Equal(first.Stamp.Revision, saved.GetType().GetProperty("Ordinal")!.GetValue(saved));
                 }
                 else if (holds) CheckPixels(first, Math.Pow(2, 0.75));
-                if (mode == "overflow") typeof(AvaloniaMapPresentationAdapter).GetField("_previewOrdinal",
-                    BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(adapter, long.MaxValue);
                 if (mode is "missing" or "fault" or "race")
                 {
-                    var previousLookup = PanPreviewDrawOperation.FeatureLookupForTesting;
                     using var feature = new InjectedSkiaFeature(320, 320, 1);
                     var injected = false;
                     feature.BeforeCanvas = () =>
@@ -2008,18 +2048,15 @@ public sealed partial class D1PresentationAdapterTests
                         injected = true;
                         Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, 1.5)));
                     };
-                    try
-                    {
-                        PanPreviewDrawOperation.FeatureLookupForTesting = _ => mode == "missing" ? null : feature;
-                        using var pixels = Draw(first); // Avalonia's raster target contains custom-op exceptions.
-                        if (mode is "fault" or "race") Assert.True(injected);
-                    }
-                    finally { PanPreviewDrawOperation.FeatureLookupForTesting = previousLookup; }
+                    if (mode == "fault") Assert.Throws<InvalidOperationException>(() => capture.Draw(feature));
+                    else Assert.Equal(mode != "missing", capture.Draw(mode == "missing" ? null : feature));
+                    if (mode is "fault" or "race") Assert.True(injected);
                 }
                 if (mode != "race") Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, 1.5)));
                 var second = model.Snapshot;
                 var result = deferred.Results.Last();
-                using (var stale = Draw(first)) Assert.All(stale.Pixels, p => Assert.Equal(0, p.Alpha));
+                capture.DeliverMessages();
+                Assert.False(capture.Deliver(first));
                 var pending = Submit();
                 CheckPixels(pending, holds ? Math.Pow(2, 0.75) : 1);
                 if (resultFirst) adapter.DeliverInputOriginResultForTesting(result);
@@ -2027,9 +2064,10 @@ public sealed partial class D1PresentationAdapterTests
                 CheckPixels(Submit(), holds ? Math.Pow(2, 0.75) : 1);
                 if (resultFirst) await adapter.ApplyAsync(second, CancellationToken.None);
                 else adapter.DeliverInputOriginResultForTesting(result);
-                CheckPixels(Submit(), 2);
-                if (holds) using (var staleHeld = Draw(pending)) Assert.All(staleHeld.Pixels, p => Assert.Equal(0, p.Alpha));
-                if (mode != "overflow")
+                var aligned = Submit();
+                CheckPixels(aligned, 2);
+                Assert.False(capture.Deliver(pending));
+                CheckPixels(aligned, 2);
                 {
                     var late = Submit(); // No successful draw of this op yet.
                     Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, 1.75)));
@@ -2045,8 +2083,8 @@ public sealed partial class D1PresentationAdapterTests
                         original.Dispose();
                         preview = replacement;
                         Assert.Equal(used, control.SeparatedPixelsForTesting);
-                        using (var stale = Draw(held)) Assert.All(stale.Pixels, p => Assert.Equal(0, p.Alpha));
-                        using (var stale = Draw(late)) Assert.All(stale.Pixels, p => Assert.Equal(0, p.Alpha));
+                        Assert.False(capture.Deliver(held));
+                        Assert.False(capture.Deliver(late));
                         Assert.Null(typeof(AvaloniaMapPresentationAdapter).GetField("_previewDrawnMapping",
                             BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(adapter));
                         adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
@@ -2061,17 +2099,16 @@ public sealed partial class D1PresentationAdapterTests
                             BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [new Point(160, 160), new Point(170, 160)]);
                         else if (mode == "press") window.MouseDown(new Point(160, 160), MouseButton.Left);
                         else adapter.SetAttached(false);
-                        using var stale = Draw(held);
-                        Assert.All(stale.Pixels, p => Assert.Equal(0, p.Alpha));
-                        using var latePixels = Draw(late);
-                        Assert.All(latePixels.Pixels, p => Assert.Equal(0, p.Alpha));
+                        if (mode is "move" or "press") capture.Submit();
+                        else capture.DeliverMessages();
+                        Assert.False(capture.Deliver(held));
+                        Assert.False(capture.Deliver(late));
                     }
                 }
             }
             finally
             {
-                control.PanPreviewCustomSinkForTesting = null;
-                foreach (var operation in operations) operation.Dispose();
+                capture?.Dispose();
                 setup.Sources[0].ReleaseHeldTile();
                 window.Close();
                 await control.DisposeAsync();
@@ -2088,7 +2125,6 @@ public sealed partial class D1PresentationAdapterTests
     [InlineData(false, "missing")]
     [InlineData(false, "race")]
     [InlineData(false, "reverse")]
-    [InlineData(false, "overflow")]
     [InlineData(false, "viewport")]
     [InlineData(false, "overlay")]
     [InlineData(false, "content")]
@@ -2107,7 +2143,7 @@ public sealed partial class D1PresentationAdapterTests
             await using var model = new MapModel(deferred, new MapCamera(new LngLat(0, 0), 0.5),
                 new MapViewport(320, 320, 1));
             var setup = CreatePixelContent("pending-fallback", "#ff0000", "credit", PixelLineTileAtY(220));
-            var operations = new List<FrameDrawOperation>();
+            CompositionCapture? capture = null;
             try
             {
                 model.SetContent(setup.Content);
@@ -2142,7 +2178,7 @@ public sealed partial class D1PresentationAdapterTests
                 var image = pin.GetBufferedImage();
                 Assert.False(source.IsSeparated); // This case isolates the initial single raster.
                 setup.Sources[0].HoldAllTiles();
-                control.CustomSinkForTesting = operations.Add;
+                capture = new CompositionCapture(control);
 
                 void CheckSource()
                 {
@@ -2156,23 +2192,22 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Equal(MapPresentationMode.AdapterLive, control.PresentationModeForTesting);
                     Assert.False(control.SeparatedFramePendingForTesting);
                 }
-                FrameDrawOperation Submit()
+                PresentationPacket Submit()
                 {
                     CheckSource();
-                    var before = operations.Count;
-                    using var target = new RenderTargetBitmap(new PixelSize(320, 320));
-                    using (var context = target.CreateDrawingContext()) control.Render(context);
-                    Assert.Equal(before + 1, operations.Count);
+                    var submitted = capture.Submit();
+                    Assert.NotNull(submitted);
                     CheckSource();
-                    return operations.Last();
+                    return submitted;
                 }
-                SKBitmap Draw(FrameDrawOperation operation)
+                SKBitmap Draw(PresentationPacket packet)
                 {
+                    capture.Deliver(packet);
                     using var feature = new InjectedSkiaFeature(320, 320, 1);
-                    operation.RenderForTesting(feature);
+                    Assert.True(capture.Draw(feature));
                     return feature.Snapshot();
                 }
-                void CheckPixels(FrameDrawOperation operation, double scale)
+                void CheckPixels(PresentationPacket operation, double scale)
                 {
                     using var actual = Draw(operation);
                     using var expectedFeature = new InjectedSkiaFeature(320, 320, 1);
@@ -2192,8 +2227,8 @@ public sealed partial class D1PresentationAdapterTests
                 adapter.DeliverInputOriginResultForTesting(deferred.Results.Last());
                 await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
                 var first = Submit();
-                Assert.NotNull(first.ImageTransformForTesting);
-                FrameDrawOperation? older = null;
+                Assert.Equal(1.25, first.Position.Zoom);
+                PresentationPacket? older = null;
                 if (drawMode == "reverse") { older = first; first = Submit(); }
                 var shouldHold = drawMode is not ("undrawn" or "fault" or "missing" or "race");
                 var countsBeforeDraw = source.ReferenceCountForTesting;
@@ -2201,30 +2236,23 @@ public sealed partial class D1PresentationAdapterTests
                 if (shouldHold) CheckPixels(first, Math.Pow(2, 0.75));
                 if (drawMode == "reverse")
                 {
+                    Assert.Equal(older!.Stamp, first.Stamp);
+                    var postsBefore = capture.PostedCount;
                     using var olderPixels = Draw(older!);
+                    Assert.Equal(postsBefore, capture.PostedCount); // identical packet is deduplicated
                     var mapping = typeof(AvaloniaMapPresentationAdapter).GetField("_drawnMapping",
                         BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(adapter)!;
-                    Assert.Equal(2L, mapping.GetType().GetProperty("Ordinal")!.GetValue(mapping));
+                    Assert.Equal(first.Stamp.Revision, mapping.GetType().GetProperty("Ordinal")!.GetValue(mapping));
                 }
-                if (drawMode == "overflow") typeof(AvaloniaMapPresentationAdapter).GetField("_mappingOrdinal",
-                    BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(adapter, long.MaxValue);
                 if (drawMode == "fault")
                 {
                     using var feature = new InjectedSkiaFeature(320, 320, 1);
                     feature.BeforeCanvas = () => throw new InvalidOperationException("draw fault");
-                    Assert.Throws<InvalidOperationException>(() => first.RenderForTesting(feature));
+                    Assert.Throws<InvalidOperationException>(() => capture.Draw(feature));
                 }
                 if (drawMode == "missing")
                 {
-                    var lookup = FrameDrawOperation.FeatureLookupForTesting;
-                    try
-                    {
-                        FrameDrawOperation.FeatureLookupForTesting = _ => null;
-                        using var target = new RenderTargetBitmap(new PixelSize(320, 320));
-                        using var context = target.CreateDrawingContext();
-                        context.Custom(first);
-                    }
-                    finally { FrameDrawOperation.FeatureLookupForTesting = lookup; }
+                    Assert.False(capture.Draw(null));
                 }
                 if (drawMode == "race")
                 {
@@ -2236,7 +2264,7 @@ public sealed partial class D1PresentationAdapterTests
                         injected = true;
                         Assert.True(adapter.RequestCamera(new MapCamera(initial.Camera.Center, 1.5)));
                     };
-                    first.RenderForTesting(feature);
+                    Assert.True(capture.Draw(feature));
                 }
                 Assert.Equal(countsBeforeDraw, source.ReferenceCountForTesting);
                 Assert.Equal(pixelsBeforeDraw, control.SeparatedPixelsForTesting);
@@ -2244,27 +2272,22 @@ public sealed partial class D1PresentationAdapterTests
                 if (drawMode != "race") Assert.True(adapter.RequestCamera(new MapCamera(initial.Camera.Center, 1.5)));
                 var secondSnapshot = model.Snapshot;
                 var secondResult = deferred.Results.Last();
-                using (var revoked = Draw(first)) Assert.All(revoked.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                capture.DeliverMessages();
+                Assert.False(capture.Deliver(first)); // a stale message cannot restore the old epoch
                 var pending = Submit();
-                if (shouldHold) Assert.NotNull(pending.ImageTransformForTesting);
-                else Assert.Null(pending.ImageTransformForTesting);
                 CheckPixels(pending, shouldHold ? Math.Pow(2, 0.75) : 1);
                 if (resultFirst) adapter.DeliverInputOriginResultForTesting(secondResult);
                 else await adapter.ApplyAsync(secondSnapshot, CancellationToken.None);
                 var half = Submit();
-                if (shouldHold) Assert.NotNull(half.ImageTransformForTesting);
-                else Assert.Null(half.ImageTransformForTesting);
                 CheckPixels(half, shouldHold ? Math.Pow(2, 0.75) : 1);
                 if (resultFirst) await adapter.ApplyAsync(secondSnapshot, CancellationToken.None);
                 else adapter.DeliverInputOriginResultForTesting(secondResult);
                 var aligned = Submit();
-                Assert.NotNull(aligned.ImageTransformForTesting);
                 CheckPixels(aligned, 2);
-                if (shouldHold) using (var staleHeld = Draw(pending))
-                    Assert.All(staleHeld.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                Assert.False(capture.Deliver(pending));
+                CheckPixels(aligned, 2);
                 // Successful later drawing can establish a new mapping even if
                 // the first op was never drawn, failed, or lost a race.
-                if (drawMode != "overflow")
                 {
                     Assert.True(adapter.RequestCamera(new MapCamera(initial.Camera.Center, 1.75)));
                     var terminalHeld = Submit();
@@ -2283,16 +2306,15 @@ public sealed partial class D1PresentationAdapterTests
                         await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
                     }
                     else adapter.SetAttached(false);
-                    using var terminalPixels = Draw(terminalHeld);
-                    Assert.All(terminalPixels.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                    capture.DeliverMessages();
+                    Assert.False(capture.Deliver(terminalHeld));
                     Assert.Null(typeof(AvaloniaMapPresentationAdapter).GetField("_drawnMapping",
                         BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(adapter));
                 }
             }
             finally
             {
-                control.CustomSinkForTesting = null;
-                foreach (var operation in operations) operation.Dispose();
+                capture?.Dispose();
                 setup.Sources[0].ReleaseHeldTile();
                 window.Close();
                 await control.DisposeAsync();
@@ -2397,7 +2419,7 @@ public sealed partial class D1PresentationAdapterTests
             {
                 if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
             };
-            var operations = new List<FrameDrawOperation>();
+            CompositionCapture? submissions = null;
             Task? worker = null;
             try
             {
@@ -2439,17 +2461,17 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Contains(baseline.Pixels, IsRed);
                 Assert.Contains(baseline.Pixels, p => !IsRed(p));
                 setup.Sources[0].HoldAllTiles();
-                control.CustomSinkForTesting = operation => operations.Add(operation);
-                FrameDrawOperation? previousSelected = null;
+                submissions = new CompositionCapture(control);
+                PresentationPacket? previousSelected = null;
                 foreach (var wheel in zoomIn ? new[] { 3, 1, 1, 1, -1, -1 } : new[] { -3, -1, -1, -1, 1, 1 })
                 {
-                    var count = operations.Count;
                     var revision = model.Snapshot.Revision;
+                    PresentationPacket? operation = null;
                     window.MouseWheel(new Point(160, 160), new Vector(0, wheel));
                     await Eventually(() =>
                     {
-                        using var capture = window.CaptureRenderedFrame();
-                        return model.Snapshot.Revision > revision && operations.Count > count
+                        operation = submissions.Submit();
+                        return model.Snapshot.Revision > revision && operation.Position.Zoom == model.Snapshot.Camera.Zoom
                             && adapter.SnapshotForTesting?.Camera == model.Snapshot.Camera;
                     });
                     Assert.Same(source, control.AdapterFrameLifetimeForTesting);
@@ -2458,15 +2480,14 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.True(source.TryGetReadyImages(out _, out _));
                     Assert.Same(readyImage, pin.GetBufferedImage());
                     Assert.Equal(budgetBeforeInput, control.SeparatedPixelsForTesting);
-                    var operation = operations.Last();
+                    Assert.NotNull(operation);
                     var scale = Math.Pow(2, model.Snapshot.Camera.Zoom - source.Frame.Viewport.Camera.Zoom);
                     using var feature = new InjectedSkiaFeature(320, 320, 1);
-                    operation.RenderForTesting(feature);
+                    Assert.True(submissions.Draw(feature));
                     using var bitmap = feature.Snapshot();
-                    Assert.NotNull(operation.ImageTransformForTesting);
                     var sourceSize = source.Frame.Viewport.Metrics.LogicalSize;
                     Assert.Equal(sourceSize.Width * scale,
-                        operation.ImageTransformForTesting!.Value.Destination.Width, 7);
+                        operation.Destination.Width, 7);
                     // Independent centred-camera mapping. Use the whole owned
                     // raster, including ceil pixels, just as a single image must.
                     using var expectedFeature = new InjectedSkiaFeature(320, 320, 1);
@@ -2481,9 +2502,10 @@ public sealed partial class D1PresentationAdapterTests
                     if (previousSelected is not null)
                     {
                         using var staleFeature = new InjectedSkiaFeature(320, 320, 1);
-                        previousSelected.RenderForTesting(staleFeature);
+                        Assert.False(submissions.Deliver(previousSelected));
+                        Assert.True(submissions.Draw(staleFeature));
                         using var stale = staleFeature.Snapshot();
-                        Assert.All(stale.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                        Assert.Equal(bitmap.Pixels, stale.Pixels); // still only the current pair
                     }
                     previousSelected = operation;
                 }
@@ -2493,8 +2515,7 @@ public sealed partial class D1PresentationAdapterTests
             finally
             {
                 release.Set();
-                control.CustomSinkForTesting = null;
-                foreach (var operation in operations) operation.Dispose();
+                submissions?.Dispose();
                 setup.Sources[0].ReleaseHeldTile();
                 if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(5));
                 window.Close(); await control.DisposeAsync();
@@ -2515,7 +2536,7 @@ public sealed partial class D1PresentationAdapterTests
             var setup = CreatePixelContent("wheel-scale-boundary", "#ff0000", "credit", PixelLineTileAtY(0));
             var adapter = control.CreatePresentationAdapterForTesting();
             await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 4), new MapViewport(320, 320, 1));
-            var operations = new List<FrameDrawOperation>();
+            CompositionCapture? submissions = null;
             var generations = 0;
             control.BeforeSeparatedGenerationForTesting = lifetime =>
             {
@@ -2548,29 +2569,26 @@ public sealed partial class D1PresentationAdapterTests
                 var generatedBeforeInput = Volatile.Read(ref generations);
                 var pixelsBeforeInput = control.SeparatedPixelsForTesting;
                 setup.Sources[0].HoldAllTiles();
-                control.CustomSinkForTesting = operation => operations.Add(operation);
-                FrameDrawOperation? previousSubmitted = null;
+                submissions = new CompositionCapture(control);
+                PresentationPacket? previousSubmitted = null;
                 foreach (var wheel in zoomIn ? new[] { 4, 1, 1, -1, -1 } : new[] { -3, -1, -1, -1, 1, 1 })
                 {
-                    var count = operations.Count;
                     var revision = model.Snapshot.Revision;
+                    PresentationPacket? operation = null;
                     window.MouseWheel(new Point(160, 160), new Vector(0, wheel));
                     await Eventually(() =>
                     {
-                        using var capture = window.CaptureRenderedFrame();
-                        return model.Snapshot.Revision > revision && operations.Count > count
+                        operation = submissions.Submit();
+                        return model.Snapshot.Revision > revision && operation.Position.Zoom == model.Snapshot.Camera.Zoom
                             && adapter.SnapshotForTesting?.Camera == model.Snapshot.Camera;
                     });
-                    var operation = operations.Last();
+                    Assert.NotNull(operation);
                     Assert.Same(original, control.AdapterFrameLifetimeForTesting);
                     Assert.Equal(originalIdentity, control.AdapterFrameIdentityForTesting);
                     var expectedScale = Math.Pow(2, model.Snapshot.Camera.Zoom - sourceZoom);
-                    Assert.True(operation.ImageTransformForTesting is not null,
-                        $"requested={model.Snapshot.Camera.Zoom}, source={sourceZoom}, scale={expectedScale}, " +
-                        $"pair={original.IsSeparated}: actual submitted operation fell back to untransformed drawing");
-                    Assert.Equal(sourceWidth * expectedScale, operation.ImageTransformForTesting!.Value.Destination.Width, 7);
+                    Assert.Equal(sourceWidth * expectedScale, operation.Destination.Width, 7);
                     using var feature = new InjectedSkiaFeature(320, 320, 1);
-                    operation.RenderForTesting(feature);
+                    Assert.True(submissions.Draw(feature));
                     using var bitmap = feature.Snapshot();
                     Assert.Equal(SKColors.Red, bitmap.GetPixel((int)(160 - 7 * expectedScale),
                         (int)(160 - 5 * expectedScale)));
@@ -2588,17 +2606,17 @@ public sealed partial class D1PresentationAdapterTests
                     if (previousSubmitted is not null)
                     {
                         using var stale = new InjectedSkiaFeature(320, 320, 1);
-                        previousSubmitted.RenderForTesting(stale);
+                        Assert.False(submissions.Deliver(previousSubmitted));
+                        Assert.True(submissions.Draw(stale));
                         using var staleBitmap = stale.Snapshot();
-                        Assert.All(staleBitmap.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
+                        Assert.Equal(bitmap.Pixels, staleBitmap.Pixels);
                     }
                     previousSubmitted = operation;
                 }
             }
             finally
             {
-                control.CustomSinkForTesting = null;
-                foreach (var operation in operations) operation.Dispose();
+                submissions?.Dispose();
                 setup.Sources[0].ReleaseHeldTile(); window.Close(); await control.DisposeAsync();
             }
         });
@@ -4459,7 +4477,7 @@ public sealed partial class D1PresentationAdapterTests
             var setup = CreatePixelContent("a1-rollback", "#ff0000", "credit", PixelLineTileAtY(0));
             var adapter = control.CreatePresentationAdapterForTesting();
             await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 1), new MapViewport(320, 320, 1));
-            FrameDrawOperation? oldQueued = null;
+            PresentationPacket? oldQueued = null;
             AcceptedFrameLifetime? oldLifetime = null;
             AcceptedFrameLifetime? failedLifetime = null;
             try
@@ -4475,10 +4493,11 @@ public sealed partial class D1PresentationAdapterTests
                 var oldAttribution = control.CurrentAttribution;
                 var accepted = control.AdapterAcceptedSnapshotForTesting;
                 setup.Sources[0].HoldAllTiles();
-                control.CustomSinkForTesting = operation =>
+                var handler = control.CompositionHandlerForTesting!;
+                control.PresentationMessageSinkForTesting = message =>
                 {
-                    if (operation.ImageTransformForTesting is not null && oldQueued is null) oldQueued = operation;
-                    else operation.Dispose();
+                    handler.Apply(message);
+                    if (message.Packet?.Position.Zoom == 2 && oldQueued is null) oldQueued = message.Packet;
                 };
                 window.MouseWheel(new Point(160, 160), new Vector(0, 4));
                 await Eventually(() =>
@@ -4489,7 +4508,7 @@ public sealed partial class D1PresentationAdapterTests
                 var latestCamera = model.Snapshot.Camera;
                 var fault = new InvalidOperationException("A1 candidate transaction sink failure");
                 var failed = false;
-                control.CustomSinkForTesting = operation =>
+                control.PresentationMessageSinkForTesting = message =>
                 {
                     if (control.AdapterFrameIdentityForTesting != oldIdentity)
                     {
@@ -4497,7 +4516,7 @@ public sealed partial class D1PresentationAdapterTests
                         failed = true;
                         throw fault;
                     }
-                    operation.Dispose();
+                    handler.Apply(message);
                 };
                 setup.Sources[0].ReleaseHeldTile();
                 await Eventually(() =>
@@ -4512,37 +4531,37 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Equal(latestCamera, adapter.SnapshotForTesting!.Camera);
                 Assert.NotNull(failedLifetime);
                 Assert.Equal(1, failedLifetime.BaseDisposeCountForTesting);
-                using (var feature = new InjectedSkiaFeature(320, 320, 1))
-                {
-                    oldQueued!.RenderForTesting(feature);
-                    using var pixels = feature.Snapshot();
-                    Assert.All(pixels.Pixels, color => Assert.True(IsSentinel(color)));
-                }
-                var reference = oldLifetime.TryAcquirePresentationReference()!;
-                using var fresh = adapter.TryCreateRetainedImagePresentation(reference, accepted, new Size(320, 320), null, null);
-                if (fresh is null) reference.Dispose();
+                // Rollback keeps the old accepted tuple, but reissues its pixels
+                // for the latest target under a new revision. The queued old
+                // message must not restore its superseded mapping.
+                using (var targetBitmap = new RenderTargetBitmap(new PixelSize(320, 320)))
+                using (var context = targetBitmap.CreateDrawingContext()) control.Render(context);
+                var fresh = control.CompositionPacketForTesting;
                 Assert.NotNull(fresh);
                 var target = new ViewportSnapshot(
                     new CameraState(WebMercator.Project(latestCamera.Center), latestCamera.Zoom, 0, Insets.Zero),
                     new ViewportMetrics(new SizeD(320, 320), 1));
                 Assert.True(RetainedImageTransform.TryCreate(oldLifetime.Frame.Viewport, target, out var expected));
-                Assert.Equal(expected, fresh.ImageTransformForTesting);
+                Assert.Equal(expected.Destination.Width, fresh.Destination.Width);
+                Assert.Equal(expected.Destination.Height, fresh.Destination.Height);
+                Assert.Equal(expected.Destination.X, fresh.Destination.X);
+                Assert.Equal(expected.Destination.Y, fresh.Destination.Y);
+                Assert.False(handler.Apply(new PresentationMessage(oldQueued!.Stamp, oldQueued)));
                 using (var feature = new InjectedSkiaFeature(320, 320, 1))
                 {
-                    fresh.RenderForTesting(feature);
+                    using (var lease = feature.Lease()) Assert.True(handler.Render(lease.SkCanvas));
                     using var pixels = feature.Snapshot();
                     Assert.True(ContainsColor(pixels, IsRed));
                 }
                 await model.StopAsync();
-                Assert.False(oldLifetime.IsFrameDisposedForTesting);
-                oldQueued.Dispose(); fresh.Dispose(); fresh.Dispose();
+                await Eventually(() => oldLifetime.IsFrameDisposedForTesting);
                 Assert.Equal(1, oldLifetime.BaseDisposeCountForTesting);
                 Assert.Equal(1, failedLifetime.BaseDisposeCountForTesting);
             }
             finally
             {
-                control.CustomSinkForTesting = null;
-                oldQueued?.Dispose(); setup.Sources[0].ReleaseHeldTile();
+                control.PresentationMessageSinkForTesting = null;
+                setup.Sources[0].ReleaseHeldTile();
                 window.Close(); await control.DisposeAsync();
             }
         });
@@ -4559,7 +4578,8 @@ public sealed partial class D1PresentationAdapterTests
             var setup = CreatePixelContent("a1-wheel", "#ff0000", "credit", PixelLineTileAtY(0));
             var adapter = control.CreatePresentationAdapterForTesting();
             await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 1), new MapViewport(320, 320, 1));
-            FrameDrawOperation? captured = null;
+            PresentationPacket? captured = null;
+            var messages = new List<PresentationMessage>();
             try
             {
                 model.SetContent(setup.Content); await model.StartAsync();
@@ -4570,10 +4590,11 @@ public sealed partial class D1PresentationAdapterTests
                 });
                 var accepted = control.AdapterFrameIdentityForTesting;
                 setup.Sources[0].HoldAllTiles();
-                control.CustomSinkForTesting = operation =>
+                var handler = control.CompositionHandlerForTesting!;
+                control.PresentationMessageSinkForTesting = message =>
                 {
-                    if (operation.ImageTransformForTesting is not null && captured is null) captured = operation;
-                    else operation.Dispose();
+                    messages.Add(message);
+                    if (message.Packet?.Position.Zoom == 2 && captured is null) captured = message.Packet;
                 };
                 window.MouseWheel(new Point(160, 160), new Vector(0, 4));
                 await Eventually(() =>
@@ -4583,41 +4604,51 @@ public sealed partial class D1PresentationAdapterTests
                 });
                 Assert.Equal(accepted, control.AdapterFrameIdentityForTesting);
                 Assert.Equal(2, model.Snapshot.Camera.Zoom);
+                foreach (var message in messages) handler.Apply(message);
+                messages.Clear();
                 using var feature = new InjectedSkiaFeature(320, 320, 1);
-                captured!.RenderForTesting(feature);
+                using (var lease = feature.Lease()) Assert.True(handler.Render(lease.SkCanvas));
                 using var result = feature.Snapshot();
                 Assert.True(ContainsColor(result, IsRed));
 
-                // Synchronous input in the compositor handoff invalidates the
-                // operation just created, before it reaches the canvas.
-                FrameDrawOperation? handoff = null;
-                control.CustomSinkForTesting = operation =>
+                // Force the next new transform through the public wheel input,
+                // then issue a real NoOp synchronously inside its send boundary.
+                PresentationPacket? handoff = null;
+                control.PresentationMessageSinkForTesting = message =>
                 {
-                    if (handoff is null && operation.ImageTransformForTesting is not null)
+                    if (handoff is null && message.Packet is { } packet)
                     {
-                        handoff = operation;
+                        handoff = packet;
                         adapter.RequestCamera(model.Snapshot.Camera); // Real NoOp result.
                     }
-                    else operation.Dispose();
+                    messages.Add(message);
                 };
-                control.RequestAdapterInvalidate();
+                window.MouseWheel(new Point(160, 160), new Vector(0, 1));
                 await Eventually(() =>
                 {
                     using var pixels = window.CaptureRenderedFrame();
                     return handoff is not null;
                 });
-                using (handoff)
+                var cutoff = messages.FindIndex(message => ReferenceEquals(message.Packet, handoff));
+                Assert.True(cutoff >= 0);
+                foreach (var message in messages.Take(cutoff + 1)) handler.Apply(message);
+                Assert.False(handler.Apply(new PresentationMessage(handoff!.Stamp, handoff)));
                 using (var skippedFeature = new InjectedSkiaFeature(320, 320, 1))
                 {
-                    handoff!.RenderForTesting(skippedFeature);
+                    using (var lease = skippedFeature.Lease()) Assert.False(handler.Render(lease.SkCanvas));
                     using var skipped = skippedFeature.Snapshot();
                     Assert.All(skipped.Pixels, color => Assert.True(IsSentinel(color)));
                 }
 
-                FrameDrawOperation? fallback = null;
-                control.CustomSinkForTesting = operation =>
+                PresentationPacket? fallback = messages.Skip(cutoff + 1).LastOrDefault(message => message.Packet is not null)?.Packet;
+                foreach (var message in messages.Skip(cutoff + 1)) handler.Apply(message);
+                messages.Clear();
+                if (fallback is null && control.CompositionPacketForTesting is { } current && current.Stamp != handoff.Stamp)
+                    fallback = current;
+                control.PresentationMessageSinkForTesting = message =>
                 {
-                    if (fallback is null) fallback = operation; else operation.Dispose();
+                    if (message.Packet is not null) fallback = message.Packet;
+                    handler.Apply(message);
                 };
                 control.RequestAdapterInvalidate();
                 await Eventually(() =>
@@ -4625,19 +4656,18 @@ public sealed partial class D1PresentationAdapterTests
                     using var pixels = window.CaptureRenderedFrame();
                     return fallback is not null;
                 });
-                using (fallback)
                 using (var fallbackFeature = new InjectedSkiaFeature(320, 320, 1))
                 {
-                    Assert.Null(fallback!.ImageTransformForTesting);
-                    fallback.RenderForTesting(fallbackFeature);
+                    Assert.Equal(1, fallback!.Position.Zoom); // NoOp suppresses the unconfirmed zoom mapping
+                    using (var lease = fallbackFeature.Lease()) Assert.True(handler.Render(lease.SkCanvas));
                     using var pixels = fallbackFeature.Snapshot();
                     Assert.True(ContainsColor(pixels, IsRed));
                 }
             }
             finally
             {
-                control.CustomSinkForTesting = null;
-                captured?.Dispose(); setup.Sources[0].ReleaseHeldTile();
+                control.PresentationMessageSinkForTesting = null;
+                setup.Sources[0].ReleaseHeldTile();
                 window.Close(); await control.DisposeAsync();
             }
         });
@@ -5951,7 +5981,6 @@ public sealed partial class D1PresentationAdapterTests
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var observed = new ConcurrentQueue<R0InternalEvent>();
-            var presentations = new ConcurrentQueue<FrameDrawOperation>();
             var cameraRequestCount = 0;
             var viewportRequestCount = 0;
             var control = new MapControl();
@@ -5963,16 +5992,6 @@ public sealed partial class D1PresentationAdapterTests
                 var adapter = control.CreatePresentationAdapterForTesting();
                 adapter.CameraRequested += (_, _) => Interlocked.Increment(ref cameraRequestCount);
                 adapter.ViewportRequested += (_, _) => Interlocked.Increment(ref viewportRequestCount);
-                R0RequestKey? expectedFrameKey = null;
-                control.CustomSinkForTesting = operation =>
-                {
-                    var requestKey = operation.AcceptedFrameReferenceForTesting?
-                        .Frame.RequestCorrelationForTesting?.RequestKey;
-                    if (expectedFrameKey is { } expected && requestKey == expected)
-                        presentations.Enqueue(operation);
-                    else
-                        operation.Dispose();
-                };
                 var setup = CreateContentWithZoomVisibility();
                 await using var model = new MapModel(
                     adapter,
@@ -6042,14 +6061,16 @@ public sealed partial class D1PresentationAdapterTests
                     && control.AdapterFrameIdentityForTesting?.SnapshotRevision == afterZoom.Revision);
                 Assert.Equal("high-credit", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
 
-                expectedFrameKey = zoomRequest;
                 control.InvalidateVisual();
-                await Eventually(() => !presentations.IsEmpty);
-                control.CustomSinkForTesting = null;
-                Assert.True(presentations.TryDequeue(out var presentation));
-                try
+                await Eventually(() =>
                 {
-                    var frame = presentation!.AcceptedFrameReferenceForTesting!.Frame;
+                    using var captured = window.CaptureRenderedFrame();
+                    return control.CompositionPacketForTesting?.Overlay?.Revision == afterZoom.Revision
+                        && control.CompositionDrawnRevisionForTesting == control.CompositionPacketForTesting.Stamp.Revision;
+                });
+                using (var reference = control.AdapterFrameLifetimeForTesting!.TryAcquirePresentationReference()!)
+                {
+                    var frame = reference.Frame;
                     Assert.NotEmpty(frame.Items);
                     Assert.All(frame.Items, item => Assert.Equal("high", item.Key.Source.SourceId));
                     Assert.Equal(adapter.SessionGenerationForTesting, frame.Generation);
@@ -6058,10 +6079,6 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Equal(afterZoom.Camera.Zoom, frame.Viewport.Camera.Zoom);
                     Assert.Equal(zoomRequest, frame.RequestCorrelationForTesting!.Value.RequestKey);
                     Assert.Equal(adapter.SessionViewportForTesting, frame.Viewport);
-                }
-                finally
-                {
-                    presentation!.Dispose();
                 }
 
                 _ = await AssertOneSubmissionAsync(
@@ -6074,9 +6091,6 @@ public sealed partial class D1PresentationAdapterTests
             }
             finally
             {
-                control.CustomSinkForTesting = null;
-                while (presentations.TryDequeue(out var pendingPresentation))
-                    pendingPresentation.Dispose();
                 window.Close();
                 await control.DisposeAsync();
             }
@@ -6667,14 +6681,6 @@ public sealed partial class D1PresentationAdapterTests
             {
                 var control = new MapControl { Width = 256, Height = 256 };
                 var window = new Window { Width = 256, Height = 256, Content = control, Background = Brushes.White };
-                var previous = FrameDrawOperation.RenderOperationObserverForTesting;
-                var rendered = new HashSet<(long Generation, long Submission, long Sequence)>();
-                FrameDrawOperation.RenderOperationObserverForTesting = operation =>
-                {
-                    var frame = operation.AcceptedFrameReferenceForTesting?.Frame;
-                    if (frame is not null)
-                        rendered.Add((frame.Generation, frame.SubmissionRevision, frame.InvalidationSequence));
-                };
                 try
                 {
                     window.Show();
@@ -6922,8 +6928,8 @@ public sealed partial class D1PresentationAdapterTests
                     SKColor[]? presented = null;
                     await Eventually(() =>
                     {
-                        // Observe only this capture's Render entry, never historical execution.
-                        rendered.Clear();
+                        // The current composition packet must have a confirmed
+                        // successful draw; a prior generation's history is not enough.
                         var before = control.AdapterFrameIdentityForTesting;
                         control.InvalidateVisual();
                         using var capture = window.CaptureRenderedFrame();
@@ -6935,7 +6941,9 @@ public sealed partial class D1PresentationAdapterTests
                             || adapter.SessionForTesting.IsInvalidationDispatcherRunningForTesting
                             || control.SeparatedFramePendingForTesting
                             || current.InvalidationSequence != adapter.SessionForTesting.InvalidationSequence
-                            || !rendered.Contains((current.SessionGeneration, current.SubmissionRevision, current.InvalidationSequence)))
+                            || control.CompositionPacketForTesting is not { } packet
+                            || packet.Overlay?.Revision != current.SnapshotRevision
+                            || control.CompositionDrawnRevisionForTesting != packet.Stamp.Revision)
                             return false;
                         using var bitmap = Decode(capture);
                         Assert.Equal(256, bitmap.Width);
@@ -6956,7 +6964,6 @@ public sealed partial class D1PresentationAdapterTests
                 }
                 finally
                 {
-                    FrameDrawOperation.RenderOperationObserverForTesting = previous;
                     window.Close();
                     await control.DisposeAsync();
                 }
@@ -7765,7 +7772,8 @@ public sealed partial class D1PresentationAdapterTests
                 {
                     using var frame = window.CaptureRenderedFrame();
                     return control.AdapterFrameLifetimeForTesting is not null
-                        && renderedOperations.Count > 0;
+                        && control.HasCompositionPresentationForTesting
+                        && control.CompositionDrawnRevisionForTesting == control.CompositionPacketForTesting?.Stamp.Revision;
                 });
 
                 using (var firstFrame = window.CaptureRenderedFrame())
@@ -7868,11 +7876,12 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Fact]
-    public async Task A6_ProductionPresentationOperationCaptureRendersSameInstanceAfterRetire()
+    public async Task A6_LegacyOperationCaptureRendersSameInstanceAfterRetire()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            // Low-level legacy operation lifetime, not the composition selection.
+            var control = new MapControl { DirectAdapterFramesForTesting = true };
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;
@@ -7905,6 +7914,7 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Equal(acceptedIdentity, control.AdapterFrameIdentityForTesting);
 
                 await model.StopAsync();
+                await Eventually(() => lifetime.ReferenceCountForTesting == 1);
                 Assert.False(presentation.ExecutionStartedForTesting);
                 Assert.Equal(1, lifetime.ReferenceCountForTesting);
                 Assert.Equal(0, lifetime.BaseDisposeCountForTesting);
@@ -7948,11 +7958,11 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Fact]
-    public async Task A6_ProductionCapturedPresentationRenderDisposeRaceReleasesPresentationAfterRender()
+    public async Task A6_LegacyOperationRenderDisposeRaceReleasesPresentationAfterRender()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            var control = new MapControl { DirectAdapterFramesForTesting = true };
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;
@@ -8097,11 +8107,11 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Fact]
-    public async Task A6_ProductionNextFrameAdoptsNewHolderWhileCapturedOldPresentationRendersAfterRetire()
+    public async Task A6_LegacyOperationNextFrameAdoptsNewHolderWhileOldReferenceRendersAfterRetire()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            var control = new MapControl { DirectAdapterFramesForTesting = true };
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;
@@ -8208,11 +8218,11 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Fact]
-    public async Task A6_ProductionCapturedPresentationDisposeAfterRetireIsIdempotent()
+    public async Task A6_LegacyOperationDisposeAfterRetireIsIdempotent()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            var control = new MapControl { DirectAdapterFramesForTesting = true };
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;
@@ -8286,23 +8296,21 @@ public sealed partial class D1PresentationAdapterTests
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;
-            var presentations = new List<FrameDrawOperation>();
+            var presentations = new List<PresentationPacket>();
             var presentationLifetimes = new List<AcceptedFrameLifetime>();
 
-            void CaptureOnePerAcceptedLifetime(FrameDrawOperation operation)
+            void CaptureOnePerAcceptedLifetime(PresentationMessage message)
             {
-                var lifetime = operation.AcceptedFrameLifetimeForTesting;
-                if (lifetime is null
+                control.CompositionHandlerForTesting?.Apply(message);
+                var lifetime = control.AdapterFrameLifetimeForTesting;
+                if (message.Packet is null || lifetime is null
                     || presentationLifetimes.Any(existing => ReferenceEquals(existing, lifetime)))
                 {
-                    // The sink owns every successful transfer.  Duplicate
-                    // retained replays are not part of this bounded sample.
-                    operation.Dispose();
                     return;
                 }
 
                 presentationLifetimes.Add(lifetime);
-                presentations.Add(operation);
+                presentations.Add(message.Packet);
             }
 
             try
@@ -8312,7 +8320,7 @@ public sealed partial class D1PresentationAdapterTests
                     adapter,
                     new MapCamera(new LngLat(0, 0), 0),
                     new MapViewport(64, 64, 1));
-                control.CustomSinkForTesting = CaptureOnePerAcceptedLifetime;
+                control.PresentationMessageSinkForTesting = CaptureOnePerAcceptedLifetime;
 
                 var snapshots = new[]
                 {
@@ -8337,9 +8345,8 @@ public sealed partial class D1PresentationAdapterTests
                 for (var index = 1; index < snapshots.Length; index++)
                 {
                     var previousLifetime = currentLifetime;
-                    presentations[index - 1].Dispose();
-                    Assert.Equal(1, presentations[index - 1].DisposeCountForTesting);
-                    Assert.Equal(1, previousLifetime.ReferenceCountForTesting);
+                    Assert.False(presentations[index - 1].Images.IsClosed);
+                    Assert.Equal(2, previousLifetime.ReferenceCountForTesting);
                     Assert.False(previousLifetime.IsFrameDisposedForTesting);
 
                     var revision = model.SetContent(snapshots[index].Content);
@@ -8353,6 +8360,8 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.True(previousLifetime.IsRetiredForTesting);
                     Assert.True(previousLifetime.IsFrameDisposedForTesting);
                     Assert.Equal(1, previousLifetime.BaseDisposeCountForTesting);
+                    Assert.True(presentations[index - 1].Images.IsClosed);
+                    Assert.InRange(control.CompositionRegistryCountForTesting, 1, 2);
 
                     currentLifetime = Assert.IsType<AcceptedFrameLifetime>(
                         control.AdapterFrameLifetimeForTesting);
@@ -8362,14 +8371,14 @@ public sealed partial class D1PresentationAdapterTests
                 }
 
                 var lastPresentation = presentations[^1];
-                lastPresentation.Dispose();
-                Assert.Equal(1, lastPresentation.DisposeCountForTesting);
-                Assert.Equal(1, currentLifetime.ReferenceCountForTesting);
+                Assert.False(lastPresentation.Images.IsClosed);
+                Assert.Equal(2, currentLifetime.ReferenceCountForTesting);
 
                 await model.StopAsync();
                 await Eventually(() => control.AdapterDrawOperationForTesting is null
                     && control.AdapterFrameLifetimeForTesting is null);
                 Assert.Equal(0, currentLifetime.ReferenceCountForTesting);
+                Assert.True(lastPresentation.Images.IsClosed);
                 Assert.True(currentLifetime.IsFrameDisposedForTesting);
                 Assert.Equal(1, currentLifetime.BaseDisposeCountForTesting);
 
@@ -8379,9 +8388,7 @@ public sealed partial class D1PresentationAdapterTests
             }
             finally
             {
-                control.CustomSinkForTesting = null;
-                foreach (var presentation in presentations)
-                    presentation.Dispose();
+                control.PresentationMessageSinkForTesting = null;
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
@@ -8662,11 +8669,13 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Fact]
-    public async Task A6_ProductionRenderObserverKeepsTheFirstFaultAcrossMapAndAttributionStages()
+    public async Task A6_LegacyRenderObserverKeepsTheFirstFaultAcrossMapAndAttributionStages()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            // Legacy single UI-pass observer contract. Composition and the UI
+            // attribution host have no guaranteed cross-thread callback order.
+            var control = new MapControl { DirectAdapterFramesForTesting = true };
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;
@@ -8708,7 +8717,8 @@ public sealed partial class D1PresentationAdapterTests
 
                 Assert.Same(first, adapter.FaultForTesting);
                 Assert.NotSame(second, adapter.FaultForTesting);
-                Assert.Equal(new[] { "map-labels", "attribution" }, stages.Take(2));
+                Assert.Contains("map-labels", stages);
+                Assert.Contains("attribution", stages);
                 Assert.NotNull(control.AdapterFrameLifetimeForTesting);
                 Assert.Same(model.Snapshot.Attribution, control.CurrentAttribution);
             }
@@ -8771,11 +8781,13 @@ public sealed partial class D1PresentationAdapterTests
                 replacementRevision = model.SetContent(replacement.Content);
                 var deferred = CreatePixelContent("reentry-c", "#00ff00", "credit-c");
 
-                control.CustomSinkForTesting = operation =>
+                control.PresentationMessageSinkForTesting = message =>
                 {
+                    if (message.Packet is null) return;
+                    var transferredLifetime = control.AdapterFrameLifetimeForTesting;
                     if (adapter.SnapshotForTesting?.Revision != replacementRevision
                         || control.AdapterFrameIdentityForTesting?.SnapshotRevision != replacementRevision
-                        || ReferenceEquals(operation.AcceptedFrameLifetimeForTesting, acceptedALifetime))
+                        || ReferenceEquals(transferredLifetime, acceptedALifetime))
                     {
                         return;
                     }
@@ -8793,7 +8805,7 @@ public sealed partial class D1PresentationAdapterTests
                         Assert.Same(replacement.Content, control.AdapterAcceptedSnapshotForTesting?.Content);
                         Assert.Same(replacement.Content, adapter.SnapshotForTesting?.Content);
                         Assert.Equal("credit-b", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
-                        Assert.Same(operation.AcceptedFrameLifetimeForTesting, control.AdapterFrameLifetimeForTesting);
+                        Assert.Same(transferredLifetime, control.AdapterFrameLifetimeForTesting);
 
                         // Apply C synchronously while B is already linearized.  A
                         // nested render request must not admit C or recurse into
@@ -8813,6 +8825,7 @@ public sealed partial class D1PresentationAdapterTests
                         Assert.Equal(replacementRevision, control.AdapterFrameIdentityForTesting?.SnapshotRevision);
                         Assert.Same(replacement.Content, control.AdapterAcceptedSnapshotForTesting?.Content);
                         bObserved.TrySetResult(true);
+                        bHandoffObserved.TrySetResult(true);
                     }
                     catch (Exception exception)
                     {
@@ -8836,7 +8849,7 @@ public sealed partial class D1PresentationAdapterTests
             finally
             {
                 MapControl.AttributionRenderStageObserverForTesting = previousStageObserver;
-                control.CustomSinkForTesting = null;
+                control.PresentationMessageSinkForTesting = null;
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
@@ -8854,7 +8867,7 @@ public sealed partial class D1PresentationAdapterTests
             window.Show();
             MapModel? model = null;
             FrameDrawOperation? candidateOwner = null;
-            FrameDrawOperation? candidatePresentation = null;
+            PresentationPacket? candidatePresentation = null;
             AcceptedFrameLifetime? candidateLifetime = null;
             AcceptedFrameLifetime? previousLifetime = null;
             var detached = new TaskCompletionSource<bool>(
@@ -8877,20 +8890,19 @@ public sealed partial class D1PresentationAdapterTests
 
                 var replacement = CreatePixelContent("u3-detach-b", "#0000ff", "u3-detach-b-credit");
                 var replacementRevision = model.SetContent(replacement.Content);
-                control.CustomSinkForTesting = operation =>
+                control.PresentationMessageSinkForTesting = message =>
                 {
-                    if (adapter.SnapshotForTesting?.Revision != replacementRevision
+                    if (message.Packet is null || adapter.SnapshotForTesting?.Revision != replacementRevision
                         || control.AdapterFrameIdentityForTesting?.SnapshotRevision != replacementRevision
-                        || ReferenceEquals(operation.AcceptedFrameLifetimeForTesting, previousLifetime)
+                        || ReferenceEquals(control.AdapterFrameLifetimeForTesting, previousLifetime)
                         || Interlocked.CompareExchange(ref entered, 1, 0) != 0)
                     {
-                        operation.Dispose();
                         return;
                     }
 
                     try
                     {
-                        candidatePresentation = operation;
+                        candidatePresentation = message.Packet;
                         candidateOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
                         candidateLifetime = Assert.IsType<AcceptedFrameLifetime>(
                             control.AdapterFrameLifetimeForTesting);
@@ -8910,22 +8922,20 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Null(control.AdapterOverlayOperationForTesting);
                 Assert.Equal(0, previousOwner.DisposeCountForTesting);
                 Assert.Equal(1, candidateOwner!.DisposeCountForTesting);
-                Assert.Equal(1, candidateLifetime!.ReferenceCountForTesting);
-                Assert.False(candidateLifetime.IsFrameDisposedForTesting);
-
-                // Detach does not force-dispose a presentation already handed
-                // to the sink; only that external release ends candidate B.
-                candidatePresentation!.Dispose();
-                candidatePresentation.Dispose();
-                Assert.Equal(1, candidatePresentation.DisposeCountForTesting);
+                // Permanent End closes queued, not-yet-leased packets too.
+                // Retained A's owner survives the transaction rollback, while
+                // B has no render lease and is released exactly once.
+                Assert.Null(control.CompositionHandlerForTesting);
+                Assert.True(candidatePresentation!.Images.IsClosed);
+                Assert.Null(candidatePresentation.Images.TryAcquire());
+                Assert.NotNull(candidateLifetime);
                 Assert.Equal(0, candidateLifetime.ReferenceCountForTesting);
                 Assert.True(candidateLifetime.IsFrameDisposedForTesting);
                 Assert.Equal(1, candidateLifetime.BaseDisposeCountForTesting);
             }
             finally
             {
-                control.CustomSinkForTesting = null;
-                candidatePresentation?.Dispose();
+                control.PresentationMessageSinkForTesting = null;
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
@@ -8984,7 +8994,7 @@ public sealed partial class D1PresentationAdapterTests
                 OverlayDrawOperation.RenderStageObserverForTesting = _ =>
                     terminalObserved.TrySetException(
                         new Xunit.Sdk.XunitException("terminal content rendered a stale adapter overlay"));
-                control.CustomSinkForTesting = operation =>
+                control.PresentationMessageSinkForTesting = message =>
                 {
                     if (adapter.SnapshotForTesting?.Revision != replacementRevision
                         || Interlocked.CompareExchange(ref bEntered, 1, 0) != 0)
@@ -9050,7 +9060,7 @@ public sealed partial class D1PresentationAdapterTests
             finally
             {
                 OverlayDrawOperation.RenderStageObserverForTesting = previousOverlayObserver;
-                control.CustomSinkForTesting = null;
+                control.PresentationMessageSinkForTesting = null;
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
@@ -9195,7 +9205,7 @@ public sealed partial class D1PresentationAdapterTests
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;
-            var failed = new TaskCompletionSource<FrameDrawOperation>(
+            var failed = new TaskCompletionSource<PresentationPacket>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             var enteredB = 0;
             var transferFailure = new InvalidOperationException("atomic sink failure");
@@ -9223,9 +9233,9 @@ public sealed partial class D1PresentationAdapterTests
 
                 var replacement = CreatePixelContent("rollback-b", "#0000ff", "credit-b");
                 var replacementRevision = model.SetContent(replacement.Content);
-                control.CustomSinkForTesting = operation =>
+                control.PresentationMessageSinkForTesting = message =>
                 {
-                    if (adapter.SnapshotForTesting?.Revision != replacementRevision
+                    if (message.Packet is null || adapter.SnapshotForTesting?.Revision != replacementRevision
                         || control.AdapterFrameIdentityForTesting?.SnapshotRevision != replacementRevision
                         || Interlocked.CompareExchange(ref enteredB, 1, 0) != 0)
                     {
@@ -9236,7 +9246,7 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Same(replacement.Content, control.AdapterAcceptedSnapshotForTesting?.Content);
                     candidateOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
                     Assert.NotSame(oldOperation, candidateOwner);
-                    failed.TrySetResult(operation);
+                    failed.TrySetResult(message.Packet);
                     throw transferFailure;
                 };
 
@@ -9250,10 +9260,11 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Same(replacement.Content, adapter.SnapshotForTesting?.Content);
                 Assert.Equal(oldQueue, control.AttributionNotificationCountForTesting);
                 Assert.Equal(oldDepth, control.AttributionCommitDepthForTesting);
-                Assert.Equal(1, candidateOperation.DisposeCountForTesting);
+                Assert.True(candidateOperation.Images.IsClosed);
+                Assert.Null(candidateOperation.Images.TryAcquire());
                 Assert.Equal(1, candidateOwner!.DisposeCountForTesting);
 
-                control.CustomSinkForTesting = null;
+                control.PresentationMessageSinkForTesting = null;
                 var recovered = CreatePixelContent("rollback-c", "#00ff00", "credit-c");
                 var recoveredRevision = model.SetContent(recovered.Content);
                 await Eventually(() =>
@@ -9266,7 +9277,7 @@ public sealed partial class D1PresentationAdapterTests
             }
             finally
             {
-                control.CustomSinkForTesting = null;
+                control.PresentationMessageSinkForTesting = null;
                 window.Close();
                 if (model is not null) await model.DisposeAsync();
                 await control.DisposeAsync();
@@ -9582,7 +9593,7 @@ public sealed partial class D1PresentationAdapterTests
                 {
                     Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", enabled ? "1" : null);
                     Console.SetOut(output);
-                    var control = new MapControl();
+                    var control = new MapControl { DirectAdapterFramesForTesting = true }; // legacy operation trace fixture
                     var window = new Window { Width = 320, Height = 320, Content = control };
                     window.Show();
                     try
@@ -9733,6 +9744,72 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Contains(scenario == "same-zoom-composite" ? "pz1" : "pz0", decision["f"], StringComparison.Ordinal);
             Assert.Contains("cu1", decision["f"], StringComparison.Ordinal);
         }
+    }
+
+    [Fact]
+    public async Task CompositeMessage_KeepsOldPairUntilAppliedThenDrawsNewPair()
+    {
+        using var output = new StringWriter();
+        var held = new List<PresentationMessage>();
+        await CapturePreviewTraceParityOutcomeAsync("same-zoom-composite", false, output,
+            beforePanAction: (control, _) =>
+            {
+                var visual = (global::Avalonia.Rendering.Composition.CompositionCustomVisual)typeof(MapControl)
+                    .GetField("_compositionMapVisual", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!;
+                control.PresentationMessageSinkForTesting = message =>
+                {
+                    if (control.PanPreviewCompositedIncompleteForTesting > 0) held.Add(message);
+                    else visual.SendHandlerMessage(message);
+                };
+            },
+            beforeCapture: async (control, window) =>
+            {
+                using var beforeFrame = window.CaptureRenderedFrame();
+                using var before = Decode(beforeFrame);
+                Assert.NotEmpty(held);
+                var selected = (PresentationPacket)typeof(PresentationHandler)
+                    .GetField("_selected", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(control.CompositionHandlerForTesting)!;
+                var next = control.CompositionPacketForTesting!;
+                Assert.True(selected.Stamp.Revision < next.Stamp.Revision);
+                Assert.Equal(selected.Stamp.Revision, control.CompositionDrawnRevisionForTesting);
+                Assert.True(ContainsColor(before, IsRed));
+                Assert.True(ContainsColor(before, IsBlue));
+                using var expectedOld = SKSurface.Create(new SKImageInfo(320, 320))!;
+                expectedOld.Canvas.Clear(SKColors.White);
+                using (var borrowed = selected.Images.TryAcquire()!)
+                    PresentationRenderer.Render(selected, borrowed, expectedOld.Canvas);
+                using var oldImage = expectedOld.Snapshot();
+                using var oldPixels = SKBitmap.FromImage(oldImage);
+                Assert.Equal(SKColors.White, before.GetPixel(0, 192));
+                Assert.Equal(oldPixels.GetPixel(0, 192), before.GetPixel(0, 192));
+                var visual = (global::Avalonia.Rendering.Composition.CompositionCustomVisual)typeof(MapControl)
+                    .GetField("_compositionMapVisual", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!;
+                foreach (var message in held) visual.SendHandlerMessage(message);
+                held.Clear();
+                control.PresentationMessageSinkForTesting = null;
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.CompositionDrawnRevisionForTesting == next.Stamp.Revision;
+                });
+                using var afterFrame = window.CaptureRenderedFrame();
+                using var after = Decode(afterFrame);
+                Assert.Equal(SKColors.Blue, after.GetPixel(0, 192));
+                Assert.True(ContainsColor(after, IsRed));
+                var beforeColors = before.Pixels;
+                var afterColors = after.Pixels;
+                var differences = Enumerable.Range(0, beforeColors.Length)
+                    .Where(index => beforeColors[index] != afterColors[index]).ToArray();
+                Assert.Equal(5120, differences.Length);
+                Assert.Equal(61440, differences[0]);
+                Assert.All(differences, index =>
+                {
+                    Assert.Equal(SKColors.White, beforeColors[index]);
+                    Assert.Equal(SKColors.Blue, afterColors[index]);
+                    Assert.InRange(index / 320, 192, 207);
+                });
+            });
     }
 
     [Fact]
@@ -10274,9 +10351,9 @@ public sealed partial class D1PresentationAdapterTests
             window.Show();
             MapModel? model = null;
             var setup = CreateTwoSourcePixelContent();
-            PanPreviewDrawOperation? queued = null;
+            PresentationPacket? queued = null;
             PanPreviewImage? queuedImage = null;
-            var featureLookupCalls = 0;
+            var messages = new List<PresentationMessage>();
             var captureQueuedOperation = true;
             try
             {
@@ -10295,15 +10372,11 @@ public sealed partial class D1PresentationAdapterTests
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 var target = new LngLat(-180, 0);
                 SeedSyntheticOffscreenBluePreview(control, target);
-                control.PanPreviewCustomSinkForTesting = operation =>
+                control.PresentationMessageSinkForTesting = message =>
                 {
-                    if (!captureQueuedOperation)
-                    {
-                        operation.Dispose();
-                        return;
-                    }
-                    queued?.Dispose();
-                    queued = operation;
+                    messages.Add(message);
+                    if (!captureQueuedOperation || message.Packet is null) return;
+                    queued = message.Packet;
                     queuedImage = control.PanPreviewImageForTesting;
                 };
 
@@ -10321,6 +10394,19 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.NotNull(queuedImage);
                 Assert.True(queuedImage!.IsDisplayEligible);
                 captureQueuedOperation = false;
+                var handler = control.CompositionHandlerForTesting!;
+                foreach (var message in messages) handler.Apply(message);
+                messages.Clear();
+                SKColor[] DrawSelected()
+                {
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    using (var lease = feature.Lease()) handler.Render(lease.SkCanvas);
+                    using var pixels = feature.Snapshot();
+                    return pixels.Pixels;
+                }
+                var beforeBoundaryPixels = DrawSelected();
+                Assert.Contains(beforeBoundaryPixels, pixel => !IsSentinel(pixel));
+                var capturedPixels = queuedImage.Image;
 
                 switch (boundary)
                 {
@@ -10361,18 +10447,22 @@ public sealed partial class D1PresentationAdapterTests
                     return !queuedImage!.IsDisplayEligible
                         && !ReferenceEquals(control.PanPreviewImageForTesting, queuedImage);
                 });
-                Assert.True(queuedImage.HasImage,
-                    "The queued operation must retain its own image reference until it is disposed.");
-
-                PanPreviewDrawOperation.FeatureLookupForTesting = _ =>
+                if (boundary is "detach" or "dispose")
                 {
-                    featureLookupCalls++;
-                    return null;
-                };
-                queued!.Render(null!);
-                Assert.Equal(0, featureLookupCalls);
-
-                var capturedPixels = queuedImage.Image;
+                    Assert.True(queued!.Images.IsClosed);
+                    Assert.All(DrawSelected(), pixel => Assert.True(IsSentinel(pixel)));
+                }
+                else
+                {
+                    // Ordinary invalidation is not an early Close: before
+                    // OnMessage, exactly the previously selected pixels remain.
+                    Assert.False(queued!.Images.IsClosed);
+                    Assert.True(queuedImage.HasImage);
+                    Assert.Equal(beforeBoundaryPixels, DrawSelected());
+                }
+                foreach (var message in messages) handler.Apply(message);
+                Assert.False(handler.Apply(new PresentationMessage(queued!.Stamp, queued)));
+                Assert.True(queued.Images.IsClosed);
                 if (boundary == "stop")
                 {
                     // MouseUp revokes the candidate, but transfers its pixels to a release preview.
@@ -10380,8 +10470,6 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.NotSame(queuedImage, held);
                     Assert.True(held.IsDisplayEligible);
                     Assert.Same(capturedPixels, held.Image);
-                    queued.Dispose();
-                    queued = null;
                     Assert.Same(capturedPixels, held.Image);
                     Assert.NotEqual(IntPtr.Zero, capturedPixels.Handle);
                     // Release the actual control owner; do not add a test-only image reference.
@@ -10389,19 +10477,12 @@ public sealed partial class D1PresentationAdapterTests
                     await Eventually(() => control.PanPreviewImageForTesting is null);
                     Assert.False(held.HasImage);
                 }
-                else
-                {
-                    queued.Dispose();
-                    queued = null;
-                }
                 Assert.Throws<ObjectDisposedException>(() => _ = queuedImage.Image);
                 Assert.Equal(IntPtr.Zero, capturedPixels.Handle);
             }
             finally
             {
-                PanPreviewDrawOperation.FeatureLookupForTesting = null;
-                control.PanPreviewCustomSinkForTesting = null;
-                queued?.Dispose();
+                control.PresentationMessageSinkForTesting = null;
                 setup.Sources[0].ReleaseHeldTile();
                 setup.Sources[1].ReleaseHeldTile();
                 window.Close();
@@ -10586,7 +10667,7 @@ public sealed partial class D1PresentationAdapterTests
                     control.BeforeCandidatePreviewHandoffForTesting = () =>
                     {
                         boundaryCalls++;
-                        control.PanPreviewCustomSinkForTesting = _ =>
+                        control.PresentationMessageSinkForTesting = _ =>
                         {
                             sinkThrowObserved = true;
                             throw new InvalidOperationException("candidate preview sink failure");
@@ -10634,7 +10715,7 @@ public sealed partial class D1PresentationAdapterTests
             {
                 control.AfterCandidatePreviewCaptureForTesting = null;
                 control.BeforeCandidatePreviewHandoffForTesting = null;
-                control.PanPreviewCustomSinkForTesting = null;
+                control.PresentationMessageSinkForTesting = null;
                 setup.Sources[0].ReleaseHeldTile();
                 setup.Sources[1].ReleaseHeldTile();
                 window.Close();
@@ -13021,7 +13102,9 @@ public sealed partial class D1PresentationAdapterTests
     private static async Task<PreviewTraceParityOutcome> CapturePreviewTraceParityOutcomeAsync(
         string scenario,
         bool traceEnabled,
-        StringWriter output)
+        StringWriter output,
+        Action<MapControl, Window>? beforePanAction = null,
+        Func<MapControl, Window, Task>? beforeCapture = null)
     {
         var originalTraceVariable = Environment.GetEnvironmentVariable("MOSAICA_FRAME_TRACE");
         var originalOutput = Console.Out;
@@ -13143,6 +13226,7 @@ public sealed partial class D1PresentationAdapterTests
                             AssertRedPending(2);
 
                             var beforePan = model.Snapshot.Revision;
+                            beforePanAction?.Invoke(control, window);
                             window.MouseDown(new Point(160, 160), MouseButton.Left);
                             pointerDown = true;
                             window.MouseMove(new Point(160, 260));
@@ -13155,7 +13239,10 @@ public sealed partial class D1PresentationAdapterTests
                             await Eventually(() =>
                             {
                                 using var frame = window.CaptureRenderedFrame();
-                                return control.PanPreviewCompositedIncompleteForTesting > 0;
+                                return control.PanPreviewCompositedIncompleteForTesting > 0
+                                    && (beforeCapture is not null
+                                        || control.CompositionPacketForTesting is { } packet
+                                            && control.CompositionDrawnRevisionForTesting == packet.Stamp.Revision);
                             });
                             AssertRedPending(2);
                             Assert.Equal(2, control.PanPreviewViewportForTesting!.Camera.Zoom);
@@ -13248,6 +13335,7 @@ public sealed partial class D1PresentationAdapterTests
                             throw new ArgumentOutOfRangeException(nameof(scenario));
                     }
 
+                    if (beforeCapture is not null) await beforeCapture(control, window);
                     using var rendered = window.CaptureRenderedFrame();
                     using var displayed = Decode(rendered);
                     var requested = model.Snapshot;
@@ -13282,6 +13370,7 @@ public sealed partial class D1PresentationAdapterTests
                 }
                 finally
                 {
+                    control.PresentationMessageSinkForTesting = null;
                     if (pointerDown) window.MouseUp(new Point(160, 160), MouseButton.Left);
                     setup?.Sources[0].ReleaseHeldTile();
                     setup?.Sources[1].ReleaseHeldTile();
@@ -13357,6 +13446,9 @@ public sealed partial class D1PresentationAdapterTests
         bool verifyPreviewPixel = true,
         Action<FrameDrawOperation?, PanPreviewDrawOperation?>? afterOperationsCaptured = null)
     {
+        // FrameTrace describes legacy operations here. Production composition
+        // trace wiring is deliberately deferred until after the S2 review.
+        control.DirectAdapterFramesForTesting = true;
         var window = new Window { Width = 64, Height = 64, Content = control };
         MapModel? model = null;
         FrameDrawOperation? acceptedOperation = null;

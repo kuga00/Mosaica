@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 using Avalonia.Controls;
 using Avalonia.Skia;
@@ -411,7 +412,7 @@ public sealed class R0InternalCorrelationTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Pair_generation_acceptance_and_late_presentation_have_distinct_diagnostics(bool separated)
+    public async Task Pair_generation_and_legacy_late_operation_have_distinct_diagnostics(bool separated)
     {
         var observed = new ConcurrentQueue<R0InternalEvent>();
         var queued = new List<FrameDrawOperation>();
@@ -441,12 +442,17 @@ public sealed class R0InternalCorrelationTests
                     await model.StartAsync();
                     await EventuallyAsync(() => control.AdapterFrameIdentityForTesting?.IsComplete == true
                         && !control.SeparatedFramePendingForTesting);
-                    control.CustomSinkForTesting = submitted =>
+                    var traceSink = typeof(MapControl).GetMethod("RecordFrameTrace",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.CreateDelegate<Action<FrameTraceRecord>>(control);
+                    control.TransferPresentationInjectionForTesting = submitted =>
                     {
                         var lifetime = submitted.AcceptedFrameLifetimeForTesting!;
-                        if (lifetime.IsSeparated != separated) { submitted.Dispose(); return; }
-                        // Keep the operation exactly as wired by production.
-                        queued.Add(submitted);
+                        if (lifetime.IsSeparated != separated) return;
+                        // The worker generation/correlation is real. The old
+                        // operation is now a low-level fixture with its own ref;
+                        // it is not a production composition submission.
+                        queued.Add(new FrameDrawOperation(lifetime.TryAcquirePresentationReference()!,
+                            new SizeD(128, 96), submitted.FrameTraceContextForTesting, traceSink));
                     };
                     var cameraA = new MapCamera(new LngLat(0.1, 0.1), 0.25);
                     Assert.True(adapter.RequestCamera(cameraA));
@@ -530,6 +536,7 @@ public sealed class R0InternalCorrelationTests
                 finally
                 {
                     foreach (var item in queued) item.Dispose();
+                    control.TransferPresentationInjectionForTesting = null;
                     window.Close(); await control.DisposeAsync();
                 }
             });

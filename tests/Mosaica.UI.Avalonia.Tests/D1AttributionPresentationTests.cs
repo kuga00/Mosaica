@@ -2,6 +2,7 @@ using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
+using Avalonia.Input;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
@@ -181,11 +182,23 @@ public sealed class D1AttributionPresentationTests
                 await Eventually(() => control.CurrentAttribution is not null
                     && control.AdapterDrawOperationForTesting is not null);
 
+                // An opaque map overlay covers the whole viewport. Attribution
+                // must remain visible above the composition child, not merely be
+                // reported last by the old UI-only stage observer.
+                model.AddOverlay(new MapMarker("under-credit", new LngLat(0, 0),
+                    new MapOverlayColor(0, 255, 0, 255), diameter: 4096));
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.CompositionPacketForTesting?.Overlay?.Overlays.Count == 1;
+                });
+
                 var stages = new List<string>();
                 MapControl.AttributionRenderStageObserverForTesting = stages.Add;
                 control.InvalidateVisual();
                 using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
-                Assert.Equal(new[] { "map-labels", "attribution" }, stages.TakeLast(2));
+                Assert.Contains("attribution", stages);
+                AssertAttributionAboveMap(control, window);
                 Assert.Single(control.AttributionHitTargetsForTesting);
                 var current = control.CurrentAttribution;
 
@@ -195,7 +208,8 @@ public sealed class D1AttributionPresentationTests
                 stages.Clear();
                 control.InvalidateVisual();
                 using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
-                Assert.Equal(new[] { "map-labels", "attribution" }, stages.TakeLast(2));
+                Assert.Contains("attribution", stages);
+                AssertAttributionAboveMap(control, window);
                 Assert.Single(control.AttributionHitTargetsForTesting);
                 current = control.CurrentAttribution;
 
@@ -205,7 +219,8 @@ public sealed class D1AttributionPresentationTests
                 Assert.Same(current, control.CurrentAttribution);
                 stages.Clear();
                 using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
-                Assert.Equal(new[] { "map-labels", "attribution" }, stages.TakeLast(2));
+                Assert.Contains("attribution", stages);
+                AssertAttributionAboveMap(control, window);
                 Assert.Single(control.AttributionHitTargetsForTesting);
 
                 control.Width = 0;
@@ -219,7 +234,8 @@ public sealed class D1AttributionPresentationTests
                 stages.Clear();
                 control.InvalidateVisual();
                 using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
-                Assert.Equal(new[] { "map-labels", "attribution" }, stages.TakeLast(2));
+                Assert.Contains("attribution", stages);
+                AssertAttributionAboveMap(control, window);
                 Assert.Single(control.AttributionHitTargetsForTesting);
                 Assert.Equal("plain credit", Assert.Single(control.CurrentAttribution!.Entries).DisplayText);
             }
@@ -1182,6 +1198,37 @@ public sealed class D1AttributionPresentationTests
                 await control.DisposeAsync();
             }
         });
+    }
+
+    private static void AssertAttributionAboveMap(MapControl control, Window window)
+    {
+        using var frame = window.CaptureRenderedFrame();
+        Assert.NotNull(frame);
+        using var stream = new MemoryStream();
+        frame.Save(stream, global::Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+        stream.Position = 0;
+        using var bitmap = global::SkiaSharp.SKBitmap.Decode(stream)!;
+        Assert.Equal(global::SkiaSharp.SKColors.Lime, bitmap.GetPixel(5, 5));
+        var target = Assert.Single(control.AttributionHitTargetsForTesting);
+        var x = Math.Clamp((int)target.Bounds.Center.X, 0, bitmap.Width - 1);
+        var y = Math.Clamp((int)target.Bounds.Center.Y, 0, bitmap.Height - 1);
+        Assert.NotEqual(global::SkiaSharp.SKColors.Lime, bitmap.GetPixel(x, y));
+        Assert.InRange(target.Bounds.Center.X, 0, control.Bounds.Width);
+        Assert.InRange(target.Bounds.Center.Y, 0, control.Bounds.Height);
+        var launched = false;
+        control.AttributionLauncherForTesting = uri =>
+        {
+            Assert.Equal(target.Uri, uri);
+            launched = true;
+            return Task.FromResult(true);
+        };
+        try
+        {
+            Assert.True(control.TryActivateAttributionAtForTesting(target.Bounds.Center));
+            Assert.True(launched);
+            Assert.Same(control, control.InputHitTest(new Point(5, 5)));
+        }
+        finally { control.AttributionLauncherForTesting = null; }
     }
 
     private static AttributionEntry Entry(string provider, string text, params AttributionLink[] links) =>

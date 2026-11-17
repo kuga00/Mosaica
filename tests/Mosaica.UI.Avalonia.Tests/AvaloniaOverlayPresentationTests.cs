@@ -6,6 +6,8 @@ using Avalonia.Media.Imaging;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using Mosaica.Hosting.Skia;
+using MapFrameInvalidatedEventArgs = Mosaica.Control.MapFrameInvalidatedEventArgs;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using Mosaica.Style;
@@ -171,6 +173,7 @@ public sealed class AvaloniaOverlayPresentationTests
             var control = new MapControl();
             var window = new Window { Width = 80, Height = 80, Content = control };
             var stages = new List<string>();
+            var renderStages = new List<string>();
             var matrices = new List<SKMatrix>();
             var drawMatrices = new List<SKMatrix>();
             var draws = new List<(string Stage, SKColor Color, SKRect Bounds)>();
@@ -181,9 +184,8 @@ public sealed class AvaloniaOverlayPresentationTests
             var renderObservationCompleted = 0;
             var submissionObservationCompleted = 0;
             var previousStage = MapControl.AttributionRenderStageObserverForTesting;
-            var previousMatrix = OverlayDrawOperation.CanvasMatrixForTesting;
-            var previousDraw = OverlayDrawOperation.BeforeDrawForTesting;
-            var previousDrawMatrix = OverlayDrawOperation.DrawCanvasMatrixForTesting;
+            var previousOverlayHooks = SkiaOverlayRenderer.HooksForTesting;
+            var previousAfterMap = PresentationRenderer.AfterMapForTesting;
             window.Show();
             window.SetRenderScaling(2);
             Layout(window, 80, 80);
@@ -207,11 +209,7 @@ public sealed class AvaloniaOverlayPresentationTests
                 });
                 var settledSequence = adapter.SessionForTesting.InvalidationSequence;
                 Assert.Null(control.AdapterOverlayOperationForTesting);
-                var retainedMap = EmptyAdapterOperation();
-                Assert.True(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(true, 1, 0, long.MaxValue),
-                    retainedMap,
-                    model.Snapshot.Attribution));
+                var retainedMap = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
                 Assert.Same(retainedMap, control.AdapterDrawOperationForTesting);
 
                 ulong? targetRevision = null;
@@ -231,8 +229,7 @@ public sealed class AvaloniaOverlayPresentationTests
                             Array.AsReadOnly(stages.ToArray())));
                     }
                 };
-                OverlayDrawOperation.CanvasMatrixForTesting = (matrix, _) => matrices.Add(matrix);
-                OverlayDrawOperation.BeforeDrawForTesting = (stage, path, paint) =>
+                Action<string, SKPath, SKPaint> observeDraw = (stage, path, paint) =>
                 {
                     var draw = (stage, paint.Color, path.Bounds);
                     draws.Add(draw);
@@ -247,7 +244,6 @@ public sealed class AvaloniaOverlayPresentationTests
                             Array.AsReadOnly(draws.ToArray())));
                     }
                 };
-                OverlayDrawOperation.DrawCanvasMatrixForTesting = drawMatrices.Add;
 
                 Assert.Equal(settledSequence, adapter.SessionForTesting.InvalidationSequence);
                 targetRevision = model.ReplaceOverlays([
@@ -259,10 +255,38 @@ public sealed class AvaloniaOverlayPresentationTests
                 Assert.Same(retainedMap, control.AdapterDrawOperationForTesting);
                 Assert.Equal("normal", model.Snapshot.HitTest(new ScreenPoint(40, 40))?.Id);
                 using var frame = Capture(window);
+                await Eventually(() =>
+                {
+                    using var captured = Capture(window);
+                    return control.CompositionPacketForTesting?.Overlay?.Revision == targetRevision;
+                });
+                // UI attribution has its own pass. Map and overlay are verified
+                // together through a real control packet on a native DPI canvas.
+                using var surface = SKSurface.Create(new SKImageInfo(160, 160))!;
+                surface.Canvas.Scale(2);
+                PresentationRenderer.AfterMapForTesting = () =>
+                {
+                    renderStages.Add("map-labels");
+                    matrices.Add(surface.Canvas.TotalMatrix);
+                };
+                SkiaOverlayRenderer.HooksForTesting = new SkiaOverlayRendererTestHooks
+                {
+                    BeforeDraw = (stage, path, paint) =>
+                    {
+                        renderStages.Add("overlay");
+                        drawMatrices.Add(surface.Canvas.TotalMatrix);
+                        observeDraw(stage, path, paint);
+                    },
+                };
+                var packet = control.CompositionPacketForTesting!;
+                var handler = new PresentationHandler(_ => { });
+                handler.Apply(new PresentationMessage(packet.Stamp, packet));
+                Assert.True(handler.Render(surface.Canvas));
                 var rendered = await renderObservation.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 var submitted = await submissionObservation.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-                AssertOrdered(submitted.Stages, "map-labels", "overlay", "attribution");
+                Assert.Contains("attribution", submitted.Stages);
+                AssertOrdered(renderStages, "map-labels", "overlay");
                 Assert.NotEmpty(rendered.Matrices);
                 Assert.Contains(rendered.Draws, draw => draw.Stage == "MarkerFill"
                     && draw.Color == new SKColor(255, 0, 0, 255)
@@ -282,9 +306,8 @@ public sealed class AvaloniaOverlayPresentationTests
             finally
             {
                 MapControl.AttributionRenderStageObserverForTesting = previousStage;
-                OverlayDrawOperation.CanvasMatrixForTesting = previousMatrix;
-                OverlayDrawOperation.BeforeDrawForTesting = previousDraw;
-                OverlayDrawOperation.DrawCanvasMatrixForTesting = previousDrawMatrix;
+                SkiaOverlayRenderer.HooksForTesting = previousOverlayHooks;
+                PresentationRenderer.AfterMapForTesting = previousAfterMap;
                 window.Close();
                 await control.DisposeAsync();
             }

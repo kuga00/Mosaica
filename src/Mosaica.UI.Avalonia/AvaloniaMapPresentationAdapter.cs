@@ -213,6 +213,45 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         lock (_gate) { RevokeImageDisplayLocked(); ClearDrawnMappingLocked(); ClearPreviewDrawnMappingLocked(); }
     }
 
+    // Called only on the UI thread after the handler's successful-draw Post has
+    // passed the control's epoch/revision test. No adapter callback runs on composition.
+    internal void RecordCompositionDrawn(object resource, MapSnapshot? accepted,
+        PresentationPacket packet, PresentationDrawn drawn, LngLat? visualCenter)
+    {
+        if (accepted is null) return;
+        lock (_gate)
+        {
+            if (_disposed || _unavailable || !_attached || _stopped) return;
+            if (resource is AcceptedFrameLifetime lifetime)
+            {
+                _mappingSource = lifetime;
+                var target = new ViewportSnapshot(new CameraState(drawn.Position.Center, drawn.Position.Zoom, 0, Insets.Zero),
+                    new ViewportMetrics(drawn.Position.LogicalSize, drawn.Position.DeviceScale));
+                var rect = packet.Destination;
+                if (packet.Stamp != drawn.Stamp) return; // never combine another revision's crop with this Post
+                var ratio = rect.Width / packet.Source.Width;
+                var fullDestination = new Rect(rect.X - packet.Source.X * ratio, rect.Y - packet.Source.Y * ratio,
+                    lifetime.Frame.Viewport.Metrics.PhysicalSize.Width * ratio,
+                    lifetime.Frame.Viewport.Metrics.PhysicalSize.Height * ratio);
+                _drawnMapping = new(lifetime, accepted, target,
+                    new Size(drawn.Position.LogicalSize.Width, drawn.Position.LogicalSize.Height),
+                    new(fullDestination), packet.ShowLabels, drawn.Stamp.Revision);
+                _heldMappingEligibility ??= new PanPreviewDisplayEligibility();
+            }
+            else if (resource is PanPreviewImage preview)
+            {
+                if (packet.Stamp != drawn.Stamp) return;
+                var visible = new Size(drawn.Position.LogicalSize.Width, drawn.Position.LogicalSize.Height);
+                var context = _previewContext;
+                if (context is null || !ReferenceEquals(context.Source, preview))
+                    _previewContext = context = new(preview, accepted, visible, visualCenter);
+                var rect = packet.Destination;
+                _previewDrawnMapping = new(context, new Rect(rect.X, rect.Y, rect.Width, rect.Height), drawn.Stamp.Revision);
+                _previewHeldEligibility ??= new PanPreviewDisplayEligibility();
+            }
+        }
+    }
+
     private static bool ImageOriginMatches(MapSnapshot snapshot, HostingInputOriginResult result) =>
         TryReadOrigin(snapshot, out var origin) && origin.InputSequence == result.InputSequence
         && snapshot.Revision == result.Revision && snapshot.Camera == result.Camera
@@ -322,6 +361,46 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             return new ReadyImageDisplay(reference, image!,
                 Math.Abs(viewport.Camera.Zoom - reference.Frame.Viewport.Camera.Zoom) <= 1 ? labels : null,
                 viewport, transform, target, _imageEligibility);
+        }
+    }
+
+    internal bool TryGetCompositionImagePlacement(AcceptedFrameReference reference,
+        MapSnapshot? accepted, Size visible, out RetainedImageTransform? transform)
+    {
+        lock (_gate)
+        {
+            transform = null;
+            var current = TryGetReadyImageDisplay(reference, accepted, visible);
+            if (current is not null) { transform = current.Transform; return true; }
+            if (_drawnMapping is not { } held || _heldMappingEligibility is not { IsEligible: true }
+                || !ReferenceEquals(held.Source, reference.Lifetime) || _disposed || _unavailable || !_attached || _stopped
+                || _imageInputState == ImageInputState.Suppressed || held.Visible != visible
+                || accepted is null || _snapshot is null || !SameMappingInputs(held.Accepted, accepted)
+                || !SameMappingInputs(held.Accepted, _snapshot)) return false;
+            transform = held.Transform;
+            return true;
+        }
+    }
+
+    internal Rect? TryGetCompositionPreviewPlacement(PanPreviewImage preview, MapSnapshot? accepted,
+        Size visible, LngLat? visualCenter)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _unavailable || !_attached || _stopped || accepted is null
+                || _snapshot is null || !SameMappingInputs(accepted, _snapshot) || !preview.IsDisplayEligible)
+                return null;
+            if (_previewContext is not { } context || !ReferenceEquals(context.Source, preview)
+                || !ReferenceEquals(context.Accepted, accepted) || context.Visible != visible || context.VisualCenter != visualCenter)
+            {
+                ClearPreviewDrawnMappingLocked();
+                _previewContext = context = new(preview, accepted, visible, visualCenter);
+            }
+            if (TryGetPreviewDisplay(preview, accepted, visible, visualCenter) is { } display)
+                return display.Destination;
+            return _previewDrawnMapping is { } held && ReferenceEquals(held.Context, context)
+                && _previewHeldEligibility is { IsEligible: true } && _imageInputState != ImageInputState.Suppressed
+                ? held.Destination : null;
         }
     }
 
@@ -648,6 +727,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     internal void SetAttached(bool attached)
     {
+        if (!attached) _control.OnCompositionAdapterAttachmentChanged(false);
         if (!attached && _control.TryAbortAdapterTransactionForDetach())
         {
             // The detach abort restores the last accepted frame/capture and
@@ -664,6 +744,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             if (attached && !_stopped)
                 acceptedSnapshot = _control.AdapterAcceptedSnapshotForTesting;
         }
+        if (attached) _control.OnCompositionAdapterAttachmentChanged(true);
         if (!attached)
         {
             _control.RetireAdapterOverlay();
@@ -1431,6 +1512,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (sequenceExhausted) return false;
 
         _control.BeginSingleInput(sequence, viewport is not null);
+        _control.RequestCompositionInputInvalidation(sequence, viewport);
         _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
 
         if (camera is { } cameraValue)
@@ -2025,6 +2107,7 @@ public sealed partial class MapControl
         _interactiveRefresh.CancelWithoutRefresh();
         _controller.Detach();
         RetireAdapterFrame();
+        EnsureCompositionPresentation();
         return adapter;
     }
 
@@ -2059,12 +2142,14 @@ public sealed partial class MapControl
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
         _presentationAdapter!.SetAttached(true);
+        EnsureCompositionPresentation();
         return true;
     }
 
     private bool DetachPresentationAdapter()
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
+        EndCompositionPresentation(PresentationInvalidation.Detach);
         ClearPanPreview();
         _presentationAdapter!.SetAttached(false);
         return true;
@@ -2540,7 +2625,13 @@ public sealed partial class MapControl
                         Bounds.Size)));
             if (candidateTraceContext is { } transferTrace)
                 RecordFrameTrace(transferTrace.Event(FrameTraceStage.Transfer, FrameTraceReason.Started));
-            TransferAdapterPresentation(presentationOperation, CustomSinkForTesting ?? context.Custom);
+            if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
+            {
+                if (!SendCompositionFrame(lifetime, candidate.Snapshot))
+                    throw new InvalidOperationException("Candidate images were not ready for composition.");
+                presentationOperation.Dispose();
+            }
+            else TransferAdapterPresentation(presentationOperation, CustomSinkForTesting ?? context.Custom);
             transferSucceeded = true;
             if (candidateTraceContext is { } transferredTrace)
                 RecordFrameTrace(transferredTrace.Event(
@@ -2631,6 +2722,10 @@ public sealed partial class MapControl
         }
         finally
         {
+            // A composition send uses only the ready images' independent box;
+            // the legacy pre-handoff marker must also be released when that
+            // send throws after the accepted transaction has been installed.
+            if (!transferSucceeded) presentation?.Dispose();
             if (separated is not null && !keepSeparated) FinishSeparatedFrame(separated);
         }
         return true;
@@ -2657,6 +2752,15 @@ public sealed partial class MapControl
 
         if (_adapterFrameOwner is { } lifetime)
         {
+            if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
+            {
+                using var reference = lifetime.TryAcquirePresentationReference();
+                if (reference is null || _adapterAcceptedSnapshot is not { } snapshot) return;
+                _presentationAdapter!.TryGetCompositionImagePlacement(reference, snapshot, Bounds.Size, out var transform);
+                if (transform is null && System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) != 0) return;
+                SendCompositionFrame(lifetime, snapshot, transform);
+                return;
+            }
             var presentationReference = lifetime.TryAcquirePresentationReference();
             if (presentationReference is null) return;
             var traceContext = _frameTraceCollector is not null && _adapterFrameIdentity is { } identity
@@ -2844,6 +2948,11 @@ public sealed partial class MapControl
             preview?.InvalidateDisplayEligibility();
         preview?.Dispose();
         retainedBase?.Dispose();
+        // The temporary candidate has no valid accepted-frame fallback. Its
+        // old eligibility bit is no longer consulted by native composition;
+        // carry that loss of display permission through the one message stream.
+        if (wasTemporaryCandidatePreview && suppressAcceptedFrame)
+            InvalidateCompositionSelection(PresentationInvalidation.Input);
     }
 
     private bool TryCaptureCurrentCandidatePreview(AdapterFrameCandidate candidate)
@@ -3144,10 +3253,14 @@ public sealed partial class MapControl
         var ordinaryPreview = !_isPanning && !_panPreviewMovementDisabled
             && _panPreviewCandidateIdentity is null && !_panPreviewHeldForBuffer && _panReleaseSnapshot is null;
         if (!ordinaryPreview) _presentationAdapter?.ClearPreviewDrawnMapping();
-        var mapping = ordinaryPreview ? _presentationAdapter?.TryGetPreviewRenderMapping(
+        var composition = HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting;
+        var mapping = ordinaryPreview && !composition ? _presentationAdapter?.TryGetPreviewRenderMapping(
             preview, _adapterAcceptedSnapshot, Bounds.Size, _panPreviewVisualCenter) : null;
+        var compositionRect = ordinaryPreview && composition
+            ? _presentationAdapter?.TryGetCompositionPreviewPlacement(preview, _adapterAcceptedSnapshot, Bounds.Size, _panPreviewVisualCenter)
+            : null;
         if (_panPreviewMovementDisabled && display is null) return;
-        var imageRect = mapping?.Destination ?? display?.Destination ?? PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
+        var imageRect = compositionRect ?? mapping?.Destination ?? display?.Destination ?? PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
         var intersects = imageRect.Right > 0 && imageRect.Bottom > 0
             && imageRect.X < Bounds.Width && imageRect.Y < Bounds.Height;
         if (traceContext is { } imageTrace)
@@ -3181,27 +3294,29 @@ public sealed partial class MapControl
                 return;
             }
         }
-        var operation = new PanPreviewDrawOperation(
-            preview,
-            offset,
-            Bounds.Size,
-            traceContext,
-            FrameTraceSink,
-            display,
-            mapping);
+        PanPreviewDrawOperation? operation = null;
         var isTemporaryCandidatePreview = _panPreviewCandidateIdentity is not null;
         if (traceContext is { } transferTrace)
             RecordFrameTrace(transferTrace.Event(FrameTraceStage.Transfer, FrameTraceReason.Started));
         try
         {
-            (PanPreviewCustomSinkForTesting ?? context.Custom)(operation);
+            if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
+            {
+                SendCompositionPreview(preview, imageRect);
+            }
+            else
+            {
+                operation = new PanPreviewDrawOperation(preview, offset, Bounds.Size,
+                    traceContext, FrameTraceSink, display, mapping);
+                (PanPreviewCustomSinkForTesting ?? context.Custom)(operation);
+            }
             if (traceContext is { } successTrace)
                 RecordFrameTrace(successTrace.Event(
                     FrameTraceStage.Transfer, FrameTraceReason.TransferSuccess));
         }
         catch (Exception exception)
         {
-            operation.Dispose();
+            operation?.Dispose();
             if (traceContext is { } failedTrace)
                 RecordFrameTrace(failedTrace.Event(
                     FrameTraceStage.Transfer,
@@ -3491,6 +3606,7 @@ public sealed partial class MapControl
 
     internal void RenderAdapterOverlay(DrawingContext context)
     {
+        if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting) return;
         if (_panPreviewImage is not null) return;
         if (_adapterOverlayOperation is not { } operation) return;
         context.Custom(operation);
@@ -3536,6 +3652,7 @@ public sealed partial class MapControl
     internal void RetireAdapterFrame()
     {
         EnsureUiThread();
+        InvalidateCompositionSelection(PresentationInvalidation.Stop);
         _singlePendingInput = null;
         _presentationAdapter?.RevokeRetainedImageDisplay();
         ClearPanPreview();
@@ -3598,6 +3715,7 @@ public sealed partial class MapControl
     {
         EnsureUiThread();
         if (!ReferenceEquals(_presentationAdapter, adapter)) return;
+        EndCompositionPresentation(PresentationInvalidation.Dispose);
         RetireAdapterFrame();
         _presentationAdapter = null;
         if (!_disposed) _presentationMode = MapPresentationMode.AdapterVacant;

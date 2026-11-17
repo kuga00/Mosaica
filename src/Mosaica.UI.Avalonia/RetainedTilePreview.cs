@@ -46,13 +46,17 @@ public sealed partial class MapControl
 
     private void RetireTilePreview(bool invalidateDisplay = true)
     {
+        SkiaTileImageScene? retired;
         lock (_tilePreviewGate)
         {
             if (invalidateDisplay) InvalidateTilePreviewDisplay();
-            _tilePreviewScene?.Dispose();
+            retired = _tilePreviewScene;
             _tilePreviewScene = null;
             _tilePreviewWork = null;
         }
+        retired?.Dispose();
+        if (invalidateDisplay && retired is not null && ReferenceEquals(retired, _compositionResourceIdentity))
+            InvalidateCompositionSelection(PresentationInvalidation.Input);
     }
 
     // Only a captured-pointer pan uses this temporary display. Its live target is
@@ -81,6 +85,8 @@ public sealed partial class MapControl
             || !transform.Destination.Contains(new Rect(Bounds.Size))) return false;
 
         SkiaTileImageScene? acquired = null;
+        SkiaTileImageScene? retired = null;
+        SkiaTileImageScene? displayedScene = null;
         RetainedTileDrawOperation? operation = null;
         try
         {
@@ -97,7 +103,8 @@ public sealed partial class MapControl
             {
                 if (acquired is not null)
                 {
-                    RetireTilePreview(invalidateDisplay: !CanKeepTilePreviewDisplay(work, target));
+                    if (!CanKeepTilePreviewDisplay(work, target)) InvalidateTilePreviewDisplay();
+                    retired = _tilePreviewScene;
                     _tilePreviewScene = acquired;
                     acquired = null;
                     _tilePreviewWork = work;
@@ -106,20 +113,26 @@ public sealed partial class MapControl
                 _tilePreviewContent = content;
                 _tilePreviewAdapter = adapter;
                 eligibility.Update(target);
-                operation = new RetainedTileDrawOperation(_tilePreviewScene!.AcquireReference(),
-                    Bounds.Size, eligibility, drawnViewport =>
+                if (!HasCompositionPresentationForTesting || DirectAdapterFramesForTesting)
+                    operation = new RetainedTileDrawOperation(_tilePreviewScene!.AcquireReference(),
+                        Bounds.Size, eligibility, drawnViewport =>
                     {
                         if (!eligibility.IsEligible) return;
                         Interlocked.Increment(ref RetainedTilePreviewDrawsForTesting);
                         RetainedTilePreviewViewportForTesting = drawnViewport;
                     });
+                displayedScene = _tilePreviewScene;
             }
             if (!work.IsValid || !adapter.IsFrameCurrent(work.Candidate.Identity))
             {
                 InvalidateTilePreviewDisplay();
                 return false;
             }
-            (RetainedTileSinkForTesting ?? context.Custom)(operation);
+            if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
+            {
+                SendCompositionScene(displayedScene!, target, snapshot);
+            }
+            else (RetainedTileSinkForTesting ?? context.Custom)(operation!);
             operation = null;
             return true;
         }
@@ -128,7 +141,7 @@ public sealed partial class MapControl
             adapter.RecordRenderStageFault(error);
             return true; // Never overlay old geometry after a possibly accepted handoff.
         }
-        finally { operation?.Dispose(); acquired?.Dispose(); }
+        finally { operation?.Dispose(); acquired?.Dispose(); retired?.Dispose(); }
     }
 }
 

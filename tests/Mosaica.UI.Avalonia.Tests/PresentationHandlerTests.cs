@@ -10,6 +10,25 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed partial class PresentationHandlerTests
 {
+    [Fact]
+    public Task EndReenteringSendThenThrowingPreservesOriginalFaultAndClosesBox() => Stage1AcceptanceTests.RunOnUiThread(() =>
+    {
+        PresentationRegistry? registry = null;
+        var failure = new InvalidOperationException("send after reentrant End");
+        registry = new PresentationRegistry(message =>
+        {
+            if (message.Ended) return;
+            registry!.End(new(2, 2));
+            throw failure;
+        });
+        var packet = Packet(1, MapA, OverlayA);
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => registry.Send(new(packet.Stamp, packet))));
+        Assert.Equal(0, registry.Count);
+        Assert.True(packet.Images.IsClosed);
+        Assert.Null(packet.Images.TryAcquire());
+        return Task.CompletedTask;
+    });
+
     private static readonly PresentationPosition Position = new(new WorldXY(0, 0), 12, new SizeD(64, 64), 1);
     private static readonly SKColor MapA = new(255, 0, 0, 128), MapB = new(0, 0, 255, 128);
     private static readonly MapOverlayColor OverlayA = new(255, 255, 0, 128), OverlayB = new(0, 255, 0, 128);

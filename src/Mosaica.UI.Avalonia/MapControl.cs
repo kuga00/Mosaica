@@ -983,7 +983,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        StopPointerInteraction(refreshCoverage: true);
+        StopPointerInteraction(refreshCoverage: true, ordinaryRelease: true);
         e.Handled = true;
     }
 
@@ -1822,11 +1822,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    private void StopPointerInteraction(bool refreshCoverage)
+    private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
     {
         // Ending a pan changes acquisition rights, not necessarily the final
         // Single's immutable rendering inputs. Request outcome decides that.
-        InvalidatePanBufferGeneration(preserveSingle: _isPanning && !_disposed);
+        InvalidatePanBufferGeneration(preserveSingle: _isPanning && !_disposed,
+            preserveReleasePresentation: ordinaryRelease);
         var finalInputCenter = _panInputCenter;
         var hadPreview = _panPreviewImage is not null && !_panPreviewMovementDisabled;
         if (hadPreview)
@@ -1838,7 +1839,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
                 _panReleaseRequestInProgress = _panReleaseSnapshot is not null;
                 try
                 {
-                    if (_presentationAdapter?.RequestCamera(camera) != true)
+                    if ((ordinaryRelease ? _presentationAdapter?.RequestReleaseCamera(camera)
+                        : _presentationAdapter?.RequestCamera(camera)) != true)
                         ClearPanPreview();
                 }
                 finally { _panReleaseRequestInProgress = false; }
@@ -1852,7 +1854,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
         if (!hadPreview && _presentationMode == MapPresentationMode.AdapterLive
             && finalInputCenter is { } finalCenter)
-            _presentationAdapter?.RequestCamera(new MapCamera(finalCenter, Zoom));
+        {
+            var camera = new MapCamera(finalCenter, Zoom);
+            if (ordinaryRelease) _presentationAdapter?.RequestReleaseCamera(camera);
+            else _presentationAdapter?.RequestCamera(camera);
+        }
         var pointer = _activePointer;
         _isPanning = false;
         _panFinalFramePending = hadPreview && _panPreviewImage is not null;

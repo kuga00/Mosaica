@@ -99,10 +99,11 @@ public sealed partial class MapControl
         internal void OnDispatcherShutdown(object? sender, EventArgs args) => Invalidate();
     }
 
-    private void InvalidatePanBufferGeneration(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false)
+    private void InvalidatePanBufferGeneration(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false,
+        bool preserveReleasePresentation = false)
     {
         InvalidateFrameAcquisition();
-        RetireTilePreview();
+        RetireTilePreview(invalidateDisplay: !preserveReleasePresentation);
         Volatile.Read(ref _panBufferWork)?.Invalidate();
         InvalidateSeparatedFrameGeneration(reappliedSnapshot, preserveSingle);
         if (Dispatcher.UIThread.CheckAccess()) ClearPendingProgress();

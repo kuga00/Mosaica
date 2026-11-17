@@ -769,6 +769,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal bool RequestCamera(MapCamera camera) =>
         EmitInput(camera, null, null);
 
+    internal bool RequestReleaseCamera(MapCamera camera) =>
+        EmitInput(camera, null, null, ordinaryRelease: true);
+
     internal bool RequestViewport(MapViewport viewport) =>
         EmitInput(null, viewport, null);
 
@@ -1463,7 +1466,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         _hasOutstandingPanBufferSubmission = false;
     }
 
-    private bool EmitInput(MapCamera? camera, MapViewport? viewport, (double ZoomDelta, ScreenPoint Anchor)? relativeZoom)
+    private bool EmitInput(MapCamera? camera, MapViewport? viewport, (double ZoomDelta, ScreenPoint Anchor)? relativeZoom,
+        bool ordinaryRelease = false)
     {
         ulong sequence = 0;
         long originLoss = 0;
@@ -1512,7 +1516,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (sequenceExhausted) return false;
 
         _control.BeginSingleInput(sequence, viewport is not null);
-        _control.RequestCompositionInputInvalidation(sequence, viewport);
+        _control.RequestCompositionInputInvalidation(sequence, viewport, ordinaryRelease ? camera : null);
         _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
 
         if (camera is { } cameraValue)

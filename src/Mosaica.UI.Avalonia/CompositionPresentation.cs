@@ -169,7 +169,7 @@ public sealed partial class MapControl
         }
     }
 
-    internal void RequestCompositionInputInvalidation(ulong sequence, MapViewport? viewport)
+    internal void RequestCompositionInputInvalidation(ulong sequence, MapViewport? viewport, MapCamera? releaseCamera = null)
     {
         var session = _compositionSession;
         if (!global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
@@ -186,6 +186,7 @@ public sealed partial class MapControl
 
         void InvalidateInput()
         {
+            if (releaseCamera is { } released && TryReframeCompositionRelease(released)) return;
             // The UI metrics path has already selected a compatible new-epoch
             // packet atomically. Do not erase it with a second empty message.
             if (viewport is { } metrics && _compositionPacket is { } packet
@@ -193,6 +194,72 @@ public sealed partial class MapControl
                 && packet.Position.DeviceScale == metrics.DeviceScale) return;
             InvalidateCompositionSelection(PresentationInvalidation.Input);
         }
+    }
+
+    private bool TryReframeCompositionRelease(MapCamera camera)
+    {
+        var packet = _compositionPacket;
+        var snapshot = _presentationAdapter?.SnapshotForPanRelease;
+        var sourceSnapshot = packet?.Overlay ?? packet?.InputSnapshot;
+        var size = new SizeD(Bounds.Width, Bounds.Height);
+        var dpi = GetRenderScaling();
+        if (_disposed || packet is null || _compositionSelection is null || _compositionRegistry is null
+            || snapshot is not { IsRunning: true } || sourceSnapshot is null
+            || !ReferenceEquals(sourceSnapshot.Content, snapshot.Content)
+            || !ReferenceEquals(sourceSnapshot.Overlays, snapshot.Overlays)
+            || snapshot.Viewport != new MapViewport(size.Width, size.Height, dpi)
+            || size.Width <= 0 || size.Height <= 0 || !double.IsFinite(size.Width) || !double.IsFinite(size.Height)
+            || packet.Position.LogicalSize != size || packet.Position.DeviceScale != dpi
+            || packet.Position.Zoom != camera.Zoom || packet.Viewport.Camera.BearingDegrees != 0
+            || packet.Viewport.Camera.PaddingLogical != Insets.Zero) return false;
+        using var lease = packet.Images.TryAcquire();
+        if (lease is null) return false;
+        var target = new ViewportSnapshot(new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
+            new ViewportMetrics(size, dpi));
+        if (!RetainedImageTransform.TryCreate(packet.Viewport, target, out var transform)) return false;
+        var resolution = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, camera.Zoom));
+        // Equal-size/equal-zoom viewports make the retained transform's origin
+        // the logical translation. It already chooses the nearest world copy.
+        var dx = transform.Destination.X;
+        var dy = transform.Destination.Y;
+        if (!double.IsFinite(dx) || !double.IsFinite(dy)) return false;
+        // Keep scene projection and overlay planning on that same world copy,
+        // rather than moving the pixels locally but projecting their companions
+        // against a camera one whole world away.
+        var alignedCenter = new WorldXY(packet.Viewport.Camera.CenterWorld.X - dx * resolution,
+            packet.Viewport.Camera.CenterWorld.Y + dy * resolution);
+        target = new ViewportSnapshot(new CameraState(alignedCenter, camera.Zoom, 0, Insets.Zero), target.Metrics);
+        var destination = packet.Destination with { X = packet.Destination.X + dx, Y = packet.Destination.Y + dy };
+        var source = packet.Source;
+        if (lease.Value.Scene is null)
+        {
+            if (source.Width <= 0 || source.Height <= 0) return false;
+            var sx = packet.Destination.Width / source.Width;
+            var sy = packet.Destination.Height / source.Height;
+            destination = new(destination.X - source.X * sx, destination.Y - source.Y * sy,
+                lease.Value.Geometry.Width * sx, lease.Value.Geometry.Height * sy);
+            source = new(0, 0, lease.Value.Geometry.Width, lease.Value.Geometry.Height);
+            if (destination.X > 0 || destination.Y > 0 || destination.X + destination.Width < size.Width
+                || destination.Y + destination.Height < size.Height) return false;
+        }
+        var position = new PresentationPosition(target.Camera.CenterWorld, camera.Zoom, size, dpi);
+        var overlayPlan = PresentationPacket.PrepareOverlay(packet.Overlay, target);
+        var next = _compositionSelection.Fork();
+        var selected = next.Select(new(checked(++_compositionResourceId), 0, position), ready: true);
+        var reframed = packet with { Stamp = selected.Stamp, Position = position, Viewport = target,
+            Source = source, Destination = destination, OverlayPlan = overlayPlan,
+            InputVisualCenter = _compositionResourceIdentity is PanPreviewImage ? WebMercator.Unproject(alignedCenter) : packet.InputVisualCenter };
+        var before = _compositionSelection;
+        _compositionSelection = next;
+        _compositionPacket = reframed;
+        try { _compositionRegistry.Send(new(reframed.Stamp, reframed)); }
+        catch
+        {
+            if (ReferenceEquals(_compositionSelection, next))
+            { _compositionSelection = before; _compositionPacket = packet; }
+            throw;
+        }
+        return true;
     }
 
     private void ReframeCompositionMetrics(SizeD size, double dpi)
@@ -253,7 +320,8 @@ public sealed partial class MapControl
     {
         var size = new SizeD(Bounds.Width, Bounds.Height);
         return SendCompositionPacket(PresentationImages.Create(scene), scene, default, default, target,
-            null, snapshot.Attribution, new(target.Camera.CenterWorld, target.Camera.Zoom, size, target.Metrics.DeviceScale));
+            null, snapshot.Attribution, new(target.Camera.CenterWorld, target.Camera.Zoom, size, target.Metrics.DeviceScale),
+            inputSnapshot: snapshot);
     }
 
     private bool SendCompositionFrame(AcceptedFrameLifetime lifetime, MapSnapshot snapshot,

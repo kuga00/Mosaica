@@ -15,5 +15,7 @@
     <InternalsVisibleTo Include="Mosaica.Control.PmTiles" />
     <InternalsVisibleTo Include="Mosaica.Control.Http" />
     <InternalsVisibleTo Include="Mosaica.Hosting.Skia" />
+    <InternalsVisibleTo Include="Mosaica.UI.Avalonia" />
+    <InternalsVisibleTo Include="Mosaica.UI.Avalonia.Tests" />
   </ItemGroup>
 </Project>

@@ -8,6 +8,51 @@ namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed class TileSubregionRasterTests
 {
+    [Fact]
+    public void ScratchReusesOneSurfaceAndCopiesIndependentPixelsAfterClearing()
+    {
+        var a = new TileSubregionLayout(17,14,1,2,5);
+        var b = new TileSubregionLayout(17,14,1,3,5);
+        using var prepared = Prepare(a);
+        using var scratch = new TileSubregionScratch();
+        var allocations = 0;
+        SKSurface? allocated = null;
+        var hooks = new SkiaTileRasterTestHooks { CreateSurface = info => { allocations++; return allocated=SKSurface.Create(info); } };
+        var renderer = new SkiaTileRenderer();
+        using var first = SkiaTileLayerRaster.CreateSubregionGroup(renderer,prepared,Placement,[1],a,SKColorType.Rgba8888,hooks:hooks,scratch:scratch);
+        Assert.NotNull(allocated);
+        Assert.Equal(SKMatrix.Identity,allocated.Canvas.TotalMatrix);
+        Assert.Equal(1,allocated.Canvas.SaveCount);
+        Assert.Equal(new SKRectI(0,0,a.PixelWidth+64,a.PixelHeight+64),allocated.Canvas.DeviceClipBounds);
+        using var firstPixels = first.PeekPixels();
+        var before = firstPixels.GetPixelSpan().ToArray();
+        Assert.Contains(before, b => b != 0);
+        using var next = SkiaTileLayerRaster.CreateSubregionGroup(renderer,prepared,Placement,[1],b,SKColorType.Rgba8888,hooks:hooks,scratch:scratch);
+        Assert.Equal(SKMatrix.Identity,allocated.Canvas.TotalMatrix);
+        Assert.Equal(1,allocated.Canvas.SaveCount);
+        using var nextPixels = next.PeekPixels();
+        Assert.Equal(1, allocations);
+        Assert.Equal(0, nextPixels.GetPixelSpan()[(next.Height / 2) * nextPixels.RowBytes + (next.Width - 6)*4+3]);
+        Assert.Equal(before, firstPixels.GetPixelSpan().ToArray());
+        using var fresh = SkiaTileLayerRaster.CreateSubregionGroup(renderer,prepared,Placement,[1],b,SKColorType.Rgba8888);
+        using var freshPixels = fresh.PeekPixels();
+        using var recapturedFirst = first.PeekPixels();
+        Assert.Equal(freshPixels.GetPixelSpan().ToArray(),nextPixels.GetPixelSpan().ToArray());
+        Assert.Equal(before,recapturedFirst.GetPixelSpan().ToArray());
+    }
+
+    [Fact]
+    public void ScratchLimitsIncludeBothSidesAndDoNotClipTheRequest()
+    {
+        var valid = TileSubregionScratch.Measure(3936,3936,32,SKColorType.Rgba8888);
+        Assert.Equal(4000,valid.Width);
+        Assert.Equal(4000,valid.Height);
+        Assert.Throws<InvalidOperationException>(() => TileSubregionScratch.Measure(3937,3936,32,SKColorType.Rgba8888));
+        Assert.Throws<InvalidOperationException>(() => TileSubregionScratch.Measure(int.MaxValue,int.MaxValue,int.MaxValue,SKColorType.Rgba8888));
+        Assert.Throws<InvalidOperationException>(() => TileSubregionScratch.MeasurePadding(double.PositiveInfinity,2));
+        Assert.Throws<InvalidOperationException>(() => TileSubregionScratch.MeasurePadding(double.MaxValue,2));
+    }
+
     private static readonly TileId Tile = new(14, 8192, 8192);
     private static readonly TilePlacement Placement = new(Tile, 0);
 
@@ -80,7 +125,8 @@ public sealed class TileSubregionRasterTests
                 observed = frame; layers.Clear(); layers.Add(99);
                 Assert.Equal(zoom, frame.Viewport.Camera.Zoom);
                 Assert.Equal(dpi, frame.Viewport.Metrics.DeviceScale);
-                Assert.Equal(layout.LogicalBacking, frame.Viewport.Metrics.LogicalSize);
+                Assert.Equal(new SizeD(layout.LogicalExtent(layout.PixelWidth + 64),
+                    layout.LogicalExtent(layout.PixelHeight + 64)), frame.Viewport.Metrics.LogicalSize);
             }, new SkiaTileRasterTestHooks { Edge = new TileRasterEdgeHooks
                 { BeforeCopy = _ => throw new InvalidOperationException("Subregions must not replicate edge pixels.") } });
         Assert.Equal(layout.PixelWidth, image.Width);

@@ -12,6 +12,30 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class SubregionHostingTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ScratchAllocationFailureAbortsWholePresentationWithoutPublishingFailedTile(bool fatal)
+    {
+        using var fixture = new FixedFrame(17, 1.5, labels: true, width: 800);
+        using var cache = new TileLayerPresentationContext(new SkiaTileRenderer(), SKColorType.Rgba8888);
+        using var target = SkiaRenderSurface.CreateOwned(fixture.Frame.Viewport.Metrics);
+        var oom = new OutOfMemoryException("test injection");
+        cache.SubregionRasterHooksForTesting = new SkiaTileRasterTestHooks
+        {
+            CreateSurface = _ => fatal ? throw oom : null
+        };
+        var fault = Record.Exception(() => cache.TryPresent(fixture.Frame,target));
+        if (fatal) Assert.Same(oom,fault);
+        else Assert.Contains("allocate subregion scratch", Assert.IsType<InvalidOperationException>(fault).Message);
+        Assert.Equal(0,cache.DiagnosticsForTesting.GeneratedImages);
+        Assert.False(target.IsFrameActive);
+        Assert.Null(cache.TryAcquireCompleteScene(fixture.Frame));
+        cache.SubregionRasterHooksForTesting = null;
+        Assert.True(cache.TryPresent(fixture.Frame,target));
+        Assert.True(cache.DiagnosticsForTesting.GeneratedImages > 0);
+    }
+
     [Fact]
     public void C1_DirectSingleStopsBeforeNextUnitAndLabels()
     {

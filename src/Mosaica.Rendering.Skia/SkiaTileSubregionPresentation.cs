@@ -11,7 +11,8 @@ internal readonly record struct SkiaTileSubregionItem(
 internal static class SkiaTileSubregionPresentation
 {
     internal static void Draw(SKCanvas canvas, ViewportSnapshot viewport,
-        IReadOnlyList<SkiaTileSubregionItem> items, Action? beforeDraw = null)
+        IReadOnlyList<SkiaTileSubregionItem> items, Action? beforeDraw = null,
+        TileSubregionScreenGrid? screenGrid = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -28,6 +29,8 @@ internal static class SkiaTileSubregionPresentation
         var snapshot = items.ToArray();
         var draws = new (SKImage Image, float X, float Y, SKRect Clip)[snapshot.Length];
         var projector = new ScreenProjector(viewport);
+        screenGrid ??= new(viewport);
+        if (screenGrid.Viewport != viewport) throw new ArgumentException("Grid must match viewport.", nameof(screenGrid));
         for (var i = 0; i < snapshot.Length; i++)
         {
             var item = snapshot[i];
@@ -50,8 +53,11 @@ internal static class SkiaTileSubregionPresentation
             var drawY = Native(y + layout.Top - TileSubregionLayout.Gutter);
             _ = Native(x + layout.Right + TileSubregionLayout.Gutter);
             _ = Native(y + layout.Bottom + TileSubregionLayout.Gutter);
-            var clip = new SKRect(Edge(x + layout.Left), Edge(y + layout.Top),
-                Edge(x + layout.Right), Edge(y + layout.Bottom));
+            var clip = new SKRect(
+                Native(screenGrid.X(item.Placement, layout.Divisions, layout.Column)),
+                Native(screenGrid.Y(item.Placement, layout.Divisions, layout.Row)),
+                Native(screenGrid.X(item.Placement, layout.Divisions, layout.Column + 1)),
+                Native(screenGrid.Y(item.Placement, layout.Divisions, layout.Row + 1)));
             draws[i] = (item.Image, drawX, drawY, clip);
         }
         // Without AA, CPU sprite fast paths can round a 1:1 fractional translation
@@ -72,7 +78,6 @@ internal static class SkiaTileSubregionPresentation
         }
     }
 
-    private static float Edge(double value) => Native(Math.Ceiling(value - .5));
     private static float Native(double value)
     {
         if (!double.IsFinite(value) || !float.IsFinite((float)value))

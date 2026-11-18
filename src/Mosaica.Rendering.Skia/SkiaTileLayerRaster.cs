@@ -124,12 +124,13 @@ internal static class SkiaTileLayerRaster
         SkiaTileRenderer renderer, SkiaPreparedTile prepared, TilePlacement placement,
         IReadOnlyList<int> documentLayers, TileSubregionLayout layout, SKColorType colorType,
         SkiaRenderSurfaceDiagnostics? diagnostics = null,
-        Action<SkiaRenderFrame>? frameObserverForTesting = null, SkiaTileRasterTestHooks? hooks = null)
+        Action<SkiaRenderFrame>? frameObserverForTesting = null, SkiaTileRasterTestHooks? hooks = null,
+        TileSubregionScratch? scratch = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(documentLayers);
         return CreateCore(renderer, prepared, placement, documentLayers.ToArray(), layout.Zoom,
-            layout.DeviceScale, colorType, diagnostics, frameObserverForTesting, hooks, group: true, layout);
+            layout.DeviceScale, colorType, diagnostics, frameObserverForTesting, hooks, group: true, layout, scratch);
     }
 
     // The caller owns the returned image and must keep prepared alive throughout this call.
@@ -148,7 +149,8 @@ internal static class SkiaTileLayerRaster
         SkiaTileRenderer renderer, SkiaPreparedTile prepared, TilePlacement placement,
         int[] layers, double zoom, double deviceScale, SKColorType colorType,
         SkiaRenderSurfaceDiagnostics? diagnostics, Action<SkiaRenderFrame>? frameObserverForTesting,
-        SkiaTileRasterTestHooks? hooks, bool group, TileSubregionLayout? region = null)
+        SkiaTileRasterTestHooks? hooks, bool group, TileSubregionLayout? region = null,
+        TileSubregionScratch? scratch = null)
     {
         ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(prepared);
@@ -176,7 +178,12 @@ internal static class SkiaTileLayerRaster
             drawWork[i] = !group || HasDrawWork(prepared, placement, layer, zoom);
         }
 
-        var raster = SKSurface.Create(new SKImageInfo(pixelWidth, pixelHeight, colorType, SKAlphaType.Premul))
+        var paints = region is null ? null : new SkiaTileRenderer.SubregionPaints(prepared, layers, region);
+        var padding = paints?.Padding ?? 0;
+        var info = region is null ? new SKImageInfo(pixelWidth, pixelHeight, colorType, SKAlphaType.Premul)
+            : TileSubregionScratch.Measure(pixelWidth, pixelHeight, padding, colorType);
+        var raster = (scratch is null ? (hooks?.CreateSurface is { } create ? create(info) : SKSurface.Create(info))
+            : scratch.Acquire(info, hooks?.CreateSurface))
             ?? throw new InvalidOperationException("Could not create the tile-layer raster.");
         SKImage? candidate = null;
         SkiaRenderSurface? surface = null;
@@ -185,28 +192,38 @@ internal static class SkiaTileLayerRaster
         try
         {
             diagnostics?.RecordOwnedSurfaceCreate();
-            surface = SkiaRenderSurface.Borrow(raster.Canvas, new SizeD(pixelWidth, pixelHeight), new PhysicalPoint(0, 0));
+            surface = SkiaRenderSurface.Borrow(raster.Canvas, new SizeD(info.Width, info.Height), new PhysicalPoint(0, 0));
             surface.Canvas.Clear(SKColors.Transparent);
             var center = TileGrid.TileLocalToWorld(region?.CenterLocal ?? new TileLocalPoint(256, 256),
                 new TileGeometryContext(placement, 512));
             var viewport = new ViewportSnapshot(new CameraState(center, zoom, 0, Insets.Zero),
-                new ViewportMetrics(region?.LogicalBacking ?? new SizeD(layout.LogicalCore, layout.LogicalCore), deviceScale));
+                new ViewportMetrics(region is null ? new SizeD(layout.LogicalCore, layout.LogicalCore)
+                    : new SizeD(region.LogicalExtent(info.Width), region.LogicalExtent(info.Height)), deviceScale));
             frame = renderer.BeginFrame(surface, viewport);
             frameObserverForTesting?.Invoke(frame);
             for (var i = 0; i < layers.Length; i++)
-                if (drawWork[i]) renderer.DrawTileLayerSlice(frame, prepared, placement, layers[i]);
+                if (drawWork[i]) renderer.DrawTileLayerSlice(frame, prepared, placement, layers[i],
+                    rasterBacking: region, rasterPadding: padding, paints: paints);
             var completedFrame = frame;
             frame = null;
             completedFrame.Dispose();
             if (region is null) TileRasterEdge.Extend(raster, layout, hooks?.Edge);
-            candidate = raster.Snapshot();
+            if (region is null) candidate = raster.Snapshot();
+            else
+            {
+                using var pixels = raster.PeekPixels() ?? throw new InvalidOperationException("Cannot read subregion scratch.");
+                using var subset = pixels.ExtractSubset(new SKRectI(padding, padding, padding + pixelWidth, padding + pixelHeight))
+                    ?? throw new InvalidOperationException("Cannot crop subregion scratch.");
+                candidate = SKImage.FromPixelCopy(subset) ?? throw new InvalidOperationException("Cannot copy subregion backing.");
+            }
             hooks?.AfterSnapshot?.Invoke(candidate);
             diagnostics?.RecordSnapshot();
         }
         catch (Exception error) { fault = ExceptionDispatchInfo.Capture(error); }
         if (frame is not null) Cleanup(ref fault, frame.Dispose);
         if (surface is not null) Cleanup(ref fault, surface.Dispose);
-        Cleanup(ref fault, raster.Dispose);
+        if (scratch is null) Cleanup(ref fault, raster.Dispose);
+        else Cleanup(ref fault, () => scratch.Release(fault is null));
         Cleanup(ref fault, () => hooks?.AfterSurfaceDisposed?.Invoke());
         Cleanup(ref fault, () => diagnostics?.RecordNativeSurfaceDispose());
         Cleanup(ref fault, () => hooks?.AfterDiagnostics?.Invoke());
@@ -229,6 +246,7 @@ internal static class SkiaTileLayerRaster
 
 internal sealed class SkiaTileRasterTestHooks
 {
+    internal Func<SKImageInfo, SKSurface?>? CreateSurface { get; init; }
     internal TileRasterEdgeHooks? Edge { get; init; }
     internal Action<SKImage>? AfterSnapshot { get; init; }
     internal Action? AfterSurfaceDisposed { get; init; }

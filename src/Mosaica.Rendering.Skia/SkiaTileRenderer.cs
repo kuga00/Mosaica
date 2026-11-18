@@ -349,15 +349,17 @@ public sealed partial class SkiaTileRenderer :
         SkiaPreparedTile prepared,
         TilePlacement placement,
         int documentLayerIndex,
-        GeometryTimingCapture? geometryTiming = null)
-        => DrawTileCore(frame, prepared, placement, documentLayerIndex, geometryTiming);
+        GeometryTimingCapture? geometryTiming = null,
+        TileSubregionLayout? rasterBacking = null, int rasterPadding = 0, SubregionPaints? paints = null)
+        => DrawTileCore(frame, prepared, placement, documentLayerIndex, geometryTiming, rasterBacking, rasterPadding, paints);
 
     private void DrawTileCore(
         SkiaRenderFrame frame,
         SkiaPreparedTile prepared,
         TilePlacement placement,
         int? documentLayerIndex,
-        GeometryTimingCapture? geometryTiming = null)
+        GeometryTimingCapture? geometryTiming = null,
+        TileSubregionLayout? rasterBacking = null, int rasterPadding = 0, SubregionPaints? paints = null)
     {
         ArgumentNullException.ThrowIfNull(frame);
         ArgumentNullException.ThrowIfNull(prepared);
@@ -404,8 +406,9 @@ public sealed partial class SkiaTileRenderer :
 
                 LayerDrawObserverForTesting?.Invoke(drawable.Layer.Id);
 
-                var evaluatedPaint = ResolveLayerPaint(drawable.Layer, evaluationContext, out var evaluatedOutline);
-                if (evaluatedPaint is null)
+                SkiaPaintDescriptor? evaluatedPaint = null, evaluatedOutline = null;
+                if (paints is null
+                    && (evaluatedPaint = ResolveLayerPaint(drawable.Layer, evaluationContext, out evaluatedOutline)) is null)
                 {
                     // Camera-only style values are valid for every frame zoom.  A
                     // failure here is reserved for a future data-dependent value;
@@ -416,16 +419,10 @@ public sealed partial class SkiaTileRenderer :
                 foreach (var batch in drawable.Batches)
                 {
                     var stroke = drawable.Layer.Type == StyleLayerType.Line;
-                    var cameraDependent = drawable.Layer.PaintDependencies.HasFlag(StyleDependencies.Zoom);
-                    var resolvedFeatures = ResolveFeatures(
-                        drawable.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
-                            ? batch.Features.Where(feature => feature.FilterFeature is { } original
-                                && drawable.Layer.MatchesAtBucketZoom(original, Math.Floor(viewport.Camera.Zoom))).ToArray()
-                            : batch.Features,
-                        evaluatedPaint.Value,
-                        evaluatedOutline,
-                        cameraDependent,
-                        viewport.Camera.Zoom);
+                    var resolvedFeatures = paints is null ? ResolveBatch(drawable, batch, evaluatedPaint!.Value,
+                            evaluatedOutline, viewport.Camera.Zoom)
+                        : paints.Features(drawable, batch);
+                    if (resolvedFeatures is null) continue;
                     var localScale = RenderMath.ComputeLocalScale(batch.Extent, placement.Tile.Z, viewport.Camera.Zoom);
                     var localScaleFloat = RenderMath.RequirePositiveFiniteFloat(localScale, nameof(batch));
                     var useDeviceSpaceGeometry = NeedsDeviceSpaceGeometry(resolvedFeatures, localScaleFloat, stroke);
@@ -458,6 +455,21 @@ public sealed partial class SkiaTileRenderer :
                     var clipExtent = useDeviceSpaceGeometry
                         ? RenderMath.RequirePositiveFiniteFloat(batch.Extent * (double)localScaleFloat, nameof(batch))
                         : RenderMath.RequirePositiveFiniteFloat(batch.Extent, nameof(batch));
+                    var geometryClip = new SKRect(0, 0, clipExtent, clipExtent);
+                    if (rasterBacking is { } backing)
+                    {
+                        // Backing is in physical parent-relative pixels. Invert the
+                        // batch's physical scale before clipping in its coordinate space.
+                        var unitsPerPixel = 1 / ((useDeviceSpaceGeometry ? 1.0 : localScale)
+                            * backing.DeviceScale);
+                        var left = backing.Left - TileSubregionLayout.Gutter - rasterPadding;
+                        var top = backing.Top - TileSubregionLayout.Gutter - rasterPadding;
+                        geometryClip = new SKRect(
+                            ToFiniteFloat(left * unitsPerPixel, nameof(rasterBacking)),
+                            ToFiniteFloat(top * unitsPerPixel, nameof(rasterBacking)),
+                            ToFiniteFloat((left + backing.PixelWidth + 2 * rasterPadding) * unitsPerPixel, nameof(rasterBacking)),
+                            ToFiniteFloat((top + backing.PixelHeight + 2 * rasterPadding) * unitsPerPixel, nameof(rasterBacking)));
+                    }
                     var matrix = new SKMatrix
                     {
                         ScaleX = ToFiniteFloat(cos * matrixScale, nameof(placement)),
@@ -476,7 +488,7 @@ public sealed partial class SkiaTileRenderer :
                         drawReadyFeatures,
                         localScaleFloat,
                         matrix,
-                        clipExtent,
+                        geometryClip,
                         useDeviceSpaceGeometry));
                 }
             }
@@ -495,7 +507,8 @@ public sealed partial class SkiaTileRenderer :
                 try
                 {
                     frame.Surface.Adapter.Concat(transform.Matrix);
-                    frame.Surface.Adapter.ClipRect(0, 0, transform.ClipExtent, transform.ClipExtent);
+                    var clip = transform.GeometryClip;
+                    frame.Surface.Adapter.ClipRect(clip.Left, clip.Top, clip.Right, clip.Bottom);
                     DrawBatch(transform, frame.Surface.Adapter, resources);
                 }
                 catch (Exception exception)
@@ -614,6 +627,60 @@ public sealed partial class SkiaTileRenderer :
                 line.Value.Join,
                 line.Value.DashArray, line.Value.Offset, line.Value.GapWidth)
             : null;
+    }
+
+    private static IReadOnlyList<ResolvedFeaturePaint> ResolveBatch(SkiaPreparedDrawable drawable,
+        SkiaExtentBatch batch, SkiaPaintDescriptor paint, SkiaPaintDescriptor? outline, double zoom)
+        => ResolveFeatures(drawable.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
+            ? batch.Features.Where(feature => feature.FilterFeature is { } original
+                && drawable.Layer.MatchesAtBucketZoom(original, Math.Floor(zoom))).ToArray()
+            : batch.Features, paint, outline, drawable.Layer.PaintDependencies.HasFlag(StyleDependencies.Zoom), zoom);
+
+    internal sealed class SubregionPaints
+    {
+        private readonly Dictionary<(SkiaPreparedDrawable, SkiaExtentBatch), IReadOnlyList<ResolvedFeaturePaint>> _batches = [];
+        internal int Padding { get; }
+
+        internal SubregionPaints(SkiaPreparedTile prepared, IReadOnlyList<int> layers, TileSubregionLayout layout)
+        {
+            var context = new StyleEvaluationContext(layout.Zoom, null);
+            var reach = 0d;
+            foreach (var drawable in prepared.TypedDrawables)
+            {
+                if (!layers.Contains(drawable.Layer.DocumentLayerIndex) || !drawable.Layer.IsVisibleAt(layout.Zoom)) continue;
+                var stroke = drawable.Layer.Type == StyleLayerType.Line;
+                if (ResolveLayerPaint(drawable.Layer, context, out var outline) is not { } paint) continue;
+                foreach (var batch in drawable.Batches)
+                {
+                    var features = ResolveBatch(drawable, batch, paint, outline, layout.Zoom);
+                    _batches.Add((drawable, batch), features);
+                    foreach (var feature in features)
+                    {
+                        if (stroke)
+                        {
+                            var p = feature.Paint;
+                            if (p.Width == 0) continue;
+                            var width = UsesMaskedRoundStroke(feature.Feature, p) && p.DashArray.Count > 0
+                                ? DashMaskWidth(p) : OuterStrokeWidth(p);
+                            reach = Math.Max(reach, Reach(width, p.Offset));
+                        }
+                        else if (feature.Outline is { } edge)
+                            reach = Math.Max(reach, Reach(edge.Width, 0));
+                    }
+                }
+            }
+            Padding = TileSubregionScratch.MeasurePadding(reach, layout.DeviceScale);
+        }
+
+        private static double Reach(double width, double offset)
+        {
+            if (!double.IsFinite(width) || width < 0 || !double.IsFinite(offset))
+                throw new InvalidOperationException("Cannot estimate the subregion stroke reach.");
+            return 2 * Math.Abs(offset) + 2 * width;
+        }
+
+        internal IReadOnlyList<ResolvedFeaturePaint>? Features(SkiaPreparedDrawable drawable, SkiaExtentBatch batch)
+            => _batches.GetValueOrDefault((drawable, batch));
     }
 
     private static IReadOnlyList<ResolvedFeaturePaint> ResolveFeatures(
@@ -750,10 +817,11 @@ public sealed partial class SkiaTileRenderer :
         // A miter is at most twice the half-width. This also contains square
         // caps and the added circles. Allow two device pixels for antialiasing.
         var padding = strokeWidth + (deviceScale > 0 ? 2 / deviceScale : 2);
-        var left = Math.Max(0, bounds.Left * scale - padding);
-        var top = Math.Max(0, bounds.Top * scale - padding);
-        var right = Math.Min(transform.ClipExtent, bounds.Right * scale + padding);
-        var bottom = Math.Min(transform.ClipExtent, bounds.Bottom * scale + padding);
+        var clip = transform.GeometryClip;
+        var left = Math.Max(clip.Left, bounds.Left * scale - padding);
+        var top = Math.Max(clip.Top, bounds.Top * scale - padding);
+        var right = Math.Min(clip.Right, bounds.Right * scale + padding);
+        var bottom = Math.Min(clip.Bottom, bounds.Bottom * scale + padding);
         return right <= left || bottom <= top ? SKRect.Empty
             : new SKRect((float)left, (float)top, (float)right, (float)bottom);
     }
@@ -1407,7 +1475,7 @@ public sealed partial class SkiaTileRenderer :
         IReadOnlyList<PreparedFeaturePaint> Features,
         float LocalScale,
         SKMatrix Matrix,
-        float ClipExtent,
+        SKRect GeometryClip,
         bool UseDeviceSpaceGeometry);
 
     private readonly record struct PreparedFeaturePaint(
@@ -1417,7 +1485,7 @@ public sealed partial class SkiaTileRenderer :
         float[]? DashIntervals,
         float[]? OutlineDashIntervals);
 
-    private readonly record struct ResolvedFeaturePaint(
+    internal readonly record struct ResolvedFeaturePaint(
         SkiaPreparedFeature Feature,
         SkiaPaintDescriptor Paint,
         SkiaPaintDescriptor? Outline);

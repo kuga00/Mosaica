@@ -59,11 +59,11 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 || camera.Zoom < 0 || camera.Zoom > 30
                 || camera.BearingDegrees != 0 || camera.PaddingLogical != Insets.Zero) return null;
             var groups = frame.GetGeometryGroups(); // Pin/classification faults must propagate.
-            SubregionWork[]? plan;
+            SubregionPlan? plan;
             try { plan = PlanSubregions(frame, groups); }
             catch (ArgumentOutOfRangeException) { return null; }
             if (plan is not null)
-                return _subregions is null ? null : TryAcquireSubregionScene(plan);
+                return _subregions is null ? null : TryAcquireSubregionScene(plan.Work);
             if (_subregions is not null || !TryLayouts(frame, out _)) return null;
             _images.SetRasterViewport(camera.Zoom, view.Metrics.DeviceScale);
             var projector = new ScreenProjector(view);
@@ -298,19 +298,21 @@ internal sealed class TileLayerPresentationContext : IDisposable
     }
 
     private sealed record SubregionWork(SkiaTileGroupLeaseItem Group, int[] Layers, TileSubregionLayout Layout);
+    private sealed record SubregionPlan(TileSubregionScreenGrid Grid, SubregionWork[] Work);
 
-    private static SubregionWork[]? PlanSubregions(MultiSourceMapFrame frame, SkiaTileGroupLeaseItem[]? groups)
+    private static SubregionPlan? PlanSubregions(MultiSourceMapFrame frame, SkiaTileGroupLeaseItem[]? groups)
     {
         if (groups is null || groups.Length == 0
             || groups.Any(group => frame.Viewport.Camera.Zoom < group.Placement.Tile.Z + 1)) return null;
         var work = new List<SubregionWork>();
+        var grid = new TileSubregionScreenGrid(frame.Viewport);
         foreach (var group in groups)
         {
-            var layouts = TileSubregionSelection.Select(frame.Viewport, group.Placement, MaxSubregionItems - work.Count);
+            var layouts = TileSubregionSelection.Select(frame.Viewport, group.Placement, MaxSubregionItems - work.Count, grid);
             var layers = Enumerable.Range(group.FirstLayer, checked(group.LastLayer - group.FirstLayer + 1)).ToArray();
             foreach (var layout in layouts) work.Add(new(group, layers, layout));
         }
-        return work.ToArray();
+        return new(grid, work.ToArray());
     }
 
     private void SwitchOwner(bool subregions)
@@ -335,9 +337,9 @@ internal sealed class TileLayerPresentationContext : IDisposable
         }
     }
 
-    private void DrawSubregions(SKCanvas canvas, ViewportSnapshot viewport, SubregionWork[] work, Func<bool>? isObsolete)
+    private void DrawSubregions(SKCanvas canvas, ViewportSnapshot viewport, SubregionPlan plan, Func<bool>? isObsolete)
     {
-        foreach (var item in work)
+        foreach (var item in plan.Work)
         {
             FrameRenderObsolescence.Check(isObsolete);
             using var reference = _subregions!.Acquire(item.Group.Lease, item.Group.Placement, item.Layers,
@@ -345,7 +347,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
             FrameRenderObsolescence.Check(isObsolete);
             SkiaTileSubregionPresentation.Draw(canvas, viewport,
                 [new(reference.Image, item.Group.Placement, item.Layout)],
-                () => FrameRenderObsolescence.Check(isObsolete));
+                () => FrameRenderObsolescence.Check(isObsolete), plan.Grid);
         }
     }
 

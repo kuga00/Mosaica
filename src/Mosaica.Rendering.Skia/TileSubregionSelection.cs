@@ -6,7 +6,7 @@ namespace Mosaica.Rendering.Skia;
 internal static class TileSubregionSelection
 {
     internal static IReadOnlyList<TileSubregionLayout> Select(ViewportSnapshot viewport,
-        TilePlacement placement, int maxCount)
+        TilePlacement placement, int maxCount, TileSubregionScreenGrid? screenGrid = null)
     {
         ArgumentNullException.ThrowIfNull(viewport);
         ArgumentOutOfRangeException.ThrowIfNegative(maxCount);
@@ -26,16 +26,17 @@ internal static class TileSubregionSelection
         if (!double.IsFinite(qx) || !double.IsFinite(qy))
             throw new ArgumentException("Projected parent origin must be finite.", nameof(viewport));
         var n = grid.Divisions;
-        double Edge(double q, int id) => Math.Ceiling(q + Math.Ceiling(id * grid.Physical - .5) - .5);
+        screenGrid ??= new(viewport);
+        if (screenGrid.Viewport != viewport) throw new ArgumentException("Grid must match viewport.", nameof(screenGrid));
         // Half-open interval [left,right) intersects [0,extent) iff right>0 && left<extent.
-        (int First, int End) Axis(double q, double extent)
+        (int First, int End) Axis(Func<int, double> edge, double extent)
         {
-            var first = LowerBound(n, id => Edge(q, id + 1) > 0);
-            var end = LowerBound(n, id => Edge(q, id) >= extent);
+            var first = LowerBound(n, id => edge(id + 1) > 0);
+            var end = LowerBound(n, id => edge(id) >= extent);
             return (first, Math.Max(first, end));
         }
-        var x = Axis(qx, Math.Ceiling(size.Width));
-        var y = Axis(qy, Math.Ceiling(size.Height));
+        var x = Axis(id => screenGrid.X(placement, n, id), Math.Ceiling(size.Width));
+        var y = Axis(id => screenGrid.Y(placement, n, id), Math.Ceiling(size.Height));
         var count = checked((long)(x.End - x.First) * (y.End - y.First));
         if (count > maxCount)
             throw new ArgumentOutOfRangeException(nameof(maxCount), "Visible subregions exceed the selection limit.");

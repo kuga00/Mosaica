@@ -18,6 +18,7 @@ internal sealed class SkiaTileSubregionImages : IDisposable
     private readonly object? _serializationGate;
     private readonly Dictionary<Key, LinkedListNode<Entry>> _images = new(new KeyComparer());
     private readonly LinkedList<Entry> _recency = new();
+    private readonly TileSubregionScratch _scratch = new();
     private bool _disposed;
 
     internal long RetainedPixelBytes { get; private set; }
@@ -95,7 +96,7 @@ internal sealed class SkiaTileSubregionImages : IDisposable
             else if (!cachedOnly)
             {
                 var image = SkiaTileLayerRaster.CreateSubregionGroup(_renderer, prepared, placement,
-                    layers, layout, _colorType, hooks: hooks);
+                    layers, layout, _colorType, hooks: hooks, scratch: _scratch);
                 try { candidate = new SharedTileImage(image); }
                 catch { image.Dispose(); throw; }
                 GeneratedImageCount++;
@@ -156,6 +157,7 @@ internal sealed class SkiaTileSubregionImages : IDisposable
         VerifyThread();
         if (_disposed) return;
         _disposed = true;
+        _scratch.Dispose();
         while (_recency.Last is { } node) Retire(node);
     }
 

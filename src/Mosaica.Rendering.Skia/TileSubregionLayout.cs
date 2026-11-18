@@ -29,7 +29,7 @@ internal sealed class TileSubregionLayout
     internal TileLocalPoint CenterLocal { get; }
     internal SizeD LogicalBacking => new(LogicalExtent(PixelWidth), LogicalExtent(PixelHeight));
 
-    private double LogicalExtent(int pixels)
+    internal double LogicalExtent(int pixels)
     {
         var logical = pixels / DeviceScale;
         // BeginFrame rounds logical * DPI upward. Division followed by multiplication

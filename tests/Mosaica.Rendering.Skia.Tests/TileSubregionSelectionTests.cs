@@ -163,19 +163,28 @@ public sealed class TileSubregionSelectionTests
         var dpi = view.Metrics.DeviceScale;
         var zoom = view.Camera.Zoom;
         var n = 1 << ((int)Math.Floor(zoom)-placement.Tile.Z);
-        var p = 512 * Math.Pow(2,zoom-placement.Tile.Z) * dpi / n;
-        var origin = TileGrid.TileLocalToWorld(new TileLocalPoint(0,0),new TileGeometryContext(placement,512));
-        var ppm = RenderMath.ComputeWorldPixelsPerMeter(zoom);
-        var qx = view.Metrics.PhysicalSize.Width/2 + (origin.X-view.Camera.CenterWorld.X)*ppm*dpi;
-        var qy = view.Metrics.PhysicalSize.Height/2 + (view.Camera.CenterWorld.Y-origin.Y)*ppm*dpi;
+        var gridZoom = (int)Math.Floor(zoom);
+        var projector = new ScreenProjector(view);
+        double Boundary(int column, int row, bool x)
+        {
+            // Enumerate the finer XYZ lattice itself rather than infer a screen
+            // edge from the independently rounded raster allocation.
+            var gx = placement.UnwrappedX * n + column;
+            var gy = (long)placement.Tile.Y * n + row;
+            var span = 2 * WebMercator.WorldExtentMeters / (1L << gridZoom);
+            var world = new WorldXY(gx * span - WebMercator.WorldExtentMeters,
+                WebMercator.WorldExtentMeters - gy * span);
+            var screen = projector.Project(new RenderInputPoint.World(world));
+            return Math.Ceiling((x ? screen.X : screen.Y) * dpi - .5);
+        }
         var list = new List<(int,int)>();
         for (var row=0;row<n;row++)
         for (var col=0;col<n;col++)
         {
-            var left = Math.Ceiling(qx + Math.Ceiling(col*p-.5)-.5);
-            var right = Math.Ceiling(qx + Math.Ceiling((col+1)*p-.5)-.5);
-            var top = Math.Ceiling(qy + Math.Ceiling(row*p-.5)-.5);
-            var bottom = Math.Ceiling(qy + Math.Ceiling((row+1)*p-.5)-.5);
+            var left = Boundary(col,row,true);
+            var right = Boundary(col+1,row,true);
+            var top = Boundary(col,row,false);
+            var bottom = Boundary(col,row+1,false);
             if (Math.Max(0,left)<Math.Min(Math.Ceiling(view.Metrics.PhysicalSize.Width),right)
                 && Math.Max(0,top)<Math.Min(Math.Ceiling(view.Metrics.PhysicalSize.Height),bottom)) list.Add((col,row));
         }

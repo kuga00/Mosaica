@@ -3287,7 +3287,7 @@ public sealed class SampleAttributionTests
             "--zoom", "<zoom>",
         ];
         private const string CanonicalLocalReleaseCandidateScriptSha256 =
-            "046526605904b42cd9ccf050597e748737289b3ab47a3297b342d1fbd17f1b5b";
+            "90b03adb35c298a50ec71081a1c61c9e97d1ff83cd96ce3d08a8917c909e1380";
 
         internal static void AssertRootReadme(string text)
         {
@@ -4013,7 +4013,8 @@ public sealed class SampleAttributionTests
                             (Test-ExactElements $elementText @('Remove-Item','Env:AVALONIA_TELEMETRY_OPTOUT','-ErrorAction','SilentlyContinue')) -or
                             (Test-ExactElements $elementText @('Remove-Item','Env:APPDATA','-ErrorAction','SilentlyContinue')) -or
                             (Test-ExactElements $elementText @('Remove-Item','Env:USERPROFILE','-ErrorAction','SilentlyContinue')) -or
-                            (Test-ExactElements $elementText @('Remove-Item','Env:DOTNET_CLI_HOME','-ErrorAction','SilentlyContinue'))
+                            (Test-ExactElements $elementText @('Remove-Item','Env:DOTNET_CLI_HOME','-ErrorAction','SilentlyContinue')) -or
+                            (Test-ExactElements $elementText @('Remove-Item','Env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH','-ErrorAction','SilentlyContinue'))
                         if (-not $canonicalRemove) { [void]$violations.Add('remove-schema') }
                     }
                     elseif ($name -eq 'New-Item') {

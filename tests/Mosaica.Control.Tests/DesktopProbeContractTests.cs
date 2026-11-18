@@ -105,6 +105,8 @@ public sealed class DesktopProbeContractTests
 
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("--no-cache", "", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("$env:DOTNET_CLI_HOME = $isolatedDotNetHome", "", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'", "", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = $originalAddGlobalToolsToPath", "", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace(".nupkg.metadata", ".metadata-omitted", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("Get-FileHash -LiteralPath $cachedArchive", "Get-FileHash -LiteralPath $archivePath", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("<package pattern=\"Mosaica.*\" />", "<package pattern=\"*\" />", StringComparison.Ordinal)));
@@ -622,6 +624,14 @@ public sealed class DesktopProbeContractTests
         Require(value, "cacheRoot = $sourceCache");
         Require(value, "$env:USERPROFILE = $isolatedProfile");
         Require(value, "$env:DOTNET_CLI_HOME = $isolatedDotNetHome");
+        Require(value, "$originalAddGlobalToolsToPath = $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH");
+        const string disablePathRegistration = "$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'";
+        const string restorePathRegistration = "$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = $originalAddGlobalToolsToPath";
+        var normalized = value.ReplaceLineEndings("\n");
+        Require(normalized, "$env:DOTNET_CLI_HOME = $seedDotNetHome\n    " + disablePathRegistration);
+        Require(normalized, "$env:DOTNET_CLI_HOME = $isolatedDotNetHome\n    " + disablePathRegistration);
+        Require(normalized, "$env:DOTNET_CLI_HOME = $originalDotNetHome\n        " + restorePathRegistration);
+        Require(normalized, "$env:DOTNET_CLI_HOME = $originalDotNetHome\n    " + restorePathRegistration);
         Require(value, "$env:NUGET_PACKAGES = $globalPackages");
         Require(value, "$env:APPDATA = $isolatedAppData");
         Require(value, "$env:LOCALAPPDATA = $isolatedAppData");

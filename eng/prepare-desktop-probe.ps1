@@ -295,6 +295,7 @@ $probeRoot = Join-Path ([IO.Path]::GetTempPath()) ('mosaica-desktop-probe-' + [G
 $probeRootCreated = $false
 $originalUserProfile = $env:USERPROFILE
 $originalDotNetHome = $env:DOTNET_CLI_HOME
+$originalAddGlobalToolsToPath = $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
 $originalNuGetPackages = $env:NUGET_PACKAGES
 $originalAppData = $env:APPDATA
 $originalLocalAppData = $env:LOCALAPPDATA
@@ -367,6 +368,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $harnessSource $harnessProjectName) -Destination $seedProjectFile
     $env:USERPROFILE = $seedProfile
     $env:DOTNET_CLI_HOME = $seedDotNetHome
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'
     $env:NUGET_PACKAGES = $sourceCache
     $env:APPDATA = $seedAppData
     $env:LOCALAPPDATA = $seedAppData
@@ -376,6 +378,7 @@ try {
     finally {
         $env:USERPROFILE = $originalUserProfile
         $env:DOTNET_CLI_HOME = $originalDotNetHome
+        $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = $originalAddGlobalToolsToPath
         $env:NUGET_PACKAGES = $originalNuGetPackages
         $env:APPDATA = $originalAppData
         $env:LOCALAPPDATA = $originalLocalAppData
@@ -473,6 +476,7 @@ try {
     [IO.Directory]::CreateDirectory($isolatedDotNetHome) | Out-Null
     $env:USERPROFILE = $isolatedProfile
     $env:DOTNET_CLI_HOME = $isolatedDotNetHome
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'
     $env:NUGET_PACKAGES = $globalPackages
     $env:APPDATA = $isolatedAppData
     $env:LOCALAPPDATA = $isolatedAppData
@@ -641,6 +645,7 @@ try {
 finally {
     $env:USERPROFILE = $originalUserProfile
     $env:DOTNET_CLI_HOME = $originalDotNetHome
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = $originalAddGlobalToolsToPath
     $env:NUGET_PACKAGES = $originalNuGetPackages
     $env:APPDATA = $originalAppData
     $env:LOCALAPPDATA = $originalLocalAppData

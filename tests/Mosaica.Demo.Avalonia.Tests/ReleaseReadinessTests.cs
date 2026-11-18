@@ -334,6 +334,23 @@ public sealed class ReleaseReadinessTests
     }
 
     [Fact]
+    public void PackageProbeDisablesUserPathRegistrationAndRestoresCallerValue()
+    {
+        var script = File.ReadAllText(Path.Combine(Root(), "eng", "pack-local-release-candidate.ps1")).ReplaceLineEndings("\n");
+        const string save = "$originalAddGlobalToolsToPath = $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH";
+        const string disable = "$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'";
+        const string restore = "if ($null -eq $originalAddGlobalToolsToPath) { Remove-Item Env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH -ErrorAction SilentlyContinue } else { $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = $originalAddGlobalToolsToPath }";
+        var saveIndex = script.IndexOf(save, StringComparison.Ordinal);
+        var homeIndex = script.IndexOf("$env:DOTNET_CLI_HOME = $isolatedDotNetHome", StringComparison.Ordinal);
+        var disableIndex = script.IndexOf(disable, StringComparison.Ordinal);
+        var restoreCommandIndex = script.IndexOf("Invoke-DotNet @('restore', $consumerProject", StringComparison.Ordinal);
+        var finallyIndex = script.LastIndexOf("finally {", StringComparison.Ordinal);
+        var restoreIndex = script.IndexOf(restore, StringComparison.Ordinal);
+        Assert.True(saveIndex >= 0 && saveIndex < homeIndex && homeIndex < disableIndex
+            && disableIndex < restoreCommandIndex && restoreCommandIndex < finallyIndex && finallyIndex < restoreIndex);
+    }
+
+    [Fact]
     public void A5_PackageOnlyConsumerUsesExactLocalBoundary()
     {
         var script = File.ReadAllText(Path.Combine(Root(), "eng", "pack-local-release-candidate.ps1"));

@@ -582,6 +582,7 @@ $originalAvaloniaTelemetryOptOut = $env:AVALONIA_TELEMETRY_OPTOUT
 $originalAppData = $env:APPDATA
 $originalUserProfile = $env:USERPROFILE
 $originalDotNetHome = $env:DOTNET_CLI_HOME
+$originalAddGlobalToolsToPath = $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
 $env:AVALONIA_TELEMETRY_OPTOUT = '1'
 
 foreach ($spec in $packageSpecs) {
@@ -902,6 +903,8 @@ if ($mappingElements.Count -ne 2 -or -not $mappingIsExact) {
     $env:APPDATA = $isolatedAppData
     $env:USERPROFILE = $isolatedUserProfile
     $env:DOTNET_CLI_HOME = $isolatedDotNetHome
+    # A fresh CLI home must not put its temporary tools directory on the user's PATH.
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'
     Invoke-DotNet @('restore', $consumerProject, '--configfile', $configPath, '--packages', $globalPackages, '--no-cache', '-p:NuGetAudit=false', '--nologo') | Out-Null
     Invoke-DotNet @('build', $consumerProject, '--no-restore', '--nologo') | Out-Null
     $assetsPath = Join-Path (Join-Path $consumerRoot 'obj') 'project.assets.json'
@@ -1028,5 +1031,6 @@ finally {
         if ($null -eq $originalAppData) { Remove-Item Env:APPDATA -ErrorAction SilentlyContinue } else { $env:APPDATA = $originalAppData }
         if ($null -eq $originalUserProfile) { Remove-Item Env:USERPROFILE -ErrorAction SilentlyContinue } else { $env:USERPROFILE = $originalUserProfile }
         if ($null -eq $originalDotNetHome) { Remove-Item Env:DOTNET_CLI_HOME -ErrorAction SilentlyContinue } else { $env:DOTNET_CLI_HOME = $originalDotNetHome }
+        if ($null -eq $originalAddGlobalToolsToPath) { Remove-Item Env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH -ErrorAction SilentlyContinue } else { $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = $originalAddGlobalToolsToPath }
     }
 }

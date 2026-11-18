@@ -20,6 +20,91 @@ public sealed partial class D1PresentationAdapterTests
         [InlineData(true, false)]
         [InlineData(false, true)]
         [InlineData(true, true)]
+        public Task PartialPreviewReleaseKeepsOneImageAtLatestPosition(bool renderLastMove, bool overlay) => Run(overlay, fixture =>
+        {
+            fixture.Window.MouseDown(new Point(160, 160), MouseButton.Left);
+            fixture.Window.MouseMove(new Point(190, 160));
+            fixture.Render(); fixture.ApplyAll();
+            var first = fixture.Control.CompositionPacketForTesting!;
+            fixture.Window.MouseMove(new Point(690, 160));
+            fixture.Render(); fixture.ApplyAll();
+            Assert.True(fixture.Draw());
+            fixture.Window.MouseMove(new Point(720, 160));
+            if (renderLastMove) { fixture.Render(); fixture.ApplyAll(); }
+            var latest = fixture.Control.CompositionPacketForTesting!;
+            using var lease = latest.Images.TryAcquire();
+            Assert.NotNull(lease);
+            var boundary = fixture.Messages.Count;
+            fixture.Window.MouseUp(new Point(720, 160), MouseButton.Left);
+            var message = fixture.Messages[boundary];
+            Assert.NotNull(message.Packet);
+            var released = message.Packet!;
+            Assert.DoesNotContain(fixture.Messages.Skip(boundary), m => m.Packet is null);
+            Assert.True(released.Stamp.Epoch > latest.Stamp.Epoch);
+            Assert.True(released.Stamp.Revision > latest.Stamp.Revision);
+            Assert.Same(latest.Images, released.Images);
+            Assert.False(released.Images.IsClosed);
+            var scale = latest.Destination.Width / latest.Source.Width;
+            // Independent input displacement, not the release packet's transform.
+            var resolution = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, first.Position.Zoom));
+            var expectedCenter = first.Position.Center with { X = first.Position.Center.X - (720 - 190) * resolution };
+            var x = latest.Destination.X - latest.Source.X * scale + (latest.Position.Center.X - expectedCenter.X) / resolution;
+            var y = latest.Destination.Y - latest.Source.Y * scale + (expectedCenter.Y - latest.Position.Center.Y) / resolution;
+            var rect = new SKRect((float)x, (float)y,
+                (float)(x + lease.Value.Geometry.Width * scale), (float)(y + lease.Value.Geometry.Height * scale));
+            Assert.True(rect.Left > 0 && rect.Left < 320); // partial, not full coverage
+            Assert.InRange(Math.Abs(released.Destination.X - x), 0, 1e-6);
+            Assert.InRange(Math.Abs(released.Position.Center.X - WebMercator.Project(fixture.Model.Snapshot.Camera.Center).X), 0, 1e-6);
+            using var expected = SKSurface.Create(new SKImageInfo(320, 320))!;
+            expected.Canvas.Clear(InjectedSkiaFeature.Sentinel);
+            expected.Canvas.DrawImage(lease.Value.Geometry,
+                new SKRect(0, 0, lease.Value.Geometry.Width, lease.Value.Geometry.Height), rect);
+            // The retained preview already contains the semi-transparent marker;
+            // drawing an overlay again would differ from this single image.
+            Assert.Null(released.Overlay);
+            using var image = expected.Snapshot();
+            using var pixels = SKBitmap.FromImage(image);
+            Assert.Contains(pixels.Pixels, p => p == InjectedSkiaFeature.Sentinel);
+            Assert.Contains(pixels.Pixels, p => p != InjectedSkiaFeature.Sentinel);
+            if (overlay) Assert.Contains(pixels.Pixels, p => p.Green > p.Red && p.Green > p.Blue);
+            Assert.True(fixture.Handler.Apply(message));
+            fixture.Messages.Clear();
+            for (var n = 0; n < 3; n++)
+            {
+                Assert.True(fixture.Draw());
+                using var actual = fixture.LastPixels();
+                Assert.Equal(pixels.Pixels, actual.Pixels);
+            }
+            return Task.CompletedTask;
+        }, zoom: 3);
+
+        [Theory]
+        [InlineData(321, false)]
+        [InlineData(320, false)]
+        [InlineData(319.75, true)]
+        public Task ReleaseUsesPositiveAreaPreviewIntersection(double left, bool accepted) => Run(false, fixture =>
+        {
+            var packet = fixture.Control.CompositionPacketForTesting!;
+            using var lease = packet.Images.TryAcquire()!;
+            var placed = packet with
+            {
+                Source = new(0, 0, lease.Value.Geometry.Width, lease.Value.Geometry.Height),
+                Destination = new(left, 0, lease.Value.Geometry.Width, lease.Value.Geometry.Height)
+            };
+            typeof(MapControl).GetField("_compositionPacket", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(fixture.Control, placed);
+            fixture.Messages.Clear();
+            Assert.True(fixture.Adapter.RequestReleaseCamera(fixture.Model.Snapshot.Camera));
+            Assert.Equal(accepted, fixture.Messages[0].Packet is not null);
+            Assert.True(fixture.Handler.Apply(fixture.Messages[0]));
+            Assert.Equal(accepted, fixture.Draw());
+            return Task.CompletedTask;
+        });
+
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
         public Task ReleaseUsesLatestTransformInStrictlyNewEpoch(bool renderLastMove, bool overlay) => Run(overlay, fixture =>
         {
             fixture.Window.MouseDown(new Point(160, 160), MouseButton.Left);
@@ -267,18 +352,20 @@ public sealed partial class D1PresentationAdapterTests
             return Task.CompletedTask;
         });
 
-        private static Task Run(bool overlay, Func<Fixture, Task> test) => Stage1AcceptanceTests.RunOnUiThread(async () =>
+        private static Task Run(bool overlay, Func<Fixture, Task> test, double zoom = 1) => Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var control = new MapControl();
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             var adapter = control.CreatePresentationAdapterForTesting();
-            await using var model = new MapModel(adapter, new MapCamera(default, 1), new MapViewport(320, 320, 1));
+            await using var model = new MapModel(adapter, new MapCamera(default, zoom), new MapViewport(320, 320, 1));
             Fixture? fixture = null;
             try
             {
                 model.SetContent(CreatePixelContent("release", "rgba(255,0,0,0.5)", "credit", PixelLineTileAtY(0)).Content);
                 if (overlay) model.AddOverlay(new MapMarker("marker", default, new(0, 255, 0, 128), 26));
+                if (overlay && zoom == 3)
+                    model.AddOverlay(new MapMarker("marker-in-partial-area", new(-40, 0), new(0, 255, 0, 128), 26));
                 await model.StartAsync();
                 await Eventually(() =>
                 {

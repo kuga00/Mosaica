@@ -11049,8 +11049,10 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
-    [Fact]
-    public async Task ZoomAfterPendingPan_KeepsMovedPreviewUntilLatestFrameCompletes()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ZoomAfterPendingPan_KeepsMovedPreviewUntilLatestFrameCompletes(bool holdZoomMessages)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -11138,9 +11140,20 @@ public sealed partial class D1PresentationAdapterTests
                     - RedRowCenterAtX(initialPixels, 160), 19, 21);
 
                 var anchor = new Point(230, 105);
+                var heldZoomMessages = new List<PresentationMessage>();
+                if (holdZoomMessages) control.PresentationMessageSinkForTesting = heldZoomMessages.Add;
                 window.MouseWheel(anchor, new Vector(0, -1));
                 await Eventually(() => model.Snapshot.Revision > panRevision);
                 var zoomOutRevision = model.Snapshot.Revision;
+                var zoomOutCamera = model.Snapshot.Camera;
+                var zoomOutViewport = model.Snapshot.Viewport;
+                if (holdZoomMessages)
+                {
+                    using var beforeDelivery = window.CaptureRenderedFrame();
+                    Assert.NotEmpty(heldZoomMessages);
+                    Assert.NotEqual(WebMercator.Project(zoomOutCamera.Center), control.CompositionDrawnPositionForTesting?.Center);
+                }
+                await WaitForZoomDraw(zoomOutCamera, zoomOutViewport);
                 using var zoomedOut = window.CaptureRenderedFrame();
                 using var zoomedOutPixels = Decode(zoomedOut);
                 Assert.True(control.PanPreviewActiveForTesting);
@@ -11148,6 +11161,7 @@ public sealed partial class D1PresentationAdapterTests
 
                 window.MouseWheel(anchor, new Vector(0, 1));
                 await Eventually(() => model.Snapshot.Revision > zoomOutRevision);
+                await WaitForZoomDraw(model.Snapshot.Camera, model.Snapshot.Viewport);
                 using var displayed = window.CaptureRenderedFrame();
                 using var displayedPixels = Decode(displayed);
 
@@ -11189,9 +11203,34 @@ public sealed partial class D1PresentationAdapterTests
                 using var completedPixels = Decode(completed);
                 Assert.NotEqual(initialPixels.Pixels, completedPixels.Pixels);
 
+                async Task WaitForZoomDraw(MapCamera camera, MapViewport viewport)
+                {
+                    if (heldZoomMessages.Count > 0)
+                    {
+                        control.PresentationMessageSinkForTesting = null;
+                        var visual = (global::Avalonia.Rendering.Composition.CompositionCustomVisual)typeof(MapControl)
+                            .GetField("_compositionMapVisual", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!;
+                        foreach (var message in heldZoomMessages) visual.SendHandlerMessage(message);
+                        heldZoomMessages.Clear();
+                    }
+                    await Eventually(() =>
+                    {
+                        using var frame = window.CaptureRenderedFrame();
+                        var packet = control.CompositionPacketForTesting;
+                        if (packet is null || packet.Position.Zoom != camera.Zoom
+                            || packet.Position.LogicalSize != new SizeD(viewport.Width, viewport.Height)
+                            || packet.Position.DeviceScale != viewport.DeviceScale
+                            || Math.Abs(packet.Position.Center.X - WebMercator.Project(camera.Center).X) > 1e-6
+                            || Math.Abs(packet.Position.Center.Y - WebMercator.Project(camera.Center).Y) > 1e-6) return false;
+                        return control.CompositionDrawnRevisionForTesting == packet.Stamp.Revision
+                            && control.CompositionDrawnPositionForTesting == packet.Position;
+                    });
+                }
+
             }
             finally
             {
+                control.PresentationMessageSinkForTesting = null;
                 control.TransferPresentationInjectionForTesting = null;
                 control.TransferFailureObserverForTesting = null;
                 setup.Sources[1].ReleaseHeldTile();

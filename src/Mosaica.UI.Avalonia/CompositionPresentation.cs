@@ -239,8 +239,8 @@ public sealed partial class MapControl
             destination = new(destination.X - source.X * sx, destination.Y - source.Y * sy,
                 lease.Value.Geometry.Width * sx, lease.Value.Geometry.Height * sy);
             source = new(0, 0, lease.Value.Geometry.Width, lease.Value.Geometry.Height);
-            if (destination.X > 0 || destination.Y > 0 || destination.X + destination.Width < size.Width
-                || destination.Y + destination.Height < size.Height) return false;
+            if (!PreviewIntersectsViewport(new Rect(destination.X, destination.Y, destination.Width, destination.Height),
+                    new Size(size.Width, size.Height))) return false;
         }
         var position = new PresentationPosition(target.Camera.CenterWorld, camera.Zoom, size, dpi);
         var overlayPlan = PresentationPacket.PrepareOverlay(packet.Overlay, target);
@@ -261,6 +261,11 @@ public sealed partial class MapControl
         }
         return true;
     }
+
+    // The same positive-area intersection used by RenderPanPreview. A partial
+    // preview remains visible on ordinary release; a disjoint/touching one does not.
+    private static bool PreviewIntersectsViewport(Rect rect, Size size) =>
+        rect.Right > 0 && rect.Bottom > 0 && rect.X < size.Width && rect.Y < size.Height;
 
     private void ReframeCompositionMetrics(SizeD size, double dpi)
     {

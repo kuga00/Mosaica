@@ -3265,8 +3265,7 @@ public sealed partial class MapControl
             : null;
         if (_panPreviewMovementDisabled && display is null) return;
         var imageRect = compositionRect ?? mapping?.Destination ?? display?.Destination ?? PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
-        var intersects = imageRect.Right > 0 && imageRect.Bottom > 0
-            && imageRect.X < Bounds.Width && imageRect.Y < Bounds.Height;
+        var intersects = PreviewIntersectsViewport(imageRect, Bounds.Size);
         if (traceContext is { } imageTrace)
             RecordFrameTrace(imageTrace.Event(
                 FrameTraceStage.Image,
@@ -3288,8 +3287,7 @@ public sealed partial class MapControl
             desired = _panPreviewVisualCenter ?? Center;
             offset = PanPreviewOffset(source, desired);
             imageRect = PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
-            intersects = imageRect.Right > 0 && imageRect.Bottom > 0
-                && imageRect.X < Bounds.Width && imageRect.Y < Bounds.Height;
+            intersects = PreviewIntersectsViewport(imageRect, Bounds.Size);
             if (!CanRenderCandidatePreview(latestCandidateIdentity, preview.Viewport.Camera)
                 || !preview.HasImage
                 || !intersects)

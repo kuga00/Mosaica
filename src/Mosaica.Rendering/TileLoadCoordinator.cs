@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Collections.ObjectModel;
+using System.Runtime.ExceptionServices;
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
 using Mosaica.Core.Sources;
@@ -26,6 +27,11 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly Task[] _workers;
     private readonly Lazy<Task> _shutdown;
+    private readonly Queue<TPrepared> _deferredRawCleanup = new();
+    private Task? _deferredRawCleanupTask;
+    private bool _deferredRawCleanupStarted;
+
+    internal Action? BeforeSubmitDeferredCleanupStartForTesting { get; set; }
 
     private readonly Dictionary<CoordKey, SourceWork> _sourceWork = new();
     private readonly Dictionary<CoordKey, PreparedTileKey> _prepareWork = new();
@@ -136,6 +142,7 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         var readyTimestamp = _maxOffscreenReadyTiles == 0 ? 0 : _readyTimeProvider.GetTimestamp();
         var actions = new TerminalActions();
         TileSnapshotHandle<TPrepared> handle;
+        bool registeredDeferredRaws;
 
         lock (_gate)
         {
@@ -216,10 +223,58 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
             }
 
             actions.Merge(ReconcileLocked());
+            registeredDeferredRaws = actions.Raws.Count != 0;
+            foreach (var raw in actions.Raws) _deferredRawCleanup.Enqueue(raw);
+            actions.Raws.Clear();
         }
 
+        if (registeredDeferredRaws)
+        {
+            BeforeSubmitDeferredCleanupStartForTesting?.Invoke();
+            StartDeferredRawCleanup();
+        }
         ExecuteActionsOutside(actions);
         return handle;
+    }
+
+    private void StartDeferredRawCleanup()
+    {
+        Task task;
+        lock (_gate)
+        {
+            if (_state == CoordinatorState.Disposed || _deferredRawCleanupTask is not null) return;
+            _deferredRawCleanupTask = task = new Task(DrainDeferredRawCleanup, TaskCreationOptions.DenyChildAttach);
+        }
+
+        task.Start(TaskScheduler.Default);
+    }
+
+    private void DrainDeferredRawCleanup()
+    {
+        lock (_gate)
+        {
+            // Shutdown owns the queue if it closed before this worker entered.
+            if (_state == CoordinatorState.Disposed) return;
+            _deferredRawCleanupStarted = true;
+        }
+
+        while (true)
+        {
+            TPrepared raw;
+            lock (_gate)
+            {
+                if (_state == CoordinatorState.Disposed || !_deferredRawCleanup.TryDequeue(out raw!))
+                {
+                    _deferredRawCleanupStarted = false;
+                    _deferredRawCleanupTask = null;
+                    return;
+                }
+            }
+
+            // A fatal failure faults this task without clearing it. Shutdown
+            // observes it and takes ownership of the work still in the queue.
+            DisposeOutside(raw);
+        }
     }
 
     public TileSnapshotHandle<TPrepared> SubmitSnapshot(
@@ -1313,8 +1368,14 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         finally
         {
             var finalActions = new TerminalActions();
+            Task? deferredCleanup;
             lock (_gate)
             {
+                while (_deferredRawCleanup.TryDequeue(out var deferredRaw)) finalActions.Raws.Add(deferredRaw);
+                // A task not yet inside the gate cannot own any raws and will
+                // do nothing when it eventually starts. Do not wait for it.
+                deferredCleanup = _deferredRawCleanupStarted ? _deferredRawCleanupTask : null;
+
                 foreach (var (key, entry) in _ready.ToArray())
                 {
                     if (entry.Retired)
@@ -1340,7 +1401,20 @@ public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 _state = CoordinatorState.Disposed;
             }
 
-            ExecuteActionsOutside(finalActions);
+            ExceptionDispatchInfo? deferredFailure = null;
+            try
+            {
+                if (deferredCleanup is not null) await deferredCleanup.ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                deferredFailure = ExceptionDispatchInfo.Capture(exception);
+            }
+            finally
+            {
+                try { ExecuteActionsOutside(finalActions); }
+                finally { deferredFailure?.Throw(); }
+            }
         }
     }
 

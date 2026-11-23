@@ -113,6 +113,8 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         var oldLease = first.TryAcquire(a).Lease!;
         var oldPin = oldLease.AcquireDrawPin();
         var raw = oldPin.Raw;
+        var rawDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        raw.DisposeAction = () => rawDisposed.TrySetResult();
         if (!holdPin) { oldPin.Dispose(); oldLease.Dispose(); }
         try
         {
@@ -132,6 +134,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
             Assert.NotSame(raw, newPin.Raw);
             Assert.NotEqual(raw.Key.ContentRevision, newPin.Raw.Key.ContentRevision);
             Assert.Equal(2, source.FetchCount); Assert.Equal(2, preparer.PrepareCount);
+            if (!holdPin) await rawDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(holdPin ? 0 : 1, raw.DisposeCount);
             Assert.Equal(TileLoadOutcomeKind.Superseded, first.TryAcquire(a).Status);
         }
@@ -158,13 +161,20 @@ public sealed class TileLoadCoordinatorAcceptanceTests
             using var lease = first.TryAcquire(tile).Lease!; using var pin = lease.AcquireDrawPin(); return pin.Raw;
         }
         var oldA = Raw(a); var oldB = Raw(b);
+        var aDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        oldA.DisposeAction = () => aDisposed.TrySetResult();
+        oldB.DisposeAction = () => bDisposed.TrySetResult();
         coordinator.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), style);
+        if (capacity < 2) await aDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (capacity == 0) await bDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(capacity < 2 ? 1 : 0, oldA.DisposeCount);
         Assert.Equal(capacity == 0 ? 1 : 0, oldB.DisposeCount);
         if (styleChange)
         {
             // Style replacement must retire offscreen entries even when no tiles are current.
             coordinator.SubmitSnapshot(Array.Empty<TileSnapshotItem>(), CoordinatorTestSupport.Style());
+            await Task.WhenAll(aDisposed.Task, bDisposed.Task).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(1, oldA.DisposeCount); Assert.Equal(1, oldB.DisposeCount);
         }
         await coordinator.DisposeAsync();

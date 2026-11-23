@@ -83,7 +83,6 @@ public sealed class SameCoverageSessionTests
     [Theory]
     [InlineData("symbol")]
     [InlineData("coverage")]
-    [InlineData("zoom")]
     public async Task OutsideBoundaryRecreatesRuntimeAndBranch(string boundary)
     {
         await using var fixture = await Fixture.Create(symbol: boundary == "symbol");
@@ -92,8 +91,6 @@ public sealed class SameCoverageSessionTests
         var branch = Assert.Single(session.BranchesForTesting);
         // Overlapping ready coverage now has a dedicated reuse path; disjoint coverage stays outside it.
         var next = boundary == "coverage" ? At(1280) : At(192);
-        if (boundary == "zoom")
-            next = new(new CameraState(next.Camera.CenterWorld, 13, 0, Insets.Zero), next.Metrics);
         session.SetViewport(next);
         Assert.NotSame(runtime, session.RuntimeForTesting);
         Assert.NotSame(branch, Assert.Single(session.BranchesForTesting));

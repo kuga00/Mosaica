@@ -656,6 +656,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     }
     internal AdapterFrameIdentity? FrameTraceRequestIdentityOverrideForTesting { get; set; }
     internal bool IsGateEnteredForTesting => Monitor.IsEntered(_gate);
+    internal Func<bool>? AllowFrameCandidateAcquisitionForTesting { get; set; }
     internal Action? AfterFrameAcquiredForTesting { get; set; }
     internal Action? RejectedFrameDisposeObserverForTesting { get; set; }
     internal int LastRejectedFrameDisposeCountForTesting { get; private set; }
@@ -861,7 +862,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     internal long? PanBufferGeneration { get { lock (_gate) return _panBufferGeneration; } }
 
-    internal AdapterFrameCandidate? TryAcquireFrameCandidate() => AcquireFrameCandidate(null);
+    internal AdapterFrameCandidate? TryAcquireFrameCandidate() =>
+        AllowFrameCandidateAcquisitionForTesting?.Invoke() == false ? null : AcquireFrameCandidate(null);
 
     internal AdapterFrameCandidate? TryAcquireRequestedCandidate(AcquisitionRequest request)
         => AcquireFrameCandidate(request);

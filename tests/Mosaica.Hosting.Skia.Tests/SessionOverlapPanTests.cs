@@ -19,7 +19,6 @@ public sealed partial class SessionOverlapPanTests
     [Theory]
     [InlineData("off")]
     [InlineData("multi")]
-    [InlineData("zoom")]
     public async Task SymbolPanOutsideOptInSingleSourceConditionsStillRecreates(string condition)
     {
         await using var fixture = await Fixture.Create(retained: condition != "off", multiple: condition == "multi",
@@ -27,8 +26,6 @@ public sealed partial class SessionOverlapPanTests
         var runtime = fixture.Session.RuntimeForTesting;
         var branches = fixture.Session.BranchesForTesting.ToArray();
         var requested = At(192);
-        if (condition == "zoom") requested = new ViewportSnapshot(new CameraState(
-            requested.Camera.CenterWorld, 14.25, 0, Insets.Zero), requested.Metrics);
         fixture.Session.SetViewport(requested);
         Assert.NotSame(runtime, fixture.Session.RuntimeForTesting);
         Assert.All(fixture.Session.BranchesForTesting, branch => Assert.DoesNotContain(branch, branches));
@@ -869,16 +866,23 @@ public sealed partial class SessionOverlapPanTests
         public ConcurrentDictionary<TileId, int> Fetches { get; } = new();
         private int _decodes;
         public int Decodes => Volatile.Read(ref _decodes);
-        public MvtTileSourceDescriptor Descriptor { get; } = new("s", new TilePyramidSpec(14, 14, false));
+        public MvtTileSourceDescriptor Descriptor { get; private init; } = new("s", new TilePyramidSpec(14, 14, false));
+        public TaskCompletionSource DetailRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseDetail { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource LateGlyphRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseLateGlyph { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private bool _failC;
         private bool _varyingPayload;
         private bool _visibleText;
         private bool _pointPayload;
+        private bool _allowFirstDetail;
+        private int _detailFetches;
         public static async Task<Fixture> Create(bool multiple = false, bool waitReady = true, bool failC = false,
             bool retained = false, long budget = 64L * 1024 * 1024, bool symbol = false,
             TimeProvider? residencyClock = null, bool varyingPayload = false, bool visibleText = false,
-            bool pointPayload = false)
+            bool pointPayload = false, bool zoomTiles = false, bool holdDetail = false,
+            bool zoomLabels = false, bool zoomChangesBinding = false, bool allowFirstDetail = false)
         {
             const string json = """
                 {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
@@ -895,12 +899,18 @@ public sealed partial class SessionOverlapPanTests
             if (symbol) document = document.Replace("\"layers\":[", "\"layers\":[{\"id\":\"label\",\"type\":\"symbol\",\"source\":\"s\",\"source-layer\":\"land\",\"layout\":{\"text-field\":\"\"}},", StringComparison.Ordinal);
             if (visibleText) document = document.Replace("\"version\":8,", "\"version\":8,\"glyphs\":\"offline/{fontstack}/{range}.pbf\",", StringComparison.Ordinal)
                 .Replace("\"layers\":[", "\"layers\":[{\"id\":\"place\",\"type\":\"symbol\",\"source\":\"s\",\"source-layer\":\"places\",\"layout\":{\"text-field\":\"A\",\"text-font\":[\"Test\"],\"text-size\":24,\"text-allow-overlap\":true}},", StringComparison.Ordinal);
-            var fixture = new Fixture { Context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(document), new StyleBaseLocation("base")), _failC = failC, _varyingPayload = varyingPayload, _visibleText = visibleText, _pointPayload = pointPayload };
+            if (zoomLabels) document = document.Replace("\"text-size\":24", "\"text-size\":[\"interpolate\",[\"linear\"],[\"zoom\"],14,16,15,48]", StringComparison.Ordinal)
+                .Replace("\"layers\":[", "\"layers\":[{\"id\":\"late\",\"type\":\"symbol\",\"minzoom\":14.2,\"source\":\"s\",\"source-layer\":\"places\",\"layout\":{\"text-field\":\"Ā\",\"text-font\":[\"Test\"],\"text-size\":24,\"text-allow-overlap\":true}},", StringComparison.Ordinal);
+            if (zoomChangesBinding) document = document.Replace("\"source-layer\":\"land\"", "\"source-layer\":\"land\",\"maxzoom\":14.2", StringComparison.Ordinal);
+            var fixture = new Fixture { Context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(document), new StyleBaseLocation("base")), _failC = failC, _varyingPayload = varyingPayload, _visibleText = visibleText, _pointPayload = pointPayload,
+                Descriptor = new("s", new TilePyramidSpec(14, zoomTiles ? 15 : 14, false)),
+                _allowFirstDetail = allowFirstDetail };
+            if (!holdDetail) fixture.ReleaseDetail.TrySetResult();
             fixture.Session = new MultiSourceMapSession(At(128), coordinatorOptions: new TileLoadCoordinatorOptions(1, 1, 4)
             {
                 Decoder = payload => { Interlocked.Increment(ref fixture._decodes); return varyingPayload || pointPayload ? MvtDecoder.Decode(payload) : Geometry(); },
-                MaxOffscreenReadyTiles = residencyClock is null ? 0 : 2,
-                OffscreenReadyLifetime = TimeSpan.FromSeconds(5),
+                MaxOffscreenReadyTiles = zoomTiles ? 64 : residencyClock is null ? 0 : 2,
+                OffscreenReadyLifetime = TimeSpan.FromSeconds(zoomTiles ? 30 : 5),
                 ReadyTimeProvider = residencyClock ?? TimeProvider.System
             }, enableRetainedTilePresentation: retained, retainedTilePixelBudget: budget);
             try
@@ -936,6 +946,11 @@ public sealed partial class SessionOverlapPanTests
         public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
         {
             var fetch = Fetches.AddOrUpdate(tile, 1, static (_, count) => count + 1);
+            if (tile.Z == 15 && (!_allowFirstDetail || Interlocked.Increment(ref _detailFetches) != 1))
+            {
+                DetailRequested.TrySetResult();
+                await ReleaseDetail.Task.WaitAsync(cancellationToken);
+            }
             if (tile == C)
             {
                 CToken.TrySetResult(cancellationToken);
@@ -954,14 +969,23 @@ public sealed partial class SessionOverlapPanTests
             return MvtFetchResult.FromData(tile, Convert.FromHexString(
                 "1A1E0A046C616E6412111803220D09" + x + "C0021A400000407F000F2880047802"));
         }
-        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
-            => ValueTask.FromResult<StyleAssetResult>(_visibleText
-                ? StyleAssetResult.FromFound(MultiSourceMapSessionTests.GlyphPbf(65)) : StyleAssetResult.FromNotFound());
+        public async ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
+        {
+            if (!_visibleText) return StyleAssetResult.FromNotFound();
+            if (request.Range == "256-511")
+            {
+                LateGlyphRequested.TrySetResult();
+                await ReleaseLateGlyph.Task.WaitAsync(cancellationToken);
+                return StyleAssetResult.FromFound(MultiSourceMapSessionTests.GlyphPbf(256));
+            }
+            return StyleAssetResult.FromFound(MultiSourceMapSessionTests.GlyphPbf(65));
+        }
         public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken)
             => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
         public async ValueTask DisposeAsync()
         {
             ReleaseC.TrySetResult(); ReleaseInitial.TrySetResult();
+            ReleaseDetail.TrySetResult(); ReleaseLateGlyph.TrySetResult();
             await Session.DisposeAsync();
         }
     }

@@ -5902,7 +5902,13 @@ public sealed class MultiSourceMapSessionTests
                     session.SetContent(style, binding,
                         [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new RenamedSource("a"))]);
                     break;
-                case "SetViewport": session.SetViewport(ViewportAtZoom(1)); break;
+                case "SetViewport":
+                    var viewport = session.ViewportForTesting;
+                    var camera = viewport.Camera;
+                    session.SetViewport(new ViewportSnapshot(
+                        new CameraState(camera.CenterWorld, camera.Zoom, camera.BearingDegrees, new Insets(1, 0, 0, 0)),
+                        viewport.Metrics));
+                    break;
                 case "Stop": session.Stop(); break;
                 default: throw new InvalidOperationException(operation);
             }

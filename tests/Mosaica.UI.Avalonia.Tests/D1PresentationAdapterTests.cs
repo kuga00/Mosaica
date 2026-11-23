@@ -2460,7 +2460,7 @@ public sealed partial class D1PresentationAdapterTests
                 using var baseline = baselineFeature.Snapshot();
                 Assert.Contains(baseline.Pixels, IsRed);
                 Assert.Contains(baseline.Pixels, p => !IsRed(p));
-                setup.Sources[0].HoldAllTiles();
+                adapter.AllowFrameCandidateAcquisitionForTesting = static () => false;
                 submissions = new CompositionCapture(control);
                 PresentationPacket? previousSelected = null;
                 foreach (var wheel in zoomIn ? new[] { 3, 1, 1, 1, -1, -1 } : new[] { -3, -1, -1, -1, 1, 1 })
@@ -2516,7 +2516,7 @@ public sealed partial class D1PresentationAdapterTests
             {
                 release.Set();
                 submissions?.Dispose();
-                setup.Sources[0].ReleaseHeldTile();
+                adapter.AllowFrameCandidateAcquisitionForTesting = null;
                 if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(5));
                 window.Close(); await control.DisposeAsync();
             }
@@ -2568,7 +2568,7 @@ public sealed partial class D1PresentationAdapterTests
                 var sourceWidth = original.Frame.Viewport.Metrics.LogicalSize.Width;
                 var generatedBeforeInput = Volatile.Read(ref generations);
                 var pixelsBeforeInput = control.SeparatedPixelsForTesting;
-                setup.Sources[0].HoldAllTiles();
+                adapter.AllowFrameCandidateAcquisitionForTesting = static () => false;
                 submissions = new CompositionCapture(control);
                 PresentationPacket? previousSubmitted = null;
                 foreach (var wheel in zoomIn ? new[] { 4, 1, 1, -1, -1 } : new[] { -3, -1, -1, -1, 1, 1 })
@@ -2617,7 +2617,8 @@ public sealed partial class D1PresentationAdapterTests
             finally
             {
                 submissions?.Dispose();
-                setup.Sources[0].ReleaseHeldTile(); window.Close(); await control.DisposeAsync();
+                adapter.AllowFrameCandidateAcquisitionForTesting = null;
+                window.Close(); await control.DisposeAsync();
             }
         });
     }

@@ -595,12 +595,13 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     {
         resubmitBranch = null;
         restartMonitor = false;
+        var zoomChanged = viewport.Camera.Zoom != _viewport.Camera.Zoom;
         if (!_running || !_hasCurrentSubmission || _runtime is null || _runtimeBinding is null
             || _preparer is null || _labelPass is null || _style is null || _branches.Length == 0
             || (_style.Layers.Any(layer => layer.Type == StyleLayerType.Symbol)
                 && (_tileLayerContext is null || _bindings.Length != 1 || _branches.Length != 1))
             || viewport.Metrics != _viewport.Metrics
-            || viewport.Camera.Zoom != _viewport.Camera.Zoom
+            || (zoomChanged && (_bindings.Length != 1 || _branches.Length != 1))
             || viewport.Camera.BearingDegrees != _viewport.Camera.BearingDegrees
             || viewport.Camera.PaddingLogical != _viewport.Camera.PaddingLogical)
             return false;
@@ -618,7 +619,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             if (!coverage.SequenceEqual(submission.Targets))
             {
                 if (_bindings.Length != 1 || _branches.Length != 1 || coverage.Length == 0
-                    || !coverage.Select(item => item.Tile).Intersect(submission.Targets.Select(item => item.Tile)).Any())
+                    || (!zoomChanged
+                        && !coverage.Select(item => item.Tile).Intersect(submission.Targets.Select(item => item.Tile)).Any()))
                     return false;
                 resubmitBranch = branch;
                 restartMonitor = true;

@@ -1217,6 +1217,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 || (_imageInputResult is { } imageResult && snapshot.Revision >= imageResult.Revision
                     && !ImageOriginMatches(snapshot, imageResult)))
                 SuppressImageInputLocked();
+            if (!ReferenceEquals(_snapshot?.Content, snapshot.Content) || _snapshot?.Viewport != snapshot.Viewport)
+                _control.ClearWheelEarlyImage();
             _acceptedRevision = snapshot.Revision;
             _snapshot = snapshot;
             _content = snapshot.Content;
@@ -1359,6 +1361,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                     _imageAppliedSnapshot = snapshot;
                 RetireHeldMappingIfAlignedLocked();
             }
+            if (IsCurrentApply(applyAttempt) && TryReadOrigin(snapshot, out var appliedOrigin))
+                _control.TrySendWheelEarlyImageAfterApply(this, snapshot, appliedOrigin.InputSequence);
         }
         else
         {
@@ -1518,7 +1522,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (sequenceExhausted) return false;
 
         _control.BeginSingleInput(sequence, viewport is not null);
-        _control.RequestCompositionInputInvalidation(sequence, viewport, ordinaryRelease ? camera : null);
+        _control.RequestCompositionInputInvalidation(sequence, viewport, ordinaryRelease ? camera : null,
+            relativeZoom: relativeZoom is not null);
         _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
 
         if (camera is { } cameraValue)

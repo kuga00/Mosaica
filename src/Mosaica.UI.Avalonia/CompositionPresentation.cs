@@ -29,6 +29,8 @@ public sealed partial class MapControl
     private AttributionSnapshot? _compositionDisplayedAttribution;
     private object? _compositionResourceIdentity;
     private long _compositionResourceId;
+    private ulong? _wheelEmptyInput;
+    internal Action? BeforeWheelEarlyImageSendForTesting { get; set; }
     internal Action<PresentationMessage>? PresentationMessageSinkForTesting { get; set; }
 
     internal PresentationHandler? CompositionHandlerForTesting => _compositionHandler;
@@ -90,6 +92,7 @@ public sealed partial class MapControl
         // Make late Posts inert before trying the End send or releasing resources.
         _compositionRegistry = null;
         _compositionSession = null;
+        ClearWheelEarlyImage();
         _compositionPacket = null;
         _compositionDisplayedAttribution = null;
         _compositionResourceIdentity = null;
@@ -142,9 +145,15 @@ public sealed partial class MapControl
         _compositionAttributionHost?.InvalidateVisual();
     }
 
-    internal void InvalidateCompositionSelection(PresentationInvalidation reason)
+    internal void ClearWheelEarlyImage() => _wheelEmptyInput = null;
+
+    internal void InvalidateCompositionSelection(PresentationInvalidation reason) =>
+        SendEmptyCompositionSelection(reason);
+
+    private bool SendEmptyCompositionSelection(PresentationInvalidation reason)
     {
-        if (_compositionRegistry is null || _compositionSelection is null) return;
+        ClearWheelEarlyImage();
+        if (_compositionRegistry is null || _compositionSelection is null) return false;
         var next = _compositionSelection.Fork();
         var state = next.Invalidate(reason);
         var before = _compositionSelection;
@@ -159,7 +168,9 @@ public sealed partial class MapControl
             {
                 _compositionDisplayedAttribution = null;
                 QueueCompositionAttributionInvalidation();
+                return ReferenceEquals(_compositionSelection, next);
             }
+            return false;
         }
         catch
         {
@@ -169,7 +180,8 @@ public sealed partial class MapControl
         }
     }
 
-    internal void RequestCompositionInputInvalidation(ulong sequence, MapViewport? viewport, MapCamera? releaseCamera = null)
+    internal void RequestCompositionInputInvalidation(ulong sequence, MapViewport? viewport,
+        MapCamera? releaseCamera = null, bool relativeZoom = false)
     {
         var session = _compositionSession;
         if (!global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
@@ -186,13 +198,52 @@ public sealed partial class MapControl
 
         void InvalidateInput()
         {
+            ClearWheelEarlyImage();
             if (releaseCamera is { } released && TryReframeCompositionRelease(released)) return;
             // The UI metrics path has already selected a compatible new-epoch
             // packet atomically. Do not erase it with a second empty message.
             if (viewport is { } metrics && _compositionPacket is { } packet
                 && packet.Position.LogicalSize == new SizeD(metrics.Width, metrics.Height)
                 && packet.Position.DeviceScale == metrics.DeviceScale) return;
-            InvalidateCompositionSelection(PresentationInvalidation.Input);
+            var adapter = _presentationAdapter;
+            var snapshot = adapter?.SnapshotForTesting;
+            if (SendEmptyCompositionSelection(PresentationInvalidation.Input) && relativeZoom
+                && session is not null && ReferenceEquals(session, _compositionSession)
+                && ReferenceEquals(adapter, _presentationAdapter)
+                && adapter is { IsInputEnabled: true } && adapter.InputSequenceForTesting == sequence
+                && adapter.SnapshotForTesting is { } current
+                && ReferenceEquals(snapshot?.Content, current.Content) && snapshot?.Viewport == current.Viewport)
+                _wheelEmptyInput = sequence;
+        }
+    }
+
+    internal void TrySendWheelEarlyImageAfterApply(
+        AvaloniaMapPresentationAdapter adapter, MapSnapshot snapshot, ulong sequence)
+    {
+        if (_disposed || _wheelEmptyInput != sequence || _presentationRenderDepth != 0
+            || _compositionSession is not { } session || _compositionSelection is not { } selection
+            || !ReferenceEquals(adapter, _presentationAdapter) || adapter.InputSequenceForTesting != sequence
+            || _compositionPacket is not null || !HasCompositionPresentationForTesting || DirectAdapterFramesForTesting
+            || _isPanning || _panPreviewImage is not null
+            || _adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active }
+            || _adapterFrameOwner is not { } owner || _adapterAcceptedSnapshot is not { } accepted)
+            return;
+
+        using var reference = owner.TryAcquirePresentationReference();
+        if (reference is null || adapter.TryGetReadyImageDisplay(reference, accepted, Bounds.Size) is not { } display
+            || !ReferenceEquals(display.Snapshot, snapshot)
+            || !ReferenceEquals(session, _compositionSession) || !ReferenceEquals(selection, _compositionSelection)
+            || !ReferenceEquals(adapter, _presentationAdapter) || adapter.InputSequenceForTesting != sequence
+            || _wheelEmptyInput != sequence)
+            return;
+
+        // Only consume this input's qualification, before transfer can reenter.
+        ClearWheelEarlyImage();
+        BeforeWheelEarlyImageSendForTesting?.Invoke();
+        try { SendCompositionFrame(owner, accepted, display.Transform); }
+        catch (Exception error) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(error))
+        {
+            adapter.RecordRenderStageFault(error);
         }
     }
 
@@ -428,6 +479,7 @@ public sealed partial class MapControl
             try
             {
                 if (!TransferCompositionMessage(new(packet.Stamp, packet))) return false;
+                if (ReferenceEquals(_compositionSelection, next)) ClearWheelEarlyImage();
             }
             catch
             {

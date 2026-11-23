@@ -842,9 +842,18 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         base.OnDetachedFromVisualTree(e);
     }
 
+    private int _presentationRenderDepth;
+
     public override void Render(DrawingContext context)
     {
         EnsureUiThread();
+        _presentationRenderDepth++;
+        try { RenderCore(context); }
+        finally { _presentationRenderDepth--; }
+    }
+
+    private void RenderCore(DrawingContext context)
+    {
         if (_disposed)
         {
             return;
@@ -1684,6 +1693,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private void UpdatePresentationViewport(SizeD logicalSize, double deviceScale)
     {
         if (_disposed) return;
+        if (_synchronizedViewportMetrics != new ViewportMetrics(logicalSize, deviceScale))
+            ClearWheelEarlyImage();
         ReframeCompositionMetrics(logicalSize, deviceScale);
         if (!RequestAdapterViewport(logicalSize, deviceScale, out var delivered))
         {

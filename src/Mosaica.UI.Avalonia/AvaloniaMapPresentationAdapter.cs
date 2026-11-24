@@ -179,8 +179,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         _session = new MultiSourceMapSession(CreateViewport(new MapCamera(new LngLat(0, 0), 0), new MapViewport(0, 0, 1)),
             coordinatorOptions: new TileLoadCoordinatorOptions
             {
-                MaxOffscreenReadyTiles = RetainedTileCachePolicy.MaxOffscreenReadyTiles,
-                OffscreenReadyLifetime = RetainedTileCachePolicy.OffscreenReadyLifetime
+                MaxOffscreenReadyTiles = RetainedTileCachePolicy.MaxOffscreenReadyTiles
             },
             enableRetainedTilePresentation: true,
             retainedTilePixelBudget: RetainedTileCachePolicy.TileImageBytes,

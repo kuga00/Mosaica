@@ -34,8 +34,7 @@ public sealed partial class SessionOverlapPanTests
     [Fact]
     public async Task ZoomT2_CrossingDataZoomAndReturningReusesOffscreenReadyTiles()
     {
-        var clock = new ReverseClock();
-        await using var fixture = await Fixture.Create(retained: true, zoomTiles: true, residencyClock: clock,
+        await using var fixture = await Fixture.Create(retained: true, zoomTiles: true,
             visibleText: true, pointPayload: true);
         var session = fixture.Session;
         var runtime = session.RuntimeForTesting;
@@ -58,7 +57,6 @@ public sealed partial class SessionOverlapPanTests
             Assert.Contains(fixture.Fetches, item => item.Key.Z == 15);
         }
 
-        clock.Advance(TimeSpan.FromSeconds(1));
         session.SetViewport(initial);
         using var returned = await ZoomFrame(session, candidate => candidate.IsComplete && candidate.Viewport == initial);
         Assert.Same(runtime, session.RuntimeForTesting);
@@ -193,7 +191,7 @@ public sealed partial class SessionOverlapPanTests
     public async Task ZoomT7_OffscreenOtherZoomTilesOnlyDrawAsAllowedParentFallback()
     {
         await using var fixture = await Fixture.Create(retained: true, zoomTiles: true, holdDetail: true,
-            residencyClock: new ReverseClock(), allowFirstDetail: true);
+            allowFirstDetail: true);
         var session = fixture.Session;
         var detail = new ViewportSnapshot(new CameraState(At(640).Camera.CenterWorld, 15.1, 0, Insets.Zero),
             At(128).Metrics);

@@ -5,7 +5,6 @@ namespace Mosaica.UI.Avalonia;
 internal static class RetainedTileCachePolicy
 {
     internal const int MaxOffscreenReadyTiles = 64;
-    internal static readonly TimeSpan OffscreenReadyLifetime = TimeSpan.FromSeconds(30);
     internal const long TileImageBytes = 1L * 1024 * 1024 * 1024;
     internal const long SceneProtectionBytes = 1L * 1024 * 1024 * 1024;
 }

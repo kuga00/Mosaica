@@ -158,8 +158,6 @@ public sealed class TileLoadCoordinatorOptions
     internal DecodeTileDelegate? Decoder { get; set; }
     // Experimental residency only. Current tiles and retired lease/pin-protected tiles are not counted.
     internal int MaxOffscreenReadyTiles { get; init; }
-    internal TimeSpan OffscreenReadyLifetime { get; init; } = TimeSpan.FromSeconds(5);
-    internal TimeProvider ReadyTimeProvider { get; init; } = TimeProvider.System;
 
     private static int ValidatePositive(int value, string parameterName)
     {

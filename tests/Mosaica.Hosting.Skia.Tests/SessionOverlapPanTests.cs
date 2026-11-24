@@ -38,7 +38,7 @@ public sealed partial class SessionOverlapPanTests
     public async Task VisibleTextReversePreservesTilesAndReplansCurrentLabels(bool visibleText, bool holdInitial)
     {
         await using var fixture = await Fixture.Create(retained: true, budget: 16L * 1024 * 1024,
-            residencyClock: new ReverseClock(), visibleText: visibleText, pointPayload: true);
+            residency: true, visibleText: visibleText, pointPayload: true);
         var session = fixture.Session;
         using var changed = new SemaphoreSlim(0);
         session.FrameInvalidated += (_, _) => changed.Release();
@@ -121,18 +121,14 @@ public sealed partial class SessionOverlapPanTests
     }
 
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, false, false)]
-    [InlineData(true, true, false)]
-    [InlineData(true, false, true)]
-    [InlineData(true, true, true)]
-    public async Task NewlyRequestedReverseFrameReusesResidentImagesAndExpiresUpdatedPayload(
-        bool residency, bool holdInitial, bool expire)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NewlyRequestedReverseFrameReusesResidentImages(bool residency, bool holdInitial)
     {
-        var clock = new ReverseClock();
         await using var fixture = await Fixture.Create(retained: true, budget: 16L * 1024 * 1024,
-            residencyClock: residency ? clock : null, varyingPayload: true);
+            residency: residency, varyingPayload: true);
         var session = fixture.Session;
         MultiSourceMapFrame? initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
         try
@@ -157,7 +153,6 @@ public sealed partial class SessionOverlapPanTests
                 Assert.Equal((3, (!residency && !holdInitial ? 2L : 3L) * 1024 * 1024), context.DiagnosticsForTesting);
                 Assert.Equal(3, fixture.Decodes);
             }
-            clock.Advance(expire ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(4));
             Assert.Equal(!residency && !holdInitial, oldImages.Any(image => image.Handle == IntPtr.Zero));
             session.SetViewport(At(128));
             await fixture.Ready();
@@ -167,7 +162,7 @@ public sealed partial class SessionOverlapPanTests
             Assert.Equal(At(128), returned.Viewport);
             Assert.NotSame(initial, returned);
             var last = Capture(returned);
-            var hit = residency && !expire;
+            var hit = residency;
             Assert.Equal(hit ? 1 : 2, fixture.Fetches[A]);
             Assert.Equal(hit ? 3 : 4, fixture.Decodes);
             Assert.Equal(hit, first.Key == last.Key);
@@ -219,14 +214,6 @@ public sealed partial class SessionOverlapPanTests
                 if (tile == A) Assert.Equal(0, pixels.GetPixel(origin + (marker == 128 ? 192 : 128) + 8, 40).Alpha);
             }
         }
-    }
-
-    private sealed class ReverseClock : TimeProvider
-    {
-        private long _timestamp;
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
-        internal void Advance(TimeSpan duration) => Interlocked.Add(ref _timestamp, duration.Ticks);
     }
 
     [Theory]
@@ -880,7 +867,7 @@ public sealed partial class SessionOverlapPanTests
         private int _detailFetches;
         public static async Task<Fixture> Create(bool multiple = false, bool waitReady = true, bool failC = false,
             bool retained = false, long budget = 64L * 1024 * 1024, bool symbol = false,
-            TimeProvider? residencyClock = null, bool varyingPayload = false, bool visibleText = false,
+            bool residency = false, bool varyingPayload = false, bool visibleText = false,
             bool pointPayload = false, bool zoomTiles = false, bool holdDetail = false,
             bool zoomLabels = false, bool zoomChangesBinding = false, bool allowFirstDetail = false)
         {
@@ -909,9 +896,7 @@ public sealed partial class SessionOverlapPanTests
             fixture.Session = new MultiSourceMapSession(At(128), coordinatorOptions: new TileLoadCoordinatorOptions(1, 1, 4)
             {
                 Decoder = payload => { Interlocked.Increment(ref fixture._decodes); return varyingPayload || pointPayload ? MvtDecoder.Decode(payload) : Geometry(); },
-                MaxOffscreenReadyTiles = zoomTiles ? 64 : residencyClock is null ? 0 : 2,
-                OffscreenReadyLifetime = TimeSpan.FromSeconds(zoomTiles ? 30 : 5),
-                ReadyTimeProvider = residencyClock ?? TimeProvider.System
+                MaxOffscreenReadyTiles = zoomTiles ? 64 : residency ? 2 : 0
             }, enableRetainedTilePresentation: retained, retainedTilePixelBudget: budget);
             try
             {

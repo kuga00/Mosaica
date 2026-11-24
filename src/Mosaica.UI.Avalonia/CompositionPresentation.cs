@@ -29,7 +29,8 @@ public sealed partial class MapControl
     private AttributionSnapshot? _compositionDisplayedAttribution;
     private object? _compositionResourceIdentity;
     private long _compositionResourceId;
-    private ulong? _wheelEmptyInput;
+    private ulong? _wheelEarlyInput;
+    private PresentationPacket? _wheelRetainedInputPacket;
     internal Action? BeforeWheelEarlyImageSendForTesting { get; set; }
     internal Action<PresentationMessage>? PresentationMessageSinkForTesting { get; set; }
 
@@ -145,7 +146,11 @@ public sealed partial class MapControl
         _compositionAttributionHost?.InvalidateVisual();
     }
 
-    internal void ClearWheelEarlyImage() => _wheelEmptyInput = null;
+    internal void ClearWheelEarlyImage()
+    {
+        _wheelEarlyInput = null;
+        _wheelRetainedInputPacket = null;
+    }
 
     internal void InvalidateCompositionSelection(PresentationInvalidation reason) =>
         SendEmptyCompositionSelection(reason);
@@ -207,23 +212,98 @@ public sealed partial class MapControl
                 && packet.Position.DeviceScale == metrics.DeviceScale) return;
             var adapter = _presentationAdapter;
             var snapshot = adapter?.SnapshotForTesting;
+            if (relativeZoom && TryKeepCompositionWheel(session, adapter, snapshot, sequence, out var retained))
+            {
+                if (retained is not null && MatchesWheelPresentation(retained)
+                    && IsCurrentWheelInput(session, adapter, snapshot, sequence))
+                {
+                    _wheelEarlyInput = sequence;
+                    _wheelRetainedInputPacket = retained;
+                }
+                return;
+            }
             if (SendEmptyCompositionSelection(PresentationInvalidation.Input) && relativeZoom
-                && session is not null && ReferenceEquals(session, _compositionSession)
-                && ReferenceEquals(adapter, _presentationAdapter)
-                && adapter is { IsInputEnabled: true } && adapter.InputSequenceForTesting == sequence
-                && adapter.SnapshotForTesting is { } current
-                && ReferenceEquals(snapshot?.Content, current.Content) && snapshot?.Viewport == current.Viewport)
-                _wheelEmptyInput = sequence;
+                && IsCurrentWheelInput(session, adapter, snapshot, sequence))
+                _wheelEarlyInput = sequence;
+        }
+    }
+
+    private bool IsCurrentWheelInput(object? session, AvaloniaMapPresentationAdapter? adapter,
+        MapSnapshot? snapshot, ulong sequence) =>
+        session is not null && ReferenceEquals(session, _compositionSession)
+        && ReferenceEquals(adapter, _presentationAdapter)
+        && adapter is { IsInputEnabled: true } && adapter.InputSequenceForTesting == sequence
+        && adapter.SnapshotForTesting is { } current
+        && ReferenceEquals(snapshot?.Content, current.Content) && snapshot?.Viewport == current.Viewport;
+
+    private bool MatchesWheelPresentation(PresentationPacket? expected) =>
+        ReferenceEquals(_compositionPacket, expected)
+        && (expected is null || _compositionSelection?.Current.Stamp == expected.Stamp);
+
+    private bool TryKeepCompositionWheel(object? session, AvaloniaMapPresentationAdapter? adapter,
+        MapSnapshot? snapshot, ulong sequence, out PresentationPacket? sent)
+    {
+        sent = null;
+        if (_disposed || _compositionPacket is not { } packet || _compositionSelection is not { } before
+            || _compositionRegistry is null || snapshot is not { IsRunning: true }
+            || !IsCurrentWheelInput(session, adapter, snapshot, sequence)
+            || _isPanning || _panPreviewImage is not null
+            || _adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active }
+            || (packet.Overlay ?? packet.InputSnapshot) is not { } source
+            || !ReferenceEquals(source.Content, snapshot.Content)
+            || !ReferenceEquals(source.Overlays, snapshot.Overlays)
+            || packet.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
+            || packet.Position.DeviceScale != GetRenderScaling())
+            return false;
+        using var lease = packet.Images.TryAcquire();
+        if (lease is null || lease.Value.Scene is not null) return false;
+
+        var next = before.Fork();
+        var decision = next.Select(new(checked(++_compositionResourceId), 0, packet.Position), ready: true);
+        // Retain the displayed placement, including its drawing snapshot; only
+        // the model can resolve the next wheel anchor/camera.
+        var retained = packet with { Stamp = decision.Stamp };
+        _compositionSelection = next;
+        _compositionPacket = retained;
+        try
+        {
+            if (TransferCompositionMessage(new(retained.Stamp, retained)))
+            {
+                sent = retained;
+                return true;
+            }
+        }
+        catch (Exception exception)
+        {
+            if (AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+            {
+                TryRollback();
+                throw;
+            }
+            adapter!.RecordRenderStageFault(exception);
+        }
+        // Fall back to the empty invalidation only if this attempt still owns
+        // the input and selection. A reentrant input owns its own invalidation.
+        return !TryRollback();
+
+        bool TryRollback()
+        {
+            if (!ReferenceEquals(_compositionSelection, next) || !MatchesWheelPresentation(retained)
+                || !IsCurrentWheelInput(session, adapter, snapshot, sequence)) return false;
+            _compositionSelection = before;
+            _compositionPacket = packet;
+            return true;
         }
     }
 
     internal void TrySendWheelEarlyImageAfterApply(
         AvaloniaMapPresentationAdapter adapter, MapSnapshot snapshot, ulong sequence)
     {
-        if (_disposed || _wheelEmptyInput != sequence || _presentationRenderDepth != 0
+        var retained = _wheelRetainedInputPacket;
+        if (_disposed || _wheelEarlyInput != sequence || _presentationRenderDepth != 0
             || _compositionSession is not { } session || _compositionSelection is not { } selection
             || !ReferenceEquals(adapter, _presentationAdapter) || adapter.InputSequenceForTesting != sequence
-            || _compositionPacket is not null || !HasCompositionPresentationForTesting || DirectAdapterFramesForTesting
+            || !MatchesWheelPresentation(retained) || !HasCompositionPresentationForTesting || DirectAdapterFramesForTesting
             || _isPanning || _panPreviewImage is not null
             || _adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active }
             || _adapterFrameOwner is not { } owner || _adapterAcceptedSnapshot is not { } accepted)
@@ -234,7 +314,7 @@ public sealed partial class MapControl
             || !ReferenceEquals(display.Snapshot, snapshot)
             || !ReferenceEquals(session, _compositionSession) || !ReferenceEquals(selection, _compositionSelection)
             || !ReferenceEquals(adapter, _presentationAdapter) || adapter.InputSequenceForTesting != sequence
-            || _wheelEmptyInput != sequence)
+            || _wheelEarlyInput != sequence || !MatchesWheelPresentation(retained))
             return;
 
         // Only consume this input's qualification, before transfer can reenter.

@@ -112,11 +112,15 @@ public sealed partial class D1PresentationAdapterTests
                         f.Control.SeedPanPreviewForTesting(SKImage.FromBitmap(bitmap),
                             f.Control.AdapterFrameLifetimeForTesting!.Frame.Viewport, new LngLat(0, 0));
                     }
-                    if (mode != "inside-render") f.RequestWheel(1, new Point(160, 160));
+                    if (mode != "inside-render")
+                    {
+                        f.ForceEmptyWheelPath();
+                        f.RequestWheel(1, new Point(160, 160));
+                    }
                     if (mode == "other-empty") f.Control.InvalidateCompositionSelection(PresentationInvalidation.Input);
                     if (mode == "wrong-sequence")
                     {
-                        typeof(MapControl).GetField("_wheelEmptyInput", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        ControlField("_wheelEarlyInput")
                             .SetValue(f.Control, (ulong?)(f.Adapter.InputSequenceForTesting - 1));
                     }
                     if (mode == "new-camera") await f.ApplyCamera(15.25);
@@ -126,6 +130,7 @@ public sealed partial class D1PresentationAdapterTests
                     else if (mode == "inside-render")
                     {
                         await f.ApplyCamera(14.5);
+                        f.ForceEmptyWheelPath();
                         var entered = false;
                         f.Adapter.SessionForTesting.BeforeCompositePointPlanForTesting = () =>
                         {
@@ -164,6 +169,7 @@ public sealed partial class D1PresentationAdapterTests
                 await f.Start();
                 var sends = new List<PresentationMessage>();
                 f.Control.PresentationMessageSinkForTesting = sends.Add;
+                f.ForceEmptyWheelPath();
                 f.RequestWheel(1, new Point(91, 123));
                 Assert.Single(sends, m => m.Packet is null);
                 Assert.Equal(f.Adapter.InputSequenceForTesting, WheelEarlyInput(f.Control));
@@ -230,6 +236,7 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.NotNull(pin);
                 var sends = new List<PresentationMessage>();
                 f.Control.PresentationMessageSinkForTesting = sends.Add;
+                f.ForceEmptyWheelPath();
                 f.RequestWheel(1, new Point(91, 123));
                 Assert.Single(sends, m => m.Packet is null);
                 Assert.Equal(f.Adapter.InputSequenceForTesting, WheelEarlyInput(f.Control));
@@ -253,7 +260,7 @@ public sealed partial class D1PresentationAdapterTests
         typeof(MapControl).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!;
 
     private static ulong? WheelEarlyInput(MapControl control) =>
-        (ulong?)ControlField("_wheelEmptyInput").GetValue(control);
+        (ulong?)ControlField("_wheelEarlyInput").GetValue(control);
 
     [Theory]
     [InlineData("throw")]
@@ -268,13 +275,18 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 await f.Start();
+                f.ForceEmptyWheelPath();
                 var sent = 0;
                 var fault = new InvalidOperationException("early send test fault");
                 f.Control.PresentationMessageSinkForTesting = m =>
                 {
                     if (m.Packet is null || ++sent != 1) return;
                     if (mode == "throw") throw fault;
-                    if (mode == "next-wheel") f.RequestWheel(1, new Point(91, 123));
+                    if (mode == "next-wheel")
+                    {
+                        f.ForceEmptyWheelPath();
+                        f.RequestWheel(1, new Point(91, 123));
+                    }
                     if (mode == "stop") f.Adapter.StopAsync(CancellationToken.None).GetAwaiter().GetResult();
                     if (mode == "detach") f.Adapter.SetAttached(false);
                     if (mode == "new-apply") f.ApplyCameraWithoutOrigin(15.5).GetAwaiter().GetResult();
@@ -313,6 +325,7 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 await f.Start();
+                f.ForceEmptyWheelPath();
                 var owner = f.Control.AdapterFrameLifetimeForTesting!;
                 var gate = typeof(AcceptedFrameLifetime).GetField("_renderGate",
                     BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owner)!;
@@ -364,6 +377,7 @@ public sealed partial class D1PresentationAdapterTests
         try
         {
             await fixture.Start();
+            fixture.ForceEmptyWheelPath();
             var delivered = new ConcurrentQueue<PresentationMessage>();
             var deferred = new ConcurrentQueue<PresentationMessage>();
             using var arrived = new ManualResetEventSlim();
@@ -421,6 +435,7 @@ public sealed partial class D1PresentationAdapterTests
         private readonly ZoomEarlyImageDeferredAdapter _deferred;
         internal MapControl Control { get; } = new();
         internal AvaloniaMapPresentationAdapter Adapter { get; }
+        internal MapSnapshot ModelSnapshot => _model.Snapshot;
         internal PresentationPacket InitialPacket { get; private set; } = null!;
         internal ZoomEarlyImageFixture()
         {
@@ -462,6 +477,9 @@ public sealed partial class D1PresentationAdapterTests
 
         internal void RequestWheel(double wheel, Point anchor) =>
             Assert.True(Control.ApplyWheelForTesting(wheel, anchor));
+
+        // Keep exercising the S1b fallback when no compatible packet is available.
+        internal void ForceEmptyWheelPath() => ControlField("_compositionPacket").SetValue(Control, null);
 
         internal Task ApplyWheel(double wheel, Point? anchor = null) =>
             ApplyInput(() => RequestWheel(wheel, anchor ?? new Point(160, 160)));
@@ -505,6 +523,14 @@ public sealed partial class D1PresentationAdapterTests
         {
             if (deliverResult) Adapter.DeliverInputOriginResultForTesting(_deferred.Results.Last());
             await Adapter.ApplyAsync(_model.Snapshot, CancellationToken.None);
+        }
+
+        internal async Task ApplySavedSnapshot(MapSnapshot snapshot)
+        {
+            Adapter.DeliverInputOriginResultForTesting(_deferred.Results.Last(result =>
+                result.InputSequence == snapshot.InputOriginSequence && result.Revision == snapshot.Revision
+                && result.Camera == snapshot.Camera && result.Viewport == snapshot.Viewport));
+            await Adapter.ApplyAsync(snapshot, CancellationToken.None);
         }
 
         internal void Render()

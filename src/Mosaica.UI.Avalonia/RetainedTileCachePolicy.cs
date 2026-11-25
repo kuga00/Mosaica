@@ -4,7 +4,7 @@ namespace Mosaica.UI.Avalonia;
 // These bound distinct resources, not process memory.
 internal static class RetainedTileCachePolicy
 {
-    internal const int MaxOffscreenReadyTiles = 64;
+    internal const int MaxOffscreenReadyTiles = 144;
     internal const long TileImageBytes = 1L * 1024 * 1024 * 1024;
     internal const long SceneProtectionBytes = 1L * 1024 * 1024 * 1024;
 }

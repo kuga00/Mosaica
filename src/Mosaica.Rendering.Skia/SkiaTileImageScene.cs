@@ -1,4 +1,5 @@
 using Mosaica.Core;
+using Mosaica.Style;
 using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia;
@@ -35,8 +36,15 @@ internal sealed class TileSceneBudget(long limit = 64L * 1024 * 1024, int maxSce
 
 // Owns references, not copied pixels. Drawing and final release are serialized.
 internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
-    TileSceneBudget.Reservation reservation) : IDisposable
+    TileSceneBudget.Reservation reservation, IReadOnlyList<BackgroundPaint>? backgrounds) : IDisposable
 {
+    internal SkiaTileImageScene(Item[] items, TileSceneBudget.Reservation reservation)
+        : this(items, reservation, null)
+    {
+    }
+
+    // The frame supplies evaluated values; no Style or raster cache is retained.
+    private readonly BackgroundPaint[] _backgrounds = backgrounds is { Count: > 0 } ? backgrounds.ToArray() : [];
     internal readonly record struct Item(SharedTileImage.Reference Reference, TilePlacement Placement, int Layer, TileRasterLayout Layout);
     internal readonly record struct SubregionItem(SharedTileImage.Reference Reference,
         TilePlacement Placement, TileSubregionLayout Layout);
@@ -50,7 +58,7 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
     // Caller keeps the references on failure; successful construction transfers all of them.
     // No concurrent disposal of the supplied references is allowed during this handoff.
     internal static SkiaTileImageScene? TryCreateSubregions(IReadOnlyList<SubregionItem> source,
-        TileSceneBudget budget)
+        TileSceneBudget budget, IReadOnlyList<BackgroundPaint>? backgrounds = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(budget);
@@ -85,7 +93,7 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
         if (reserved is null) return null;
         try
         {
-            return new SkiaTileImageScene([], reserved) { _subregions = snapshot, _subregionDraws = draws };
+            return new SkiaTileImageScene([], reserved, backgrounds) { _subregions = snapshot, _subregionDraws = draws };
         }
         catch { reserved.Dispose(); throw; }
     }
@@ -108,7 +116,8 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_subregionDraws is { } draws)
             {
-                SkiaTileSubregionPresentation.Draw(canvas, viewport, draws);
+                SkiaTileSubregionPresentation.Draw(canvas, viewport, draws,
+                    afterPreflight: _backgrounds.Length == 0 ? null : () => DrawBackground(canvas, viewport));
                 return;
             }
             var camera = viewport.Camera;
@@ -117,14 +126,24 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
                 || items.Any(item => item.Layout.Zoom != camera.Zoom || item.Layout.DeviceScale != viewport.Metrics.DeviceScale))
                 throw new ArgumentException("Scene requires matching zoom, DPI and north-up.", nameof(viewport));
             var projector = new ScreenProjector(viewport);
-            var positions = items.Select(item => projector.Project(new RenderInputPoint.World(
-                TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512))))).ToArray();
-            if (positions.Any(p => !float.IsFinite((float)p.X) || !float.IsFinite((float)p.Y)))
-                throw new ArgumentException("Scene projection must be finite.", nameof(viewport));
+            var destinations = new SKRect[items.Length];
             for (var index = 0; index < items.Length; index++)
-                items[index].Layout.Draw(canvas, items[index].Reference.Image, projector, items[index].Placement);
+            {
+                var item = items[index];
+                var position = projector.Project(new RenderInputPoint.World(
+                    TileGrid.TileLocalToWorld(new TileLocalPoint(0, 0), new TileGeometryContext(item.Placement, 512))));
+                if (!float.IsFinite((float)position.X) || !float.IsFinite((float)position.Y))
+                    throw new ArgumentException("Scene projection must be finite.", nameof(viewport));
+                destinations[index] = item.Layout.Destination(position);
+            }
+            DrawBackground(canvas, viewport);
+            for (var index = 0; index < items.Length; index++)
+                items[index].Layout.Draw(canvas, items[index].Reference.Image, destinations[index]);
         }
     }
+
+    private void DrawBackground(SKCanvas canvas, ViewportSnapshot viewport) =>
+        SkiaBackgroundRenderer.Draw(canvas, viewport.Metrics.PhysicalSize, _backgrounds);
 
     public void Dispose()
     {

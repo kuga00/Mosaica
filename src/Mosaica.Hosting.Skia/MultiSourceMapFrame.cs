@@ -30,6 +30,7 @@ internal sealed class MultiSourceMapFrame : IDisposable
     private readonly GeometryRasterBuilder _geometryRasterBuilder;
     private readonly object _styleIdentity;
     private readonly BackgroundPaint[] _backgrounds;
+    internal IReadOnlyList<BackgroundPaint> Backgrounds => _backgrounds;
     private readonly GeometryRasterSourceBindingIdentity _sourceBindingIdentity;
     private readonly SourceLayerFrameItem<SkiaPreparedTile>[] _items;
     private SkiaTileGroupLeaseItem[]? _geometryGroups;

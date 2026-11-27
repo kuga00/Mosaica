@@ -35,11 +35,19 @@ internal readonly record struct TileRasterLayout
     {
         var point = projector.Project(new RenderInputPoint.World(TileGrid.TileLocalToWorld(
             new TileLocalPoint(0, 0), new TileGeometryContext(placement, 512))));
+        Draw(canvas, image, Destination(point));
+    }
+
+    internal SKRect Destination(ScreenPoint point)
+    {
         var x = point.X * DeviceScale; var y = point.Y * DeviceScale;
         var right = x + PhysicalCore; var bottom = y + PhysicalCore;
         if (!float.IsFinite((float)x) || !float.IsFinite((float)y)
             || !float.IsFinite((float)right) || !float.IsFinite((float)bottom))
-            throw new ArgumentException("Tile projection must be finite.", nameof(projector));
-        canvas.DrawImage(image, SourceCore, new SKRect((float)x, (float)y, (float)right, (float)bottom));
+            throw new ArgumentException("Tile projection must be finite.", "projector");
+        return new SKRect((float)x, (float)y, (float)right, (float)bottom);
     }
+
+    internal void Draw(SKCanvas canvas, SKImage image, SKRect destination) =>
+        canvas.DrawImage(image, SourceCore, destination);
 }

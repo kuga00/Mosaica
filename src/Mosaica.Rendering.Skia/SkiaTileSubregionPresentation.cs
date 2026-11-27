@@ -12,7 +12,7 @@ internal static class SkiaTileSubregionPresentation
 {
     internal static void Draw(SKCanvas canvas, ViewportSnapshot viewport,
         IReadOnlyList<SkiaTileSubregionItem> items, Action? beforeDraw = null,
-        TileSubregionScreenGrid? screenGrid = null)
+        TileSubregionScreenGrid? screenGrid = null, Action? afterPreflight = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -60,6 +60,7 @@ internal static class SkiaTileSubregionPresentation
                 Native(screenGrid.Y(item.Placement, layout.Divisions, layout.Row + 1)));
             draws[i] = (item.Image, drawX, drawY, clip);
         }
+        afterPreflight?.Invoke();
         // Without AA, CPU sprite fast paths can round a 1:1 fractional translation
         // despite Linear sampling. The backing edge stays outside the hard owned clip.
         using var paint = new SKPaint { IsAntialias = true };

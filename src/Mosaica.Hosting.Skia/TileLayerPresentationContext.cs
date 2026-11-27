@@ -1,6 +1,7 @@
 using Mosaica.Core;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
+using Mosaica.Style;
 using SkiaSharp;
 
 namespace Mosaica.Hosting.Skia;
@@ -63,7 +64,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
             try { plan = PlanSubregions(frame, groups); }
             catch (ArgumentOutOfRangeException) { return null; }
             if (plan is not null)
-                return _subregions is null ? null : TryAcquireSubregionScene(plan.Work);
+                return _subregions is null ? null : TryAcquireSubregionScene(plan.Work, frame.Backgrounds);
             if (_subregions is not null || !TryLayouts(frame, out _)) return null;
             _images.SetRasterViewport(camera.Zoom, view.Metrics.DeviceScale);
             var projector = new ScreenProjector(view);
@@ -73,9 +74,9 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 var point = projector.Project(new RenderInputPoint.World(world));
                 if (!float.IsFinite((float)point.X) || !float.IsFinite((float)point.Y)) return null;
             }
-            if (groups is not null) return _images.TryAcquireGroupScene(groups, _sceneBudget);
+            if (groups is not null) return _images.TryAcquireGroupScene(groups, _sceneBudget, frame.Backgrounds);
             return _images.TryAcquireScene(frame.Items.Select(item => new SkiaTileLayerLeasePresentationItem(
-                item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray(), _sceneBudget);
+                item.Lease, item.Placement, item.DocumentLayerIndex)).ToArray(), _sceneBudget, frame.Backgrounds);
         }
         finally
         {
@@ -84,7 +85,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
         }
     }
 
-    private SkiaTileImageScene? TryAcquireSubregionScene(SubregionWork[] plan)
+    private SkiaTileImageScene? TryAcquireSubregionScene(SubregionWork[] plan, IReadOnlyList<BackgroundPaint> backgrounds)
     {
         if (plan.Length == 0) return null;
         var acquired = new List<SkiaTileImageScene.SubregionItem>();
@@ -97,7 +98,7 @@ internal sealed class TileLayerPresentationContext : IDisposable
                 try { acquired.Add(new(reference, item.Group.Placement, item.Layout)); }
                 catch { reference.Dispose(); throw; }
             }
-            var scene = SkiaTileImageScene.TryCreateSubregions(acquired, _sceneBudget);
+            var scene = SkiaTileImageScene.TryCreateSubregions(acquired, _sceneBudget, backgrounds);
             if (scene is not null) acquired.Clear(); // Successful factory alone consumes references.
             return scene;
         }

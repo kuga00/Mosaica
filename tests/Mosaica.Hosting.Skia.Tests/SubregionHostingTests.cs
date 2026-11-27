@@ -279,18 +279,33 @@ public sealed class SubregionHostingTests
         private readonly SkiaPreparedTile _prepared;
         private readonly GeometryRasterCache _cache=new(0);
         private readonly GeometryRasterBuilder _builder;
-        internal FixedFrame(double zoom,double dpi=1,bool labels=false,int dataZoom=14,int width=64)
+        internal FixedFrame(double zoom,double dpi=1,bool labels=false,int dataZoom=14,int width=64,
+            bool sceneBackground=false,bool ungrouped=false)
         {
-            var style=StyleCompiler.Compile("""
+            var background = sceneBackground
+                ? """{"id":"ground","type":"background","paint":{"background-color":"#00ff00","background-opacity":0.5}},"""
+                : "";
+            var style=StyleCompiler.Compile($$$"""
                 {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+                {{{background}}}
                 {"id":"red","type":"fill","source":"s","source-layer":"land","paint":{"fill-color":"rgba(255,0,0,0.5)","fill-outline-color":"rgba(0,0,0,0)"}},
                 {"id":"blue","type":"fill","source":"s","source-layer":"land","paint":{"fill-color":"rgba(0,0,255,0.5)","fill-outline-color":"rgba(0,0,0,0)"}}]}
                 """);
             var tile=new TileId(dataZoom,dataZoom==0?0:8192,dataZoom==0?0:8192);
             var placement=new TilePlacement(tile,0);
-            var red=new SKPath{FillType=SKPathFillType.EvenOdd};red.AddRect(new SKRect(0,0,512,512));
-            red.AddRect(new SKRect(252,174,254,175));
-            var blue=new SKPath();blue.AddRect(new SKRect(256,0,512,512));
+            var red=new SKPath{FillType=SKPathFillType.EvenOdd};
+            var blue=new SKPath();
+            if (sceneBackground)
+            {
+                red.AddRect(new SKRect(248,168,264,184));
+                blue.AddRect(new SKRect(0,0,32,32));
+            }
+            else
+            {
+                red.AddRect(new SKRect(0,0,512,512));
+                red.AddRect(new SKRect(252,174,254,175));
+                blue.AddRect(new SKRect(256,0,512,512));
+            }
             _prepared=new SkiaPreparedTile(new PreparedTileKey("s",tile,default,style.Revision,RenderBackendKind.Skia),
                 new[]{red,blue}.Select((path,i)=>new SkiaPreparedDrawable(style.Layers[i],
                     [new SkiaExtentBatch(512,[new SkiaPreparedFeature(MvtGeometryKind.Polygon,[path],null,null)])])).ToArray());
@@ -301,8 +316,10 @@ public sealed class SubregionHostingTests
                 Pins++;return new LeaseDrawPin<SkiaPreparedTile>(_prepared,()=>{Pins--;if(PinFault is not null)throw PinFault;});
             },static _=>{});
             var source=new CompositeSourceIdentity(Guid.NewGuid(),"s");
+            var secondSource=ungrouped ? new CompositeSourceIdentity(Guid.NewGuid(),"s") : source;
             var items=new[]{0,1}.Select(i=>new SourceLayerFrameItem<SkiaPreparedTile>(
-                new CompositePreparedTileKey(source,_prepared.Key),i,placement,lease)).ToArray();
+                new CompositePreparedTileKey(i == 0 ? source : secondSource,_prepared.Key),
+                i + (sceneBackground ? 1 : 0),placement,lease)).ToArray();
             var center=TileGrid.TileLocalToWorld(new TileLocalPoint(256,176),new TileGeometryContext(placement,512));
             var view=new ViewportSnapshot(new CameraState(center,zoom,0,Insets.Zero),new ViewportMetrics(new SizeD(width,64),dpi));
             var color=style.Layers[0].Fill!.Color;
@@ -315,9 +332,64 @@ public sealed class SubregionHostingTests
             var plan=new ResolvedLabelFramePlan<SkiaPreparedTile>(placements,[]);
             var renderer=new SkiaTileRenderer();_builder=new GeometryRasterBuilder(renderer,_cache);
             Frame=new MultiSourceMapFrame(1,1,1,true,view,renderer,_cache,_builder,style,
-                new GeometryRasterSourceBindingIdentity([source]),items,[lease],plan,default,null,null,null,new CompositePointFrameBuildAttempt());
+                new GeometryRasterSourceBindingIdentity(ungrouped ? [source,secondSource] : [source]),
+                items,[lease],plan,default,null,null,null,new CompositePointFrameBuildAttempt());
         }
         public void Dispose(){Frame.Dispose();_cache.Dispose();_prepared.Dispose();}
+    }
+
+    [Theory]
+    [InlineData("items", 14)]
+    [InlineData("groups", 14)]
+    [InlineData("subregions", 15)]
+    public void AcquiredSceneDrawsBackgroundOnceUnderGeometryInPhysicalPixels(string route, int zoom)
+    {
+        using var fixture = new FixedFrame(zoom, 1.5, sceneBackground: true, ungrouped: route == "items");
+        var viewport = fixture.Frame.Viewport;
+        using var cache = new TileLayerPresentationContext(new SkiaTileRenderer(), SKColorType.Rgba8888);
+        using (var warm = SkiaRenderSurface.CreateOwned(viewport.Metrics))
+            Assert.True(cache.TryPresent(fixture.Frame, warm));
+        Assert.Equal(route == "items", fixture.Frame.GetGeometryGroups() is null);
+        Assert.Equal(route == "subregions", cache.UsesSubregionsForTesting);
+        using var scene = Assert.IsType<SkiaTileImageScene>(cache.TryAcquireCompleteScene(fixture.Frame));
+        using var target = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        target.Canvas.Clear(SKColors.Transparent);
+        scene.Draw(target.Canvas, viewport);
+        using var image = target.OwnedSurface!.Snapshot();
+        using var pixels = SKBitmap.FromImage(image);
+
+        // 88 is past the logical width of 64, but within the physical width of 96.
+        Assert.Equal(new SKColor(0, 255, 0, 128), pixels.GetPixel(88, 88));
+        using var blend = SKSurface.Create(new SKImageInfo(1,1,SKColorType.Rgba8888,SKAlphaType.Premul))!;
+        blend.Canvas.Clear(new SKColor(0,255,0,128));
+        using var red = new SKPaint { Color = new SKColor(255,0,0,128), BlendMode = SKBlendMode.SrcOver };
+        blend.Canvas.DrawRect(0,0,1,1,red);
+        using var blended = blend.Snapshot();
+        using var expected = SKBitmap.FromImage(blended);
+        Assert.Equal(expected.GetPixel(0,0), pixels.GetPixel(48,48));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AcquiredSceneDoesNotPaintWhenViewportIsRejected(bool subregions)
+    {
+        using var fixture = new FixedFrame(subregions ? 15 : 14, 1.5,
+            sceneBackground: true, ungrouped: !subregions);
+        var viewport = fixture.Frame.Viewport;
+        using var cache = new TileLayerPresentationContext(new SkiaTileRenderer(), SKColorType.Rgba8888);
+        using (var warm = SkiaRenderSurface.CreateOwned(viewport.Metrics))
+            Assert.True(cache.TryPresent(fixture.Frame, warm));
+        using var scene = Assert.IsType<SkiaTileImageScene>(cache.TryAcquireCompleteScene(fixture.Frame));
+        using var target = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        target.Canvas.Clear(new SKColor(12,34,56,255));
+        using var beforeImage = target.OwnedSurface!.Snapshot();
+        using var before = SKBitmap.FromImage(beforeImage);
+        var wrongDpi = viewport.WithMetrics(new ViewportMetrics(viewport.Metrics.LogicalSize, 1.25));
+        Assert.Throws<ArgumentException>(() => scene.Draw(target.Canvas, wrongDpi));
+        using var afterImage = target.OwnedSurface.Snapshot();
+        using var after = SKBitmap.FromImage(afterImage);
+        Assert.Equal(before.Bytes, after.Bytes);
     }
 
     [Fact]

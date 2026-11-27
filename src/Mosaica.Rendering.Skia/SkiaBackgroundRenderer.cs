@@ -1,3 +1,4 @@
+using Mosaica.Core;
 using Mosaica.Style;
 using SkiaSharp;
 
@@ -10,14 +11,19 @@ internal static class SkiaBackgroundRenderer
     {
         frame.VerifyCallerThreadAndNotDisposed();
         if (frame.IsNoOp || backgrounds.Count == 0) return;
-        var size = frame.Viewport.Metrics.LogicalSize;
+        Draw(frame.Surface.Canvas, frame.Viewport.Metrics.LogicalSize, backgrounds);
+    }
+
+    internal static void Draw(SKCanvas canvas, SizeD size, IReadOnlyList<BackgroundPaint> backgrounds)
+    {
+        if (backgrounds.Count == 0 || size.Width == 0 || size.Height == 0) return;
         using var paint = new SKPaint { BlendMode = SKBlendMode.SrcOver, IsAntialias = false };
         foreach (var background in backgrounds)
         {
             var color = background.Color;
             paint.Color = new SKColor(color.R, color.G, color.B,
                 (byte)Math.Clamp(Math.Round(color.A * background.Opacity), 0, 255));
-            frame.Surface.Canvas.DrawRect(0, 0, (float)size.Width, (float)size.Height, paint);
+            canvas.DrawRect(0, 0, (float)size.Width, (float)size.Height, paint);
         }
     }
 }

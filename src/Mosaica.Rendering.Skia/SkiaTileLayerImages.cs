@@ -194,7 +194,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
 
     // Cache gate/creation thread only. Never creates pixels or changes the working set.
     internal SkiaTileImageScene? TryAcquireScene(IReadOnlyList<SkiaTileLayerLeasePresentationItem> items,
-        TileSceneBudget budget)
+        TileSceneBudget budget, IReadOnlyList<BackgroundPaint>? backgrounds = null)
     {
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -213,7 +213,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
             if (!SkiaTileLayerRaster.HasDrawWork(pin.Raw, item.Placement, item.DocumentLayerIndex, key.Layout.Zoom)) continue;
             if (seen.Add(key)) keys.Add(key);
         }
-        return AcquireScene(keys, budget);
+        return AcquireScene(keys, budget, backgrounds);
     }
 
     internal bool GroupHasDrawWork(SkiaTileGroupLeaseItem item)
@@ -223,7 +223,8 @@ internal sealed class SkiaTileLayerImages : IDisposable
         return ValidateGroup(item.Lease, item.Placement, item.FirstLayer, item.LastLayer).Work;
     }
 
-    internal SkiaTileImageScene? TryAcquireGroupScene(IReadOnlyList<SkiaTileGroupLeaseItem> items, TileSceneBudget budget)
+    internal SkiaTileImageScene? TryAcquireGroupScene(IReadOnlyList<SkiaTileGroupLeaseItem> items,
+        TileSceneBudget budget, IReadOnlyList<BackgroundPaint>? backgrounds = null)
     {
         VerifyThread();
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -243,10 +244,10 @@ internal sealed class SkiaTileLayerImages : IDisposable
             var (key, _, work) = ValidateGroup(item.Lease, item.Placement, item.FirstLayer, item.LastLayer);
             if (work && seen.Add(key)) keys.Add(key);
         }
-        return AcquireScene(keys, budget);
+        return AcquireScene(keys, budget, backgrounds);
     }
 
-    private SkiaTileImageScene? AcquireScene(List<Key> keys, TileSceneBudget budget)
+    private SkiaTileImageScene? AcquireScene(List<Key> keys, TileSceneBudget budget, IReadOnlyList<BackgroundPaint>? backgrounds)
     {
         if (keys.Count == 0) return null;
         var reservation = budget.TryReserve(keys.Sum(key => key.Layout.PixelBytes));
@@ -261,7 +262,7 @@ internal sealed class SkiaTileLayerImages : IDisposable
                 try { acquired.Add(new(reference, key.Placement, key.Layer, key.Layout)); }
                 catch { reference.Dispose(); throw; }
             }
-            var scene = new SkiaTileImageScene(acquired.ToArray(), reservation);
+            var scene = new SkiaTileImageScene(acquired.ToArray(), reservation, backgrounds);
             acquired.Clear();
             reservation = null;
             return scene;

@@ -849,7 +849,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         EnsureUiThread();
         _presentationRenderDepth++;
         try { RenderCore(context); }
-        finally { _presentationRenderDepth--; }
+        finally
+        {
+            if (--_presentationRenderDepth == 0) PostPendingPanCenterAfterRender();
+        }
     }
 
     private void RenderCore(DrawingContext context)
@@ -908,6 +911,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         _panInteractionEpoch = new object();
+        ClearPendingPanCenter();
         PreserveReadyImageForSinglePan();
         // Without an accepted snapshot there are no old pixels to preserve;
         // a no-op click must not cancel the only Single building the first image.
@@ -972,9 +976,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             MaybeRequestPanBuffer();
             RequestInvalidate();
         }
-        else if (!RequestAdapterCamera(requestedCenter, viewport.Camera.Zoom))
+        else
         {
-            ApplyCamera(requestedCenter, viewport.Camera.Zoom, refreshCoverage: false);
+            ClearPendingPanCenter();
+            if (!RequestAdapterCamera(requestedCenter, viewport.Camera.Zoom))
+                ApplyCamera(requestedCenter, viewport.Camera.Zoom, refreshCoverage: false);
         }
         _previousPointer = current;
         e.PreventGestureRecognition();
@@ -1695,6 +1701,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         if (_disposed) return;
         if (_synchronizedViewportMetrics != new ViewportMetrics(logicalSize, deviceScale))
         {
+            ClearPendingPanCenter();
             InvalidateWheelFrameAcquisition();
             ClearWheelEarlyImage();
         }
@@ -1838,6 +1845,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
     {
+        ClearPendingPanCenter();
         // Ending a pan changes acquisition rights, not necessarily the final
         // Single's immutable rendering inputs. Request outcome decides that.
         InvalidatePanBufferGeneration(preserveSingle: _isPanning && !_disposed,
@@ -1978,14 +1986,14 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    internal void RetainTemporaryPanPreviewForPanBuffer()
+    internal void RetainTemporaryPanPreviewForPanBuffer(bool keepDisjointBasis = false)
     {
         if (!global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
             || !_isPanning || _panPreviewImage is not { } preview
             || _panPreviewCandidateIdentity is not { } identity
             || !preview.IsDisplayEligible || preview.Viewport.Camera.Zoom != Zoom
             || !CanRenderCandidatePreview(identity, preview.Viewport.Camera)
-            || !PanPreviewIntersects(preview, _panPreviewVisualCenter ?? Center))
+            || !keepDisjointBasis && !PanPreviewIntersects(preview, _panPreviewVisualCenter ?? Center))
         {
             // An already-held same-zoom raster survives further buffer requests,
             // but ordinary camera/content requests still retire it.
@@ -1993,11 +2001,14 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
                 && _isPanning && _panPreviewHeldForBuffer
                 && _panPreviewImage is { IsDisplayEligible: true } held
                 && held.Viewport.Camera.Zoom == Zoom
-                && PanPreviewIntersects(held, _panPreviewVisualCenter ?? Center)) return;
+                && (keepDisjointBasis || PanPreviewIntersects(held, _panPreviewVisualCenter ?? Center))) return;
             RetireTemporaryPanPreviewForNewRequest();
             return;
         }
 
+        // During a deferred buffer request, a compatible offscreen preview
+        // is still the basis for the captured drag. The draw path continues
+        // to reject its pixels while the preview is outside the viewport.
         var eligibility = new PanPreviewDisplayEligibility();
         PanPreviewImage? retained = null;
         try

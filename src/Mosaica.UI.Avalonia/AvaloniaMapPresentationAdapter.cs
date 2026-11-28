@@ -727,7 +727,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     internal void SetAttached(bool attached)
     {
-        if (!attached) _control.OnCompositionAdapterAttachmentChanged(false);
+        if (!attached)
+        {
+            _control.ClearPendingPanCenter();
+            _control.OnCompositionAdapterAttachmentChanged(false);
+        }
         if (!attached && _control.TryAbortAdapterTransactionForDetach())
         {
             // The detach abort restores the last accepted frame/capture and
@@ -791,7 +795,19 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         return EmitInput(null, null, (zoomDelta, anchor));
     }
 
-    internal bool RequestPanBuffer(LngLat center)
+    internal bool IsCurrentPanBufferCenter(LngLat center)
+    {
+        var camera = _session.ViewportForTesting.Camera;
+        var target = WebMercator.Project(center);
+        var worldWidth = 2 * WebMercator.WorldExtentMeters;
+        var dx = target.X - camera.CenterWorld.X;
+        dx -= Math.Round(dx / worldWidth) * worldWidth;
+        // A pointer round trip can differ by a few floating-point ulps.
+        var epsilon = worldWidth / (512 * Math.Pow(2, camera.Zoom)) * 1e-6;
+        return Math.Abs(dx) <= epsilon && Math.Abs(target.Y - camera.CenterWorld.Y) <= epsilon;
+    }
+
+    internal bool RequestPanBuffer(LngLat center, Func<bool>? deferredStillCurrent = null)
     {
         MapSnapshot? snapshot;
         lock (_gate)
@@ -803,7 +819,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (snapshot?.Content is null) return false;
         var viewport = PanBufferViewport.Create(
             new MapCamera(center, snapshot.Camera.Zoom), snapshot.Viewport, snapshot.Content);
-        _control.RetainTemporaryPanPreviewForPanBuffer();
+        _control.RetainTemporaryPanPreviewForPanBuffer(keepDisjointBasis: deferredStillCurrent is not null);
+        // Preview retirement can synchronously call the composition sink.
+        if (deferredStillCurrent is not null && !deferredStillCurrent()) return false;
         _session.SetViewport(viewport);
         lock (_gate)
         {
@@ -1188,6 +1206,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             return;
         }
 
+        if (!ReferenceEquals(SnapshotForTesting, snapshot)) _control.ClearPendingPanCenter();
         _control.InvalidateWheelFrameAcquisitionForSnapshot(snapshot);
         if (!IsCurrentApply(applyAttempt)) return;
         _control.RetireTemporaryPanPreviewForAppliedSnapshot(snapshot);
@@ -3162,20 +3181,6 @@ public sealed partial class MapControl
         return FrameTracePreviewReason.CandidateIncomplete;
     }
 
-    private void MaybeRequestPanBuffer()
-    {
-        if (_panPreviewImage is not { } preview || _panPreviewVisualCenter is not { } visualCenter
-            || _panPreviewCenter is not { } center || preview.Viewport.Camera.Zoom != Zoom)
-            return;
-        var marginX = (preview.Viewport.Metrics.LogicalSize.Width - Bounds.Width) / 2;
-        var marginY = (preview.Viewport.Metrics.LogicalSize.Height - Bounds.Height) / 2;
-        if (marginX <= 0 || marginY <= 0) return;
-        var offset = PanPreviewOffset(preview.Viewport, visualCenter);
-        if (Math.Abs(offset.X) < marginX / 2 && Math.Abs(offset.Y) < marginY / 2)
-            return;
-        _presentationAdapter?.RequestPanBuffer(center);
-    }
-
     private void MovePanPreviewVisualCenter(Point previous, Point current)
     {
         UpdateTilePreviewPosition();
@@ -3682,6 +3687,7 @@ public sealed partial class MapControl
     internal void RetireAdapterFrame()
     {
         EnsureUiThread();
+        ClearPendingPanCenter();
         InvalidateWheelFrameAcquisition(terminal: true);
         InvalidateCompositionSelection(PresentationInvalidation.Stop);
         _singlePendingInput = null;

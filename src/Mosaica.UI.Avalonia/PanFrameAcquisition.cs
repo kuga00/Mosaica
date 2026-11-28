@@ -240,6 +240,7 @@ public sealed partial class MapControl
     internal void ResumeFrameAcquisition()
     {
         if (_frameAcquisition?.Task?.IsCompleted == true) RequestAdapterInvalidateSafe();
+        ResumeWheelFrameAcquisition();
     }
 
     private bool PanPreviewViewportIntersects(ViewportSnapshot viewport, LngLat center)

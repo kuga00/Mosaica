@@ -1694,7 +1694,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         if (_disposed) return;
         if (_synchronizedViewportMetrics != new ViewportMetrics(logicalSize, deviceScale))
+        {
+            InvalidateWheelFrameAcquisition();
             ClearWheelEarlyImage();
+        }
         ReframeCompositionMetrics(logicalSize, deviceScale);
         if (!RequestAdapterViewport(logicalSize, deviceScale, out var delivered))
         {

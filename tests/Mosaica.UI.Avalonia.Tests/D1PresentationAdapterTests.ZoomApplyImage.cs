@@ -487,6 +487,19 @@ public sealed partial class D1PresentationAdapterTests
         internal Task ApplyCamera(double zoom) => ApplyInput(
             () => Assert.True(Adapter.RequestCamera(new MapCamera(_model.Snapshot.Camera.Center, zoom))));
 
+        internal Task ApplyVisibleMetrics(double width, double scale)
+        {
+            Control.Width = width;
+            _window.UpdateLayout();
+            if (_window.RenderScaling != scale) _window.SetRenderScaling(scale);
+            Assert.Equal(width, Control.Bounds.Width);
+            Assert.Equal(scale, _window.RenderScaling);
+            // Synchronize now as well as through the headless layout callback;
+            // the adapter deduplicates the equivalent viewport input.
+            Control.UpdatePresentationViewportForTesting(new SizeD(Control.Bounds.Width, Control.Bounds.Height), scale);
+            return ApplyPending();
+        }
+
         internal void MovePointerPanWithoutPreview()
         {
             _window.MouseDown(new Point(160, 160), MouseButton.Left);
@@ -521,9 +534,12 @@ public sealed partial class D1PresentationAdapterTests
 
         internal async Task ApplyPending(bool deliverResult = true)
         {
-            if (deliverResult) Adapter.DeliverInputOriginResultForTesting(_deferred.Results.Last());
+            if (deliverResult) DeliverLatestInputResult();
             await Adapter.ApplyAsync(_model.Snapshot, CancellationToken.None);
         }
+
+        internal void DeliverLatestInputResult() =>
+            Adapter.DeliverInputOriginResultForTesting(_deferred.Results.Last());
 
         internal async Task ApplySavedSnapshot(MapSnapshot snapshot)
         {

@@ -847,6 +847,16 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         }
     }
 
+    internal bool HasUnappliedPresentationInput
+    {
+        get
+        {
+            lock (_gate)
+                return _imageInputState == ImageInputState.Pending
+                    || _imageInputState == ImageInputState.Changed && !ReferenceEquals(_imageAppliedSnapshot, _snapshot);
+        }
+    }
+
     internal bool RetryAcquisition(AcquisitionRequest request)
     {
         lock (_gate)
@@ -1178,6 +1188,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             return;
         }
 
+        _control.InvalidateWheelFrameAcquisitionForSnapshot(snapshot);
+        if (!IsCurrentApply(applyAttempt)) return;
         _control.RetireTemporaryPanPreviewForAppliedSnapshot(snapshot);
         if (!IsCurrentApply(applyAttempt)) return;
 
@@ -2202,6 +2214,8 @@ public sealed partial class MapControl
             return true;
         }
 
+        if (HoldRunningWheelAcquisition()) return true;
+
         if (_readySingleWork is { } held)
         {
             if (_singlePendingInput is not null)
@@ -2250,8 +2264,16 @@ public sealed partial class MapControl
         var traceRequestIdentity = _frameTraceCollector is null
             ? default
             : _presentationAdapter!.GetFrameTraceRequestIdentity();
-        if (!TryAcquirePanFrame(out var candidate))
+        if (WaitForWheelRetry()) return true;
+        if (TryTakeWheelFrame(out var candidate))
+        {
+            if (candidate is null) return true;
+        }
+        else if (!TryAcquirePanFrame(out candidate))
+        {
+            if (TryStartWheelFrame()) return true;
             candidate = _presentationAdapter!.TryAcquireFrameCandidate();
+        }
         if (_acquisitionDisplayUnavailable) return true;
         var candidateTraceKind = _frameTraceCollector is null || candidate is null
             ? FrameTraceKind.Request
@@ -3660,6 +3682,7 @@ public sealed partial class MapControl
     internal void RetireAdapterFrame()
     {
         EnsureUiThread();
+        InvalidateWheelFrameAcquisition(terminal: true);
         InvalidateCompositionSelection(PresentationInvalidation.Stop);
         _singlePendingInput = null;
         _presentationAdapter?.RevokeRetainedImageDisplay();

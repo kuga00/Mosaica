@@ -93,6 +93,7 @@ public sealed partial class MapControl
         // Make late Posts inert before trying the End send or releasing resources.
         _compositionRegistry = null;
         _compositionSession = null;
+        InvalidateWheelFrameAcquisition(terminal: true);
         ClearWheelEarlyImage();
         _compositionPacket = null;
         _compositionDisplayedAttribution = null;
@@ -203,6 +204,9 @@ public sealed partial class MapControl
 
         void InvalidateInput()
         {
+            InvalidateWheelFrameAcquisition();
+            if (!ReferenceEquals(session, _compositionSession)
+                || _presentationAdapter?.InputSequenceForTesting != sequence) return;
             ClearWheelEarlyImage();
             if (releaseCamera is { } released && TryReframeCompositionRelease(released)) return;
             // The UI metrics path has already selected a compatible new-epoch
@@ -320,7 +324,17 @@ public sealed partial class MapControl
         // Only consume this input's qualification, before transfer can reenter.
         ClearWheelEarlyImage();
         BeforeWheelEarlyImageSendForTesting?.Invoke();
-        try { SendCompositionFrame(owner, accepted, display.Transform); }
+        try
+        {
+            SendCompositionFrame(owner, accepted, display.Transform, transferred: packet =>
+            {
+                // An empty selection also sets _wheelEarlyInput, but did not
+                // preserve a drawable predecessor.
+                if (retained is not null && IsCurrentWheelInput(session, adapter, snapshot, sequence)
+                    && adapter.IsReadyImageDisplayCurrent(display) && MatchesWheelPresentation(packet))
+                    _wheelAcquisitionTarget = new(adapter, session, sequence, snapshot, packet);
+            });
+        }
         catch (Exception error) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(error))
         {
             adapter.RecordRenderStageFault(error);
@@ -461,7 +475,7 @@ public sealed partial class MapControl
     }
 
     private bool SendCompositionFrame(AcceptedFrameLifetime lifetime, MapSnapshot snapshot,
-        RetainedImageTransform? transform = null)
+        RetainedImageTransform? transform = null, Action<PresentationPacket>? transferred = null)
     {
         if (_compositionRegistry is null || _compositionSelection is null) return false;
         var images = PresentationImages.TryCreate(lifetime);
@@ -489,7 +503,8 @@ public sealed partial class MapControl
         }
         var position = new PresentationPosition(target.Camera.CenterWorld, target.Camera.Zoom, visible, target.Metrics.DeviceScale);
         return SendCompositionPacket(images, lifetime, crop, destination, target, snapshot, snapshot.Attribution, position,
-            showLabels: transform is null || Math.Abs(target.Camera.Zoom - source.Camera.Zoom) <= 1);
+            showLabels: transform is null || Math.Abs(target.Camera.Zoom - source.Camera.Zoom) <= 1,
+            transferred: transferred);
     }
 
     private ViewportSnapshot CompositionTargetFromImage(ViewportSnapshot source, PresentationRect destination,
@@ -525,7 +540,8 @@ public sealed partial class MapControl
     private bool SendCompositionPacket(PresentationImages images, object resourceIdentity,
         PresentationRect source, PresentationRect destination, ViewportSnapshot viewport,
         MapSnapshot? overlay, AttributionSnapshot attribution, PresentationPosition position,
-        bool showLabels = true, MapSnapshot? inputSnapshot = null, LngLat? inputVisualCenter = null)
+        bool showLabels = true, MapSnapshot? inputSnapshot = null, LngLat? inputVisualCenter = null,
+        Action<PresentationPacket>? transferred = null)
     {
         if (_compositionRegistry is null || _compositionSelection is null) { images.Dispose(); return false; }
         var previous = _compositionPacket;
@@ -559,7 +575,11 @@ public sealed partial class MapControl
             try
             {
                 if (!TransferCompositionMessage(new(packet.Stamp, packet))) return false;
-                if (ReferenceEquals(_compositionSelection, next)) ClearWheelEarlyImage();
+                if (ReferenceEquals(_compositionSelection, next))
+                {
+                    ClearWheelEarlyImage();
+                    transferred?.Invoke(packet);
+                }
             }
             catch
             {

@@ -21,6 +21,9 @@ internal sealed class WpfInputEventBridge
     private readonly Func<MapCamera, bool> _requestCamera;
     private readonly Func<MapViewport, bool> _requestViewport;
     private readonly Action<Exception> _recordFault;
+    private readonly Func<WheelCameraVersion?>? _readWheelVersion;
+    private readonly Func<WheelStepRequest, WheelStepResult?>? _requestWheel;
+    private object? _ordinaryReleaseEpoch;
     private bool _disposed;
 
     internal WpfInputEventBridge(
@@ -31,7 +34,9 @@ internal sealed class WpfInputEventBridge
         Func<MapSnapshot> snapshot,
         Func<MapCamera, bool> requestCamera,
         Func<MapViewport, bool> requestViewport,
-        Action<Exception> recordFault)
+        Action<Exception> recordFault,
+        Func<WheelCameraVersion?>? readWheelVersion = null,
+        Func<WheelStepRequest, WheelStepResult?>? requestWheel = null)
     {
         _isAttached = isAttached ?? throw new ArgumentNullException(nameof(isAttached));
         _captureMouse = captureMouse ?? throw new ArgumentNullException(nameof(captureMouse));
@@ -41,6 +46,8 @@ internal sealed class WpfInputEventBridge
         _requestCamera = requestCamera ?? throw new ArgumentNullException(nameof(requestCamera));
         _requestViewport = requestViewport ?? throw new ArgumentNullException(nameof(requestViewport));
         _recordFault = recordFault ?? throw new ArgumentNullException(nameof(recordFault));
+        _readWheelVersion = readWheelVersion;
+        _requestWheel = requestWheel;
     }
 
     internal bool IsDraggingForTesting => _interaction.IsPanning;
@@ -50,6 +57,7 @@ internal sealed class WpfInputEventBridge
         if (_disposed || !_isAttached()) return false;
         try
         {
+            ResetWheel();
             if (_tryAttribution(point)) return true;
             _interaction.AdvancePanEpoch();
             _interaction.ActivatePan();
@@ -86,15 +94,25 @@ internal sealed class WpfInputEventBridge
     internal bool OnMouseUp()
     {
         if (_disposed || !_interaction.IsPanning) return false;
-        try { _interaction.EndPan(); _releaseMouseCapture(); return true; }
+        try
+        {
+            _interaction.EndPan();
+            var previous = _ordinaryReleaseEpoch;
+            _ordinaryReleaseEpoch = _interaction.Epoch;
+            try { _releaseMouseCapture(); }
+            finally { _ordinaryReleaseEpoch = previous; }
+            return true;
+        }
         catch (Exception exception) { _recordFault(exception); return false; }
     }
 
     internal void OnCaptureLost()
     {
         if (_disposed) return;
+        if (!_interaction.IsPanning && ReferenceEquals(_ordinaryReleaseEpoch, _interaction.Epoch)) return;
         try
         {
+            ResetWheel();
             _interaction.EndPan();
             _releaseMouseCapture();
         }
@@ -106,10 +124,9 @@ internal sealed class WpfInputEventBridge
         if (_disposed || !_isAttached()) return false;
         try
         {
-            var snapshot = _snapshot();
-            if (delta == 0) return false;
-            var camera = MapInputInteraction.SignBasedWheelCamera(snapshot, new ScreenPoint(point.X, point.Y), delta);
-            return _requestCamera(camera);
+            return _readWheelVersion is not null && _requestWheel is not null
+                && _interaction.HandleWheel(delta / 120d, new ScreenPoint(point.X, point.Y),
+                    _readWheelVersion, _requestWheel);
         }
         catch (Exception exception) { _recordFault(exception); return false; }
     }
@@ -143,6 +160,9 @@ internal sealed class WpfInputEventBridge
     internal void Dispose()
     {
         _disposed = true;
+        ResetWheel();
         _interaction.EndPan();
     }
+
+    internal void ResetWheel() => _interaction.ResetWheel();
 }

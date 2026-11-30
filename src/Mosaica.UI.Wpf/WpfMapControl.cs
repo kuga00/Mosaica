@@ -46,7 +46,7 @@ internal sealed class WpfMapControl : FrameworkElement, IAsyncDisposable
             () => _model.Snapshot,
             _adapter.RequestCamera,
             _adapter.RequestViewport,
-            RecordFault);
+            RecordFault, _adapter.ReadWheelVersion, _adapter.RequestWheelSteps);
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
         MouseLeftButtonDown += OnMouseLeftButtonDown;
@@ -171,6 +171,7 @@ internal sealed class WpfMapControl : FrameworkElement, IAsyncDisposable
         _ = sender;
         _ = args;
         if (_disposed) return;
+        _inputBridge.ResetWheel();
         _adapter.SetAttached(true);
         _inputBridge.OnSizeChanged(
             Math.Max(0, ActualWidth), Math.Max(0, ActualHeight), GetDpiScale());
@@ -212,6 +213,8 @@ internal sealed class WpfMapControl : FrameworkElement, IAsyncDisposable
         _ = args;
         _inputBridge.OnCaptureLost();
     }
+
+    internal void ResetWheelAfterStop() => _inputBridge.ResetWheel();
 
     private void OnMouseWheel(object sender, MouseWheelEventArgs args)
     {
@@ -272,9 +275,6 @@ internal sealed class WpfMapControl : FrameworkElement, IAsyncDisposable
 
     internal static double NormalizeDpiScaleForTesting(double scale) =>
         double.IsFinite(scale) && scale > 0 ? scale : 1;
-
-    internal static double WheelZoomForTesting(double currentZoom, int delta) =>
-        MapInputInteraction.SignBasedWheelZoom(currentZoom, delta);
 
     private bool TryActivateAttributionFromInput(Point point)
     {

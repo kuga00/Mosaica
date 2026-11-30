@@ -816,6 +816,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         base.OnAttachedToVisualTree(e);
+        ResetWheelInput();
         if (AttachPresentationAdapter())
         {
             UpdatePresentationViewport(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
@@ -907,6 +908,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         EnsureUiThread();
         if (TryActivateAttributionAt(e.GetPosition(this)))
         {
+            if (e.Pointer.IsPrimary) ResetWheelInput();
             e.Handled = true;
             return;
         }
@@ -921,6 +923,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
+        ResetWheelInput();
         _inputInteraction.AdvancePanEpoch();
         ClearPendingPanCenter();
         PreserveReadyImageForSinglePan();
@@ -1037,10 +1040,21 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         if (_presentationMode == MapPresentationMode.AdapterLive)
         {
-            _panInputCenter = null;
-            var accepted = _presentationAdapter!.RequestRelativeZoom(
-                MapInputInteraction.RelativeWheelDelta(delta), new ScreenPoint(pointer.X, pointer.Y));
-            return accepted;
+            var adapter = _presentationAdapter!;
+            var outermost = !_inputInteraction.IsHandlingWheel;
+            try
+            {
+                return _inputInteraction.HandleWheel(delta, new ScreenPoint(pointer.X, pointer.Y),
+                    adapter.ReadWheelVersion, request =>
+                    {
+                        _panInputCenter = null;
+                        return adapter.RequestWheelSteps(request);
+                    });
+            }
+            finally
+            {
+                if (outermost) FinishDeferredWheelInvalidation();
+            }
         }
 
         var viewport = GetInputViewport();
@@ -1848,6 +1862,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
     {
+        if (!ordinaryRelease) ResetWheelInput();
         ClearPendingPanCenter();
         // Ending a pan changes acquisition rights, not necessarily the final
         // Single's immutable rendering inputs. Request outcome decides that.
@@ -1906,6 +1921,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             pointer.Capture(null);
         }
+    }
+
+    internal void ResetWheelInput()
+    {
+        _inputInteraction.ResetWheel();
+        FinishDeferredWheelInvalidation();
     }
 
     internal void RevokeTemporaryPanPreviewForNewRequest()

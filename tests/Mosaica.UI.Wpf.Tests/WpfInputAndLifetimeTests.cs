@@ -65,13 +65,14 @@ public sealed class WpfInputAndLifetimeTests
     }
 
     [Theory]
-    [InlineData(2, 120, 2.25)]
-    [InlineData(2, -120, 1.75)]
+    [InlineData(2, 1, 2.25)]
+    [InlineData(2, -1, 1.75)]
     [InlineData(2, 0, 2)]
-    [InlineData(29.9, 120, 30)]
-    public void A5_WheelUsesFractionalZoomAndCoreBounds(double current, int delta, double expected)
+    [InlineData(29.9, 1, 30)]
+    [InlineData(0.125, -1, 0)]
+    public void A5_SteppedWheelUsesCoreBounds(double current, int steps, double expected)
     {
-        Assert.Equal(expected, WpfMapControl.WheelZoomForTesting(current, delta));
+        Assert.Equal(expected, MapWheelStepCamera.Zoom(current, steps));
     }
 
     [Theory]
@@ -319,6 +320,8 @@ public sealed class WpfInputAndLifetimeTests
         var snapshot = CreateInputSnapshot();
         var cameras = new List<MapCamera>();
         var viewports = new List<MapViewport>();
+        var steps = new List<int>();
+        var version = new WheelCameraVersion(1, 0);
         var captureCount = 0;
         var releaseCount = 0;
         var bridge = new WpfInputEventBridge(
@@ -329,7 +332,13 @@ public sealed class WpfInputAndLifetimeTests
             () => snapshot,
             camera => { cameras.Add(camera); return true; },
             viewport => { viewports.Add(viewport); return true; },
-            exception => throw new Xunit.Sdk.XunitException(exception.ToString()));
+            exception => throw new Xunit.Sdk.XunitException(exception.ToString()),
+            () => version,
+            wheel =>
+            {
+                steps.Add(wheel.Accumulated.Count);
+                return new(true, version, true, snapshot.Revision, snapshot.Camera, snapshot.Viewport);
+            });
         Assert.True(bridge.OnMouseDown(new Point(20, 20)));
         Assert.Equal(1, captureCount);
         Assert.True(bridge.IsDraggingForTesting);
@@ -340,8 +349,10 @@ public sealed class WpfInputAndLifetimeTests
         Assert.False(bridge.IsDraggingForTesting);
 
         Assert.True(bridge.OnMouseWheel(new Point(160, 100), 120));
-        Assert.Equal(2.25, cameras[^1].Zoom);
+        Assert.Equal(1, Assert.Single(steps));
+        Assert.Single(cameras);
         Assert.False(bridge.OnMouseWheel(new Point(160, 100), 0));
+        Assert.Single(steps);
 
         Assert.False(bridge.OnDpiChanged(1, 1, 320, 200));
         Assert.True(bridge.OnDpiChanged(1, 1.25, 320, 200));
@@ -351,19 +362,33 @@ public sealed class WpfInputAndLifetimeTests
     }
 
     [Theory]
-    [InlineData(60, 2.25)]
-    [InlineData(240, 2.25)]
-    [InlineData(-360, 1.75)]
-    public void A5_WheelBridgeSendsOneAbsoluteStepAndPreservesOffCenterAnchor(int delta, double expectedZoom)
+    [InlineData(60, 1, 2.25)]
+    [InlineData(240, 2, 2.5)]
+    [InlineData(-360, -3, 1.25)]
+    public void A5_WheelBridgeSendsSteppedRequestsAndPreservesOffCenterAnchor(int delta, int steps, double expectedZoom)
     {
         var snapshot = CreateInputSnapshot();
-        var cameras = new List<MapCamera>();
+        var requests = new List<WheelStepRequest>();
+        var version = new WheelCameraVersion(1, 0);
         var bridge = new WpfInputEventBridge(() => true, () => true, () => { }, _ => false,
-            () => snapshot, camera => { cameras.Add(camera); return true; }, _ => false,
-            exception => throw new Xunit.Sdk.XunitException(exception.ToString()));
+            () => snapshot, _ => throw new InvalidOperationException("Wheel must not send an absolute camera."), _ => false,
+            exception => throw new Xunit.Sdk.XunitException(exception.ToString()), () => version,
+            wheel =>
+            {
+                requests.Add(wheel);
+                return new(true, version, true, snapshot.Revision, snapshot.Camera, snapshot.Viewport);
+            });
         var pointer = new Point(237, 47);
         Assert.True(bridge.OnMouseWheel(pointer, delta));
-        var camera = Assert.Single(cameras);
+        if (delta == 60)
+        {
+            Assert.Empty(requests);
+            Assert.True(bridge.OnMouseWheel(pointer, delta));
+        }
+        var request = Assert.Single(requests);
+        Assert.Equal(steps, request.Accumulated.Count);
+        Assert.Equal(new ScreenPoint(pointer.X, pointer.Y), request.Anchor);
+        var camera = MapWheelStepCamera.Apply(snapshot.Camera, snapshot.Viewport, request.Accumulated.Count, request.Anchor);
         Assert.Equal(expectedZoom, camera.Zoom);
 
         var metrics = new ViewportMetrics(new SizeD(snapshot.Viewport.Width, snapshot.Viewport.Height),

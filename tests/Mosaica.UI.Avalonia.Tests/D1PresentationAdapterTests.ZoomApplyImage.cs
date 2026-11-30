@@ -568,8 +568,10 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     private sealed class ZoomEarlyImageDeferredAdapter(AvaloniaMapPresentationAdapter target)
-        : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter
+        : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter, IMapWheelStepInputAdapter
     {
+        MapWheelStepInput IMapWheelStepInputAdapter.WheelStepInput =>
+            ((IMapWheelStepInputAdapter)target).WheelStepInput;
         internal List<HostingInputOriginResult> Results { get; } = [];
         protected override bool IsInputOriginTrackingEnabled => true;
         protected override void OnHostingInputOriginResult(HostingInputOriginResult result) => Results.Add(result);

@@ -18,5 +18,6 @@
     <InternalsVisibleTo Include="Mosaica.UI.Avalonia" />
     <InternalsVisibleTo Include="Mosaica.UI.Avalonia.Tests" />
     <InternalsVisibleTo Include="Mosaica.UI.Wpf" />
+    <InternalsVisibleTo Include="Mosaica.UI.Wpf.Tests" />
   </ItemGroup>
 </Project>

@@ -9348,7 +9348,7 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Theory]
-    [InlineData(0.5, 0.125)]
+    [InlineData(0.5, 0.25)]
     [InlineData(-2.0, -0.5)]
     public async Task A5_AdapterWheelKeepsMagnitudeAndOffCenterAnchor(double delta, double expected)
     {
@@ -9364,17 +9364,68 @@ public sealed partial class D1PresentationAdapterTests
                 model.SetContent(CreateContent("s").Content);
                 await model.StartAsync();
                 await Eventually(() => adapter.IsInputEnabled);
-                var events = new List<MapRelativeZoomRequestedEventArgs>();
-                adapter.RelativeZoomRequested += (_, args) => events.Add(args);
+                var before = model.Snapshot;
+                var sequence = adapter.InputSequenceForTesting;
                 var anchor = new Point(111, 73);
                 window.MouseWheel(anchor, new Vector(0, delta));
-                var request = Assert.Single(events);
-                Assert.Equal(expected, request.ZoomDelta);
-                Assert.Equal(new ScreenPoint(anchor.X, anchor.Y), request.Anchor);
+                if (delta == 0.5)
+                {
+                    Assert.Equal(sequence, adapter.InputSequenceForTesting);
+                    Assert.Same(before, model.Snapshot);
+                    window.MouseWheel(anchor, new Vector(0, delta));
+                }
+                Assert.Equal(sequence + 1, adapter.InputSequenceForTesting);
+                var after = model.Snapshot;
+                Assert.Equal(before.Camera.Zoom + expected, after.Camera.Zoom);
+                var pointer = new ScreenPoint(anchor.X, anchor.Y);
+                var a = new ScreenProjector(MapInputInteraction.SnapshotViewport(before)).Unproject(pointer);
+                var b = new ScreenProjector(MapInputInteraction.SnapshotViewport(after)).Unproject(pointer);
+                Assert.InRange(Math.Abs(a.X - b.X), 0, 1e-7);
+                Assert.InRange(Math.Abs(a.Y - b.Y), 0, 1e-7);
             }
             finally { window.Close(); await control.DisposeAsync(); }
         });
     }
+
+    [Fact]
+    public Task LiveWheelFractionDoesNotSubmitAndNormalReleaseKeepsOnlyPostPressRemainder() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 240, Content = control };
+            window.Show();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 2),
+                new MapViewport(320, 240, 1));
+            try
+            {
+                model.SetContent(CreateContent("s").Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled);
+                var point = new Point(111, 73);
+                var sequence = adapter.InputSequenceForTesting;
+                var before = model.Snapshot;
+                var image = control.CompositionPacketForTesting;
+                var qualification = WheelEarlyInput(control);
+
+                Assert.True(control.ApplyWheelForTesting(0.99, point));
+                Assert.Equal(sequence, adapter.InputSequenceForTesting);
+                Assert.Same(before, model.Snapshot);
+                Assert.Same(image, control.CompositionPacketForTesting);
+                Assert.Equal(qualification, WheelEarlyInput(control));
+
+                window.MouseDown(point, MouseButton.Left);
+                Assert.True(control.ApplyWheelForTesting(0.6, point));
+                Assert.Equal(sequence, adapter.InputSequenceForTesting);
+                window.MouseUp(point, MouseButton.Left);
+                var afterReleaseSequence = adapter.InputSequenceForTesting;
+                Assert.Equal(before.Camera, model.Snapshot.Camera);
+                Assert.True(control.ApplyWheelForTesting(0.5, point));
+                Assert.Equal(afterReleaseSequence + 1, adapter.InputSequenceForTesting);
+                Assert.Equal(2.25, model.Snapshot.Camera.Zoom);
+            }
+            finally { window.Close(); await control.DisposeAsync(); }
+        });
 
     [Fact]
     public async Task A5_SamePositionDragStillSubmitsAndReleaseEndsAfterTheLastRequest()
@@ -9433,18 +9484,18 @@ public sealed partial class D1PresentationAdapterTests
                 await model.StartAsync();
                 await Eventually(() => adapter.IsInputEnabled);
                 var cameraEvents = new List<MapCameraRequestedEventArgs>();
-                var zoomEvents = new List<MapRelativeZoomRequestedEventArgs>();
                 adapter.CameraRequested += (_, args) => cameraEvents.Add(args);
-                adapter.RelativeZoomRequested += (_, args) => zoomEvents.Add(args);
                 var before = adapter.InputSequenceForTesting;
 
                 window.MouseWheel(new Point(50, 50), new Vector(0, 1));
+                var wheelSequence = adapter.InputSequenceForTesting;
+                Assert.Equal(before + 1, wheelSequence);
+                Assert.Equal(1.25, model.Snapshot.Camera.Zoom);
                 window.MouseDown(new Point(50, 50), MouseButton.Left);
                 window.MouseMove(new Point(55, 60));
                 window.MouseUp(new Point(55, 60), MouseButton.Left);
-                Assert.Single(zoomEvents);
                 Assert.NotEmpty(cameraEvents);
-                var sequences = zoomEvents.Select(static item => item.InputSequence)
+                var sequences = new[] { wheelSequence }
                     .Concat(cameraEvents.Select(static item => item.InputSequence)).ToArray();
                 Assert.Equal(before + (ulong)sequences.Length, adapter.InputSequenceForTesting);
                 Assert.Equal(sequences.Order().ToArray(), sequences);

@@ -19,6 +19,80 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class R0InternalCorrelationTests
 {
+    [Theory]
+    [InlineData("result-first")]
+    [InlineData("apply-first")]
+    [InlineData("zero-step")]
+    public Task WheelFallbackUsesActualOriginInEitherOrder(string order) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var events = new ConcurrentQueue<R0InternalEvent>();
+            await using var f = await StartActiveR0HarnessAsync(events);
+            var external = new MapCamera(new LngLat(3, 4), 12.09);
+            var origin = f.Adapter.InputSequenceForTesting + 1;
+            var anchor = new ScreenPoint(40, 50);
+            f.Model.BeforeInputGateForTesting = _ => f.Model.SetCamera(external);
+            ulong? earlyRevision = null;
+            if (order == "apply-first")
+            {
+                f.Model.BeforeInputOriginNotificationForTesting = result =>
+                {
+                    if (result.InputSequence != origin || result.Outcome != MapInputOriginOutcome.Changed) return;
+                    var snapshot = f.Model.Snapshot;
+                    f.Adapter.ApplyAsync(snapshot, CancellationToken.None).GetAwaiter().GetResult();
+                    earlyRevision = f.Adapter.AcceptedRevision;
+                };
+            }
+            var zero = order == "zero-step";
+            var result = f.Adapter.RequestWheelSteps(new(new(2, 0.1), new(zero ? 0 : 1, 0.5),
+                f.Adapter.ReadWheelVersion(), anchor));
+            f.Model.BeforeInputGateForTesting = null;
+            f.Model.BeforeInputOriginNotificationForTesting = null;
+            Assert.NotNull(result);
+            Assert.False(result.Value.UsedAccumulated);
+            Assert.Equal(!zero, result.Value.Changed);
+            Assert.Equal(zero ? 12.09 : 12.25, f.Model.Snapshot.Camera.Zoom);
+            if (order == "apply-first") Assert.Equal(result.Value.Revision, earlyRevision);
+            if (zero) Assert.NotEqual(origin, f.Model.Snapshot.InputOriginSequence);
+            await EventuallyAsync(() => f.Adapter.AcceptedRevision == f.Model.Snapshot.Revision);
+            var next = f.Adapter.RequestWheelSteps(new(new(1, 0), new(1, 0),
+                f.Adapter.ReadWheelVersion(), anchor));
+            Assert.True(next is { Changed: true, UsedAccumulated: true });
+            await EventuallyAsync(() => f.Adapter.AcceptedRevision == f.Model.Snapshot.Revision);
+            await f.Collector.DisposeAsync();
+            await f.Collector.ReaderCompletion;
+            var commits = events.Where(value => value.Kind == R0InternalEventKind.CameraCommitted).ToArray();
+            Assert.Equal(zero ? 1 : 2, commits.Length);
+            if (!zero) Assert.Equal(result.Value.Camera, commits[0].RequestKey.Camera);
+            Assert.Equal(next!.Value.Camera, commits[^1].RequestKey.Camera);
+            Assert.Equal(0, f.Collector.Ledger.RequestCorrelationLossCount);
+        });
+
+    [Fact]
+    public Task OrdinaryRelativeInputCanCommitAheadOfAnUnsettledWheel() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var events = new ConcurrentQueue<R0InternalEvent>();
+            await using var f = await StartActiveR0HarnessAsync(events);
+            var wheelOrigin = f.Adapter.InputSequenceForTesting + 1;
+            var anchor = new ScreenPoint(40, 50);
+            f.Model.BeforeInputGateForTesting = sequence =>
+            {
+                if (sequence == wheelOrigin) Assert.True(f.Adapter.RequestRelativeZoom(0.125, anchor));
+            };
+            var dropped = f.Adapter.RequestWheelSteps(new(new(2, 0), new(2, 0),
+                f.Adapter.ReadWheelVersion(), anchor));
+            f.Model.BeforeInputGateForTesting = null;
+            Assert.Null(dropped);
+            Assert.Equal(wheelOrigin + 1, f.Model.Snapshot.InputOriginSequence);
+            Assert.Equal(3.625, f.Model.Snapshot.Camera.Zoom);
+            await EventuallyAsync(() => f.Adapter.AcceptedRevision == f.Model.Snapshot.Revision);
+            await f.Collector.DisposeAsync();
+            await f.Collector.ReaderCompletion;
+            var commit = Assert.Single(events, value => value.Kind == R0InternalEventKind.CameraCommitted);
+            Assert.Equal(f.Model.Snapshot.Camera, commit.RequestKey.Camera);
+        });
+
     [Fact]
     public async Task Single_source_deferred_camera_is_keyless_until_matching_refresh_then_uses_its_key()
     {

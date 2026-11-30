@@ -31,6 +31,7 @@ public sealed partial class MapControl
     private long _compositionResourceId;
     private ulong? _wheelEarlyInput;
     private PresentationPacket? _wheelRetainedInputPacket;
+    private Action? _deferredWheelInvalidation;
     internal Action? BeforeWheelEarlyImageSendForTesting { get; set; }
     internal Action<PresentationMessage>? PresentationMessageSinkForTesting { get; set; }
 
@@ -216,7 +217,9 @@ public sealed partial class MapControl
                 && packet.Position.DeviceScale == metrics.DeviceScale) return;
             var adapter = _presentationAdapter;
             var snapshot = adapter?.SnapshotForTesting;
-            if (relativeZoom && TryKeepCompositionWheel(session, adapter, snapshot, sequence, out var retained))
+            var deferFallback = false;
+            if (relativeZoom && TryKeepCompositionWheel(session, adapter, snapshot, sequence,
+                out var retained, out deferFallback))
             {
                 if (retained is not null && MatchesWheelPresentation(retained)
                     && IsCurrentWheelInput(session, adapter, snapshot, sequence))
@@ -226,10 +229,35 @@ public sealed partial class MapControl
                 }
                 return;
             }
-            if (SendEmptyCompositionSelection(PresentationInvalidation.Input) && relativeZoom
-                && IsCurrentWheelInput(session, adapter, snapshot, sequence))
-                _wheelEarlyInput = sequence;
+            if (deferFallback)
+            {
+                // Leave the same raster available while the queued wheel is
+                // resolved. A newer numbered input takes over its selection.
+                var original = _compositionSelection;
+                _deferredWheelInvalidation = () =>
+                {
+                    if (ReferenceEquals(original, _compositionSelection)
+                        && IsCurrentWheelInput(session, adapter, snapshot, sequence))
+                        SendEmpty();
+                };
+                return;
+            }
+            SendEmpty();
+
+            void SendEmpty()
+            {
+                if (SendEmptyCompositionSelection(PresentationInvalidation.Input) && relativeZoom
+                    && IsCurrentWheelInput(session, adapter, snapshot, sequence))
+                    _wheelEarlyInput = sequence;
+            }
         }
+    }
+
+    private void FinishDeferredWheelInvalidation()
+    {
+        var pending = _deferredWheelInvalidation;
+        _deferredWheelInvalidation = null;
+        pending?.Invoke();
     }
 
     private bool IsCurrentWheelInput(object? session, AvaloniaMapPresentationAdapter? adapter,
@@ -245,9 +273,10 @@ public sealed partial class MapControl
         && (expected is null || _compositionSelection?.Current.Stamp == expected.Stamp);
 
     private bool TryKeepCompositionWheel(object? session, AvaloniaMapPresentationAdapter? adapter,
-        MapSnapshot? snapshot, ulong sequence, out PresentationPacket? sent)
+        MapSnapshot? snapshot, ulong sequence, out PresentationPacket? sent, out bool deferFallback)
     {
         sent = null;
+        deferFallback = false;
         if (_disposed || _compositionPacket is not { } packet || _compositionSelection is not { } before
             || _compositionRegistry is null || snapshot is not { IsRunning: true }
             || !IsCurrentWheelInput(session, adapter, snapshot, sequence)
@@ -262,6 +291,7 @@ public sealed partial class MapControl
         using var lease = packet.Images.TryAcquire();
         if (lease is null || lease.Value.Scene is not null) return false;
 
+        var wheelEpoch = _inputInteraction.WheelEpoch;
         var next = before.Fork();
         var decision = next.Select(new(checked(++_compositionResourceId), 0, packet.Position), ready: true);
         // Retain the displayed placement, including its drawing snapshot; only
@@ -285,6 +315,11 @@ public sealed partial class MapControl
                 throw;
             }
             adapter!.RecordRenderStageFault(exception);
+            if (!OwnsAttempt()) return true;
+            // The sink may have delivered before throwing. Keep the attempted
+            // stamp for both the immediate empty and any queued successor.
+            deferFallback = _inputInteraction.HasQueuedWheel && _inputInteraction.WheelEpoch == wheelEpoch;
+            return false;
         }
         // Fall back to the empty invalidation only if this attempt still owns
         // the input and selection. A reentrant input owns its own invalidation.
@@ -292,12 +327,15 @@ public sealed partial class MapControl
 
         bool TryRollback()
         {
-            if (!ReferenceEquals(_compositionSelection, next) || !MatchesWheelPresentation(retained)
-                || !IsCurrentWheelInput(session, adapter, snapshot, sequence)) return false;
+            if (!OwnsAttempt()) return false;
             _compositionSelection = before;
             _compositionPacket = packet;
             return true;
         }
+
+        bool OwnsAttempt() => ReferenceEquals(_compositionSelection, next)
+            && MatchesWheelPresentation(retained)
+            && IsCurrentWheelInput(session, adapter, snapshot, sequence);
     }
 
     internal void TrySendWheelEarlyImageAfterApply(

@@ -2,6 +2,7 @@ using System.Reflection;
 using Avalonia;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
+using Mosaica.Rendering;
 using Mosaica.UI.Avalonia;
 
 namespace Mosaica.UI.Avalonia.Tests;
@@ -159,7 +160,10 @@ public sealed partial class D1PresentationAdapterTests
                         finally { f.Control.PresentationMessageSinkForTesting = sink; }
                         break;
                     case "noop-wheel":
-                        f.RequestWheel(1e-16, new Point(94, 170)); // accepted input; model zoom rounds to the current value
+                        var noOp = f.Adapter.RequestWheelSteps(new(new(1, 0.1), new(0, 0.5),
+                            null, new ScreenPoint(94, 170))); // Unknown version picks the zero-step fallback.
+                        Assert.NotNull(noOp);
+                        Assert.False(noOp.Value.Changed);
                         f.DeliverLatestInputResult();
                         Assert.Same(previousRequest, f.Adapter.SnapshotForTesting);
                         break;

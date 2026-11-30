@@ -18,6 +18,97 @@ namespace Mosaica.UI.Wpf.Tests;
 public sealed class WpfMapPresentationTests
 {
     [Fact]
+    public void WheelStepsReachTheRealModelAndKeepThePointUnderTheCursor()
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            WpfMapControl? control = null;
+            try
+            {
+                control = new WpfMapControl();
+                control.SetContentForTesting(CreateContent());
+                var model = control.ModelForTesting;
+                model.SetViewport(new MapViewport(320, 200, 1));
+                model.SetCamera(new MapCamera(new LngLat(3, 4), 12.09));
+                control.AdapterForTesting.SetInputReadyForTesting();
+                AwaitOnDispatcher(control.StartForTesting());
+                var before = model.Snapshot;
+                var sequence = control.InputSequenceForTesting;
+                var point = new Point(74, 61);
+                var anchor = new ScreenPoint(point.X, point.Y);
+
+                Assert.True(control.ReduceMouseWheelForTesting(point, 40));
+                Assert.True(control.ReduceMouseWheelForTesting(point, 40));
+                Assert.Equal(sequence, control.InputSequenceForTesting);
+                Assert.Same(before, model.Snapshot);
+                Assert.True(control.ReduceMouseWheelForTesting(point, 40));
+                Assert.Equal(sequence + 1, control.InputSequenceForTesting);
+                var after = model.Snapshot;
+                Assert.Equal(12.25, after.Camera.Zoom);
+                ApplyUntilAcceptedRevision(control, after, after.Revision, 320, 200);
+                var oldWorld = Projector(before).Unproject(anchor);
+                var newWorld = Projector(after).Unproject(anchor);
+                Assert.InRange(Math.Abs(oldWorld.X - newWorld.X), 0, 1e-10);
+                Assert.InRange(Math.Abs(oldWorld.Y - newWorld.Y), 0, 1e-10);
+                Assert.Null(control.FaultForTesting);
+
+                var adapter = control.AdapterForTesting;
+                WpfInputEventBridge? bridge = null;
+                var observedCaptureLoss = 0;
+                var ownsCapture = false;
+                bridge = new WpfInputEventBridge(
+                    () => true, () => ownsCapture = true,
+                    () =>
+                    {
+                        if (!ownsCapture) return;
+                        ownsCapture = false;
+                        observedCaptureLoss++;
+                        bridge!.OnCaptureLost();
+                    },
+                    _ => false, () => model.Snapshot, adapter.RequestCamera, adapter.RequestViewport,
+                    exception => ExceptionDispatchInfo.Capture(exception).Throw(),
+                    adapter.ReadWheelVersion, adapter.RequestWheelSteps);
+
+                sequence = control.InputSequenceForTesting;
+                Assert.True(bridge.OnMouseWheel(point, 60));
+                Assert.True(bridge.OnMouseDown(point));
+                Assert.True(bridge.OnMouseWheel(point, 72));
+                Assert.Equal(sequence, control.InputSequenceForTesting);
+                Assert.True(bridge.OnMouseUp());
+                Assert.Equal(1, observedCaptureLoss);
+                Assert.True(bridge.OnMouseWheel(point, 60));
+                Assert.Equal(sequence + 1, control.InputSequenceForTesting);
+                Assert.Equal(12.5, model.Snapshot.Camera.Zoom);
+
+                Assert.True(bridge.OnMouseDown(point));
+                Assert.True(bridge.OnMouseWheel(point, 72));
+                ownsCapture = false;
+                bridge.OnCaptureLost();
+                Assert.False(bridge.IsDraggingForTesting);
+                Assert.True(bridge.OnMouseWheel(point, 60));
+                Assert.Equal(sequence + 1, control.InputSequenceForTesting);
+                bridge.Dispose();
+            }
+            catch (Exception exception) { failure = exception; }
+            finally
+            {
+                try { if (control is not null) AwaitOnDispatcher(control.DisposeAsync()); }
+                catch (Exception exception) { failure ??= exception; }
+            }
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(15)), "STA wheel test did not complete.");
+        if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
+
+        static ScreenProjector Projector(MapSnapshot snapshot) => new(new ViewportSnapshot(
+            new CameraState(WebMercator.Project(snapshot.Camera.Center), snapshot.Camera.Zoom, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(snapshot.Viewport.Width, snapshot.Viewport.Height),
+                snapshot.Viewport.DeviceScale)));
+    }
+
+    [Fact]
     public void A3_RenderIdentityUsesReferenceContentAndOrderedBindingIds()
     {
         var content = CreateContent();

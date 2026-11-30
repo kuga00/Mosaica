@@ -199,6 +199,7 @@ public sealed partial class D1PresentationAdapterTests
                 await f.Start();
                 var messages = new List<PresentationMessage>();
                 var fault = new InvalidOperationException("Outer wheel send failed after nested send");
+                var beforeSequence = f.Adapter.InputSequenceForTesting;
                 PresentationPacket? nested = null;
                 ulong? nestedSequence = null;
                 f.Control.PresentationMessageSinkForTesting = message =>
@@ -213,11 +214,168 @@ public sealed partial class D1PresentationAdapterTests
                 };
                 f.RequestWheel(1, new Point(91, 123));
                 Assert.Equal(2, messages.Count);
-                Assert.Same(messages[1].Packet, nested);
-                Assert.Same(nested, f.Control.CompositionPacketForTesting);
-                Assert.Equal(nestedSequence, WheelEarlyInput(f.Control));
-                if (throwOutside) Assert.Same(fault, f.Adapter.FaultForTesting);
-                else Assert.Null(f.Adapter.FaultForTesting);
+                Assert.All(messages, message => Assert.NotNull(message.Packet));
+                Assert.Equal(beforeSequence + 1, nestedSequence);
+                Assert.Same(messages[0].Packet, nested);
+                Assert.Same(messages[1].Packet, f.Control.CompositionPacketForTesting);
+                Assert.Equal(beforeSequence + 2, WheelEarlyInput(f.Control));
+                Assert.NotEqual(nestedSequence, WheelEarlyInput(f.Control));
+                if (throwOutside)
+                {
+                    Assert.Same(fault, f.Adapter.FaultForTesting);
+                    var handler = new PresentationHandler(_ => { }) { PostForTesting = _ => { } };
+                    Assert.True(handler.Apply(messages[1]));
+                    Assert.False(handler.Apply(messages[0])); // The superseded handoff cannot win.
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    Assert.True(handler.RenderWithFeature(feature));
+                    using var bitmap = feature.Snapshot();
+                    Assert.Contains(bitmap.Pixels, IsRed);
+                }
+                else
+                {
+                    Assert.Null(f.Adapter.FaultForTesting);
+                }
+            }
+            finally { await f.Close(); }
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ZoomNoBlank_WheelQueueKeepsDrawingAfterTheOuterTransferFails(bool deliveredBeforeThrow) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var f = new ZoomEarlyImageFixture();
+            try
+            {
+                await f.Start();
+                var initial = f.InitialPacket!;
+                var scene = new PresentationHandler(_ => { }) { PostForTesting = _ => { } };
+                Assert.True(scene.Apply(new PresentationMessage(initial.Stamp, initial)));
+                using var feature = new InjectedSkiaFeature(320, 320, 1);
+                Assert.True(scene.RenderWithFeature(feature));
+                var before = f.Adapter.InputSequenceForTesting;
+                var fault = new InvalidOperationException("first transfer failed");
+                var messages = new List<PresentationMessage>();
+                f.Control.PresentationMessageSinkForTesting = message =>
+                {
+                    messages.Add(message);
+                    if (messages.Count == 1)
+                    {
+                        if (deliveredBeforeThrow) Assert.True(scene.Apply(message));
+                        f.RequestWheel(1, new Point(205, 61));
+                        Assert.Equal(before + 1, f.Adapter.InputSequenceForTesting);
+                        throw fault;
+                    }
+                    Assert.NotNull(message.Packet);
+                    Assert.True(scene.Apply(message));
+                    Assert.True(scene.RenderWithFeature(feature));
+                };
+                f.RequestWheel(1, new Point(91, 123));
+                Assert.Equal(2, messages.Count);
+                Assert.True(messages[1].Stamp.Epoch > messages[0].Stamp.Epoch);
+                Assert.Same(fault, f.Adapter.FaultForTesting);
+                Assert.Same(messages[1].Packet, f.Control.CompositionPacketForTesting);
+                Assert.Equal(before + 2, WheelEarlyInput(f.Control));
+                Assert.Equal(15.25, f.ModelSnapshot.Camera.Zoom);
+                using var bitmap = feature.Snapshot();
+                Assert.Contains(bitmap.Pixels, IsRed);
+            }
+            finally { await f.Close(); }
+        });
+
+    [Theory]
+    [InlineData("no-follow-up")]
+    [InlineData("fraction-only")]
+    [InlineData("cancelled")]
+    [InlineData("incompatible")]
+    public Task ZoomNoBlank_WheelQueueKeepsTheEmptyFallbackWhenNeeded(string situation) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var f = new ZoomEarlyImageFixture();
+            try
+            {
+                await f.Start();
+                var incompatible = situation == "incompatible";
+                if (incompatible) f.ForceEmptyWheelPath();
+                var before = f.Adapter.InputSequenceForTesting;
+                var fault = new InvalidOperationException("first transfer failed");
+                var messages = new List<PresentationMessage>();
+                f.Control.PresentationMessageSinkForTesting = message =>
+                {
+                    messages.Add(message);
+                    if (messages.Count != 1) return;
+                    if (situation != "no-follow-up")
+                        f.RequestWheel(situation == "fraction-only" ? 0.5 : 1, new Point(205, 61));
+                    if (situation == "cancelled") f.Control.ResetWheelInput();
+                    if (!incompatible) throw fault;
+                };
+                f.RequestWheel(1, new Point(91, 123));
+                Assert.Equal(2, messages.Count);
+                if (incompatible) Assert.Null(messages[0].Packet);
+                else
+                {
+                    Assert.NotNull(messages[0].Packet);
+                    Assert.Same(fault, f.Adapter.FaultForTesting);
+                }
+                Assert.Null(messages[1].Packet);
+                Assert.Null(f.Control.CompositionPacketForTesting);
+                var last = before + (incompatible ? 2UL : 1UL);
+                Assert.Equal(last, f.Adapter.InputSequenceForTesting);
+                Assert.Equal(last, WheelEarlyInput(f.Control));
+            }
+            finally { await f.Close(); }
+        });
+
+    [Fact]
+    public Task ZoomNoBlank_WheelFallbackAfterDeliveredAndFailedQueuedTransferUsesNewerStamp() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var f = new ZoomEarlyImageFixture();
+            try
+            {
+                await f.Start();
+                var initial = f.InitialPacket!;
+                var handler = new PresentationHandler(_ => { }) { PostForTesting = _ => { } };
+                Assert.True(handler.Apply(new PresentationMessage(initial.Stamp, initial)));
+                using var feature = new InjectedSkiaFeature(320, 320, 1);
+                Assert.True(handler.RenderWithFeature(feature));
+                var sequence = f.Adapter.InputSequenceForTesting;
+                var messages = new List<PresentationMessage>();
+                var outer = new InvalidOperationException("outer failed before delivery");
+                var inner = new InvalidOperationException("queued handoff failed after delivery");
+                var deliveredImage = false;
+                var acceptedEmpty = false;
+                f.Control.PresentationMessageSinkForTesting = message =>
+                {
+                    messages.Add(message);
+                    switch (messages.Count)
+                    {
+                        case 1:
+                            f.RequestWheel(1, new Point(205, 61));
+                            throw outer;
+                        case 2:
+                            deliveredImage = handler.Apply(message);
+                            throw inner;
+                        default:
+                            acceptedEmpty = handler.Apply(message);
+                            break;
+                    }
+                };
+
+                f.RequestWheel(1, new Point(91, 123));
+                Assert.Equal(3, messages.Count);
+                Assert.NotNull(messages[1].Packet);
+                Assert.True(deliveredImage);
+                Assert.Null(messages[2].Packet);
+                Assert.True(acceptedEmpty, "The receiver must accept the empty selection after the failed handoff.");
+                Assert.True(messages[2].Stamp.Epoch > messages[1].Stamp.Epoch);
+                Assert.True(messages[2].Stamp.Revision > messages[1].Stamp.Revision);
+                Assert.False(handler.Apply(messages[1]));
+                Assert.False(handler.RenderWithFeature(feature));
+                Assert.Null(f.Control.CompositionPacketForTesting);
+                Assert.Equal(sequence + 2, WheelEarlyInput(f.Control));
+                Assert.Same(outer, f.Adapter.FaultForTesting);
             }
             finally { await f.Close(); }
         });

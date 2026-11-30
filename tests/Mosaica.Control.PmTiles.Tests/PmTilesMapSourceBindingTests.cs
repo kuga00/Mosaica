@@ -370,7 +370,7 @@ public sealed class PmTilesMapSourceBindingTests
             new[]
             {
                 "Mosaica.Control.Http", "Mosaica.Control.PmTiles", "Mosaica.Control.Tests", "Mosaica.Hosting.Skia",
-                "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf",
+                "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf", "Mosaica.UI.Wpf.Tests",
             },
             typeof(MapSourceBinding).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>()
                 .Select(value => value.AssemblyName).Order(StringComparer.Ordinal));

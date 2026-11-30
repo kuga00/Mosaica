@@ -47,20 +47,18 @@ public sealed class MapInputInteractionTests
     }
 
     [Theory]
-    [InlineData(60, 2, 2.25)]
-    [InlineData(240, 2, 2.25)]
-    [InlineData(-360, 2, 1.75)]
-    [InlineData(-60, 0.125, 0)]
-    [InlineData(240, 29.875, 30)]
-    public void SignBasedWheelKeepsTheAnchorAndClamps(int delta, double zoom, double expected)
+    [InlineData(1, 2, 2.25)]
+    [InlineData(2, 2, 2.5)]
+    [InlineData(-3, 2, 1.25)]
+    [InlineData(-1, 0.125, 0)]
+    [InlineData(2, 29.875, 30)]
+    public void SteppedWheelKeepsTheAnchorAndClamps(int steps, double zoom, double expected)
     {
         var viewport = new MapViewport(320, 200, 1.5);
         var initial = new MapCamera(new LngLat(12.5, 4), zoom);
-        var resolution = new AttributionResolution(AttributionComplianceState.Resolved, [], [], []);
-        var snapshot = MapSnapshot.Create(0, false, initial, viewport, null, [], new AttributionSnapshot(0, resolution), []);
         var anchor = new ScreenPoint(220.25, 46.5);
         var world = new ScreenProjector(ToViewport(initial, viewport)).Unproject(anchor);
-        var camera = MapInputInteraction.SignBasedWheelCamera(snapshot, anchor, delta);
+        var camera = MapWheelStepCamera.Apply(initial, viewport, steps, anchor);
         Assert.Equal(expected, camera.Zoom);
         AssertAt(camera, viewport, world, anchor);
     }

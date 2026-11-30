@@ -1175,6 +1175,92 @@ public sealed class MapModelTests
         }
     }
 
+    private sealed class WheelAdapter : InputOriginAdapter, IMapWheelStepInputAdapter
+    {
+        public MapWheelStepInput WheelStepInput { get; } = new();
+    }
+
+    [Theory]
+    [InlineData("same")]
+    [InlineData("viewport")]
+    [InlineData("content")]
+    [InlineData("overlay")]
+    [InlineData("away-and-back")]
+    public async Task WheelVersionInvalidatesOnlyForCameraChanges(string change)
+    {
+        var adapter = new WheelAdapter();
+        var camera = new MapCamera(new LngLat(1, 1), 12.09);
+        await using var model = new MapModel(adapter, camera, new MapViewport(320, 240, 1));
+        await model.StartAsync();
+        var version = adapter.WheelStepInput.ReadVersion();
+        Assert.NotNull(version);
+        switch (change)
+        {
+            case "same": model.SetCamera(camera); break;
+            case "viewport": model.SetViewport(new MapViewport(640, 240, 2)); break;
+            case "content": model.SetContent(CreateContent(AttributionPolicy.RequireResolved).Content); break;
+            case "overlay": model.AddOverlay(new MapMarker("s3", new LngLat(1, 1), new MapOverlayColor(1, 2, 3, 255))); break;
+            case "away-and-back":
+                model.SetCamera(new MapCamera(camera.Center, 13));
+                model.SetCamera(camera);
+                break;
+        }
+        Assert.Equal(change != "away-and-back", version == adapter.WheelStepInput.ReadVersion());
+        Assert.Equal(camera, model.Snapshot.Camera);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task WheelStepBranchesUseTheGatedCameraAndReturnTheExactVersion(bool unknown, bool noStep)
+    {
+        var adapter = new WheelAdapter { TrackingEnabled = true };
+        await using var model = new MapModel(adapter, new MapCamera(default, 2), new MapViewport(320, 240, 1));
+        Assert.Null(adapter.WheelStepInput.ReadVersion());
+        await model.StartAsync();
+        var initial = adapter.WheelStepInput.ReadVersion();
+        if (!unknown)
+            model.BeforeInputGateForTesting = _ => model.SetCamera(new MapCamera(default, 12.09));
+        var anchor = new ScreenPoint(160, 120);
+        var result = adapter.WheelStepInput.Submit(1,
+            new(new(2, 0.1), new(noStep ? 0 : 1, 0.5), unknown ? null : initial, anchor));
+        Assert.NotNull(result);
+        Assert.False(result.Value.UsedAccumulated);
+        Assert.Equal(!noStep, result.Value.Changed);
+        Assert.Equal(unknown ? (noStep ? 2 : 2.25) : (noStep ? 12.09 : 12.25), result.Value.Camera.Zoom);
+        Assert.Equal(adapter.WheelStepInput.ReadVersion(), result.Value.Version);
+        model.BeforeInputGateForTesting = null;
+        model.SetCamera(new MapCamera(default, 16));
+        Assert.NotEqual(adapter.WheelStepInput.ReadVersion(), result.Value.Version);
+    }
+
+    [Fact]
+    public async Task ReentrantWheelAfterGateCommitUsesSettledRemainderWithoutTakingExtraSequenceInsideCallback()
+    {
+        var adapter = new WheelAdapter { TrackingEnabled = true };
+        await using var model = new MapModel(adapter, new MapCamera(default, 2), new MapViewport(320, 240, 1));
+        await model.StartAsync();
+        var interaction = new MapInputInteraction();
+        ulong sequence = 0;
+        bool Wheel(double quantity) => interaction.HandleWheel(quantity, new ScreenPoint(40, 50),
+            adapter.WheelStepInput.ReadVersion, request => adapter.WheelStepInput.Submit(++sequence, request));
+        adapter.ResultCallback = result =>
+        {
+            if (result.InputSequence != 1) return;
+            Assert.Equal(2.25, model.Snapshot.Camera.Zoom);
+            Assert.True(Wheel(0.9));
+            Assert.Equal(1ul, sequence);
+        };
+        Assert.True(Wheel(0.6));
+        Assert.Equal(0ul, sequence);
+        Assert.True(Wheel(0.5));
+        Assert.Equal(2ul, sequence);
+        Assert.Equal(2.5, model.Snapshot.Camera.Zoom);
+        Assert.Empty(adapter.CallbackFailures);
+    }
+
     private sealed class RelativeZoomAdapter : InputOriginAdapter, IMapRelativeZoomInputAdapter
     {
         public event EventHandler<MapRelativeZoomRequestedEventArgs>? RelativeZoomRequested;

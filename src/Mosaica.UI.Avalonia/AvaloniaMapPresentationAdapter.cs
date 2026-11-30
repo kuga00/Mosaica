@@ -53,7 +53,7 @@ internal sealed record AdapterFrameCandidate(
     AttributionSnapshot Attribution,
     MapSnapshot Snapshot);
 
-internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter
+internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter, IMapWheelStepInputAdapter
 {
     private const int MaxPendingR0RequestKeys = R0CorrelationCollector.DefaultCapacity;
     private readonly record struct PendingR0Input(
@@ -67,7 +67,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         ulong? ResultRevision = null,
         bool Applied = false,
         ulong? AppliedRevision = null,
-        bool LossRecorded = false);
+        bool LossRecorded = false,
+        bool AwaitActual = false,
+        bool CanChangeCamera = false,
+        bool IsWheelStep = false);
+
+    private readonly MapWheelStepInput _wheelStepInput = new();
+    MapWheelStepInput IMapWheelStepInputAdapter.WheelStepInput => _wheelStepInput;
+    internal WheelCameraVersion? ReadWheelVersion() => _wheelStepInput.ReadVersion();
 
     private readonly object _gate = new();
     private readonly MapControl _control;
@@ -535,6 +542,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 switch (result.Outcome)
                 {
                     case HostingInputOriginOutcome.Changed:
+                        pending = ResolveR0ActualLocked(pending, result, ref lossCount);
+                        _pendingR0Inputs[index] = pending;
                         if (!pending.ExpectedStateChange
                             || result.Camera != pending.Camera || result.Viewport != pending.Viewport
                             || pending.ResultSeen && pending.ResultRevision != result.Revision
@@ -556,7 +565,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                         }
                         break;
                     case HostingInputOriginOutcome.NoOp:
-                        lossCount += RetirePendingR0InputAsLossLocked(index, force: false);
+                        if (pending.AwaitActual)
+                            RetirePendingR0InputLocked(index);
+                        else
+                            lossCount += RetirePendingR0InputAsLossLocked(index, force: false);
                         break;
                     case HostingInputOriginOutcome.Rejected:
                         lossCount += RetirePendingR0InputAsLossLocked(index, force: true);
@@ -720,6 +732,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 ClearRetainedR0CorrelationLocked();
             }
             if (lostOrigins > 0) _control.RecordR0RequestCorrelationLoss(lostOrigins);
+            _control.ResetWheelInput();
             _session.Stop();
             _control.RetireAdapterFrame();
         }).ConfigureAwait(false);
@@ -793,6 +806,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (!double.IsFinite(anchor.X) || !double.IsFinite(anchor.Y))
             throw new ArgumentOutOfRangeException(nameof(anchor));
         return EmitInput(null, null, (zoomDelta, anchor));
+    }
+
+    internal WheelStepResult? RequestWheelSteps(WheelStepRequest request)
+    {
+        if (!_wheelStepInput.IsBound) return null;
+        WheelStepResult? result = null;
+        EmitInput(null, null, null, wheel: request, onWheelResult: value => result = value);
+        return result;
     }
 
     internal bool IsCurrentPanBufferCenter(LngLat center)
@@ -1503,7 +1524,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     }
 
     private bool EmitInput(MapCamera? camera, MapViewport? viewport, (double ZoomDelta, ScreenPoint Anchor)? relativeZoom,
-        bool ordinaryRelease = false)
+        bool ordinaryRelease = false, WheelStepRequest? wheel = null, Action<WheelStepResult?>? onWheelResult = null)
     {
         ulong sequence = 0;
         long originLoss = 0;
@@ -1544,7 +1565,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 _imageAppliedSnapshot = null;
 
                 if (_control.IsR0CorrelationEnabled)
-                    originLoss = TrackR0InputLocked(camera, viewport, relativeZoom, sequence);
+                    originLoss = TrackR0InputLocked(camera, viewport, relativeZoom, sequence, wheel);
             }
         }
 
@@ -1553,10 +1574,26 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
         _control.BeginSingleInput(sequence, viewport is not null);
         _control.RequestCompositionInputInvalidation(sequence, viewport, ordinaryRelease ? camera : null,
-            relativeZoom: relativeZoom is not null);
+            relativeZoom: relativeZoom is not null || wheel is not null);
         _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
 
-        if (camera is { } cameraValue)
+        if (wheel is { } step)
+        {
+            var result = _wheelStepInput.Submit(sequence, step);
+            if (result is { } actual && _control.IsR0CorrelationEnabled)
+            {
+                lock (_gate)
+                {
+                    if (sequence == _inputSequence && (!_acceptedRevision.HasValue || _acceptedRevision.Value <= actual.Revision))
+                    {
+                        _r0PredictedCamera = actual.Camera;
+                        _r0PredictedViewport = actual.Viewport;
+                    }
+                }
+            }
+            onWheelResult?.Invoke(result);
+        }
+        else if (camera is { } cameraValue)
         {
             InvokeSafely(CameraRequested, new MapCameraRequestedEventArgs(cameraValue, sequence));
         }
@@ -1576,7 +1613,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         MapCamera? camera,
         MapViewport? viewport,
         (double ZoomDelta, ScreenPoint Anchor)? relativeZoom,
-        ulong inputSequence)
+        ulong inputSequence,
+        WheelStepRequest? wheel)
     {
         var currentCamera = _r0PredictedCamera ?? _snapshot!.Camera;
         var currentViewport = _r0PredictedViewport ?? _snapshot!.Viewport;
@@ -1584,13 +1622,16 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         var targetViewport = viewport ?? currentViewport;
         if (relativeZoom is { } zoom)
             targetCamera = ApplyRelativeZoom(currentCamera, currentViewport, zoom);
+        if (wheel is { } step)
+            targetCamera = MapWheelStepCamera.Apply(currentCamera, currentViewport, step.Accumulated.Count, step.Anchor);
 
         var cameraChanged = targetCamera != currentCamera;
         var stateChanged = cameraChanged || targetViewport != currentViewport;
+        var awaitActual = wheel is not null || _pendingR0Inputs?.Exists(input => input.AwaitActual) == true;
         R0RequestKey? requestKey = null;
         var lossRecorded = false;
         var lossCount = 0L;
-        if (cameraChanged)
+        if (cameraChanged && !awaitActual)
         {
             if (_control.TryCreateR0RequestKey(targetCamera, targetViewport, out var key))
             {
@@ -1619,9 +1660,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             cameraChanged,
             stateChanged,
             requestKey,
-            LossRecorded: lossRecorded));
-        _r0PredictedCamera = targetCamera;
-        _r0PredictedViewport = targetViewport;
+            LossRecorded: lossRecorded, AwaitActual: awaitActual,
+            CanChangeCamera: viewport is null, IsWheelStep: wheel is not null));
+        if (!awaitActual)
+        {
+            _r0PredictedCamera = targetCamera;
+            _r0PredictedViewport = targetViewport;
+        }
         return lossCount;
     }
 
@@ -1659,7 +1704,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             return null;
         }
 
-        var pending = _pendingR0Inputs![index];
+        var pending = ResolveR0ActualLocked(_pendingR0Inputs![index], origin, ref lossCount);
+        _pendingR0Inputs[index] = pending;
         if (!pending.ExpectedStateChange
             || pending.Camera != origin.Camera
             || pending.Viewport != origin.Viewport
@@ -1679,6 +1725,31 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         else
             _pendingR0Inputs[index] = pending;
         return requestKey;
+    }
+
+    private PendingR0Input ResolveR0ActualLocked(PendingR0Input pending,
+        HostingInputOriginResult actual, ref long lossCount)
+    {
+        if (!pending.AwaitActual) return pending;
+        if (pending.InputSequence == _inputSequence)
+        {
+            _r0PredictedCamera = actual.Camera;
+            _r0PredictedViewport = actual.Viewport;
+        }
+        R0RequestKey? key = null;
+        var cameraChanged = pending.IsWheelStep || pending.CanChangeCamera && _snapshot?.Camera != actual.Camera;
+        var loss = false;
+        if (cameraChanged)
+        {
+            if (_control.TryCreateR0RequestKey(actual.Camera, actual.Viewport, out var created))
+                key = created;
+            else
+                loss = true;
+        }
+        if (loss) lossCount++;
+        return pending with { Camera = actual.Camera, Viewport = actual.Viewport,
+            ExpectedStateChange = true, ExpectedCameraChange = cameraChanged, AwaitActual = false,
+            RequestKey = key, LossRecorded = loss };
     }
 
     private R0SubmissionCorrelation ResolveR0SubmissionCorrelationLocked(

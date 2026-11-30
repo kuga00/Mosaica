@@ -239,8 +239,13 @@ internal sealed class WpfFrameCandidate
     }
 }
 
-internal sealed class WpfMapPresentationAdapter : IMapPresentationAdapter
+internal sealed class WpfMapPresentationAdapter : IMapPresentationAdapter, IMapWheelStepInputAdapter
 {
+    private readonly MapWheelStepInput _wheelStepInput = new();
+    MapWheelStepInput IMapWheelStepInputAdapter.WheelStepInput => _wheelStepInput;
+    internal WheelCameraVersion? ReadWheelVersion() => _wheelStepInput.ReadVersion();
+    internal WheelStepResult? RequestWheelSteps(WheelStepRequest request) =>
+        _wheelStepInput.IsBound && TryAllocateInput(null, out var sequence) ? _wheelStepInput.Submit(sequence, request) : null;
     private readonly object _gate = new();
     private readonly Dispatcher _dispatcher;
     private readonly WpfMapControl? _control;
@@ -420,6 +425,7 @@ internal sealed class WpfMapPresentationAdapter : IMapPresentationAdapter
                 if (_disposed) return;
                 _stopped = true;
             }
+            _control?.ResetWheelAfterStop();
             if (_sessionRunning)
             {
                 _session.Stop();
@@ -818,9 +824,9 @@ internal sealed class WpfMapPresentationAdapter : IMapPresentationAdapter
         }));
     }
 
-    private bool EmitInput(MapCamera? camera, MapViewport? viewport)
+    private bool TryAllocateInput(MapViewport? viewport, out ulong sequence)
     {
-        ulong sequence;
+        sequence = 0;
         lock (_gate)
         {
             if (_disposed || _unavailable || _stopped || !_attached || _inputExhausted) return false;
@@ -838,7 +844,12 @@ internal sealed class WpfMapPresentationAdapter : IMapPresentationAdapter
             if (viewport is { } acceptedViewport)
                 _lastViewportInput = acceptedViewport;
         }
+        return true;
+    }
 
+    private bool EmitInput(MapCamera? camera, MapViewport? viewport)
+    {
+        if (!TryAllocateInput(viewport, out var sequence)) return false;
         try
         {
             if (camera is { } cameraValue)

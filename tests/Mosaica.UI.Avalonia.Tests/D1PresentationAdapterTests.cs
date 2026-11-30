@@ -10921,6 +10921,11 @@ public sealed partial class D1PresentationAdapterTests
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var control = new MapControl();
+            var acceptedEvents = new ConcurrentQueue<R0InternalEvent>();
+            control.EnableR0Correlation(value =>
+            {
+                if (value.Kind == R0InternalEventKind.AdapterAccepted) acceptedEvents.Enqueue(value);
+            });
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
@@ -10956,8 +10961,13 @@ public sealed partial class D1PresentationAdapterTests
                     setup.Sources[1].Descriptor.Pyramid).Select(p => p.Tile).Distinct().ToArray();
                 var initialTiles = Coverage(initialView);
                 Assert.Equal((from y in new[] { 3, 4, 5 } from x in new[] { 3, 4, 5 } select new TileId(3, x, y)).ToHashSet(), initialTiles.ToHashSet());
+                var initialIdentity = control.AdapterFrameIdentityForTesting!.Value;
+                var initialAccepted = control.AdapterAcceptedSnapshotForTesting!;
+                var initialInput = adapter.InputSequenceForTesting;
+                var initialStatus = control.ImageGenerationStatus;
 
                 setup.Sources[1].HoldOneTile();
+                var previewStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 window.MouseMove(new Point(160, 288));
                 const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -10966,6 +10976,10 @@ public sealed partial class D1PresentationAdapterTests
                 var ordinaryPreview = Assert.IsType<PanPreviewImage>(
                     typeof(MapControl).GetField("_panPreviewImage", fields)!.GetValue(control));
                 Assert.True(ordinaryPreview.IsDisplayEligible);
+                Assert.Equal(initialInput, adapter.InputSequenceForTesting);
+                Assert.Equal(initialIdentity, control.AdapterFrameIdentityForTesting);
+                Assert.Same(initialAccepted, control.AdapterAcceptedSnapshotForTesting);
+                Assert.Equal(initialStatus, control.ImageGenerationStatus);
                 window.MouseUp(new Point(160, 288), MouseButton.Left);
                 await Eventually(() =>
                 {
@@ -10992,7 +11006,13 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.True(control.PanPreviewActiveForTesting);
 
                 Assert.InRange(RedRowCenterAtX(during, 160) - initialRow, 127, 129);
+                Assert.Equal(initialInput + 1, adapter.InputSequenceForTesting);
+                Assert.Equal(initialIdentity, control.AdapterFrameIdentityForTesting);
+                Assert.Same(initialAccepted, control.AdapterAcceptedSnapshotForTesting);
+                Assert.Equal(initialStatus, control.ImageGenerationStatus);
+                Assert.True(model.Snapshot.Revision > initialAccepted.Revision);
 
+                var previewEnded = System.Diagnostics.Stopwatch.GetTimestamp();
                 setup.Sources[1].ReleaseHeldTile();
                 await Eventually(() =>
                 {
@@ -11002,9 +11022,23 @@ public sealed partial class D1PresentationAdapterTests
                         && adapter.IsFrameCurrent(identity);
                 });
                 Assert.Equal(model.Snapshot.Camera, control.AdapterAcceptedSnapshotForTesting!.Camera);
+                Assert.Equal(model.Snapshot.Revision, control.AdapterAcceptedSnapshotForTesting.Revision);
+                Assert.True(control.AdapterFrameIdentityForTesting!.Value.SnapshotRevision > initialIdentity.SnapshotRevision);
                 using var finalFrame = window.CaptureRenderedFrame();
                 using var final = Decode(finalFrame);
                 Assert.InRange(RedRowCenterAtX(final, 160) - initialRow, 127, 129);
+
+                // Check the event written by the formal commit, not the
+                // retained preview's draw, placement, or capacity diagnostic.
+                var finalFrameId = control.AdapterFrameLifetimeForTesting!.Frame.HostingFrame;
+                var collector = control.R0CorrelationCollectorForTesting!;
+                await collector.DisposeAsync();
+                await collector.ReaderCompletion;
+                Assert.DoesNotContain(acceptedEvents,
+                    value => value.StopwatchTicks >= previewStarted && value.StopwatchTicks < previewEnded);
+                Assert.Single(acceptedEvents, value => value.StopwatchTicks >= previewEnded
+                    && value.HostingFrame == finalFrameId);
+                Assert.True(collector.Ledger.IsValid);
             }
             finally
             {

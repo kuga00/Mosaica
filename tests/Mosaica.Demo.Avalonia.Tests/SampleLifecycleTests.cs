@@ -559,10 +559,13 @@ public sealed class SampleLifecycleTests
     {
         var source = File.ReadAllText(LocateRepositoryFile(
             "src/Mosaica.UI.Avalonia/AvaloniaMapPresentationAdapter.cs"));
-        Assert.Contains("if (!candidate.IsComplete && candidate.Richness == 0) return false;", source, StringComparison.Ordinal);
-        Assert.Contains("if (current.IsComplete && !candidate.IsComplete", source, StringComparison.Ordinal);
-        Assert.Contains("candidate.Richness <= current.Richness", source, StringComparison.Ordinal);
-        Assert.Contains("if (candidate.SnapshotRevision < current.SnapshotRevision) return false;", source, StringComparison.Ordinal);
+        var policy = File.ReadAllText(LocateRepositoryFile("src/Mosaica.Control/FrameAdmissionPolicy.cs"));
+        Assert.Contains("FrameAdmissionPolicy.RejectCandidate(isCurrent, identity)", source, StringComparison.Ordinal);
+        Assert.Contains("FrameAdmissionPolicy.Compare(identity,", source, StringComparison.Ordinal);
+        Assert.Contains("if (!candidate.IsComplete && candidate.Richness == 0) return FrameAdmissionReason.IncompleteEmpty;", policy, StringComparison.Ordinal);
+        Assert.Contains("if (current.IsComplete && !candidate.IsComplete", policy, StringComparison.Ordinal);
+        Assert.Contains("candidate.Richness <= current.Richness", policy, StringComparison.Ordinal);
+        Assert.Contains("if (candidate.SnapshotRevision < current.SnapshotRevision)\n            return FrameAdmissionReason.OlderRevision;", policy, StringComparison.Ordinal);
         Assert.Contains("if (!CanAdmitAdapterFrame(identity, allowNewerIncomplete: true))", source, StringComparison.Ordinal);
         Assert.Contains("_adapterDrawOperation = operation;", source, StringComparison.Ordinal);
         Assert.Contains("ReleaseAcceptedFrame(previous, previousFrameOwner);", source, StringComparison.Ordinal);

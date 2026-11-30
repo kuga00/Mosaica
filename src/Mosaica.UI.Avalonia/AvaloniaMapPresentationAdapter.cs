@@ -3828,11 +3828,12 @@ public sealed partial class MapControl
 
     internal bool CanAdmitAdapterFrameForTesting(
         AdapterFrameIdentity identity,
-        MapSnapshot snapshot)
+        MapSnapshot snapshot,
+        FrameTraceContext? traceContext = null)
     {
         EnsureUiThread();
         ArgumentNullException.ThrowIfNull(snapshot);
-        return CanAdmitAdapterFrame(identity, snapshot);
+        return CanAdmitAdapterFrame(identity, snapshot, traceContext: traceContext);
     }
 
     private static void TransferPresentation(
@@ -3966,38 +3967,72 @@ public sealed partial class MapControl
         return !CanAdmitAdapterFrame(stale);
     }
 
-    private bool CanAdmitAdapterFrame(AdapterFrameCandidate candidate) =>
-        CanAdmitAdapterFrame(candidate.Identity, candidate.Snapshot);
+    private bool CanAdmitAdapterFrame(AdapterFrameCandidate candidate, FrameTraceContext? traceContext = null) =>
+        CanAdmitAdapterFrame(candidate.Identity, candidate.Snapshot, traceContext: traceContext);
+
+    internal Action? BeforeAdmissionCurrentCheckForTesting { get; set; }
 
     private bool CanAdmitAdapterFrame(
-        AdapterFrameCandidate candidate,
-        FrameTraceContext? traceContext)
+        AdapterFrameIdentity candidate,
+        MapSnapshot? snapshot = null,
+        bool allowNewerIncomplete = false,
+        FrameTraceContext? traceContext = null)
     {
-        if (traceContext is null) return CanAdmitAdapterFrame(candidate);
-        var admitted = CanAdmitAdapterFrameCore(
-            candidate.Identity,
-            candidate.Snapshot,
-            allowNewerIncomplete: false,
-            out var current,
-            out var reason);
+        var reason = EvaluateFrameAdmission(candidate, snapshot, allowNewerIncomplete);
         if (traceContext is { } context)
         {
-            var currentReason = current
-                ? FrameTraceReason.Current
-                : reason == FrameTraceReason.OverlayOnly
-                    ? FrameTraceReason.NotCheckedOverlay
-                    : reason;
-            RecordFrameTrace(context.Event(FrameTraceStage.Current, currentReason));
-            RecordFrameTrace(context.Event(FrameTraceStage.Admission, reason));
+            var admission = ToFrameTraceReason(reason);
+            var current = reason switch
+            {
+                FrameAdmissionReason.OverlayOnly => FrameTraceReason.NotCheckedOverlay,
+                FrameAdmissionReason.Disposed or FrameAdmissionReason.NotAdapter or FrameAdmissionReason.Stale => admission,
+                _ => FrameTraceReason.Current,
+            };
+            RecordFrameTrace(context.Event(FrameTraceStage.Current, current));
+            RecordFrameTrace(context.Event(FrameTraceStage.Admission, admission));
         }
-        return admitted;
+        return reason == FrameAdmissionReason.Admitted;
     }
 
-    private bool CanAdmitAdapterFrame(
-        AdapterFrameIdentity candidateIdentity,
-        MapSnapshot candidateSnapshot) =>
-        !IsOverlayOnlyFrameCandidate(candidateIdentity, candidateSnapshot)
-        && CanAdmitAdapterFrame(candidateIdentity);
+    private FrameAdmissionReason EvaluateFrameAdmission(
+        AdapterFrameIdentity candidate, MapSnapshot? snapshot, bool allowNewerIncomplete)
+    {
+        if (FrameAdmissionPolicy.RejectEntry(
+            snapshot is not null && IsOverlayOnlyFrameCandidate(candidate, snapshot),
+            _disposed, _presentationMode == MapPresentationMode.AdapterLive) is { } early)
+            return early;
+
+        // Only this path may enter the live adapter's gate. Re-evaluate
+        // after any callback at the existing admission boundaries.
+        BeforeAdmissionCurrentCheckForTesting?.Invoke();
+        var isCurrent = _presentationAdapter!.IsFrameCurrent(candidate);
+        var identity = ToAdmissionIdentity(candidate);
+        if (FrameAdmissionPolicy.RejectCandidate(isCurrent, identity) is { } rejected)
+            return rejected;
+        return FrameAdmissionPolicy.Compare(identity,
+            _adapterFrameIdentity is { } accepted ? ToAdmissionIdentity(accepted) : null,
+            allowNewerIncomplete);
+    }
+
+    private static FrameAdmissionIdentity ToAdmissionIdentity(AdapterFrameIdentity identity) =>
+        new(identity.SnapshotRevision, identity.SessionGeneration, identity.InvalidationSequence,
+            identity.IsComplete, identity.ItemCount, identity.LabelPlacementCount, identity.BindingIds);
+
+    private static FrameTraceReason ToFrameTraceReason(FrameAdmissionReason reason) => reason switch
+    {
+        FrameAdmissionReason.Admitted => FrameTraceReason.Admitted,
+        FrameAdmissionReason.OverlayOnly => FrameTraceReason.OverlayOnly,
+        FrameAdmissionReason.Disposed => FrameTraceReason.Disposed,
+        FrameAdmissionReason.NotAdapter => FrameTraceReason.NotAdapter,
+        FrameAdmissionReason.Stale => FrameTraceReason.Stale,
+        FrameAdmissionReason.IncompleteEmpty => FrameTraceReason.IncompleteEmpty,
+        FrameAdmissionReason.CompleteRetained => FrameTraceReason.CompleteRetained,
+        FrameAdmissionReason.OlderRevision => FrameTraceReason.OlderRevision,
+        FrameAdmissionReason.SessionMismatch => FrameTraceReason.SessionMismatch,
+        FrameAdmissionReason.InvalidationNotNewer => FrameTraceReason.InvalidationNotNewer,
+        FrameAdmissionReason.NotRicher => FrameTraceReason.NotRicher,
+        _ => throw new ArgumentOutOfRangeException(nameof(reason)),
+    };
 
     private bool IsOverlayOnlyFrameCandidate(
         AdapterFrameIdentity identity,
@@ -4016,7 +4051,7 @@ public sealed partial class MapControl
             || identity.IsComplete != acceptedIdentity.IsComplete
             || identity.ItemCount != acceptedIdentity.ItemCount
             || identity.LabelPlacementCount != acceptedIdentity.LabelPlacementCount
-            || !BindingIdsEqual(identity.BindingIds, acceptedIdentity.BindingIds))
+            || !FrameAdmissionPolicy.BindingIdsEqual(identity.BindingIds, acceptedIdentity.BindingIds))
         {
             return false;
         }
@@ -4033,125 +4068,6 @@ public sealed partial class MapControl
                 candidateSnapshot.VisibleSourceIds,
                 StringComparer.Ordinal)
             && ReferenceEquals(acceptedFrameSnapshot.Attribution, candidateSnapshot.Attribution);
-    }
-
-    private bool CanAdmitAdapterFrame(
-        AdapterFrameIdentity candidate,
-        bool allowNewerIncomplete = false)
-    {
-        if (_disposed || _presentationMode != MapPresentationMode.AdapterLive
-            || !_presentationAdapter!.IsFrameCurrent(candidate))
-        {
-            return false;
-        }
-        if (!candidate.IsComplete && candidate.Richness == 0) return false;
-        if (_adapterFrameIdentity is not { } current) return true;
-        if (current.IsComplete && !candidate.IsComplete
-            && !(allowNewerIncomplete && candidate.SnapshotRevision > current.SnapshotRevision))
-        {
-            return false;
-        }
-        if (candidate.SnapshotRevision < current.SnapshotRevision) return false;
-        if (candidate.SnapshotRevision == current.SnapshotRevision)
-        {
-            if (candidate.SessionGeneration != current.SessionGeneration
-                || !BindingIdsEqual(candidate.BindingIds, current.BindingIds))
-            {
-                return false;
-            }
-            if (candidate.InvalidationSequence <= current.InvalidationSequence) return false;
-            if (!current.IsComplete && !candidate.IsComplete && candidate.Richness <= current.Richness) return false;
-        }
-        return true;
-    }
-
-    private bool CanAdmitAdapterFrameCore(
-        AdapterFrameIdentity candidate,
-        MapSnapshot? candidateSnapshot,
-        bool allowNewerIncomplete,
-        out bool currentCheckPassed,
-        out FrameTraceReason reason)
-    {
-        currentCheckPassed = false;
-        if (candidateSnapshot is not null
-            && IsOverlayOnlyFrameCandidate(candidate, candidateSnapshot))
-        {
-            reason = FrameTraceReason.OverlayOnly;
-            return false;
-        }
-
-        if (_disposed)
-        {
-            reason = FrameTraceReason.Disposed;
-            return false;
-        }
-        if (_presentationMode != MapPresentationMode.AdapterLive)
-        {
-            reason = FrameTraceReason.NotAdapter;
-            return false;
-        }
-        if (!_presentationAdapter!.IsFrameCurrent(candidate))
-        {
-            reason = FrameTraceReason.Stale;
-            return false;
-        }
-        currentCheckPassed = true;
-
-        if (!candidate.IsComplete && candidate.Richness == 0)
-        {
-            reason = FrameTraceReason.IncompleteEmpty;
-            return false;
-        }
-        if (_adapterFrameIdentity is not { } current)
-        {
-            reason = FrameTraceReason.Admitted;
-            return true;
-        }
-        // Once a complete frame is being presented, an incomplete refresh
-        // candidate must never replace it.  The compositor keeps the accepted
-        // operation retained until the next complete generation is ready.
-        if (current.IsComplete && !candidate.IsComplete
-            && !(allowNewerIncomplete && candidate.SnapshotRevision > current.SnapshotRevision))
-        {
-            reason = FrameTraceReason.CompleteRetained;
-            return false;
-        }
-        if (candidate.SnapshotRevision < current.SnapshotRevision)
-        {
-            reason = FrameTraceReason.OlderRevision;
-            return false;
-        }
-        if (candidate.SnapshotRevision == current.SnapshotRevision)
-        {
-            if (candidate.SessionGeneration != current.SessionGeneration
-                || !BindingIdsEqual(candidate.BindingIds, current.BindingIds))
-            {
-                reason = FrameTraceReason.SessionMismatch;
-                return false;
-            }
-            if (candidate.InvalidationSequence <= current.InvalidationSequence)
-            {
-                reason = FrameTraceReason.InvalidationNotNewer;
-                return false;
-            }
-            if (!current.IsComplete && !candidate.IsComplete && candidate.Richness <= current.Richness)
-            {
-                reason = FrameTraceReason.NotRicher;
-                return false;
-            }
-        }
-        reason = FrameTraceReason.Admitted;
-        return true;
-    }
-
-    private static bool BindingIdsEqual(IReadOnlyList<Guid> left, IReadOnlyList<Guid> right)
-    {
-        if (left.Count != right.Count) return false;
-        for (var index = 0; index < left.Count; index++)
-        {
-            if (left[index] != right[index]) return false;
-        }
-        return true;
     }
 
     private void NotifyPresentationControlDisposed()

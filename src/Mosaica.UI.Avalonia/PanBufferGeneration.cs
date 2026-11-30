@@ -13,7 +13,6 @@ public sealed partial class MapControl
     // A slot stays occupied even after invalidation until the worker AND its
     // UI handoff have finished. It is not a queue of camera requests.
     private PanBufferWork? _panBufferWork;
-    private object _panInteractionEpoch = new();
     private AdapterFrameCandidate? _pendingProgressCandidate;
     private object? _pendingProgressEpoch;
     private int _panDrainPostFailed;

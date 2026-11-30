@@ -553,7 +553,7 @@ public sealed partial class D1PresentationAdapterTests
                 if (scenario is "new-input" or "epoch-only")
                 {
                     const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
-                    var priorEpoch = typeof(MapControl).GetField("_panInteractionEpoch", fields)!.GetValue(control);
+                    var priorEpoch = control.PanInteractionEpochForTesting;
                     var priorCamera = model.Snapshot.Camera;
                     var priorViewport = model.Snapshot.Viewport;
                     var priorSequence = adapter.SessionForTesting.InvalidationSequence;
@@ -563,7 +563,7 @@ public sealed partial class D1PresentationAdapterTests
                     window.MouseUp(new Point(160, 160), MouseButton.Left);
                     if (scenario == "epoch-only")
                     {
-                        Assert.NotSame(priorEpoch, typeof(MapControl).GetField("_panInteractionEpoch", fields)!.GetValue(control));
+                        Assert.NotSame(priorEpoch, control.PanInteractionEpochForTesting);
                         Assert.Equal(priorCamera, model.Snapshot.Camera);
                         Assert.Equal(priorViewport, model.Snapshot.Viewport);
                         Assert.Equal(priorSequence, adapter.SessionForTesting.InvalidationSequence);
@@ -575,7 +575,7 @@ public sealed partial class D1PresentationAdapterTests
                         typeof(MapControl).GetField("_panPreviewRetainedBase", fields)!.SetValue(control, priorBase);
                         typeof(MapControl).GetField("_panPreviewVisualCenter", fields)!.SetValue(control, priorVisual);
                         typeof(MapControl).GetField("_panReleaseSnapshot", fields)!.SetValue(control, null);
-                        Assert.False((bool)typeof(MapControl).GetField("_isPanning", fields)!.GetValue(control)!);
+                        Assert.False(control.IsPanningForTesting);
                         Assert.True(previous.IsDisplayEligible);
                     }
                 }
@@ -1973,7 +1973,7 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Null(control.PanPreviewCandidateIdentityForTesting);
                     Assert.False((bool)Field("_panPreviewHeldForBuffer")!);
                     Assert.False((bool)Field("_panPreviewMovementDisabled")!);
-                    Assert.False((bool)Field("_isPanning")!);
+                    Assert.False(control.IsPanningForTesting);
                     Assert.Equal(0, (int)Field("_suppressRetainedFrameForPanPreview")!);
                     Assert.True(preview.IsDisplayEligible);
                     Assert.Empty(accepted.Overlays);
@@ -9347,6 +9347,71 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Theory]
+    [InlineData(0.5, 0.125)]
+    [InlineData(-2.0, -0.5)]
+    public async Task A5_AdapterWheelKeepsMagnitudeAndOffCenterAnchor(double delta, double expected)
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 240, Content = control };
+            window.Show();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 2), new MapViewport(320, 240, 1));
+            try
+            {
+                model.SetContent(CreateContent("s").Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled);
+                var events = new List<MapRelativeZoomRequestedEventArgs>();
+                adapter.RelativeZoomRequested += (_, args) => events.Add(args);
+                var anchor = new Point(111, 73);
+                window.MouseWheel(anchor, new Vector(0, delta));
+                var request = Assert.Single(events);
+                Assert.Equal(expected, request.ZoomDelta);
+                Assert.Equal(new ScreenPoint(anchor.X, anchor.Y), request.Anchor);
+            }
+            finally { window.Close(); await control.DisposeAsync(); }
+        });
+    }
+
+    [Fact]
+    public async Task A5_SamePositionDragStillSubmitsAndReleaseEndsAfterTheLastRequest()
+    {
+        await Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 240, Content = control };
+            window.Show();
+            var adapter = control.CreatePresentationAdapterForTesting();
+            await using var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 2), new MapViewport(320, 240, 1));
+            try
+            {
+                model.SetContent(CreateContent("s").Content);
+                await model.StartAsync();
+                await Eventually(() => adapter.IsInputEnabled);
+                var events = new List<(bool Panning, object Epoch)>();
+                adapter.CameraRequested += (_, _) => events.Add((control.IsPanningForTesting, control.PanInteractionEpochForTesting));
+                var point = new Point(111, 73);
+                var oldEpoch = control.PanInteractionEpochForTesting;
+                window.MouseDown(point, MouseButton.Left);
+                var epoch = control.PanInteractionEpochForTesting;
+                Assert.NotSame(oldEpoch, epoch);
+                Assert.True(control.IsPanningForTesting);
+                ControlField("_panPreviewMovementDisabled").SetValue(control, true);
+                window.MouseMove(point);
+                Assert.Equal((true, epoch), Assert.Single(events));
+                events.Clear();
+                window.MouseUp(point, MouseButton.Left);
+                Assert.Equal((true, epoch), Assert.Single(events));
+                Assert.False(control.IsPanningForTesting);
+                Assert.Same(epoch, control.PanInteractionEpochForTesting);
+            }
+            finally { window.Close(); await control.DisposeAsync(); }
+        });
+    }
+
     [Fact]
     public async Task A5_ActualPointerWheelAndLifecycleSuppressionUseOneAdapterSequence()
     {
@@ -11950,8 +12015,19 @@ public sealed partial class D1PresentationAdapterTests
                     foreach (var lost in new[] { false, true })
                     {
                         var revisionBeforePress = model.Snapshot.Revision;
-                        control.AfterDisplayedPanCaptureForTesting = _ => throw fault;
+                        var epochBeforePress = control.PanInteractionEpochForTesting;
+                        (object Epoch, bool Panning)? atPreparation = null;
+                        control.AfterDisplayedPanCaptureForTesting = _ =>
+                        {
+                            atPreparation = (control.PanInteractionEpochForTesting, control.IsPanningForTesting);
+                            throw fault;
+                        };
                         window.MouseDown(new Point(160, 160), MouseButton.Left);
+                        Assert.True(atPreparation.HasValue);
+                        Assert.NotSame(epochBeforePress, atPreparation.Value.Epoch);
+                        Assert.False(atPreparation.Value.Panning);
+                        Assert.Same(atPreparation.Value.Epoch, control.PanInteractionEpochForTesting);
+                        Assert.True(control.IsPanningForTesting);
                         Assert.Same(oldPreview, control.PanPreviewImageForTesting);
                         if (lost)
                         {
@@ -11960,6 +12036,8 @@ public sealed partial class D1PresentationAdapterTests
                             pointer.Capture(null);
                         }
                         else window.MouseUp(new Point(160, 160), MouseButton.Left);
+                        Assert.False(control.IsPanningForTesting);
+                        Assert.Same(atPreparation.Value.Epoch, control.PanInteractionEpochForTesting);
                         Assert.Equal(revisionBeforePress, model.Snapshot.Revision);
                         Assert.Equal(secondInputCamera, model.Snapshot.Camera);
                         Assert.Same(oldPreview, control.PanPreviewImageForTesting);

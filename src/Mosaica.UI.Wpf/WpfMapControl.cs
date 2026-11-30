@@ -274,7 +274,7 @@ internal sealed class WpfMapControl : FrameworkElement, IAsyncDisposable
         double.IsFinite(scale) && scale > 0 ? scale : 1;
 
     internal static double WheelZoomForTesting(double currentZoom, int delta) =>
-        WpfInputReducer.WheelZoom(currentZoom, delta);
+        MapInputInteraction.SignBasedWheelZoom(currentZoom, delta);
 
     private bool TryActivateAttributionFromInput(Point point)
     {

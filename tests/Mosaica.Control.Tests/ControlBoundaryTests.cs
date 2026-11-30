@@ -150,7 +150,7 @@ public sealed class ControlBoundaryTests
         Assert.Equal(new[]
         {
             "Mosaica.Control.Http", "Mosaica.Control.PmTiles", "Mosaica.Control.Tests", "Mosaica.Hosting.Skia",
-            "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests",
+            "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf",
         }, friends);
 
         var project = File.ReadAllText(Repo("src/Mosaica.Control/Mosaica.Control.csproj"));

@@ -503,7 +503,7 @@ public sealed partial class D1PresentationAdapterTests
         internal void MovePointerPanWithoutPreview()
         {
             _window.MouseDown(new Point(160, 160), MouseButton.Left);
-            Assert.True((bool)ControlField("_isPanning").GetValue(Control)!);
+            Assert.True(Control.IsPanningForTesting);
             // Force the existing no-preview route so the drag submits camera
             // input immediately, rather than waiting for a pan buffer or release.
             ControlField("_panPreviewMovementDisabled").SetValue(Control, true);

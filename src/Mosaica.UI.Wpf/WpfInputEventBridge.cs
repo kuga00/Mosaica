@@ -1,6 +1,7 @@
 using System.Windows;
 using Mosaica.Control;
 using Mosaica.Core;
+using Mosaica.Rendering;
 
 namespace Mosaica.UI.Wpf;
 
@@ -10,7 +11,8 @@ namespace Mosaica.UI.Wpf;
 /// </summary>
 internal sealed class WpfInputEventBridge
 {
-    private readonly WpfInputReducer _reducer = new();
+    private readonly MapInputInteraction _interaction = new();
+    private Point _lastPointer;
     private readonly Func<bool> _isAttached;
     private readonly Func<bool> _captureMouse;
     private readonly Action _releaseMouseCapture;
@@ -41,7 +43,7 @@ internal sealed class WpfInputEventBridge
         _recordFault = recordFault ?? throw new ArgumentNullException(nameof(recordFault));
     }
 
-    internal bool IsDraggingForTesting => _reducer.IsDragging;
+    internal bool IsDraggingForTesting => _interaction.IsPanning;
 
     internal bool OnMouseDown(Point point, bool allowCaptureFallback = false)
     {
@@ -49,13 +51,15 @@ internal sealed class WpfInputEventBridge
         try
         {
             if (_tryAttribution(point)) return true;
-            _reducer.BeginDrag(point);
+            _interaction.AdvancePanEpoch();
+            _interaction.ActivatePan();
+            _lastPointer = point;
             // A real WPF MouseDown supplies a capture-capable MouseDevice. The
             // automated proof invokes the same bridge entry outside that input
             // pipeline, so it may explicitly opt into a reducer-only fallback
             // while retaining the production handler's normal capture path.
             if (_captureMouse() || allowCaptureFallback) return true;
-            _reducer.EndDrag();
+            _interaction.EndPan();
             return false;
         }
         catch (Exception exception) { _recordFault(exception); return false; }
@@ -66,7 +70,14 @@ internal sealed class WpfInputEventBridge
         if (_disposed || !_isAttached() || !leftButtonPressed) return false;
         try
         {
-            if (!_reducer.TryReduceDrag(_snapshot(), point, out var camera)) return false;
+            var snapshot = _snapshot();
+            if (!_interaction.IsPanning || point == _lastPointer) return false;
+            var center = MapInputInteraction.DragCenter(
+                MapInputInteraction.SnapshotViewport(snapshot),
+                new ScreenPoint(_lastPointer.X, _lastPointer.Y), new ScreenPoint(point.X, point.Y),
+                subtractBeforeAdding: true);
+            var camera = new MapCamera(center, snapshot.Camera.Zoom);
+            _lastPointer = point;
             return _requestCamera(camera);
         }
         catch (Exception exception) { _recordFault(exception); return false; }
@@ -74,8 +85,8 @@ internal sealed class WpfInputEventBridge
 
     internal bool OnMouseUp()
     {
-        if (_disposed || !_reducer.IsDragging) return false;
-        try { _reducer.EndDrag(); _releaseMouseCapture(); return true; }
+        if (_disposed || !_interaction.IsPanning) return false;
+        try { _interaction.EndPan(); _releaseMouseCapture(); return true; }
         catch (Exception exception) { _recordFault(exception); return false; }
     }
 
@@ -84,7 +95,7 @@ internal sealed class WpfInputEventBridge
         if (_disposed) return;
         try
         {
-            _reducer.EndDrag();
+            _interaction.EndPan();
             _releaseMouseCapture();
         }
         catch (Exception exception) { _recordFault(exception); }
@@ -95,7 +106,9 @@ internal sealed class WpfInputEventBridge
         if (_disposed || !_isAttached()) return false;
         try
         {
-            if (!_reducer.TryReduceWheel(_snapshot(), point, delta, out var camera)) return false;
+            var snapshot = _snapshot();
+            if (delta == 0) return false;
+            var camera = MapInputInteraction.SignBasedWheelCamera(snapshot, new ScreenPoint(point.X, point.Y), delta);
             return _requestCamera(camera);
         }
         catch (Exception exception) { _recordFault(exception); return false; }
@@ -130,6 +143,6 @@ internal sealed class WpfInputEventBridge
     internal void Dispose()
     {
         _disposed = true;
-        _reducer.EndDrag();
+        _interaction.EndPan();
     }
 }

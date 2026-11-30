@@ -135,7 +135,7 @@ public sealed partial class D1PresentationAdapterTests
                         && adapter.PanBufferGenerationForTesting is null
                         && control.PanBufferGenerationTaskForTesting is null;
                 });
-                Assert.True((bool)ControlField("_isPanning").GetValue(control)!);
+                Assert.True(control.IsPanningForTesting);
                 Assert.Equal(inputSequence, adapter.InputSequenceForTesting);
                 var heldPacket = capture.Submit();
                 Assert.True(heldPacket.Stamp.Revision > initialPacket.Stamp.Revision);

@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Mosaica.Core;
+using Mosaica.Rendering;
 using Mosaica.UI.Wpf.RuntimeHarness;
 using Mosaica.UI.Wpf;
 
@@ -347,6 +348,32 @@ public sealed class WpfInputAndLifetimeTests
         Assert.Equal(new MapViewport(320, 200, 1.25), Assert.Single(viewports));
         bridge.OnCaptureLost();
         Assert.Equal(2, releaseCount);
+    }
+
+    [Theory]
+    [InlineData(60, 2.25)]
+    [InlineData(240, 2.25)]
+    [InlineData(-360, 1.75)]
+    public void A5_WheelBridgeSendsOneAbsoluteStepAndPreservesOffCenterAnchor(int delta, double expectedZoom)
+    {
+        var snapshot = CreateInputSnapshot();
+        var cameras = new List<MapCamera>();
+        var bridge = new WpfInputEventBridge(() => true, () => true, () => { }, _ => false,
+            () => snapshot, camera => { cameras.Add(camera); return true; }, _ => false,
+            exception => throw new Xunit.Sdk.XunitException(exception.ToString()));
+        var pointer = new Point(237, 47);
+        Assert.True(bridge.OnMouseWheel(pointer, delta));
+        var camera = Assert.Single(cameras);
+        Assert.Equal(expectedZoom, camera.Zoom);
+
+        var metrics = new ViewportMetrics(new SizeD(snapshot.Viewport.Width, snapshot.Viewport.Height),
+            snapshot.Viewport.DeviceScale);
+        ScreenProjector Projector(MapCamera c) => new(new ViewportSnapshot(
+            new CameraState(WebMercator.Project(c.Center), c.Zoom, 0, Insets.Zero), metrics));
+        var world = Projector(snapshot.Camera).Unproject(new ScreenPoint(pointer.X, pointer.Y));
+        var actual = Projector(camera).Project(new RenderInputPoint.World(world));
+        Assert.Equal(pointer.X, actual.X, 8);
+        Assert.Equal(pointer.Y, actual.Y, 8);
     }
 
     [Fact]

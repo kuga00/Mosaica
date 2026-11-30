@@ -213,7 +213,18 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private string? _sourceStyleDiagnostic;
     private TileVisibilitySnapshot? _tileVisibilitySnapshot;
     private long _appliedTileVisibilityRevision = -1;
-    private bool _isPanning;
+    private readonly MapInputInteraction _inputInteraction = new();
+    private bool _isPanning => _inputInteraction.IsPanning;
+    private object _panInteractionEpoch => _inputInteraction.Epoch;
+    internal bool IsPanningForTesting => _inputInteraction.IsPanning;
+    internal object PanInteractionEpochForTesting => _inputInteraction.Epoch;
+
+    internal void SetPanFlagForTesting(bool panning)
+    {
+        EnsureUiThread();
+        if (panning) _inputInteraction.ActivatePan();
+        else _inputInteraction.EndPan();
+    }
     private IPointer? _activePointer;
     private Point _previousPointer;
     // Input state must survive retirement of a temporary display image.
@@ -910,7 +921,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        _panInteractionEpoch = new object();
+        _inputInteraction.AdvancePanEpoch();
         ClearPendingPanCenter();
         PreserveReadyImageForSinglePan();
         // Without an accepted snapshot there are no old pixels to preserve;
@@ -918,7 +929,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         InvalidatePanBufferGeneration(preserveSingle: _adapterAcceptedSnapshot is null);
         _presentationAdapter?.ClearDrawnMappingForPan();
         _panPreviewMovementDisabled = !TryPrepareRetainedPreviewForPress();
-        _isPanning = true;
+        _inputInteraction.ActivatePan();
         _panInputCenter = null;
         _activePointer = e.Pointer;
         _previousPointer = point.Position;
@@ -941,17 +952,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         var current = e.GetPosition(this);
         var viewport = GetInputViewport();
-        var projector = new ScreenProjector(viewport);
-        var previousWorld = projector.Unproject(
-            new ScreenPoint(_previousPointer.X, _previousPointer.Y));
-        var currentWorld = projector.Unproject(
-            new ScreenPoint(current.X, current.Y));
-        var oldCenter = viewport.Camera.CenterWorld;
-        var newCenterWorld = new WorldXY(
-            oldCenter.X + previousWorld.X - currentWorld.X,
-            oldCenter.Y + previousWorld.Y - currentWorld.Y);
-
-        var requestedCenter = WebMercator.Unproject(newCenterWorld);
+        var requestedCenter = MapInputInteraction.DragCenter(
+            viewport, new ScreenPoint(_previousPointer.X, _previousPointer.Y),
+            new ScreenPoint(current.X, current.Y), subtractBeforeAdding: false);
         _panInputCenter = requestedCenter;
         if (_presentationMode == MapPresentationMode.AdapterLive
             && _panPreviewImage is null
@@ -1036,7 +1039,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             _panInputCenter = null;
             var accepted = _presentationAdapter!.RequestRelativeZoom(
-                delta * WheelZoomStep, new ScreenPoint(pointer.X, pointer.Y));
+                MapInputInteraction.RelativeWheelDelta(delta), new ScreenPoint(pointer.X, pointer.Y));
             return accepted;
         }
 
@@ -1882,7 +1885,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             else _presentationAdapter?.RequestCamera(camera);
         }
         var pointer = _activePointer;
-        _isPanning = false;
+        _inputInteraction.EndPan();
         _panFinalFramePending = hadPreview && _panPreviewImage is not null;
         _panFinalCamera = new MapCamera(finalInputCenter ?? _panPreviewCenter ?? Center, Zoom);
         _panPreviewMovementDisabled = false;

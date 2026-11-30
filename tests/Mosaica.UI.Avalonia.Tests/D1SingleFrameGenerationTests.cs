@@ -267,7 +267,7 @@ public sealed partial class D1PresentationAdapterTests
             var ready = await entered.Task;
             singleTask = control.SeparatedFrameTaskForTesting;
             typeof(MapControl).GetMethod("PreserveReadyImageForSinglePan", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, null);
-            typeof(MapControl).GetField("_isPanning", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(control, true);
+            control.SetPanFlagForTesting(true);
             release.Set();
             await singleTask!.WaitAsync(TimeSpan.FromSeconds(5));
             using (var image = window.CaptureRenderedFrame()) { }

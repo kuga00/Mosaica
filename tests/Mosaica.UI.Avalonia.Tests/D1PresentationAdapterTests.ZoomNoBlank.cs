@@ -324,7 +324,7 @@ public sealed partial class D1PresentationAdapterTests
                         packet = packet with { Position = packet.Position with { DeviceScale = 2 } };
                         break;
                     case "pan":
-                        ControlField("_isPanning").SetValue(f.Control, true);
+                        f.Control.SetPanFlagForTesting(true);
                         break;
                     case "preview":
                         using (var bitmap = new SKBitmap(320, 320))
@@ -356,7 +356,7 @@ public sealed partial class D1PresentationAdapterTests
                 }
                 finally
                 {
-                    ControlField("_isPanning").SetValue(f.Control, false);
+                    f.Control.SetPanFlagForTesting(false);
                     ControlField("_adapterPresentationTransaction").SetValue(f.Control, null);
                     sceneBox?.Close();
                 }

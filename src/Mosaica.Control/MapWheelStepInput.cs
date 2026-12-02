@@ -6,7 +6,13 @@ namespace Mosaica.Control;
 internal readonly record struct WheelCameraVersion(ulong Run, ulong Camera);
 internal readonly record struct WheelSteps(int Count, double Remainder);
 internal readonly record struct WheelStepRequest(WheelSteps Accumulated, WheelSteps Single,
-    WheelCameraVersion? Version, ScreenPoint Anchor);
+    WheelCameraVersion? Version, ScreenPoint Anchor)
+{
+    internal int ExactZoomDelta { get; private init; }
+
+    internal static WheelStepRequest ForDoubleClick(bool shift, ScreenPoint anchor) =>
+        new(default, default, null, anchor) { ExactZoomDelta = shift ? -1 : 1 };
+}
 internal readonly record struct WheelStepResult(bool UsedAccumulated, WheelCameraVersion Version,
     bool Changed, ulong Revision, MapCamera Camera, MapViewport Viewport);
 
@@ -46,6 +52,11 @@ internal static class MapWheelStepCamera
 
     internal static MapCamera Apply(MapCamera camera, MapViewport viewport, int steps, ScreenPoint anchor) =>
         AtZoom(camera, viewport, Zoom(camera.Zoom, steps), anchor);
+
+    internal static MapCamera Apply(MapCamera camera, MapViewport viewport, WheelStepRequest request, bool accumulated) =>
+        request.ExactZoomDelta != 0
+            ? AtZoom(camera, viewport, Math.Clamp(camera.Zoom + request.ExactZoomDelta, 0, TileId.MaxZoomLevel), request.Anchor)
+            : Apply(camera, viewport, accumulated ? request.Accumulated.Count : request.Single.Count, request.Anchor);
 
     internal static MapCamera AtZoom(MapCamera camera, MapViewport viewport, double zoom, ScreenPoint anchor)
     {

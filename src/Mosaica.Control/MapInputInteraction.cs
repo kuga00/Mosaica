@@ -8,7 +8,9 @@ internal sealed class MapInputInteraction
 {
     internal object Epoch { get; private set; } = new();
     internal bool IsPanning { get; private set; }
+    internal ScreenPoint? DoubleClickOrigin { get; private set; }
     private double _wheelRemainder;
+    internal double WheelRemainderForTesting => _wheelRemainder;
     private WheelCameraVersion? _wheelVersion;
     private ulong _wheelEpoch;
     private bool _wheelProcessing;
@@ -99,6 +101,13 @@ internal sealed class MapInputInteraction
     internal void AdvancePanEpoch() => Epoch = new object();
     internal void ActivatePan() => IsPanning = true;
     internal void EndPan() => IsPanning = false;
+
+    internal void BeginDoubleClick(ScreenPoint origin) => DoubleClickOrigin = origin;
+
+    internal bool IsWithinDoubleClickDragTolerance(ScreenPoint point) =>
+        DoubleClickOrigin is { } origin && double.Hypot(point.X - origin.X, point.Y - origin.Y) <= 3;
+
+    internal void CancelDoubleClick() => DoubleClickOrigin = null;
 
     internal static LngLat DragCenter(
         ViewportSnapshot viewport, ScreenPoint previous, ScreenPoint current, bool subtractBeforeAdding)

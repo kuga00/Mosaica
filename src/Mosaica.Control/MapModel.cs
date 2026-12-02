@@ -519,9 +519,8 @@ public sealed class MapModel : IAsyncDisposable
                     }
                     else if (wheel is { } step)
                     {
-                        var accumulated = step.Version == CurrentWheelVersion;
-                        var count = accumulated ? step.Accumulated.Count : step.Single.Count;
-                        var target = MapWheelStepCamera.Apply(_snapshot.Camera, _snapshot.Viewport, count, step.Anchor);
+                        var accumulated = step.ExactZoomDelta == 0 && step.Version == CurrentWheelVersion;
+                        var target = MapWheelStepCamera.Apply(_snapshot.Camera, _snapshot.Viewport, step, accumulated);
                         mutation = SetSnapshotLocked(target, null, null, tracking ? sequence : null, tracking);
                         wheelResult = new(accumulated, CurrentWheelVersion, mutation.Changed,
                             mutation.Revision, _snapshot.Camera, _snapshot.Viewport);

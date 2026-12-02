@@ -1307,6 +1307,21 @@ public sealed class MapModelTests
     }
 
     [Fact]
+    public async Task DoubleClickZoomUsesLatestDesiredInsideGate()
+    {
+        var adapter = new WheelAdapter { TrackingEnabled = true };
+        var viewport = new MapViewport(320, 240, 1);
+        await using var model = new MapModel(adapter, new MapCamera(default, 14), viewport);
+        await model.StartAsync();
+        var desired = new MapCamera(new LngLat(35, 12), 12.09);
+        model.BeforeInputGateForTesting = _ => model.SetCamera(desired);
+        var anchor = new ScreenPoint(84, 70);
+        var result = adapter.WheelStepInput.Submit(1, WheelStepRequest.ForDoubleClick(false, anchor));
+        Assert.True(result?.Changed);
+        Assert.Equal(MapWheelStepCamera.AtZoom(desired, viewport, 13.09, anchor), model.Snapshot.Camera);
+    }
+
+    [Fact]
     public async Task ReentrantWheelAfterGateCommitUsesSettledRemainderWithoutTakingExtraSequenceInsideCallback()
     {
         var adapter = new WheelAdapter { TrackingEnabled = true };

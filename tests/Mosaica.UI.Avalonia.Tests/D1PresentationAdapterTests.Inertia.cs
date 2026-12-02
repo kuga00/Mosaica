@@ -739,20 +739,20 @@ public sealed partial class D1PresentationAdapterTests
         internal IPointer? ActivePointer => (IPointer?)typeof(MapControl).GetField("_activePointer",
             BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Control);
 
-        private InertiaFixture(bool direct)
+        private InertiaFixture(bool direct, double zoom)
         {
             Control = new(Clock, coordinatorOptions: null, Clock);
             Control.DirectAdapterFramesForTesting = direct;
             Window = new Window { Width = 320, Height = 320, Content = Control };
             Window.Show();
             Adapter = Control.CreatePresentationAdapterForTesting();
-            Model = new MapModel(Adapter, new MapCamera(default, 2), new MapViewport(320, 320, 1));
+            Model = new MapModel(Adapter, new MapCamera(default, zoom), new MapViewport(320, 320, 1));
             _capture = new CompositionCapture(Control);
         }
 
-        internal static async Task<InertiaFixture> Create(bool direct = false, string? background = null)
+        internal static async Task<InertiaFixture> Create(bool direct = false, string? background = null, double zoom = 2)
         {
-            var f = new InertiaFixture(direct);
+            var f = new InertiaFixture(direct, zoom);
             try
             {
                 f.Model.SetContent(CreatePixelContent("inertia", "#ff0000", "inertia credit", background: background).Content);

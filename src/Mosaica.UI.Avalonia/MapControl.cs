@@ -904,11 +904,23 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             plan.DisposeLeases);
     }
 
+    private IPointer? _doubleClickPointer;
+    internal double WheelRemainderForTesting => _inputInteraction.WheelRemainderForTesting;
+
+    internal void CancelDoubleClickCandidate()
+    {
+        var pointer = _doubleClickPointer;
+        _doubleClickPointer = null;
+        _inputInteraction.CancelDoubleClick();
+        if (pointer is not null && ReferenceEquals(pointer.Captured, this)) pointer.Capture(null);
+    }
+
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         if (e.Pointer.IsPrimary) EndPanInertia(commit: true);
         base.OnPointerPressed(e);
         EnsureUiThread();
+        CancelDoubleClickCandidate();
         if (TryActivateAttributionAt(e.GetPosition(this)))
         {
             if (e.Pointer.IsPrimary) ResetWheelInput();
@@ -926,6 +938,24 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
+        if (_presentationMode == MapPresentationMode.AdapterLive && e.Pointer.Type == PointerType.Mouse
+            && point.Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed && e.ClickCount == 2)
+        {
+            _inputInteraction.BeginDoubleClick(new ScreenPoint(point.Position.X, point.Position.Y));
+            _doubleClickPointer = e.Pointer;
+            e.Pointer.Capture(this);
+        }
+        else
+        {
+            BeginPointerPan(e.Pointer, point.Position);
+            e.Pointer.Capture(this);
+        }
+        e.PreventGestureRecognition();
+        e.Handled = true;
+    }
+
+    private void BeginPointerPan(IPointer pointer, Point origin)
+    {
         ResetWheelInput();
         _inputInteraction.AdvancePanEpoch();
         ClearPendingPanCenter();
@@ -937,20 +967,35 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _panPreviewMovementDisabled = !TryPrepareRetainedPreviewForPress();
         _inputInteraction.ActivatePan();
         _panInputCenter = null;
-        _activePointer = e.Pointer;
-        _previousPointer = point.Position;
-        if (e.Pointer.Type == PointerType.Mouse && _presentationMode == MapPresentationMode.AdapterLive)
+        _activePointer = pointer;
+        _previousPointer = origin;
+        if (pointer.Type == PointerType.Mouse && _presentationMode == MapPresentationMode.AdapterLive)
             BeginPanInertiaSamples();
         _panPreviewCaptureAttempted = false;
-        e.Pointer.Capture(this);
-        e.PreventGestureRecognition();
-        e.Handled = true;
     }
 
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
         EnsureUiThread();
+        if (ReferenceEquals(_doubleClickPointer, e.Pointer) && _inputInteraction.DoubleClickOrigin is { } origin)
+        {
+            if (!ReferenceEquals(e.Pointer.Captured, this) || _disposed || !CanStartPointerInput())
+            {
+                CancelDoubleClickCandidate();
+                return;
+            }
+            var position = e.GetPosition(this);
+            if (_inputInteraction.IsWithinDoubleClickDragTolerance(new ScreenPoint(position.X, position.Y)))
+            {
+                e.PreventGestureRecognition();
+                e.Handled = true;
+                return;
+            }
+            _doubleClickPointer = null; // Keep the capture when handing it to the pan.
+            _inputInteraction.CancelDoubleClick();
+            BeginPointerPan(e.Pointer, new Point(origin.X, origin.Y));
+        }
         if (_disposed
             || !_isPanning
             || !ReferenceEquals(_activePointer, e.Pointer))
@@ -1004,6 +1049,23 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         base.OnPointerReleased(e);
         EnsureUiThread();
+        if (ReferenceEquals(_doubleClickPointer, e.Pointer))
+        {
+            var point = e.GetCurrentPoint(this);
+            if (point.Properties.PointerUpdateKind != PointerUpdateKind.LeftButtonReleased) return;
+            var anchor = new ScreenPoint(point.Position.X, point.Position.Y);
+            var adapter = !_disposed && ReferenceEquals(e.Pointer.Captured, this)
+                && _presentationMode == MapPresentationMode.AdapterLive && CanStartPointerInput()
+                && _inputInteraction.IsWithinDoubleClickDragTolerance(anchor) ? _presentationAdapter : null;
+            CancelDoubleClickCandidate();
+            if (adapter is { IsInputEnabled: true } && ReferenceEquals(adapter, _presentationAdapter))
+            {
+                ResetWheelInput();
+                adapter.RequestWheelSteps(WheelStepRequest.ForDoubleClick((e.KeyModifiers & KeyModifiers.Shift) != 0, anchor));
+            }
+            e.Handled = true;
+            return;
+        }
         if (_disposed
             || !_isPanning
             || !ReferenceEquals(_activePointer, e.Pointer))
@@ -1020,6 +1082,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         base.OnPointerCaptureLost(e);
         EnsureUiThread();
+        if (ReferenceEquals(_doubleClickPointer, e.Pointer) && !ReferenceEquals(e.Pointer.Captured, this))
+        {
+            CancelDoubleClickCandidate();
+            return;
+        }
         if (_isPanning && ReferenceEquals(_activePointer, e.Pointer) && !ReferenceEquals(e.Pointer.Captured, this))
         {
             StopPointerInteraction(refreshCoverage: false);
@@ -1046,6 +1113,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return false;
         }
 
+        CancelDoubleClickCandidate();
         if (_presentationMode == MapPresentationMode.AdapterLive)
         {
             EndPanInertia(commit: true);
@@ -1871,6 +1939,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
     {
+        CancelDoubleClickCandidate();
         if (EndPanInertia(commit: false)) return;
         if (!ordinaryRelease) ClearInertiaRelease();
         if (!ordinaryRelease) ResetWheelInput();

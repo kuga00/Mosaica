@@ -12146,6 +12146,9 @@ public sealed partial class D1PresentationAdapterTests
                     };
                     // Failure without any movement must not commit the old
                     // visual centre on release or capture loss.
+                    // These are independent ordinary presses. Their proximity
+                    // in the test must not turn them into a double-click.
+                    using var singlePressPointer = new global::Avalonia.Input.Pointer(508, PointerType.Mouse, true);
                     foreach (var lost in new[] { false, true })
                     {
                         var revisionBeforePress = model.Snapshot.Revision;
@@ -12156,7 +12159,7 @@ public sealed partial class D1PresentationAdapterTests
                             atPreparation = (control.PanInteractionEpochForTesting, control.IsPanningForTesting);
                             throw fault;
                         };
-                        window.MouseDown(new Point(160, 160), MouseButton.Left);
+                        S5Press(control, singlePressPointer, new Point(160, 160), 1);
                         Assert.True(atPreparation.HasValue);
                         Assert.NotSame(epochBeforePress, atPreparation.Value.Epoch);
                         Assert.False(atPreparation.Value.Panning);
@@ -12165,11 +12168,9 @@ public sealed partial class D1PresentationAdapterTests
                         Assert.Same(oldPreview, control.PanPreviewImageForTesting);
                         if (lost)
                         {
-                            var pointer = (IPointer)typeof(MapControl).GetField("_activePointer",
-                                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!;
-                            pointer.Capture(null);
+                            singlePressPointer.Capture(null);
                         }
-                        else window.MouseUp(new Point(160, 160), MouseButton.Left);
+                        else S5Release(control, singlePressPointer, new Point(160, 160));
                         Assert.False(control.IsPanningForTesting);
                         Assert.Same(atPreparation.Value.Epoch, control.PanInteractionEpochForTesting);
                         Assert.Equal(revisionBeforePress, model.Snapshot.Revision);
@@ -12189,7 +12190,7 @@ public sealed partial class D1PresentationAdapterTests
                         rejectedImage = completed.Image;
                         throw fault;
                     };
-                    window.MouseDown(new Point(160, 160), MouseButton.Left);
+                    S5Press(control, singlePressPointer, new Point(160, 160), 1);
                     Assert.NotNull(rejectedImage);
                     Assert.Equal(IntPtr.Zero, rejectedImage.Handle);
                     Assert.Same(oldPreview, control.PanPreviewImageForTesting);
@@ -12197,11 +12198,11 @@ public sealed partial class D1PresentationAdapterTests
                     AssertHeldReservations(used);
                     Assert.Equal(secondInputCamera, model.Snapshot.Camera);
                     var visualBefore = control.PanPreviewVisualCenterForTesting;
-                    window.MouseMove(new Point(160, 180));
+                    S5Move(control, singlePressPointer, new Point(160, 180));
                     AssertCameraNear(expectedSecondCenter, secondZoom, model.Snapshot.Camera);
                     Assert.Equal(visualBefore, control.PanPreviewVisualCenterForTesting);
                     Assert.Same(oldPreview, control.PanPreviewImageForTesting);
-                    window.MouseUp(new Point(160, 180), MouseButton.Left);
+                    S5Release(control, singlePressPointer, new Point(160, 180));
                     AssertCameraNear(expectedSecondCenter, secondZoom, model.Snapshot.Camera);
                     Assert.Same(oldPreview, control.PanPreviewImageForTesting);
                     AssertHeldReservations(used);

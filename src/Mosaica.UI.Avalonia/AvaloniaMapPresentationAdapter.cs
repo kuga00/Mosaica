@@ -678,6 +678,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal AdapterFrameIdentity? FrameTraceRequestIdentityOverrideForTesting { get; set; }
     internal bool IsGateEnteredForTesting => Monitor.IsEntered(_gate);
     internal Func<bool>? AllowFrameCandidateAcquisitionForTesting { get; set; }
+    internal Action? BeforeSynchronousFrameCandidateAcquisitionForTesting { get; set; }
     internal Action? AfterFrameAcquiredForTesting { get; set; }
     internal Action? RejectedFrameDisposeObserverForTesting { get; set; }
     internal int LastRejectedFrameDisposeCountForTesting { get; private set; }
@@ -742,6 +743,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 ClearRetainedR0CorrelationLocked();
             }
             if (lostOrigins > 0) _control.RecordR0RequestCorrelationLoss(lostOrigins);
+            _control.CancelDoubleClickCandidate();
             if (!_control.EndPanInertia(commit: false)) _control.ResetWheelInput();
             _session.Stop();
             _control.RetireAdapterFrame();
@@ -752,6 +754,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     {
         if (!attached)
         {
+            _control.CancelDoubleClickCandidate();
             _control.ClearPendingPanCenter();
             _control.OnCompositionAdapterAttachmentChanged(false);
         }
@@ -928,8 +931,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     internal long? PanBufferGeneration { get { lock (_gate) return _panBufferGeneration; } }
 
-    internal AdapterFrameCandidate? TryAcquireFrameCandidate() =>
-        AllowFrameCandidateAcquisitionForTesting?.Invoke() == false ? null : AcquireFrameCandidate(null);
+    internal AdapterFrameCandidate? TryAcquireFrameCandidate()
+    {
+        BeforeSynchronousFrameCandidateAcquisitionForTesting?.Invoke();
+        return AllowFrameCandidateAcquisitionForTesting?.Invoke() == false ? null : AcquireFrameCandidate(null);
+    }
 
     internal AdapterFrameCandidate? TryAcquireRequestedCandidate(AcquisitionRequest request)
         => AcquireFrameCandidate(request);
@@ -1680,7 +1686,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (relativeZoom is { } zoom)
             targetCamera = ApplyRelativeZoom(currentCamera, currentViewport, zoom);
         if (wheel is { } step)
-            targetCamera = MapWheelStepCamera.Apply(currentCamera, currentViewport, step.Accumulated.Count, step.Anchor);
+            targetCamera = MapWheelStepCamera.Apply(currentCamera, currentViewport, step, accumulated: true);
 
         var cameraChanged = targetCamera != currentCamera;
         var stateChanged = cameraChanged || targetViewport != currentViewport;
@@ -3976,6 +3982,7 @@ public sealed partial class MapControl
     {
         EnsureUiThread();
         if (!ReferenceEquals(_presentationAdapter, adapter)) return;
+        CancelDoubleClickCandidate();
         EndCompositionPresentation(PresentationInvalidation.Dispose);
         RetireAdapterFrame();
         _presentationAdapter = null;

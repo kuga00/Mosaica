@@ -15,7 +15,8 @@ internal readonly record struct HostingInputOriginResult(
     HostingInputOriginOutcome Outcome,
     ulong Revision,
     MapCamera Camera,
-    MapViewport Viewport);
+    MapViewport Viewport,
+    InputRejectionReason RejectionReason = InputRejectionReason.Unspecified);
 
 /// <summary>
 /// Narrow bridge from Control's input-origin capability to Hosting-owned value callbacks.
@@ -43,7 +44,7 @@ internal abstract class HostingInputOriginParticipant : IMapInputOriginCapabilit
         };
 
         OnHostingInputOriginResult(new HostingInputOriginResult(
-            result.InputSequence, outcome, result.Revision, result.Camera, result.Viewport));
+            result.InputSequence, outcome, result.Revision, result.Camera, result.Viewport, result.RejectionReason));
     }
 
     void IMapInputOriginCapability.OnInputOriginCallbackFailure(ulong inputSequence) =>

@@ -25,11 +25,11 @@ internal sealed class CompositionCapture : IDisposable
         _handler.PostForTesting = callback => { PostedCount++; _posts.Add(callback); };
     }
 
-    internal PresentationPacket Submit()
+    internal PresentationPacket Submit(bool deliver = true)
     {
         using var target = new RenderTargetBitmap(_size);
         using (var context = target.CreateDrawingContext()) _control.Render(context);
-        DeliverMessages();
+        if (deliver) DeliverMessages();
         return _control.CompositionPacketForTesting!;
     }
 

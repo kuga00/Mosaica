@@ -64,7 +64,8 @@ public sealed partial class MapControl
         _compositionHandler = new PresentationHandler(drawn =>
         {
             // A Post from an old detached handler must not touch the new session.
-            if (!ReferenceEquals(session, _compositionSession) || _disposed) return;
+            if (!ReferenceEquals(session, _compositionSession) || _disposed
+                || drawn.Packet?.DrawEligibility is { IsEligible: false }) return;
             if (_compositionSelection?.AcceptDrawn(drawn.Stamp, drawn.Position) == true) OnCompositionPositionDrawn(drawn);
         });
         _compositionMapVisual = element.Compositor.CreateCustomVisual(_compositionHandler);
@@ -89,6 +90,7 @@ public sealed partial class MapControl
 
     private void EndCompositionPresentation(PresentationInvalidation reason)
     {
+        ClearInertiaRelease();
         var registry = _compositionRegistry;
         var selection = _compositionSelection;
         // Make late Posts inert before trying the End send or releasing resources.
@@ -134,6 +136,9 @@ public sealed partial class MapControl
 
     private void OnCompositionPositionDrawn(PresentationDrawn drawn)
     {
+        if (drawn.Packet?.Overlay is { } snapshot
+            && Volatile.Read(ref _inertiaRelease) is { } release && IsInertiaFinalFrame(release, snapshot))
+            ClearInertiaRelease(release);
         if (drawn.Packet is { } displayed) _compositionDisplayedAttribution = displayed.Attribution;
         if ((drawn.Packet ?? _compositionPacket) is { } packet && _compositionResourceIdentity is { } source)
         {
@@ -154,8 +159,16 @@ public sealed partial class MapControl
         _wheelRetainedInputPacket = null;
     }
 
-    internal void InvalidateCompositionSelection(PresentationInvalidation reason) =>
+    internal void InvalidateCompositionSelection(PresentationInvalidation reason)
+    {
+        if (reason == PresentationInvalidation.Input && CompatibleInertiaRelease() is { } release)
+        {
+            ShowCompositionInertiaRelease(release);
+            return;
+        }
+        ClearInertiaRelease();
         SendEmptyCompositionSelection(reason);
+    }
 
     private bool SendEmptyCompositionSelection(PresentationInvalidation reason)
     {
@@ -209,6 +222,15 @@ public sealed partial class MapControl
             if (!ReferenceEquals(session, _compositionSession)
                 || _presentationAdapter?.InputSequenceForTesting != sequence) return;
             ClearWheelEarlyImage();
+            if (Volatile.Read(ref _inertiaRelease) is { } hold)
+            {
+                if (hold.Sequence == sequence && releaseCamera == hold.Camera)
+                {
+                    ShowCompositionInertiaRelease(hold);
+                    return;
+                }
+                ClearInertiaRelease(hold);
+            }
             if (releaseCamera is { } released && TryReframeCompositionRelease(released)) return;
             // The UI metrics path has already selected a compatible new-epoch
             // packet atomically. Do not erase it with a second empty message.
@@ -251,6 +273,20 @@ public sealed partial class MapControl
                     _wheelEarlyInput = sequence;
             }
         }
+    }
+
+    private bool ShowCompositionInertiaRelease(InertiaRelease release)
+    {
+        // Once the final packet has been sent, leave it selected for the next
+        // native draw; don't replace it with another copy of the fallback.
+        if (_compositionPacket?.Overlay is { } snapshot && IsInertiaFinalFrame(release, snapshot)) return true;
+        var packet = release.Drawn.Packet;
+        if (packet.Images.TryAcquire() is not { } lease) return false;
+        return SendCompositionPacket(PresentationImages.Borrow(lease), release, packet.Source, packet.Destination,
+            packet.Viewport, null, packet.Attribution, packet.Position,
+            showLabels: packet.ShowLabels, inputSnapshot: release.Before, inputVisualCenter: release.Drawn.Center,
+            drawEligibility: release.Eligibility, inertiaBackground: packet.InertiaBackground,
+            inertiaSceneCoverage: packet.InertiaSceneCoverage);
     }
 
     private void FinishDeferredWheelInvalidation()
@@ -396,7 +432,7 @@ public sealed partial class MapControl
             || packet.Position.Zoom != camera.Zoom || packet.Viewport.Camera.BearingDegrees != 0
             || packet.Viewport.Camera.PaddingLogical != Insets.Zero) return false;
         using var lease = packet.Images.TryAcquire();
-        if (lease is null) return false;
+        if (lease is null || lease.Value.IsBackgroundOnly) return false;
         var target = new ViewportSnapshot(new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(size, dpi));
         if (!RetainedImageTransform.TryCreate(packet.Viewport, target, out var transform)) return false;
@@ -431,6 +467,7 @@ public sealed partial class MapControl
         var selected = next.Select(new(checked(++_compositionResourceId), 0, position), ready: true);
         var reframed = packet with { Stamp = selected.Stamp, Position = position, Viewport = target,
             Source = source, Destination = destination, OverlayPlan = overlayPlan,
+            DrawEligibility = GetInertiaReleaseEligibility(), RecordInertiaDrawn = null,
             InputVisualCenter = _compositionResourceIdentity is PanPreviewImage ? WebMercator.Unproject(alignedCenter) : packet.InputVisualCenter };
         var before = _compositionSelection;
         _compositionSelection = next;
@@ -504,12 +541,14 @@ public sealed partial class MapControl
         }
     }
 
-    private bool SendCompositionScene(SkiaTileImageScene scene, ViewportSnapshot target, MapSnapshot snapshot)
+    private bool SendCompositionScene(SkiaTileImageScene scene, ViewportSnapshot target, MapSnapshot snapshot,
+        PresentationRect? inertiaCoverage = null)
     {
         var size = new SizeD(Bounds.Width, Bounds.Height);
         return SendCompositionPacket(PresentationImages.Create(scene), scene, default, default, target,
             null, snapshot.Attribution, new(target.Camera.CenterWorld, target.Camera.Zoom, size, target.Metrics.DeviceScale),
-            inputSnapshot: snapshot);
+            inputSnapshot: snapshot, drawEligibility: GetInertiaPacketEligibility(), recordInertiaDrawn: GetInertiaDrawRecorder(),
+            inertiaBackground: _panInertia?.Background, inertiaSceneCoverage: inertiaCoverage);
     }
 
     private bool SendCompositionFrame(AcceptedFrameLifetime lifetime, MapSnapshot snapshot,
@@ -572,14 +611,19 @@ public sealed partial class MapControl
         return SendCompositionPacket(images, preview, new(0, 0, images.Geometry.Width, images.Geometry.Height),
             destination, target, null, attribution,
             new(target.Camera.CenterWorld, target.Camera.Zoom, visible, target.Metrics.DeviceScale),
-            inputSnapshot: _adapterAcceptedSnapshot, inputVisualCenter: _panPreviewVisualCenter);
+            inputSnapshot: _adapterAcceptedSnapshot, inputVisualCenter: _panPreviewVisualCenter,
+            drawEligibility: GetInertiaPacketEligibility(), recordInertiaDrawn: GetInertiaDrawRecorder(),
+            inertiaBackground: _panInertia?.Background);
     }
 
     private bool SendCompositionPacket(PresentationImages images, object resourceIdentity,
         PresentationRect source, PresentationRect destination, ViewportSnapshot viewport,
         MapSnapshot? overlay, AttributionSnapshot attribution, PresentationPosition position,
         bool showLabels = true, MapSnapshot? inputSnapshot = null, LngLat? inputVisualCenter = null,
-        Action<PresentationPacket>? transferred = null)
+        Action<PresentationPacket>? transferred = null, PanPreviewDisplayEligibility? drawEligibility = null,
+        Action<PresentationPacket, PresentationLifetime<PresentationImages>.Lease>? recordInertiaDrawn = null,
+        Action<SKCanvas, SizeD>? inertiaBackground = null,
+        PresentationRect? inertiaSceneCoverage = null)
     {
         if (_compositionRegistry is null || _compositionSelection is null) { images.Dispose(); return false; }
         var previous = _compositionPacket;
@@ -593,7 +637,10 @@ public sealed partial class MapControl
             if (sameResource && previous!.Source == source && previous.Destination == destination
                 && previous.Viewport == viewport && ReferenceEquals(previous.Overlay, overlay)
                 && ReferenceEquals(previous.Attribution, attribution) && previous.ShowLabels == showLabels
-                && ReferenceEquals(previous.InputSnapshot, inputSnapshot) && previous.InputVisualCenter == inputVisualCenter) return true;
+                && ReferenceEquals(previous.InputSnapshot, inputSnapshot) && previous.InputVisualCenter == inputVisualCenter
+                && ReferenceEquals(previous.DrawEligibility, drawEligibility)
+                && ReferenceEquals(previous.InertiaBackground, inertiaBackground)
+                && previous.InertiaSceneCoverage == inertiaSceneCoverage) return true;
             var overlayPlan = PresentationPacket.PrepareOverlay(overlay, viewport);
             var next = _compositionSelection.Fork();
             var sameSelection = sameResource && ReferenceEquals(previous!.Overlay, overlay)
@@ -602,7 +649,9 @@ public sealed partial class MapControl
                 ? next.Move(position)
                 : next.Select(new(checked(++_compositionResourceId), 0, position), ready: true);
             var packet = new PresentationPacket(decision.Stamp, box, source, destination, viewport, overlay, attribution, position)
-            { ShowLabels = showLabels, InputSnapshot = inputSnapshot, InputVisualCenter = inputVisualCenter, OverlayPlan = overlayPlan };
+            { ShowLabels = showLabels, InputSnapshot = inputSnapshot, InputVisualCenter = inputVisualCenter, OverlayPlan = overlayPlan,
+                DrawEligibility = drawEligibility, RecordInertiaDrawn = recordInertiaDrawn,
+                InertiaBackground = inertiaBackground, InertiaSceneCoverage = inertiaSceneCoverage };
             var before = _compositionSelection;
             var previousIdentity = _compositionResourceIdentity;
             // Reserve the stamp before the external send boundary so a reentrant

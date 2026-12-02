@@ -101,6 +101,7 @@ public sealed partial class MapControl
     private void InvalidatePanBufferGeneration(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false,
         bool preserveReleasePresentation = false)
     {
+        if (!_panReleaseRequestInProgress) RevokeInertiaPacketEligibility();
         InvalidateFrameAcquisition();
         RetireTilePreview(invalidateDisplay: !preserveReleasePresentation);
         Volatile.Read(ref _panBufferWork)?.Invalidate();
@@ -330,10 +331,19 @@ public sealed partial class MapControl
         {
             var candidate = work.Candidate;
             var viewport = candidate.Frame.Viewport;
+            var inertia = _panInertia;
+            if (inertia is { BufferStarted: { } started } && CanUseInertiaPanBuffer(inertia)
+                && inertia.BufferGeneration == candidate.Identity.SessionGeneration && work.Error is null)
+            {
+                inertia.BufferDuration = _animationClock.GetElapsedTime(started, _animationClock.GetTimestamp());
+                inertia.BufferStarted = null;
+            }
             bool IsCurrent() => !_disposed && this.IsAttachedToVisualTree()
                 && _isPanning && _presentationMode == MapPresentationMode.AdapterLive
                 && ReferenceEquals(_presentationAdapter, work.Adapter)
-                && _panPreviewImage is not null && Bounds.Size == work.Bounds
+                && (inertia is null ? _panPreviewImage is not null
+                    : CanUseInertiaPanBuffer(inertia) && inertia.BufferGeneration == candidate.Identity.SessionGeneration)
+                && Bounds.Size == work.Bounds
                 && GetRenderScaling() == work.Scale && Zoom == viewport.Camera.Zoom
                 && viewport.Camera.BearingDegrees == 0 && viewport.Camera.PaddingLogical == Insets.Zero
                 && work.Adapter.IsFrameCurrent(candidate.Identity);
@@ -358,7 +368,8 @@ public sealed partial class MapControl
             }
             // Visual center is deliberately unchanged. The new source
             // viewport plus that center gives the same grabbed world point.
-            previous!.Dispose();
+            previous?.Dispose();
+            if (inertia is not null) ReleaseInertiaTileBasis(inertia);
             keepDisplay = work.Error is null && CanKeepTilePreviewDisplay(work, GetInputViewport());
         }
         finally

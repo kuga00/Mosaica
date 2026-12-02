@@ -28,6 +28,7 @@ public sealed class MapModel : IAsyncDisposable
     private CancellationTokenSource? _runCancellation;
     private ulong _generation;
     private ulong _wheelCameraRevision;
+    private ulong _animationViewportRevision;
     private MapSnapshot? _pendingApply;
     private bool _applyScheduled;
     private Task _applyCompletion = Task.CompletedTask;
@@ -61,6 +62,8 @@ public sealed class MapModel : IAsyncDisposable
             relativeZoomAdapter.RelativeZoomRequested += OnRelativeZoomRequested;
         if (_adapter is IMapWheelStepInputAdapter wheelAdapter)
             wheelAdapter.WheelStepInput.Bind(ReadWheelVersion, SetWheelSteps);
+        if (_adapter is IMapConditionalCameraInputAdapter conditionalCameraAdapter)
+            conditionalCameraAdapter.ConditionalCameraInput.Bind(ReadConditionalCameraStart, SetConditionalCamera);
         _worker = Task.Run(WorkerAsync);
     }
 
@@ -194,6 +197,8 @@ public sealed class MapModel : IAsyncDisposable
                 relativeZoomAdapter.RelativeZoomRequested -= OnRelativeZoomRequested;
             if (_adapter is IMapWheelStepInputAdapter wheelAdapter)
                 wheelAdapter.WheelStepInput.Unbind();
+            if (_adapter is IMapConditionalCameraInputAdapter conditionalCameraAdapter)
+                conditionalCameraAdapter.ConditionalCameraInput.Unbind();
             cancel = _runCancellation;
             _commands.Writer.TryWrite(new LifecycleCommand(LifecycleCommandKind.Dispose, null));
         }
@@ -238,8 +243,12 @@ public sealed class MapModel : IAsyncDisposable
         var nextCameraRevision = nextCamera != previous.Camera
             ? checked(_wheelCameraRevision + 1)
             : _wheelCameraRevision;
+        var nextViewportRevision = nextViewport != previous.Viewport
+            ? checked(_animationViewportRevision + 1)
+            : _animationViewportRevision;
         _snapshot = current;
         _wheelCameraRevision = nextCameraRevision;
+        _animationViewportRevision = nextViewportRevision;
         MapInputOriginResult? superseded = null;
         if (_state == LifecycleState.Running)
             superseded = QueueApplyLocked(current, tracking);
@@ -451,10 +460,24 @@ public sealed class MapModel : IAsyncDisposable
     }
 
     private WheelStepResult? SetWheelSteps(ulong sequence, WheelStepRequest request) =>
-        HandleInput(sequence, null, null, null, request.Anchor, request);
+        HandleInput(sequence, null, null, null, request.Anchor, request).Wheel;
 
-    private WheelStepResult? HandleInput(ulong sequence, MapCamera? camera, MapViewport? viewport,
-        double? zoomDelta, ScreenPoint anchor, WheelStepRequest? wheel = null)
+    private ConditionalCameraStart ReadConditionalCameraStartLocked() => new(_snapshot.Camera, _snapshot.Viewport,
+        new(_generation, _wheelCameraRevision, _animationViewportRevision));
+
+    private ConditionalCameraStart? ReadConditionalCameraStart()
+    {
+        lock (_gate)
+            return _state == LifecycleState.Running ? ReadConditionalCameraStartLocked() : null;
+    }
+
+    private ConditionalCameraResult? SetConditionalCamera(ulong sequence, ConditionalCameraRequest frame) =>
+        HandleInput(sequence, null, null, null, default, conditionalCamera: frame).Animation;
+
+    private (WheelStepResult? Wheel, ConditionalCameraResult? Animation) HandleInput(
+        ulong sequence, MapCamera? camera, MapViewport? viewport,
+        double? zoomDelta, ScreenPoint anchor, WheelStepRequest? wheel = null,
+        ConditionalCameraRequest? conditionalCamera = null)
     {
         var tracking = IsInputOriginTrackingEnabled;
         BeforeInputGateForTesting?.Invoke(sequence);
@@ -462,11 +485,14 @@ public sealed class MapModel : IAsyncDisposable
         MapInputOriginResult? superseded = null;
         Exception? inputException = null;
         WheelStepResult? wheelResult = null;
+        ConditionalCameraResult? conditionalResult = null;
         lock (_gate)
         {
             if (_state != LifecycleState.Running || (_hasInputSequence && sequence <= _lastInputSequence))
             {
                 if (tracking) result = MapInputOriginResult.Rejected(sequence);
+                if (conditionalCamera.HasValue)
+                    conditionalResult = new(ConditionalCameraOutcome.Rejected, ReadConditionalCameraStartLocked(), _snapshot.Revision);
             }
             else
             {
@@ -475,7 +501,23 @@ public sealed class MapModel : IAsyncDisposable
                 try
                 {
                     SnapshotMutation mutation;
-                    if (wheel is { } step)
+                    if (conditionalCamera is { } frame)
+                    {
+                        var state = ReadConditionalCameraStartLocked();
+                        if (state.Version != frame.ExpectedVersion)
+                        {
+                            conditionalResult = new(ConditionalCameraOutcome.ConditionNotMet, state, _snapshot.Revision);
+                            mutation = new SnapshotMutation(_snapshot.Revision, false, null);
+                        }
+                        else
+                        {
+                            MapCamera.Validate(frame.Target);
+                            mutation = SetSnapshotLocked(frame.Target, null, null, tracking ? sequence : null, tracking);
+                            conditionalResult = new(mutation.Changed ? ConditionalCameraOutcome.Applied : ConditionalCameraOutcome.NoOp,
+                                ReadConditionalCameraStartLocked(), mutation.Revision);
+                        }
+                    }
+                    else if (wheel is { } step)
                     {
                         var accumulated = step.Version == CurrentWheelVersion;
                         var count = accumulated ? step.Accumulated.Count : step.Single.Count;
@@ -503,13 +545,17 @@ public sealed class MapModel : IAsyncDisposable
 
                     superseded = mutation.Superseded;
                     if (tracking)
-                        result = mutation.Changed
+                        result = conditionalResult is { Outcome: ConditionalCameraOutcome.ConditionNotMet }
+                            ? MapInputOriginResult.Rejected(sequence, InputRejectionReason.ConditionalCameraVersionMismatch)
+                            : mutation.Changed
                             ? MapInputOriginResult.Changed(sequence, _snapshot)
                             : MapInputOriginResult.NoOp(sequence);
                 }
                 catch (Exception ex)
                 {
                     inputException = ex;
+                    if (conditionalCamera.HasValue)
+                        conditionalResult = new(ConditionalCameraOutcome.Rejected, ReadConditionalCameraStartLocked(), _snapshot.Revision);
                     if (tracking)
                         result = _snapshot.InputOriginSequence == sequence
                             ? MapInputOriginResult.Changed(sequence, _snapshot)
@@ -524,7 +570,7 @@ public sealed class MapModel : IAsyncDisposable
         if (inputException is not null) BeforeInputExceptionPostGateForTesting?.Invoke();
         NotifyInputOriginResult(superseded);
         NotifyInputOriginResult(result);
-        return wheelResult;
+        return (wheelResult, conditionalResult);
     }
 
     private bool IsInputOriginTrackingEnabled =>

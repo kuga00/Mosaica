@@ -308,8 +308,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             runtimeInvalidate: OnRuntimeInvalidate);
         _frameTraceCollector = TryCreateFrameTraceCollector();
         _frameTraceSink = _frameTraceCollector is null ? null : RecordFrameTrace;
+        _animationClock = timeProvider ?? TimeProvider.System;
+        _animationScheduler = animationFrameScheduler ?? new AvaloniaAnimationFrameScheduler(this);
         _interactiveRefresh = new CameraRefreshCoalescer(
-            animationFrameScheduler ?? new AvaloniaAnimationFrameScheduler(this),
+            _animationScheduler,
             _controller.Refresh);
         Focusable = true;
     }
@@ -816,7 +818,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         base.OnAttachedToVisualTree(e);
-        ResetWheelInput();
+        if (!EndPanInertia(commit: false)) ResetWheelInput();
         if (AttachPresentationAdapter())
         {
             UpdatePresentationViewport(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
@@ -904,6 +906,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
+        if (e.Pointer.IsPrimary) EndPanInertia(commit: true);
         base.OnPointerPressed(e);
         EnsureUiThread();
         if (TryActivateAttributionAt(e.GetPosition(this)))
@@ -936,6 +939,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _panInputCenter = null;
         _activePointer = e.Pointer;
         _previousPointer = point.Position;
+        if (e.Pointer.Type == PointerType.Mouse && _presentationMode == MapPresentationMode.AdapterLive)
+            BeginPanInertiaSamples();
         _panPreviewCaptureAttempted = false;
         e.Pointer.Capture(this);
         e.PreventGestureRecognition();
@@ -954,6 +959,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         var current = e.GetPosition(this);
+        if (current != _previousPointer) ClearInertiaRelease();
+        RecordPanInertiaSample(e.Pointer, _previousPointer, current);
         var viewport = GetInputViewport();
         var requestedCenter = MapInputInteraction.DragCenter(
             viewport, new ScreenPoint(_previousPointer.X, _previousPointer.Y),
@@ -1004,7 +1011,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        StopPointerInteraction(refreshCoverage: true, ordinaryRelease: true);
+        if (!TryBeginPanInertia(e.Pointer))
+            StopPointerInteraction(refreshCoverage: true, ordinaryRelease: true);
         e.Handled = true;
     }
 
@@ -1012,7 +1020,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         base.OnPointerCaptureLost(e);
         EnsureUiThread();
-        if (_isPanning)
+        if (_isPanning && ReferenceEquals(_activePointer, e.Pointer) && !ReferenceEquals(e.Pointer.Captured, this))
         {
             StopPointerInteraction(refreshCoverage: false);
         }
@@ -1040,6 +1048,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         if (_presentationMode == MapPresentationMode.AdapterLive)
         {
+            EndPanInertia(commit: true);
             var adapter = _presentationAdapter!;
             var outermost = !_inputInteraction.IsHandlingWheel;
             try
@@ -1862,7 +1871,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
     {
+        if (EndPanInertia(commit: false)) return;
+        if (!ordinaryRelease) ClearInertiaRelease();
         if (!ordinaryRelease) ResetWheelInput();
+        _panInertiaSamples.Clear();
         ClearPendingPanCenter();
         // Ending a pan changes acquisition rights, not necessarily the final
         // Single's immutable rendering inputs. Request outcome decides that.
@@ -1931,6 +1943,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     internal void RevokeTemporaryPanPreviewForNewRequest()
     {
+        RevokeInertiaPacketEligibility();
         RetireTilePreview();
         var eligibility = System.Threading.Volatile.Read(ref _panPreviewDisplayEligibility);
         if (eligibility is null) return;
@@ -1958,6 +1971,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     internal void RetireTemporaryPanPreviewForAppliedSnapshot(MapSnapshot snapshot)
     {
+        if (Volatile.Read(ref _inertiaRelease) is { } hold && !hold.Matches(snapshot)) ClearInertiaRelease(hold);
         var finalCameraPending = _panFinalFramePending && snapshot.Camera == _panFinalCamera;
         RetirePanPreviewForAppliedSnapshot(snapshot);
         if (finalCameraPending && _panPreviewImage is not null) _panFinalFramePending = true;
@@ -1978,10 +1992,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         RetireTemporaryPanPreviewForNewRequest(snapshot);
     }
 
-    private void HoldVisiblePreviewForPanRelease(MapCamera camera)
+    private void HoldVisiblePreviewForPanRelease(MapCamera camera, bool holdOrdinaryPreview = false)
     {
         if (_panPreviewImage is not { IsDisplayEligible: true } preview
-            || (!_panPreviewHeldForBuffer && _panPreviewCandidateIdentity is null)
+            || (!_panPreviewHeldForBuffer && _panPreviewCandidateIdentity is null && !holdOrdinaryPreview)
             || preview.Viewport.Camera.Zoom != camera.Zoom
             || !PanPreviewIntersects(preview, _panPreviewVisualCenter ?? camera.Center)
             || _presentationAdapter?.SnapshotForPanRelease is not { IsRunning: true } snapshot)

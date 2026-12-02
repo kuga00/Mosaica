@@ -537,6 +537,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly RetainedImageTransform? _imageTransform;
     private readonly PanPreviewDisplayEligibility? _imageEligibility;
     private Action? _imageDrawSucceeded;
+    internal Action? FinalInertiaFrameDrawn { get; set; }
     internal Action? BeforeReadyLabelsDrawForTesting { get; set; }
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
@@ -1010,6 +1011,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 {
                     canvas.RestoreToCount(checkpoint);
                 }
+                FinalInertiaFrameDrawn?.Invoke();
                 return;
             }
             IDisposable? mapApiLeaseForCleanup = null;
@@ -1047,6 +1049,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             }
 
             mapPrimary?.Throw();
+            FinalInertiaFrameDrawn?.Invoke();
             return;
         }
 

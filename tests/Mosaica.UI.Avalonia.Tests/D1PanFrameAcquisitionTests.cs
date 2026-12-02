@@ -734,7 +734,8 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            var clock = new InertiaClock();
+            var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock);
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
@@ -782,6 +783,7 @@ public sealed partial class D1PresentationAdapterTests
                 using (var pixels = Decode(frame)) Assert.InRange(RedRowCenterAtX(pixels, 160) - row, 19, 21);
                 Assert.NotEqual(visual, control.PanPreviewVisualCenterForTesting);
                 Assert.False(work.IsCompleted);
+                clock.Advance(170);
                 window.MouseUp(new Point(160, 190), MouseButton.Left);
                 var finalCamera = model.Snapshot.Camera;
                 release.Set();

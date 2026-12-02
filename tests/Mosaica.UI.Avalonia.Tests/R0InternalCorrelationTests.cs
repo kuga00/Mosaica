@@ -19,6 +19,118 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class R0InternalCorrelationTests
 {
+    [Fact]
+    public Task InertiaReleasePreSubmitCompositionFailureResolvesReservedInput() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var events = new ConcurrentQueue<R0InternalEvent>();
+            await using var f = await StartActiveR0HarnessAsync(events);
+            Assert.True(f.Control.HasCompositionPresentationForTesting);
+            var single = typeof(MapControl).GetField("_singlePendingInput", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            typeof(MapControl).GetField("_compositionPacket", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(f.Control, null);
+            var old = f.Model.Snapshot;
+            var before = f.Adapter.ReadConditionalCameraStart()!.Value;
+            var origin = f.Adapter.InputSequenceForTesting + 1;
+            var failure = new InvalidOperationException("injected empty composition send failure");
+            var results = new List<HostingInputOriginResult>();
+            var failures = 0;
+            f.Adapter.BeforeInputOriginResultForTesting = results.Add;
+            f.Control.PresentationMessageSinkForTesting = message =>
+            {
+                if (message.Packet is null && failures == 0)
+                {
+                    failures++;
+                    throw failure;
+                }
+            };
+            try
+            {
+                var camera = new MapCamera(new LngLat(0.1, 0.1), 4);
+                Assert.Same(failure, Assert.Throws<InvalidOperationException>(() =>
+                    f.Adapter.RequestConditionalPanRelease(new(before.Version, camera), () => true)));
+                Assert.Equal(1, failures);
+                Assert.Equal(origin, f.Adapter.InputSequenceForTesting);
+                Assert.Equal(old, f.Model.Snapshot);
+                Assert.Equal(new HostingInputOriginResult(origin, HostingInputOriginOutcome.Rejected, 0, default, default),
+                    Assert.Single(results));
+                Assert.False(f.Adapter.HasUnappliedPresentationInput);
+                Assert.Equal(0, f.Adapter.PendingR0InputCountForTesting);
+                await EventuallyAsync(() => single.GetValue(f.Control) is null);
+            }
+            finally
+            {
+                f.Adapter.BeforeInputOriginResultForTesting = null;
+                f.Control.PresentationMessageSinkForTesting = null;
+            }
+
+            var next = new MapCamera(default, 7);
+            Assert.True(f.Adapter.RequestCamera(next));
+            Assert.Equal(origin + 1, f.Model.Snapshot.InputOriginSequence);
+            await EventuallyAsync(() => f.Adapter.AcceptedRevision == f.Model.Snapshot.Revision);
+            await f.Collector.DisposeAsync();
+            await f.Collector.ReaderCompletion;
+            Assert.Equal(next, Assert.Single(events, value => value.Kind == R0InternalEventKind.CameraCommitted)
+                .RequestKey.Camera);
+            Assert.Equal(1, f.Collector.Ledger.RequestCorrelationLossCount);
+        });
+
+    [Theory]
+    [InlineData("result-first", 0)]
+    [InlineData("apply-first", 0)]
+    [InlineData("no-op", 0)]
+    [InlineData("version-mismatch", 0)]
+    [InlineData("cancelled", 0)]
+    [InlineData("tracking-error", 1)]
+    public Task InertiaReleaseR0UsesExactOriginsAndDistinguishesRejections(string scenario, int losses) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var events = new ConcurrentQueue<R0InternalEvent>();
+            await using var f = await StartActiveR0HarnessAsync(events);
+            var before = f.Adapter.ReadConditionalCameraStart()!.Value;
+            var origin = f.Adapter.InputSequenceForTesting + 1;
+            var camera = scenario == "no-op" ? before.Camera : new MapCamera(new LngLat(0.1, 0.1), 4);
+            ulong? earlyRevision = null;
+            if (scenario == "apply-first")
+                f.Model.BeforeInputOriginNotificationForTesting = result =>
+                {
+                    if (result.InputSequence != origin || result.Outcome != MapInputOriginOutcome.Changed) return;
+                    f.Adapter.ApplyAsync(f.Model.Snapshot, CancellationToken.None).GetAwaiter().GetResult();
+                    earlyRevision = f.Adapter.AcceptedRevision;
+                };
+            if (scenario == "version-mismatch")
+                f.Model.BeforeInputGateForTesting = _ => f.Model.SetCamera(new MapCamera(default, 6));
+            var result = f.Adapter.RequestConditionalPanRelease(new(before.Version, camera), () =>
+            {
+                if (scenario == "tracking-error")
+                    f.Adapter.DeliverInputOriginResultForTesting(new(origin, HostingInputOriginOutcome.Rejected, 0, default, default));
+                return scenario is not ("cancelled" or "tracking-error");
+            });
+            f.Model.BeforeInputGateForTesting = null;
+            f.Model.BeforeInputOriginNotificationForTesting = null;
+            var changed = scenario is "apply-first" or "result-first";
+            Assert.Equal(scenario switch
+            {
+                "no-op" => ConditionalCameraOutcome.NoOp,
+                "version-mismatch" => ConditionalCameraOutcome.ConditionNotMet,
+                "cancelled" or "tracking-error" => (ConditionalCameraOutcome?)null,
+                _ => ConditionalCameraOutcome.Applied
+            }, result?.Outcome);
+            if (scenario == "apply-first") Assert.Equal(result?.Revision, earlyRevision);
+            if (!changed) Assert.NotEqual(origin, f.Model.Snapshot.InputOriginSequence);
+            await EventuallyAsync(() => f.Adapter.AcceptedRevision == f.Model.Snapshot.Revision);
+            var independent = new MapCamera(default, 7);
+            Assert.True(f.Adapter.RequestCamera(independent));
+            await EventuallyAsync(() => f.Adapter.AcceptedRevision == f.Model.Snapshot.Revision);
+            await f.Collector.DisposeAsync();
+            await f.Collector.ReaderCompletion;
+            var commits = events.Where(value => value.Kind == R0InternalEventKind.CameraCommitted).ToArray();
+            Assert.Equal(changed ? 2 : 1, commits.Length);
+            if (changed) Assert.Equal(camera, commits[0].RequestKey.Camera);
+            Assert.Equal(independent, commits[^1].RequestKey.Camera);
+            Assert.Equal(losses, f.Collector.Ledger.RequestCorrelationLossCount);
+        });
+
     [Theory]
     [InlineData("result-first")]
     [InlineData("apply-first")]

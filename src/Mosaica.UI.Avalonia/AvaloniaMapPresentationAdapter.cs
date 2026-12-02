@@ -53,7 +53,7 @@ internal sealed record AdapterFrameCandidate(
     AttributionSnapshot Attribution,
     MapSnapshot Snapshot);
 
-internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter, IMapWheelStepInputAdapter
+internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter, IMapWheelStepInputAdapter, IMapConditionalCameraInputAdapter
 {
     private const int MaxPendingR0RequestKeys = R0CorrelationCollector.DefaultCapacity;
     private readonly record struct PendingR0Input(
@@ -70,8 +70,12 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         bool LossRecorded = false,
         bool AwaitActual = false,
         bool CanChangeCamera = false,
-        bool IsWheelStep = false);
+        bool IsWheelStep = false,
+        bool IsConditionalCamera = false);
 
+    private readonly MapConditionalCameraInput _conditionalCameraInput = new();
+    MapConditionalCameraInput IMapConditionalCameraInputAdapter.ConditionalCameraInput => _conditionalCameraInput;
+    internal ConditionalCameraStart? ReadConditionalCameraStart() => _conditionalCameraInput.Read();
     private readonly MapWheelStepInput _wheelStepInput = new();
     MapWheelStepInput IMapWheelStepInputAdapter.WheelStepInput => _wheelStepInput;
     internal WheelCameraVersion? ReadWheelVersion() => _wheelStepInput.ReadVersion();
@@ -571,7 +575,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                             lossCount += RetirePendingR0InputAsLossLocked(index, force: false);
                         break;
                     case HostingInputOriginOutcome.Rejected:
-                        lossCount += RetirePendingR0InputAsLossLocked(index, force: true);
+                        if (pending.IsConditionalCamera && pending.AwaitActual && !pending.ResultSeen
+                            && !pending.Applied && pending.RequestKey is null
+                            && result.RejectionReason is InputRejectionReason.ConditionalCameraVersionMismatch
+                                or InputRejectionReason.ConditionalCameraCancelledBeforeSend)
+                            RetirePendingR0InputLocked(index);
+                        else
+                            lossCount += RetirePendingR0InputAsLossLocked(index, force: true);
                         break;
                     case HostingInputOriginOutcome.Superseded:
                         if (pending.Applied)
@@ -732,7 +742,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 ClearRetainedR0CorrelationLocked();
             }
             if (lostOrigins > 0) _control.RecordR0RequestCorrelationLoss(lostOrigins);
-            _control.ResetWheelInput();
+            if (!_control.EndPanInertia(commit: false)) _control.ResetWheelInput();
             _session.Stop();
             _control.RetireAdapterFrame();
         }).ConfigureAwait(false);
@@ -813,6 +823,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (!_wheelStepInput.IsBound) return null;
         WheelStepResult? result = null;
         EmitInput(null, null, null, wheel: request, onWheelResult: value => result = value);
+        return result;
+    }
+
+    internal ConditionalCameraResult? RequestConditionalPanRelease(ConditionalCameraRequest frame, Func<bool> stillCurrent)
+    {
+        ConditionalCameraResult? result = null;
+        EmitInput(null, null, null, ordinaryRelease: true, conditionalCamera: frame, conditionalStillCurrent: stillCurrent,
+            onConditionalResult: value => result = value);
         return result;
     }
 
@@ -1524,7 +1542,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     }
 
     private bool EmitInput(MapCamera? camera, MapViewport? viewport, (double ZoomDelta, ScreenPoint Anchor)? relativeZoom,
-        bool ordinaryRelease = false, WheelStepRequest? wheel = null, Action<WheelStepResult?>? onWheelResult = null)
+        bool ordinaryRelease = false, WheelStepRequest? wheel = null, Action<WheelStepResult?>? onWheelResult = null,
+        ConditionalCameraRequest? conditionalCamera = null, Func<bool>? conditionalStillCurrent = null,
+        Action<ConditionalCameraResult?>? onConditionalResult = null)
     {
         ulong sequence = 0;
         long originLoss = 0;
@@ -1565,19 +1585,56 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 _imageAppliedSnapshot = null;
 
                 if (_control.IsR0CorrelationEnabled)
-                    originLoss = TrackR0InputLocked(camera, viewport, relativeZoom, sequence, wheel);
+                    originLoss = TrackR0InputLocked(camera, viewport, relativeZoom, sequence, wheel, conditionalCamera);
             }
         }
 
         if (originLoss > 0) _control.RecordR0RequestCorrelationLoss(originLoss);
         if (sequenceExhausted) return false;
 
-        _control.BeginSingleInput(sequence, viewport is not null);
-        _control.RequestCompositionInputInvalidation(sequence, viewport, ordinaryRelease ? camera : null,
-            relativeZoom: relativeZoom is not null || wheel is not null);
-        _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
+        try
+        {
+            _control.BeginSingleInput(sequence, viewport is not null);
+            _control.RequestCompositionInputInvalidation(sequence, viewport, ordinaryRelease ? conditionalCamera?.Target ?? camera : null,
+                relativeZoom: relativeZoom is not null || wheel is not null);
+            _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
+        }
+        catch (Exception ex) when (conditionalCamera.HasValue && !IsProcessFatal(ex))
+        {
+            // The model never received this sequence. Resolve the provisional
+            // image/Single/R0 state as a failure, not as normal flight cancellation.
+            OnHostingInputOriginResult(new(sequence, HostingInputOriginOutcome.Rejected, 0, default, default));
+            throw;
+        }
 
-        if (wheel is { } step)
+        if (conditionalCamera is { } frame)
+        {
+            // Transfer and preview retirement above can synchronously interrupt
+            // this flight without making another model request.
+            if (conditionalStillCurrent?.Invoke() != true || InputSequenceForTesting != sequence)
+            {
+                OnHostingInputOriginResult(new(sequence, HostingInputOriginOutcome.Rejected, 0,
+                    default, default, InputRejectionReason.ConditionalCameraCancelledBeforeSend));
+                return false;
+            }
+            var result = _conditionalCameraInput.Submit(sequence, frame);
+            if (result is null)
+                OnHostingInputOriginResult(new(sequence, HostingInputOriginOutcome.Rejected, 0, default, default));
+            else if (_control.IsR0CorrelationEnabled && result.Value.Outcome != ConditionalCameraOutcome.Rejected)
+            {
+                var actual = result.Value;
+                lock (_gate)
+                {
+                    if (sequence == _inputSequence && (!_acceptedRevision.HasValue || _acceptedRevision.Value <= actual.Revision))
+                    {
+                        _r0PredictedCamera = actual.State.Camera;
+                        _r0PredictedViewport = actual.State.Viewport;
+                    }
+                }
+            }
+            onConditionalResult?.Invoke(result);
+        }
+        else if (wheel is { } step)
         {
             var result = _wheelStepInput.Submit(sequence, step);
             if (result is { } actual && _control.IsR0CorrelationEnabled)
@@ -1614,11 +1671,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         MapViewport? viewport,
         (double ZoomDelta, ScreenPoint Anchor)? relativeZoom,
         ulong inputSequence,
-        WheelStepRequest? wheel)
+        WheelStepRequest? wheel, ConditionalCameraRequest? conditionalCamera)
     {
         var currentCamera = _r0PredictedCamera ?? _snapshot!.Camera;
         var currentViewport = _r0PredictedViewport ?? _snapshot!.Viewport;
-        var targetCamera = camera ?? currentCamera;
+        var targetCamera = conditionalCamera?.Target ?? camera ?? currentCamera;
         var targetViewport = viewport ?? currentViewport;
         if (relativeZoom is { } zoom)
             targetCamera = ApplyRelativeZoom(currentCamera, currentViewport, zoom);
@@ -1627,7 +1684,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
         var cameraChanged = targetCamera != currentCamera;
         var stateChanged = cameraChanged || targetViewport != currentViewport;
-        var awaitActual = wheel is not null || _pendingR0Inputs?.Exists(input => input.AwaitActual) == true;
+        var awaitActual = wheel is not null || conditionalCamera is not null || _pendingR0Inputs?.Exists(input => input.AwaitActual) == true;
         R0RequestKey? requestKey = null;
         var lossRecorded = false;
         var lossCount = 0L;
@@ -1661,7 +1718,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             stateChanged,
             requestKey,
             LossRecorded: lossRecorded, AwaitActual: awaitActual,
-            CanChangeCamera: viewport is null, IsWheelStep: wheel is not null));
+            CanChangeCamera: viewport is null, IsWheelStep: wheel is not null, IsConditionalCamera: conditionalCamera is not null));
         if (!awaitActual)
         {
             _r0PredictedCamera = targetCamera;
@@ -1737,7 +1794,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             _r0PredictedViewport = actual.Viewport;
         }
         R0RequestKey? key = null;
-        var cameraChanged = pending.IsWheelStep || pending.CanChangeCamera && _snapshot?.Camera != actual.Camera;
+        var cameraChanged = pending.IsWheelStep || pending.IsConditionalCamera || pending.CanChangeCamera && _snapshot?.Camera != actual.Camera;
         var loss = false;
         if (cameraChanged)
         {
@@ -2272,11 +2329,13 @@ public sealed partial class MapControl
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
         DrainPanWork();
         if (_frameAcquisition is { } acquisition && acquisition.Task?.IsCompleted != true
+            && !(_panInertia is { } active && CanUseInertiaPanBuffer(active))
             && !CanDisplayAcquisitionPreview())
         {
             // Do not race the in-flight acquisition or submit obsolete pixels
             // through an earlier retained/separated presentation branch.
             acquisition.Invalidate(abandonBuffer: true);
+            RenderInertiaRelease(context);
             return true;
         }
 
@@ -2300,7 +2359,22 @@ public sealed partial class MapControl
                     FrameTraceStage.Candidate, FrameTraceReason.TransferInProgress));
             }
             _adapterPendingRender = true;
-            RenderRetainedAdapterFrame(context);
+            if (_panInertia is null) RenderRetainedAdapterFrame(context);
+            return true;
+        }
+
+        if (_panInertia is { } inertia)
+        {
+            // Inertia never adopts a normal frame, but a completed raster
+            // still owns the slot needed by the pending inertia request.
+            if (_pendingPanCenter is { Inertia: var run } pending && ReferenceEquals(run, inertia)
+                && IsCurrentPanCenterContext(pending) && pending.Adapter.GetAcquisitionRequest() is not null)
+            {
+                if (_readySingleWork is { } ready) FinishSeparatedFrame(ready);
+                if (_separatedFrameWork is { Ready: true, Task.IsCompleted: true } completed)
+                    FinishSeparatedFrame(completed);
+            }
+            RenderInertialPan(context, inertia);
             return true;
         }
 
@@ -2364,7 +2438,18 @@ public sealed partial class MapControl
             if (TryStartWheelFrame()) return true;
             candidate = _presentationAdapter!.TryAcquireFrameCandidate();
         }
-        if (_acquisitionDisplayUnavailable) return true;
+        if (_acquisitionDisplayUnavailable)
+        {
+            RenderInertiaRelease(context);
+            return true;
+        }
+        if (CompatibleInertiaRelease() is { } release
+            && (candidate is null || !candidate.Identity.IsComplete || !IsInertiaFinalFrame(release, candidate.Snapshot)))
+        {
+            candidate?.Frame.Dispose();
+            RenderRetainedAdapterFrame(context);
+            return true;
+        }
         var candidateTraceKind = _frameTraceCollector is null || candidate is null
             ? FrameTraceKind.Request
             : _panPreviewImage is not null && (_isPanning || !candidate.Identity.IsComplete)
@@ -2608,6 +2693,42 @@ public sealed partial class MapControl
         return AdoptAdapterFrame(context, candidate, candidateTraceContext);
     }
 
+    private void RenderInertialPan(DrawingContext context, PanInertiaRun run)
+    {
+        if (run.Ending) return;
+        var before = _compositionPacket;
+        if (!CanShowInertiaPreview(run))
+        {
+            RevokeInertiaPacketEligibility();
+            if (before?.DrawEligibility is not null) InvalidateCompositionSelection(PresentationInvalidation.Input);
+            return;
+        }
+        if (TryAcquirePanFrame(out var candidate, panBufferOnly: true) && candidate is not null)
+        {
+            if (CanUseInertiaPanBuffer(run) && _panBufferWork is null
+                && run.BufferGeneration == candidate.Identity.SessionGeneration
+                && candidate.Identity.IsComplete
+                && candidate.Identity.SnapshotRevision == _adapterFrameIdentity?.SnapshotRevision
+                && candidate.Frame.Viewport.Camera.Zoom == run.Basis.Camera.Zoom
+                && run.Adapter.IsPanBufferCandidate(candidate))
+                StartPanBufferGeneration(candidate, CreateFrameTraceContext(candidate.Identity));
+            else
+            {
+                candidate.Frame.Dispose();
+                if (candidate.Identity.IsComplete)
+                    run.Adapter.CompletePanBufferCandidate(candidate.Identity.SessionGeneration);
+            }
+        }
+        if (!IsCurrentInertia(run) || run.Ending) return;
+        if ((run.TileBasis is not null ? RenderInertiaTileBasis(context, run) : RenderPanPreview(context))
+            || RenderInertiaBackground(context, run)) return;
+        if (IsCurrentInertia(run) && before?.DrawEligibility is not null && ReferenceEquals(_compositionPacket, before))
+        {
+            RevokeInertiaPacketEligibility();
+            InvalidateCompositionSelection(PresentationInvalidation.Input);
+        }
+    }
+
     private bool AdoptAdapterFrame(DrawingContext context, AdapterFrameCandidate candidate,
         FrameTraceContext? candidateTraceContext, SeparatedFrameWork? separated = null)
     {
@@ -2621,6 +2742,13 @@ public sealed partial class MapControl
         var keepSeparated = false;
         try
         {
+            if (CompatibleInertiaRelease() is { } hold
+                && (!candidate.Identity.IsComplete || !IsInertiaFinalFrame(hold, candidate.Snapshot)))
+            {
+                if (separated is null) candidate.Frame.Dispose();
+                RenderInertiaRelease(context);
+                return true;
+            }
             if (separated is { Lifetime.IsSeparated: false } && _singlePendingInput is not null)
             {
                 keepSeparated = true;
@@ -2653,6 +2781,8 @@ public sealed partial class MapControl
                     new SizeD(Bounds.Width, Bounds.Height),
                     candidateTraceContext,
                     FrameTraceSink);
+                if (CompatibleInertiaRelease() is { } release && IsInertiaFinalFrame(release, candidate.Snapshot))
+                    presentation.FinalInertiaFrameDrawn = () => ClearInertiaRelease(release);
             }
             catch
             {
@@ -2872,6 +3002,12 @@ public sealed partial class MapControl
             return;
         }
 
+        var hold = CompatibleInertiaRelease();
+        if (hold is not null && (_adapterAcceptedSnapshot is not { } accepted
+            || !IsInertiaFinalFrame(hold, accepted) || _adapterFrameIdentity?.IsComplete != true)
+            && RenderInertiaRelease(context))
+            return;
+
         if (_adapterFrameOwner is { } lifetime)
         {
             if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
@@ -2903,6 +3039,8 @@ public sealed partial class MapControl
                     new SizeD(Bounds.Width, Bounds.Height),
                     traceContext,
                     FrameTraceSink);
+                if (hold is not null && transformed is null)
+                    presentation.FinalInertiaFrameDrawn = () => ClearInertiaRelease(hold);
             }
             catch
             {
@@ -3325,15 +3463,16 @@ public sealed partial class MapControl
         finally { captured?.Dispose(); preview.Dispose(); }
     }
 
-    private void RenderPanPreview(DrawingContext context)
+    private bool RenderPanPreview(DrawingContext context)
     {
-        if (_panPreviewImage is not { } preview) return;
+        if (RenderInertiaRelease(context)) return true;
+        if (_panPreviewImage is not { } preview) return false;
         if (!preview.IsDisplayEligible
             || (_panPreviewCandidateIdentity is { } candidateIdentity
                 && !CanRenderCandidatePreview(candidateIdentity, preview.Viewport.Camera)))
         {
             ClearPanPreview();
-            return;
+            return false;
         }
         var traceContext = _frameTraceCollector is null ? null : CreateFrameTraceContext(preview);
         var desired = _panPreviewVisualCenter ?? Center;
@@ -3348,10 +3487,10 @@ public sealed partial class MapControl
             if (_panPreviewCandidateIdentity is not null)
             {
                 ClearPanPreview();
-                return;
+                return false;
             }
-            RenderRetainedAdapterFrame(context);
-            return;
+            if (_panInertia is null) RenderRetainedAdapterFrame(context);
+            return false;
         }
 
         var offset = PanPreviewOffset(source, desired);
@@ -3367,7 +3506,7 @@ public sealed partial class MapControl
         var compositionRect = ordinaryPreview && composition
             ? _presentationAdapter?.TryGetCompositionPreviewPlacement(preview, _adapterAcceptedSnapshot, Bounds.Size, _panPreviewVisualCenter)
             : null;
-        if (_panPreviewMovementDisabled && display is null) return;
+        if (_panPreviewMovementDisabled && display is null) return false;
         var imageRect = compositionRect ?? mapping?.Destination ?? display?.Destination ?? PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
         var intersects = PreviewIntersectsViewport(imageRect, Bounds.Size);
         if (traceContext is { } imageTrace)
@@ -3383,7 +3522,7 @@ public sealed partial class MapControl
                     FrameTraceStage.Skip,
                     preview.HasImage ? FrameTraceReason.Outside : FrameTraceReason.ImageAbsent,
                     imagePresent: preview.HasImage));
-            return;
+            return false;
         }
         if (_panPreviewCandidateIdentity is { } latestCandidateIdentity)
         {
@@ -3397,7 +3536,7 @@ public sealed partial class MapControl
                 || !intersects)
             {
                 ClearPanPreview();
-                return;
+                return false;
             }
         }
         PanPreviewDrawOperation? operation = null;
@@ -3408,12 +3547,25 @@ public sealed partial class MapControl
         {
             if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
             {
-                SendCompositionPreview(preview, imageRect);
+                if (!SendCompositionPreview(preview, imageRect)) return false;
             }
             else
             {
+                var run = _panInertia is { Ending: false } active ? active : null;
+                Action? recordDrawn = null;
+                if (run is not null)
+                {
+                    var target = GetInputViewport();
+                    var destination = new PresentationRect(imageRect.X, imageRect.Y, imageRect.Width, imageRect.Height);
+                    recordDrawn = () =>
+                    {
+                        if (PresentationImages.TryCreate(preview) is not { } images) return;
+                        run.RecordDirect(desired, target, images, new(0, 0, images.Geometry.Width, images.Geometry.Height), destination);
+                    };
+                }
                 operation = new PanPreviewDrawOperation(preview, offset, Bounds.Size,
-                    traceContext, FrameTraceSink, display, mapping);
+                    traceContext, FrameTraceSink, display, mapping, GetInertiaPacketEligibility(),
+                    recordDrawn, run?.Background);
                 (PanPreviewCustomSinkForTesting ?? context.Custom)(operation);
             }
             if (traceContext is { } successTrace)
@@ -3433,10 +3585,11 @@ public sealed partial class MapControl
                 // A failed compositor handoff must not escape Avalonia's render
                 // dispatcher. Keep the owned image for a later redraw retry.
                 _presentationAdapter?.RecordRenderStageFault(exception);
-                return;
+                return false;
             }
             throw;
         }
+        return true;
     }
 
     private void CommitAdapterPresentationTransaction(AdapterPresentationTransaction transaction)

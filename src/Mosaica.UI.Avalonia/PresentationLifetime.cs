@@ -54,6 +54,17 @@ internal sealed class PresentationLifetime<T>(T value) where T : class, IDisposa
     {
         private PresentationLifetime<T>? _owner = owner;
         internal T Value { get; } = value;
+        // A draw may hand off its already-admitted reference after selection closed.
+        internal Lease Duplicate()
+        {
+            var lifetime = Volatile.Read(ref _owner) ?? throw new ObjectDisposedException(nameof(Lease));
+            lock (lifetime._gate)
+            {
+                ObjectDisposedException.ThrowIf(_owner is null, this);
+                lifetime._leases = checked(lifetime._leases + 1);
+                return new(lifetime, Value);
+            }
+        }
         public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Return();
     }
 }

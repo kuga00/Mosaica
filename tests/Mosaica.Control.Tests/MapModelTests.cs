@@ -1180,6 +1180,76 @@ public sealed class MapModelTests
         public MapWheelStepInput WheelStepInput { get; } = new();
     }
 
+    private sealed class AnimationAdapter : InputOriginAdapter, IMapConditionalCameraInputAdapter
+    {
+        public MapConditionalCameraInput ConditionalCameraInput { get; } = new();
+    }
+
+    [Fact]
+    public async Task ConditionalPanReleaseVersionUsesTheCameraAndViewportButPreservesOtherState()
+    {
+        var adapter = new AnimationAdapter { TrackingEnabled = true };
+        var viewport = new MapViewport(320, 240, 1);
+        await using var model = new MapModel(adapter, new MapCamera(default, 2), viewport);
+        Assert.Null(adapter.ConditionalCameraInput.Read());
+        await model.StartAsync();
+        var initial = adapter.ConditionalCameraInput.Read()!.Value;
+        model.SetCamera(initial.Camera);
+        model.SetViewport(viewport);
+        var overlay = new MapMarker("s5a", new LngLat(1, 1), new MapOverlayColor(1, 2, 3, 255));
+        var content = CreateContent(AttributionPolicy.RequireResolved).Content;
+        model.SetContent(content);
+        model.AddOverlay(overlay);
+        Assert.Equal(initial, adapter.ConditionalCameraInput.Read());
+        var noOp = adapter.ConditionalCameraInput.Submit(1, new(initial.Version, initial.Camera))!.Value;
+        Assert.Equal(ConditionalCameraOutcome.NoOp, noOp.Outcome);
+        Assert.Equal(initial.Version, noOp.State.Version);
+        var first = adapter.ConditionalCameraInput.Submit(2, new(initial.Version, new MapCamera(default, 4)))!.Value;
+        Assert.Equal(ConditionalCameraOutcome.Applied, first.Outcome);
+        Assert.Same(content, model.Snapshot.Content);
+        Assert.Single(model.Snapshot.Overlays);
+        model.SetViewport(new MapViewport(640, 240, 2));
+        model.SetViewport(viewport);
+        var refused = adapter.ConditionalCameraInput.Submit(3, new(first.State.Version, initial.Camera))!.Value;
+        Assert.Equal(ConditionalCameraOutcome.ConditionNotMet, refused.Outcome);
+        Assert.Equal(viewport, refused.State.Viewport);
+        Assert.NotEqual(first.State.Version, refused.State.Version);
+        Assert.NotEqual(3UL, model.Snapshot.InputOriginSequence);
+        Assert.Contains(adapter.InputOriginResults, x => x.InputSequence == 3
+            && x.RejectionReason == InputRejectionReason.ConditionalCameraVersionMismatch);
+        await model.StopAsync();
+        Assert.Null(adapter.ConditionalCameraInput.Read());
+        await model.StartAsync();
+        Assert.NotEqual(refused.State.Version.Run, adapter.ConditionalCameraInput.Read()!.Value.Version.Run);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConditionalPanReleaseCannotOverwriteAnExternalCameraAtOrAfterTheGate(bool afterGate)
+    {
+        var adapter = new AnimationAdapter { TrackingEnabled = true };
+        var external = new MapCamera(new LngLat(1, 1), 7);
+        var target = new MapCamera(default, 4);
+        await using var model = new MapModel(adapter, new MapCamera(default, 2), new MapViewport(320, 240, 1));
+        await model.StartAsync();
+        var initial = adapter.ConditionalCameraInput.Read()!.Value;
+        if (afterGate)
+            adapter.ResultCallback = r => { if (r.InputSequence == 1) model.SetCamera(external); };
+        else
+            model.BeforeInputGateForTesting = _ => model.SetCamera(external);
+        var frame = adapter.ConditionalCameraInput.Submit(1, new(initial.Version, target))!.Value;
+        Assert.Equal(afterGate ? ConditionalCameraOutcome.Applied : ConditionalCameraOutcome.ConditionNotMet, frame.Outcome);
+        Assert.Equal(afterGate ? target : external, frame.State.Camera);
+        Assert.Equal(external, model.Snapshot.Camera);
+        if (afterGate)
+        {
+            var next = adapter.ConditionalCameraInput.Submit(2, new(frame.State.Version, target))!.Value;
+            Assert.Equal(ConditionalCameraOutcome.ConditionNotMet, next.Outcome);
+            Assert.Equal(external, model.Snapshot.Camera);
+        }
+    }
+
     [Theory]
     [InlineData("same")]
     [InlineData("viewport")]

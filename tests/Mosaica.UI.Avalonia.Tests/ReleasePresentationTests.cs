@@ -35,7 +35,7 @@ public sealed partial class D1PresentationAdapterTests
             using var lease = latest.Images.TryAcquire();
             Assert.NotNull(lease);
             var boundary = fixture.Messages.Count;
-            fixture.Window.MouseUp(new Point(720, 160), MouseButton.Left);
+            fixture.ReleaseAfterPause(new Point(720, 160));
             var message = fixture.Messages[boundary];
             Assert.NotNull(message.Packet);
             var released = message.Packet!;
@@ -122,7 +122,7 @@ public sealed partial class D1PresentationAdapterTests
             if (renderLastMove) fixture.Render();
             var latest = fixture.Control.CompositionPacketForTesting!;
             var boundary = fixture.Messages.Count;
-            fixture.Window.MouseUp(new Point(190, 160), MouseButton.Left);
+            fixture.ReleaseAfterPause(new Point(190, 160));
             var release = fixture.Messages[boundary].Packet!;
             Assert.NotNull(release);
             Assert.DoesNotContain(fixture.Messages.Skip(boundary), message => message.Packet is null);
@@ -180,7 +180,7 @@ public sealed partial class D1PresentationAdapterTests
             fixture.Window.MouseMove(new Point(180, 160)); fixture.Render();
             fixture.Window.MouseMove(new Point(190, 160));
             var boundary = fixture.Messages.Count;
-            fixture.Window.MouseUp(new Point(190, 160), MouseButton.Left);
+            fixture.ReleaseAfterPause(new Point(190, 160));
             var releaseMessage = fixture.Messages[boundary];
             var release = releaseMessage.Packet!;
             await Eventually(() =>
@@ -354,7 +354,8 @@ public sealed partial class D1PresentationAdapterTests
 
         private static Task Run(bool overlay, Func<Fixture, Task> test, double zoom = 1) => Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            var clock = new InertiaClock();
+            var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock);
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             var adapter = control.CreatePresentationAdapterForTesting();
@@ -372,7 +373,7 @@ public sealed partial class D1PresentationAdapterTests
                     using var frame = window.CaptureRenderedFrame();
                     return control.CompositionDrawnRevisionForTesting > 0;
                 });
-                fixture = new(control, window, adapter, model);
+                fixture = new(control, window, adapter, model, clock);
                 await test(fixture);
             }
             finally
@@ -392,11 +393,19 @@ public sealed partial class D1PresentationAdapterTests
             internal List<PresentationMessage> Messages { get; } = [];
             internal List<Action> Posts { get; } = [];
             private SKBitmap? _last;
-            internal Fixture(MapControl control, Window window, AvaloniaMapPresentationAdapter adapter, MapModel model)
+            private readonly InertiaClock _clock;
+            internal Fixture(MapControl control, Window window, AvaloniaMapPresentationAdapter adapter, MapModel model,
+                InertiaClock clock)
             {
                 Control = control; Window = window; Adapter = adapter; Model = model;
+                _clock = clock;
                 Control.PresentationMessageSinkForTesting = Messages.Add;
                 Handler.PostForTesting = Posts.Add;
+            }
+            internal void ReleaseAfterPause(Point point)
+            {
+                _clock.Advance(170);
+                Window.MouseUp(point, MouseButton.Left);
             }
             internal void Render()
             {

@@ -1,5 +1,4 @@
 using Avalonia;
-using Avalonia.Input;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Mosaica.Control;
@@ -11,8 +10,9 @@ public sealed partial class MapControl
 {
     // Only the UI owns this request. Generation alone is not a free worker slot.
     private sealed record PendingPanCenter(
-        LngLat Center, object Epoch, IPointer Pointer, AvaloniaMapPresentationAdapter Adapter,
-        MapSnapshot Snapshot, long Generation, long Submission, ulong Input, Size Bounds, double Scale);
+        LngLat Center, object Epoch, AvaloniaMapPresentationAdapter Adapter,
+        MapSnapshot Snapshot, long? Generation, long? Submission, ulong Input, Size Bounds, double Scale,
+        PanInertiaRun? Inertia = null);
 
     private PendingPanCenter? _pendingPanCenter;
     private PendingPanCenter? _postedPanCenter;
@@ -27,7 +27,8 @@ public sealed partial class MapControl
     private void MaybeRequestPanBuffer()
     {
         if (!TryGetNeededPanCenter(out var center) || _presentationAdapter is not { } adapter
-            || _activePointer is not { } pointer || adapter.IsCurrentPanBufferCenter(center))
+            || !_isPanning || _activePointer is null
+            || adapter.IsCurrentPanBufferCenter(center))
         {
             ClearPendingPanCenter();
             return;
@@ -38,7 +39,7 @@ public sealed partial class MapControl
                 || _pendingPanCenter is { } pending && IsSamePanSubmission(pending, request)
                     && IsCurrentPanCenterContext(pending)))
         {
-            var next = new PendingPanCenter(center, _panInteractionEpoch, pointer, adapter, request.Snapshot,
+            var next = new PendingPanCenter(center, _panInteractionEpoch, adapter, request.Snapshot,
                 request.Generation, request.Submission, adapter.InputSequenceForTesting, Bounds.Size, GetRenderScaling());
             if (_pendingPanCenter != next) _pendingPanCenter = next;
             return;
@@ -46,6 +47,32 @@ public sealed partial class MapControl
 
         ClearPendingPanCenter();
         adapter.RequestPanBuffer(center);
+    }
+
+    private void QueueInertiaPanCenter(PanInertiaRun run)
+    {
+        if (!CanUseInertiaPanBuffer(run) || !NeedsInertiaPanBuffer(run)) return;
+        var request = run.Adapter.GetAcquisitionRequest();
+        if (_pendingPanCenter is { Inertia: var existing } && ReferenceEquals(existing, run))
+            return; // An intent, not a saved center: evaluate it when the slot opens.
+        _pendingPanCenter = new(run.Center, run.Epoch, run.Adapter, run.Snapshot,
+            request?.Generation, request?.Submission, run.Input, Bounds.Size, GetRenderScaling(), run);
+    }
+
+    private bool NeedsInertiaPanBuffer(PanInertiaRun run)
+    {
+        if (run.TileBasis is { } basis)
+            return !PanPreviewViewportIntersects(basis.Source, run.Center) || ReachedPanBufferThreshold(basis.Source, run.Center);
+        return _panPreviewImage is not { IsDisplayEligible: true, HasImage: true } preview
+            || !PanPreviewIntersects(preview, run.Center) || ReachedPanBufferThreshold(preview.Viewport, run.Center);
+    }
+
+    private LngLat PredictInertiaPanCenter(PanInertiaRun run)
+    {
+        var elapsed = _animationClock.GetElapsedTime(run.Started, _animationClock.GetTimestamp());
+        var lookAhead = run.BufferDuration ?? TimeSpan.FromMilliseconds(200);
+        var displacement = run.Motion.At(elapsed + lookAhead);
+        return MapInputInteraction.DragCenter(run.Basis, default, displacement, subtractBeforeAdding: false);
     }
 
     private bool TryGetNeededPanCenter(out LngLat center)
@@ -57,18 +84,27 @@ public sealed partial class MapControl
         var marginX = (preview.Viewport.Metrics.LogicalSize.Width - Bounds.Width) / 2;
         var marginY = (preview.Viewport.Metrics.LogicalSize.Height - Bounds.Height) / 2;
         if (marginX <= 0 || marginY <= 0) return false;
-        var offset = PanPreviewOffset(preview.Viewport, visualCenter);
-        if (Math.Abs(offset.X) < marginX / 2 && Math.Abs(offset.Y) < marginY / 2
-            && PanPreviewIntersects(preview, visualCenter)) return false;
+        if (!ReachedPanBufferThreshold(preview.Viewport, visualCenter) && PanPreviewIntersects(preview, visualCenter))
+            return false;
         center = requested;
         return true;
+    }
+
+    private bool ReachedPanBufferThreshold(ViewportSnapshot viewport, LngLat center)
+    {
+        var marginX = (viewport.Metrics.LogicalSize.Width - Bounds.Width) / 2;
+        var marginY = (viewport.Metrics.LogicalSize.Height - Bounds.Height) / 2;
+        if (marginX <= 0 || marginY <= 0) return false;
+        var offset = PanPreviewOffset(viewport, center);
+        return Math.Abs(offset.X) >= marginX / 2 || Math.Abs(offset.Y) >= marginY / 2;
     }
 
     private bool IsCurrentPanCenterContext(PendingPanCenter pending) =>
         !_disposed && _isPanning && !_panFinalFramePending && !_panReleaseRequestInProgress
         && !_panPreviewMovementDisabled && this.IsAttachedToVisualTree()
         && _presentationMode == MapPresentationMode.AdapterLive
-        && ReferenceEquals(_panInteractionEpoch, pending.Epoch) && ReferenceEquals(_activePointer, pending.Pointer)
+        && ReferenceEquals(_panInteractionEpoch, pending.Epoch)
+        && (pending.Inertia is { } run ? CanUseInertiaPanBuffer(run) : _activePointer is not null)
         && ReferenceEquals(_presentationAdapter, pending.Adapter) && pending.Adapter.IsInputEnabled
         && ReferenceEquals(pending.Adapter.SnapshotForTesting, pending.Snapshot)
         && pending.Adapter.InputSequenceForTesting == pending.Input
@@ -104,6 +140,27 @@ public sealed partial class MapControl
         if (!ReferenceEquals(_postedPanCenter, pending)) return;
         _postedPanCenter = null;
         if (!ReferenceEquals(_pendingPanCenter, pending)) return;
+        if (pending.Inertia is { } run)
+        {
+            if (!IsCurrentPanCenterContext(pending)) { _pendingPanCenter = null; return; }
+            if (!CanSubmitPendingPanCenter(pending) || pending.Adapter.GetAcquisitionRequest() is not { } request) return;
+            _pendingPanCenter = null;
+            if (!NeedsInertiaPanBuffer(run)) return;
+            var predicted = PredictInertiaPanCenter(run);
+            if (pending.Adapter.IsCurrentPanBufferCenter(predicted)) return;
+            var started = _animationClock.GetTimestamp();
+            if (pending.Adapter.RequestPanBuffer(predicted, () =>
+                    IsCurrentPanCenterContext(pending) && CanSubmitPendingPanCenter(pending)
+                    && pending.Adapter.GetAcquisitionRequest() is { } live
+                    && live.Generation == request.Generation && live.Submission == request.Submission
+                    && ReferenceEquals(live.Snapshot, request.Snapshot))
+                && CanUseInertiaPanBuffer(run))
+            {
+                run.BufferGeneration = pending.Adapter.PanBufferGeneration;
+                run.BufferStarted = started;
+            }
+            return;
+        }
         if (!IsCurrentPanCenterContext(pending) || _panInputCenter != pending.Center)
         {
             _pendingPanCenter = null;

@@ -5,6 +5,7 @@ using Avalonia.Rendering.Composition;
 using Avalonia.Skia;
 using Avalonia.Threading;
 using Mosaica.Control;
+using Mosaica.Core;
 using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia;
@@ -87,7 +88,15 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn) : C
         using (var lease = packet.Images.TryAcquire())
         {
             if (lease is null) return false;
-            PresentationRenderer.Render(packet, lease, canvas);
+            if (packet.DrawEligibility is { } eligibility)
+            {
+                if (!eligibility.TryDraw(() =>
+                    {
+                        PresentationRenderer.Render(packet, lease, canvas);
+                        packet.RecordInertiaDrawn?.Invoke(packet, lease);
+                    })) return false;
+            }
+            else PresentationRenderer.Render(packet, lease, canvas);
         }
         if (packet.Stamp.Revision > _postedRevision)
         {

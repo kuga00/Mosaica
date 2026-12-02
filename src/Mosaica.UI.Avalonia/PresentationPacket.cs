@@ -21,14 +21,27 @@ internal sealed class PresentationImages : IDisposable
     internal SKImage Geometry => _geometry ?? throw new InvalidOperationException("A tile scene has no whole-frame image.");
     internal SKImage? Labels { get; }
     internal SkiaTileImageScene.Reference? Scene { get; }
+    internal bool IsBackgroundOnly => _geometry is null && Scene is null;
+
+    private PresentationImages() { }
+
+    internal static PresentationImages CreateBackground() => new();
 
     private PresentationImages(IDisposable reference, SKImage geometry, SKImage? labels)
     { _reference = reference; _geometry = geometry; Labels = labels; }
 
-    private PresentationImages(SkiaTileImageScene.Reference scene)
-    { _reference = scene; Scene = scene; }
+    private PresentationImages(SkiaTileImageScene.Reference scene, IDisposable? owner = null)
+    { _reference = owner ?? scene; Scene = scene; }
 
     internal static PresentationImages Create(SkiaTileImageScene scene) => new(scene.AcquireReference());
+    internal static PresentationImages FromSceneReference(SkiaTileImageScene.Reference reference) => new(reference);
+
+    internal static PresentationImages Borrow(PresentationLifetime<PresentationImages>.Lease lease)
+    {
+        if (lease.Value.IsBackgroundOnly) { lease.Dispose(); return CreateBackground(); }
+        if (lease.Value.Scene is { } scene) return new(scene, lease);
+        return new(lease, lease.Value.Geometry, lease.Value.Labels);
+    }
 
     internal static PresentationImages? TryCreate(AcceptedFrameLifetime lifetime)
     {
@@ -70,6 +83,10 @@ internal sealed record PresentationPacket(
     internal MapSnapshot? InputSnapshot { get; init; }
     internal LngLat? InputVisualCenter { get; init; }
     internal ProjectedOverlayPlan? OverlayPlan { get; init; }
+    internal PanPreviewDisplayEligibility? DrawEligibility { get; init; }
+    internal Action<PresentationPacket, PresentationLifetime<PresentationImages>.Lease>? RecordInertiaDrawn { get; init; }
+    internal Action<SKCanvas, SizeD>? InertiaBackground { get; init; }
+    internal PresentationRect? InertiaSceneCoverage { get; init; }
 
     internal static ProjectedOverlayPlan? PrepareOverlay(MapSnapshot? snapshot, ViewportSnapshot viewport)
     {
@@ -122,13 +139,22 @@ internal static class PresentationRenderer
         {
             var size = packet.Position.LogicalSize;
             canvas.ClipRect(SKRect.Create(0, 0, (float)size.Width, (float)size.Height));
+            if (lease.Value.IsBackgroundOnly)
+            {
+                SkiaBackgroundRenderer.DrawOutside(canvas, size, null, packet.InertiaBackground);
+                return;
+            }
             if (lease.Value.Scene is { } scene)
             {
+                var coverage = packet.InertiaSceneCoverage?.ToSkia();
+                if (coverage is not null)
+                    SkiaBackgroundRenderer.DrawOutside(canvas, size, coverage, packet.InertiaBackground);
                 var sceneSave = canvas.Save();
                 try
                 {
                     // Avalonia already supplies logical→physical DPI; scene.Draw
                     // projects physical coordinates, exactly as the former scene operation.
+                    if (coverage is { } area) canvas.ClipRect(area);
                     canvas.Scale((float)(1 / packet.Viewport.Metrics.DeviceScale));
                     scene.Draw(canvas, packet.Viewport);
                 }
@@ -136,6 +162,7 @@ internal static class PresentationRenderer
             }
             else
             {
+                SkiaBackgroundRenderer.DrawOutside(canvas, size, packet.Destination.ToSkia(), packet.InertiaBackground);
                 canvas.DrawImage(lease.Value.Geometry, packet.Source.ToSkia(), packet.Destination.ToSkia());
                 if (packet.ShowLabels && lease.Value.Labels is { } labels)
                 {

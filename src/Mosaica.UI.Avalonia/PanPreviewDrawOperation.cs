@@ -428,6 +428,9 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
     private readonly Point _offset;
     private readonly ReadyPreviewDisplay? _display;
     private readonly PreviewRenderMapping? _mapping;
+    private readonly PanPreviewDisplayEligibility? _motionEligibility;
+    private readonly Action? _recordInertiaDrawn;
+    private readonly Action<SKCanvas, SizeD>? _inertiaBackground;
     private Action? _drawSucceeded;
     private readonly FrameTraceContext? _traceContext;
     private readonly Action<FrameTraceRecord>? _trace;
@@ -446,7 +449,9 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
         FrameTraceContext? traceContext = null,
         Action<FrameTraceRecord>? trace = null,
         ReadyPreviewDisplay? display = null,
-        PreviewRenderMapping? mapping = null)
+        PreviewRenderMapping? mapping = null,
+        PanPreviewDisplayEligibility? motionEligibility = null, Action? recordInertiaDrawn = null,
+        Action<SKCanvas, SizeD>? inertiaBackground = null)
     {
         _preview = preview ?? throw new ArgumentNullException(nameof(preview));
         if (!preview.TryAcquire()) throw new ObjectDisposedException(nameof(preview));
@@ -455,6 +460,9 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
         _trace = trace;
         _display = display;
         _mapping = mapping;
+        _motionEligibility = motionEligibility;
+        _recordInertiaDrawn = recordInertiaDrawn;
+        _inertiaBackground = inertiaBackground;
         _drawSucceeded = mapping?.DrawSucceeded;
         Bounds = new Rect(0, 0, visibleSize.Width, visibleSize.Height);
     }
@@ -538,6 +546,9 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
             drawn = TryDraw(() =>
             {
                 if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
+                SkiaBackgroundRenderer.DrawOutside(canvas, new(Bounds.Width, Bounds.Height),
+                    SKRect.Create((float)imageRect.X, (float)imageRect.Y, (float)imageRect.Width, (float)imageRect.Height),
+                    _inertiaBackground);
                 canvas.DrawImage(
                     _preview.Image,
                     SKRect.Create(
@@ -545,6 +556,7 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
                         (float)imageRect.Y,
                         (float)imageRect.Width,
                         (float)imageRect.Height));
+                _recordInertiaDrawn?.Invoke();
             });
         }
         finally
@@ -563,7 +575,15 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
             preview.RasterBounds.Width,
             preview.RasterBounds.Height);
 
-    private bool TryDraw(Action draw) => _mapping is { } mapping
+    private bool TryDraw(Action draw)
+    {
+        if (_motionEligibility is not { } motion) return TryDrawPreview(draw);
+        var drawn = false;
+        motion.TryDraw(() => drawn = TryDrawPreview(draw));
+        return drawn;
+    }
+
+    private bool TryDrawPreview(Action draw) => _mapping is { } mapping
         ? mapping.Eligibility.TryDraw(() => mapping.SourceEligibility.TryDraw(() => _preview.TryDrawIfEligible(draw)))
         : _display is { } display
         ? display.Eligibility.TryDraw(() => _preview.TryDrawIfEligible(draw))

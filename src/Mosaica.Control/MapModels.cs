@@ -321,12 +321,15 @@ internal enum MapInputOriginOutcome
     Superseded,
 }
 
+internal enum InputRejectionReason { Unspecified, ConditionalCameraVersionMismatch, ConditionalCameraCancelledBeforeSend }
+
 internal readonly record struct MapInputOriginResult(
     ulong InputSequence,
     MapInputOriginOutcome Outcome,
     ulong Revision,
     MapCamera Camera,
-    MapViewport Viewport)
+    MapViewport Viewport,
+    InputRejectionReason RejectionReason = InputRejectionReason.Unspecified)
 {
     internal static MapInputOriginResult Changed(ulong inputSequence, MapSnapshot snapshot) =>
         new(inputSequence, MapInputOriginOutcome.Changed, snapshot.Revision, snapshot.Camera, snapshot.Viewport);
@@ -334,8 +337,9 @@ internal readonly record struct MapInputOriginResult(
     internal static MapInputOriginResult NoOp(ulong inputSequence) =>
         new(inputSequence, MapInputOriginOutcome.NoOp, 0, default, default);
 
-    internal static MapInputOriginResult Rejected(ulong inputSequence) =>
-        new(inputSequence, MapInputOriginOutcome.Rejected, 0, default, default);
+    internal static MapInputOriginResult Rejected(ulong inputSequence,
+        InputRejectionReason reason = InputRejectionReason.Unspecified) =>
+        new(inputSequence, MapInputOriginOutcome.Rejected, 0, default, default, reason);
 
     internal static MapInputOriginResult Superseded(ulong inputSequence, MapSnapshot snapshot) =>
         new(inputSequence, MapInputOriginOutcome.Superseded, snapshot.Revision, snapshot.Camera, snapshot.Viewport);

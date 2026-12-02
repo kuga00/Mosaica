@@ -6,6 +6,7 @@ using Mosaica.Core;
 using Mosaica.Control;
 using Mosaica.Rendering.Skia;
 using Mosaica.Style;
+using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia;
 
@@ -114,13 +115,15 @@ public sealed partial class MapControl
                 _tilePreviewAdapter = adapter;
                 eligibility.Update(target);
                 if (!HasCompositionPresentationForTesting || DirectAdapterFramesForTesting)
+                {
                     operation = new RetainedTileDrawOperation(_tilePreviewScene!.AcquireReference(),
                         Bounds.Size, eligibility, drawnViewport =>
                     {
                         if (!eligibility.IsEligible) return;
                         Interlocked.Increment(ref RetainedTilePreviewDrawsForTesting);
                         RetainedTilePreviewViewportForTesting = drawnViewport;
-                    });
+                    }, GetInertiaPacketEligibility());
+                }
                 displayedScene = _tilePreviewScene;
             }
             if (!work.IsValid || !adapter.IsFrameCurrent(work.Candidate.Identity))
@@ -142,6 +145,48 @@ public sealed partial class MapControl
             return true; // Never overlay old geometry after a possibly accepted handoff.
         }
         finally { operation?.Dispose(); acquired?.Dispose(); retired?.Dispose(); }
+    }
+
+    private void KeepInertiaTileBasis(PanInertiaRun run)
+    {
+        lock (_tilePreviewGate)
+        {
+            if (_tilePreviewScene is not { } scene || _tilePreviewWork is not { IsValid: true } work
+                || !ReferenceEquals(scene, _compositionResourceIdentity)
+                    && (!DirectAdapterFramesForTesting || RetainedTilePreviewViewportForTesting is null)
+                || !CanKeepTilePreviewDisplay(work, GetInputViewport())) return;
+            // Move the already visible scene out of the finishing drag worker.
+            // That worker may drain without replacing the visible basis.
+            run.TileBasis = (scene, work.Candidate.Frame.Viewport);
+            _tilePreviewScene = null;
+            _tilePreviewWork = null;
+        }
+    }
+
+    private static void ReleaseInertiaTileBasis(PanInertiaRun run)
+    {
+        var basis = run.TileBasis;
+        run.TileBasis = null;
+        basis?.Scene.Dispose();
+    }
+
+    private bool RenderInertiaTileBasis(DrawingContext context, PanInertiaRun run)
+    {
+        if (run.TileBasis is not { } basis) return false;
+        var target = GetInputViewport();
+        if (!RetainedImageTransform.TryCreate(basis.Source, target, out var transform)
+            || !transform.Intersects(Bounds.Size)) return false;
+        var rect = transform.Destination;
+        var coverage = new PresentationRect(rect.X, rect.Y, rect.Width, rect.Height);
+        if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
+            return SendCompositionScene(basis.Scene, target, run.Snapshot, coverage);
+        var operation = new RetainedTileDrawOperation(basis.Scene.AcquireReference(), Bounds.Size,
+            new RetainedTileDisplayState(target), _ => { }, GetInertiaPacketEligibility(), run.Background, coverage,
+            (drawn, scene) => run.RecordDirect(WebMercator.Unproject(drawn.Camera.CenterWorld), drawn,
+                PresentationImages.FromSceneReference(scene.Duplicate()), sceneCoverage: coverage));
+        try { (RetainedTileSinkForTesting ?? context.Custom)(operation); }
+        catch { operation.Dispose(); throw; }
+        return true;
     }
 }
 
@@ -183,7 +228,9 @@ internal sealed class RetainedTileDisplayState(ViewportSnapshot viewport)
 
 internal sealed class RetainedTileDrawOperation(SkiaTileImageScene.Reference reference,
     Size visible, RetainedTileDisplayState eligibility,
-    Action<ViewportSnapshot> drawn) : ICustomDrawOperation
+    Action<ViewportSnapshot> drawn, PanPreviewDisplayEligibility? motionEligibility = null,
+    Action<SKCanvas, SizeD>? inertiaBackground = null, PresentationRect? inertiaCoverage = null,
+    Action<ViewportSnapshot, SkiaTileImageScene.Reference>? inertiaDrawn = null) : ICustomDrawOperation
 {
     private readonly object _gate = new();
     private bool _disposed;
@@ -201,7 +248,10 @@ internal sealed class RetainedTileDrawOperation(SkiaTileImageScene.Reference ref
         {
             if (_disposed || !eligibility.IsEligible) return;
             if (feature is null) return;
-            eligibility.TryDraw(viewport =>
+            if (motionEligibility is null) DrawEligible();
+            else motionEligibility.TryDraw(DrawEligible);
+
+            void DrawEligible() => eligibility.TryDraw(viewport =>
             {
                 using var lease = feature.Lease();
                 var canvas = lease.SkCanvas;
@@ -209,12 +259,19 @@ internal sealed class RetainedTileDrawOperation(SkiaTileImageScene.Reference ref
                 try
                 {
                     canvas.ClipRect(SkiaSharp.SKRect.Create(0, 0, (float)visible.Width, (float)visible.Height));
+                    if (inertiaCoverage is { } covered)
+                    {
+                        var area = covered.ToSkia();
+                        SkiaBackgroundRenderer.DrawOutside(canvas, new(visible.Width, visible.Height), area, inertiaBackground);
+                        canvas.ClipRect(area);
+                    }
                     // Avalonia's canvas already has logical->physical DPI. Scene projection is physical.
                     canvas.Scale((float)(1 / viewport.Metrics.DeviceScale));
                     reference.Draw(canvas, viewport);
                 }
                 finally { canvas.RestoreToCount(save); }
                 drawn(viewport);
+                inertiaDrawn?.Invoke(viewport, reference);
             });
         }
     }

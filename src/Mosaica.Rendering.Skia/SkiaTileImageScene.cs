@@ -175,6 +175,18 @@ internal sealed class SkiaTileImageScene(SkiaTileImageScene.Item[] items,
     {
         private readonly object _gate = new();
         private SkiaTileImageScene? _scene = scene;
+        internal Reference Duplicate()
+        {
+            lock (_gate)
+            {
+                var owner = _scene ?? throw new ObjectDisposedException(nameof(Reference));
+                lock (owner._gate)
+                {
+                    checked { owner._references++; }
+                    return new(owner);
+                }
+            }
+        }
         internal void Draw(SKCanvas canvas, ViewportSnapshot viewport)
         {
             lock (_gate) (_scene ?? throw new ObjectDisposedException(nameof(Reference))).Draw(canvas, viewport);

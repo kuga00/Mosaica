@@ -1034,11 +1034,23 @@ public sealed partial class D1PresentationAdapterTests
         var sceneReference=scene.GetType().GetMethod("AcquireReference",internalFlags)!.Invoke(scene,null)!;
         using(var operation=(RetainedTileDrawOperation)typeof(RetainedTileDrawOperation).GetConstructors(
             BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic).Single().Invoke(
-                [sceneReference,new Size(128,128),new RetainedTileDisplayState(view),(Action<ViewportSnapshot>)(_=>{})]))
+                [sceneReference,new Size(128,128),new RetainedTileDisplayState(view),(Action<ViewportSnapshot>)(_=>{}),null,null,null,null]))
             operation.RenderForTesting(feature);
         using var pixels=feature.Snapshot();
         Assert.Equal(SKColors.Red,pixels.GetPixel((int)(50*dpi),(int)(64*dpi)));
         Assert.Equal(InjectedSkiaFeature.Sentinel,pixels.GetPixel((int)(110*dpi),(int)(110*dpi)));
+        var croppedSceneReference=scene.GetType().GetMethod("AcquireReference",internalFlags)!.Invoke(scene,null)!;
+        using var inertiaFeature=new InjectedSkiaFeature(128,128,dpi);
+        using(var operation=(RetainedTileDrawOperation)typeof(RetainedTileDrawOperation).GetConstructors(
+            BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic).Single().Invoke(
+                [croppedSceneReference,new Size(128,128),new RetainedTileDisplayState(view),(Action<ViewportSnapshot>)(_=>{}),
+                    new PanPreviewDisplayEligibility(),(Action<SKCanvas,SizeD>)((canvas,_)=>canvas.DrawColor(SKColors.Lime)),
+                    new PresentationRect(0,0,96,128),null]))
+            operation.RenderForTesting(inertiaFeature);
+        using var inertiaPixels=inertiaFeature.Snapshot();
+        Assert.Equal(SKColors.Red,inertiaPixels.GetPixel((int)(50*dpi),(int)(64*dpi)));
+        Assert.Equal(InjectedSkiaFeature.Sentinel,inertiaPixels.GetPixel((int)(90*dpi),(int)(110*dpi)));
+        Assert.Equal(SKColors.Lime,inertiaPixels.GetPixel((int)(110*dpi),(int)(110*dpi)));
         using var nativeLease=feature.Lease();
         Assert.Equal((float)dpi,nativeLease.SkCanvas.TotalMatrix.ScaleX);
         Assert.Equal((float)dpi,nativeLease.SkCanvas.TotalMatrix.ScaleY);
@@ -1065,6 +1077,36 @@ public sealed partial class D1PresentationAdapterTests
         }
         using var packetPixels = packetFeature.Snapshot();
         Assert.Equal(pixels.Pixels, packetPixels.Pixels);
+
+        if (dpi == 1.75)
+        {
+            // At this boundary the uncut red geometry crosses into the gutter.
+            // The actual composition draw must preserve scene pixels up to the
+            // logical cut and paint only the remainder, at fractional DPI.
+            var partlyCovered = new PresentationLifetime<PresentationImages>(
+                (PresentationImages)typeof(PresentationImages).GetMethod("Create",
+                    BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [scene])!);
+            try
+            {
+                var inertiaPacket = packet with
+                {
+                    Images = partlyCovered,
+                    InertiaSceneCoverage = new PresentationRect(0, 0, 64, 128),
+                    InertiaBackground = (canvas, _) => canvas.DrawColor(SKColors.Lime),
+                };
+                var handler = new PresentationHandler(_ => { }) { PostForTesting = callback => callback() };
+                Assert.True(handler.Apply(new PresentationMessage(inertiaPacket.Stamp, inertiaPacket)));
+                using var composed = new InjectedSkiaFeature(128, 128, dpi);
+                Assert.True(handler.RenderWithFeature(composed));
+                using var composedPixels = composed.Snapshot();
+                SKColor Pixel(int x, int y) => composedPixels.GetPixel((int)(x * dpi), (int)(y * dpi));
+                Assert.Equal(SKColors.Red, Pixel(63, 64));
+                Assert.Equal(SKColors.Lime, Pixel(65, 64)); // No red scene pixels past the clip.
+                Assert.Equal(InjectedSkiaFeature.Sentinel, Pixel(63, 110)); // No background under the scene.
+                Assert.Equal(SKColors.Lime, Pixel(65, 110));
+            }
+            finally { partlyCovered.Close(); }
+        }
     }
 
     [Theory]
@@ -6680,7 +6722,9 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink!, collector, out registration));
             try
             {
-                var control = new MapControl { Width = 256, Height = 256 };
+                var clock = new InertiaClock();
+                var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock)
+                    { Width = 256, Height = 256 };
                 var window = new Window { Width = 256, Height = 256, Content = control, Background = Brushes.White };
                 try
                 {
@@ -6823,6 +6867,7 @@ public sealed partial class D1PresentationAdapterTests
                         window.MouseMove(new Point(176, 128));
                         AssertFirstReversalCapture(157, 161);
 
+                        clock.Advance(170);
                         window.MouseUp(new Point(176, 128), MouseButton.Left);
                         pointerDown = false;
                         await Eventually(() => model.Snapshot.Revision > bufferRevision
@@ -9528,7 +9573,8 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            var clock = new InertiaClock();
+            var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock);
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;
@@ -9569,6 +9615,7 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.InRange(RedRowCenterAtX(second, 32) - initialRow, 15, 17);
                 Assert.Equal(initialSequence, adapter.InputSequenceForTesting);
 
+                clock.Advance(170);
                 window.MouseUp(new Point(32, 48), MouseButton.Left);
                 Assert.Equal(initialSequence + 1, adapter.InputSequenceForTesting);
                 await Eventually(() =>
@@ -10848,7 +10895,8 @@ public sealed partial class D1PresentationAdapterTests
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            var control = new MapControl();
+            var clock = new InertiaClock();
+            var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock);
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
@@ -10893,6 +10941,7 @@ public sealed partial class D1PresentationAdapterTests
                         && preview.Camera.CenterWorld == adapter.SessionViewportForTesting.Camera.CenterWorld;
                 });
                 Assert.Equal(sequence, adapter.InputSequenceForTesting);
+                clock.Advance(170);
                 window.MouseUp(new Point(160 + 2 * recenterDistance, 160), MouseButton.Left);
                 Assert.Equal(sequence + 1, adapter.InputSequenceForTesting);
                 await Eventually(() =>
@@ -13593,7 +13642,7 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     private static Setup CreatePixelContent(string id, string color, string credit, byte[]? tile = null,
-        bool includeEmptySymbol = false, TilePyramidSpec? pyramid = null)
+        bool includeEmptySymbol = false, TilePyramidSpec? pyramid = null, string? background = null)
     {
         var json = $$"""
             {
@@ -13615,6 +13664,9 @@ public sealed partial class D1PresentationAdapterTests
         if (includeEmptySymbol)
             json = json.Replace("\"layers\": [", "\"layers\": [{\"id\":\"empty-symbol\",\"type\":\"symbol\",\"source\":\""
                 + id + "\",\"source-layer\":\"roads\",\"layout\":{\"text-field\":\"\"}},", StringComparison.Ordinal);
+        if (background is not null)
+            json = json.Replace("\"layers\": [", "\"layers\": [{\"id\":\"background\",\"type\":\"background\",\"paint\":{\"background-color\":\""
+                + background + "\"}},", StringComparison.Ordinal);
         var context = StyleDocumentContext.Load(
             Encoding.UTF8.GetBytes(json),
             new StyleBaseLocation("base"));

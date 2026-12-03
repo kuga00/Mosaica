@@ -115,7 +115,7 @@ public sealed partial class MapControl
 
     // True includes a pending/null result: callers must not race an acquisition
     // from Render, even if the visible preview becomes ineligible meanwhile.
-    private bool TryAcquirePanFrame(out AdapterFrameCandidate? candidate, bool panBufferOnly = false)
+    private bool TryAcquirePanFrame(out AdapterFrameCandidate? candidate, bool panBufferOnly = false, ResumedDrag? resumed = null)
     {
         candidate = null;
         _acquisitionDisplayUnavailable = false;
@@ -125,11 +125,12 @@ public sealed partial class MapControl
         // no usable pixels on screen.
         var inertiaPanBuffer = panBufferOnly && _panInertia is { } run && CanUseInertiaPanBuffer(run)
             && adapter.PanBufferGeneration is not null;
+        var resumedPanBuffer = resumed is not null;
         if (_frameAcquisition is { } work)
         {
             if (work.Task?.IsCompleted != true)
             {
-                if (!inertiaPanBuffer && !CanDisplayAcquisitionPreview())
+                if (!inertiaPanBuffer && !resumedPanBuffer && !CanDisplayAcquisitionPreview())
                 {
                     work.Invalidate(abandonBuffer: true);
                     _acquisitionDisplayUnavailable = true;
@@ -145,7 +146,7 @@ public sealed partial class MapControl
                 _failedAcquisition = work.Request;
                 _failedAcquisitionEpoch = work.Epoch;
                 // Do not retry a failed acquisition without a new request.
-                if (request != work.Request) return TryAcquirePanFrame(out candidate, panBufferOnly);
+                if (request != work.Request) return TryAcquirePanFrame(out candidate, panBufferOnly, resumed);
                 _acquisitionDisplayUnavailable = !CanDisplayAcquisitionPreview();
                 return true;
             }
@@ -170,7 +171,7 @@ public sealed partial class MapControl
                 && result.Frame.Viewport.Metrics.DeviceScale == work.Scale
                 && result.Frame.Viewport.Metrics.LogicalSize.Width >= Bounds.Width
                 && result.Frame.Viewport.Metrics.LogicalSize.Height >= Bounds.Height
-                && (inertiaPanBuffer || PanPreviewViewportIntersects(result.Frame.Viewport, _panPreviewVisualCenter ?? Center));
+                && (inertiaPanBuffer || resumedPanBuffer || PanPreviewViewportIntersects(result.Frame.Viewport, _panPreviewVisualCenter ?? Center));
             if (current)
             {
                 candidate = result;
@@ -202,7 +203,7 @@ public sealed partial class MapControl
             _acquisitionDisplayUnavailable = !CanDisplayAcquisitionPreview();
             return true;
         }
-        if (!inertiaPanBuffer && !CanDisplayAcquisitionPreview()) return false;
+        if (!inertiaPanBuffer && !resumedPanBuffer && !CanDisplayAcquisitionPreview()) return false;
         if (request is not { } next) return true;
         if (panBufferOnly && adapter.PanBufferGeneration != next.Generation) return true;
         if (_lastAcquisition == next && ReferenceEquals(_lastAcquisitionEpoch, _panInteractionEpoch)) return true;
@@ -244,6 +245,7 @@ public sealed partial class MapControl
 
     internal void ResumeFrameAcquisition()
     {
+        if (_resumedDrag is not null) RequestAdapterInvalidateSafe();
         if (_frameAcquisition?.Task?.IsCompleted == true) RequestAdapterInvalidateSafe();
         ResumeWheelFrameAcquisition();
     }

@@ -865,7 +865,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         try { RenderCore(context); }
         finally
         {
-            if (--_presentationRenderDepth == 0) PostPendingPanCenterAfterRender();
+            if (--_presentationRenderDepth == 0)
+            {
+                PostPendingPanCenterAfterRender();
+                PostResumedPanBufferAfterRender();
+            }
         }
     }
 
@@ -1013,6 +1017,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         var current = e.GetPosition(this);
+        if (current != _previousPointer && !TryResumeDragPreview())
+        {
+            e.PreventGestureRecognition();
+            e.Handled = true;
+            return;
+        }
         if (current != _previousPointer) ClearInertiaRelease();
         RecordPanInertiaSample(e.Pointer, _previousPointer, current);
         var viewport = GetInputViewport();
@@ -1042,7 +1052,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             MovePanPreviewVisualCenter(_previousPointer, current);
             _panPreviewCenter = requestedCenter;
-            MaybeRequestPanBuffer();
+            if (_resumedDrag is { } resumed) QueueResumedPanBuffer(resumed);
+            else MaybeRequestPanBuffer();
             RequestInvalidate();
         }
         else
@@ -1953,6 +1964,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
     {
+        EndResumedDrag(keepPreview: ordinaryRelease);
         if (!ordinaryRelease || _compositionHandler?.PressHold is { HasMoved: false }) ClearPressPresentationHold();
         CancelDoubleClickCandidate();
         if (EndPanInertia(commit: false)) return;
@@ -2061,6 +2073,15 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     internal void RetireTemporaryPanPreviewForAppliedSnapshot(MapSnapshot snapshot)
     {
+        if (_resumedDrag is { } resumed)
+        {
+            if (MatchesResumedStop(resumed, snapshot))
+            {
+                InvalidatePanBufferGeneration(snapshot, preserveSingle: true);
+                return; // Keep only the preview and latest intent, not the old acquisition.
+            }
+            EndResumedDrag();
+        }
         CheckPressPresentationCompatibility(snapshot);
         if (_compositionHandler?.PressHold is { } press
             && _presentationAdapter?.SnapshotForTesting is { } previous && snapshot.Camera != previous.Camera

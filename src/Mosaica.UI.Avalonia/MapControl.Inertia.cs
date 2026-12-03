@@ -204,6 +204,7 @@ public sealed partial class MapControl
             return false;
         var basis = new ViewportSnapshot(CreateCamera(visualCenter, preview.Viewport.Camera.Zoom), preview.Viewport.Metrics);
         var run = new PanInertiaRun(adapter, _panInteractionEpoch, initial, snapshot, basis, motion, now, visualCenter, dragEnd);
+        EndResumedDrag(keepPreview: true);
         CancelInertiaHandoff();
         run.Handoff.Move(WebMercator.Project(visualCenter));
         Volatile.Write(ref _inertiaHandoff, run.Handoff);

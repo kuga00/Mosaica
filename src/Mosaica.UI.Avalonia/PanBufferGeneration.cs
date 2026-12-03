@@ -60,6 +60,8 @@ public sealed partial class MapControl
         internal Task? Task { get; set; }
         internal Exception? Error { get; set; }
         internal ProgressCapture? Progress { get; init; }
+        internal ResumedDrag? Resumed { get; init; }
+        internal long CapacityVersion;
         internal bool IsValid { get { lock (_gate) return !_invalid; } }
 
         internal void Store(PanPreviewImage image)
@@ -212,13 +214,14 @@ public sealed partial class MapControl
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
-    private void StartPanBufferGeneration(AdapterFrameCandidate candidate, FrameTraceContext? trace)
+    private void StartPanBufferGeneration(AdapterFrameCandidate candidate, FrameTraceContext? trace, ResumedDrag? resumed = null)
     {
         // Both arms of the existing complete-preview branch use this path:
         // a recentered pan-buffer candidate, or a current equal-viewport frame.
         var lifetime = new AcceptedFrameLifetime(candidate.Frame);
         var owner = lifetime.AcquireOwnerReference();
-        var work = new PanBufferWork(_presentationAdapter!, candidate, lifetime, Bounds.Size, GetRenderScaling());
+        var work = new PanBufferWork(_presentationAdapter!, candidate, lifetime, Bounds.Size, GetRenderScaling())
+        { Resumed = resumed };
         StartPanWork(work, owner, trace);
     }
 
@@ -244,7 +247,24 @@ public sealed partial class MapControl
                         else
                         {
                             if (work.IsValid) BeforePanBufferCaptureForTesting?.Invoke(work.Lifetime);
-                            if (work.IsValid) work.Store(PanPreviewImage.Capture(work.Lifetime, work.Candidate.Snapshot, trace, isObsolete: () => !work.IsValid));
+                            if (work.IsValid)
+                            {
+                                work.CapacityVersion = _separatedImageBudget.ReleaseVersion;
+                                var image = PanPreviewImage.Capture(work.Lifetime, work.Candidate.Snapshot, trace,
+                                    isObsolete: () => !work.IsValid,
+                                    sharedBudget: work.Resumed is null ? null : _separatedImageBudget);
+                                try
+                                {
+                                    if (work.Resumed is not null)
+                                    {
+                                        owner.Dispose(); // Release the buffered intermediate before shrinking the reservation.
+                                        image.ImageReservation!.ReduceTo((long)image.Image.Width * image.Image.Height);
+                                    }
+                                    work.Store(image);
+                                    image = null;
+                                }
+                                finally { image?.Dispose(); }
+                            }
                         }
                     }
                     finally { owner.Dispose(); }
@@ -332,6 +352,18 @@ public sealed partial class MapControl
             var candidate = work.Candidate;
             var viewport = candidate.Frame.Viewport;
             var inertia = _panInertia;
+            if (work.Resumed is { } resumed && !IsResumedBufferCurrent(resumed, candidate))
+            {
+                // An invalidation can overtake rasterization without changing
+                // the requested center. Let the latest tuple request it again.
+                if (IsResumedDragCurrent(resumed)) resumed.NeedsFreshSubmission = true;
+                return;
+            }
+            if (work.Resumed is { } waiting && work.Error is PanResumeCapacityException)
+            {
+                WaitForResumedCapacity(waiting, work.CapacityVersion);
+                return;
+            }
             if (inertia is { BufferStarted: { } started } && CanUseInertiaPanBuffer(inertia)
                 && inertia.BufferGeneration == candidate.Identity.SessionGeneration && work.Error is null)
             {
@@ -346,7 +378,9 @@ public sealed partial class MapControl
                 && Bounds.Size == work.Bounds
                 && GetRenderScaling() == work.Scale && Zoom == viewport.Camera.Zoom
                 && viewport.Camera.BearingDegrees == 0 && viewport.Camera.PaddingLogical == Insets.Zero
-                && work.Adapter.IsFrameCurrent(candidate.Identity);
+                && (work.Resumed is { } current
+                    ? IsResumedBufferCurrent(current, candidate)
+                    : work.Adapter.IsFrameCurrent(candidate.Identity));
             if (work.Error is { } error)
             {
                 if (trace is { } failedTrace)
@@ -379,6 +413,8 @@ public sealed partial class MapControl
             RetireTilePreview(invalidateDisplay: !keepDisplay);
             work.Invalidate();
             work.Adapter.CompletePanBufferCandidate(work.Candidate.Identity.SessionGeneration);
+            if (work.Resumed is { } live && IsResumedDragCurrent(live) && work.Error is null)
+                QueueResumedPanBuffer(live);
             // The shared slot is reclaimed only after the async Task's final cleanup.
         }
     }

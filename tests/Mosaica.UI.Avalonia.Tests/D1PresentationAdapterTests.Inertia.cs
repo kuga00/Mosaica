@@ -699,6 +699,286 @@ public sealed partial class D1PresentationAdapterTests
         });
 
     [Theory]
+    [InlineData("ordinary")]
+    [InlineData("apply-wait")]
+    [InlineData("capacity")]
+    [InlineData("late-disjoint")]
+    public Task ResumedDragReplenishesWithoutSynchronousFrames(string path) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create(zoom: path == "late-disjoint" ? 4 : 2);
+            f.ReleaseFast(delta: 4);
+            f.Clock.Step(40);
+            Assert.True(f.Render());
+            var drawn = f.Control.CompositionPacketForTesting!;
+            var source = f.Control.PanPreviewImageForTesting;
+            Assert.NotNull(source);
+            var sourceImage = source.Image;
+            var sourcePixels = (long)sourceImage.Width * sourceImage.Height;
+            using var heldSource = path == "capacity" ? drawn.Images.TryAcquire() : null;
+            var movedBeforeApply = false;
+            var postsBeforeApply = 0;
+            var beforePromotion = f.Control.SeparatedPixelsForTesting;
+            var wasAccounted = source.ImageReservation is not null;
+            if (path == "apply-wait")
+                f.Adapter.BeforeApplyOnUiForTesting = snapshot =>
+                {
+                    if (snapshot.InputOriginSequence is null || f.ActivePointer is null || movedBeforeApply) return;
+                    movedBeforeApply = true;
+                    f.Control.PanCenterPostForTesting = _ => postsBeforeApply++;
+                    try
+                    {
+                        for (var i = 1; i <= 12; i++)
+                        {
+                            // Headless MouseMove pumps dispatcher jobs, which can
+                            // publish another Apply before this callback returns.
+                            var position = f.Control.TranslatePoint(new Point(100 + i * 24, 160), f.Window)!.Value;
+                            f.Control.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, f.Control,
+                                f.ActivePointer!, f.Window, position, (ulong)i,
+                                new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.Other),
+                                KeyModifiers.None));
+                        }
+                        f.Render();
+                    }
+                    finally { f.Control.PanCenterPostForTesting = null; }
+                };
+            f.Window.MouseDown(new Point(100, 160), MouseButton.Left);
+            Assert.NotNull(f.Control.CompositionHandlerForTesting!.PressHold);
+            var input = f.Adapter.InputSequenceForTesting;
+            var sync = 0;
+            f.Adapter.BeforeSynchronousFrameCandidateAcquisitionForTesting = () => sync++;
+            using var unblock = new ManualResetEventSlim();
+            using var unblockLatest = new ManualResetEventSlim();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var calls = 0;
+            if (path == "late-disjoint")
+                f.Control.BeforePanBufferCaptureForTesting = _ =>
+                {
+                    var call = Interlocked.Increment(ref calls);
+                    if (call == 1) entered.TrySetResult();
+                    var gate = call == 1 ? unblock : unblockLatest;
+                    if (!gate.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                };
+            if (path == "apply-wait")
+            {
+                await Eventually(() => movedBeforeApply);
+                f.Adapter.BeforeApplyOnUiForTesting = null;
+                Assert.Equal(0, postsBeforeApply);
+            }
+            else f.Window.MouseMove(new Point(124, 160));
+            var budgeted = f.Control.SeparatedPixelsForTesting;
+            using var reservation = path == "capacity" ? f.Control.ReserveResumedCapacityForTesting(1) : null;
+            if (path != "apply-wait")
+                for (var i = 2; i <= 12; i++)
+                    f.Window.MouseMove(new Point(100 + i * 24, 160));
+            var center = Assert.IsType<LngLat>(f.Control.PanPreviewVisualCenterForTesting);
+            var initial = Assert.IsType<PanPreviewImage>(f.Control.PanPreviewImageForTesting);
+            Assert.Same(sourceImage, initial.Image);
+            var dx = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, drawn.Position.Zoom));
+            Assert.InRange(Math.Abs(WebMercator.Project(center).X - (drawn.Position.Center.X - 288 * dx)), 0, 1e-5);
+            if (path == "capacity")
+            {
+                Assert.NotNull(heldSource);
+                var sharedReservation = Assert.IsType<RetainedImageBudget.Reservation>(source.ImageReservation);
+                Assert.Same(sharedReservation, initial.ImageReservation);
+                Assert.Equal(sourcePixels, sharedReservation.Pixels);
+                Assert.InRange(budgeted, sourcePixels, beforePromotion + (wasAccounted ? 0 : sourcePixels));
+                Assert.NotNull(reservation);
+                await Eventually(() => { f.Render(); return f.Control.ResumedDragWaitingForCapacityForTesting; });
+                Assert.Same(initial, f.Control.PanPreviewImageForTesting);
+                Assert.Equal(0, sync);
+                reservation.Dispose();
+            }
+            if (path == "late-disjoint")
+            {
+                try
+                {
+                    await Eventually(() => { f.Render(); return entered.Task.IsCompleted; });
+                    f.Window.MouseMove(new Point(1900, 160));
+                    Assert.False(f.Control.PanPreviewIntersectsForTesting);
+                    f.Render();
+                    Assert.Equal(0, sync);
+                }
+                finally { unblock.Set(); }
+                center = Assert.IsType<LngLat>(f.Control.PanPreviewVisualCenterForTesting);
+                try
+                {
+                    await Eventually(() => { f.Render(); return Volatile.Read(ref calls) >= 2; });
+                    Assert.Same(initial, f.Control.PanPreviewImageForTesting);
+                }
+                finally { unblockLatest.Set(); }
+            }
+            await Eventually(() =>
+            {
+                if (!f.Render() || f.Control.PanPreviewImageForTesting is not { } replacement
+                    || ReferenceEquals(initial, replacement) || f.Control.CompositionPacketForTesting is not { } packet
+                    || f.Control.CompositionDrawnRevisionForTesting != packet.Stamp.Revision) return false;
+                using var images = packet.Images.TryAcquire();
+                return ReferenceEquals(images?.Value.Geometry, replacement.Image);
+            });
+            Assert.Equal(center, f.Control.PanPreviewVisualCenterForTesting);
+            Assert.Equal(input, f.Adapter.InputSequenceForTesting);
+            Assert.Equal(0, sync);
+            Assert.NotNull(f.ActivePointer);
+            if (path == "capacity")
+            {
+                Assert.True(f.Control.SeparatedPixelsForTesting > budgeted);
+                await f.Model.StopAsync();
+                f.DeliverCompositionMessages();
+                await Eventually(() => f.Control.SeparatedPixelsForTesting == sourcePixels);
+                heldSource!.Dispose(); // Last composition reference to the original pixels.
+                await Eventually(() => f.Control.SeparatedPixelsForTesting == 0);
+            }
+        });
+
+    [Fact]
+    public Task ResumedDragDropsMoveSupersededByCaptureLoss() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            f.ReleaseFast(delta: 4);
+            f.Clock.Step(40);
+            Assert.True(f.Render());
+            f.Window.MouseDown(new Point(100, 160), MouseButton.Left);
+            Assert.NotNull(f.Control.CompositionHandlerForTesting!.PressHold);
+            var input = f.Adapter.InputSequenceForTesting;
+            // Exercise the temporary-preview retirement message inside promotion.
+            // Without a release fallback the clear publishes an empty selection.
+            typeof(MapControl).GetMethod("ClearInertiaRelease", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(f.Control, [null]);
+            ControlField("_panPreviewDisplayEligibility").SetValue(f.Control, new PanPreviewDisplayEligibility());
+            var original = f.Control.PresentationMessageSinkForTesting!;
+            var reentered = false;
+            f.Control.PresentationMessageSinkForTesting = message =>
+            {
+                original(message);
+                if (reentered) return;
+                reentered = true;
+                f.ActivePointer!.Capture(null);
+            };
+            try
+            {
+                f.Control.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, f.Control,
+                    f.ActivePointer!, f.Control, new Point(124, 160), 2,
+                    new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.Other), KeyModifiers.None));
+            }
+            finally { f.Control.PresentationMessageSinkForTesting = original; }
+            Assert.True(reentered, $"No clear was sent. Promoted: {ControlField("_resumedDrag").GetValue(f.Control) is not null}; " +
+                $"preview: {f.Control.PanPreviewImageForTesting is not null}; position: {ControlField("_previousPointer").GetValue(f.Control)}");
+            Assert.Null(f.ActivePointer);
+            Assert.Null(ControlField("_panInputCenter").GetValue(f.Control));
+            Assert.Equal(input, f.Adapter.InputSequenceForTesting);
+            Assert.Null(f.Control.PanPreviewImageForTesting);
+        });
+
+    [Fact]
+    public Task ResumedDragDefersAcquisitionDuringCompositionTransfer() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            f.ReleaseFast(delta: 4);
+            f.Clock.Step(40);
+            Assert.True(f.Render());
+            f.Window.MouseDown(new Point(100, 160), MouseButton.Left);
+            Action? submit = null;
+            f.Control.PanCenterPostForTesting = callback => submit = callback;
+            for (var i = 1; i <= 12; i++) f.Window.MouseMove(new Point(100 + i * 24, 160));
+            var initial = Assert.IsType<PanPreviewImage>(f.Control.PanPreviewImageForTesting);
+            await Eventually(() =>
+            {
+                f.Render();
+                return submit is not null;
+            });
+            f.Control.PanCenterPostForTesting = null;
+            submit!(); // Publish the request without pumping another Render.
+            var request = Assert.IsType<AvaloniaMapPresentationAdapter.AcquisitionRequest>(f.Adapter.GetAcquisitionRequest());
+            Assert.Equal(request.Generation, f.Adapter.PanBufferGenerationForTesting);
+            Assert.Null(ControlField("_frameAcquisition").GetValue(f.Control));
+            Assert.False(f.Control.PanBufferGenerationPendingForTesting);
+            var packet = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+            var original = f.Control.PresentationMessageSinkForTesting!;
+            var reentered = false;
+            object? acquisitionDuringTransfer = null;
+            bool workerDuringTransfer = false;
+            PanPreviewImage? previewDuringTransfer = null;
+            f.Control.PresentationMessageSinkForTesting = message =>
+            {
+                original(message);
+                if (reentered) return;
+                reentered = true;
+                Assert.Equal(true, ControlField("_adapterTransferInProgress").GetValue(f.Control));
+                f.RenderWithoutDrawing(deliver: false);
+                acquisitionDuringTransfer = ControlField("_frameAcquisition").GetValue(f.Control);
+                workerDuringTransfer = f.Control.PanBufferGenerationPendingForTesting;
+                previewDuringTransfer = f.Control.PanPreviewImageForTesting;
+            };
+            try
+            {
+                typeof(MapControl).GetMethod("TransferCompositionMessage", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(f.Control, [new PresentationMessage(packet.Stamp, packet)]);
+            }
+            finally { f.Control.PresentationMessageSinkForTesting = original; }
+            Assert.True(reentered);
+            Assert.Null(acquisitionDuringTransfer);
+            Assert.False(workerDuringTransfer);
+            Assert.Same(initial, previewDuringTransfer);
+            await Eventually(() => f.Render() && !ReferenceEquals(initial, f.Control.PanPreviewImageForTesting));
+            Assert.NotNull(f.ActivePointer);
+        });
+
+    [Fact]
+    public Task ResumedDragRejectsAnIntersectingWorkerFromAnOlderSubmission() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            f.ReleaseFast(delta: 4);
+            f.Clock.Step(40);
+            Assert.True(f.Render());
+            f.Window.MouseDown(new Point(100, 160), MouseButton.Left);
+            var delayed = new TaskCompletionSource<Action>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            f.Control.PanHandoffForTesting = finish => { delayed.TrySetResult(finish); return completed.Task; };
+            try
+            {
+                for (var i = 1; i <= 12; i++) f.Window.MouseMove(new Point(100 + i * 24, 160));
+                var initial = Assert.IsType<PanPreviewImage>(f.Control.PanPreviewImageForTesting);
+                await Eventually(() => { f.Render(); return delayed.Task.IsCompleted; });
+                var work = ControlField("_panBufferWork").GetValue(f.Control)!;
+                var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                Assert.NotNull(work.GetType().GetProperty("Resumed", flags)!.GetValue(work));
+                var result = Assert.IsType<PanPreviewImage>(work.GetType().GetField("_result", flags)!.GetValue(work));
+                var old = Assert.IsType<AvaloniaMapPresentationAdapter.AcquisitionRequest>(f.Adapter.GetAcquisitionRequest());
+                var center = Assert.IsType<LngLat>(f.Control.PanPreviewVisualCenterForTesting);
+                var accepted = f.Control.AdapterFrameIdentityForTesting;
+                // Advance the session tuple behind the waiting handoff without
+                // proactively cancelling the old worker through RequestPanBuffer.
+                // This isolates rejection at the worker's final admission gate.
+                var session = f.Adapter.SessionForTesting;
+                session.SetViewportWithCorrelation(session.ViewportForTesting, default, renewPresentation: true);
+                var current = Assert.IsType<AvaloniaMapPresentationAdapter.AcquisitionRequest>(f.Adapter.GetAcquisitionRequest());
+                Assert.Same(old.Snapshot, current.Snapshot);
+                Assert.True(current.Generation > old.Generation);
+                Assert.True(current.Submission > old.Submission);
+                Assert.True(f.Control.PanPreviewIntersectsForTesting);
+                Assert.Equal(true, typeof(MapControl).GetMethod("PanPreviewIntersects", flags)!
+                    .Invoke(f.Control, [result, center]));
+                (await delayed.Task)();
+                Assert.Same(initial, f.Control.PanPreviewImageForTesting);
+                Assert.Equal(accepted, f.Control.AdapterFrameIdentityForTesting);
+                f.Control.PanHandoffForTesting = null;
+                completed.TrySetResult();
+                await Eventually(() => f.Render() && !ReferenceEquals(initial, f.Control.PanPreviewImageForTesting));
+                Assert.Equal(center, f.Control.PanPreviewVisualCenterForTesting);
+                Assert.Equal(accepted, f.Control.AdapterFrameIdentityForTesting);
+            }
+            finally
+            {
+                f.Control.PanHandoffForTesting = null;
+                completed.TrySetResult();
+            }
+        });
+
+    [Theory]
     [InlineData("draw")]
     [InlineData("release-selection")]
     [InlineData("reframed-then-empty")]

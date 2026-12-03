@@ -90,6 +90,7 @@ public sealed partial class MapControl
 
     private void EndCompositionPresentation(PresentationInvalidation reason)
     {
+        EndResumedDrag();
         ClearPressPresentationHold();
         CancelInertiaHandoff();
         ClearInertiaRelease();
@@ -163,6 +164,7 @@ public sealed partial class MapControl
 
     internal void InvalidateCompositionSelection(PresentationInvalidation reason)
     {
+        if (reason != PresentationInvalidation.Input) EndResumedDrag();
         if (reason != PresentationInvalidation.Input) ClearPressPresentationHold();
         if (reason == PresentationInvalidation.Input && CompatibleInertiaRelease() is { } release)
         {
@@ -225,6 +227,7 @@ public sealed partial class MapControl
             InvalidateWheelFrameAcquisition();
             if (!ReferenceEquals(session, _compositionSession)
                 || _presentationAdapter?.InputSequenceForTesting != sequence) return;
+            if (_resumedDrag is { } resumed && sequence != resumed.StopInput) EndResumedDrag();
             if (relativeZoom || viewport is not null) ClearPressPresentationHold();
             else
             {
@@ -634,8 +637,8 @@ public sealed partial class MapControl
             destination, target, null, attribution,
             new(target.Camera.CenterWorld, target.Camera.Zoom, visible, target.Metrics.DeviceScale),
             inputSnapshot: _adapterAcceptedSnapshot, inputVisualCenter: _panPreviewVisualCenter,
-            drawEligibility: GetInertiaPacketEligibility(), recordInertiaDrawn: GetInertiaDrawRecorder(),
-            inertiaBackground: _panInertia?.Background);
+            drawEligibility: GetInertiaPacketEligibility() ?? _resumedDrag?.Eligibility,
+            recordInertiaDrawn: GetInertiaDrawRecorder(), inertiaBackground: _panInertia?.Background);
     }
 
     private bool SendCompositionPacket(PresentationImages images, object resourceIdentity,

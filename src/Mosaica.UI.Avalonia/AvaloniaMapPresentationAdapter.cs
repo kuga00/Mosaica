@@ -852,7 +852,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         return Math.Abs(dx) <= epsilon && Math.Abs(target.Y - camera.CenterWorld.Y) <= epsilon;
     }
 
-    internal bool RequestPanBuffer(LngLat center, Func<bool>? deferredStillCurrent = null)
+    internal bool RequestPanBuffer(LngLat center, Func<bool>? deferredStillCurrent = null, bool renewPresentation = false)
     {
         MapSnapshot? snapshot;
         lock (_gate)
@@ -867,7 +867,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         _control.RetainTemporaryPanPreviewForPanBuffer(keepDisjointBasis: deferredStillCurrent is not null);
         // Preview retirement can synchronously call the composition sink.
         if (deferredStillCurrent is not null && !deferredStillCurrent()) return false;
-        _session.SetViewport(viewport);
+        _session.SetViewportWithCorrelation(viewport, default, renewPresentation: renewPresentation);
         lock (_gate)
         {
             _sessionGeneration = _session.Generation;
@@ -1212,6 +1212,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 if (IsCurrentApplyLocked(applyAttempt)) SuppressImageInputLocked();
             }
             InvalidateContentReuseAfterFailure(applyAttempt);
+            if (IsCurrentApply(applyAttempt)) _control.RetireResumedDragAfterFailedApply(this, snapshot);
             var lossCount = RetireOriginForFailedApply(snapshot);
             if (lossCount > 0) _control.RecordR0RequestCorrelationLoss(lossCount);
             throw;
@@ -2337,7 +2338,8 @@ public sealed partial class MapControl
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
         DrainPanWork();
-        if (_frameAcquisition is { } acquisition && acquisition.Task?.IsCompleted != true
+        var resumed = _resumedDrag is { } drag && IsResumedDragCurrent(drag) ? drag : null;
+        if (resumed is null && _frameAcquisition is { } acquisition && acquisition.Task?.IsCompleted != true
             && !(_panInertia is { } active && CanUseInertiaPanBuffer(active))
             && !CanDisplayAcquisitionPreview())
         {
@@ -2369,6 +2371,12 @@ public sealed partial class MapControl
             }
             _adapterPendingRender = true;
             if (_panInertia is null) RenderRetainedAdapterFrame(context);
+            return true;
+        }
+
+        if (resumed is not null)
+        {
+            RenderResumedDrag(context, resumed);
             return true;
         }
 

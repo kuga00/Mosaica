@@ -92,11 +92,25 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
     private MapCamera? _requestedCamera;
     private ulong? _latestInput;
     private ulong? _pressStopInput;
+    private MapCamera? _pressStopCamera;
     private InertiaPresentationHandoff? _inertiaBridge;
     private WorldXY _inertiaCenter;
     private readonly HashSet<ulong> _ownedInputs = [];
     internal MapSnapshot Basis { get; } = basis;
     internal bool HasMoved { get { lock (_gate) return _requestedCamera is not null; } }
+
+    internal (PanPreviewImage Preview, PresentationPacket Drawn, ulong StopInput, MapCamera StopCamera)? BorrowDragPreview(
+        RetainedImageBudget budget, Func<PresentationPacket, PanPreviewImage, bool> compatible)
+    {
+        lock (_gate)
+        {
+            if (_requestedCamera is not null || _inertiaBridge is not null || _pressStopInput is not { } stopInput
+                || _pressStopCamera is not { } stopCamera
+                || _images?.SourcePreview is not { } source || !compatible(packet, source)
+                || !source.TryAccountSharedPixels(budget)) return null;
+            return (source.RetainPixels(new()), packet, stopInput, stopCamera);
+        }
+    }
 
     internal void Activate(long revision) { lock (_gate) _boundary = revision; }
     internal void Move(ScreenPoint previous, ScreenPoint current, MapCamera requestedCamera)
@@ -125,6 +139,7 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
             if (_boundary == long.MaxValue && isRelease)
             {
                 _pressStopInput = sequence;
+                _pressStopCamera = camera;
                 _ownedInputs.Add(sequence);
             }
             else if (_requestedCamera is { } requested && requested == camera)

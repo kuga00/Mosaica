@@ -1349,26 +1349,41 @@ public sealed class MapModelTests
     [Fact]
     public async Task ReentrantWheelAfterGateCommitUsesSettledRemainderWithoutTakingExtraSequenceInsideCallback()
     {
-        var adapter = new WheelAdapter { TrackingEnabled = true };
+        var releaseApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new WheelAdapter { TrackingEnabled = true, BlockApply = releaseApply };
         await using var model = new MapModel(adapter, new MapCamera(default, 2), new MapViewport(320, 240, 1));
         await model.StartAsync();
-        var interaction = new MapInputInteraction();
-        ulong sequence = 0;
-        bool Wheel(double quantity) => interaction.HandleWheel(quantity, new ScreenPoint(40, 50),
-            adapter.WheelStepInput.ReadVersion, request => adapter.WheelStepInput.Submit(++sequence, request));
-        adapter.ResultCallback = result =>
+        // Keep the initial apply in flight so input #2 replaces pending input #1.
+        try
         {
-            if (result.InputSequence != 1) return;
-            Assert.Equal(2.25, model.Snapshot.Camera.Zoom);
-            Assert.True(Wheel(0.9));
-            Assert.Equal(1ul, sequence);
-        };
-        Assert.True(Wheel(0.6));
-        Assert.Equal(0ul, sequence);
-        Assert.True(Wheel(0.5));
-        Assert.Equal(2ul, sequence);
-        Assert.Equal(2.5, model.Snapshot.Camera.Zoom);
-        Assert.Empty(adapter.CallbackFailures);
+            await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var interaction = new MapInputInteraction();
+            ulong sequence = 0;
+            bool Wheel(double quantity) => interaction.HandleWheel(quantity, new ScreenPoint(40, 50),
+                adapter.WheelStepInput.ReadVersion, request => adapter.WheelStepInput.Submit(++sequence, request));
+            var observations = new ConcurrentQueue<(double Zoom, ulong Before, bool Handled, ulong After)>();
+            adapter.ResultCallback = result =>
+            {
+                if (result.InputSequence != 1 || result.Outcome != MapInputOriginOutcome.Changed) return;
+                var zoom = model.Snapshot.Camera.Zoom;
+                var before = sequence;
+                var handled = Wheel(0.9);
+                observations.Enqueue((zoom, before, handled, sequence));
+            };
+            Assert.True(Wheel(0.6));
+            Assert.Equal(0ul, sequence);
+            Assert.True(Wheel(0.5));
+            Assert.Equal(2ul, sequence);
+            Assert.Equal(2.5, model.Snapshot.Camera.Zoom);
+            Assert.Empty(adapter.CallbackFailures);
+            Assert.Equal((2.25, 1ul, true, 1ul), Assert.Single(observations));
+            Assert.Contains(adapter.InputOriginResults, result =>
+                result.InputSequence == 1 && result.Outcome == MapInputOriginOutcome.Superseded);
+        }
+        finally
+        {
+            releaseApply.TrySetResult();
+        }
     }
 
     private sealed class RelativeZoomAdapter : InputOriginAdapter, IMapRelativeZoomInputAdapter

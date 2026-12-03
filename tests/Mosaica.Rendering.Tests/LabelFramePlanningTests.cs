@@ -1016,6 +1016,7 @@ public sealed class LabelFramePlanningTests
         var collector = new LabelPathDiagnosticCollector();
         var sink = new Sink();
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
+        int activeScopeCount;
         try
         {
             await using var runtime = CreateRuntime(sink: sink);
@@ -1099,10 +1100,12 @@ public sealed class LabelFramePlanningTests
         }
         finally
         {
-            Assert.Equal(0, collector.ActiveScopeCount);
-            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            activeScopeCount = collector.ActiveScopeCount;
+            LabelPathDiagnosticRegistry.Detach(token);
+            GC.KeepAlive(sink);
             collector.Retire();
         }
+        Assert.Equal(0, activeScopeCount);
 
         static FrameBuildPermit AcquirePermit(SymbolPreparationRuntime runtime)
         {

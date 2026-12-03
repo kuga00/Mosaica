@@ -130,6 +130,7 @@ public sealed partial class SessionOverlapPanTests
         await using var fixture = await Fixture.Create(retained: true, budget: 16L * 1024 * 1024,
             residency: residency, varyingPayload: true);
         var session = fixture.Session;
+        const long imageBytes = 1024 * 1024;
         MultiSourceMapFrame? initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
         try
         {
@@ -146,12 +147,18 @@ public sealed partial class SessionOverlapPanTests
             session.SetViewport(At(640));
             await fixture.Ready();
             await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
+            if (!residency && !holdInitial) await WaitForPreparedRelease(first.Raw, A);
+            SkiaPreparedTile middleRaw;
+            SKImage middleImage;
             using (var middle = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame()))
             {
                 Assert.True(middle.IsComplete);
+                middleRaw = Capture(middle, C).Raw;
                 Draw(middle, 640, (B, 256), (C, 320));
                 Assert.Equal((3, (!residency && !holdInitial ? 2L : 3L) * 1024 * 1024), context.DiagnosticsForTesting);
                 Assert.Equal(3, fixture.Decodes);
+                middleImage = Assert.Single(ResidentImages(context).Except(oldImages));
+                Assert.NotEqual(IntPtr.Zero, middleImage.Handle);
             }
             Assert.Equal(!residency && !holdInitial, oldImages.Any(image => image.Handle == IntPtr.Zero));
             session.SetViewport(At(128));
@@ -170,19 +177,50 @@ public sealed partial class SessionOverlapPanTests
             // Images of already-disposed prepared tiles were removed in the middle selection.
             Assert.Equal(!residency && !holdInitial, oldImages.Any(image => image.Handle == IntPtr.Zero));
             Draw(returned, 128, (A, hit ? 128 : 192), (B, 256));
-            // Obsolete prepared keys are released at the next selection; a
-            // held initial frame protects old A; residency can also protect C.
             var retained = hit ? 3L : !residency && !holdInitial ? 2L : residency && holdInitial ? 4L : 3L;
-            Assert.Equal((hit ? 3 : 4, retained * 1024 * 1024), context.DiagnosticsForTesting);
+            var generated = hit ? 3 : 4;
+            Assert.Equal(generated, context.DiagnosticsForTesting.GeneratedImages);
+            // Before deferred release, only the displaced C image may still add one image.
+            Assert.InRange(context.DiagnosticsForTesting.RetainedBytes, retained * imageBytes,
+                (retained + (residency ? 0 : 1)) * imageBytes);
             Assert.Equal(!hit && !holdInitial, oldImages.Any(image => image.Handle == IntPtr.Zero));
+            if (!residency)
+            {
+                await WaitForPreparedRelease(middleRaw, C);
+                Draw(returned, 128, (A, 192), (B, 256));
+                Assert.Equal(IntPtr.Zero, middleImage.Handle);
+            }
+            else Assert.NotEqual(IntPtr.Zero, middleImage.Handle);
+            Assert.Equal((generated, retained * imageBytes), context.DiagnosticsForTesting);
+
+            if (!residency && holdInitial)
+            {
+                Assert.False(first.Raw.IsDisposed);
+                initial!.Dispose();
+                initial = null;
+                await WaitForPreparedRelease(first.Raw, A);
+                Draw(returned, 128, (A, 192), (B, 256));
+                Assert.Single(oldImages, image => image.Handle == IntPtr.Zero);
+                Assert.Equal((generated, 2 * imageBytes), context.DiagnosticsForTesting);
+            }
             Assert.True(context.PathCountsForTesting.Admitted >= 3);
             Assert.Equal(0, context.PathCountsForTesting.Fallback);
         }
         finally { initial?.Dispose(); }
 
-        static (PreparedTileKey Key, SkiaPreparedTile Raw) Capture(MultiSourceMapFrame frame)
+        static async Task WaitForPreparedRelease(SkiaPreparedTile raw, TileId tile)
         {
-            var item = frame.Items.Single(item => item.Placement.Tile == A && item.DocumentLayerIndex == 0);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!raw.IsDisposed)
+            {
+                try { await Task.Delay(10, timeout.Token); }
+                catch (OperationCanceledException) { throw new TimeoutException($"Prepared tile {tile} was not released before the next selection."); }
+            }
+        }
+
+        static (PreparedTileKey Key, SkiaPreparedTile Raw) Capture(MultiSourceMapFrame frame, TileId? tile = null)
+        {
+            var item = frame.Items.Single(item => item.Placement.Tile == (tile ?? A) && item.DocumentLayerIndex == 0);
             using var pin = item.Lease.AcquireDrawPin();
             return (pin.Raw.Key, pin.Raw);
         }

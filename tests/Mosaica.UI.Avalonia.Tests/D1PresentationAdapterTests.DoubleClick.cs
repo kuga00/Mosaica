@@ -186,12 +186,18 @@ public sealed partial class D1PresentationAdapterTests
                 var before = f.Control.AdapterAcceptedSnapshotForTesting!;
                 using var capture = new CompositionCapture(f.Control);
                 using var pointer = new Pointer(506, PointerType.Mouse, true);
-                var synchronous = 0;
+                var uiThread = Environment.CurrentManagedThreadId;
+                var uiBuilds = new List<AvaloniaMapPresentationAdapter.AcquisitionRequest>();
                 var sequence = f.Adapter.InputSequenceForTesting + 1;
-                f.Adapter.BeforeSynchronousFrameCandidateAcquisitionForTesting = () =>
+                var session = f.Adapter.SessionForTesting;
+                session.FrameBuildPermitCaptureForTesting = permit =>
                 {
-                    // An unrelated render can finish the previous snapshot while Apply is queued.
-                    if (f.Adapter.GetAcquisitionRequest()?.Snapshot.InputOriginSequence == sequence) synchronous++;
+                    // Runs after a real build starts, including candidates later dropped.
+                    // The live invalidation sequence aids diagnosis; it can advance during a build.
+                    if (permit.OwnerThreadId == uiThread
+                        && f.Adapter.SnapshotForTesting is { } snapshot
+                        && snapshot.InputOriginSequence == sequence)
+                        uiBuilds.Add(new(session.Generation, session.SubmissionRevision, session.InvalidationSequence, snapshot));
                 };
                 block.Install();
                 await f.ApplyInput(() => S5Click(f.Control, pointer, new Point(91, 123), 2));
@@ -200,11 +206,21 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Equal(requested.Camera.Zoom, retained.Position.Zoom, 9);
                 await Eventually(() => { capture.Submit(); return block.Entered.Task.IsCompleted; });
                 Assert.NotEqual(Environment.CurrentManagedThreadId, block.Entered.Task.Result.Thread);
-                Assert.Equal(0, synchronous);
+                Assert.Empty(uiBuilds);
                 Assert.Same(before, f.Control.AdapterAcceptedSnapshotForTesting);
                 using var feature = new InjectedSkiaFeature(320, 320, 1);
                 Assert.True(capture.Draw(feature));
                 using (var pixels = feature.Snapshot()) Assert.Contains(pixels.Pixels, IsRed);
+                var firstWorkerFrame = block.Entered.Task.Result.Frame;
+                var workerCompletions = new System.Collections.Concurrent.ConcurrentQueue<(long Generation, long Submission, long Sequence)>();
+                void RecordWorker(Mosaica.Hosting.Skia.MultiSourceMapFrame frame)
+                {
+                    if (frame.IsComplete)
+                        workerCompletions.Enqueue((frame.Generation, frame.SubmissionRevision, frame.InvalidationSequence));
+                }
+                RecordWorker(firstWorkerFrame);
+                var workerBarrier = f.Control.WheelCandidateBuiltForTesting;
+                f.Control.WheelCandidateBuiltForTesting = frame => { RecordWorker(frame); workerBarrier?.Invoke(frame); };
                 block.Release();
                 await Eventually(() =>
                 {
@@ -212,10 +228,18 @@ public sealed partial class D1PresentationAdapterTests
                     return f.Control.AdapterAcceptedSnapshotForTesting?.Camera == requested.Camera
                         && f.Control.AdapterFrameIdentityForTesting is { IsComplete: true };
                 });
-                Assert.Equal(0, synchronous);
+                f.Adapter.SessionForTesting.FrameBuildPermitCaptureForTesting = null;
+                Assert.Empty(uiBuilds);
+                var accepted = f.Control.AdapterFrameIdentityForTesting!.Value;
+                Assert.Contains((accepted.SessionGeneration, accepted.SubmissionRevision, accepted.InvalidationSequence), workerCompletions);
                 Assert.True(capture.Draw(feature));
             }
-            finally { block.Release(); await f.Close(); }
+            finally
+            {
+                f.Adapter.SessionForTesting.FrameBuildPermitCaptureForTesting = null;
+                block.Release();
+                await f.Close();
+            }
         });
 
     [Fact]

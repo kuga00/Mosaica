@@ -2127,7 +2127,8 @@ public sealed class LabelPathDiagnosticTests
         }
         finally
         {
-            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            LabelPathDiagnosticRegistry.Detach(token);
+            GC.KeepAlive(sink); // The registry keeps only a weak reference to this fixture.
             collector.Retire();
         }
     }

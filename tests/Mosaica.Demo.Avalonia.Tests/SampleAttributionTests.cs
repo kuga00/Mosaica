@@ -1113,20 +1113,24 @@ public sealed class SampleAttributionTests
         Task<string>? stderr = null;
         Task<HashSet<int>>? treeObserver = null;
         var processStarted = false;
+        var assertionsPassed = false;
         try
         {
             Assert.True(processStarted = process.Start());
-            stdout = process.StandardOutput.ReadToEndAsync();
             stderr = process.StandardError.ReadToEndAsync();
             treeObserver = ProcessTreeSupervisor.ObserveDescendantsUntilExitAsync(process);
-            await Task.Delay(TimeSpan.FromMilliseconds(500));
+            string? readiness;
+            try { readiness = await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (TimeoutException ex) { throw new TimeoutException("Test fixture did not announce its child process.", ex); }
+            Assert.StartsWith("child-pid=", readiness);
+            stdout = process.StandardOutput.ReadToEndAsync();
             using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(1));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
                 await process.WaitForExitAsync(watchdog.Token));
 
             var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
-            var output = (await CollectProcessOutputAsync(stdout!, stderr!, TimeSpan.FromSeconds(5))).Output;
-            Assert.Contains("child-pid=", output, StringComparison.Ordinal);
+            var output = readiness + Environment.NewLine
+                + (await CollectProcessOutputAsync(stdout, stderr, TimeSpan.FromSeconds(5))).Output;
             Assert.True(cleanup.ObservedDescendantCount >= 1,
                 $"Expected the child process to be observed before termination. Output: {output}");
             Assert.True(cleanup.Completed, cleanup.ErrorMessage);
@@ -1135,6 +1139,7 @@ public sealed class SampleAttributionTests
                 "Terminal cleanup must retire the root, descendants, and job state for the captured identity.");
             Assert.False(unrelated.HasExited,
                 "The sibling process must not be killed as part of the supervised process tree.");
+            assertionsPassed = true;
         }
         finally
         {
@@ -1150,7 +1155,24 @@ public sealed class SampleAttributionTests
                 if (!cleanup.Completed)
                     throw new Xunit.Sdk.XunitException($"Sibling process cleanup failed: {cleanup.ErrorMessage}");
             }
-            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+            try
+            {
+                for (var attempt = 0; Directory.Exists(workspace); attempt++)
+                {
+                    try { Directory.Delete(workspace, recursive: true); break; }
+                    catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 && attempt < 20)
+                    { await Task.Delay(50); }
+                }
+            }
+            catch (IOException ex) when (!assertionsPassed)
+            {
+                // Do not replace the product assertion with a fixture cleanup error.
+                Console.Error.WriteLine($"Test fixture cleanup also failed: {ex.Message}");
+            }
+            catch (IOException ex)
+            {
+                throw new IOException("Test fixture cleanup failed after the process assertions passed.", ex);
+            }
         }
         Assert.False(Directory.Exists(workspace));
     }

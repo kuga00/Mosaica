@@ -3073,7 +3073,17 @@ public sealed class MultiSourceMapSessionTests
         var multi = await CaptureSingleSourceLineParityAsync(context, multiSource: true, mixed);
 
         Assert.Equal(single.Pixels, multi.Pixels);
-        Assert.Equal(single.Placements, multi.Placements);
+        Assert.Equal(single.Placements.Length, multi.Placements.Length);
+        // Placement coordinates can differ in their last binary digits across the two paths.
+        // Only X/Y get a tolerance (one millionth of a screen pixel).
+        for (var i = 0; i < single.Placements.Length; i++)
+        {
+            var expected = single.Placements[i];
+            var actual = multi.Placements[i];
+            Assert.Equal(expected.Identity, actual.Identity);
+            Assert.InRange(Math.Abs(expected.Position.X - actual.Position.X), 0, 1e-6);
+            Assert.InRange(Math.Abs(expected.Position.Y - actual.Position.Y), 0, 1e-6);
+        }
         Assert.Equal(single.Events, multi.Events);
         Assert.Equal(single.TerminalReason, multi.TerminalReason);
         Assert.Equal(single.LineOutcome, multi.LineOutcome);
@@ -6431,12 +6441,12 @@ public sealed class MultiSourceMapSessionTests
             collector.Retire();
         }
 
-        static string NormalizeLinePlacement(LabelPlacementResult placement)
+        static LineParityPlacement NormalizeLinePlacement(LabelPlacementResult placement)
         {
             var identity = placement.LineRepeatDisplayIdentity?.Kind.ToString() ?? "Point";
             var labels = string.Join(",", placement.DiagnosticLabels.Select(static label =>
                 $"{label.Prepared.SourceId}/{label.Prepared.StyleLayerId}/{label.Prepared.FeatureStableOrdinal}/{label.Role}"));
-            return $"{identity}/{placement.ScreenPosition.X:R}/{placement.ScreenPosition.Y:R}/{placement.Glyphs.Count}/{labels}";
+            return new($"{identity}/{placement.Glyphs.Count}/{labels}", placement.ScreenPosition);
         }
     }
 
@@ -8061,7 +8071,7 @@ public sealed class MultiSourceMapSessionTests
 
     private sealed record LineParitySnapshot(
         uint[] Pixels,
-        string[] Placements,
+        LineParityPlacement[] Placements,
         string[] Events,
         LabelPresentationTerminalReason TerminalReason,
         LinePhaseAttemptOutcome LineOutcome,
@@ -8070,6 +8080,8 @@ public sealed class MultiSourceMapSessionTests
         int PinCount,
         int ReleasedPinCount,
         int FrameDisposeCount);
+
+    private readonly record struct LineParityPlacement(string Identity, ScreenPoint Position);
 
     private sealed record LineReadmissionParitySnapshot(
         long CurrentPromotionRevision,

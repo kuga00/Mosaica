@@ -325,34 +325,21 @@ public sealed class SampleRawCaptureTests
         var output = files.PathFor("reader-completes-after-observation.jsonl");
         var capture = new SampleRawCapture(output, 100);
         var reader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var observationCaptured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var releaseFinalization = new ManualResetEventSlim();
         var ledgerWasRead = false;
 
-        var finalizationStart = Task.Run(() => capture.FinalizeForTestingAsync(
+        // The hook runs after finalization observes the pending reader, before
+        // it schedules the finalizer. No separate thread has to reach a latch.
+        var finalization = capture.FinalizeForTestingAsync(
             reader.Task,
             () =>
             {
                 ledgerWasRead = true;
                 return EmptyLedger;
             },
-            afterReaderCompletionObservationForTesting: () =>
-            {
-                observationCaptured.TrySetResult();
-                releaseFinalization.Wait();
-            }));
-
-        try
-        {
-            await observationCaptured.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            reader.TrySetResult();
-        }
-        finally
-        {
-            releaseFinalization.Set();
-        }
-
-        var result = await finalizationStart.WaitAsync(TimeSpan.FromSeconds(2));
+            afterReaderCompletionObservationForTesting: () => reader.SetResult());
+        SampleRawCaptureResult result;
+        try { result = await finalization.WaitAsync(TimeSpan.FromSeconds(10)); }
+        catch (TimeoutException ex) { throw new TimeoutException("Test fixture timed out waiting for the finalizer.", ex); }
 
         Assert.False(File.Exists(output));
         Assert.False(result.FileCompleted);

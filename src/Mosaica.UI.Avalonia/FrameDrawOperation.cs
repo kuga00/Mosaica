@@ -19,7 +19,7 @@ internal readonly record struct FrameDrawItem(
     PreparedTileLease<SkiaPreparedTile> Lease);
 
 /// <summary>Maps the whole captured raster into logical display coordinates.</summary>
-internal readonly record struct RetainedImageTransform(Rect Destination)
+internal readonly record struct RetainedImageTransform(Rect Destination, double TargetZoom)
 {
     internal static bool TryCreate(
         ViewportSnapshot source, ViewportSnapshot target, out RetainedImageTransform transform,
@@ -48,7 +48,7 @@ internal readonly record struct RetainedImageTransform(Rect Destination)
             || !double.IsFinite(destination.Width) || !double.IsFinite(destination.Height)
             || destination.Width <= 0 || destination.Height <= 0)
             return false;
-        transform = new RetainedImageTransform(destination);
+        transform = new RetainedImageTransform(destination, target.Camera.Zoom);
         return true;
     }
 

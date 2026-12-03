@@ -245,7 +245,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                     lifetime.Frame.Viewport.Metrics.PhysicalSize.Height * ratio);
                 _drawnMapping = new(lifetime, accepted, target,
                     new Size(drawn.Position.LogicalSize.Width, drawn.Position.LogicalSize.Height),
-                    new(fullDestination), packet.ShowLabels, drawn.Stamp.Revision);
+                    new(fullDestination, target.Camera.Zoom), packet.ShowLabels, drawn.Stamp.Revision);
                 _heldMappingEligibility ??= new PanPreviewDisplayEligibility();
             }
             else if (resource is PanPreviewImage preview)
@@ -445,7 +445,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             var pixels = preview.RasterBounds;
             var rect = new Rect(transform.Destination.X + pixels.X * scale,
                 transform.Destination.Y + pixels.Y * scale, pixels.Width * scale, pixels.Height * scale);
-            if (!new RetainedImageTransform(rect).Intersects(visible)) return null;
+            if (!new RetainedImageTransform(rect, viewport.Camera.Zoom).Intersects(visible)) return null;
             _imageEligibility ??= new PanPreviewDisplayEligibility();
             return new ReadyPreviewDisplay(preview, viewport, rect, target, _imageEligibility);
         }

@@ -83,6 +83,17 @@ public class WebMercatorTests
     }
 
     [Theory]
+    [InlineData(1.0)]
+    [InlineData(-1.0)]
+    [InlineData(2.0)]
+    [InlineData(-2.0)]
+    public void Unproject_AtAndBeyondWorldEdge_ReturnsExactValidLatitude(double edgeMultiple)
+    {
+        var result = WebMercator.Unproject(new WorldXY(0, edgeMultiple * WebMercator.WorldExtentMeters));
+        Assert.Equal(Math.CopySign(WebMercator.MaxLatitudeDegrees, edgeMultiple), result.Latitude);
+    }
+
+    [Theory]
     [InlineData(540.0)]
     [InlineData(-540.0)]
     [InlineData(181.0)]

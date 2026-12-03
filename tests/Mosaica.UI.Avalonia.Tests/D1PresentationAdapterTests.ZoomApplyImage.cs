@@ -16,6 +16,56 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed partial class D1PresentationAdapterTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ZoomOutToZeroDrawsRetainedImageAndItsOverlayBeforeFinalFrame(bool doubleClick) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            const int width = 1280, height = 784;
+            var f = new ZoomEarlyImageFixture(width, height, 0.25);
+            try
+            {
+                await f.Start();
+                using var capture = new CompositionCapture(f.Control, width, height);
+                var before = f.Control.AdapterAcceptedSnapshotForTesting;
+                var lifetime = f.Control.AdapterFrameLifetimeForTesting!;
+                Assert.Equal(new SizeD(2280, 1784), lifetime.Frame.Viewport.Metrics.LogicalSize);
+                f.Adapter.AllowFrameCandidateAcquisitionForTesting = static () => false;
+                using var pointer = new global::Avalonia.Input.Pointer(509, PointerType.Mouse, true);
+                var at = new Point(590, 410);
+                await f.ApplyInput(() =>
+                {
+                    if (doubleClick) S5Click(f.Control, pointer, at, 2, shift: true);
+                    else f.RequestWheel(-1, at);
+                });
+                Assert.Equal(0, f.ModelSnapshot.Camera.Zoom);
+                var retained = capture.Submit();
+                Assert.Same(before, f.Control.AdapterAcceptedSnapshotForTesting);
+                Assert.Same(lifetime, f.Control.AdapterFrameLifetimeForTesting);
+                Assert.Equal(0, retained.Position.Zoom);
+                Assert.Equal(0, retained.Viewport.Camera.Zoom);
+                Assert.NotNull(retained.Overlay);
+                var plan = Assert.IsType<ProjectedOverlayPlan>(retained.OverlayPlan);
+                var projectedCamera = (MapCamera)typeof(ProjectedOverlayPlan)
+                    .GetField("_camera", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(plan)!;
+                Assert.Equal(0, projectedCamera.Zoom);
+                using var surface = new InjectedSkiaFeature(width, height, 1);
+                Assert.True(capture.Draw(surface));
+                using (var pixels = surface.Snapshot()) Assert.Contains(pixels.Pixels, IsRed);
+                f.Adapter.AllowFrameCandidateAcquisitionForTesting = null;
+                await Eventually(() =>
+                {
+                    capture.Submit();
+                    return f.Control.AdapterAcceptedSnapshotForTesting?.Camera == f.ModelSnapshot.Camera
+                        && f.Control.AdapterFrameIdentityForTesting is { IsComplete: true };
+                });
+                Assert.NotSame(lifetime, f.Control.AdapterFrameLifetimeForTesting);
+                Assert.True(capture.Draw(surface));
+            }
+            finally { await f.Close(); }
+        });
+
+    [Theory]
     [InlineData(1d)]
     [InlineData(-1d)]
     public Task ZoomApplyImage_T2T3T6_AlignedOutsideRenderDeduplicatesAndThenReplaces(double wheel) =>
@@ -433,25 +483,30 @@ public sealed partial class D1PresentationAdapterTests
         private readonly Window _window;
         private readonly MapModel _model;
         private readonly ZoomEarlyImageDeferredAdapter _deferred;
+        private readonly PixelSize _size;
+        private readonly double _initialZoom;
         internal MapControl Control { get; } = new();
         internal AvaloniaMapPresentationAdapter Adapter { get; }
         internal MapSnapshot ModelSnapshot => _model.Snapshot;
         internal PresentationPacket InitialPacket { get; private set; } = null!;
-        internal ZoomEarlyImageFixture()
+        internal ZoomEarlyImageFixture(int width = 320, int height = 320, double zoom = 14.75)
         {
-            _window = new Window { Width = 320, Height = 320, Content = Control };
+            _size = new PixelSize(width, height);
+            _initialZoom = zoom;
+            _window = new Window { Width = width, Height = height, Content = Control };
             _window.Show();
             Adapter = Control.CreatePresentationAdapterForTesting();
             _deferred = new ZoomEarlyImageDeferredAdapter(Adapter);
-            _model = new MapModel(_deferred, new MapCamera(new LngLat(0, 0), 14.75), new MapViewport(320, 320, 1));
+            _model = new MapModel(_deferred, new MapCamera(new LngLat(0, 0), zoom), new MapViewport(width, height, 1));
         }
 
         internal async Task Start(bool withoutReadyImage = false)
         {
             Control.DirectAdapterFramesForTesting = withoutReadyImage;
             if (withoutReadyImage) Control.CustomSinkForTesting = operation => operation.Dispose();
+            var sourceZoom = (int)Math.Floor(_initialZoom);
             _model.SetContent(CreatePixelContent("zoom-early-image", "#ff0000", "credit", PixelLineTileAtY(0),
-                pyramid: new TilePyramidSpec(14, 14, true)).Content);
+                pyramid: new TilePyramidSpec(sourceZoom, sourceZoom, true)).Content);
             await _model.StartAsync();
             await Adapter.ApplyAsync(_model.Snapshot, CancellationToken.None);
             await Eventually(() =>
@@ -467,9 +522,9 @@ public sealed partial class D1PresentationAdapterTests
                 Control.DirectAdapterFramesForTesting = false;
                 return;
             }
-            using var composition = new CompositionCapture(Control);
+            using var composition = new CompositionCapture(Control, _size.Width, _size.Height);
             InitialPacket = Assert.IsType<PresentationPacket>(composition.Submit());
-            using var feature = new InjectedSkiaFeature(320, 320, 1);
+            using var feature = new InjectedSkiaFeature(_size.Width, _size.Height, 1);
             Assert.True(composition.Draw(feature));
             using var bitmap = feature.Snapshot();
             Assert.Contains(bitmap.Pixels, IsRed);

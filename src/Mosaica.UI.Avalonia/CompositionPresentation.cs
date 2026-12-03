@@ -569,7 +569,7 @@ public sealed partial class MapControl
             var rect = scaled.Destination;
             destination = new(rect.X, rect.Y, rect.Width, rect.Height);
             target = CompositionTargetFromImage(source, destination, new(0, 0,
-                source.Metrics.LogicalSize.Width, source.Metrics.LogicalSize.Height), visible);
+                source.Metrics.LogicalSize.Width, source.Metrics.LogicalSize.Height), visible, scaled.TargetZoom);
         }
         else
         {
@@ -585,11 +585,19 @@ public sealed partial class MapControl
     }
 
     private ViewportSnapshot CompositionTargetFromImage(ViewportSnapshot source, PresentationRect destination,
-        PresentationRect rasterBounds, SizeD visible)
+        PresentationRect rasterBounds, SizeD visible, double? targetZoom = null)
     {
         var scale = destination.Width / rasterBounds.Width;
-        var zoom = source.Camera.Zoom + Math.Log2(scale);
-        var resolution = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, zoom));
+        var recoveredZoom = source.Camera.Zoom + Math.Log2(scale);
+        // A preview rectangle may not carry a camera. Snap only round-off
+        // outside the canonical limits; do not hide a genuinely invalid zoom.
+        const double roundingTolerance = 8 * 2.2204460492503131e-16;
+        var upperTolerance = roundingTolerance * TileId.MaxZoomLevel;
+        var zoom = targetZoom ?? (recoveredZoom < 0 && recoveredZoom >= -roundingTolerance ? 0
+            : recoveredZoom > TileId.MaxZoomLevel && recoveredZoom <= TileId.MaxZoomLevel + upperTolerance
+                ? TileId.MaxZoomLevel : recoveredZoom);
+        // Preserve the rectangle's original world-copy placement.
+        var resolution = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, recoveredZoom));
         var anchorX = destination.X + (source.Metrics.LogicalSize.Width / 2 - rasterBounds.X) * scale;
         var anchorY = destination.Y + (source.Metrics.LogicalSize.Height / 2 - rasterBounds.Y) * scale;
         var center = new WorldXY(source.Camera.CenterWorld.X + (visible.Width / 2 - anchorX) * resolution,

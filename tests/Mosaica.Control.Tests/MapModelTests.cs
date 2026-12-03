@@ -1321,6 +1321,31 @@ public sealed class MapModelTests
         Assert.Equal(MapWheelStepCamera.AtZoom(desired, viewport, 13.09, anchor), model.Snapshot.Camera);
     }
 
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(false, -1)]
+    [InlineData(true, 1)]
+    [InlineData(true, -1)]
+    public async Task ZoomOutReachesZeroAtEitherMercatorEdge(bool doubleClick, int hemisphere)
+    {
+        var adapter = new WheelAdapter { TrackingEnabled = true };
+        var before = new MapCamera(new LngLat(76, 84 * hemisphere), 0.25);
+        await using var model = new MapModel(adapter, before, new MapViewport(1280, 784, 1));
+        await model.StartAsync();
+        var anchor = new ScreenPoint(640, 392 + 208 * hemisphere);
+        WheelStepRequest Request() => doubleClick ? WheelStepRequest.ForDoubleClick(true, anchor)
+            : new(new(-1, 0), new(-1, 0), adapter.WheelStepInput.ReadVersion(), anchor);
+        var first = adapter.WheelStepInput.Submit(1, Request());
+        Assert.True(first?.Changed);
+        var after = model.Snapshot;
+        Assert.Equal(0, after.Camera.Zoom);
+        Assert.Equal(hemisphere * WebMercator.MaxLatitudeDegrees, after.Camera.Center.Latitude);
+        Assert.Equal(before.Center.Longitude, after.Camera.Center.Longitude, 10);
+        var repeat = adapter.WheelStepInput.Submit(2, Request());
+        Assert.False(repeat?.Changed);
+        Assert.Same(after, model.Snapshot);
+    }
+
     [Fact]
     public async Task ReentrantWheelAfterGateCommitUsesSettledRemainderWithoutTakingExtraSequenceInsideCallback()
     {

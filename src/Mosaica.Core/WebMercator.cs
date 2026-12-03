@@ -122,7 +122,8 @@ public static class WebMercator
         var y = Math.Clamp(world.Y, -WorldExtentMeters, WorldExtentMeters);
 
         // φ = asin(tanh(y / R)), the inverse of y = R * atanh(sin φ).
-        var latitude = Math.Asin(Math.Tanh(y / EarthRadiusMeters)) * RadiansToDegrees;
+        var latitude = Math.Clamp(Math.Asin(Math.Tanh(y / EarthRadiusMeters)) * RadiansToDegrees,
+            -MaxLatitudeDegrees, MaxLatitudeDegrees);
 
         return new LngLat(longitude, latitude);
     }

@@ -16,10 +16,11 @@ namespace Mosaica.UI.Avalonia;
 /// its captured pixels. Queued compositor operations can keep the image alive
 /// while this lease prevents a stale candidate from being drawn.
 /// </summary>
-internal sealed class PanPreviewDisplayEligibility
+internal sealed class PanPreviewDisplayEligibility(InertiaPresentationHandoff? handoff = null)
 {
     private readonly object _gate = new();
     private bool _eligible = true;
+    internal InertiaPresentationHandoff? Handoff { get; } = handoff;
 
     internal bool IsEligible
     {
@@ -37,9 +38,23 @@ internal sealed class PanPreviewDisplayEligibility
         }
     }
 
-    internal void Invalidate()
+    internal void Invalidate(Action? beforeRevocation = null)
     {
-        lock (_gate) _eligible = false;
+        lock (_gate)
+        {
+            beforeRevocation?.Invoke();
+            _eligible = false;
+        }
+    }
+
+    internal void InvalidateForHandoff(Func<PresentationPacket?> lastDrawn)
+    {
+        lock (_gate)
+        {
+            if (!_eligible) return;
+            _eligible = false;
+            Handoff?.Hold(this, lastDrawn());
+        }
     }
 }
 

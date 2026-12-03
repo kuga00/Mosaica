@@ -522,6 +522,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     protected override void OnHostingInputOriginResult(HostingInputOriginResult result)
     {
         BeforeInputOriginResultForTesting?.Invoke(result);
+        if (result.Outcome is not HostingInputOriginOutcome.Changed)
+            _control.RetireFailedPressInput(this, result.InputSequence);
         HandleImageInputResult(result);
         var lossCount = 0L;
         lock (_gate)
@@ -604,6 +606,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     protected override void OnHostingInputOriginCallbackFailure(ulong inputSequence)
     {
+        _control.RetireFailedPressInput(this, inputSequence);
         var lossCount = 0L;
         lock (_gate)
         {
@@ -1601,7 +1604,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         try
         {
             _control.BeginSingleInput(sequence, viewport is not null);
-            _control.RequestCompositionInputInvalidation(sequence, viewport, ordinaryRelease ? conditionalCamera?.Target ?? camera : null,
+            _control.RequestCompositionInputInvalidation(sequence, viewport, camera, ordinaryRelease ? conditionalCamera?.Target ?? camera : null,
                 relativeZoom: relativeZoom is not null || wheel is not null);
             _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
         }
@@ -2885,7 +2888,7 @@ public sealed partial class MapControl
                 RecordFrameTrace(transferTrace.Event(FrameTraceStage.Transfer, FrameTraceReason.Started));
             if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
             {
-                if (!SendCompositionFrame(lifetime, candidate.Snapshot))
+                if (!SendCompositionFrame(lifetime, candidate.Snapshot, newCandidate: true))
                     throw new InvalidOperationException("Candidate images were not ready for composition.");
                 presentationOperation.Dispose();
             }
@@ -3189,10 +3192,13 @@ public sealed partial class MapControl
         finally { captured?.Dispose(); }
     }
 
-    private void ClearPanPreview(bool suppressAcceptedFrame = true, bool preserveSingle = false)
+    private void ClearPanPreview(bool suppressAcceptedFrame = true, bool preserveSingle = false) =>
+        ClearPanPreviewCore(suppressAcceptedFrame, preserveSingle, null);
+
+    private void ClearPanPreviewCore(bool suppressAcceptedFrame, bool preserveSingle, PanInertiaRun? handoffRun)
     {
         RetireTilePreview();
-        InvalidatePanBufferGeneration(preserveSingle: preserveSingle);
+        InvalidatePanBufferGeneration(preserveSingle: preserveSingle, handoffRun: handoffRun);
         var preview = _panPreviewImage;
         var retainedBase = _panPreviewRetainedBase;
         var displayEligibility = System.Threading.Interlocked.Exchange(

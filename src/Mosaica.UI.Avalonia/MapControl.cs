@@ -917,18 +917,26 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
-        if (e.Pointer.IsPrimary) EndPanInertia(commit: true);
+        if (e.Pointer.IsPrimary)
+        {
+            ClearPressPresentationHold();
+            var pointBeforeStop = e.GetCurrentPoint(this);
+            EndPanInertia(commit: true, handToPress: e.Pointer.Type != PointerType.Mouse
+                || (pointBeforeStop.Properties.IsLeftButtonPressed && e.ClickCount != 2));
+        }
         base.OnPointerPressed(e);
         EnsureUiThread();
         CancelDoubleClickCandidate();
         if (TryActivateAttributionAt(e.GetPosition(this)))
         {
+            if (e.Pointer.IsPrimary) ClearPressPresentationHold();
             if (e.Pointer.IsPrimary) ResetWheelInput();
             e.Handled = true;
             return;
         }
         if (_disposed || _isPanning || !e.Pointer.IsPrimary || !CanStartPointerInput())
         {
+            if (e.Pointer.IsPrimary) ClearPressPresentationHold();
             return;
         }
 
@@ -947,6 +955,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
         else
         {
+            _compositionHandler?.PressHold?.Activate(_compositionSelection?.Current.Stamp.Revision ?? 0);
             BeginPointerPan(e.Pointer, point.Position);
             e.Pointer.Capture(this);
         }
@@ -1010,6 +1019,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         var requestedCenter = MapInputInteraction.DragCenter(
             viewport, new ScreenPoint(_previousPointer.X, _previousPointer.Y),
             new ScreenPoint(current.X, current.Y), subtractBeforeAdding: false);
+        _compositionHandler?.PressHold?.Move(new(_previousPointer.X, _previousPointer.Y), new(current.X, current.Y),
+            new(requestedCenter, viewport.Camera.Zoom));
         _panInputCenter = requestedCenter;
         if (_presentationMode == MapPresentationMode.AdapterLive
             && _panPreviewImage is null
@@ -1116,6 +1127,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         CancelDoubleClickCandidate();
         if (_presentationMode == MapPresentationMode.AdapterLive)
         {
+            ClearPressPresentationHold();
             EndPanInertia(commit: true);
             var adapter = _presentationAdapter!;
             var outermost = !_inputInteraction.IsHandlingWheel;
@@ -1795,6 +1807,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         if (_disposed) return;
         if (_synchronizedViewportMetrics != new ViewportMetrics(logicalSize, deviceScale))
         {
+            ClearPressPresentationHold();
+            CancelInertiaHandoff();
             ClearPendingPanCenter();
             InvalidateWheelFrameAcquisition();
             ClearWheelEarlyImage();
@@ -1939,6 +1953,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
     {
+        if (!ordinaryRelease || _compositionHandler?.PressHold is { HasMoved: false }) ClearPressPresentationHold();
         CancelDoubleClickCandidate();
         if (EndPanInertia(commit: false)) return;
         if (!ordinaryRelease) ClearInertiaRelease();
@@ -2010,9 +2025,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         FinishDeferredWheelInvalidation();
     }
 
-    internal void RevokeTemporaryPanPreviewForNewRequest()
+    internal void RevokeTemporaryPanPreviewForNewRequest() => RevokeTemporaryPanPreviewForNewRequest(null);
+
+    private void RevokeTemporaryPanPreviewForNewRequest(PanInertiaRun? handoffRun)
     {
-        RevokeInertiaPacketEligibility();
+        RevokeInertiaPacketEligibility(handoffRun);
         RetireTilePreview();
         var eligibility = System.Threading.Volatile.Read(ref _panPreviewDisplayEligibility);
         if (eligibility is null) return;
@@ -2020,30 +2037,44 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         eligibility.Invalidate();
     }
 
-    internal void RetireTemporaryPanPreviewForNewRequest(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false)
+    internal void RetireTemporaryPanPreviewForNewRequest(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false) =>
+        RetireTemporaryPanPreviewForNewRequest(reappliedSnapshot, preserveSingle, null);
+
+    private void RetireTemporaryPanPreviewForNewRequest(MapSnapshot? reappliedSnapshot, bool preserveSingle,
+        PanInertiaRun? handoffRun)
     {
-        InvalidatePanBufferGeneration(reappliedSnapshot, preserveSingle);
+        InvalidatePanBufferGeneration(reappliedSnapshot, preserveSingle, handoffRun: handoffRun);
         if (Dispatcher.UIThread.CheckAccess() && _panReleaseRequestInProgress) return;
         if (Dispatcher.UIThread.CheckAccess() && _panReleaseSnapshot is not null)
         {
-            ClearPanPreview(preserveSingle: preserveSingle);
+            ClearPanPreviewCore(suppressAcceptedFrame: true, preserveSingle, handoffRun);
             return;
         }
         if (global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
             && (_panPreviewCandidateIdentity is not null || _panPreviewHeldForBuffer))
         {
-            ClearPanPreview(preserveSingle: preserveSingle);
+            ClearPanPreviewCore(suppressAcceptedFrame: true, preserveSingle, handoffRun);
             return;
         }
-        RevokeTemporaryPanPreviewForNewRequest();
+        RevokeTemporaryPanPreviewForNewRequest(handoffRun);
     }
 
     internal void RetireTemporaryPanPreviewForAppliedSnapshot(MapSnapshot snapshot)
     {
+        CheckPressPresentationCompatibility(snapshot);
+        if (_compositionHandler?.PressHold is { } press
+            && _presentationAdapter?.SnapshotForTesting is { } previous && snapshot.Camera != previous.Camera
+            && !press.OwnsAppliedCamera(snapshot.InputOriginSequence)) ClearPressPresentationHold();
         if (Volatile.Read(ref _inertiaRelease) is { } hold && !hold.Matches(snapshot)) ClearInertiaRelease(hold);
         var finalCameraPending = _panFinalFramePending && snapshot.Camera == _panFinalCamera;
         RetirePanPreviewForAppliedSnapshot(snapshot);
         if (finalCameraPending && _panPreviewImage is not null) _panFinalFramePending = true;
+    }
+
+    internal void RetireFailedPressInput(AvaloniaMapPresentationAdapter adapter, ulong sequence)
+    {
+        var handler = _compositionHandler;
+        if (ReferenceEquals(_presentationAdapter, adapter)) handler?.RetireFailedPressInput(sequence);
     }
 
     private void RetirePanPreviewForAppliedSnapshot(MapSnapshot snapshot)
@@ -2095,6 +2126,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     internal void RetainTemporaryPanPreviewForPanBuffer(bool keepDisjointBasis = false)
     {
+        var handoff = Dispatcher.UIThread.CheckAccess() && _panInertia is { } run && CanUseInertiaPanBuffer(run)
+            ? run : null;
         if (!global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
             || !_isPanning || _panPreviewImage is not { } preview
             || _panPreviewCandidateIdentity is not { } identity
@@ -2109,7 +2142,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
                 && _panPreviewImage is { IsDisplayEligible: true } held
                 && held.Viewport.Camera.Zoom == Zoom
                 && (keepDisjointBasis || PanPreviewIntersects(held, _panPreviewVisualCenter ?? Center))) return;
-            RetireTemporaryPanPreviewForNewRequest();
+            RetireTemporaryPanPreviewForNewRequest(null, false, handoff);
             return;
         }
 
@@ -2125,7 +2158,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
                 || !CanRenderCandidatePreview(identity, preview.Viewport.Camera))
             {
                 retained.Dispose();
-                RetireTemporaryPanPreviewForNewRequest();
+                RetireTemporaryPanPreviewForNewRequest(null, false, handoff);
                 return;
             }
             var previousEligibility = System.Threading.Interlocked.Exchange(

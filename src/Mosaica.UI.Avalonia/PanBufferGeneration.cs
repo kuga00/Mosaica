@@ -99,9 +99,9 @@ public sealed partial class MapControl
     }
 
     private void InvalidatePanBufferGeneration(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false,
-        bool preserveReleasePresentation = false)
+        bool preserveReleasePresentation = false, PanInertiaRun? handoffRun = null)
     {
-        if (!_panReleaseRequestInProgress) RevokeInertiaPacketEligibility();
+        if (!_panReleaseRequestInProgress && !preserveReleasePresentation) RevokeInertiaPacketEligibility(handoffRun);
         InvalidateFrameAcquisition();
         RetireTilePreview(invalidateDisplay: !preserveReleasePresentation);
         Volatile.Read(ref _panBufferWork)?.Invalidate();

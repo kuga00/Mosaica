@@ -80,6 +80,8 @@ internal sealed record PresentationPacket(
     PresentationPosition Position)
 {
     internal bool ShowLabels { get; init; } = true;
+    internal bool VisualOnly { get; init; }
+    internal ulong? CompleteFrameInput { get; init; }
     internal MapSnapshot? InputSnapshot { get; init; }
     internal LngLat? InputVisualCenter { get; init; }
     internal ProjectedOverlayPlan? OverlayPlan { get; init; }
@@ -87,6 +89,38 @@ internal sealed record PresentationPacket(
     internal Action<PresentationPacket, PresentationLifetime<PresentationImages>.Lease>? RecordInertiaDrawn { get; init; }
     internal Action<SKCanvas, SizeD>? InertiaBackground { get; init; }
     internal PresentationRect? InertiaSceneCoverage { get; init; }
+
+    internal bool CoversMap(PresentationImages images)
+    {
+        if (images.IsBackgroundOnly) return false;
+        var area = images.Scene is null ? Destination : InertiaSceneCoverage;
+        return area is not { } rect || (rect.Width > 0 && rect.Height > 0
+            && rect.X < Position.LogicalSize.Width && rect.X + rect.Width > 0
+            && rect.Y < Position.LogicalSize.Height && rect.Y + rect.Height > 0);
+    }
+
+    // Both temporary handoffs use the same screen translation and world copy.
+    // This copies presentation metadata only; the last actual draw is unchanged.
+    internal PresentationPacket? MoveInertiaImage(WorldXY requestedCenter)
+    {
+        var source = Viewport;
+        var worldWidth = 2 * WebMercator.WorldExtentMeters;
+        var center = new WorldXY(requestedCenter.X - Math.Round((requestedCenter.X - source.Camera.CenterWorld.X) / worldWidth)
+            * worldWidth, requestedCenter.Y);
+        var camera = new CameraState(center, source.Camera.Zoom, source.Camera.BearingDegrees,
+            source.Camera.PaddingLogical);
+        var target = new ViewportSnapshot(camera, source.Metrics);
+        if (!RetainedImageTransform.TryCreate(source, target, out var move)) return null;
+        PresentationRect Shift(PresentationRect rect) =>
+            rect with { X = rect.X + move.Destination.X, Y = rect.Y + move.Destination.Y };
+        return this with
+        {
+            Viewport = target,
+            Position = Position with { Center = center },
+            Destination = Shift(Destination),
+            InertiaSceneCoverage = InertiaSceneCoverage is { } area ? Shift(area) : null,
+        };
+    }
 
     internal static ProjectedOverlayPlan? PrepareOverlay(MapSnapshot? snapshot, ViewportSnapshot viewport)
     {

@@ -28,6 +28,7 @@ public sealed partial class MapControl
         internal LngLat Center = center;
         internal readonly LngLat DragEnd = dragEnd;
         internal readonly ulong Input = adapter.InputSequenceForTesting;
+        internal readonly InertiaPresentationHandoff Handoff = new();
         internal long? BufferGeneration;
         internal long? BufferStarted;
         internal TimeSpan? BufferDuration;
@@ -70,9 +71,12 @@ public sealed partial class MapControl
     }
 
     private sealed record InertiaRelease(InertiaDrawn Drawn, MapSnapshot Before, MapCamera Camera,
-        ulong Sequence, AvaloniaMapPresentationAdapter Adapter)
+        ulong Sequence, AvaloniaMapPresentationAdapter Adapter, bool NaturalEnd)
     {
         internal readonly PanPreviewDisplayEligibility Eligibility = new();
+        internal PresentationPacket? DisplayPacket() => NaturalEnd
+            ? Drawn.Packet.MoveInertiaImage(WebMercator.Project(Camera.Center))
+            : Drawn.Packet;
         internal bool Matches(MapSnapshot? snapshot) =>
             snapshot is { IsRunning: true } && SamePreviewInputs(Before, snapshot)
             && (ReferenceEquals(Before, snapshot)
@@ -88,7 +92,26 @@ public sealed partial class MapControl
     private long _panSampleStart;
     private PanInertiaRun? _panInertia;
     private PanPreviewDisplayEligibility? _inertiaPacketEligibility;
+    private InertiaPresentationHandoff? _inertiaHandoff;
     private InertiaRelease? _inertiaRelease;
+
+    private void HoldInertiaForPress(PanInertiaRun run, InertiaDrawn? drawn)
+    {
+        if (_compositionHandler is not { } handler || DirectAdapterFramesForTesting
+            || drawn is null || !CanShowInertiaPreview(run) || drawn.Packet.Images.TryAcquire() is not { } lease) return;
+        if (!drawn.Packet.CoversMap(lease.Value)) { lease.Dispose(); return; }
+        var images = PresentationImages.Borrow(lease);
+        handler.SetPressHold(new(drawn.Packet with { Images = new(images) }, images, run.Snapshot));
+    }
+
+    private void ClearPressPresentationHold() => _compositionHandler?.SetPressHold(null);
+
+    private void CheckPressPresentationCompatibility(MapSnapshot? snapshot)
+    {
+        if (_compositionHandler?.PressHold is { Basis: var basis } && (snapshot is not { IsRunning: true }
+            || snapshot.Camera.Zoom != basis.Camera.Zoom || !SamePreviewInputs(basis, snapshot)))
+            ClearPressPresentationHold();
+    }
 
     private void ClearInertiaRelease(InertiaRelease? expected = null)
     {
@@ -115,8 +138,8 @@ public sealed partial class MapControl
         if (CompatibleInertiaRelease() is not { } release) return false;
         if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
             return ShowCompositionInertiaRelease(release);
-        if (release.Drawn.Packet.Images.TryAcquire() is not { } lease) return false;
-        var operation = new InertiaReleaseDraw(release.Drawn.Packet, release.Eligibility, lease);
+        if (release.DisplayPacket() is not { } packet || packet.Images.TryAcquire() is not { } lease) return false;
+        var operation = new InertiaReleaseDraw(packet, release.Eligibility, lease);
         try { context.Custom(operation); }
         catch { operation.Dispose(); throw; }
         return true;
@@ -181,7 +204,13 @@ public sealed partial class MapControl
             return false;
         var basis = new ViewportSnapshot(CreateCamera(visualCenter, preview.Viewport.Camera.Zoom), preview.Viewport.Metrics);
         var run = new PanInertiaRun(adapter, _panInteractionEpoch, initial, snapshot, basis, motion, now, visualCenter, dragEnd);
+        CancelInertiaHandoff();
+        run.Handoff.Move(WebMercator.Project(visualCenter));
+        Volatile.Write(ref _inertiaHandoff, run.Handoff);
         _panInertia = run;
+        // Carry the last pixels across an empty selection until the new run
+        // actually draws. The new run owns their motion from this point on.
+        _compositionHandler?.PressHold?.BeginInertiaBridge(run.Handoff, basis.Camera.CenterWorld);
         _panInputCenter = visualCenter;
         _panPreviewCenter = visualCenter;
         _panInertiaSamples.Clear();
@@ -289,6 +318,9 @@ public sealed partial class MapControl
             if (center != run.Center)
             {
                 run.Center = center;
+                var worldCenter = WebMercator.Project(center);
+                run.Handoff.Move(worldCenter);
+                _compositionHandler?.PressHold?.MoveInertiaBridge(run.Handoff, worldCenter);
                 _panInputCenter = center;
                 _panPreviewVisualCenter = center;
                 _panPreviewCenter = center;
@@ -311,17 +343,23 @@ public sealed partial class MapControl
         }
     }
 
-    internal bool EndPanInertia(bool commit, bool naturalEnd = false)
+    internal bool EndPanInertia(bool commit, bool naturalEnd = false, bool handToPress = false)
     {
         EnsureUiThread();
-        if (_panInertia is not { } run) return false;
+        if (_panInertia is not { } run)
+        {
+            if (!naturalEnd) CancelInertiaHandoff();
+            return false;
+        }
         var canCommit = commit && !run.Ending && !_disposed && run.Adapter.IsInputEnabled;
+        _compositionHandler?.EndPressInertiaBridge(run.Handoff);
         run.Ending = true;
         run.Reservation = null;
         // Revoking the last draw gate waits for an admitted asynchronous draw.
         // Read only afterward so a frame that actually painted can win, but
         // an animation tick or a packet merely sent cannot win.
-        RevokeInertiaPacketEligibility();
+        RevokeInertiaPacketEligibility(canCommit && naturalEnd ? run : null,
+            canCommit && handToPress ? () => HoldInertiaForPress(run, run.Drawn) : null);
         // Before the first inertia draw, keep the same end point as an ordinary release.
         var target = naturalEnd ? run.Center : run.Drawn?.Center ?? run.DragEnd;
         var camera = new MapCamera(target, run.Basis.Camera.Zoom);
@@ -344,7 +382,7 @@ public sealed partial class MapControl
                         && run.Adapter.SnapshotForTesting is { } before)
                     {
                         ClearInertiaRelease();
-                        release = new(drawn, before, camera, run.Adapter.InputSequenceForTesting + 1, run.Adapter);
+                        release = new(drawn, before, camera, run.Adapter.InputSequenceForTesting + 1, run.Adapter, naturalEnd);
                         Volatile.Write(ref _inertiaRelease, release);
                         drawn = null;
                     }
@@ -387,8 +425,8 @@ public sealed partial class MapControl
     }
 
     private PanPreviewDisplayEligibility? GetInertiaPacketEligibility() =>
-        _panInertia is { Ending: false }
-            ? _inertiaPacketEligibility ??= new PanPreviewDisplayEligibility()
+        _panInertia is { Ending: false } run
+            ? _inertiaPacketEligibility ??= new PanPreviewDisplayEligibility(run.Handoff)
             : null;
 
     private Action<PresentationPacket, PresentationLifetime<PresentationImages>.Lease>? GetInertiaDrawRecorder() =>
@@ -399,6 +437,28 @@ public sealed partial class MapControl
             ? _inertiaPacketEligibility ??= new PanPreviewDisplayEligibility()
             : null;
 
-    private void RevokeInertiaPacketEligibility() =>
-        Interlocked.Exchange(ref _inertiaPacketEligibility, null)?.Invalidate();
+    private void CancelInertiaHandoff() => Interlocked.Exchange(ref _inertiaHandoff, null)?.End();
+
+    private void RevokeInertiaPacketEligibility(PanInertiaRun? handoffRun = null, Action? beforePressRevocation = null)
+    {
+        var revoked = Interlocked.Exchange(ref _inertiaPacketEligibility, null);
+        if (handoffRun is null)
+        {
+            if (beforePressRevocation is null)
+            {
+                CancelInertiaHandoff();
+                revoked?.Invalidate();
+            }
+            else
+            {
+                if (revoked is null) beforePressRevocation();
+                else revoked.Invalidate(beforePressRevocation);
+                CancelInertiaHandoff();
+            }
+        }
+        else
+        {
+            revoked?.InvalidateForHandoff(() => handoffRun.Drawn?.Packet);
+        }
+    }
 }

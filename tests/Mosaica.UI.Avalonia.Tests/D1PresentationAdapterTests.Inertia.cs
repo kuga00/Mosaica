@@ -542,7 +542,18 @@ public sealed partial class D1PresentationAdapterTests
             var reframe = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
             Assert.NotNull(reframe.DrawEligibility);
             Assert.Null(reframe.RecordInertiaDrawn);
-            Assert.Equal(lastDrawn.Position, reframe.Position);
+            Assert.NotEqual(lastDrawn.Position.Center, reframe.Position.Center);
+            var final = f.Model.Snapshot.Camera;
+            var finalWorld = WebMercator.Project(final.Center);
+            Assert.Equal(finalWorld, reframe.Position.Center);
+            Assert.Equal(finalWorld, reframe.Viewport.Camera.CenterWorld);
+            Assert.Equal(lastDrawn.Source, reframe.Source);
+            var oldCenterAtFinal = new ScreenProjector(reframe.Viewport)
+                .Project(new RenderInputPoint.World(lastDrawn.Position.Center));
+            Assert.Equal(lastDrawn.Destination.X + oldCenterAtFinal.X - reframe.Position.LogicalSize.Width / 2,
+                reframe.Destination.X, 8);
+            Assert.Equal(lastDrawn.Destination.Y + oldCenterAtFinal.Y - reframe.Position.LogicalSize.Height / 2,
+                reframe.Destination.Y, 8);
             await Eventually(() => f.Adapter.SnapshotForTesting?.InputOriginSequence == sequence);
             Assert.Same(accepted, f.Control.AdapterAcceptedSnapshotForTesting);
             var drawings = new List<PresentationDrawn>();
@@ -550,10 +561,365 @@ public sealed partial class D1PresentationAdapterTests
             Assert.True(handler.Apply(new PresentationMessage(reframe.Stamp, reframe)));
             using var fresh = new InjectedSkiaFeature(320, 320, 1);
             Assert.True(handler.RenderWithFeature(fresh));
-            Assert.Same(reframe, Assert.Single(drawings).Packet);
+            Assert.Empty(drawings);
+            Assert.Same(accepted, f.Control.AdapterAcceptedSnapshotForTesting);
+            Assert.Equal(final, f.Model.Snapshot.Camera);
+            Assert.Equal(sequence, f.Model.Snapshot.InputOriginSequence);
         });
 
     private static LngLat WorldCenter(PresentationPacket packet) => WebMercator.Unproject(packet.Position.Center);
+
+    [Fact]
+    public void InertiaHandoffMovesOnlyTheLastDrawnPixelsWithoutPublishingAPosition()
+    {
+        var metrics = new ViewportMetrics(new SizeD(40, 20), 1);
+        var source = new ViewportSnapshot(new CameraState(default, 2, 0, Insets.Zero), metrics);
+        using var raster = SKSurface.Create(new SKImageInfo(20, 20));
+        raster.Canvas.Clear(SKColors.Red);
+        using var preview = PanPreviewImage.CreateForTesting(raster.Snapshot(), source);
+        var handoff = new InertiaPresentationHandoff();
+        var gate = new PanPreviewDisplayEligibility(handoff);
+        var drawn = new List<PresentationDrawn>();
+        var display = new PresentationHandler(drawn.Add) { PostForTesting = post => post() };
+        var packet = new PresentationPacket(new(1, 1), new(PresentationImages.TryCreate(preview)!),
+            new(0, 0, 20, 20), new(10, 0, 20, 20), source, null, null!,
+            new(default, 2, metrics.LogicalSize, 1))
+        {
+            DrawEligibility = gate,
+            InertiaBackground = (canvas, _) => canvas.DrawColor(SKColors.Lime),
+        };
+        try
+        {
+            Assert.True(display.Apply(new PresentationMessage(packet.Stamp, packet)));
+            using var frame = SKSurface.Create(new SKImageInfo(40, 20));
+            Assert.True(display.Render(frame.Canvas));
+            Assert.Same(packet, Assert.Single(drawn).Packet);
+            drawn.Clear();
+
+            gate.InvalidateForHandoff(() => packet);
+            var targetCenter = new ScreenProjector(source).Unproject(new ScreenPoint(28, 10));
+            handoff.Move(targetCenter);
+            Assert.False(gate.IsEligible);
+            frame.Canvas.Clear(SKColors.Gray);
+            Assert.True(display.Render(frame.Canvas));
+            using var rendered = frame.Snapshot();
+            using var pixels = SKBitmap.FromImage(rendered);
+            Assert.Equal(SKColors.Red, pixels.GetPixel(5, 10));
+            Assert.Equal(SKColors.Lime, pixels.GetPixel(25, 10));
+            Assert.Empty(drawn);
+        }
+        finally
+        {
+            handoff.End();
+            display.Apply(new PresentationMessage(new(2, 2), null, Ended: true));
+        }
+    }
+
+    [Theory]
+    [InlineData("next")]
+    [InlineData("press")]
+    [InlineData("stop")]
+    [InlineData("dispose")]
+    public Task InertiaHandoffNaturalEndDrawsAcrossTheGapButNotAfterBoundary(string boundary) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create(background: "#00ff00");
+            f.ReleaseFast(delta: 4);
+            f.Clock.Step(40);
+            var packet = f.RenderWithoutDrawing();
+            var drawn = new List<PresentationDrawn>();
+            var display = new PresentationHandler(drawn.Add) { PostForTesting = post => post() };
+            Assert.True(display.Apply(new PresentationMessage(packet.Stamp, packet)));
+            using (var feature = new InjectedSkiaFeature(320, 320, 1))
+                Assert.True(display.RenderWithFeature(feature));
+            Assert.Single(drawn);
+            drawn.Clear();
+
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+            f.Clock.Step(1000);
+            Assert.False(packet.DrawEligibility!.IsEligible);
+            var camera = f.Model.Snapshot.Camera;
+            var accepted = f.Control.AdapterAcceptedSnapshotForTesting;
+            var sequence = f.Adapter.InputSequenceForTesting;
+            using (var feature = new InjectedSkiaFeature(320, 320, 1))
+                Assert.True(display.RenderWithFeature(feature));
+            Assert.Empty(drawn);
+            Assert.Equal(camera, f.Model.Snapshot.Camera);
+            Assert.Same(accepted, f.Control.AdapterAcceptedSnapshotForTesting);
+            Assert.Equal(sequence, f.Adapter.InputSequenceForTesting);
+
+            switch (boundary)
+            {
+                case "press": f.Window.MouseDown(new Point(160, 160), MouseButton.Left); break;
+                case "stop": await f.Model.StopAsync(); break;
+                case "dispose": await f.Control.DisposeAsync(); break;
+                default:
+                    var replacement = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+                    Assert.NotSame(packet, replacement);
+                    Assert.True(display.Apply(new PresentationMessage(replacement.Stamp, replacement)));
+                    // Selection retires these pixels even before its new packet draws.
+                    using (var frame = SKSurface.Create(new SKImageInfo(320, 320)))
+                        Assert.False(packet.DrawEligibility.Handoff!.Draw(packet.DrawEligibility, frame.Canvas));
+                    return;
+            }
+            using var fresh = new InjectedSkiaFeature(320, 320, 1);
+            Assert.False(display.RenderWithFeature(fresh));
+            Assert.Empty(drawn);
+            if (boundary == "press") f.Window.MouseUp(new Point(160, 160), MouseButton.Left);
+        });
+
+    [Fact]
+    public Task InertiaHandoffBufferChangeDrawsWithoutCommittingTheCamera() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            f.Control.PanCenterPostForTesting = _ => { }; // The test submits the compatible replacement itself.
+            f.ReleaseFast(delta: 4);
+            f.Clock.Step(40);
+            var packet = f.RenderWithoutDrawing();
+            var drawn = new List<PresentationDrawn>();
+            var display = new PresentationHandler(drawn.Add) { PostForTesting = post => post() };
+            Assert.True(display.Apply(new PresentationMessage(packet.Stamp, packet)));
+            using (var feature = new InjectedSkiaFeature(320, 320, 1))
+                Assert.True(display.RenderWithFeature(feature));
+            drawn.Clear();
+            var modelCamera = f.Model.Snapshot.Camera;
+            var position = f.Control.PanPreviewVisualCenterForTesting;
+            var sequence = f.Adapter.InputSequenceForTesting;
+
+            f.Control.RetainTemporaryPanPreviewForPanBuffer(keepDisjointBasis: true);
+            Assert.False(packet.DrawEligibility!.IsEligible);
+            f.Clock.Step(40);
+            Assert.NotEqual(position, f.Control.PanPreviewVisualCenterForTesting);
+            using var fresh = new InjectedSkiaFeature(320, 320, 1);
+            Assert.True(display.RenderWithFeature(fresh));
+            Assert.Empty(drawn);
+            Assert.Equal(modelCamera, f.Model.Snapshot.Camera);
+            Assert.Equal(sequence, f.Adapter.InputSequenceForTesting);
+        });
+
+    [Theory]
+    [InlineData("draw")]
+    [InlineData("release-selection")]
+    [InlineData("reframed-then-empty")]
+    [InlineData("aligned-preview")]
+    [InlineData("refling")]
+    [InlineData("external-camera")]
+    [InlineData("no-move-release")]
+    [InlineData("stop")]
+    [InlineData("dispose")]
+    [InlineData("size")]
+    [InlineData("dpi")]
+    [InlineData("style")]
+    public Task InertiaPressHandoffTracksDragUntilReplacementDrawOrShutdown(string boundary) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            f.ReleaseFast(delta: 4);
+            f.Clock.Step(40);
+            var inertia = f.RenderWithoutDrawing(deliver: false);
+            var display = f.Control.CompositionHandlerForTesting!;
+            using var raster = SKSurface.Create(new SKImageInfo(20, 20));
+            raster.Canvas.Clear(SKColors.Blue);
+            using var preview = PanPreviewImage.CreateForTesting(raster.Snapshot(), inertia.Viewport);
+            var marker = inertia with
+            {
+                Images = new(PresentationImages.TryCreate(preview)!),
+                Source = new(0, 0, 20, 20), Destination = new(150, 150, 20, 20),
+                InertiaBackground = null, InertiaSceneCoverage = null, Overlay = null, OverlayPlan = null,
+            };
+            // Use the real inertia recorder with an unambiguous image edge.
+            Assert.True(display.Apply(new PresentationMessage(marker.Stamp, marker)));
+            f.DeliverCompositionMessages();
+            using (var feature = new InjectedSkiaFeature(320, 320, 1))
+            {
+                Assert.True(display.RenderWithFeature(feature));
+                using var pixels = feature.Snapshot();
+                Assert.Equal(SKColors.Blue, pixels.GetPixel(160, 160));
+            }
+
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+            if (boundary == "refling") f.ClearPreview(); // Simulate an unavailable prior drag preview.
+            f.Window.MouseDown(new Point(220, 160), MouseButton.Left);
+            Assert.NotNull(display.PressHold);
+            if (boundary == "refling")
+            {
+                _ = f.Clock.Take(); // Invalidated callback from the first fling.
+                // Keep candidate acquisition suspended. Seed a compatible drag
+                // preview instead, so the second release can actually fling.
+                var viewport = MapInputInteraction.SnapshotViewport(f.Model.Snapshot);
+                using var dragImage = SKSurface.Create(new SKImageInfo(320, 320));
+                dragImage.Canvas.Clear(SKColors.Green);
+                f.Control.SeedPanPreviewForTesting(dragImage.Snapshot(), viewport, f.Model.Snapshot.Camera.Center);
+                f.Clock.Advance(20);
+                f.Window.MouseMove(new Point(232, 160));
+                f.Clock.Advance(20);
+                f.Window.MouseMove(new Point(244, 160));
+                Assert.NotNull(display.PressHold);
+                f.Control.InvalidateCompositionSelection(PresentationInvalidation.Input);
+                Assert.Null(f.Control.CompositionPacketForTesting);
+                f.DeliverCompositionMessages();
+                var releaseCenter = f.Control.PanPreviewVisualCenterForTesting!.Value;
+                f.Window.MouseUp(new Point(244, 160), MouseButton.Left);
+                Assert.Null(f.ActivePointer);
+                Assert.Equal(1, f.Clock.Count);
+                using (var feature = new InjectedSkiaFeature(320, 320, 1))
+                {
+                    Assert.True(f.DrawWithoutPosts(feature)); // Still no new inertia packet.
+                    using var pixels = feature.Snapshot();
+                    Assert.Equal(SKColors.Blue, pixels.GetPixel(184, 160));
+                }
+                f.Clock.Step(80);
+                var nextCenter = f.Control.PanPreviewVisualCenterForTesting!.Value;
+                Assert.NotEqual(releaseCenter, nextCenter);
+                using (var feature = new InjectedSkiaFeature(320, 320, 1))
+                {
+                    var resolution = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, marker.Position.Zoom));
+                    var shift = (int)Math.Round((WebMercator.Project(releaseCenter).X - WebMercator.Project(nextCenter).X) / resolution);
+                    Assert.True(f.DrawWithoutPosts(feature));
+                    using var pixels = feature.Snapshot();
+                    Assert.Equal(SKColors.Blue, pixels.GetPixel(184 + shift, 160));
+                    Assert.NotEqual(SKColors.Blue, pixels.GetPixel(184, 160));
+                }
+                var advanced = f.RenderWithoutDrawing();
+                Assert.NotNull(advanced.RecordInertiaDrawn);
+                Assert.True(f.DrawAndDispatchPosts());
+                Assert.Equal(advanced.Position, f.Control.CompositionDrawnPositionForTesting);
+                Assert.Null(display.PressHold);
+                return;
+            }
+            if (boundary == "no-move-release")
+            {
+                f.Window.MouseUp(new Point(220, 160), MouseButton.Left);
+                f.DeliverCompositionMessages();
+                // Deliver an empty selection directly: the separate inertia
+                // release bridge can still be valid at the stopped camera.
+                var last = f.Control.CompositionPacketForTesting?.Stamp ?? marker.Stamp;
+                Assert.True(display.Apply(new PresentationMessage(new(last.Epoch + 1, last.Revision + 1), null)));
+                using var empty = new InjectedSkiaFeature(320, 320, 1);
+                Assert.False(display.RenderWithFeature(empty));
+                Assert.Null(display.PressHold);
+                return;
+            }
+            var releaseSelected = boundary == "release-selection";
+            var release = f.Control.CompositionPacketForTesting;
+            if (releaseSelected)
+            {
+                Assert.NotNull(release);
+                Assert.NotSame(inertia, release);
+                Assert.NotNull(release.DrawEligibility);
+                // Keep the real release packet eligible in this controlled
+                // compositor ordering. Otherwise the UI gate alone masks the
+                // priority bug, regardless of which packet Render prefers.
+                var selectedRelease = release with { DrawEligibility = new() };
+                using var images = selectedRelease.Images.TryAcquire();
+                Assert.NotNull(images);
+                Assert.True(selectedRelease.CoversMap(images.Value));
+                Assert.True(display.Apply(new PresentationMessage(selectedRelease.Stamp, selectedRelease)));
+                f.DeliverCompositionMessages();
+            }
+            PresentationMessage? moveSelection = null;
+            var send = f.Control.PresentationMessageSinkForTesting!;
+            f.Control.PresentationMessageSinkForTesting = message =>
+            {
+                moveSelection = message;
+                send(message);
+            };
+            try { f.Window.MouseMove(new Point(260, 160)); }
+            finally { f.Control.PresentationMessageSinkForTesting = send; }
+            if (boundary == "aligned-preview")
+            {
+                var newer = Assert.IsType<PresentationMessage>(moveSelection);
+                var center = new ScreenProjector(marker.Viewport).Unproject(new ScreenPoint(120, 160));
+                var moved = Assert.IsType<PresentationPacket>(marker.MoveInertiaImage(center));
+                raster.Canvas.Clear(SKColors.Green);
+                using var aligned = PanPreviewImage.CreateForTesting(raster.Snapshot(), marker.Viewport);
+                var packet = moved with { Stamp = newer.Stamp, Images = new(PresentationImages.TryCreate(aligned)!),
+                    DrawEligibility = null, RecordInertiaDrawn = null };
+                Assert.True(display.Apply(new PresentationMessage(packet.Stamp, packet)));
+                using var frame = new InjectedSkiaFeature(320, 320, 1);
+                Assert.True(display.RenderWithFeature(frame));
+                using var pixels = frame.Snapshot();
+                Assert.Equal(SKColors.Green, pixels.GetPixel(200, 160));
+                Assert.NotNull(display.PressHold);
+                return;
+            }
+            if (boundary == "reframed-then-empty")
+            {
+                // Force the logged ordering: a reframe of the old raster is
+                // selected with a new stamp, before the empty selection.
+                var newer = Assert.IsType<PresentationMessage>(moveSelection);
+                var reframe = marker with { Stamp = newer.Stamp, Images = new(PresentationImages.TryCreate(preview)!),
+                    DrawEligibility = null, RecordInertiaDrawn = null };
+                Assert.True(display.Apply(new PresentationMessage(reframe.Stamp, reframe)));
+                using var fallbackFrame = new InjectedSkiaFeature(320, 320, 1);
+                Assert.True(display.RenderWithFeature(fallbackFrame));
+                using var fallbackPixels = fallbackFrame.Snapshot();
+                Assert.Equal(SKColors.Blue, fallbackPixels.GetPixel(200, 160));
+                Assert.NotEqual(SKColors.Blue, fallbackPixels.GetPixel(160, 160));
+                Assert.NotNull(display.PressHold);
+            }
+            if (!releaseSelected)
+            {
+                f.Control.InvalidateCompositionSelection(PresentationInvalidation.Input);
+                Assert.Null(f.Control.CompositionPacketForTesting);
+                f.DeliverCompositionMessages();
+            }
+            // Otherwise, leave the already-delivered release selected and withhold
+            // any newer input messages: that is a valid compositor interleaving.
+            using (var feature = new InjectedSkiaFeature(320, 320, 1))
+            {
+                Assert.True(display.RenderWithFeature(feature));
+                using var pixels = feature.Snapshot();
+                Assert.True(pixels.GetPixel(200, 160) == SKColors.Blue,
+                    $"Blue pixels at y=160: {string.Join(',', Enumerable.Range(0, 320).Where(x => pixels.GetPixel(x, 160) == SKColors.Blue))}");
+                Assert.NotEqual(SKColors.Blue, pixels.GetPixel(160, 160));
+            }
+
+            switch (boundary)
+            {
+                case "release-selection": return;
+                case "stop": await f.Model.StopAsync(); break;
+                case "dispose": await f.Control.DisposeAsync(); break;
+                case "external-camera":
+                    // Let the drag apply first, so its result cannot retire
+                    // the hold as superseded. Then change only the center.
+                    await Eventually(() => f.Adapter.AcceptedRevision == f.Model.Snapshot.Revision);
+                    Assert.NotNull(display.PressHold);
+                    var externalRevision = f.Model.SetCamera(new(new LngLat(42, 17), f.Model.Snapshot.Camera.Zoom));
+                    await Eventually(() => f.Adapter.AcceptedRevision == externalRevision);
+                    f.Control.InvalidateCompositionSelection(PresentationInvalidation.Input);
+                    f.DeliverCompositionMessages();
+                    break;
+                case "size":
+                case "dpi":
+                case "style":
+                    var revision = boundary switch
+                    {
+                        "size" => f.Model.SetViewport(new(315, 320, 1)),
+                        "dpi" => f.Model.SetViewport(new(320, 320, 1.5)),
+                        _ => f.Model.SetContent(CreatePixelContent("changed", "#00ff00", "new").Content),
+                    };
+                    await Eventually(() => f.Adapter.AcceptedRevision == revision);
+                    break;
+                default:
+                    f.Adapter.AllowFrameCandidateAcquisitionForTesting = null;
+                    f.Window.MouseUp(new Point(260, 160), MouseButton.Left);
+                    await Eventually(() =>
+                    {
+                        f.RenderWithoutDrawing();
+                        return f.Control.CompositionPacketForTesting is { CompleteFrameInput: not null };
+                    });
+                    Assert.NotNull(display.PressHold); // Queuing/selecting the successor is not a draw.
+                    Assert.True(f.DrawAndDispatchPosts());
+                    f.Control.InvalidateCompositionSelection(PresentationInvalidation.Input);
+                    f.DeliverCompositionMessages();
+                    break;
+            }
+            Assert.Null(display.PressHold);
+            using var fresh = new InjectedSkiaFeature(320, 320, 1);
+            Assert.False(display.RenderWithFeature(fresh));
+        });
 
     [Theory]
     [InlineData(false)]
@@ -579,7 +945,8 @@ public sealed partial class D1PresentationAdapterTests
             await Eventually(() => f.Adapter.SnapshotForTesting?.InputOriginSequence == seq);
             var hold = f.RenderWithoutDrawing();
             Assert.True(ImagesIsBackground(hold));
-            Assert.Equal(background.Position, hold.Position);
+            if (press) Assert.Equal(background.Position, hold.Position);
+            else Assert.Equal(WebMercator.Project(f.Model.Snapshot.Camera.Center), hold.Position.Center);
             using (var pixels = DrawPacket(hold))
                 Assert.Equal(SKColors.Lime, pixels.GetPixel(160, 160));
             Assert.Same(accepted, f.Control.AdapterAcceptedSnapshotForTesting);

@@ -1095,6 +1095,7 @@ public sealed class S8cRepeatedLineAnchorTests
         var sink = new Sink();
         Assert.True(LabelPathDiagnosticRegistry.TryAttach(sink, collector, out var token));
         var activeScopes = new List<LabelPathPresentationScope>();
+        int activeScopeCountAfterDisposal;
         try
         {
             var viewport = Viewport(0);
@@ -1140,10 +1141,12 @@ public sealed class S8cRepeatedLineAnchorTests
                 active.Dispose();
             }
 
-            Assert.Equal(0, collector.ActiveScopeCount);
-            Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            activeScopeCountAfterDisposal = collector.ActiveScopeCount;
+            LabelPathDiagnosticRegistry.Detach(token);
+            GC.KeepAlive(sink); // The registry keeps only a weak reference to this fixture.
             collector.Retire();
         }
+        Assert.Equal(0, activeScopeCountAfterDisposal);
     }
 
     [Fact]

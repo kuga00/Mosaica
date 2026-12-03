@@ -189,6 +189,7 @@ public sealed class CompiledLayer
     private readonly StyleValue<IReadOnlyList<double>>? _lineDashArray;
     private readonly CompiledSymbolStyle? _symbol;
     private readonly CompiledFillExtrusionStyle? _fillExtrusion;
+    private readonly double _displayMaxZoom;
 
     private CompiledLayer(
         string id,
@@ -223,7 +224,8 @@ public sealed class CompiledLayer
         SourceId = sourceId;
         SourceLayer = sourceLayer;
         MinZoom = minZoom;
-        MaxZoom = maxZoom;
+        _displayMaxZoom = maxZoom;
+        MaxZoom = double.IsPositiveInfinity(maxZoom) ? 24.0 : maxZoom;
         Visible = visible;
         Filter = filter;
         _fillColor = fillColor;
@@ -501,6 +503,8 @@ public sealed class CompiledLayer
     public string SourceLayer { get; }
     internal int DocumentLayerIndex { get; }
     public double MinZoom { get; }
+
+    /// <summary>The declared maximum zoom, or the legacy value 24 when omitted. Use <see cref="IsVisibleAt"/> to check visibility.</summary>
     public double MaxZoom { get; }
     public bool Visible { get; }
     public CompiledFilter Filter { get; }
@@ -521,7 +525,7 @@ public sealed class CompiledLayer
 
     internal bool ReferencesIconAsset => ReferencesAsset(_symbol?.IconImage);
 
-    public bool IsVisibleAt(double zoom) => Visible && zoom >= MinZoom && zoom < MaxZoom;
+    public bool IsVisibleAt(double zoom) => Visible && zoom >= MinZoom && zoom < _displayMaxZoom;
 
     /// <summary>Resolves a fill paint, including camera-dependent legacy stops.</summary>
     public EvaluationResult<FillPaint> EvaluateFill(StyleEvaluationContext context)

@@ -66,6 +66,37 @@ public sealed class BackgroundStyleTests
     }
 
     [Theory]
+    [InlineData(16.75, true, true)]
+    [InlineData(17, true, false)]
+    [InlineData(23.75, true, false)]
+    [InlineData(24, false, false)]
+    [InlineData(24.25, false, false)]
+    [InlineData(30, false, false)]
+    public void OmittedLayerMaximumDoesNotHideAtCameraZoom24OrAbove(
+        double zoom, bool below24, bool below17)
+    {
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+              {"id":"bg-unlimited","type":"background"},
+              {"id":"bg-24","type":"background","maxzoom":24},
+              {"id":"bg-17","type":"background","maxzoom":17},
+              {"id":"line-unlimited","type":"line","source":"s","source-layer":"roads"},
+              {"id":"line-24","type":"line","source":"s","source-layer":"roads","maxzoom":24},
+              {"id":"line-17","type":"line","source":"s","source-layer":"roads","maxzoom":17},
+              {"id":"text-unlimited","type":"symbol","source":"s","source-layer":"places","layout":{"text-field":"Place"}},
+              {"id":"text-24","type":"symbol","source":"s","source-layer":"places","maxzoom":24,"layout":{"text-field":"Place"}},
+              {"id":"text-17","type":"symbol","source":"s","source-layer":"places","maxzoom":17,"layout":{"text-field":"Place"}}
+            ]}
+            """);
+        Assert.Empty(style.Diagnostics);
+        string[] suffixes = below17 ? ["unlimited", "24", "17"] : below24 ? ["unlimited", "24"] : ["unlimited"];
+        Assert.Equal(suffixes.Select(s => $"bg-{s}"),
+            style.Backgrounds.Where(b => b.IsVisibleAt(zoom)).Select(b => b.Id));
+        Assert.Equal(suffixes.Select(s => $"line-{s}").Concat(suffixes.Select(s => $"text-{s}")),
+            style.Layers.Where(l => l.IsVisibleAt(zoom)).Select(l => l.Id));
+    }
+
+    [Theory]
     [InlineData("\"background-pattern\":\"x\"", "background-pattern")]
     [InlineData("\"background-opacity\":2", "background-opacity")]
     [InlineData("\"background-color\":[\"get\",\"color\"]", "background-color")]

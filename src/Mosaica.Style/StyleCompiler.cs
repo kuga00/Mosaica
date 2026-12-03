@@ -369,6 +369,8 @@ public static class StyleCompiler
             var max = OptionalFiniteDouble(properties, "maxzoom", path, 24);
             if (min < 0 || max > 24 || min > max)
                 throw Error(StyleErrorCode.InvalidValue, path, "Invalid background zoom range.");
+            // Keep the JSON range validation, but an omitted maximum does not hide the layer.
+            if (!properties.ContainsKey("maxzoom")) max = double.PositiveInfinity;
             var visible = true;
             var color = StyleValue<StyleColor>.Constant(Black);
             var opacity = StyleValue<double>.Constant(1);
@@ -547,6 +549,8 @@ public static class StyleCompiler
         {
             throw Error(StyleErrorCode.InvalidValue, path, "Layer zoom range must satisfy 0 <= minzoom <= maxzoom <= 24.");
         }
+
+        if (!properties.ContainsKey("maxzoom")) maxZoom = double.PositiveInfinity;
 
         var visible = true;
         var skipLayer = false;

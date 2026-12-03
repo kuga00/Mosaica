@@ -55,6 +55,31 @@ public sealed class FeaturePaintRenderingTests
     }
 
     [Fact]
+    public void RoadWithoutMaxZoomDrawsFromFixedZ16TileAtZoom24Point5()
+    {
+        var tile = new TileId(16, 32768, 32768);
+        var placement = new TilePlacement(tile, 0);
+        var center = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
+            new TileGeometryContext(placement, 512));
+        var size = new SizeD(64, 64);
+        var viewport = new ViewportSnapshot(new CameraState(center, 24.5, 0, Insets.Zero),
+            new ViewportMetrics(size, 1));
+        var decoded = new DecodedVectorTile([new DecodedLayer("features", 2, 512,
+            [Feature("line", 240, 272, "#ff0000", 1, 6)])]);
+        var renderer = new SkiaTileRenderer();
+        var style = Compile("line", """{"line-color":"#ff0000","line-width":6}""");
+        using var prepared = renderer.PrepareTile("s", tile, decoded, style, default);
+        using var surface = SkiaRenderSurface.CreateOwned(size, 1);
+        surface.Canvas.Clear(SKColors.Transparent);
+        using (var frame = renderer.BeginFrame(surface, viewport))
+            renderer.DrawTile(frame, prepared, placement);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var bitmap = SKBitmap.FromImage(image);
+        Assert.Equal(SKColors.Red, bitmap.GetPixel(32, 32));
+        Assert.Equal((byte)0, bitmap.GetPixel(32, 12).Alpha);
+    }
+
+    [Fact]
     public void LiteralDashUsesTheExistingWidthRelativeRasterPath()
     {
         var literal = CaptureDash("[\"literal\",[5,5]]");

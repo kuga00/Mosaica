@@ -64,6 +64,8 @@ public sealed class MapModel : IAsyncDisposable
             wheelAdapter.WheelStepInput.Bind(ReadWheelVersion, SetWheelSteps);
         if (_adapter is IMapConditionalCameraInputAdapter conditionalCameraAdapter)
             conditionalCameraAdapter.ConditionalCameraInput.Bind(ReadConditionalCameraStart, SetConditionalCamera);
+        if (_adapter is IMapTouchCameraInputAdapter touchCameraAdapter)
+            touchCameraAdapter.TouchCameraInput.Bind(ReadTouchCameraBasis, SetTouchCamera);
         _worker = Task.Run(WorkerAsync);
     }
 
@@ -199,6 +201,8 @@ public sealed class MapModel : IAsyncDisposable
                 wheelAdapter.WheelStepInput.Unbind();
             if (_adapter is IMapConditionalCameraInputAdapter conditionalCameraAdapter)
                 conditionalCameraAdapter.ConditionalCameraInput.Unbind();
+            if (_adapter is IMapTouchCameraInputAdapter touchCameraAdapter)
+                touchCameraAdapter.TouchCameraInput.Unbind();
             cancel = _runCancellation;
             _commands.Writer.TryWrite(new LifecycleCommand(LifecycleCommandKind.Dispose, null));
         }
@@ -474,10 +478,21 @@ public sealed class MapModel : IAsyncDisposable
     private ConditionalCameraResult? SetConditionalCamera(ulong sequence, ConditionalCameraRequest frame) =>
         HandleInput(sequence, null, null, null, default, conditionalCamera: frame).Animation;
 
-    private (WheelStepResult? Wheel, ConditionalCameraResult? Animation) HandleInput(
+    private TouchCameraBasis ReadTouchCameraBasisLocked() => new(_generation, _snapshot);
+
+    private TouchCameraBasis? ReadTouchCameraBasis()
+    {
+        lock (_gate)
+            return _state == LifecycleState.Running ? ReadTouchCameraBasisLocked() : null;
+    }
+
+    private TouchCameraResult SetTouchCamera(ulong sequence, TouchCameraRequest request) =>
+        HandleInput(sequence, null, null, null, default, touch: request).Touch!.Value;
+
+    private (WheelStepResult? Wheel, ConditionalCameraResult? Animation, TouchCameraResult? Touch) HandleInput(
         ulong sequence, MapCamera? camera, MapViewport? viewport,
         double? zoomDelta, ScreenPoint anchor, WheelStepRequest? wheel = null,
-        ConditionalCameraRequest? conditionalCamera = null)
+        ConditionalCameraRequest? conditionalCamera = null, TouchCameraRequest? touch = null)
     {
         var tracking = IsInputOriginTrackingEnabled;
         BeforeInputGateForTesting?.Invoke(sequence);
@@ -486,6 +501,7 @@ public sealed class MapModel : IAsyncDisposable
         Exception? inputException = null;
         WheelStepResult? wheelResult = null;
         ConditionalCameraResult? conditionalResult = null;
+        TouchCameraResult? touchResult = null;
         lock (_gate)
         {
             if (_state != LifecycleState.Running || (_hasInputSequence && sequence <= _lastInputSequence))
@@ -493,6 +509,7 @@ public sealed class MapModel : IAsyncDisposable
                 if (tracking) result = MapInputOriginResult.Rejected(sequence);
                 if (conditionalCamera.HasValue)
                     conditionalResult = new(ConditionalCameraOutcome.Rejected, ReadConditionalCameraStartLocked(), _snapshot.Revision);
+                if (touch.HasValue) touchResult = new(ConditionalCameraOutcome.Rejected, ReadTouchCameraBasisLocked());
             }
             else
             {
@@ -501,7 +518,23 @@ public sealed class MapModel : IAsyncDisposable
                 try
                 {
                     SnapshotMutation mutation;
-                    if (conditionalCamera is { } frame)
+                    if (touch is { } gesture)
+                    {
+                        if (gesture.Expected.Run != _generation || !ReferenceEquals(gesture.Expected.Snapshot, _snapshot))
+                        {
+                            touchResult = new(ConditionalCameraOutcome.ConditionNotMet, ReadTouchCameraBasisLocked());
+                            mutation = new SnapshotMutation(_snapshot.Revision, false, null);
+                        }
+                        else
+                        {
+                            var target = MapTouchCamera.Apply(_snapshot.Camera, _snapshot.Viewport,
+                                gesture.From, gesture.To, gesture.ZoomDelta);
+                            mutation = SetSnapshotLocked(target, null, null, tracking ? sequence : null, tracking);
+                            touchResult = new(mutation.Changed ? ConditionalCameraOutcome.Applied : ConditionalCameraOutcome.NoOp,
+                                ReadTouchCameraBasisLocked());
+                        }
+                    }
+                    else if (conditionalCamera is { } frame)
                     {
                         var state = ReadConditionalCameraStartLocked();
                         if (state.Version != frame.ExpectedVersion)
@@ -545,6 +578,7 @@ public sealed class MapModel : IAsyncDisposable
                     superseded = mutation.Superseded;
                     if (tracking)
                         result = conditionalResult is { Outcome: ConditionalCameraOutcome.ConditionNotMet }
+                            || touchResult is { Outcome: ConditionalCameraOutcome.ConditionNotMet }
                             ? MapInputOriginResult.Rejected(sequence, InputRejectionReason.ConditionalCameraVersionMismatch)
                             : mutation.Changed
                             ? MapInputOriginResult.Changed(sequence, _snapshot)
@@ -555,6 +589,7 @@ public sealed class MapModel : IAsyncDisposable
                     inputException = ex;
                     if (conditionalCamera.HasValue)
                         conditionalResult = new(ConditionalCameraOutcome.Rejected, ReadConditionalCameraStartLocked(), _snapshot.Revision);
+                    if (touch.HasValue) touchResult = new(ConditionalCameraOutcome.Rejected, ReadTouchCameraBasisLocked());
                     if (tracking)
                         result = _snapshot.InputOriginSequence == sequence
                             ? MapInputOriginResult.Changed(sequence, _snapshot)
@@ -569,7 +604,7 @@ public sealed class MapModel : IAsyncDisposable
         if (inputException is not null) BeforeInputExceptionPostGateForTesting?.Invoke();
         NotifyInputOriginResult(superseded);
         NotifyInputOriginResult(result);
-        return (wheelResult, conditionalResult);
+        return (wheelResult, conditionalResult, touchResult);
     }
 
     private bool IsInputOriginTrackingEnabled =>

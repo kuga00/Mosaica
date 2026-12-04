@@ -180,12 +180,13 @@ public sealed partial class MapControl
         if (work.Ready && work.Task?.IsCompleted == true) FinishSeparatedFrame(work);
     }
 
-    private bool TryResumeCapacityCandidate(global::Avalonia.Media.DrawingContext context)
+    private bool TryResumeCapacityCandidate(global::Avalonia.Media.DrawingContext context, bool touchOnly = false)
     {
         var waiting = Volatile.Read(ref _pairCapacityCandidate);
         if (waiting is null) return false;
         var adapter = _presentationAdapter;
-        if (adapter is null || !adapter.IsSeparatedFrameCurrent(waiting.Identity))
+        if (adapter is null || !adapter.IsSeparatedFrameCurrent(waiting.Identity)
+            || touchOnly && (_touchDisplay is not { } display || !IsCurrentTouchCandidate(display, waiting)))
         {
             Interlocked.Exchange(ref _pairCapacityCandidate, null)?.Frame.Dispose();
             lock (_pairLifecycleGate) UpdatePairShutdownSubscriptionLocked();
@@ -193,17 +194,18 @@ public sealed partial class MapControl
         }
         if (_pairCapacityVersion == _separatedImageBudget.ReleaseVersion)
         {
-            RenderRetainedOrPanPreview(context);
+            if (!touchOnly) RenderRetainedOrPanPreview(context);
             return true;
         }
         var candidate = Interlocked.Exchange(ref _pairCapacityCandidate, null);
         if (candidate is null) return false;
-        if (TryStartSeparatedFrame(candidate))
+        if (TryStartImageFrame(candidate, forceSingle: touchOnly))
         {
-            RenderRetainedOrPanPreview(context);
+            if (!touchOnly) RenderRetainedOrPanPreview(context);
             return true;
         }
         lock (_pairLifecycleGate) UpdatePairShutdownSubscriptionLocked();
+        if (touchOnly) { candidate.Frame.Dispose(); return true; }
         // A changed eligibility condition is still checked by normal admission.
         return AdoptAdapterFrame(context, candidate, CreateFrameTraceContext(candidate.Identity));
     }
@@ -217,7 +219,9 @@ public sealed partial class MapControl
     // Returns true once this candidate belongs to the pair path, including a
     // non-destructive refusal. False means the legacy strategy is still chosen
     // BEFORE the frame has rendered anything.
-    private bool TryStartSeparatedFrame(AdapterFrameCandidate candidate)
+    private bool TryStartSeparatedFrame(AdapterFrameCandidate candidate) => TryStartImageFrame(candidate, forceSingle: false);
+
+    private bool TryStartImageFrame(AdapterFrameCandidate candidate, bool forceSingle)
     {
         if (DirectAdapterFramesForTesting) return false;
         if (_pairDispatcherTerminal || SeparatedDispatcher.HasShutdownStarted)
@@ -226,7 +230,7 @@ public sealed partial class MapControl
             candidate.Frame.Dispose();
             return true;
         }
-        var pair = _adapterFrameOwner is not null && _adapterAcceptedSnapshot is { } accepted
+        var pair = !forceSingle && _adapterFrameOwner is not null && _adapterAcceptedSnapshot is { } accepted
             && _panPreviewImage is null && !_isPanning && candidate.Identity.IsComplete
             && CanAdmitAdapterFrame(candidate) && accepted.Overlays.Count == 0 && candidate.Snapshot.Overlays.Count == 0
             && ReferenceEquals(accepted.Content, candidate.Snapshot.Content)

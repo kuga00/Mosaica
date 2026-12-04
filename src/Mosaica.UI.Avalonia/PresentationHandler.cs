@@ -99,6 +99,12 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
     internal MapSnapshot Basis { get; } = basis;
     internal bool HasMoved { get { lock (_gate) return _requestedCamera is not null; } }
 
+    internal PresentationPacket? BorrowForTouch(Func<PresentationPacket, PresentationPacket?> borrow)
+    {
+        lock (_gate)
+            return _images is not null && _inertiaBridge is null ? borrow(packet.MoveInertiaImage(_center) ?? packet) : null;
+    }
+
     internal (PanPreviewImage Preview, PresentationPacket Drawn, ulong StopInput, MapCamera StopCamera)? BorrowDragPreview(
         RetainedImageBudget budget, Func<PresentationPacket, PanPreviewImage, bool> compatible)
     {

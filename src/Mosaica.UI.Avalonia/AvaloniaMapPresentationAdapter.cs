@@ -53,7 +53,7 @@ internal sealed record AdapterFrameCandidate(
     AttributionSnapshot Attribution,
     MapSnapshot Snapshot);
 
-internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter, IMapWheelStepInputAdapter, IMapConditionalCameraInputAdapter
+internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter, IMapWheelStepInputAdapter, IMapConditionalCameraInputAdapter, IMapTouchCameraInputAdapter
 {
     private const int MaxPendingR0RequestKeys = R0CorrelationCollector.DefaultCapacity;
     private readonly record struct PendingR0Input(
@@ -76,6 +76,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private readonly MapConditionalCameraInput _conditionalCameraInput = new();
     MapConditionalCameraInput IMapConditionalCameraInputAdapter.ConditionalCameraInput => _conditionalCameraInput;
     internal ConditionalCameraStart? ReadConditionalCameraStart() => _conditionalCameraInput.Read();
+    private readonly MapTouchCameraInput _touchCameraInput = new();
+    MapTouchCameraInput IMapTouchCameraInputAdapter.TouchCameraInput => _touchCameraInput;
+    internal TouchCameraBasis? ReadTouchCameraBasis() => _touchCameraInput.Read();
     private readonly MapWheelStepInput _wheelStepInput = new();
     MapWheelStepInput IMapWheelStepInputAdapter.WheelStepInput => _wheelStepInput;
     internal WheelCameraVersion? ReadWheelVersion() => _wheelStepInput.ReadVersion();
@@ -691,6 +694,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal MapSnapshot? SnapshotForPanRelease { get { lock (_gate) return _snapshot; } }
     internal Action<MapSnapshot>? BeforeApplyOnUiForTesting { get; set; }
     internal Action<HostingInputOriginResult>? BeforeInputOriginResultForTesting { get; set; }
+    internal Action? BeforeTouchSendForTesting { get; set; }
     internal ViewportSnapshot SessionViewportForTesting => _session.ViewportForTesting;
 
     internal void DeliverInputOriginResultForTesting(HostingInputOriginResult result) =>
@@ -837,6 +841,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         ConditionalCameraResult? result = null;
         EmitInput(null, null, null, ordinaryRelease: true, conditionalCamera: frame, conditionalStillCurrent: stillCurrent,
             onConditionalResult: value => result = value);
+        return result;
+    }
+
+    internal TouchCameraResult? RequestTouchCamera(TouchCameraRequest request, Func<bool> stillCurrent)
+    {
+        TouchCameraResult? result = null;
+        EmitInput(null, null, null, conditionalStillCurrent: stillCurrent, touch: request,
+            onTouchResult: value => result = value);
         return result;
     }
 
@@ -1554,7 +1566,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private bool EmitInput(MapCamera? camera, MapViewport? viewport, (double ZoomDelta, ScreenPoint Anchor)? relativeZoom,
         bool ordinaryRelease = false, WheelStepRequest? wheel = null, Action<WheelStepResult?>? onWheelResult = null,
         ConditionalCameraRequest? conditionalCamera = null, Func<bool>? conditionalStillCurrent = null,
-        Action<ConditionalCameraResult?>? onConditionalResult = null)
+        Action<ConditionalCameraResult?>? onConditionalResult = null,
+        TouchCameraRequest? touch = null, Action<TouchCameraResult?>? onTouchResult = null)
     {
         ulong sequence = 0;
         long originLoss = 0;
@@ -1595,7 +1608,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 _imageAppliedSnapshot = null;
 
                 if (_control.IsR0CorrelationEnabled)
-                    originLoss = TrackR0InputLocked(camera, viewport, relativeZoom, sequence, wheel, conditionalCamera);
+                    originLoss = TrackR0InputLocked(camera, viewport, relativeZoom, sequence, wheel, conditionalCamera, touch.HasValue);
             }
         }
 
@@ -1606,10 +1619,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             _control.BeginSingleInput(sequence, viewport is not null);
             _control.RequestCompositionInputInvalidation(sequence, viewport, camera, ordinaryRelease ? conditionalCamera?.Target ?? camera : null,
-                relativeZoom: relativeZoom is not null || wheel is not null);
+                relativeZoom: relativeZoom is not null || wheel is not null, touch: touch.HasValue);
             _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
+            if (touch.HasValue) BeforeTouchSendForTesting?.Invoke();
         }
-        catch (Exception ex) when (conditionalCamera.HasValue && !IsProcessFatal(ex))
+        catch (Exception ex) when ((conditionalCamera.HasValue || touch.HasValue) && !IsProcessFatal(ex))
         {
             // The model never received this sequence. Resolve the provisional
             // image/Single/R0 state as a failure, not as normal flight cancellation.
@@ -1617,7 +1631,20 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             throw;
         }
 
-        if (conditionalCamera is { } frame)
+        if (touch is { } gesture)
+        {
+            if (conditionalStillCurrent?.Invoke() != true || InputSequenceForTesting != sequence)
+            {
+                OnHostingInputOriginResult(new(sequence, HostingInputOriginOutcome.Rejected, 0,
+                    default, default, InputRejectionReason.ConditionalCameraCancelledBeforeSend));
+                return false;
+            }
+            var result = _touchCameraInput.Submit(sequence, gesture);
+            if (result is null)
+                OnHostingInputOriginResult(new(sequence, HostingInputOriginOutcome.Rejected, 0, default, default));
+            onTouchResult?.Invoke(result);
+        }
+        else if (conditionalCamera is { } frame)
         {
             // Transfer and preview retirement above can synchronously interrupt
             // this flight without making another model request.
@@ -1681,7 +1708,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         MapViewport? viewport,
         (double ZoomDelta, ScreenPoint Anchor)? relativeZoom,
         ulong inputSequence,
-        WheelStepRequest? wheel, ConditionalCameraRequest? conditionalCamera)
+        WheelStepRequest? wheel, ConditionalCameraRequest? conditionalCamera, bool touch)
     {
         var currentCamera = _r0PredictedCamera ?? _snapshot!.Camera;
         var currentViewport = _r0PredictedViewport ?? _snapshot!.Viewport;
@@ -1692,9 +1719,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (wheel is { } step)
             targetCamera = MapWheelStepCamera.Apply(currentCamera, currentViewport, step, accumulated: true);
 
-        var cameraChanged = targetCamera != currentCamera;
+        var cameraChanged = touch || targetCamera != currentCamera;
         var stateChanged = cameraChanged || targetViewport != currentViewport;
-        var awaitActual = wheel is not null || conditionalCamera is not null || _pendingR0Inputs?.Exists(input => input.AwaitActual) == true;
+        var awaitActual = touch || wheel is not null || conditionalCamera is not null || _pendingR0Inputs?.Exists(input => input.AwaitActual) == true;
         R0RequestKey? requestKey = null;
         var lossRecorded = false;
         var lossCount = 0L;
@@ -1728,7 +1755,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             stateChanged,
             requestKey,
             LossRecorded: lossRecorded, AwaitActual: awaitActual,
-            CanChangeCamera: viewport is null, IsWheelStep: wheel is not null, IsConditionalCamera: conditionalCamera is not null));
+            CanChangeCamera: viewport is null, IsWheelStep: wheel is not null, IsConditionalCamera: touch || conditionalCamera is not null));
         if (!awaitActual)
         {
             _r0PredictedCamera = targetCamera;
@@ -2337,6 +2364,7 @@ public sealed partial class MapControl
     private bool TryRenderPresentationAdapter(DrawingContext context)
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
+        if (TryRenderTouchPresentation(context)) return true;
         DrainPanWork();
         var resumed = _resumedDrag is { } drag && IsResumedDragCurrent(drag) ? drag : null;
         if (resumed is null && _frameAcquisition is { } acquisition && acquisition.Task?.IsCompleted != true
@@ -2747,8 +2775,16 @@ public sealed partial class MapControl
     }
 
     private bool AdoptAdapterFrame(DrawingContext context, AdapterFrameCandidate candidate,
-        FrameTraceContext? candidateTraceContext, SeparatedFrameWork? separated = null)
+        FrameTraceContext? candidateTraceContext, SeparatedFrameWork? separated = null, bool touchOnly = false)
     {
+        var touch = touchOnly ? _touchDisplay : null;
+        bool TouchCurrent() => !touchOnly || touch is not null && IsCurrentTouchCandidate(touch, candidate);
+        void RenderFallback()
+        {
+            if (!touchOnly) RenderRetainedOrPanPreview(context);
+            else if (touch is not null) RenderTouchRaster(touch);
+        }
+
         AcceptedFrameLifetime? lifetime = null;
         FrameDrawOperation? owner = null;
         FrameDrawOperation? presentation = null;
@@ -2759,7 +2795,7 @@ public sealed partial class MapControl
         var keepSeparated = false;
         try
         {
-            if (CompatibleInertiaRelease() is { } hold
+            if (!touchOnly && CompatibleInertiaRelease() is { } hold
                 && (!candidate.Identity.IsComplete || !IsInertiaFinalFrame(hold, candidate.Snapshot)))
             {
                 if (separated is null) candidate.Frame.Dispose();
@@ -2769,20 +2805,20 @@ public sealed partial class MapControl
             if (separated is { Lifetime.IsSeparated: false } && _singlePendingInput is not null)
             {
                 keepSeparated = true;
-                RenderRetainedOrPanPreview(context);
+                RenderFallback();
                 return true;
             }
             lifetime = separated?.Lifetime ?? new AcceptedFrameLifetime(candidate.Frame);
             // A worker retains its original owner through the reentrant boundary.
             // Transfer it only after the final pending/current checks pass.
             if (separated is null) owner = new FrameDrawOperation(lifetime.AcquireOwnerReference());
-            if (!CanAdmitAdapterFrame(candidate, candidateTraceContext)
+            if (!TouchCurrent() || !CanAdmitAdapterFrame(candidate, candidateTraceContext)
                 || separated is not null && !IsSeparatedWorkCurrent(separated))
             {
                 owner?.Dispose();
                 owner = null;
                 lifetime = null;
-                RenderRetainedOrPanPreview(context);
+                RenderFallback();
                 return true;
             }
 
@@ -2821,7 +2857,7 @@ public sealed partial class MapControl
             {
                 _adapterTransferInProgress = priorTransferState;
             }
-            if (!CanAdmitAdapterFrame(candidate, candidateTraceContext)
+            if (!TouchCurrent() || !CanAdmitAdapterFrame(candidate, candidateTraceContext)
                 || separated is not null && !IsSeparatedWorkCurrent(separated))
             {
                 presentationOperation.Dispose();
@@ -2831,7 +2867,7 @@ public sealed partial class MapControl
                 var retry = _adapterPendingRender;
                 _adapterPendingRender = false;
                 if (retry) RequestAdapterInvalidateAfterRender();
-                RenderRetainedOrPanPreview(context);
+                RenderFallback();
                 return true;
             }
 
@@ -2843,7 +2879,7 @@ public sealed partial class MapControl
                 owner?.Dispose();
                 owner = null;
                 lifetime = null;
-                RenderRetainedOrPanPreview(context);
+                RenderFallback();
                 return true;
             }
             owner ??= new FrameDrawOperation(separated!.TakeOwner());
@@ -2978,7 +3014,7 @@ public sealed partial class MapControl
                 }
                 InvokeTransferFailureObserverNoThrow(exception);
             }
-            if (!processFatal && _panPreviewImage is not null)
+            if (!processFatal && !touchOnly && _panPreviewImage is not null)
             {
                 try { RenderPanPreview(context); }
                 catch (Exception previewException) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(previewException))

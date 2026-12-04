@@ -921,6 +921,14 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
+        if (HandleTouchPressed(e)) return;
+        if (TouchOwnsInput && _presentationMode == MapPresentationMode.AdapterLive)
+        { ConsumeTouch(e); return; }
+        if (_presentationMode == MapPresentationMode.AdapterLive && e.Pointer.Type == PointerType.Mouse
+            && e.ClickCount == 2 && _touch.BlocksMouseDoubleClick(ToScreen(e.GetPosition(this)), TouchTime()))
+        { ConsumeTouch(e); return; }
+        if (_touchDisplay is not null) CancelTouch(releaseContacts: false);
+        else _touch.CancelTaps();
         if (e.Pointer.IsPrimary)
         {
             ClearPressPresentationHold();
@@ -989,6 +997,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnPointerMoved(PointerEventArgs e)
     {
+        if (HandleTouchMoved(e)) return;
+        if (TouchOwnsInput && _presentationMode == MapPresentationMode.AdapterLive)
+        { ConsumeTouch(e); return; }
         base.OnPointerMoved(e);
         EnsureUiThread();
         if (ReferenceEquals(_doubleClickPointer, e.Pointer) && _inputInteraction.DoubleClickOrigin is { } origin)
@@ -1069,6 +1080,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
+        if (HandleTouchReleased(e)) return;
+        if (TouchOwnsInput && _presentationMode == MapPresentationMode.AdapterLive)
+        { ConsumeTouch(e); return; }
         base.OnPointerReleased(e);
         EnsureUiThread();
         if (ReferenceEquals(_doubleClickPointer, e.Pointer))
@@ -1102,6 +1116,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
     {
+        if (e.Pointer.Type == PointerType.Touch) HandleTouchCaptureLost(e.Pointer);
         base.OnPointerCaptureLost(e);
         EnsureUiThread();
         if (ReferenceEquals(_doubleClickPointer, e.Pointer) && !ReferenceEquals(e.Pointer.Captured, this))
@@ -1117,6 +1132,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
     {
+        if (TouchOwnsInput && _presentationMode == MapPresentationMode.AdapterLive)
+        { ConsumeTouch(e); return; }
+        _touch.CancelTaps();
         base.OnPointerWheelChanged(e);
         if (ApplyWheelDelta(e.Delta.Y, e.GetPosition(this)))
         {
@@ -1818,6 +1836,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         if (_disposed) return;
         if (_synchronizedViewportMetrics != new ViewportMetrics(logicalSize, deviceScale))
         {
+            CancelTouch(releaseContacts: false);
             ClearPressPresentationHold();
             CancelInertiaHandoff();
             ClearPendingPanCenter();
@@ -2073,6 +2092,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     internal void RetireTemporaryPanPreviewForAppliedSnapshot(MapSnapshot snapshot)
     {
+        if (_touchBasis is not null && _presentationAdapter?.ReadTouchCameraBasis() is { } live
+            && !OwnsAppliedTouchSnapshot(live))
+            CancelTouch(releaseContacts: false);
         if (_resumedDrag is { } resumed)
         {
             if (MatchesResumedStop(resumed, snapshot))

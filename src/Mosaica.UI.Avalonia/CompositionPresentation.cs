@@ -90,6 +90,7 @@ public sealed partial class MapControl
 
     private void EndCompositionPresentation(PresentationInvalidation reason)
     {
+        CancelTouch(releaseContacts: true);
         EndResumedDrag();
         ClearPressPresentationHold();
         CancelInertiaHandoff();
@@ -139,6 +140,7 @@ public sealed partial class MapControl
 
     private void OnCompositionPositionDrawn(PresentationDrawn drawn)
     {
+        ObserveTouchDrawn(drawn);
         if (drawn.Packet?.Overlay is { } snapshot
             && Volatile.Read(ref _inertiaRelease) is { } release && IsInertiaFinalFrame(release, snapshot))
             ClearInertiaRelease(release);
@@ -164,6 +166,8 @@ public sealed partial class MapControl
 
     internal void InvalidateCompositionSelection(PresentationInvalidation reason)
     {
+        if (reason != PresentationInvalidation.Input) CancelTouch(releaseContacts: reason is PresentationInvalidation.Stop
+            or PresentationInvalidation.Dispose or PresentationInvalidation.Detach);
         if (reason != PresentationInvalidation.Input) EndResumedDrag();
         if (reason != PresentationInvalidation.Input) ClearPressPresentationHold();
         if (reason == PresentationInvalidation.Input && CompatibleInertiaRelease() is { } release)
@@ -207,7 +211,7 @@ public sealed partial class MapControl
     }
 
     internal void RequestCompositionInputInvalidation(ulong sequence, MapViewport? viewport,
-        MapCamera? camera, MapCamera? releaseCamera = null, bool relativeZoom = false)
+        MapCamera? camera, MapCamera? releaseCamera = null, bool relativeZoom = false, bool touch = false)
     {
         var session = _compositionSession;
         if (!global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
@@ -227,6 +231,19 @@ public sealed partial class MapControl
             InvalidateWheelFrameAcquisition();
             if (!ReferenceEquals(session, _compositionSession)
                 || _presentationAdapter?.InputSequenceForTesting != sequence) return;
+            if (touch)
+            {
+                OwnTouchPresentationInput(sequence);
+                ClearWheelEarlyImage();
+                ClearPressPresentationHold();
+                ClearInertiaRelease();
+                CancelInertiaHandoff();
+                return;
+            }
+            if (_touch.HasContacts || _touchDisplay is not null)
+                CancelTouch(releaseContacts: false);
+            else
+                _touch.CancelTaps();
             if (_resumedDrag is { } resumed && sequence != resumed.StopInput) EndResumedDrag();
             if (relativeZoom || viewport is not null) ClearPressPresentationHold();
             else

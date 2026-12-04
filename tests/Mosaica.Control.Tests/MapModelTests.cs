@@ -9,6 +9,64 @@ namespace Mosaica.Control.Tests;
 
 public sealed class MapModelTests
 {
+    private sealed class TouchAdapter : InputOriginAdapter, IMapTouchCameraInputAdapter
+    {
+        public MapTouchCameraInput TouchCameraInput { get; } = new();
+    }
+
+    [Theory]
+    [InlineData(10, 0, 10)]
+    [InlineData(10, 1, 11)]
+    [InlineData(30, 1, 30)]
+    [InlineData(0, -1, 0)]
+    public async Task TouchAnchorsMoveTogetherUnderTheLatestModelGate(double zoom, double delta, double expected)
+    {
+        var adapter = new TouchAdapter();
+        await using var model = new MapModel(adapter, new MapCamera(new(45, 0), zoom), new MapViewport(320, 320, 1));
+        await model.StartAsync();
+        var basis = adapter.TouchCameraInput.Read()!.Value;
+        var from = new ScreenPoint(152, 156);
+        var to = new ScreenPoint(169, 177);
+        var ground = new ScreenProjector(MapInputInteraction.SnapshotViewport(basis.Snapshot)).Unproject(from);
+        var response = adapter.TouchCameraInput.Submit(1, new(basis, from, to, delta))!.Value;
+        Assert.Equal(ConditionalCameraOutcome.Applied, response.Outcome);
+        Assert.Equal(expected, response.Basis.Snapshot.Camera.Zoom);
+        var projected = new ScreenProjector(MapInputInteraction.SnapshotViewport(response.Basis.Snapshot))
+            .Project(new RenderInputPoint.World(ground));
+        Assert.InRange(Math.Abs(projected.X - to.X), 0, .001);
+        Assert.InRange(Math.Abs(projected.Y - to.Y), 0, .001);
+        model.SetCamera(new MapCamera(default, 5));
+        var stale = adapter.TouchCameraInput.Submit(2, new(response.Basis, from, from, 1))!.Value;
+        Assert.Equal(ConditionalCameraOutcome.ConditionNotMet, stale.Outcome);
+        Assert.Equal(5, model.Snapshot.Camera.Zoom);
+    }
+
+    [Fact]
+    public async Task TouchMotionKeepsTheLastSentSampleRatherThanTheLastMove()
+    {
+        var adapter = new TouchAdapter();
+        await using var model = new MapModel(adapter, new MapCamera(default, 4), new MapViewport(320, 320, 1));
+        await model.StartAsync();
+        var basis = adapter.TouchCameraInput.Read()!.Value;
+        var touch = new MapTouchInteraction();
+        Assert.True(touch.Press(1, new(80, 160), TimeSpan.Zero, basis));
+        Assert.True(touch.Press(2, new(160, 160), TimeSpan.Zero, basis));
+        touch.Move(1, new(70, 160));
+        touch.Move(2, new(190, 160));
+        var first = Assert.IsType<MapTouchInteraction.Motion>(touch.TakeMotion());
+        Assert.Equal(new ScreenPoint(120, 160), first.From.Anchor);
+        Assert.Equal(new ScreenPoint(130, 160), first.To.Anchor);
+        Assert.Equal(Math.Log2(120d / 80), first.ZoomDelta, 11);
+        Assert.Null(touch.TakeMotion());
+        touch.Move(2, new(210, 170)); // reentrant while first motion is in flight
+        touch.Settle(first, applied: true);
+        var second = Assert.IsType<MapTouchInteraction.Motion>(touch.TakeMotion());
+        Assert.Equal(first.To, second.From);
+        Assert.Equal(new ScreenPoint(140, 165), second.To.Anchor);
+        touch.Settle(second, applied: true);
+        Assert.Null(touch.TakeMotion());
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData(",\"layout\":{\"visibility\":\"none\"}")]

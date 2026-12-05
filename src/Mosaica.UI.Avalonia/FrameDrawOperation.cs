@@ -134,7 +134,7 @@ internal sealed class AcceptedFrameLifetime
     internal Action<string>? AfterSeparatedCleanupForTesting { get; set; }
 
     internal RetainedImageBudget.Reservation? ReservePanCapture(long pixels) =>
-        _imageBudget is null ? null : _imageBudget.TryReserve(checked(2 * pixels))
+        _imageBudget is null ? null : _imageBudget.TryReserveForPresentation(checked(2 * pixels))
             ?? throw new InvalidOperationException("Separated pan capture capacity is unavailable.");
 
     // Called once by a worker which owns an accepted-frame reference. Nothing

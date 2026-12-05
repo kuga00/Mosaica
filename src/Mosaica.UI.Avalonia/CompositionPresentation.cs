@@ -67,6 +67,10 @@ public sealed partial class MapControl
             if (!ReferenceEquals(session, _compositionSession) || _disposed
                 || drawn.Packet?.DrawEligibility is { IsEligible: false }) return;
             if (_compositionSelection?.AcceptDrawn(drawn.Stamp, drawn.Position) == true) OnCompositionPositionDrawn(drawn);
+        }, keepLastDrawForTouch: true, onTouchDrawCleanupFault: exception =>
+        {
+            if (ReferenceEquals(session, _compositionSession))
+                _presentationAdapter?.RecordRenderStageFault(exception);
         });
         _compositionMapVisual = element.Compositor.CreateCustomVisual(_compositionHandler);
         _compositionMapVisual.ClipToBounds = true;
@@ -91,6 +95,7 @@ public sealed partial class MapControl
     private void EndCompositionPresentation(PresentationInvalidation reason)
     {
         CancelTouch(releaseContacts: true);
+        _compositionHandler?.ClearLastTouchDraw(end: true);
         EndResumedDrag();
         ClearPressPresentationHold();
         CancelInertiaHandoff();
@@ -181,6 +186,7 @@ public sealed partial class MapControl
 
     private bool SendEmptyCompositionSelection(PresentationInvalidation reason)
     {
+        _compositionHandler?.ClearLastTouchDraw();
         CancelInertiaHandoff();
         ClearWheelEarlyImage();
         if (_compositionRegistry is null || _compositionSelection is null) return false;
@@ -231,7 +237,7 @@ public sealed partial class MapControl
             InvalidateWheelFrameAcquisition();
             if (!ReferenceEquals(session, _compositionSession)
                 || _presentationAdapter?.InputSequenceForTesting != sequence) return;
-            if (touch)
+            if (touch || OwnsCapacityResizeInput(viewport))
             {
                 OwnTouchPresentationInput(sequence);
                 ClearWheelEarlyImage();

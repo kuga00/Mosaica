@@ -187,7 +187,7 @@ internal sealed class PanPreviewImage : IDisposable
         // The independent pan worker can also hold a buffered frame while
         // it snapshots the output. Reserve before any of these allocations.
         var reservation = sharedBudget is null ? lifetime.ReservePanCapture(pixels)
-            : pixels <= RetainedImageBudget.MaxImagePixels ? sharedBudget.TryReserve(checked(3 * pixels)) : null;
+            : pixels <= RetainedImageBudget.MaxImagePixels ? sharedBudget.TryReserveForPresentation(checked(3 * pixels)) : null;
         if (sharedBudget is not null && reservation is null) throw new PanResumeCapacityException();
         SKImage? result = null;
         try
@@ -336,7 +336,7 @@ internal sealed class PanPreviewImage : IDisposable
     }
 
     private RetainedImageBudget.Reservation? ReserveCapture(long pixels) =>
-        _imageBudget is null ? null : _imageBudget.TryReserve(checked(2 * pixels))
+        _imageBudget is null ? null : _imageBudget.TryReserveForPresentation(checked(2 * pixels))
             ?? throw new InvalidOperationException("Pan capture capacity is unavailable.");
 
     internal static PanPreviewImage CaptureProgress(

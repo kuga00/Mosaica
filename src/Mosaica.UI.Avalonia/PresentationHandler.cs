@@ -264,13 +264,82 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
     }
 }
 
-internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn) : CompositionCustomVisualHandler
+internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, bool keepLastDrawForTouch,
+    Action<Exception>? onTouchDrawCleanupFault) : CompositionCustomVisualHandler
 {
+    public PresentationHandler(Action<PresentationDrawn> onDrawn) : this(onDrawn, false, null) { }
+
     private PresentationPacket? _selected;
     private PresentationStamp _stamp;
     private bool _ended;
     private long _postedRevision;
     private PressPresentationHold? _pressHold;
+    private readonly object _touchDrawGate = new();
+    private PresentationPacket? _lastTouchDraw;
+    private bool _touchDrawEnded;
+
+    internal PresentationPacket? BorrowLastTouchDraw(Func<PresentationPacket, PresentationPacket?> borrow)
+    {
+        lock (_touchDrawGate)
+            return _lastTouchDraw is { } last ? borrow(last) : null;
+    }
+
+    internal void ClearLastTouchDraw(bool end = false)
+    {
+        PresentationPacket? old;
+        lock (_touchDrawGate)
+        {
+            _touchDrawEnded |= end;
+            old = _lastTouchDraw;
+            _lastTouchDraw = null;
+        }
+        RetireOptionalTouchDraw(old);
+    }
+
+    private void RetireOptionalTouchDraw(PresentationPacket? packet)
+    {
+        // This lease is only a fallback. Its last reference can run frame
+        // cleanup; a fault there must not interrupt selection or budget retry.
+        try { packet?.Images.Close(); }
+        catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+        { onTouchDrawCleanupFault?.Invoke(exception); }
+    }
+
+    private void DropIncompatibleTouchDraw(PresentationPacket? replacement)
+    {
+        if (!keepLastDrawForTouch) return;
+        PresentationPacket? old = null;
+        lock (_touchDrawGate)
+        {
+            if (_lastTouchDraw is { } held && ((held.InputSnapshot ?? held.Overlay) is not { } before
+                || (replacement?.InputSnapshot ?? replacement?.Overlay) is not { } after
+                || !ReferenceEquals(before.Content, after.Content)
+                || !ReferenceEquals(before.Overlays, after.Overlays)
+                || !before.VisibleSourceIds.SequenceEqual(after.VisibleSourceIds)))
+            {
+                old = held;
+                _lastTouchDraw = null;
+            }
+        }
+        RetireOptionalTouchDraw(old);
+    }
+
+    private void KeepTouchDraw(PresentationPacket packet, PresentationLifetime<PresentationImages>.Lease lease)
+    {
+        if (!keepLastDrawForTouch || packet.VisualOnly || !packet.CoversMap(lease.Value)) return;
+        PresentationPacket? old;
+        lock (_touchDrawGate)
+        {
+            if (_touchDrawEnded || _lastTouchDraw?.Stamp == packet.Stamp) return;
+            old = _lastTouchDraw;
+            // Pin only already budgeted frame images. A preview has its own
+            // ownership policy and may still be borrowed from the live packet.
+            _lastTouchDraw = lease.Value.ImageReservation is not null
+                ? packet with { Images = new(PresentationImages.Borrow(lease.Duplicate())) }
+                : null;
+        }
+        RetireOptionalTouchDraw(old);
+    }
     internal PressPresentationHold? PressHold => Volatile.Read(ref _pressHold);
     internal void SetPressHold(PressPresentationHold? hold) => Interlocked.Exchange(ref _pressHold, hold)?.End();
     internal void RetireFailedPressInput(ulong sequence)
@@ -323,6 +392,8 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn) : C
         _ended = update.Ended;
         if (_ended) SetPressHold(null);
         _selected = update.Ended ? null : candidate;
+        if (_selected is null) ClearLastTouchDraw(end: update.Ended);
+        else DropIncompatibleTouchDraw(_selected);
         if (!ReferenceEquals(old?.DrawEligibility, _selected?.DrawEligibility))
             old?.DrawEligibility?.Handoff?.Replaced(old.DrawEligibility);
         try
@@ -378,6 +449,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn) : C
                     })) return DrawHandoff();
             }
             else PresentationRenderer.Render(packet, lease, canvas);
+            KeepTouchDraw(packet, lease);
         }
         if (drewMap && pressHold!.ReplacedAfterDraw(packet))
             Interlocked.CompareExchange(ref _pressHold, null, pressHold);

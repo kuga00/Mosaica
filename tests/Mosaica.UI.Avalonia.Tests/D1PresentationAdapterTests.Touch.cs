@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Input;
 using BindingFlags = System.Reflection.BindingFlags;
 using Mosaica.Control;
+using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 
 namespace Mosaica.UI.Avalonia.Tests;
@@ -165,11 +166,33 @@ public sealed partial class D1PresentationAdapterTests
             await Eventually(() => f.Render() && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, f.Model.Snapshot));
         });
 
-    [Fact]
-    public Task TouchPinchReleasesTheLoanAndWakesAtCapacityWithoutNewInput() =>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task TouchPinchKeepsDrawingAtCapacityAndWakesWithoutNewInput(bool distinctReservation) =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             await using var f = await InertiaFixture.Create();
+            RetainedImageBudget.Reservation drawnReservation;
+            int edge;
+            if (distinctReservation)
+            {
+                var latest = await SelectUndrawnReplacement(f);
+                (drawnReservation, edge) = (latest.OldReservation, latest.Edge);
+            }
+            else
+            {
+                using var image = f.Control.CompositionPacketForTesting!.Images.TryAcquire();
+                var drawn = Assert.IsType<PresentationImages>(image?.Value);
+                drawnReservation = Assert.IsType<RetainedImageBudget.Reservation>(drawn.ImageReservation);
+                Assert.Same(f.Control.AdapterFrameLifetimeForTesting!.ImageReservation, drawnReservation);
+                Assert.Equal(drawn.Geometry.Width, drawn.Geometry.Height);
+                edge = drawn.Geometry.Width;
+            }
+            var budget = ControlBudget(f.Control);
+            // The new worker fits only if every held reservation is counted
+            // exactly once and the artificial temporary pressure is released.
+            SetTestBudgetLimit(budget, budget.Used + 2L * edge * edge);
             using var pressure = Assert.IsType<RetainedImageBudget.Reservation>(f.Control.ReserveResumedCapacityForTesting(1));
             var a = TouchFinger(1);
             var b = TouchFinger(2);
@@ -183,14 +206,229 @@ public sealed partial class D1PresentationAdapterTests
             f.Adapter.BeforeSynchronousFrameCandidateAcquisitionForTesting = () => sync++;
             f.Render();
             await Eventually(() => { f.Render(); return ControlField("_pairCapacityVersion").GetValue(f.Control) is not null; });
-            Assert.Null(f.Control.CompositionPacketForTesting);
+            var waiting = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+            Assert.True(waiting.VisualOnly);
+            using (var pixels = waiting.Images.TryAcquire())
+            {
+                Assert.True(waiting.CoversMap(Assert.IsType<PresentationImages>(pixels?.Value)));
+                Assert.Same(drawnReservation, pixels!.Value.ImageReservation);
+            }
+            var before = f.Control.AdapterAcceptedSnapshotForTesting;
+            Assert.NotSame(desired, before);
+            Assert.True(f.DrawAndDispatchPosts());
+            Assert.Same(before, f.Control.AdapterAcceptedSnapshotForTesting);
+            Assert.True(f.Control.SeparatedPixelsForTesting <= ControlBudget(f.Control).Limit);
             await Task.Yield();
             var invalidations = (int)ControlField("_invalidateRequestCount").GetValue(f.Control)!;
             pressure.Dispose();
             await Eventually(() => (int)ControlField("_invalidateRequestCount").GetValue(f.Control)! > invalidations);
             await Eventually(() => f.Render() && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, desired));
+            Assert.False(f.Control.CompositionPacketForTesting?.VisualOnly);
+            Assert.True(f.Control.SeparatedPixelsForTesting <= ControlBudget(f.Control).Limit);
             Assert.Equal(count, f.Adapter.InputSequenceForTesting);
             Assert.Equal(0, sync);
+        });
+
+    private static RetainedImageBudget ControlBudget(MapControl control) =>
+        Assert.IsType<RetainedImageBudget>(ControlField("_separatedImageBudget").GetValue(control));
+
+    private static void SetTestBudgetLimit(RetainedImageBudget budget, long limit) =>
+        typeof(RetainedImageBudget).GetField("<Limit>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(budget, limit);
+
+    private static async Task<(PresentationPacket Old, RetainedImageBudget.Reservation OldReservation,
+        RetainedImageBudget.Reservation CurrentReservation, int Edge)> SelectUndrawnReplacement(InertiaFixture f)
+    {
+        var old = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+        RetainedImageBudget.Reservation oldReservation;
+        using (var image = old.Images.TryAcquire())
+            oldReservation = Assert.IsType<RetainedImageBudget.Reservation>(image?.Value.ImageReservation);
+        f.Model.SetCamera(new MapCamera(f.Model.Snapshot.Camera.Center, 2.25));
+        await Eventually(() => f.RenderWithoutDrawing() is { VisualOnly: false } pending
+            && pending.Stamp != old.Stamp
+            && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, f.Model.Snapshot));
+        Assert.True(old.Images.IsClosed);
+        var current = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+        using var lease = current.Images.TryAcquire();
+        var images = Assert.IsType<PresentationImages>(lease?.Value);
+        var currentReservation = Assert.IsType<RetainedImageBudget.Reservation>(images.ImageReservation);
+        Assert.Same(f.Control.AdapterFrameLifetimeForTesting!.ImageReservation, currentReservation);
+        Assert.NotSame(oldReservation, currentReservation);
+        Assert.True(oldReservation.Pixels > 0);
+        Assert.Equal(images.Geometry.Width, images.Geometry.Height);
+        return (old, oldReservation, currentReservation, images.Geometry.Width);
+    }
+
+    [Fact]
+    public Task MouseDragReclaimsUndrawnReplacementCacheOnlyWhenItsCaptureNeedsRoom() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            var (_, old, current, edge) = await SelectUndrawnReplacement(f);
+            var budget = ControlBudget(f.Control);
+            var limit = current.Pixels + 2L * edge * edge;
+            Assert.Equal(old.Pixels + current.Pixels, budget.Used);
+            Assert.InRange(budget.Used, 1, limit);
+            SetTestBudgetLimit(budget, limit);
+            // Invoke the same capture as the first drag move before pumping
+            // native mouse events, which may draw B and release A on their own.
+            typeof(MapControl).GetMethod("TryCapturePanPreview", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(f.Control, null);
+            Assert.True(f.Control.PanPreviewImageForTesting?.HasImage);
+            Assert.Equal(0L, old.Pixels);
+            f.MoveTwice();
+            Assert.True(f.Control.IsPanningForTesting);
+            Assert.True(f.Control.PanPreviewImageForTesting?.HasImage);
+            Assert.Null(f.Adapter.FaultForTesting);
+            Assert.InRange(budget.Used, 1, limit);
+            Assert.True(f.Render());
+            Assert.True(f.Control.PanPreviewActiveForTesting);
+        });
+
+    [Fact]
+    public Task TouchDrawCleanupFaultDoesNotBlockCompositionEnd() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            var oldFrame = f.Control.AdapterFrameLifetimeForTesting!;
+            var (_, oldReservation, _, _) = await SelectUndrawnReplacement(f);
+            var replacement = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+            Assert.False(oldFrame.IsFrameDisposedForTesting);
+            Assert.False(replacement.Images.IsClosed);
+            var fault = new InvalidOperationException("Optional last draw cleanup failed.");
+            var injected = false;
+            MultiSourceMapFrame.CleanupStageObserverForTesting = stage =>
+            {
+                if (injected || stage != "DisposeLabelPlan") return;
+                injected = true;
+                throw fault;
+            };
+            try
+            {
+                typeof(MapControl).GetMethod("EndCompositionPresentation", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(f.Control, [PresentationInvalidation.Detach]);
+                f.DeliverCompositionMessages();
+            }
+            finally { MultiSourceMapFrame.CleanupStageObserverForTesting = null; }
+            Assert.True(injected);
+            Assert.True(oldFrame.IsFrameDisposedForTesting);
+            Assert.Equal(0L, oldReservation.Pixels);
+            Assert.Same(fault, f.Adapter.FaultForTesting);
+            Assert.Null(f.Control.CompositionHandlerForTesting);
+            Assert.Null(f.Control.CompositionPacketForTesting);
+            Assert.True(replacement.Images.IsClosed);
+            Assert.False(f.DrawAndDispatchPosts());
+        });
+
+    [Fact]
+    public Task TouchPinchUsesLastDrawNotTheUndrawnSelection() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            var (_, oldReservation, _, _) = await SelectUndrawnReplacement(f);
+            // B has reached the compositor, closing A's selected box, but
+            // it has never been drawn. Touch must still borrow the drawn A.
+            var before = f.Model.Snapshot;
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+            var a = TouchFinger(1);
+            var b = TouchFinger(2);
+            TouchPress(f, a, 100);
+            TouchPress(f, b, 150);
+            TouchMove(f, b, 300);
+            f.Clock.Step(16);
+            Assert.NotSame(before, f.Model.Snapshot);
+            Assert.True(f.Render());
+            var held = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+            Assert.True(held.VisualOnly);
+            using var lease = held.Images.TryAcquire();
+            Assert.Same(oldReservation, lease?.Value.ImageReservation);
+        });
+
+    [Fact]
+    public Task TouchPinchAtHardCapacityKeepsMapAndReevaluatesOnShrink() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            var budget = ControlBudget(f.Control);
+            // Size the test ledger between the two buffered-image requests.
+            // The worker allocates buffered pixels, not just the window.
+            var (_, oldReservation, currentReservation, edge) = await SelectUndrawnReplacement(f);
+            Assert.Equal(oldReservation.Pixels + currentReservation.Pixels, budget.Used);
+            var next = 2L * edge * edge;
+            var limit = Math.Max(currentReservation.Pixels + next, budget.Used + 2L * (edge - 60) * (edge - 60));
+            Assert.True(budget.Used + next > limit);
+            Assert.InRange(budget.Used, 1, limit);
+            SetTestBudgetLimit(budget, limit);
+            var a = TouchFinger(1);
+            var b = TouchFinger(2);
+            TouchPress(f, a, 80);
+            TouchPress(f, b, 160);
+            TouchMove(f, b, 200);
+            f.Clock.Step(16);
+            var desired = f.Model.Snapshot;
+            await Eventually(() => f.Render() && f.Control.ImageGenerationStatus == ImageGenerationState.CapacityRejected);
+            Assert.True(f.Control.ImageGenerationHasOldImage);
+            Assert.Null(ControlField("_pairCapacityCandidate").GetValue(f.Control));
+            for (var i = 0; i < 3; i++)
+            {
+                Assert.True(f.Render());
+                var shown = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+                Assert.True(shown.VisualOnly);
+                using var lease = shown.Images.TryAcquire();
+                Assert.Same(oldReservation, lease?.Value.ImageReservation);
+                Assert.NotSame(desired, f.Control.AdapterAcceptedSnapshotForTesting);
+                Assert.InRange(budget.Used, 1, limit);
+            }
+            f.Window.Width = f.Window.Height = 220;
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+            await Eventually(() => f.Render() && f.Model.Snapshot.Viewport.Width < 320);
+            Assert.True(f.Control.CompositionPacketForTesting?.VisualOnly);
+            Assert.InRange(budget.Used, 1, limit);
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = null;
+            await Eventually(() => f.Render() && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, f.Model.Snapshot));
+            Assert.False(f.Control.CompositionPacketForTesting?.VisualOnly);
+            Assert.Equal(desired.Camera, f.Model.Snapshot.Camera);
+            Assert.InRange(budget.Used, 1, limit);
+            Assert.Null(a.Captured);
+            Assert.Null(b.Captured);
+        });
+
+    [Fact]
+    public Task TouchPinchFromZoom14Through16NeverReturnsToTheOldScale() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create(zoom: 14);
+            var old = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+            Assert.Equal(14, old.Position.Zoom);
+            var oldScale = old.Destination.Width / old.Source.Width;
+            var initialPixels = f.Control.SeparatedPixelsForTesting;
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+            var a = TouchFinger(1);
+            var b = TouchFinger(2);
+            TouchPress(f, a, 100);
+            TouchPress(f, b, 150);
+            foreach (var (fingerX, zoom) in new[] { (200, 15), (250, 14 + Math.Log2(3)), (300, 16) })
+            {
+                TouchMove(f, b, fingerX);
+                f.Clock.Step(16);
+                Assert.Equal(zoom, f.Model.Snapshot.Camera.Zoom, 8);
+                Assert.True(f.Render());
+                var held = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
+                Assert.True(held.VisualOnly);
+                Assert.Equal(zoom, held.Position.Zoom, 8);
+                Assert.Equal(oldScale * Math.Pow(2, zoom - 14), held.Destination.Width / held.Source.Width, 8);
+                Assert.Equal(initialPixels, f.Control.SeparatedPixelsForTesting);
+            }
+            var desired = f.Model.Snapshot;
+            Assert.NotSame(desired, f.Control.AdapterAcceptedSnapshotForTesting);
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = null;
+            await Eventually(() =>
+            {
+                Assert.True(f.Render());
+                Assert.Equal(16, f.Control.CompositionPacketForTesting!.Position.Zoom, 8);
+                return ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, desired);
+            });
+            Assert.False(f.Control.CompositionPacketForTesting?.VisualOnly);
         });
 
     [Fact]

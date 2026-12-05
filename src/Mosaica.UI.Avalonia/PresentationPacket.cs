@@ -21,6 +21,8 @@ internal sealed class PresentationImages : IDisposable
     internal SKImage Geometry => _geometry ?? throw new InvalidOperationException("A tile scene has no whole-frame image.");
     internal SKImage? Labels { get; }
     internal PanPreviewImage? SourcePreview { get; private init; }
+    private RetainedImageBudget.Reservation? FrameReservation { get; init; }
+    internal RetainedImageBudget.Reservation? ImageReservation => SourcePreview?.ImageReservation ?? FrameReservation;
     internal SkiaTileImageScene.Reference? Scene { get; }
     internal bool IsBackgroundOnly => _geometry is null && Scene is null;
 
@@ -41,7 +43,8 @@ internal sealed class PresentationImages : IDisposable
     {
         if (lease.Value.IsBackgroundOnly) { lease.Dispose(); return CreateBackground(); }
         if (lease.Value.Scene is { } scene) return new(scene, lease);
-        return new(lease, lease.Value.Geometry, lease.Value.Labels) { SourcePreview = lease.Value.SourcePreview };
+        return new(lease, lease.Value.Geometry, lease.Value.Labels)
+        { SourcePreview = lease.Value.SourcePreview, FrameReservation = lease.Value.FrameReservation };
     }
 
     internal static PresentationImages? TryCreate(AcceptedFrameLifetime lifetime)
@@ -51,7 +54,7 @@ internal sealed class PresentationImages : IDisposable
         try
         {
             if (reference.TryGetReadyImages(out var geometry, out var labels))
-                return new(reference, geometry!, labels);
+                return new(reference, geometry!, labels) { FrameReservation = lifetime.ImageReservation };
         }
         catch { reference.Dispose(); throw; }
         reference.Dispose();

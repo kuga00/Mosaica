@@ -9,7 +9,7 @@ namespace Mosaica.UI.Avalonia;
 
 public sealed partial class MapControl
 {
-    private readonly RetainedImageBudget _separatedImageBudget = new();
+    private readonly RetainedImageBudget _separatedImageBudget;
     private SeparatedFrameWork? _separatedFrameWork;
     private SeparatedFrameWork? _readySingleWork;
     private ulong? _singlePendingInput;
@@ -44,7 +44,7 @@ public sealed partial class MapControl
         RequestAdapterInvalidateSafe();
     }
     private ImageGenerationState _imageGenerationState;
-    private (long Pixels, Size Bounds, double Scale, object? Owner, object? Preview, object? Basis)? _rejectedSingleCapacity;
+    private (long Pixels, Size Bounds, double Scale, object? Owner, object? Preview, object? Basis, object? Touch)? _rejectedSingleCapacity;
     internal event EventHandler? ImageGenerationStateChanged;
     internal ImageGenerationState ImageGenerationStatus => _imageGenerationState;
     internal bool ImageGenerationHasOldImage { get; private set; }
@@ -54,7 +54,7 @@ public sealed partial class MapControl
 
     private void SetImageGenerationState(ImageGenerationState state)
     {
-        var oldImage = _adapterFrameOwner?.HasReadyImages == true || _panPreviewImage?.HasImage == true;
+        var oldImage = _touchDisplay?.Raster is not null || _adapterFrameOwner?.HasReadyImages == true || _panPreviewImage?.HasImage == true;
         if (_imageGenerationState == state && ImageGenerationHasOldImage == oldImage) return;
         _imageGenerationState = state;
         ImageGenerationHasOldImage = oldImage;
@@ -262,13 +262,14 @@ public sealed partial class MapControl
         }
         if (_panBufferWork is not null || _separatedFrameWork is not null)
         { StorePairCapacityCandidate(candidate, single: !pair); return true; }
+        var touchReservation = forceSingle ? TouchImageReservation() : null;
         var capacityKey = (pixels, Bounds.Size, GetRenderScaling(),
             (object?)_adapterFrameOwner?.ImageReservation, (object?)_panPreviewImage?.ImageReservation,
-            (object?)_panPreviewRetainedBase?.ImageReservation);
+            (object?)_panPreviewRetainedBase?.ImageReservation, (object?)touchReservation);
         if (!pair && _rejectedSingleCapacity == capacityKey)
         { candidate.Frame.Dispose(); SetImageGenerationState(ImageGenerationState.CapacityRejected); return true; }
         if (!pair && (pixels > _separatedImageBudget.Limit / 2
-            || RequiredHeldImagePixels() > _separatedImageBudget.Limit - 2 * pixels))
+            || RequiredHeldImagePixels(touchReservation) > _separatedImageBudget.Limit - 2 * pixels))
         {
             _pairFaultSuppressed = true;
             _pairCapacityVersion = null;
@@ -291,7 +292,9 @@ public sealed partial class MapControl
             _pairBudgetSubscribed = true;
         }
         var releaseVersion = _separatedImageBudget.ReleaseVersion;
-        var reservation = _separatedImageBudget.TryReserve(checked((pair ? 4 : 2) * pixels));
+        var requestedPixels = checked((pair ? 4 : 2) * pixels);
+        var reservation = forceSingle ? _separatedImageBudget.TryReserve(requestedPixels)
+            : _separatedImageBudget.TryReserveForPresentation(requestedPixels);
         if (reservation is null)
         {
             _pairCapacityVersion = releaseVersion;
@@ -335,7 +338,7 @@ public sealed partial class MapControl
         && request.Bounds == Bounds.Size && request.Scale == GetRenderScaling()
         && request.Adapter.IsSeparatedFrameCurrent(candidate.Identity);
 
-    private long RequiredHeldImagePixels()
+    private long RequiredHeldImagePixels(RetainedImageBudget.Reservation? touch)
     {
         var reservations = new HashSet<RetainedImageBudget.Reservation>();
         void Add(RetainedImageBudget.Reservation? reservation)
@@ -344,6 +347,7 @@ public sealed partial class MapControl
         Add(_panPreviewImage?.ImageReservation);
         Add(_panPreviewRetainedBase?.ImageReservation);
         Add(_readySingleWork?.Lifetime.ImageReservation);
+        Add(touch);
         return reservations.Sum(reservation => reservation.Pixels);
     }
 

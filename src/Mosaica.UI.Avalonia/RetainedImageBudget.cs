@@ -11,6 +11,7 @@ internal sealed class RetainedImageBudget(long limit = 6 * RetainedImageBudget.M
     private long _used;
     private long _releaseVersion;
     internal event Action? Released;
+    internal Action? ReclaimOptionalTouchDraw { get; init; }
     internal long Limit { get; } = limit > 0 ? limit : throw new ArgumentOutOfRangeException(nameof(limit));
     internal long Used { get { lock (_gate) return _used; } }
     internal long ReleaseVersion { get { lock (_gate) return _releaseVersion; } }
@@ -35,6 +36,17 @@ internal sealed class RetainedImageBudget(long limit = 6 * RetainedImageBudget.M
             _used += pixels;
             return new Reservation(this, pixels);
         }
+    }
+
+    // Only normal presentation calls use this path. Releasing the cache may
+    // itself return pixels and notify subscribers, so do it outside _gate.
+    internal Reservation? TryReserveForPresentation(long pixels)
+    {
+        var reservation = TryReserve(pixels);
+        if (reservation is not null || pixels <= 0 || pixels > Limit || ReclaimOptionalTouchDraw is not { } reclaim)
+            return reservation;
+        reclaim();
+        return TryReserve(pixels);
     }
 
     private void Return(long pixels)

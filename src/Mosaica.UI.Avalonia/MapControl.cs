@@ -297,6 +297,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         TileLoadCoordinatorOptions? coordinatorOptions,
         TimeProvider? timeProvider)
     {
+        _separatedImageBudget = new()
+        {
+            // Drop only the optional compositor reference. A pinch that has
+            // already borrowed an image owns a separate lease.
+            ReclaimOptionalTouchDraw = () => Volatile.Read(ref _compositionHandler)?.ClearLastTouchDraw(),
+        };
         var camera = new CameraState(WebMercator.Project(new LngLat(0, 0)), 0, 0, Insets.Zero);
         _controller = new MapController(
             new ViewportSnapshot(camera, new ViewportMetrics(new SizeD(0, 0), 1)),
@@ -1834,16 +1840,18 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private void UpdatePresentationViewport(SizeD logicalSize, double deviceScale)
     {
         if (_disposed) return;
+        var carryTouch = OwnsCapacityResizeMetrics(logicalSize, deviceScale);
         if (_synchronizedViewportMetrics != new ViewportMetrics(logicalSize, deviceScale))
         {
-            CancelTouch(releaseContacts: false);
+            carryTouch = carryTouch || CarryCapacityBlockedTouchAcrossResize(logicalSize, deviceScale);
+            if (!carryTouch) CancelTouch(releaseContacts: false);
             ClearPressPresentationHold();
             CancelInertiaHandoff();
             ClearPendingPanCenter();
             InvalidateWheelFrameAcquisition();
             ClearWheelEarlyImage();
         }
-        ReframeCompositionMetrics(logicalSize, deviceScale);
+        if (!carryTouch) ReframeCompositionMetrics(logicalSize, deviceScale);
         if (!RequestAdapterViewport(logicalSize, deviceScale, out var delivered))
         {
             UpdateViewportMetrics(logicalSize, deviceScale);

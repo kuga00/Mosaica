@@ -1162,6 +1162,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         CancelDoubleClickCandidate();
         if (_presentationMode == MapPresentationMode.AdapterLive)
         {
+            StopTouchGlide();
             ClearPressPresentationHold();
             EndPanInertia(commit: true);
             var adapter = _presentationAdapter!;

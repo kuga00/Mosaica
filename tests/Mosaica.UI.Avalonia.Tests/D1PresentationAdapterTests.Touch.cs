@@ -9,6 +9,68 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Theory]
+    [InlineData("fast")]
+    [InlineData("paused")]
+    [InlineData("interrupted")]
+    [InlineData("wheel")]
+    public Task OneFingerFlickGlidesOnlyAfterAnEligibleRelease(string path) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create(zoom: 14);
+            var finger = TouchFinger(1);
+            TouchPress(f, finger, 160);
+            f.Clock.Advance(16);
+            TouchMove(f, finger, 186);
+            f.Clock.Step(16);
+            TouchMove(f, finger, 212);
+            f.Clock.Step(16);
+            if (path == "paused") f.Clock.Advance(200);
+            TouchRelease(f, finger, 218); // The last drag displacement must be applied before coasting.
+            f.Clock.Step(16);
+            var released = f.Model.Snapshot;
+            Assert.Equal(14, released.Camera.Zoom);
+            if (path == "paused")
+            {
+                Assert.Equal(0, f.Clock.Count);
+                return;
+            }
+            f.Clock.Step(16); // Establish the animation's origin, without moving the map.
+            Assert.Same(released, f.Model.Snapshot);
+            f.Clock.Step(16);
+            var gliding = f.Model.Snapshot;
+            Assert.True(gliding.Camera.Center.Longitude < released.Camera.Center.Longitude);
+            Assert.True(f.Render());
+            if (path == "wheel")
+            {
+                var sequence = f.Adapter.InputSequenceForTesting;
+                var anchor = new Point(160, 160);
+                Assert.True(f.Control.ApplyWheelForTesting(0.5, anchor));
+                Assert.Equal(sequence, f.Adapter.InputSequenceForTesting);
+                f.Clock.Step(16); // Previously queued glide tick must do nothing.
+                Assert.Same(gliding, f.Model.Snapshot);
+                Assert.Equal(sequence, f.Adapter.InputSequenceForTesting);
+                Assert.True(f.Control.ApplyWheelForTesting(0.5, anchor));
+                Assert.Equal(sequence + 1, f.Adapter.InputSequenceForTesting);
+                Assert.Equal(14.25, f.Model.Snapshot.Camera.Zoom);
+                return;
+            }
+            if (path == "interrupted")
+            {
+                TouchPress(f, TouchFinger(3), 150);
+                f.Clock.Step(16); // Previously queued glide tick is stale.
+                Assert.Same(gliding, f.Model.Snapshot);
+                Assert.Equal(0, f.Clock.Count);
+                return;
+            }
+            for (var i = 0; i < 150 && f.Clock.Count > 0; i++) f.Clock.Step(16);
+            Assert.Equal(0, f.Clock.Count);
+            var final = f.Model.Snapshot;
+            Assert.True(final.Camera.Center.Longitude < gliding.Camera.Center.Longitude);
+            Assert.Equal(14, final.Camera.Zoom);
+            await Eventually(() => f.Render() && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, final));
+        });
+
     [Fact]
     public Task TouchPinchEndsWithBothSegmentsWithoutWaitingForAnotherMove() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

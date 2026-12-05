@@ -17,6 +17,17 @@ public sealed partial class MapControl
     private object? _touchReservation;
     private TouchCameraBasis? _touchBasis;
     private bool _touchSending;
+    private readonly PanInertiaSamples _touchFlickSamples = new();
+    private Point? _touchFlickPosition;
+    private TouchGlide? _touchGlide;
+
+    private sealed class TouchGlide(MapPanInertia motion, ScreenPoint anchor)
+    {
+        internal MapPanInertia Motion { get; } = motion;
+        internal ScreenPoint Anchor { get; set; } = anchor;
+        internal TimeSpan? Start { get; set; }
+        internal ScreenPoint Applied { get; set; }
+    }
 
     private TimeSpan TouchTime()
     {
@@ -37,6 +48,7 @@ public sealed partial class MapControl
         if (!IsTouchAdapter(e)) return false;
         var p = e.GetPosition(this);
         if (_disposed || !CanStartPointerInput()) return true;
+        if (!_touch.HasContacts) StopTouchGlide();
         if (!_touch.HasContacts && TryActivateAttributionAt(p))
         {
             _touch.CancelTaps();
@@ -46,6 +58,7 @@ public sealed partial class MapControl
         if (_presentationAdapter is not { } adapter) return true;
         if (!_touch.HasContacts)
         {
+            ResetTouchFlick();
             var epoch = _touchEpoch = new();
             _touchReservation = null;
             ResetWheelInput();
@@ -59,6 +72,13 @@ public sealed partial class MapControl
         if (_touchBasis is { } current && !_touch.Contains(e.Pointer.Id)
             && _touch.Press(e.Pointer.Id, ToScreen(p), TouchTime(), current))
         {
+            if (_touch.Count == 1 && !_touch.Suppressed && _touchPointers.Count == 0)
+                _touchFlickPosition = p;
+            else
+            {
+                _touchFlickPosition = null; // A pinch never becomes a flick on finger-up.
+                _touchFlickSamples.Clear();
+            }
             if (_touch.Count == 2)
             {
                 _touchReservation = null;
@@ -95,7 +115,9 @@ public sealed partial class MapControl
         if (!IsTouchAdapter(e)) return false;
         if (_touchPointers.TryGetValue(e.Pointer.Id, out var pointer) && ReferenceEquals(pointer, e.Pointer))
         {
-            _touch.Move(pointer.Id, ToScreen(e.GetPosition(this)));
+            var point = e.GetPosition(this);
+            RecordTouchFlick(point, TouchTime());
+            _touch.Move(pointer.Id, ToScreen(point));
             ScheduleTouchMotion();
             ConsumeTouch(e);
         }
@@ -108,8 +130,19 @@ public sealed partial class MapControl
         if (!_touchPointers.TryGetValue(e.Pointer.Id, out var pointer) || !ReferenceEquals(pointer, e.Pointer)) return true;
         _touchPointers.Remove(pointer.Id);
         var epoch = _touchEpoch;
+        var point = e.GetPosition(this);
+        var time = TouchTime();
+        RecordTouchFlick(point, time);
+        var flick = _touchFlickPosition is not null && !_touch.Suppressed && _touch.Count == 1
+            ? _touchFlickSamples.AtRelease(time) : null;
+        _touchFlickPosition = null;
+        _touchFlickSamples.Clear();
         var tap = _touchBasis is { } basis
-            ? _touch.Release(pointer.Id, ToScreen(e.GetPosition(this)), TouchTime(), basis) : null;
+            ? _touch.Release(pointer.Id, ToScreen(point), time, basis) : null;
+        if (tap is null && epoch is not null && flick is { } motion
+            && double.Hypot(motion.Displacement.X, motion.Displacement.Y) >= 4
+            && (_touch.HasWork || _touchDisplay is { HasChanged: true }))
+            _touchGlide = new(motion, ToScreen(point));
         if (ReferenceEquals(pointer.Captured, this)) pointer.Capture(null);
         if (ReferenceEquals(epoch, _touchEpoch))
         {
@@ -123,11 +156,35 @@ public sealed partial class MapControl
         return true;
     }
 
+    private void RecordTouchFlick(Point point, TimeSpan time)
+    {
+        if (_touchFlickPosition is not { } previous) return;
+        _touchFlickSamples.Record(time, new(point.X - previous.X, point.Y - previous.Y));
+        _touchFlickPosition = point;
+    }
+
+    private void ResetTouchFlick()
+    {
+        _touchFlickPosition = null;
+        _touchFlickSamples.Clear();
+        _touchGlide = null;
+    }
+
+    private void StopTouchGlide()
+    {
+        if (_touchGlide is null) return;
+        _touchGlide = null;
+        if (!_touch.HasWork) _touchReservation = null;
+        RequestAdapterInvalidateAfterRender();
+        TryFinishTouchPresentation();
+    }
+
     private void HandleTouchCaptureLost(IPointer pointer)
     {
         if (!_touchPointers.TryGetValue(pointer.Id, out var owned) || !ReferenceEquals(pointer, owned)
             || ReferenceEquals(pointer.Captured, this)) return;
         _touchPointers.Remove(pointer.Id);
+        ResetTouchFlick();
         _touch.AbortContacts();
         if (_touchBasis is { } basis) _touch.Release(pointer.Id, default, TouchTime(), basis);
         _touchReservation = null;
@@ -137,6 +194,7 @@ public sealed partial class MapControl
 
     private void CancelTouch(bool releaseContacts)
     {
+        ResetTouchFlick();
         _touchEpoch = null;
         _touchReservation = null;
         if (releaseContacts)
@@ -157,14 +215,37 @@ public sealed partial class MapControl
 
     private void ScheduleTouchMotion()
     {
-        if (_touchSending || !_touch.HasWork || _touchEpoch is not { } epoch || _touchReservation is not null) return;
+        if (_touchSending || (!_touch.HasWork && _touchGlide is null) || _touchEpoch is not { } epoch
+            || _touchReservation is not null) return;
         var reservation = _touchReservation = new();
         _animationScheduler.RequestFrame(_ =>
         {
             if (!ReferenceEquals(reservation, _touchReservation) || !ReferenceEquals(epoch, _touchEpoch)) return;
             _touchReservation = null;
-            if (_touchBasis is not { } basis || _touch.TakeMotion() is not { } motion) return;
-            SubmitTouchMotion(epoch, new(basis, motion.From.Anchor, motion.To.Anchor, motion.ZoomDelta), motion);
+            if (_touchBasis is not { } basis) return;
+            if (_touch.TakeMotion() is { } motion)
+                SubmitTouchMotion(epoch, new(basis, motion.From.Anchor, motion.To.Anchor, motion.ZoomDelta), motion);
+            else if (_touchGlide is { } glide)
+            {
+                var now = TouchTime();
+                var elapsed = now - (glide.Start ??= now);
+                var displacement = glide.Motion.At(elapsed);
+                var from = glide.Anchor;
+                var to = new ScreenPoint(from.X + displacement.X - glide.Applied.X, from.Y + displacement.Y - glide.Applied.Y);
+                glide.Applied = displacement;
+                glide.Anchor = to;
+                if (elapsed >= glide.Motion.Duration)
+                {
+                    _touchGlide = null;
+                    RequestAdapterInvalidateAfterRender();
+                }
+                if (from != to) SubmitTouchMotion(epoch, new(basis, from, to, 0), null);
+                else
+                {
+                    ScheduleTouchMotion();
+                    TryFinishTouchPresentation();
+                }
+            }
         });
     }
 

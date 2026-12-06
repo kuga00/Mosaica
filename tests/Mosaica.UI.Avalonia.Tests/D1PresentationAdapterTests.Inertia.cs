@@ -579,6 +579,10 @@ public sealed partial class D1PresentationAdapterTests
         using var preview = PanPreviewImage.CreateForTesting(raster.Snapshot(), source);
         var handoff = new InertiaPresentationHandoff();
         var gate = new PanPreviewDisplayEligibility(handoff);
+        var nextGate = new PanPreviewDisplayEligibility(handoff);
+        var normalGate = new PanPreviewDisplayEligibility(handoff);
+        var otherHandoff = new InertiaPresentationHandoff();
+        var otherGate = new PanPreviewDisplayEligibility(otherHandoff);
         var drawn = new List<PresentationDrawn>();
         var display = new PresentationHandler(drawn.Add) { PostForTesting = post => post() };
         var packet = new PresentationPacket(new(1, 1), new(PresentationImages.TryCreate(preview)!),
@@ -597,6 +601,8 @@ public sealed partial class D1PresentationAdapterTests
             drawn.Clear();
 
             gate.InvalidateForHandoff(() => packet);
+            // The compositor still selects G1 when the producer also revokes G2.
+            nextGate.InvalidateForHandoff(() => packet);
             var targetCenter = new ScreenProjector(source).Unproject(new ScreenPoint(28, 10));
             handoff.Move(targetCenter);
             Assert.False(gate.IsEligible);
@@ -607,9 +613,18 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(SKColors.Red, pixels.GetPixel(5, 10));
             Assert.Equal(SKColors.Lime, pixels.GetPixel(25, 10));
             Assert.Empty(drawn);
+
+            normalGate.Invalidate();
+            otherGate.InvalidateForHandoff(() => packet);
+            Assert.False(handoff.Draw(normalGate, frame.Canvas));
+            Assert.False(handoff.Draw(otherGate, frame.Canvas));
+            handoff.End();
+            Assert.False(display.Render(frame.Canvas));
+            Assert.Empty(drawn);
         }
         finally
         {
+            otherHandoff.End();
             handoff.End();
             display.Apply(new PresentationMessage(new(2, 2), null, Ended: true));
         }

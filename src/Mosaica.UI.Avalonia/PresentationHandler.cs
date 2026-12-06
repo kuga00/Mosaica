@@ -46,7 +46,7 @@ internal sealed class InertiaPresentationHandoff
     {
         lock (_gate)
         {
-            if (!ReferenceEquals(_revoked, revoked) || _held is not { } packet
+            if (!ReferenceEquals(revoked.Handoff, this) || !revoked.RevokedForHandoff || _held is not { } packet
                 || packet.Images.TryAcquire() is not { } lease) return false;
             using (lease)
             {

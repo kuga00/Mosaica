@@ -20,7 +20,9 @@ internal sealed class PanPreviewDisplayEligibility(InertiaPresentationHandoff? h
 {
     private readonly object _gate = new();
     private bool _eligible = true;
+    private bool _revokedForHandoff;
     internal InertiaPresentationHandoff? Handoff { get; } = handoff;
+    internal bool RevokedForHandoff => Volatile.Read(ref _revokedForHandoff);
 
     internal bool IsEligible
     {
@@ -53,7 +55,12 @@ internal sealed class PanPreviewDisplayEligibility(InertiaPresentationHandoff? h
         {
             if (!_eligible) return;
             _eligible = false;
-            Handoff?.Hold(this, lastDrawn());
+            if (Handoff is { } handoff)
+            {
+                handoff.Hold(this, lastDrawn());
+                // The compositor must not take the eligibility lock from inside the handoff.
+                Volatile.Write(ref _revokedForHandoff, true);
+            }
         }
     }
 }

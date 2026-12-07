@@ -1,7 +1,16 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:maps="using:Mosaica.UI.Avalonia"
+        xmlns:hosting="using:Mosaica.Hosting.Skia"
         x:Class="Mosaica.UI.Avalonia.Tests.MapStyleEntryWindow"
         Width="100" Height="80">
-  <maps:MapControl Name="FixtureMap" StyleUri="https://maps.example/unused.json" />
+  <maps:MapControl Name="FixtureMap" StyleUri="https://maps.example/unused.json">
+    <maps:MapControl.StyleLoadOptions>
+      <hosting:MapStyleLoadOptions>
+        <hosting:MapStyleLoadOptions.CustomAttribution>
+          <hosting:MapCustomAttribution Text="Supplement" Link="https://maps.example/credit" />
+        </hosting:MapStyleLoadOptions.CustomAttribution>
+      </hosting:MapStyleLoadOptions>
+    </maps:MapControl.StyleLoadOptions>
+  </maps:MapControl>
 </Window>

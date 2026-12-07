@@ -1,4 +1,5 @@
-using System.Xml;
+using System.Globalization;
+using System.Text;
 
 namespace Mosaica.Control;
 
@@ -11,119 +12,309 @@ internal static class AttributionMarkupParser
 
     internal static AttributionMarkupParseResult Parse(string? markup, string providerId)
     {
+        if (markup is null) return AttributionMarkupParseResult.Missing();
+        if (markup.Length > MaxMarkupLength)
+            return AttributionMarkupParseResult.Invalid("Attribution markup length is invalid.");
         try
         {
             AttributionValidation.Text(providerId, nameof(providerId));
-            if (markup is null || markup.Length == 0 || markup.Length > MaxMarkupLength)
-                return AttributionMarkupParseResult.Invalid("Attribution markup length is invalid.");
-
-            var settings = new XmlReaderSettings
-            {
-                ConformanceLevel = ConformanceLevel.Document,
-                DtdProcessing = DtdProcessing.Prohibit,
-                XmlResolver = null,
-                IgnoreComments = false,
-                IgnoreProcessingInstructions = false,
-                MaxCharactersInDocument = MaxMarkupLength + 32L,
-            };
-            using var reader = XmlReader.Create(new StringReader("<mosaica-root>" + markup + "</mosaica-root>"), settings);
-            var display = new System.Text.StringBuilder();
-            var links = new List<AttributionLink>();
-            string? anchorHref = null;
-            var anchorText = new System.Text.StringBuilder();
-            var anchorDepth = -1;
-
-            while (reader.Read())
-            {
-                if (reader.Depth > MaxDepth)
-                    return AttributionMarkupParseResult.Invalid("Attribution markup nesting is too deep.");
-                switch (reader.NodeType)
-                {
-                    case XmlNodeType.Element when reader.Depth == 0 && reader.LocalName == "mosaica-root":
-                        break;
-                    case XmlNodeType.EndElement when reader.Depth == 0 && reader.LocalName == "mosaica-root":
-                        break;
-                    case XmlNodeType.Element when reader.LocalName == "a" && reader.NamespaceURI.Length == 0:
-                        if (anchorHref is not null || reader.IsEmptyElement || reader.Depth != 1)
-                            return AttributionMarkupParseResult.Invalid("Anchor structure is invalid.");
-                        if (reader.AttributeCount != 1 || reader.GetAttribute("href") is not { } href)
-                            return AttributionMarkupParseResult.Invalid("Anchor attributes are invalid.");
-                        if (!Uri.TryCreate(href, UriKind.Absolute, out var uri)
-                            || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-                            return AttributionMarkupParseResult.Invalid("Anchor URI must be absolute HTTPS.");
-                        anchorHref = href;
-                        anchorDepth = reader.Depth;
-                        break;
-                    case XmlNodeType.EndElement when reader.LocalName == "a" && reader.Depth == anchorDepth:
-                        if (anchorHref is null)
-                            return AttributionMarkupParseResult.Invalid("Anchor structure is invalid.");
-                        var label = anchorText.ToString();
-                        var link = new AttributionLink(
-                            AttributionLinkKind.Provider,
-                            label,
-                            new Uri(anchorHref, UriKind.Absolute));
-                        links.Add(link);
-                        if (links.Count > MaxLinks)
-                            return AttributionMarkupParseResult.Invalid("Attribution markup has too many links.");
-                        display.Append(label);
-                        anchorHref = null;
-                        anchorText.Clear();
-                        anchorDepth = -1;
-                        break;
-                    case XmlNodeType.Text:
-                    case XmlNodeType.Whitespace:
-                    case XmlNodeType.SignificantWhitespace:
-                        if (anchorHref is null) display.Append(reader.Value);
-                        else anchorText.Append(reader.Value);
-                        if (display.Length + anchorText.Length > MaxTextLength)
-                            return AttributionMarkupParseResult.Invalid("Attribution markup text is too long.");
-                        break;
-                    default:
-                        return AttributionMarkupParseResult.Invalid("Attribution markup contains an unsupported node.");
-                }
-            }
-
-            if (anchorHref is not null)
-                return AttributionMarkupParseResult.Invalid("Anchor is not closed.");
-            var text = display.ToString();
-            var entry = new AttributionEntry(providerId, text, links);
-            return AttributionMarkupParseResult.Valid(AttributionDeclaration.Declared(new[] { entry }));
+            return new Extractor(markup).Extract(providerId);
         }
-        catch (Exception exception) when (exception is XmlException or ArgumentException or InvalidOperationException)
+        catch (MarkupLimitException exception)
+        {
+            return AttributionMarkupParseResult.Invalid(exception.Message);
+        }
+        catch (ArgumentException)
         {
             return AttributionMarkupParseResult.Invalid("Attribution markup is invalid.");
         }
     }
+
+    internal static bool IsHttpsLink(Uri uri) => uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps
+        && uri.Host.Length != 0;
+
+    private sealed class Extractor(string markup)
+    {
+        private readonly StringBuilder _display = new();
+        private readonly List<AttributionLink> _links = [];
+        private readonly List<string> _elements = [];
+        private Uri? _anchor;
+        private int _anchorStart;
+        private bool _suppressedBody;
+
+        internal AttributionMarkupParseResult Extract(string providerId)
+        {
+            int pos = 0;
+            while (pos < markup.Length)
+            {
+                if (markup[pos] != '<')
+                {
+                    int next = markup.IndexOf('<', pos);
+                    if (next < 0) next = markup.Length;
+                    Append(DecodeReferences(markup.AsSpan(pos, next - pos)));
+                    pos = next;
+                    continue;
+                }
+
+                var rest = markup.AsSpan(pos);
+                if (rest.StartsWith("<!--", StringComparison.Ordinal))
+                {
+                    pos = SkipThrough(pos + 4, "-->");
+                    continue;
+                }
+                if (rest.StartsWith("<![CDATA[", StringComparison.Ordinal))
+                {
+                    pos = SkipThrough(pos + 9, "]]>");
+                    continue;
+                }
+                if (rest.StartsWith("<!", StringComparison.Ordinal) || rest.StartsWith("<?", StringComparison.Ordinal))
+                {
+                    pos = SkipThrough(pos + 2, ">");
+                    continue;
+                }
+                if (!TryReadTag(markup, pos, out var tag))
+                {
+                    Append("<");
+                    pos++;
+                    continue;
+                }
+
+                pos = tag.End;
+                if (tag.Closing)
+                {
+                    CloseThrough(_elements.LastIndexOf(tag.Name));
+                    continue;
+                }
+                if (tag.Name == "br") Append(" ");
+                if (IsVoid(tag.Name)) continue;
+
+                if (tag.Name == "a") CloseThrough(_elements.LastIndexOf("a"));
+                if (_elements.Count == MaxDepth) throw new MarkupLimitException("Attribution markup nesting is too deep.");
+                _elements.Add(tag.Name);
+                if (tag.Name is "script" or "style")
+                {
+                    _suppressedBody = true;
+                    pos = SkipRawBody(pos, tag.Name);
+                    CloseThrough(_elements.Count - 1);
+                }
+                else if (tag.Name == "a")
+                {
+                    var href = FirstHref(markup.AsSpan(tag.Attributes, tag.End - 1 - tag.Attributes));
+                    _anchor = href is not null && Uri.TryCreate(href.Trim(), UriKind.Absolute, out var uri) && IsHttpsLink(uri)
+                        ? uri : null;
+                    _anchorStart = _display.Length;
+                }
+            }
+
+            CloseThrough(0);
+            string display = _display.ToString().Trim();
+            if (display.Length == 0)
+                return _suppressedBody ? AttributionMarkupParseResult.Invalid("Attribution markup has no readable text.")
+                    : AttributionMarkupParseResult.Missing();
+            return AttributionMarkupParseResult.Valid(AttributionDeclaration.Declared(
+                [new AttributionEntry(providerId, display, _links)]));
+        }
+
+        private int SkipThrough(int start, string terminator)
+        {
+            int index = markup.IndexOf(terminator, start, StringComparison.Ordinal);
+            return index < 0 ? markup.Length : index + terminator.Length;
+        }
+
+        private int SkipRawBody(int pos, string name)
+        {
+            while ((pos = markup.IndexOf('<', pos)) >= 0)
+            {
+                var rest = markup.AsSpan(pos);
+                int nameEnd = name.Length + 2;
+                if (rest.Length > nameEnd && rest[1] == '/' && rest[2..nameEnd].Equals(name, StringComparison.OrdinalIgnoreCase)
+                    && IsTagBoundary(rest[nameEnd]) && TryReadTag(markup, pos, out var closing))
+                    return closing.End;
+                pos++;
+            }
+            return markup.Length;
+        }
+
+        private void Append(string text)
+        {
+            if (text.Length > MaxTextLength - _display.Length)
+                throw new MarkupLimitException("Attribution markup text is too long.");
+            _display.Append(text);
+        }
+
+        private void CloseThrough(int index)
+        {
+            if (index < 0) return;
+            for (int i = _elements.Count - 1; i >= index; i--)
+            {
+                if (_elements[i] == "a" && _anchor is { } href)
+                {
+                    var label = _display.ToString(_anchorStart, _display.Length - _anchorStart).Trim();
+                    if (label.Length != 0)
+                    {
+                        if (_links.Count == MaxLinks)
+                            throw new MarkupLimitException("Attribution markup has too many links.");
+                        _links.Add(new AttributionLink(AttributionLinkKind.Provider, label, href));
+                    }
+                    _anchor = null;
+                }
+                _elements.RemoveAt(i);
+            }
+        }
+    }
+
+    private static bool IsVoid(string name) => name is "area" or "base" or "br" or "col" or "embed" or "hr" or "img"
+        or "input" or "link" or "meta" or "param" or "source" or "track" or "wbr";
+
+    private static bool IsTagBoundary(char c) => c is '/' or '>' || IsSpace(c);
+    private static bool IsSpace(char c) => c is ' ' or '\t' or '\r' or '\n' or '\f';
+
+    private static bool TryReadTag(string value, int start, out Tag tag)
+    {
+        tag = default;
+        int nameStart = start + 1;
+        bool closing = nameStart < value.Length && value[nameStart] == '/';
+        if (closing) nameStart++;
+        if (nameStart >= value.Length || !char.IsAsciiLetter(value[nameStart])) return false;
+        int nameEnd = nameStart + 1;
+        while (nameEnd < value.Length && !IsTagBoundary(value[nameEnd]))
+        {
+            if (value[nameEnd] is '<' or '\'' or '"' or '=') return false;
+            nameEnd++;
+        }
+
+        char quote = '\0';
+        for (int i = nameEnd; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (quote != '\0')
+            {
+                if (c == quote) quote = '\0';
+                continue;
+            }
+            if (c is '\'' or '"') quote = c;
+            else if (c == '<') return false;
+            else if (c == '>')
+            {
+                tag = new Tag(value[nameStart..nameEnd].ToLowerInvariant(), closing, nameEnd, i + 1);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string? FirstHref(ReadOnlySpan<char> attributes)
+    {
+        int i = 0;
+        while (i < attributes.Length)
+        {
+            if (IsSpace(attributes[i]) || attributes[i] is '/' or '=')
+            {
+                i++;
+                continue;
+            }
+            int start = i++;
+            while (i < attributes.Length && !IsSpace(attributes[i]) && attributes[i] is not ('=' or '/')) i++;
+            bool href = attributes[start..i].Equals("href", StringComparison.OrdinalIgnoreCase);
+            while (i < attributes.Length && IsSpace(attributes[i])) i++;
+            if (i == attributes.Length || attributes[i] != '=')
+            {
+                if (href) return "";
+                continue;
+            }
+            i++;
+            while (i < attributes.Length && IsSpace(attributes[i])) i++;
+            if (i == attributes.Length) return href ? "" : null;
+            char quote = attributes[i];
+            bool quoted = quote is '\'' or '"';
+            start = quoted ? ++i : i;
+            while (i < attributes.Length && (quoted ? attributes[i] != quote : !IsSpace(attributes[i]))) i++;
+            if (href) return DecodeReferences(attributes[start..i]);
+            if (quoted && i < attributes.Length) i++;
+        }
+        return null;
+    }
+
+    private static string DecodeReferences(ReadOnlySpan<char> input)
+    {
+        if (!input.Contains('&')) return input.ToString();
+        var output = new StringBuilder(input.Length);
+        for (int i = 0; i < input.Length;)
+        {
+            if (input[i] == '&' && TryDecodeReference(input[(i + 1)..], out var rune, out int consumed))
+            {
+                output.Append(rune.ToString());
+                i += 1 + consumed;
+            }
+            else output.Append(input[i++]);
+        }
+        return output.ToString();
+    }
+
+    private static bool TryDecodeReference(ReadOnlySpan<char> tail, out Rune rune, out int consumed)
+    {
+        rune = default;
+        consumed = 0;
+        if (tail.Length == 0) return false;
+        if (tail[0] == '#')
+        {
+            bool hex = tail.Length > 1 && tail[1] is 'x' or 'X';
+            int start = hex ? 2 : 1, end = start;
+            while (end < tail.Length && (hex ? char.IsAsciiHexDigit(tail[end]) : char.IsAsciiDigit(tail[end]))) end++;
+            if (end == start || end == tail.Length || tail[end] != ';'
+                || !int.TryParse(tail[start..end], hex ? NumberStyles.AllowHexSpecifier : NumberStyles.None,
+                    CultureInfo.InvariantCulture, out int codePoint)
+                || codePoint == 0 || !Rune.TryCreate(codePoint, out rune)) return false;
+            consumed = end + 1;
+            return true;
+        }
+
+        // This deliberately small set is documented in the S3 blueprint.
+        int nameLength = 0;
+        while (nameLength < tail.Length && nameLength < 5 && char.IsAsciiLetterOrDigit(tail[nameLength])) nameLength++;
+        bool semicolon = nameLength < tail.Length && tail[nameLength] == ';';
+        char? decoded = tail[..nameLength] switch
+        {
+            "copy" when semicolon || nameLength == tail.Length || tail[nameLength] != '=' => '©',
+            "amp" when semicolon => '&',
+            "lt" when semicolon => '<',
+            "gt" when semicolon => '>',
+            "quot" when semicolon => '"',
+            "apos" when semicolon => '\'',
+            _ => null,
+        };
+        if (decoded is not { } character) return false;
+        rune = new Rune(character);
+        consumed = nameLength + (semicolon ? 1 : 0);
+        return true;
+    }
+
+    private readonly record struct Tag(string Name, bool Closing, int Attributes, int End);
+    private sealed class MarkupLimitException(string message) : Exception(message);
 }
 
 internal sealed class AttributionMarkupParseResult
 {
-    private AttributionMarkupParseResult(bool isValid, AttributionDeclaration? declaration, string? error)
-    {
-        IsValid = isValid;
-        Declaration = declaration;
-        Error = error;
-    }
+    private AttributionMarkupParseResult(AttributionDeclaration? declaration, string? error)
+        => (Declaration, Error) = (declaration, error);
 
-    internal bool IsValid { get; }
+    internal bool IsValid => Declaration is not null;
+    internal bool IsMissing => Declaration is null && Error is null;
     internal AttributionDeclaration? Declaration { get; }
     internal string? Error { get; }
 
-    internal static AttributionMarkupParseResult Valid(AttributionDeclaration declaration) =>
-        new(true, declaration ?? throw new ArgumentNullException(nameof(declaration)), null);
+    internal static AttributionMarkupParseResult Valid(AttributionDeclaration declaration) => new(declaration, null);
+    internal static AttributionMarkupParseResult Missing() => new(null, null);
+    internal static AttributionMarkupParseResult Invalid(string error) => new(null, error);
 
-    internal static AttributionMarkupParseResult Invalid(string error) =>
-        new(false, null, AttributionValidation.Text(error, nameof(error)));
+    internal AttributionContribution? Bind(AttributionResourceKey key, AttributionInputKind inputKind, long inputSequence) =>
+        Declaration is { } declaration ? new AttributionContribution(key, inputKind, inputSequence, declaration)
+        : Error is { } error ? new AttributionContribution(key, inputKind, inputSequence, AttributionDeclaration.Unknown(error), error)
+        : null;
 
-    internal AttributionContribution Bind(
-        AttributionResourceKey key,
-        AttributionInputKind inputKind,
-        long inputSequence) => IsValid
-        ? new AttributionContribution(key, inputKind, inputSequence, Declaration!)
-        : new AttributionContribution(
-            key,
-            inputKind,
-            inputSequence,
-            AttributionDeclaration.Unknown(Error!),
-            Error);
+    internal void AddTo(List<AttributionContribution> contributions, AttributionResourceKey key,
+        AttributionInputKind inputKind, long inputSequence)
+    {
+        if (Bind(key, inputKind, inputSequence) is { } contribution) contributions.Add(contribution);
+    }
 }

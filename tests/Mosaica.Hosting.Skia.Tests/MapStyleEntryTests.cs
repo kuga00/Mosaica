@@ -337,6 +337,65 @@ public sealed class MapStyleEntryTests
         }
     }
 
+    [Fact]
+    public async Task StyleEntry_ReadsOriginalOsmCreditAndKeepsTheSupplementSeparate()
+    {
+        const string original = """Date 2026/08/06 / <a href="https://openstreetmap.org">&copy OpenStreetMap contributors</a>""";
+        const string fields = """ "url":"pmtiles://./japan-20260806.pmtiles" """;
+        var json = Style(fields + ",\"attribution\":" + System.Text.Json.JsonSerializer.Serialize(original))
+            .Replace("\"v\"", "\"openmaptiles\"", StringComparison.Ordinal);
+        var archive = Archive("{}");
+        var resolver = new Resolver { Open = (_, _, _) => ValueTask.FromResult<MapRangeSource?>(Reader(archive, new CountingOwner())) };
+        var address = new Uri("https://maps.example/credit");
+        var custom = new MapCustomAttribution { Text = "Extra credit", Link = address };
+        var camera = new MapCamera(new LngLat(139.767, 35.681), 14);
+
+        await using var auto = await MapStyle.Parse(json, Base, new() { ResourceResolver = resolver }).BuildContentAsync(default);
+        var ordinary = (await HeadlessMapRendererCoreTests.SnapshotAsync(auto.Content, 256, 256, camera: camera)).Attribution;
+        var credit = Assert.Single(ordinary.Entries);
+        Assert.Equal("openmaptiles", credit.ProviderId);
+        Assert.Equal("Date 2026/08/06 / © OpenStreetMap contributors", credit.DisplayText);
+        var link = Assert.Single(credit.Links);
+        Assert.Equal("© OpenStreetMap contributors", link.Label);
+        Assert.Equal("https://openstreetmap.org", link.Uri.OriginalString);
+        Assert.Null(ordinary.SupplementalEntry);
+
+        var options = new MapStyleLoadOptions { ResourceResolver = resolver, CustomAttribution = custom };
+        var style = MapStyle.Parse(json, Base, options);
+        custom.Text = "Changed after parse";
+        await using var added = await style.BuildContentAsync(default);
+        var both = (await HeadlessMapRendererCoreTests.SnapshotAsync(added.Content, 256, 256, camera: camera)).Attribution;
+        Assert.Equal(credit, Assert.Single(both.Entries));
+        var supplemental = Assert.IsType<AttributionEntry>(both.SupplementalEntry);
+        Assert.Equal("Extra credit", supplemental.DisplayText);
+        Assert.Equal(address, Assert.Single(supplemental.Links).Uri);
+
+        await using var empty = await MapStyle.Parse(Style(fields), Base, options).BuildContentAsync(default);
+        var without = (await HeadlessMapRendererCoreTests.SnapshotAsync(empty.Content, 256, 256, camera: camera)).Attribution;
+        Assert.Empty(without.Entries);
+        Assert.NotNull(without.SupplementalEntry);
+        var gap = Assert.Single(without.SourceGaps);
+        Assert.Equal(("v", AttributionSourceGapReason.Missing), (gap.SourceId, gap.Reason));
+    }
+
+    [Theory]
+    [InlineData("http://maps.example/credit")]
+    [InlineData("/relative-credit")]
+    public async Task StyleEntry_RejectsAnInvalidSupplementBeforeFetching(string link)
+    {
+        var calls = 0;
+        var resolver = new Resolver
+        {
+            Fetch = (_, req, _) => { calls++; return ValueTask.FromResult<HttpResponseMessage?>(Json(req, "{}")); },
+        };
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => MapStyle.LoadAsync(Base,
+            new() { ResourceResolver = resolver, CustomAttribution = new() { Text = "Credit", Link = new Uri(link, UriKind.RelativeOrAbsolute) } })
+            .AsTask());
+        Assert.Contains("CustomAttribution.Link", error.Message);
+        Assert.Contains("HTTPS", error.Message);
+        Assert.Equal(0, calls);
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, true)]

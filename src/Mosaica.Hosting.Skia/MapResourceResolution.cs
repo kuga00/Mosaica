@@ -6,6 +6,9 @@ public enum MapResourceKind { Style, TileJson, Tile, PmTilesArchive, Glyph, Spri
 
 public sealed class MapStyleLoadOptions
 {
+    /// <summary>Optional display-only credit, captured when the style is read.</summary>
+    public MapCustomAttribution? CustomAttribution { get; init; }
+
     public IMapResourceResolver? ResourceResolver { get; init; }
 
     /// <summary>A borrowed client. It must not follow redirects automatically for TileJSON,
@@ -14,6 +17,12 @@ public sealed class MapStyleLoadOptions
 
     /// <summary>Replaces an absolute logical resource key with a physical HTTP(S) or file URI once.</summary>
     public Func<string, Uri?>? MapResourceUri { get; init; }
+}
+
+public sealed class MapCustomAttribution
+{
+    public string Text { get; set; } = "";
+    public Uri? Link { get; set; }
 }
 
 public interface IMapResourceResolver

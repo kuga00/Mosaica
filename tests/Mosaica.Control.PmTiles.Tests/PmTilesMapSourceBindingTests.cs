@@ -135,7 +135,7 @@ public sealed class PmTilesMapSourceBindingTests
     }
 
     [Fact]
-    public async Task ExistingCreateStillRejectsSemicolonlessNamedEntityAsInvalidMarkup()
+    public async Task CreateDecodesSemicolonlessCopyrightInStyleAttribution()
     {
         await using var source = await Open(null);
         var binding = PmTilesMapSourceBinding.Create(
@@ -148,9 +148,11 @@ public sealed class PmTilesMapSourceBindingTests
             binding.Inputs,
             AttributionPolicy.RequireResolved);
 
-        Assert.Equal(AttributionComplianceState.Invalid, resolution.ComplianceState);
-        Assert.Single(resolution.Issues);
-        Assert.Equal(AttributionIssueKind.Invalid, resolution.Issues[0].Kind);
+        Assert.Equal(AttributionComplianceState.Resolved, resolution.ComplianceState);
+        Assert.Empty(resolution.Issues);
+        var entry = Assert.Single(resolution.Entries);
+        Assert.Equal("Legacy © value", entry.DisplayText);
+        Assert.Empty(entry.Links);
     }
 
     [Theory]

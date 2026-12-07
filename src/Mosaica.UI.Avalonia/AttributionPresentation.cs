@@ -224,7 +224,7 @@ public sealed partial class MapControl
         if (AttributionDisplayMode != AttributionDisplayMode.Default
             || _presentationMode != MapPresentationMode.AdapterLive
             || _presentationAdapter?.IsStoppedForTesting != false
-            || displayed is not { Entries.Count: > 0 }
+            || displayed is null || (displayed.Entries.Count == 0 && displayed.SupplementalEntry is null)
             || Bounds.Width <= 0
             || Bounds.Height <= 0)
         {
@@ -232,7 +232,8 @@ public sealed partial class MapControl
             return;
         }
 
-        var entries = displayed.Entries;
+        IReadOnlyList<AttributionEntry> entries = displayed.SupplementalEntry is { } supplemental
+            ? [.. displayed.Entries, supplemental] : displayed.Entries;
         var lines = new FormattedText[entries.Count];
         var width = 0d;
         var height = AttributionPadding * 2;

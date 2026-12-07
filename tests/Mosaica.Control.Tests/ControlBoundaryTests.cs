@@ -32,6 +32,8 @@ public sealed class ControlBoundaryTests
             "Mosaica.Control.AttributionResourceKind",
             "Mosaica.Control.AttributionResourceOriginKind",
             "Mosaica.Control.AttributionSnapshot",
+            "Mosaica.Control.AttributionSourceGap",
+            "Mosaica.Control.AttributionSourceGapReason",
             "Mosaica.Control.IMapPresentationAdapter",
             "Mosaica.Control.IMapRelativeZoomInputAdapter",
             "Mosaica.Control.MapAssetBinding",
@@ -105,7 +107,10 @@ public sealed class ControlBoundaryTests
         AssertMembers<MapPolyline>("Constructor:.ctor", "Property:Color", "Property:LineCap", "Property:LineJoin", "Property:Opacity", "Property:Points", "Property:Width");
         AssertMembers<MapPolygon>("Constructor:.ctor", "Property:Exterior", "Property:FillColor", "Property:FillOpacity", "Property:Holes", "Property:OutlineColor", "Property:OutlineJoin", "Property:OutlineOpacity", "Property:OutlineWidth");
         AssertMembers<MapSnapshot>("Property:Attribution", "Property:Camera", "Property:Content", "Method:HitTest", "Property:IsRunning", "Property:Overlays", "Property:Revision", "Property:Viewport", "Property:VisibleSourceIds");
-        AssertMembers<AttributionSnapshot>("Property:ComplianceState", "Property:CoveredResources", "Property:Entries", "Property:Issues", "Property:Revision");
+        AssertMembers<AttributionSnapshot>("Property:ComplianceState", "Property:CoveredResources", "Property:Entries", "Property:Issues",
+            "Property:Revision", "Property:SourceGaps", "Property:SupplementalEntry");
+        AssertMembers<AttributionSourceGap>("Property:Reason", "Property:SourceId");
+        Assert.Equal(new[] { "Missing", "Unreadable" }, Enum.GetNames<AttributionSourceGapReason>());
         AssertMembers<MapSnapshotChangedEventArgs>("Property:Current", "Property:Previous");
         AssertMembers<MapFrameInvalidatedEventArgs>("Constructor:.ctor", "Property:Revision", "Property:Sequence");
         AssertMembers<MapPresentationFaultedEventArgs>("Property:Exception", "Property:Revision");
@@ -227,9 +232,13 @@ public sealed class ControlBoundaryTests
 
         Assert.Equal(NullabilityState.Nullable, nullability.Create(
             typeof(AttributionDeclaration).GetProperty(nameof(AttributionDeclaration.Reason))!).ReadState);
+        Assert.Equal(NullabilityState.Nullable, nullability.Create(
+            typeof(AttributionSnapshot).GetProperty(nameof(AttributionSnapshot.SupplementalEntry))!).ReadState);
         foreach (var type in typeof(AttributionAggregator).Assembly.GetExportedTypes().Where(type => !type.IsEnum))
         foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
-                     .Where(property => property.Name != nameof(AttributionDeclaration.Reason) && !(property.DeclaringType == typeof(MapSnapshot) && property.Name == nameof(MapSnapshot.Content))))
+                     .Where(property => property.Name != nameof(AttributionDeclaration.Reason)
+                         && property.Name != nameof(AttributionSnapshot.SupplementalEntry)
+                         && !(property.DeclaringType == typeof(MapSnapshot) && property.Name == nameof(MapSnapshot.Content))))
             if (!property.PropertyType.IsValueType)
                 Assert.Equal(NullabilityState.NotNull, nullability.Create(property).ReadState);
     }

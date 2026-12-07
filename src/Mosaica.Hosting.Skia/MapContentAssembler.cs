@@ -80,7 +80,7 @@ internal static class MapContentAssembler
                 assets.Add(MapAssetBinding.CreateCaller(AttributionResourceKind.Sprite, sprite, sprite, AttributionResourceOriginKind.Uri, []));
             var runtime = new StyleRuntimeBinding(style.Context, new RoutedStyleAssetResolver(glyphClient, spriteClient),
                 glyphPaddingX: MapLibreGlyphPadding, glyphPaddingY: MapLibreGlyphPadding);
-            var content = MapContent.FromStyle(bindings, MapStyleBinding.Create(compiled, []), runtime, assets);
+            var content = MapContent.FromStyle(bindings, MapStyleBinding.Create(compiled, []), runtime, assets, style.SupplementalEntry);
             token.ThrowIfCancellationRequested();
             return new(content, owned);
         }

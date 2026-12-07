@@ -1,4 +1,5 @@
 using System.Text;
+using Mosaica.Control;
 using Mosaica.Core.Sources;
 using Mosaica.Core.Http;
 using Mosaica.Style;
@@ -12,9 +13,11 @@ public sealed class MapStyle
     internal StyleDocumentContext Context { get; }
     internal MapStyleLoadOptions Options { get; }
     internal IReadOnlyList<MapStyleSourcePlan> Sources { get; }
+    internal AttributionEntry? SupplementalEntry { get; }
 
-    private MapStyle(StyleDocumentContext context, MapStyleLoadOptions options, IReadOnlyList<MapStyleSourcePlan> sources)
-        => (Context, Options, Sources) = (context, options, sources);
+    private MapStyle(StyleDocumentContext context, MapStyleLoadOptions options, IReadOnlyList<MapStyleSourcePlan> sources,
+        AttributionEntry? supplementalEntry)
+        => (Context, Options, Sources, SupplementalEntry) = (context, options, sources, supplementalEntry);
 
     public static async ValueTask<MapStyle> LoadAsync(Uri styleUri, MapStyleLoadOptions? options = null,
         CancellationToken cancellationToken = default)
@@ -23,6 +26,7 @@ public sealed class MapStyle
         ValidateUri(styleUri, nameof(styleUri));
         cancellationToken.ThrowIfCancellationRequested();
         options ??= new();
+        var supplementalEntry = ReadCustomAttribution(options);
         Uri basis = styleUri;
         byte[] bytes;
         try
@@ -54,7 +58,7 @@ public sealed class MapStyle
             throw new MapStyleLoadException(styleUri, reading: true, ex);
         }
         cancellationToken.ThrowIfCancellationRequested();
-        return ParseCore(bytes, basis, styleUri, options, cancellationToken);
+        return ParseCore(bytes, basis, styleUri, options, supplementalEntry, cancellationToken);
     }
 
     public static ValueTask<MapStyle> LoadFileAsync(string absolutePath, MapStyleLoadOptions? options = null,
@@ -69,13 +73,14 @@ public sealed class MapStyle
     {
         ArgumentNullException.ThrowIfNull(json);
         if (baseUri is not null) ValidateUri(baseUri, nameof(baseUri));
-        return ParseCore(Encoding.UTF8.GetBytes(json), baseUri, baseUri, options ?? new(), default);
+        options ??= new();
+        return ParseCore(Encoding.UTF8.GetBytes(json), baseUri, baseUri, options, ReadCustomAttribution(options), default);
     }
 
     internal ValueTask<OwnedMapContent> BuildContentAsync(CancellationToken token) => MapContentAssembler.BuildAsync(this, token);
 
     private static MapStyle ParseCore(ReadOnlySpan<byte> json, Uri? basis, Uri? source, MapStyleLoadOptions options,
-        CancellationToken token)
+        AttributionEntry? supplementalEntry, CancellationToken token)
     {
         try
         {
@@ -88,13 +93,26 @@ public sealed class MapStyle
             if (context.Style.Sprite is { } sprite) _ = MapResourceRouter.Resolve(sprite, basis);
             var plans = context.Style.Sources.Select(s => MapStyleSourcePlan.Create(s, basis)).ToArray();
             token.ThrowIfCancellationRequested();
-            return new(context, options, plans);
+            return new(context, options, plans, supplementalEntry);
         }
         catch (Exception ex) when (!IsFatal(ex))
         {
             token.ThrowIfCancellationRequested();
             throw new MapStyleLoadException(source, reading: false, ex);
         }
+    }
+
+    private static AttributionEntry? ReadCustomAttribution(MapStyleLoadOptions options)
+    {
+        if (options.CustomAttribution is not { } custom) return null;
+        var text = custom.Text;
+        var uri = custom.Link;
+        if (string.IsNullOrWhiteSpace(text) || text.Length > AttributionMarkupParser.MaxTextLength || text != text.Trim())
+            throw new ArgumentException("CustomAttribution.Text must contain 1 to 4096 characters without outer whitespace.", nameof(options));
+        if (uri is not null && !AttributionMarkupParser.IsHttpsLink(uri))
+            throw new ArgumentException("CustomAttribution.Link must use an absolute HTTPS URI with a host.", nameof(options));
+        return new AttributionEntry("custom-attribution", text,
+            uri is null ? [] : [new AttributionLink(AttributionLinkKind.Provider, text, uri)]);
     }
 
     internal static bool IsFatal(Exception ex) => ex is OutOfMemoryException or StackOverflowException or AccessViolationException;

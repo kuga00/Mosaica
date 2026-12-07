@@ -1099,6 +1099,69 @@ public sealed class MapModelTests
     private static IReadOnlyList<AttributionDeclarationInput> Inputs() =>
         [new AttributionDeclarationInput(AttributionInputKind.Caller, 0, AttributionDeclaration.NotRequired("not required"))];
 
+    [Fact]
+    public async Task Attribution_SupplementChangesDisplayButNotAuditOrStrictAcceptance()
+    {
+        var resolved = CreateContent(AttributionPolicy.RequireResolved).Content;
+        var missing = MapSourceBinding.CreateCaller(resolved.Sources[0].Source, resolved.Style.Style, "s", "source-id",
+            AttributionResourceOriginKind.Caller, []);
+        var supplement = new AttributionEntry("host", "Supplement", []);
+        await using var model = new MapModel(new Adapter(), Camera(), Viewport());
+        model.SetContent(resolved);
+        var original = model.Snapshot.Attribution;
+        model.SetContent(With(resolved.Sources, AttributionPolicy.RequireResolved, supplement));
+        Assert.Same(supplement, model.Snapshot.Attribution.SupplementalEntry);
+        Assert.Equal(original.CoveredResources, model.Snapshot.Attribution.CoveredResources);
+        Assert.Equal(original.ComplianceState, model.Snapshot.Attribution.ComplianceState);
+        Assert.Empty(model.Snapshot.Attribution.SourceGaps); // Valid NotRequired.
+
+        Assert.Throws<InvalidOperationException>(() => model.SetContent(With([missing], AttributionPolicy.RequireResolved, null)));
+        Assert.Throws<InvalidOperationException>(() => model.SetContent(With([missing], AttributionPolicy.RequireResolved, supplement)));
+        model.SetContent(With([missing], AttributionPolicy.AllowUnknown, null));
+        var before = model.Snapshot.Attribution;
+        model.SetContent(With([missing], AttributionPolicy.AllowUnknown, supplement));
+        var after = model.Snapshot.Attribution;
+        Assert.Equal(before.ComplianceState, after.ComplianceState);
+        Assert.Equal(before.CoveredResources, after.CoveredResources);
+        Assert.Equal((before.SourceGaps[0].SourceId, before.SourceGaps[0].Reason),
+            (Assert.Single(after.SourceGaps).SourceId, after.SourceGaps[0].Reason));
+
+        MapContent With(IReadOnlyList<MapSourceBinding> bindings, AttributionPolicy policy, AttributionEntry? added) =>
+            new(bindings, resolved.Style, resolved.RuntimeBinding, [], policy, includeUnusedDeclarations: false, added);
+    }
+
+    [Fact]
+    public async Task Attribution_SourceGapsOnlyReportVisibleDataAndDoNotHideNotRequiredConflicts()
+    {
+        const string json = """
+            {"version":8,"glyphs":"glyph/{fontstack}/{range}","sources":{
+             "missing":{"type":"vector","tiles":["x"],"attribution":" "},
+             "invalid":{"type":"vector","tiles":["x"],"attribution":"OVERSIZE"},
+             "conflict":{"type":"vector","tiles":["x"],"attribution":"Ordinary attribution"},
+             "hidden":{"type":"vector","tiles":["x"]}},
+             "layers":[
+              {"id":"m","type":"symbol","source":"missing","source-layer":"r","layout":{"text-field":"A"}},
+              {"id":"i","type":"line","source":"invalid","source-layer":"r"},
+              {"id":"c","type":"line","source":"conflict","source-layer":"r"},
+              {"id":"h","type":"line","source":"hidden","source-layer":"r","minzoom":11}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json.Replace("OVERSIZE", new string('X', 4097))),
+            new StyleBaseLocation("base"));
+        var sources = context.Style.Sources.Select(s => MapSourceBinding.CreateCaller(new Source(s.Id), context.Style, s.Id, s.Id,
+            AttributionResourceOriginKind.Caller, s.Id == "conflict" ? Inputs() : [])).ToArray();
+        var glyph = MapAssetBinding.CreateCaller(AttributionResourceKind.Glyphs, "glyph/{fontstack}/{range}",
+            "glyph/{fontstack}/{range}", AttributionResourceOriginKind.Caller, []);
+        var content = new MapContent(sources, MapStyleBinding.Create(context.Style, Inputs()),
+            new StyleRuntimeBinding(context, new Resolver()), [glyph], AttributionPolicy.AllowUnknown);
+        await using var model = new MapModel(new Adapter(), new MapCamera(default, 2), Viewport());
+        model.SetContent(content);
+        var snapshot = model.Snapshot.Attribution;
+        Assert.Contains(snapshot.Issues, x => x.Key.Kind == AttributionResourceKind.Glyphs);
+        Assert.Empty(snapshot.Entries);
+        Assert.Equal(new[] { ("missing", AttributionSourceGapReason.Missing), ("invalid", AttributionSourceGapReason.Unreadable),
+            ("conflict", AttributionSourceGapReason.Unreadable) }, snapshot.SourceGaps.Select(x => (x.SourceId, x.Reason)));
+    }
+
     private static Setup CreateContent(AttributionPolicy policy)
     {
         var context = Context(); var resolver = new Resolver(); var runtime = new StyleRuntimeBinding(context, resolver); var source = new Source("s");

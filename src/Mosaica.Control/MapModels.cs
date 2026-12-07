@@ -60,6 +60,17 @@ public readonly record struct MapViewport
     public double DeviceScale { get; }
 }
 
+public enum AttributionSourceGapReason { Missing = 0, Unreadable = 1 }
+
+public sealed class AttributionSourceGap
+{
+    internal AttributionSourceGap(string sourceId, AttributionSourceGapReason reason)
+        => (SourceId, Reason) = (sourceId, reason);
+
+    public string SourceId { get; }
+    public AttributionSourceGapReason Reason { get; }
+}
+
 public sealed class AttributionSnapshot
 {
     internal AttributionSnapshot(ulong revision, AttributionResolution resolution)
@@ -71,9 +82,17 @@ public sealed class AttributionSnapshot
         CoveredResources = resolution.CoveredResources;
     }
 
+    internal static AttributionSnapshot Create(ulong revision, AttributionResolution resolution,
+        AttributionEntry? supplementalEntry, IReadOnlyList<AttributionSourceGap>? sourceGaps) =>
+        new(revision, resolution) { SupplementalEntry = supplementalEntry, SourceGaps = sourceGaps ?? [] };
+
     public ulong Revision { get; }
     public AttributionComplianceState ComplianceState { get; }
     public IReadOnlyList<AttributionEntry> Entries { get; }
+    /// <summary>Display-only credit supplied by the host, separate from resolved attribution.</summary>
+    public AttributionEntry? SupplementalEntry { get; private init; }
+    /// <summary>Visible data sources without resolved attribution, regardless of supplemental credit.</summary>
+    public IReadOnlyList<AttributionSourceGap> SourceGaps { get; private init; } = [];
     public IReadOnlyList<AttributionIssue> Issues { get; }
     public IReadOnlyList<AttributionResourceKey> CoveredResources { get; }
 }

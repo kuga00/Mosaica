@@ -22,7 +22,8 @@ public sealed class MapSourceBinding
         var key = new AttributionResourceKey(AttributionResourceKind.Data, styleSourceId, contentIdentity, originKind, Guid.NewGuid());
         var contributions = new List<AttributionContribution>();
         if (declaration.Attribution is not null)
-            contributions.Add(AttributionMarkupParser.Parse(declaration.Attribution, styleSourceId).Bind(key, AttributionInputKind.StyleMetadata, 0));
+            AttributionMarkupParser.Parse(declaration.Attribution, styleSourceId)
+                .AddTo(contributions, key, AttributionInputKind.StyleMetadata, 0);
         contributions.AddRange(BindCaller(key, callerInputs));
         return new MapSourceBinding(source, style, styleSourceId, key, Snapshot(contributions));
     }
@@ -73,8 +74,8 @@ public sealed class MapSourceBinding
         var contributions = new List<AttributionContribution>();
         if (!replaceStyleAttribution && declaration.Attribution is not null)
         {
-            contributions.Add(AttributionMarkupParser.Parse(declaration.Attribution, styleSourceId)
-                .Bind(key, AttributionInputKind.StyleMetadata, 0));
+            AttributionMarkupParser.Parse(declaration.Attribution, styleSourceId)
+                .AddTo(contributions, key, AttributionInputKind.StyleMetadata, 0);
         }
 
         long sequence = 0;
@@ -91,13 +92,13 @@ public sealed class MapSourceBinding
             if (attribution is not null && attributionProfileId is not null)
             {
                 var raw = AttributionMarkupParser.Parse(attribution, styleSourceId);
-                if (!raw.IsValid)
+                if (raw.Error is not null)
                 {
-                    contributions.Add(raw.Bind(key, AttributionInputKind.ContainerMetadata, sequence++));
+                    raw.AddTo(contributions, key, AttributionInputKind.ContainerMetadata, sequence++);
                 }
                 else
                 {
-                    var entries = raw.Declaration!.Entries
+                    var entries = (raw.Declaration?.Entries ?? [])
                         .Concat(AttributionProfiles.OpenStreetMap(0).Declaration.Entries)
                         .ToArray();
                     contributions.Add(new AttributionContribution(
@@ -109,8 +110,8 @@ public sealed class MapSourceBinding
             }
             else if (attribution is not null)
             {
-                contributions.Add(AttributionMarkupParser.Parse(attribution, styleSourceId)
-                    .Bind(key, AttributionInputKind.ContainerMetadata, sequence++));
+                AttributionMarkupParser.Parse(attribution, styleSourceId)
+                    .AddTo(contributions, key, AttributionInputKind.ContainerMetadata, sequence++);
             }
             else if (attributionProfileId is not null)
             {
@@ -221,15 +222,17 @@ public sealed class MapContent
         : this(sources, style, runtimeBinding, assets, attributionPolicy, includeUnusedDeclarations: false) { }
 
     internal static MapContent FromStyle(IReadOnlyList<MapSourceBinding> sources, MapStyleBinding style,
-        StyleRuntimeBinding runtimeBinding, IReadOnlyList<MapAssetBinding> assets) =>
-        new(sources, style, runtimeBinding, assets, AttributionPolicy.AllowUnknown, includeUnusedDeclarations: true);
+        StyleRuntimeBinding runtimeBinding, IReadOnlyList<MapAssetBinding> assets, AttributionEntry? supplementalEntry) =>
+        new(sources, style, runtimeBinding, assets, AttributionPolicy.AllowUnknown, includeUnusedDeclarations: true, supplementalEntry);
 
-    private MapContent(IReadOnlyList<MapSourceBinding> sources, MapStyleBinding style, StyleRuntimeBinding runtimeBinding,
-        IReadOnlyList<MapAssetBinding> assets, AttributionPolicy attributionPolicy, bool includeUnusedDeclarations)
+    internal MapContent(IReadOnlyList<MapSourceBinding> sources, MapStyleBinding style, StyleRuntimeBinding runtimeBinding,
+        IReadOnlyList<MapAssetBinding> assets, AttributionPolicy attributionPolicy, bool includeUnusedDeclarations,
+        AttributionEntry? supplementalEntry = null)
     {
         Sources = MapSourceBinding.Snapshot(sources); Style = style ?? throw new ArgumentNullException(nameof(style));
         RuntimeBinding = runtimeBinding ?? throw new ArgumentNullException(nameof(runtimeBinding));
         Assets = MapSourceBinding.Snapshot(assets); AttributionPolicy = AttributionValidation.Enum(attributionPolicy, nameof(attributionPolicy));
+        SupplementalEntry = supplementalEntry;
         Validate(includeUnusedDeclarations);
     }
 
@@ -238,6 +241,7 @@ public sealed class MapContent
     public StyleRuntimeBinding RuntimeBinding { get; }
     public IReadOnlyList<MapAssetBinding> Assets { get; }
     public AttributionPolicy AttributionPolicy { get; }
+    internal AttributionEntry? SupplementalEntry { get; }
 
     internal (IReadOnlyList<string> Visible, AttributionResolution Resolution) Resolve(double zoom)
     {
@@ -261,6 +265,36 @@ public sealed class MapContent
             requirements.Add(new AttributionRequirement(asset.ResourceKey, true)); contributions.AddRange(asset.Inputs);
         }
         return (Array.AsReadOnly(visible), AttributionAggregator.Resolve(requirements, contributions, AttributionPolicy));
+    }
+
+    internal IReadOnlyList<AttributionSourceGap> GetSourceGaps(IReadOnlyList<string> visible, AttributionResolution resolution)
+    {
+        if (resolution.Issues.Count == 0 || visible.Count == 0) return Array.Empty<AttributionSourceGap>();
+        var gaps = new List<AttributionSourceGap>();
+        foreach (var id in visible)
+        {
+            var key = Sources.Single(source => string.Equals(source.StyleSourceId, id, StringComparison.Ordinal)).ResourceKey;
+            if (resolution.CoveredResources.Contains(key)) continue;
+            AttributionSourceGapReason? reason = null;
+            foreach (var issue in resolution.Issues)
+            {
+                if (issue.Kind == AttributionIssueKind.BindingMismatch)
+                {
+                    if (issue.Key.Kind == AttributionResourceKind.Data && string.Equals(issue.Key.ResourceId, id, StringComparison.Ordinal))
+                        reason = AttributionSourceGapReason.Unreadable;
+                }
+                else if (issue.Key.Equals(key))
+                {
+                    if (issue.Kind is AttributionIssueKind.Invalid or AttributionIssueKind.Conflict)
+                        reason = AttributionSourceGapReason.Unreadable;
+                    else if (issue.Kind is AttributionIssueKind.Missing or AttributionIssueKind.Unknown)
+                        reason ??= AttributionSourceGapReason.Missing;
+                }
+                if (reason == AttributionSourceGapReason.Unreadable) break;
+            }
+            if (reason is { } missing) gaps.Add(new AttributionSourceGap(id, missing));
+        }
+        return gaps.AsReadOnly();
     }
 
     private void Validate(bool includeUnusedDeclarations)

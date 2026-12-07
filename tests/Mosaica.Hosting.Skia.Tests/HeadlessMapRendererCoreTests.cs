@@ -27,7 +27,7 @@ public sealed class HeadlessMapRendererCoreTests
                 typeof(HeadlessFrameReadiness), typeof(HeadlessMapRenderer),
                 typeof(HeadlessRenderOptions), typeof(HeadlessRenderResult),
                 typeof(MapFrame), typeof(MapFrameInvalidatedEventArgs), typeof(MapSession),
-                typeof(MapStyle), typeof(MapStyleLoadOptions), typeof(MapStyleLoadException),
+                typeof(MapStyle), typeof(MapStyleLoadOptions), typeof(MapStyleLoadException), typeof(MapCustomAttribution),
                 typeof(MapResourceKind), typeof(IMapResourceResolver), typeof(MapRangeSource),
             }
                 .OrderBy(static type => type.FullName, StringComparer.Ordinal),

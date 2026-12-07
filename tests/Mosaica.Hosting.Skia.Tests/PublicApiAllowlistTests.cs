@@ -42,7 +42,7 @@ public sealed class PublicApiAllowlistTests
                 typeof(MapFrame),
                 typeof(MapFrameInvalidatedEventArgs),
                 typeof(MapSession),
-                typeof(MapStyle), typeof(MapStyleLoadOptions), typeof(MapStyleLoadException),
+                typeof(MapStyle), typeof(MapStyleLoadOptions), typeof(MapStyleLoadException), typeof(MapCustomAttribution),
                 typeof(MapResourceKind), typeof(IMapResourceResolver), typeof(MapRangeSource),
             }.OrderBy(static type => type.FullName, StringComparer.Ordinal),
             actual);
@@ -60,6 +60,8 @@ public sealed class PublicApiAllowlistTests
         Assert.Equal(new[] { 0, 1 }, Enum.GetValues<HeadlessFrameReadiness>().Select(static value => (int)value));
 
         Assert.True(typeof(HeadlessAttributionTextOptions).IsSealed);
+        AssertPublicProperties<MapCustomAttribution>("Text", "Link");
+        AssertPublicProperties<MapStyleLoadOptions>("CustomAttribution", "HttpClient", "MapResourceUri", "ResourceResolver");
         Assert.True(typeof(HeadlessRenderOptions).IsSealed);
         Assert.True(typeof(HeadlessRenderResult).IsSealed);
         Assert.True(typeof(HeadlessMapRenderer).IsSealed);

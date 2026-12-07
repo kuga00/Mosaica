@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using Avalonia.Controls;
+using Avalonia.Headless;
 using Avalonia.Markup.Xaml;
 using Mosaica.Control;
 using Mosaica.Hosting.Skia;
@@ -14,6 +15,44 @@ public sealed partial class MapStyleEntryWindow : Window
 
 public sealed class MapStyleEntryTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task StyleEntry_XamlSupplementCreatesAnActualLinkTarget(bool ordinaryCredit) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            const string json = """
+                {"version":8,"sources":{"visible":{"type":"vector","tiles":["https://maps.example/{z}/{x}/{y}"]ATTR}},
+                "layers":[{"id":"base","type":"fill","source":"visible","source-layer":"v","paint":{"fill-color":"#ff0000"}}]}
+                """;
+            const string ordinary = ",\"attribution\":\"<a href='https://maps.example/ordinary'>Ordinary</a>\"";
+            var window = new MapStyleEntryWindow();
+            var map = window.FindControl<MapControl>("FixtureMap")!;
+            using var http = new HttpClient(new EntryHandler(_ => json.Replace("ATTR", ordinaryCredit ? ordinary : "")));
+            var custom = Assert.IsType<MapCustomAttribution>(map.StyleLoadOptions?.CustomAttribution);
+            Assert.Equal("Supplement", custom.Text);
+            map.StyleLoadOptions = new() { HttpClient = http, CustomAttribution = custom };
+            try
+            {
+                window.Show();
+                await ObserveAsync(() => map.CurrentAttribution?.SupplementalEntry is not null
+                    && map.AdapterAcceptedSnapshotForTesting is not null);
+                var snapshot = map.CurrentAttribution!;
+                Assert.Equal("Supplement", snapshot.SupplementalEntry!.DisplayText);
+                Assert.Equal(ordinaryCredit ? 1 : 0, snapshot.Entries.Count);
+                if (ordinaryCredit) Assert.Empty(snapshot.SourceGaps);
+                else Assert.Equal("visible", Assert.Single(snapshot.SourceGaps).SourceId);
+
+                map.InvalidateVisual();
+                using var frame = window.CaptureRenderedFrame();
+                Assert.NotNull(frame);
+                var targets = map.AttributionHitTargetsForTesting.Select(t => t.Uri.AbsoluteUri);
+                Assert.Equal(ordinaryCredit ? ["https://maps.example/ordinary", "https://maps.example/credit"]
+                    : new[] { "https://maps.example/credit" }, targets);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

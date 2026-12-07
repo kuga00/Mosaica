@@ -241,8 +241,10 @@ public sealed class MapModel : IAsyncDisposable
             && resolved.Resolution.ComplianceState != AttributionComplianceState.Resolved)
             throw new InvalidOperationException("Attribution policy rejected the proposed map state.");
 
+        var attribution = AttributionSnapshot.Create(revision, resolved.Resolution, nextContent?.SupplementalEntry,
+            nextContent?.GetSourceGaps(resolved.Visible, resolved.Resolution));
         var current = MapSnapshot.CreateWithReuseCandidate(revision, previous.IsRunning, nextCamera, nextViewport,
-            nextContent, resolved.Visible, new AttributionSnapshot(revision, resolved.Resolution), previous.Overlays,
+            nextContent, resolved.Visible, attribution, previous.Overlays,
             previous.TryGetMaterializedOverlayPlan(), tracking ? inputOriginSequence : null);
         var nextCameraRevision = nextCamera != previous.Camera
             ? checked(_wheelCameraRevision + 1)
@@ -708,6 +710,7 @@ public sealed class MapModel : IAsyncDisposable
     {
         if (ReferenceEquals(left, right)) return true;
         if (left is null || right is null || left.AttributionPolicy != right.AttributionPolicy
+            || !Equals(left.SupplementalEntry, right.SupplementalEntry)
             || !ReferenceEquals(left.Style.Style, right.Style.Style) || !ReferenceEquals(left.RuntimeBinding, right.RuntimeBinding)
             || left.Sources.Count != right.Sources.Count || left.Assets.Count != right.Assets.Count) return false;
         return BindingValueEquals(left.Style.ResourceKey, left.Style.Inputs, right.Style.ResourceKey, right.Style.Inputs)

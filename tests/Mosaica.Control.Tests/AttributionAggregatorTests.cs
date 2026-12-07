@@ -329,7 +329,7 @@ public sealed class AttributionAggregatorTests
     {
         var key = Key();
         var invalid = AttributionMarkupParser.Parse("<script>bad()</script>", "raw")
-            .Bind(key, AttributionInputKind.Caller, 0);
+            .Bind(key, AttributionInputKind.Caller, 0)!;
         var result = AttributionAggregator.Resolve(
             new[] { new AttributionRequirement(key, true) },
             new[] { invalid },

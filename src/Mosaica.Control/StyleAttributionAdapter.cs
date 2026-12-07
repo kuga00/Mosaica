@@ -102,8 +102,8 @@ internal static class StyleAttributionAdapter
         var result = new List<AttributionContribution>(2);
         long sequence = 0;
         if (metadata.Attribution is not null)
-            result.Add(AttributionMarkupParser.Parse(metadata.Attribution, metadata.ResourceId)
-                .Bind(key, AttributionInputKind.AssetMetadata, sequence++));
+            AttributionMarkupParser.Parse(metadata.Attribution, metadata.ResourceId)
+                .AddTo(result, key, AttributionInputKind.AssetMetadata, sequence++);
         if (metadata.AttributionProfileId is not null)
         {
             if (!string.Equals(metadata.AttributionProfileId, "openstreetmap", StringComparison.Ordinal))
@@ -124,7 +124,7 @@ internal static class StyleAttributionAdapter
                     AttributionProfiles.OpenStreetMap(0).Declaration));
             }
         }
-        if (result.Count == 0)
+        if (result.Count == 0 && metadata.Attribution is null)
             result.Add(Unknown(key, "Style asset attribution metadata contains no declaration."));
         return result;
     }

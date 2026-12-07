@@ -5,6 +5,8 @@ using Mosaica.Rendering.Skia;
 using Mosaica.Style;
 using System.Runtime.ExceptionServices;
 
+using Mosaica.Control;
+
 namespace Mosaica.Hosting.Skia;
 
 internal sealed class MultiSourceMapSession : IAsyncDisposable
@@ -780,12 +782,19 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         transitionFailure?.Throw();
     }
 
-    internal MultiSourceMapFrame? TryAcquireFrame() => AcquireFrame(null);
+    internal MultiSourceMapFrame? TryAcquireFrame() => AcquireFrame(null, null);
 
-    internal MultiSourceMapFrame? TryAcquireRequestedFrame(long generation, long submission)
-        => AcquireFrame((generation, submission));
+    internal MultiSourceMapFrame? TryAcquireFrameWithLoadObservation(Action<FrameLoadObservation>? observeLoad) =>
+        AcquireFrame(null, observeLoad);
 
-    private MultiSourceMapFrame? AcquireFrame((long Generation, long Submission)? expectedRequest)
+    internal MultiSourceMapFrame? TryAcquireRequestedFrame(long generation, long submission) =>
+        AcquireFrame((generation, submission), null);
+
+    internal MultiSourceMapFrame? TryAcquireRequestedFrameWithLoadObservation(long generation, long submission,
+        Action<FrameLoadObservation>? observeLoad) => AcquireFrame((generation, submission), observeLoad);
+
+    private MultiSourceMapFrame? AcquireFrame((long Generation, long Submission)? expectedRequest,
+        Action<FrameLoadObservation>? observeLoad)
     {
         SourceTileBranch[] branches;
         SourceTileBranch.SubmissionSnapshot[] branchSubmissions;
@@ -837,6 +846,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         try { FrameBuildPermitCaptureForTesting?.Invoke(permit); }
         catch { }
         MultiSourceMapFrame? frame = null;
+        var failures = observeLoad is null ? null : new List<MapLoadFailure>();
+        bool terminalWithoutDrawable = false;
+        bool notificationSettled = false;
         var frameConstructionStarted = false;
         LineRepeatPhaseBuildContext? linePhaseContext = null;
         try
@@ -851,6 +863,28 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
 
             Volatile.Write(ref _lastCapturedLeaseCountForTesting, leases.Count);
             AfterBranchCaptureForTesting?.Invoke();
+            if (failures is not null)
+            {
+                var tilesSettled = true;
+                foreach (var (branch, capture) in captures)
+                {
+                    bool failed = false;
+                    foreach (var outcome in capture.Outcomes)
+                    {
+                        if (outcome.Outcome is TileLoadOutcomeKind.PermanentFailure or TileLoadOutcomeKind.TransientFailure
+                            or TileLoadOutcomeKind.DecodeFailure or TileLoadOutcomeKind.PrepareFailure or TileLoadOutcomeKind.Faulted)
+                            failed = true;
+                        else if (outcome.Outcome is not (TileLoadOutcomeKind.Ready or TileLoadOutcomeKind.NoData))
+                            tilesSettled = false;
+                    }
+                    if (failed) failures.Add(new(MapLoadFailureKind.Tile, branch.Binding.Identity.SourceId));
+                }
+                notificationSettled = tilesSettled;
+                terminalWithoutDrawable = tilesSettled && failures.Count > 0
+                    && captures.All(pair => !pair.Capture.HasDrawable)
+                    && style.EvaluateBackgrounds(viewport.Camera.Zoom).Length == 0;
+                runtime.ObserveFrameAssetFailures();
+            }
 
             var complete = false;
             ulong linePromotionDigest = 0;
@@ -921,6 +955,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         CancellationToken.None,
                         readiness =>
                         {
+                            if (failures is not null)
+                            {
+                                notificationSettled &= readiness.NotificationSettled;
+                                if (readiness.GlyphFailed) failures.Add(new(MapLoadFailureKind.Glyph));
+                                if (readiness.SpriteFailed) failures.Add(new(MapLoadFailureKind.Sprite));
+                            }
                             complete = captures.All(static item => item.Capture.IsComplete) && readiness.IsResolved;
                             if (!complete && captures.All(static item => !item.Capture.HasDrawable)
                                 && style.EvaluateBackgrounds(viewport.Camera.Zoom).Length == 0)
@@ -1014,11 +1054,16 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             }
             if (frameCorrelation is { } acquiredCapture)
                 acquiredCapture.TryWriteFrameAcquired(sequence, hostingFrame);
+            if (terminalWithoutDrawable)
+                ObserveCurrentFailure(failures!);
+            else if (notificationSettled && failures is not null)
+                frame.LoadFailures = failures.ToArray();
             return frame;
         }
         catch (FrameAssetsUnavailableException)
         {
             rollback.ThrowIfFailed(rollback.Rollback(null, LabelPresentationTerminalReason.FrameBuildAborted));
+            if (terminalWithoutDrawable) ObserveCurrentFailure(failures!);
             return null;
         }
         catch (Exception exception)
@@ -1032,9 +1077,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 try { frame.Dispose(); }
                 catch (Exception cleanupException) { failure ??= ExceptionDispatchInfo.Capture(cleanupException); }
             }
+            if (observeLoad is not null && exception is not OperationCanceledException && !MapStyle.IsFatal(exception))
+                ObserveCurrentFailure([new(MapLoadFailureKind.Rendering)]);
             (failure ?? primary).Throw();
             throw;
         }
+
         finally
         {
             try { linePhaseContext?.ReleaseUnconsumed(); }
@@ -1043,6 +1091,17 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 try { permit.Dispose(); }
                 finally { Interlocked.Increment(ref attempt.PermitReleases); }
             }
+        }
+
+        void ObserveCurrentFailure(IReadOnlyList<MapLoadFailure> reasons)
+        {
+            lock (_gate)
+            {
+                if (_disposed || !_running || !_hasCurrentSubmission || generation != _generation
+                    || revision != _submissionRevision || sequence != _invalidationSequence
+                    || !ReferenceEquals(branches, _branches) || !ReferenceEquals(runtime, _runtime)) return;
+            }
+            observeLoad?.Invoke(new(generation, revision, sequence, reasons.ToArray()));
         }
     }
 

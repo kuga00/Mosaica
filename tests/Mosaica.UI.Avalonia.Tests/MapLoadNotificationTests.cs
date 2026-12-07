@@ -1,0 +1,572 @@
+using System.Net;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
+using Avalonia.Threading;
+using Mosaica.Control;
+using Mosaica.Core;
+using Mosaica.Hosting.Skia;
+using Mosaica.Rendering;
+using SkiaSharp;
+
+namespace Mosaica.UI.Avalonia.Tests;
+
+public sealed class MapLoadNotificationTests
+{
+    private const string Background = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#123456"}}]}""";
+    private const string TileSource = """{"type":"vector","tiles":["https://fixture.test/tiles/{z}/{x}/{y}"]}""";
+    // Vector tile with one point in layer "v", centered in a z0 tile.
+    private static readonly byte[] CenterPointTile = [26, 19, 120, 2, 10, 1, 118, 18, 9, 24, 1, 34, 5, 9, 128, 32, 128, 32, 40, 128, 32];
+    private static readonly Uri StyleAddress = new("https://fixture.test/style.json");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task LoadedRequiresTheNewCandidateToDraw(bool direct) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { DirectAdapterFramesForTesting = direct };
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                var previous = map.AdapterAcceptedSnapshotForTesting;
+                Assert.NotNull(previous);
+                var drawnCount = notifications.Count;
+                for (int i = 0; i < 3; i++)
+                {
+                    map.InvalidateVisual();
+                    using var frame = window.CaptureRenderedFrame();
+                }
+                Assert.Equal(drawnCount, notifications.Count);
+                if (direct) return; // The capture traversed the non-composition operation.
+
+                var intercepted = new List<PresentationMessage>();
+                map.PresentationMessageSinkForTesting = intercepted.Add;
+                map.SetMapStyle(MapStyle.Parse(Background.Replace("#123456", "#654321")));
+                await Pump(window, () => intercepted.Any(m => m.Packet?.LoadTicket is not null)
+                    && !ReferenceEquals(map.AdapterAcceptedSnapshotForTesting, previous));
+                Assert.Equal(MapLoadState.Loading, map.LoadState);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loaded, MapLoadState.Loading }, notifications);
+                var handler = Assert.IsType<PresentationHandler>(map.CompositionHandlerForTesting);
+                foreach (var message in intercepted) handler.Apply(message);
+                using var surface = SKSurface.Create(new SKImageInfo(400, 300));
+                Assert.True(handler.Render(surface.Canvas));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loaded, MapLoadState.Loading, MapLoadState.Loaded }, notifications);
+
+                intercepted.Clear();
+                var heldDraws = new List<Action>();
+                handler.PostForTesting = heldDraws.Add;
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loading
+                    && intercepted.Any(m => m.Packet?.LoadTicket is not null));
+                foreach (var message in intercepted) handler.Apply(message);
+                Assert.True(handler.Render(surface.Canvas));
+                var staleDraw = Assert.Single(heldDraws);
+                handler.PostForTesting = null;
+                intercepted.Clear();
+                map.SetMapStyle(MapStyle.Parse(Background.Replace("#123456", "#111111")));
+                await Pump(window, () => map.LoadState == MapLoadState.Loading
+                    && intercepted.Any(m => m.Packet?.LoadTicket is not null));
+                staleDraw();
+                await Dispatcher.UIThread.InvokeAsync(() => { });
+                Assert.Equal(MapLoadState.Loading, map.LoadState);
+                foreach (var message in intercepted) handler.Apply(message);
+                Assert.True(handler.Render(surface.Canvas));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Equal(3, notifications.Count(s => s == MapLoadState.Loaded));
+            }
+            finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Theory]
+    [InlineData("style", MapLoadFailureKind.Style, null)]
+    [InlineData("resolve", MapLoadFailureKind.PmTilesResolution, "roads")]
+    [InlineData("map", MapLoadFailureKind.PmTilesResolution, "roads")]
+    [InlineData("archive", MapLoadFailureKind.Source, "roads")]
+    [InlineData("tilejson", MapLoadFailureKind.Source, "roads")]
+    public Task PreparationFailuresHaveSafeCategories(string scenario, MapLoadFailureKind kind, string? id) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            const string sentinel = "sensitive-url-query";
+            string json = scenario switch
+            {
+                "style" => "not-json " + sentinel,
+                "resolve" => VectorStyle("""{"type":"vector","url":"pmtiles://ftp://fixture.test/sensitive-url-query"}"""),
+                "tilejson" => VectorStyle("""{"type":"vector","url":"https://fixture.test/source.json?sensitive-url-query"}"""),
+                _ => VectorStyle("""{"type":"vector","url":"pmtiles://https://fixture.test/map.pmtiles?sensitive-url-query"}"""),
+            };
+            using var client = new HttpClient(new Handler((uri, _) =>
+                uri.AbsolutePath == "/style.json" ? Text(json) : throw new HttpRequestException("https://fixture.test/" + sentinel)));
+            var map = new MapControl
+            {
+                StyleLoadOptions = new()
+                {
+                    HttpClient = client,
+                    MapResourceUri = key => scenario == "map" && key.StartsWith("pmtiles:") ? new Uri("ftp://fixture.test/" + sentinel) : null,
+                },
+            };
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            try
+            {
+                Assert.Null(map.LoadState);
+                Assert.Empty(map.LoadFailures);
+                window.Show();
+                map.StyleUri = StyleAddress;
+                await Pump(window, () => map.LoadState == MapLoadState.Failed);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Failed }, notifications);
+                var failure = Assert.Single(map.LoadFailures);
+                Assert.Equal((kind, id), (failure.Kind, failure.SourceId));
+                Assert.DoesNotContain(sentinel, failure.Reason);
+                Assert.DoesNotContain("https:", failure.Reason);
+                map.StyleUri = null;
+                Assert.Null(map.LoadState);
+                Assert.Empty(map.LoadFailures);
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, false, MapLoadState.Loaded)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, false, MapLoadState.Failed)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, true, MapLoadState.PartiallyLoaded)]
+    public Task TileResultsDistinguishWaitingNoDataAndTerminalFailure(HttpStatusCode code, bool background, MapLoadState final) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var tileStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseRemaining = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int requested = 0;
+            var stagger = final == MapLoadState.PartiallyLoaded;
+            var handler = new Handler(async (uri, token) =>
+            {
+                int order = Interlocked.Increment(ref requested);
+                tileStarted.TrySetResult();
+                await (stagger && order > 1 ? releaseRemaining.Task : release.Task).WaitAsync(token);
+                return new HttpResponseMessage(code);
+            });
+            using var client = new HttpClient(handler);
+            var map = new MapControl { Zoom = 3 };
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                var previous = map.AdapterAcceptedSnapshotForTesting;
+                notifications.Clear();
+                map.SetMapStyle(MapStyle.Parse(VectorStyle(TileSource, background), options: new() { HttpClient = client }));
+                await Pump(window, () => map.LoadState == MapLoadState.Loading && tileStarted.Task.IsCompleted);
+                Assert.Equal(new[] { MapLoadState.Loading }, notifications);
+                if (!background) Assert.Same(previous, map.AdapterAcceptedSnapshotForTesting);
+                release.TrySetResult();
+                if (stagger)
+                {
+                    await Pump(window, () => Volatile.Read(ref requested) > 1);
+                    Assert.Equal(MapLoadState.Loading, map.LoadState);
+                    Assert.Empty(map.LoadFailures);
+                }
+                releaseRemaining.TrySetResult();
+                await Pump(window, () => map.LoadState == final);
+                Assert.Equal(new[] { MapLoadState.Loading, final }, notifications);
+                if (background) Assert.True(handler.Calls > 1);
+                if (final == MapLoadState.Loaded) Assert.Empty(map.LoadFailures);
+                else Assert.Equal((MapLoadFailureKind.Tile, "roads"), (Assert.Single(map.LoadFailures).Kind, map.LoadFailures[0].SourceId));
+            }
+            finally { release.TrySetResult(); releaseRemaining.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Fact]
+    public Task ReentrantSubscribersCannotPublishOldResultsOrTurnAnExceptionIntoFailure() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var warnings = new List<MapLoadState>();
+            try
+            {
+                map.LoadStateChanged += (_, _) => throw new InvalidOperationException("test-only subscriber failure");
+                map.LoadStateChanged += (_, change) =>
+                {
+                    if (change.State == MapLoadState.Failed) map.SetMapStyle(MapStyle.Parse(Background));
+                };
+                map.LoadStateChanged += (_, change) => warnings.Add(change.State);
+                using var client = new HttpClient(new Handler((_, _) => new(HttpStatusCode.NotFound)));
+                map.StyleLoadOptions = new() { HttpClient = client };
+                window.Show();
+                map.StyleUri = StyleAddress;
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loading, MapLoadState.Loaded }, warnings);
+                map.StyleUri = null; // SetMapStyle is the live input.
+                Assert.Equal(MapLoadState.Loaded, map.LoadState);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Fact]
+    public Task StateIsReadableWithoutSubscribersAndCameraNotifiesOnlyConfirmedValues() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Zoom = 2 };
+            var window = TestWindow(map);
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            map.BeforeStyleEntryPublicationForTesting = _ => gate.Task;
+            try
+            {
+                window.Show();
+                Assert.Null(map.LoadState);
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loading);
+                gate.TrySetResult();
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Empty(map.LoadFailures);
+                map.SetMapStyle(MapStyle.Parse(Background.Replace("#123456", "#654321")));
+                Assert.Equal(MapLoadState.Loading, map.LoadState);
+                Assert.Empty(map.LoadFailures);
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                var camera = new List<MapCameraChangedEventArgs>();
+                map.CameraChanged += (_, change) =>
+                {
+                    Assert.True(Dispatcher.UIThread.CheckAccess());
+                    camera.Add(change);
+                };
+                map.Zoom = 3;
+                Assert.Empty(camera);
+                await Pump(window, () => camera.Count == 1);
+                Assert.Equal((2d, 3d), (camera[0].Previous.Zoom, camera[0].Current.Zoom));
+                map.Zoom = 3;
+                Assert.Single(camera);
+                window.MouseWheel(new Point(120, 90), new Vector(0, 1));
+                await Pump(window, () => camera.Count == 2);
+                Assert.Equal(camera[0].Current, camera[1].Previous);
+                window.MouseDown(new Point(120, 90), MouseButton.Left);
+                window.MouseMove(new Point(200, 130));
+                window.MouseUp(new Point(200, 130), MouseButton.Left);
+                await Pump(window, () => camera.Count == 3);
+                Assert.Equal(camera[1].Current, camera[2].Previous);
+                Assert.NotEqual(camera[2].Previous.Center, camera[2].Current.Center);
+            }
+            finally { gate.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task CameraApplyOvertakenDuringZoomPropertyNotificationDoesNotEmitTheOldValue(bool newerAdapterApply) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Zoom = 2 };
+            var window = TestWindow(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                var initial = adapter.SnapshotForTesting!;
+                var older = Snapshot(1, 3);
+                var newer = Snapshot(2, 4);
+                MapSnapshot Snapshot(ulong delta, double zoom) => new(initial.Revision + delta, true,
+                    new MapCamera(initial.Camera.Center, zoom), initial.Viewport, initial.Content,
+                    initial.VisibleSourceIds, initial.Attribution);
+
+                var notifications = new List<MapCameraChangedEventArgs>();
+                map.CameraChanged += (_, args) => notifications.Add(args);
+                bool reentered = false;
+                map.PropertyChanged += (_, args) =>
+                {
+                    if (reentered || args.Property != MapControl.ZoomProperty || map.Zoom != older.Camera.Zoom) return;
+                    reentered = true;
+                    if (newerAdapterApply) adapter.ApplyAsync(newer, CancellationToken.None).GetAwaiter().GetResult();
+                    else map.ApplyAdapterCamera(newer.Camera);
+                };
+
+                await adapter.ApplyAsync(older, CancellationToken.None);
+                await Dispatcher.UIThread.InvokeAsync(() => { });
+                Assert.True(reentered);
+                Assert.Equal(newer.Camera.Zoom, map.Zoom);
+                if (!newerAdapterApply)
+                {
+                    // An overtaking property application alone is not a model-confirmed camera.
+                    Assert.Empty(notifications);
+                    await adapter.ApplyAsync(newer, CancellationToken.None);
+                }
+                await Pump(window, () => notifications.Count > 0);
+                var change = Assert.Single(notifications);
+                Assert.Equal((initial.Camera, newer.Camera), (change.Previous, change.Current));
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ActualDrawCancellationDoesNotFailTheCurrentCandidateButDrawingFaultDoes(bool obsolete) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var states = Observe(map);
+            var messages = new List<PresentationMessage>();
+            var originalHook = PresentationRenderer.AfterMapForTesting;
+            try
+            {
+                window.Show();
+                map.PresentationMessageSinkForTesting = messages.Add;
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => messages.Any(m => m.Packet?.LoadTicket is not null));
+                var handler = Assert.IsType<PresentationHandler>(map.CompositionHandlerForTesting);
+                foreach (var message in messages) handler.Apply(message);
+                using var surface = SKSurface.Create(new SKImageInfo(400, 300));
+                Exception cancelled = obsolete ? new ObsoleteFrameRenderException() : new OperationCanceledException();
+                PresentationRenderer.AfterMapForTesting = () => throw cancelled;
+                Assert.Same(cancelled, Record.Exception(() => handler.Render(surface.Canvas)));
+                await Dispatcher.UIThread.InvokeAsync(() => { });
+                Assert.Equal(MapLoadState.Loading, map.LoadState);
+                Assert.Equal(new[] { MapLoadState.Loading }, states);
+                Assert.Empty(map.LoadFailures);
+
+                if (obsolete)
+                {
+                    PresentationRenderer.AfterMapForTesting = originalHook;
+                    Assert.True(handler.Render(surface.Canvas));
+                    await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                    Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loaded }, states);
+                }
+                else
+                {
+                    var fault = new InvalidOperationException("unsafe-render-message");
+                    PresentationRenderer.AfterMapForTesting = () => throw fault;
+                    Assert.Same(fault, Record.Exception(() => handler.Render(surface.Canvas)));
+                    await Pump(window, () => map.LoadState == MapLoadState.Failed);
+                    var reason = Assert.Single(map.LoadFailures);
+                    Assert.Equal(MapLoadFailureKind.Rendering, reason.Kind);
+                    Assert.DoesNotContain(fault.Message, reason.Reason);
+                    Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Failed }, states);
+                }
+            }
+            finally
+            {
+                PresentationRenderer.AfterMapForTesting = originalHook;
+                map.PresentationMessageSinkForTesting = null;
+                window.Close();
+                await map.DisposeAsync();
+            }
+        });
+
+    [Theory]
+    [InlineData(false, MapLoadFailureKind.Glyph)]
+    [InlineData(true, MapLoadFailureKind.Sprite)]
+    public Task MissingSelectedAssetsArePartial(bool sprite, MapLoadFailureKind kind) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var json = "{\"version\":8," + (sprite
+                ? "\"sprite\":\"https://fixture.test/assets/sprite\","
+                : "\"glyphs\":\"https://fixture.test/assets/{fontstack}/{range}.pbf\",")
+                + "\"sources\":{\"roads\":" + TileSource + "},\"layers\":["
+                + """{"id":"bg","type":"background","paint":{"background-color":"#123456"}},{"id":"symbols","type":"symbol","source":"roads","source-layer":"v","layout": """
+                + (sprite ? """{"icon-image":"pin"}""" : """{"text-field":"A","text-font":["Test"]}""") + "}]}";
+            var assetCalls = 0;
+            using var client = new HttpClient(new Handler((uri, _) =>
+            {
+                if (uri.AbsolutePath.StartsWith("/tiles/", StringComparison.Ordinal))
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = new ByteArrayContent(CenterPointTile) };
+                Interlocked.Increment(ref assetCalls);
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }));
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(json, options: new() { HttpClient = client }));
+                await Pump(window, () => map.LoadState == MapLoadState.PartiallyLoaded);
+                Assert.True(assetCalls > 0);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.PartiallyLoaded }, notifications);
+                Assert.Equal(kind, Assert.Single(map.LoadFailures).Kind);
+                Assert.True(map.CompositionDrawnRevisionForTesting > 0);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Fact]
+    public Task GlyphRangeQueuedByTheExistingFlightLimitKeepsLoadingUntilItFinishes() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            const int limit = GlyphAssetManagerOptions.DefaultMaxPendingFlights;
+            // Distinct 256-code-point ranges fill the normal manager limit, plus one queued range.
+            var label = string.Concat(Enumerable.Range(0, limit + 1).Select(i => char.ConvertFromUtf32(0xF0001 + i * 256)));
+            var json = "{\"version\":8,\"glyphs\":\"https://fixture.test/assets/{fontstack}/{range}.pbf\","
+                + "\"sources\":{\"roads\":" + TileSource + "},\"layers\":["
+                + """{"id":"bg","type":"background","paint":{"background-color":"#123456"}},{"id":"text","type":"symbol","source":"roads","source-layer":"v","layout":{"text-font":["Test"],"text-field": """
+                + System.Text.Json.JsonSerializer.Serialize(label) + "}}]}";
+            var releaseOne = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseRemaining = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseDeferred = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int requests = 0;
+            using var client = new HttpClient(new Handler(async (uri, token) =>
+            {
+                if (uri.AbsolutePath.StartsWith("/tiles/", StringComparison.Ordinal))
+                    return new(HttpStatusCode.OK) { Content = new ByteArrayContent(CenterPointTile) };
+                var index = Interlocked.Increment(ref requests);
+                if (index > limit)
+                {
+                    await releaseDeferred.Task.WaitAsync(token);
+                    return new(HttpStatusCode.NotFound);
+                }
+                await (index == 1 ? releaseOne.Task : releaseRemaining.Task).WaitAsync(token);
+                // Valid empty fontstack: a successful range, not an unavailable asset.
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent([10, 6, 10, 4, 84, 101, 115, 116]) };
+            }));
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var states = Observe(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(json, options: new() { HttpClient = client }));
+                await Pump(window, () => Volatile.Read(ref requests) == limit);
+                Assert.Equal(new[] { MapLoadState.Loading }, states);
+                releaseOne.SetResult();
+                await Pump(window, () => Volatile.Read(ref requests) == limit + 1);
+                Assert.Equal(MapLoadState.Loading, map.LoadState);
+                Assert.Empty(map.LoadFailures);
+
+                releaseRemaining.SetResult();
+                releaseDeferred.SetResult();
+                await Pump(window, () => map.LoadState == MapLoadState.PartiallyLoaded);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.PartiallyLoaded }, states);
+                Assert.Equal(MapLoadFailureKind.Glyph, Assert.Single(map.LoadFailures).Kind);
+                Assert.Equal(limit + 1, Volatile.Read(ref requests));
+            }
+            finally
+            {
+                releaseOne.TrySetResult();
+                releaseRemaining.TrySetResult();
+                releaseDeferred.TrySetResult();
+                window.Close();
+                await map.DisposeAsync();
+            }
+        });
+
+    [Fact]
+    public Task RenderingTransferFailureKeepsThePreviousMapAndRedactsTheException() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                var previous = map.AdapterAcceptedSnapshotForTesting;
+                map.TransferPresentationInjectionForTesting = _ => throw new InvalidOperationException("private-rendering-path");
+                map.SetMapStyle(MapStyle.Parse(Background.Replace("#123456", "#654321")));
+                await Pump(window, () => map.LoadState == MapLoadState.Failed);
+                Assert.Same(previous, map.AdapterAcceptedSnapshotForTesting);
+                var failure = Assert.Single(map.LoadFailures);
+                Assert.Equal(MapLoadFailureKind.Rendering, failure.Kind);
+                Assert.DoesNotContain("private-rendering-path", failure.Reason);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loaded, MapLoadState.Loading, MapLoadState.Failed }, notifications);
+            }
+            finally { map.TransferPresentationInjectionForTesting = null; window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Fact]
+    public Task LateTileFailureFromAnAppliedStyleDoesNotChangeTheNewMapState() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var client = new HttpClient(new Handler(async (_, _) =>
+            {
+                entered.TrySetResult();
+                await release.Task;
+                finished.TrySetResult();
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }));
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(VectorStyle(TileSource, true), options: new() { HttpClient = client }));
+                await Pump(window, () => map.LoadState == MapLoadState.Loading && entered.Task.IsCompleted);
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                release.TrySetResult();
+                await Pump(window, () => finished.Task.IsCompleted && map.StyleEntryPendingWorkForTesting == 0);
+                Assert.Empty(map.LoadFailures);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loading, MapLoadState.Loaded }, notifications);
+            }
+            finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    private static string VectorStyle(string source, bool background = false) =>
+        "{\"version\":8,\"sources\":{\"roads\":" + source + "},\"layers\":["
+        + (background ? """{"id":"bg","type":"background","paint":{"background-color":"#123456"}},""" : "")
+        + """{"id":"road","type":"fill","source":"roads","source-layer":"v","paint":{"fill-color":"#d00"}}]}""";
+
+    private static List<MapLoadState> Observe(MapControl map)
+    {
+        var states = new List<MapLoadState>();
+        map.LoadStateChanged += (_, args) =>
+        {
+            var state = map.LoadState;
+            var failures = map.LoadFailures;
+            // Assert outside the subscriber, since the control isolates subscriber exceptions.
+            states.Add(state == args.State && ReferenceEquals(failures, args.Failures) && Dispatcher.UIThread.CheckAccess()
+                ? args.State : (MapLoadState)(-1));
+        };
+        return states;
+    }
+
+    private static Window TestWindow(MapControl map) => new() { Width = 400, Height = 300, Content = map };
+
+    private static async Task Pump(Window window, Func<bool> condition)
+    {
+        for (int i = 0; i < 500; i++)
+        {
+            if (condition()) return;
+            using var frame = window.CaptureRenderedFrame();
+            await Task.Delay(10);
+        }
+        var map = (MapControl)window.Content!;
+        Assert.True(condition(), $"Expected notification was not observed. State={map.LoadState}; "
+            + $"accepted={map.AdapterFrameIdentityForTesting}; requested={map.StyleEntryModelForTesting?.Snapshot.Revision}; "
+            + $"ticket={map.CompositionPacketForTesting?.LoadTicket is not null}; drawn={map.CompositionDrawnRevisionForTesting}; "
+            + $"failure={map.LatestStyleEntryFailure?.Cause}");
+    }
+
+    private static HttpResponseMessage Text(string json) => new(HttpStatusCode.OK) { Content = new StringContent(json) };
+
+    private sealed class Handler(Func<Uri, CancellationToken, ValueTask<HttpResponseMessage>> reply) : HttpMessageHandler
+    {
+        internal Handler(Func<Uri, CancellationToken, HttpResponseMessage> reply)
+            : this((uri, token) => ValueTask.FromResult(reply(uri, token))) { }
+
+        internal int Calls;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Calls);
+            var response = await reply(request.RequestUri!, cancellationToken);
+            response.RequestMessage = request;
+            return response;
+        }
+    }
+}

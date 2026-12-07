@@ -29,6 +29,7 @@ public sealed partial class MapControl
     private OwnedMapContent? _styleEntryContent;
     internal StyleEntryFailure? LatestStyleEntryFailure { get; private set; }
     internal MapModel? StyleEntryModelForTesting => _styleEntryModel;
+    internal AvaloniaMapPresentationAdapter? StyleEntryAdapterForTesting => _presentationAdapter;
     internal bool IsDesiredStyleEntryContent(MapContent content) => ReferenceEquals(_styleEntryModel?.Snapshot.Content, content);
     internal Func<Uri?, Task>? BeforeStyleEntryPublicationForTesting { get; set; }
     internal int StyleEntryPendingWorkForTesting { get { lock (_styleEntryTasks) return _styleEntryTasks.Count; } }
@@ -56,27 +57,33 @@ public sealed partial class MapControl
 
     private void SetStyleEntryInput(StyleEntryInput? input)
     {
-        CancelStyleRequest();
+        CancelStyleRequest(clearLoadState: false);
         _styleEntryInput = input;
         _styleInputApplied = false;
-        StartStyleRequestIfReady(Bounds.Size);
+        if (!StartStyleRequestIfReady(Bounds.Size)) ClearLoadNotification();
     }
 
-    private void StartStyleRequestIfReady(Size size)
+    private bool StartStyleRequestIfReady(Size size)
     {
         if (_disposed || _styleInputApplied || _styleRequest is not null || _styleEntryInput is not { } input
-            || !this.IsAttachedToVisualTree() || size.Width <= 0 || size.Height <= 0) return;
+            || !this.IsAttachedToVisualTree() || size.Width <= 0 || size.Height <= 0) return false;
         var request = new MapStyleRequest(input);
         _styleRequest = request;
         _latestStyleEntryRequest = request.Id;
+        LoadState = MapLoadState.Loading;
+        LoadFailures = [];
+        QueueLoadNotification(request.Id, MapLoadState.Loading, []);
         TrackStyleTask(PrepareStyleEntryAsync(request));
+        return true;
     }
 
-    private void CancelStyleRequest()
+    private void CancelStyleRequest(bool clearLoadState = true)
     {
         var request = _styleRequest;
         _styleRequest = null;
         _latestStyleEntryRequest = null;
+        _loadContent = null;
+        if (clearLoadState) ClearLoadNotification();
         if (request is null) return;
         try { request.Cancel.Cancel(); }
         catch (AggregateException) { /* The generation is already invalidated. */ }
@@ -115,7 +122,7 @@ public sealed partial class MapControl
                     await Dispatcher.UIThread.InvokeAsync(() =>
                     {
                         if (request.Id == _latestStyleEntryRequest && !_disposed && this.IsAttachedToVisualTree())
-                            LatestStyleEntryFailure = StyleEntryFailure.From(request.Id, ex);
+                            RecordStyleEntryFailure(request.Id, ex, MapLoadFailureKind.Rendering);
                     });
                 }
             }
@@ -136,7 +143,7 @@ public sealed partial class MapControl
         _styleInputApplied = true;
         if (fault is not null)
         {
-            LatestStyleEntryFailure = StyleEntryFailure.From(request.Id, fault);
+            RecordStyleEntryFailure(request.Id, fault, MapLoadFailureKind.Style);
             return (candidate, null);
         }
         if (candidate is null) return (null, null);
@@ -150,7 +157,11 @@ public sealed partial class MapControl
                 var camera = new MapCamera(Center, Zoom);
                 model = new MapModel(CreatePresentationAdapter(), camera, viewport);
                 _styleEntryModel = model;
+                _styleAppliedCamera = camera;
+                model.AdapterApplyFailed += (_, snapshot) => ObserveMapLoadResult(snapshot, MapLoadState.Failed,
+                    [new(MapLoadFailureKind.Rendering)], () => ReferenceEquals(model.Snapshot, snapshot));
             }
+            _loadContent = candidate.Content;
             model.SetContent(candidate.Content);
             var previous = _styleEntryContent;
             _styleEntryContent = candidate;
@@ -160,9 +171,23 @@ public sealed partial class MapControl
         }
         catch (Exception ex) when (!MapStyle.IsFatal(ex))
         {
-            LatestStyleEntryFailure = StyleEntryFailure.From(request.Id, ex);
+            RecordStyleEntryFailure(request.Id, ex, MapLoadFailureKind.Rendering);
             return (ReferenceEquals(_styleEntryContent, candidate) ? null : candidate, null);
         }
+    }
+
+    private void RecordStyleEntryFailure(Guid id, Exception fault, MapLoadFailureKind fallback)
+    {
+        var detail = StyleEntryFailure.From(id, fault);
+        LatestStyleEntryFailure = detail;
+        if (fault is OperationCanceledException) return;
+        var classification = fault switch
+        {
+            MapStylePreparationFailure preparation => preparation.Kind,
+            MapStyleLoadException { SourceFailure: { } plan } => plan.Kind,
+            _ => fallback,
+        };
+        QueueLoadNotification(id, MapLoadState.Failed, [new(classification, detail.SourceId)]);
     }
 
     private void TrackStyleTask(Task task)
@@ -210,6 +235,7 @@ public sealed partial class MapControl
         private static StyleEntryFailure Create(Guid id, Exception error) => error switch
         {
             MapStylePreparationFailure preparation => new(id, preparation.SourceId, preparation.InnerException ?? preparation),
+            MapStyleLoadException { SourceFailure: { } plan } => new(id, plan.SourceId, plan.InnerException ?? plan),
             MapStyleLoadException style => new(id, null, style.Cause),
             _ => new(id, null, error),
         };

@@ -420,10 +420,16 @@ public sealed class MapModel : IAsyncDisposable
             {
                 bool current;
                 lock (_gate) current = _state == LifecycleState.Running && generation == _generation;
-                if (current) RaiseFault(ex, snapshot.Revision);
+                if (current)
+                {
+                    RaiseFault(ex, snapshot.Revision);
+                    if (ex is not OperationCanceledException) AdapterApplyFailed?.Invoke(this, snapshot);
+                }
             }
         }
     }
+
+    internal event EventHandler<MapSnapshot>? AdapterApplyFailed;
 
     private void OnCameraRequested(object? sender, MapCameraRequestedEventArgs args) =>
         HandleInput(args.InputSequence, args.Camera, null, null, default);

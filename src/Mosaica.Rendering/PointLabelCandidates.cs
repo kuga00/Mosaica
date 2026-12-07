@@ -629,6 +629,7 @@ internal sealed class PointLabelCandidatePlanner
         internal HashSet<TextBundleKey> Selected { get; } = [];
         internal Dictionary<TextBundleKey, TextWorkingSetAdmission> Admissions { get; } = [];
         internal List<VisibleGlyphDemand> Demands { get; } = [];
+        internal bool HasKnownGlyphFailure { get; set; }
     }
 
     private sealed class TextGlyphBundleComparer : IComparer<TextGlyphBundle>
@@ -1094,7 +1095,7 @@ internal sealed class PointLabelCandidatePlanner
         // The live locals are the frame-local selection snapshot. Keep the
         // same paths, demands, icon intents, draw pins and diagnostic scope.
         using var assetPhaseScope = afterAssetsPrepared?.Invoke(
-            _runtime.GetSelectedFrameAssetReadiness(textWorkingSet.Demands, spriteRatio));
+            _runtime.GetSelectedFrameAssetReadiness(textWorkingSet.Demands, spriteRatio, textWorkingSet.HasKnownGlyphFailure));
 
         foreach (var item in visible)
         {
@@ -3594,6 +3595,7 @@ internal sealed class PointLabelCandidatePlanner
         {
             if (bundle.Requests.Any(failed.ContainsKey))
             {
+                selection.HasKnownGlyphFailure = true;
                 selection.Admissions[bundle.Key] = TextWorkingSetAdmission.KnownFailure;
                 continue;
             }

@@ -1,4 +1,5 @@
 using System.Runtime.ExceptionServices;
+using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
@@ -6,6 +7,9 @@ using SkiaSharp;
 using Mosaica.Style;
 
 namespace Mosaica.Hosting.Skia;
+
+internal sealed record FrameLoadObservation(long Generation, long Submission, long Sequence,
+    IReadOnlyList<MapLoadFailure> Failures);
 
 internal sealed class MultiSourceMapFrame : IDisposable
 {
@@ -111,6 +115,8 @@ internal sealed class MultiSourceMapFrame : IDisposable
     internal long SubmissionRevision { get; }
     internal long InvalidationSequence { get; }
     internal bool IsComplete { get; }
+    // null means still pending or this acquisition did not opt into notifications.
+    internal IReadOnlyList<MapLoadFailure>? LoadFailures { get; set; }
     internal ViewportSnapshot Viewport { get; }
     internal IReadOnlyList<SourceLayerFrameItem<SkiaPreparedTile>> Items => _items;
     internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);

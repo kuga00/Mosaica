@@ -56,7 +56,6 @@ public sealed class PublicApiAllowlistTests
         {
             typeof(AttributionDisplayMode),
             typeof(AttributionSnapshotChangedEventArgs),
-            typeof(MapCameraChangedEventArgs),
             typeof(MapControl),
             typeof(TileVisibilityEntry),
             typeof(TileVisibilitySnapshot),
@@ -80,6 +79,7 @@ public sealed class PublicApiAllowlistTests
                 "C:.ctor()",
                 "E:AttributionSnapshotChanged",
                 "E:CameraChanged",
+                "E:LoadStateChanged",
                 "F:AttributionDisplayModeProperty",
                 "F:CenterProperty",
                 "F:CurrentAttributionProperty",
@@ -102,6 +102,8 @@ public sealed class PublicApiAllowlistTests
                 "P:Center",
                 "P:CurrentAttribution",
                 "P:IsTileVisibilityDiagnosticsEnabled",
+                "P:LoadFailures",
+                "P:LoadState",
                 "P:MaximumZoom",
                 "P:MinimumZoom",
                 "P:Source",
@@ -158,17 +160,12 @@ public sealed class PublicApiAllowlistTests
             },
             PublicMemberSignatures(typeof(TileVisibilityState)));
 
-        Assert.Equal(
-            new[]
-            {
-                "C:.ctor(" + typeof(Mosaica.Core.LngLat).FullName + ",System.Double," +
-                typeof(Mosaica.Core.LngLat).FullName + ",System.Double)",
-                "P:NewCenter",
-                "P:NewZoom",
-                "P:OldCenter",
-                "P:OldZoom",
-            },
-            PublicMemberSignatures(typeof(MapCameraChangedEventArgs)));
+        Assert.False(typeof(LegacyMapCameraChangedEventArgs).IsPublic);
+        Assert.Null(typeof(MapControl).GetEvent(nameof(MapControl.LegacyCameraChanged)));
+        Assert.Equal(typeof(EventHandler<MapCameraChangedEventArgs>), typeof(MapControl).GetEvent(nameof(MapControl.CameraChanged))!.EventHandlerType);
+        Assert.Equal(typeof(EventHandler<MapLoadStateChangedEventArgs>), typeof(MapControl).GetEvent(nameof(MapControl.LoadStateChanged))!.EventHandlerType);
+        Assert.Equal(typeof(MapLoadState?), typeof(MapControl).GetProperty(nameof(MapControl.LoadState))!.PropertyType);
+        Assert.Equal(typeof(IReadOnlyList<MapLoadFailure>), typeof(MapControl).GetProperty(nameof(MapControl.LoadFailures))!.PropertyType);
     }
 
     private static string[] PublicMemberSignatures(Type type) =>

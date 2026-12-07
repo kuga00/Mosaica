@@ -3,9 +3,9 @@ using Mosaica.Core;
 namespace Mosaica.UI.Avalonia;
 
 /// <summary>Describes one committed MapControl camera transaction.</summary>
-public sealed class MapCameraChangedEventArgs : EventArgs
+internal sealed class LegacyMapCameraChangedEventArgs : EventArgs
 {
-    public MapCameraChangedEventArgs(
+    internal LegacyMapCameraChangedEventArgs(
         LngLat oldCenter,
         double oldZoom,
         LngLat newCenter,

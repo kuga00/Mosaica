@@ -145,6 +145,8 @@ public sealed partial class MapControl
 
     private void OnCompositionPositionDrawn(PresentationDrawn drawn)
     {
+        if (drawn.Packet is { LoadTicket: { } ticket } drawnPacket && ticket.Matches(drawnPacket))
+            ticket.Drawn();
         ObserveTouchDrawn(drawn);
         if (drawn.Packet?.Overlay is { } snapshot
             && Volatile.Read(ref _inertiaRelease) is { } release && IsInertiaFinalFrame(release, snapshot))
@@ -621,7 +623,7 @@ public sealed partial class MapControl
         return SendCompositionPacket(images, lifetime, crop, destination, target, snapshot, snapshot.Attribution, position,
             showLabels: transform is null || Math.Abs(target.Camera.Zoom - source.Camera.Zoom) <= 1,
             transferred: transferred, completeFrameInput: newCandidate && lifetime.Frame.IsComplete
-                ? snapshot.InputOriginSequence : null);
+                ? snapshot.InputOriginSequence : null, loadTicket: newCandidate ? lifetime.LoadTicket : null);
     }
 
     private ViewportSnapshot CompositionTargetFromImage(ViewportSnapshot source, PresentationRect destination,
@@ -671,7 +673,8 @@ public sealed partial class MapControl
         Action<PresentationPacket>? transferred = null, PanPreviewDisplayEligibility? drawEligibility = null,
         Action<PresentationPacket, PresentationLifetime<PresentationImages>.Lease>? recordInertiaDrawn = null,
         Action<SKCanvas, SizeD>? inertiaBackground = null,
-        PresentationRect? inertiaSceneCoverage = null, bool visualOnly = false, ulong? completeFrameInput = null)
+        PresentationRect? inertiaSceneCoverage = null, bool visualOnly = false, ulong? completeFrameInput = null,
+        MapLoadDrawTicket? loadTicket = null)
     {
         if (_compositionRegistry is null || _compositionSelection is null) { images.Dispose(); return false; }
         var previous = _compositionPacket;
@@ -700,7 +703,8 @@ public sealed partial class MapControl
             { ShowLabels = showLabels, InputSnapshot = inputSnapshot, InputVisualCenter = inputVisualCenter, OverlayPlan = overlayPlan,
                 DrawEligibility = drawEligibility, RecordInertiaDrawn = recordInertiaDrawn, VisualOnly = visualOnly,
                 CompleteFrameInput = completeFrameInput,
-                InertiaBackground = inertiaBackground, InertiaSceneCoverage = inertiaSceneCoverage };
+                InertiaBackground = inertiaBackground, InertiaSceneCoverage = inertiaSceneCoverage, LoadTicket = loadTicket };
+            loadTicket?.Bind(packet);
             var before = _compositionSelection;
             var previousIdentity = _compositionResourceIdentity;
             // Reserve the stamp before the external send boundary so a reentrant

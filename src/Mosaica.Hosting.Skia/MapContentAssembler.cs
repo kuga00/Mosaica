@@ -27,6 +27,7 @@ internal static class MapContentAssembler
         var compiled = style.Context.Style;
         var bindings = new List<MapSourceBinding>();
         string? sourceId = null;
+        var failureKind = MapLoadFailureKind.Style;
         try
         {
             var tileClient = Track(router.CreateClient(MapResourceKind.Tile), owned);
@@ -37,10 +38,13 @@ internal static class MapContentAssembler
                 token.ThrowIfCancellationRequested();
                 var declaration = plan.Source;
                 sourceId = declaration.Id;
+                failureKind = MapLoadFailureKind.Source;
                 switch (plan.Kind)
                 {
                     case MapStyleSourceKind.PmTiles:
+                        failureKind = MapLoadFailureKind.PmTilesResolution;
                         var physical = router.Map(plan.Uri!, "pmtiles://" + plan.Uri!.AbsoluteUri);
+                        failureKind = MapLoadFailureKind.Source;
                         var external = await router.OpenRangeAsync(physical, token).ConfigureAwait(false);
                         IRandomAccessReader reader = external is not null
                             ? new RangeSourceReaderAdapter(Track(external, owned))
@@ -73,6 +77,7 @@ internal static class MapContentAssembler
                 }
             }
             sourceId = null;
+            failureKind = MapLoadFailureKind.Style;
             var assets = new List<MapAssetBinding>(2);
             if (compiled.Glyphs is { } glyphs)
                 assets.Add(MapAssetBinding.CreateCaller(AttributionResourceKind.Glyphs, glyphs, glyphs, AttributionResourceOriginKind.Uri, []));
@@ -89,7 +94,7 @@ internal static class MapContentAssembler
             try { await OwnedMapContent.DisposeResourcesAsync(owned).ConfigureAwait(false); }
             catch (Exception cleanup) when (!MapStyle.IsFatal(cleanup)) { System.Diagnostics.Debug.WriteLine(cleanup.GetType().Name); }
             token.ThrowIfCancellationRequested();
-            throw new MapStylePreparationFailure(sourceId, cause);
+            throw new MapStylePreparationFailure(sourceId, failureKind, cause);
         }
     }
 
@@ -121,10 +126,11 @@ internal static class MapContentAssembler
     }
 }
 
-internal sealed class MapStylePreparationFailure(string? sourceId, Exception cause)
+internal sealed class MapStylePreparationFailure(string? sourceId, MapLoadFailureKind kind, Exception cause)
     : Exception("The map content could not be prepared.", cause)
 {
     internal string? SourceId { get; } = sourceId;
+    internal MapLoadFailureKind Kind { get; } = kind;
 }
 
 // The desired model state and the session can hold the same resource bundle.

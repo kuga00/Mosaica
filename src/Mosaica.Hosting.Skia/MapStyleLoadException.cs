@@ -6,11 +6,13 @@ namespace Mosaica.Hosting.Skia;
 public sealed class MapStyleLoadException : Exception
 {
     internal Exception Cause { get; }
+    internal MapStyleSourcePlanFailure? SourceFailure { get; }
 
     internal MapStyleLoadException(Uri? uri, bool reading, Exception cause)
         : base(reading ? "The map style could not be read." : "The map style is invalid or unsupported.")
     {
-        Cause = cause;
+        SourceFailure = cause as MapStyleSourcePlanFailure;
+        Cause = SourceFailure?.InnerException ?? cause;
         StyleUri = uri?.Scheme switch
         {
             "http" => new Uri("http://redacted.invalid/"),
@@ -18,7 +20,7 @@ public sealed class MapStyleLoadException : Exception
             "file" => new Uri("file:///"),
             _ => null,
         };
-        if (cause is StyleCompileException { JsonPath: { Length: <= 128 } path }
+        if (Cause is StyleCompileException { JsonPath: { Length: <= 128 } path }
             && Regex.IsMatch(path, @"\A(?:\$|version|sources|glyphs|sprite|layers(?:\[[0-9]+\])?(?:\.(?:type|id|source|filter|paint|layout))?)\z",
                 RegexOptions.CultureInvariant))
             JsonPath = path;

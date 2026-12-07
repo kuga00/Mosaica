@@ -627,7 +627,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         cancellationToken.ThrowIfCancellationRequested();
         if (itemSnapshot.Length == 0)
         {
-            using var assetScope = afterAssetsPrepared?.Invoke(new FrameAssetDemandReadiness(true, true));
+            using var assetScope = afterAssetsPrepared?.Invoke(new FrameAssetDemandReadiness(true, true, NotificationSettled: true));
             return new ResolvedLabelFramePlan<TPrepared>(
                 Array.Empty<LabelPlacementResult>(),
                 Array.Empty<LeaseDrawPin<TPrepared>>());
@@ -676,7 +676,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             cancellationToken.ThrowIfCancellationRequested();
             if (visible.Count == 0)
             {
-                using var assetScope = afterAssetsPrepared?.Invoke(new FrameAssetDemandReadiness(true, true));
+                using var assetScope = afterAssetsPrepared?.Invoke(new FrameAssetDemandReadiness(true, true, NotificationSettled: true));
                 // The plan still owns all acquired pins, but neither frame
                 // stage has work to perform for an all-null extraction.
                 return new ResolvedLabelFramePlan<TPrepared>(

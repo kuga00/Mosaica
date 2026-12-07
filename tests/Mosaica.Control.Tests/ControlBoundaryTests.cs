@@ -38,9 +38,14 @@ public sealed class ControlBoundaryTests
             "Mosaica.Control.IMapRelativeZoomInputAdapter",
             "Mosaica.Control.MapAssetBinding",
             "Mosaica.Control.MapCamera",
+            "Mosaica.Control.MapCameraChangedEventArgs",
             "Mosaica.Control.MapCameraRequestedEventArgs",
             "Mosaica.Control.MapContent",
             "Mosaica.Control.MapFrameInvalidatedEventArgs",
+            "Mosaica.Control.MapLoadFailure",
+            "Mosaica.Control.MapLoadFailureKind",
+            "Mosaica.Control.MapLoadState",
+            "Mosaica.Control.MapLoadStateChangedEventArgs",
             "Mosaica.Control.MapMarker",
             "Mosaica.Control.MapMarkerAnchor",
             "Mosaica.Control.MapModel",
@@ -110,6 +115,9 @@ public sealed class ControlBoundaryTests
         AssertMembers<AttributionSnapshot>("Property:ComplianceState", "Property:CoveredResources", "Property:Entries", "Property:Issues",
             "Property:Revision", "Property:SourceGaps", "Property:SupplementalEntry");
         AssertMembers<AttributionSourceGap>("Property:Reason", "Property:SourceId");
+        AssertMembers<MapCameraChangedEventArgs>("Property:Current", "Property:Previous");
+        AssertMembers<MapLoadFailure>("Property:Kind", "Property:Reason", "Property:SourceId");
+        AssertMembers<MapLoadStateChangedEventArgs>("Property:Failures", "Property:State");
         Assert.Equal(new[] { "Missing", "Unreadable" }, Enum.GetNames<AttributionSourceGapReason>());
         AssertMembers<MapSnapshotChangedEventArgs>("Property:Current", "Property:Previous");
         AssertMembers<MapFrameInvalidatedEventArgs>("Constructor:.ctor", "Property:Revision", "Property:Sequence");
@@ -234,10 +242,13 @@ public sealed class ControlBoundaryTests
             typeof(AttributionDeclaration).GetProperty(nameof(AttributionDeclaration.Reason))!).ReadState);
         Assert.Equal(NullabilityState.Nullable, nullability.Create(
             typeof(AttributionSnapshot).GetProperty(nameof(AttributionSnapshot.SupplementalEntry))!).ReadState);
+        Assert.Equal(NullabilityState.Nullable, nullability.Create(
+            typeof(MapLoadFailure).GetProperty(nameof(MapLoadFailure.SourceId))!).ReadState);
         foreach (var type in typeof(AttributionAggregator).Assembly.GetExportedTypes().Where(type => !type.IsEnum))
         foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
                      .Where(property => property.Name != nameof(AttributionDeclaration.Reason)
                          && property.Name != nameof(AttributionSnapshot.SupplementalEntry)
+                         && !(property.DeclaringType == typeof(MapLoadFailure) && property.Name == nameof(MapLoadFailure.SourceId))
                          && !(property.DeclaringType == typeof(MapSnapshot) && property.Name == nameof(MapSnapshot.Content))))
             if (!property.PropertyType.IsValueType)
                 Assert.Equal(NullabilityState.NotNull, nullability.Create(property).ReadState);

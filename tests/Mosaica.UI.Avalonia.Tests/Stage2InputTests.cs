@@ -27,7 +27,7 @@ public sealed class Stage2InputTests
 
             try
             {
-                control.CameraChanged += (_, _) => events++;
+                control.LegacyCameraChanged += (_, _) => events++;
                 window.Show();
                 Layout(window, 100, 100);
 
@@ -88,7 +88,7 @@ public sealed class Stage2InputTests
                     .Unproject(new ScreenPoint(pointer.X, pointer.Y));
                 var beforeSubmits = control.SubmitCount;
                 var events = 0;
-                control.CameraChanged += (_, _) => events++;
+                control.LegacyCameraChanged += (_, _) => events++;
 
                 window.MouseWheel(pointer, new Vector(0, 1));
 
@@ -163,7 +163,7 @@ public sealed class Stage2InputTests
                 var initialZoom = clamped.Zoom;
                 var initialSubmits = clamped.SubmitCount;
                 var initialEvents = 0;
-                clamped.CameraChanged += (_, _) => initialEvents++;
+                clamped.LegacyCameraChanged += (_, _) => initialEvents++;
 
                 clampedWindow.MouseWheel(new Point(50, 50), new Vector(0, 1));
                 Assert.Equal(initialZoom, clamped.Zoom);
@@ -224,7 +224,7 @@ public sealed class Stage2InputTests
                 Assert.All(control.Placements, placement => Assert.InRange(placement.Tile.Z, 0, 14));
 
                 var events = 0;
-                control.CameraChanged += (_, _) => events++;
+                control.LegacyCameraChanged += (_, _) => events++;
                 var beforeSubmit = control.SubmitCount;
                 var beforeInvalidation = control.InvalidateRequestCount;
 
@@ -317,7 +317,7 @@ public sealed class Stage2InputTests
                     Submits: control.SubmitCount,
                     Invalidates: control.InvalidateRequestCount);
                 var events = 0;
-                control.CameraChanged += (_, _) => events++;
+                control.LegacyCameraChanged += (_, _) => events++;
 
                 Assert.Throws<ArgumentOutOfRangeException>(() => control.MaximumZoom = 4);
 
@@ -360,7 +360,7 @@ public sealed class Stage2InputTests
                 var beforeWorld = new ScreenProjector(control.Viewport)
                     .Unproject(new ScreenPoint(pointer.X, pointer.Y));
                 var beforeEvents = 0;
-                control.CameraChanged += (_, _) => beforeEvents++;
+                control.LegacyCameraChanged += (_, _) => beforeEvents++;
 
                 Assert.True(control.ApplyWheelForTesting(1, pointer));
                 Assert.Equal(14.25, control.Zoom, precision: 12);
@@ -420,7 +420,7 @@ public sealed class Stage2InputTests
             {
                 window.Show();
                 Layout(window, 128, 96);
-                control.CameraChanged += (_, _) => events++;
+                control.LegacyCameraChanged += (_, _) => events++;
 
                 control.Source = source14;
                 var source14Coverage = await WaitForCurrentCoverageAsync(control);
@@ -485,7 +485,7 @@ public sealed class Stage2InputTests
             {
                 window.Show();
                 Layout(window, 128, 96);
-                control.CameraChanged += (_, _) => events++;
+                control.LegacyCameraChanged += (_, _) => events++;
                 control.Source = source;
                 await WaitForCurrentCoverageAsync(control);
 
@@ -645,7 +645,7 @@ public sealed class Stage2InputTests
                 Layout(window, 100, 100);
                 control.Zoom = 14;
                 var events = 0;
-                control.CameraChanged += (_, _) => events++;
+                control.LegacyCameraChanged += (_, _) => events++;
                 var submits = control.SubmitCount;
                 var invalidates = control.InvalidateRequestCount;
 
@@ -729,7 +729,7 @@ public sealed class Stage2InputTests
             {
                 window.Show();
                 Layout(window, 100, 100);
-                control.CameraChanged += (_, _) => events++;
+                control.LegacyCameraChanged += (_, _) => events++;
                 var initialSubmits = control.SubmitCount;
 
                 window.MouseWheel(new Point(50, 50), new Vector(0, 1));

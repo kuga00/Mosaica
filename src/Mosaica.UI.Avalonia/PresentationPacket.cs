@@ -83,6 +83,7 @@ internal sealed record PresentationPacket(
     AttributionSnapshot Attribution,
     PresentationPosition Position)
 {
+    internal MapLoadDrawTicket? LoadTicket { get; init; }
     internal bool ShowLabels { get; init; } = true;
     internal bool VisualOnly { get; init; }
     internal ulong? CompleteFrameInput { get; init; }

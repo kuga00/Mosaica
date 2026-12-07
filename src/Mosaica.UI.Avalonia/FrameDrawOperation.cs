@@ -65,6 +65,7 @@ internal readonly record struct RetainedImageTransform(Rect Destination, double 
 /// </summary>
 internal sealed class AcceptedFrameLifetime
 {
+    internal MapLoadDrawTicket? LoadTicket { get; set; }
     private readonly object _gate = new();
     private readonly object _renderGate = new();
     private MultiSourceMapFrame? _frame;
@@ -538,6 +539,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly PanPreviewDisplayEligibility? _imageEligibility;
     private Action? _imageDrawSucceeded;
     internal Action? FinalInertiaFrameDrawn { get; set; }
+    internal MapLoadDrawTicket? LoadTicket { get; set; }
     internal Action? BeforeReadyLabelsDrawForTesting { get; set; }
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
@@ -814,7 +816,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 RunRenderBodyLocked(() =>
                 {
                     RenderOperationObserverForTesting?.Invoke(this);
-                    RenderCore(resolveFeature());
+                    RenderWithLoadObservation(resolveFeature());
                 });
                 if (_hostingFrame is { } completedFrame && _renderAttempt is { } completedAttempt)
                 {
@@ -887,7 +889,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             RunRenderBodyLocked(() =>
             {
                 RenderOperationObserverForTesting?.Invoke(this);
-                RenderCore(resolveFeature());
+                RenderWithLoadObservation(resolveFeature());
             });
             if (_hostingFrame is { } completedFrame && _renderAttempt is { } completedAttempt)
             {
@@ -925,6 +927,16 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         return featureLookup is null
             ? context.TryGetFeature<ISkiaSharpApiLeaseFeature>()
             : featureLookup(context);
+    }
+
+    private void RenderWithLoadObservation(ISkiaSharpApiLeaseFeature? feature)
+    {
+        try { RenderCore(feature); }
+        catch (Exception ex) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(ex))
+        {
+            if (ex is not (OperationCanceledException or ObsoleteFrameRenderException)) LoadTicket?.DrawFailed();
+            throw;
+        }
     }
 
     private void RenderCore(ISkiaSharpApiLeaseFeature? feature)
@@ -979,7 +991,11 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             }
             // After DrawImage, canvas restoration and lease cleanup succeeded,
             // outside the eligibility lock. Missing/stale/failed draws cannot commit.
-            if (drawSucceeded) Interlocked.Exchange(ref _imageDrawSucceeded, null)?.Invoke();
+            if (drawSucceeded)
+            {
+                Interlocked.Exchange(ref _imageDrawSucceeded, null)?.Invoke();
+                LoadTicket?.Drawn();
+            }
             return;
         }
         if (_mapFrame is not null || multiSourceFrame is not null)
@@ -1011,6 +1027,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
                 {
                     canvas.RestoreToCount(checkpoint);
                 }
+                LoadTicket?.Drawn();
                 FinalInertiaFrameDrawn?.Invoke();
                 return;
             }
@@ -1049,6 +1066,7 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             }
 
             mapPrimary?.Throw();
+            LoadTicket?.Drawn();
             FinalInertiaFrameDrawn?.Invoke();
             return;
         }

@@ -582,7 +582,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     /// </remarks>
     public TileVisibilitySnapshot? TileVisibilitySnapshot => _tileVisibilitySnapshot;
 
-    public event EventHandler<MapCameraChangedEventArgs>? CameraChanged;
+    internal event EventHandler<LegacyMapCameraChangedEventArgs>? LegacyCameraChanged;
 
     internal MapController Controller
     {
@@ -1744,9 +1744,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             _interactiveRefresh.Commit(newCamera);
         }
 
-        CameraChanged?.Invoke(
+        LegacyCameraChanged?.Invoke(
             this,
-            new MapCameraChangedEventArgs(
+            new LegacyMapCameraChangedEventArgs(
                 WebMercator.Unproject(oldCamera.CenterWorld),
                 oldCamera.Zoom,
                 Center,

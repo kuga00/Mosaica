@@ -173,6 +173,13 @@ public sealed class MapStyle
 
 internal enum MapStyleSourceKind { PmTiles, TileJson, HttpTiles }
 
+internal sealed class MapStyleSourcePlanFailure(string sourceId, MapLoadFailureKind kind, Exception cause)
+    : Exception("A source reference could not be resolved.", cause)
+{
+    internal string SourceId { get; } = sourceId;
+    internal MapLoadFailureKind Kind { get; } = kind;
+}
+
 internal sealed record MapStyleSourcePlan(StyleSourceDeclaration Source, MapStyleSourceKind Kind,
     Uri? Uri, TileUriTemplate? Template)
 {
@@ -181,6 +188,7 @@ internal sealed record MapStyleSourcePlan(StyleSourceDeclaration Source, MapStyl
 
     internal static MapStyleSourcePlan Create(StyleSourceDeclaration source, Uri? basis)
     {
+        MapLoadFailureKind? sourceFailure = null;
         try
         {
             var descriptor = source.Reference;
@@ -191,6 +199,7 @@ internal sealed record MapStyleSourcePlan(StyleSourceDeclaration Source, MapStyl
             var raw = url ?? (count == 1 ? descriptor.TileTemplates[0] : throw new ArgumentException("Missing source reference."));
             if (raw.StartsWith(ArchiveScheme, StringComparison.OrdinalIgnoreCase))
             {
+                sourceFailure = MapLoadFailureKind.PmTilesResolution;
                 var inner = raw[ArchiveScheme.Length..];
                 if (inner.Contains('#')) throw new ArgumentException("PMTiles archive URIs do not accept fragments.");
                 if (url is null)
@@ -220,7 +229,9 @@ internal sealed record MapStyleSourcePlan(StyleSourceDeclaration Source, MapStyl
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or UriFormatException)
         {
-            throw new StyleCompileException(StyleErrorCode.Unsupported, $"sources.{source.Id}", ex.Message, ex);
+            var cause = new StyleCompileException(StyleErrorCode.Unsupported, $"sources.{source.Id}", ex.Message, ex);
+            if (sourceFailure is { } kind) throw new MapStyleSourcePlanFailure(source.Id, kind, cause);
+            throw cause;
         }
     }
 

@@ -419,6 +419,11 @@ public sealed partial class MapControl
                 {
                     if (_pairRequest == work.Request) _pairFaultSuppressed = true;
                     work.Adapter.RecordRenderStageFault(error);
+                    if (error is not OperationCanceledException && IsSeparatedWorkCurrent(work))
+                        ObserveMapLoadResult(work.Candidate.Snapshot, MapLoadState.Failed, [new(MapLoadFailureKind.Rendering)],
+                            () => ReferenceEquals(_presentationAdapter, work.Adapter) && work.Adapter.IsLoadObservationCurrent(
+                                work.Candidate.Snapshot, work.Candidate.Identity.SessionGeneration,
+                                work.Candidate.Identity.SubmissionRevision, work.Candidate.Identity.InvalidationSequence));
                 }
                 if (!work.Aborted && work.Error is null && IsSeparatedWorkCurrent(work))
                 {

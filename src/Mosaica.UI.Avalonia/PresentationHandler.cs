@@ -6,6 +6,7 @@ using Avalonia.Skia;
 using Avalonia.Threading;
 using Mosaica.Control;
 using Mosaica.Core;
+using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using SkiaSharp;
 
@@ -444,11 +445,11 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             {
                 if (!eligibility.TryDraw(() =>
                     {
-                        PresentationRenderer.Render(packet, lease, canvas);
+                        DrawSelectedPacket(lease);
                         packet.RecordInertiaDrawn?.Invoke(packet, lease);
                     })) return DrawHandoff();
             }
-            else PresentationRenderer.Render(packet, lease, canvas);
+            else DrawSelectedPacket(lease);
             KeepTouchDraw(packet, lease);
         }
         if (drewMap && pressHold!.ReplacedAfterDraw(packet))
@@ -462,6 +463,17 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             _postedRevision = packet.Stamp.Revision;
         }
         return true;
+
+        void DrawSelectedPacket(PresentationLifetime<PresentationImages>.Lease lease)
+        {
+            try { PresentationRenderer.Render(packet, lease, canvas); }
+            catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
+            {
+                if (exception is not (OperationCanceledException or ObsoleteFrameRenderException)
+                    && packet.LoadTicket is { } ticket && ticket.Matches(packet)) ticket.DrawFailed();
+                throw;
+            }
+        }
     }
 }
 

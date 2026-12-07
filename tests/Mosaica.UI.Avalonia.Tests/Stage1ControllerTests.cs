@@ -61,8 +61,8 @@ public sealed class Stage1ControllerTests
         var control = new MapControl();
         try
         {
-            var events = new List<MapCameraChangedEventArgs>();
-            control.CameraChanged += (_, args) =>
+            var events = new List<LegacyMapCameraChangedEventArgs>();
+            control.LegacyCameraChanged += (_, args) =>
             {
                 events.Add(args);
                 if (events.Count == 1)

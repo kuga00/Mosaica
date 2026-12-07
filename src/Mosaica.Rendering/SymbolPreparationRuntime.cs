@@ -73,7 +73,10 @@ internal readonly record struct VisibleGlyphDemand(
 
 internal readonly record struct FrameAssetDemandReadiness(
     bool GlyphsResolved,
-    bool SpritesResolved)
+    bool SpritesResolved,
+    bool GlyphFailed = false,
+    bool SpriteFailed = false,
+    bool NotificationSettled = false)
 {
     internal bool IsResolved => GlyphsResolved && SpritesResolved;
 }
@@ -328,14 +331,33 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     // work from all prepared requests or perform a second working-set selection.
     internal FrameAssetDemandReadiness GetSelectedFrameAssetReadiness(
         IReadOnlyList<VisibleGlyphDemand> selectedDemands,
-        SpritePixelRatio? spriteRatio)
+        SpritePixelRatio? spriteRatio, bool hasKnownGlyphFailure)
     {
         var glyphsResolved = selectedDemands.All(demand => _glyphManager.IsDemandResolved(
             demand.Request.FontStack, demand.Request.RepresentativeCodePoint));
         var spritesResolved = spriteRatio is null || _spriteManager is null
             || _spriteManager.IsDemandResolved(spriteRatio.Value);
-        return new FrameAssetDemandReadiness(glyphsResolved, spritesResolved);
+        if (!_observeFrameAssetFailures) return new FrameAssetDemandReadiness(glyphsResolved, spritesResolved);
+
+        // Known failures excluded a visible bundle from selectedDemands before
+        // Ensure, so the absence of a selected fetch is not evidence of success.
+        bool glyphFailed = hasKnownGlyphFailure;
+        bool glyphSettled = true;
+        foreach (var demand in selectedDemands)
+        {
+            var request = demand.Request;
+            if (_glyphManager.TryGetFailure(request.FontStack, request.RepresentativeCodePoint, out _))
+                glyphFailed = true;
+            else if (!_glyphManager.IsDemandResolved(request.FontStack, request.RepresentativeCodePoint))
+                glyphSettled = false;
+        }
+        bool spriteFailed = spriteRatio is { } ratio && _spriteManager?.TryGetFailure(ratio, out _) == true;
+        return new FrameAssetDemandReadiness(glyphsResolved, spritesResolved, glyphFailed, spriteFailed,
+            glyphSettled && (spritesResolved || spriteFailed));
     }
+
+    private bool _observeFrameAssetFailures;
+    internal void ObserveFrameAssetFailures() => _observeFrameAssetFailures = true;
 
     private void InvalidateLineLabelPrerequisites()
     {

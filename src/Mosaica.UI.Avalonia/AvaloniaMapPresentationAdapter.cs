@@ -973,9 +973,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             capturedSubmission = _session.SubmissionRevision;
         }
 
+        Action<FrameLoadObservation>? observe = capturedSnapshot.Content is { } content && OwnedMapContent.Find(content) is not null
+            ? observation => ObserveLoadAcquisitionFailure(capturedSnapshot, observation) : null;
         var frame = expectedRequest is { } expected
-            ? _session.TryAcquireRequestedFrame(expected.Generation, expected.Submission)
-            : _session.TryAcquireFrame();
+            ? _session.TryAcquireRequestedFrameWithLoadObservation(expected.Generation, expected.Submission, observe)
+            : _session.TryAcquireFrameWithLoadObservation(observe);
         if (frame is null) return null;
         try { AfterFrameAcquiredForTesting?.Invoke(); }
         catch
@@ -1049,6 +1051,18 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             return null;
         }
         return new AdapterFrameCandidate(frame, identity, attribution!, snapshot);
+    }
+
+    private void ObserveLoadAcquisitionFailure(MapSnapshot snapshot, FrameLoadObservation observation) =>
+        _control.ObserveMapLoadResult(snapshot, MapLoadState.Failed, observation.Failures,
+            () => IsLoadObservationCurrent(snapshot, observation.Generation, observation.Submission, observation.Sequence));
+
+    internal bool IsLoadObservationCurrent(MapSnapshot snapshot, long generation, long submission, long? sequence = null)
+    {
+        lock (_gate)
+            return !_disposed && !_unavailable && !_stopped && _attached && ReferenceEquals(_snapshot, snapshot)
+                && _session.GetFrameRequest() is { } current && current.Generation == generation
+                && current.Submission == submission && (sequence is null || sequence == current.Sequence);
     }
 
     internal AdapterFrameIdentity CreateFrameIdentityForTesting(
@@ -1331,8 +1345,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (originLoss > 0) _control.RecordR0RequestCorrelationLoss(originLoss);
         if (!IsCurrentApply(applyAttempt)) return;
 
-        _control.ApplyAdapterCamera(snapshot.Camera, requestKey);
+        var appliedCamera = _control.ApplyAdapterCamera(snapshot.Camera, requestKey);
         if (!IsCurrentApply(applyAttempt)) return;
+        if (appliedCamera) _control.ObserveStyleCamera(this, snapshot.Camera);
         var viewport = PanBufferViewport.Create(snapshot);
         _session.SetViewportWithCorrelation(viewport, correlation, renewPresentation);
         if (!IsCurrentApply(applyAttempt)) return;
@@ -2839,6 +2854,7 @@ public sealed partial class MapControl
                     FrameTraceSink);
                 if (CompatibleInertiaRelease() is { } release && IsInertiaFinalFrame(release, candidate.Snapshot))
                     presentation.FinalInertiaFrameDrawn = () => ClearInertiaRelease(release);
+                lifetime.LoadTicket = presentation.LoadTicket = CreateLoadDrawTicket(candidate, lifetime);
             }
             catch
             {
@@ -2979,6 +2995,11 @@ public sealed partial class MapControl
             if (!processFatal)
             {
                 _presentationAdapter?.RecordRenderStageFault(exception);
+                if (exception is not OperationCanceledException && _presentationAdapter is { } adapter)
+                    ObserveMapLoadResult(candidate.Snapshot, MapLoadState.Failed, [new(MapLoadFailureKind.Rendering)],
+                        () => ReferenceEquals(adapter, _presentationAdapter) && adapter.IsLoadObservationCurrent(
+                            candidate.Snapshot, candidate.Identity.SessionGeneration, candidate.Identity.SubmissionRevision,
+                            candidate.Identity.InvalidationSequence));
             }
             if (transferAttempted && !transferSucceeded && candidateTraceContext is { } failedTransferTrace)
                 RecordFrameTrace(failedTransferTrace.Event(
@@ -3095,6 +3116,7 @@ public sealed partial class MapControl
                     new SizeD(Bounds.Width, Bounds.Height),
                     traceContext,
                     FrameTraceSink);
+                if (hold is null) presentation.LoadTicket = lifetime.LoadTicket;
                 if (hold is not null && transformed is null)
                     presentation.FinalInertiaFrameDrawn = () => ClearInertiaRelease(hold);
             }
@@ -3691,6 +3713,7 @@ public sealed partial class MapControl
                     && ReferenceEquals(_adapterAcceptedSnapshot, transaction.CandidateSnapshot))
                 {
                     transaction.CandidateOwner.TryWriteAdapterAccepted();
+                    transaction.CandidateLifetime.LoadTicket?.Commit();
                 }
 
                 if (transaction.AttributionCommit is { } commit
@@ -3936,19 +3959,19 @@ public sealed partial class MapControl
     internal void ApplyAdapterCamera(MapCamera camera)
         => ApplyAdapterCamera(camera, requestKey: null);
 
-    internal void ApplyAdapterCamera(MapCamera camera, R0RequestKey? requestKey)
+    internal bool ApplyAdapterCamera(MapCamera camera, R0RequestKey? requestKey)
     {
         EnsureUiThread();
         var changed = Center != camera.Center || Zoom != camera.Zoom;
+        var cameraApplySequence = checked(++_adapterCameraApplySequence);
         _adapterApply = true;
         _cameraBatch = true;
         try
         {
-            var cameraApplySequence = checked(++_adapterCameraApplySequence);
             SetValue(CenterProperty, camera.Center);
             // A synchronous property callback can complete a newer camera
             // application, even when it restores this same Center value.
-            if (cameraApplySequence != _adapterCameraApplySequence) return;
+            if (cameraApplySequence != _adapterCameraApplySequence) return false;
             SetValue(ZoomProperty, camera.Zoom);
         }
         finally
@@ -3965,6 +3988,7 @@ public sealed partial class MapControl
                 key);
         }
         RequestAdapterInvalidateSafe();
+        return cameraApplySequence == _adapterCameraApplySequence;
     }
 
     internal void RetireAdapterFrame()

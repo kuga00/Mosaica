@@ -12,6 +12,32 @@ internal readonly record struct PresentationRect(double X, double Y, double Widt
     internal SKRect ToSkia() => SKRect.Create((float)X, (float)Y, (float)Width, (float)Height);
 }
 
+internal readonly record struct WheelOverlayTransform(ulong Input, float ScaleX, float ScaleY, float X, float Y)
+{
+    internal MapSnapshot? Target { get; init; }
+    internal PanPreviewDisplayEligibility? Eligibility { get; init; }
+
+    internal static WheelOverlayTransform? TryCreate(PresentationPacket basis, PresentationRect source,
+        PresentationRect destination, ulong input)
+    {
+        var s0 = basis.Source;
+        var d0 = basis.Destination;
+        if (s0.Width <= 0 || s0.Height <= 0 || d0.Width <= 0 || d0.Height <= 0
+            || source.Width <= 0 || source.Height <= 0 || destination.Width <= 0 || destination.Height <= 0)
+            return null;
+        var dx = destination.Width / source.Width;
+        var dy = destination.Height / source.Height;
+        var sx = s0.Width / d0.Width * dx;
+        var sy = s0.Height / d0.Height * dy;
+        var x = (float)(destination.X + (s0.X - source.X) * dx - d0.X * sx);
+        var y = (float)(destination.Y + (s0.Y - source.Y) * dy - d0.Y * sy);
+        var fx = (float)sx;
+        var fy = (float)sy;
+        return float.IsFinite(fx) && float.IsFinite(fy) && fx > 0 && fy > 0
+            && float.IsFinite(x) && float.IsFinite(y) ? new(input, fx, fy, x, y) : null;
+    }
+}
+
 // Owns existing image references, not copies of their pixels. Images are borrowed
 // only while the containing lifetime's owner or a render lease is alive.
 internal sealed class PresentationImages : IDisposable
@@ -84,12 +110,16 @@ internal sealed record PresentationPacket(
     PresentationPosition Position)
 {
     internal MapLoadDrawTicket? LoadTicket { get; init; }
+    internal DisplayedHitTicket? HitTicket { get; init; }
     internal bool ShowLabels { get; init; } = true;
     internal bool VisualOnly { get; init; }
     internal ulong? CompleteFrameInput { get; init; }
     internal MapSnapshot? InputSnapshot { get; init; }
     internal LngLat? InputVisualCenter { get; init; }
     internal ProjectedOverlayPlan? OverlayPlan { get; init; }
+    internal bool IsWheelPreview { get; init; }
+    internal WheelOverlayTransform? WheelOverlay { get; init; }
+    internal IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? MarkerImages { get; init; }
     internal PanPreviewDisplayEligibility? DrawEligibility { get; init; }
     internal Action<PresentationPacket, PresentationLifetime<PresentationImages>.Lease>? RecordInertiaDrawn { get; init; }
     internal Action<SKCanvas, SizeD>? InertiaBackground { get; init; }
@@ -108,6 +138,7 @@ internal sealed record PresentationPacket(
     // This copies presentation metadata only; the last actual draw is unchanged.
     internal PresentationPacket? MoveInertiaImage(WorldXY requestedCenter)
     {
+        if (WheelOverlay is not null) return null;
         var source = Viewport;
         var worldWidth = 2 * WebMercator.WorldExtentMeters;
         var center = new WorldXY(requestedCenter.X - Math.Round((requestedCenter.X - source.Camera.CenterWorld.X) / worldWidth)
@@ -150,7 +181,7 @@ internal sealed record PresentationPacket(
         {
             var plan = PrepareOverlay(overlay, viewport);
             return new(stamp, new(images), source, destination, viewport, overlay, overlay.Attribution, position)
-            { OverlayPlan = plan };
+            { OverlayPlan = plan, MarkerImages = SkiaMarkerAdornments.CaptureImages(overlay.Overlays) };
         }
         catch { images.Dispose(); throw; }
     }
@@ -171,7 +202,7 @@ internal static class PresentationRenderer
     internal static Action? AfterMapForTesting { get; set; }
     internal static Action? BeforeLabelsForTesting { get; set; }
     internal static void Render(PresentationPacket packet,
-        PresentationLifetime<PresentationImages>.Lease lease, SKCanvas canvas)
+        PresentationLifetime<PresentationImages>.Lease lease, SKCanvas canvas, List<DrawnOverlay>? drawnOverlays = null)
     {
         var save = canvas.Save();
         try
@@ -212,12 +243,13 @@ internal static class PresentationRenderer
             AfterMapForTesting?.Invoke();
             if (packet.Overlay is { } overlay)
             {
-                using var surface = SkiaRenderSurface.Borrow(canvas,
-                    new SizeD(size.Width * packet.Position.DeviceScale, size.Height * packet.Position.DeviceScale),
-                    new PhysicalPoint(0, 0), canvasHasDeviceScale: true);
-                if (packet.OverlayPlan is { } plan)
-                    SkiaOverlayRenderer.Render(surface, packet.Viewport, plan, overlay.Overlays);
-                else SkiaOverlayRenderer.Render(surface, packet.Viewport, overlay);
+                if (packet.WheelOverlay is { } wheel && packet.OverlayPlan is { } retainedPlan)
+                    SkiaOverlayRenderer.RenderWheelCompositionOverlay(canvas, retainedPlan, overlay.Overlays,
+                        packet.MarkerImages, wheel.ScaleX, wheel.ScaleY, wheel.X, wheel.Y);
+                else
+                    SkiaOverlayRenderer.RenderCompositionOverlay(canvas,
+                        packet.OverlayPlan ?? SkiaOverlayRenderer.CreatePlan(overlay), overlay.Overlays,
+                        drawnOverlays, packet.MarkerImages);
             }
         }
         finally { canvas.RestoreToCount(save); }

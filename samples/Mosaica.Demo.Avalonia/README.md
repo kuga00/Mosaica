@@ -19,6 +19,11 @@ URL、digest、local absolute path を固定しません。
 
 ## public-only composition
 
+既存の `--style-entry` で開く窓では、`MapControl.Map` から同じ `MapModel` を取得でき、スタイル
+読み込み前からマーカー・線・面を登録できます。クリックすると窓の題名に上から順の id が出ます。
+地図と互換な合成描画を確認できないとき（初回未描画、一部の操作プレビュー、非合成の描画経路など）は、
+`HitTest` は空を返し、`Clicked` は出ません。装飾の文字にはインストール済みの対応フォントが必要です。
+
 次の例は、UI スレッド上で作成した `MapControl`、caller が用意した PMTiles tile source・asset resolver・
 準備済み `MapAssetBinding` collection・準備済み `AttributionDeclarationInput` collection・Style JSON・
 StyleBaseLocation value・styleSourceId・initial MapCamera/MapViewport・CancellationTokenを受け取り、公開 API だけで

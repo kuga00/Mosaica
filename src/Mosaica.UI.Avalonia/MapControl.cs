@@ -814,7 +814,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         var arranged = base.ArrangeOverride(finalSize);
         ArrangeCompositionPresentation(arranged);
         UpdatePresentationViewport(new SizeD(arranged.Width, arranged.Height), GetRenderScaling());
-        StartStyleRequestIfReady(arranged);
+        ResumeOrStartStyleEntry(arranged);
         return arranged;
     }
 
@@ -827,6 +827,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         base.OnAttachedToVisualTree(e);
+        _hitTopLevel = TopLevel.GetTopLevel(this);
+        if (_hitTopLevel is { } hitTopLevel) hitTopLevel.ScalingChanged += OnHitScalingChanged;
         StartStyleRequestIfReady(Bounds.Size);
         if (!EndPanInertia(commit: false)) ResetWheelInput();
         if (AttachPresentationAdapter())
@@ -845,6 +847,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        DetachHitScaling();
         _viewportSyncTicket++;
         _viewportSyncPending = false;
         _synchronizedViewportMetrics = null;
@@ -856,6 +859,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         StopPointerInteraction(refreshCoverage: false);
         CancelStyleRequest();
+        _styleEntryArrangedSize = null;
         if (DetachPresentationAdapter())
         {
             RequestInvalidate();
@@ -932,6 +936,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
+        var syntheticAfterTouch = e.Pointer.Type == PointerType.Mouse
+            && _touch.BlocksMouseDoubleClick(ToScreen(e.GetPosition(this)), TouchTime());
+        if (!e.Pointer.IsPrimary || !_isPanning) _clickPress = null;
         if (HandleTouchPressed(e)) return;
         if (TouchOwnsInput && _presentationMode == MapPresentationMode.AdapterLive)
         { ConsumeTouch(e); return; }
@@ -940,11 +947,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         { ConsumeTouch(e); return; }
         if (_touchDisplay is not null) CancelTouch(releaseContacts: false);
         else _touch.CancelTaps();
+        var stoppedInertia = false;
         if (e.Pointer.IsPrimary)
         {
             ClearPressPresentationHold();
             var pointBeforeStop = e.GetCurrentPoint(this);
-            EndPanInertia(commit: true, handToPress: e.Pointer.Type != PointerType.Mouse
+            stoppedInertia = EndPanInertia(commit: true, handToPress: e.Pointer.Type != PointerType.Mouse
                 || (pointBeforeStop.Properties.IsLeftButtonPressed && e.ClickCount != 2));
         }
         base.OnPointerPressed(e);
@@ -978,6 +986,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
         else
         {
+            if (!syntheticAfterTouch && !stoppedInertia && point.Properties.IsLeftButtonPressed
+                && !point.Properties.IsBarrelButtonPressed && !point.Properties.IsEraser && !point.Properties.IsInverted)
+                _clickPress = BeginMapClick(e.Pointer, point.Position);
             _compositionHandler?.PressHold?.Activate(_compositionSelection?.Current.Stamp.Revision ?? 0);
             BeginPointerPan(e.Pointer, point.Position);
             e.Pointer.Capture(this);
@@ -1039,6 +1050,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         var current = e.GetPosition(this);
+        if (current != _previousPointer) _clickPress = null;
         if (current != _previousPointer && !TryResumeDragPreview())
         {
             e.PreventGestureRecognition();
@@ -1120,14 +1132,24 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
+        var press = _clickPress;
+        _clickPress = null;
+        var isClick = press is not null && ReferenceEquals(press.Pointer, e.Pointer)
+            && ReferenceEquals(e.Pointer.Captured, this) && e.GetPosition(this) == press.Point
+            && e.GetCurrentPoint(this).Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonReleased;
         if (!TryBeginPanInertia(e.Pointer))
+        {
             StopPointerInteraction(refreshCoverage: true, ordinaryRelease: true);
+            if (isClick) FinishMapClick(press!, 4);
+        }
         e.Handled = true;
     }
 
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
     {
         if (e.Pointer.Type == PointerType.Touch) HandleTouchCaptureLost(e.Pointer);
+        if (ReferenceEquals(_clickPress?.Pointer, e.Pointer) && !ReferenceEquals(e.Pointer.Captured, this))
+            _clickPress = null;
         base.OnPointerCaptureLost(e);
         EnsureUiThread();
         if (ReferenceEquals(_doubleClickPointer, e.Pointer) && !ReferenceEquals(e.Pointer.Captured, this))
@@ -1238,6 +1260,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         StopPointerInteraction(refreshCoverage: false);
         EndCompositionPresentation(PresentationInvalidation.Dispose);
         _disposed = true;
+        DetachHitScaling();
         CancelStyleRequest();
 
         NotifyPresentationControlDisposed();
@@ -1848,6 +1871,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private void UpdatePresentationViewport(SizeD logicalSize, double deviceScale)
     {
         if (_disposed) return;
+        ObserveHitViewport(logicalSize, deviceScale);
         var carryTouch = OwnsCapacityResizeMetrics(logicalSize, deviceScale);
         if (_synchronizedViewportMetrics != new ViewportMetrics(logicalSize, deviceScale))
         {
@@ -1999,6 +2023,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
     {
+        _clickPress = null;
         EndResumedDrag(keepPreview: ordinaryRelease);
         if (!ordinaryRelease || _compositionHandler?.PressHold is { HasMoved: false }) ClearPressPresentationHold();
         CancelDoubleClickCandidate();

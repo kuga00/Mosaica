@@ -8,6 +8,7 @@ using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
 using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia;
@@ -270,7 +271,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 {
     public PresentationHandler(Action<PresentationDrawn> onDrawn) : this(onDrawn, false, null) { }
 
-    private PresentationPacket? _selected;
+    private volatile PresentationPacket? _selected;
     private PresentationStamp _stamp;
     private bool _ended;
     private long _postedRevision;
@@ -278,6 +279,70 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     private readonly object _touchDrawGate = new();
     private PresentationPacket? _lastTouchDraw;
     private bool _touchDrawEnded;
+    private readonly object _hitGate = new();
+    private long _hitEpoch;
+    private long _clickDeliveryEpoch;
+    private bool _wheelVisuallyDrawn;
+    private volatile PresentationPacket? _wheelOverlayBasis;
+    private PresentationStamp? _lastHitDraw;
+    private DisplayedMapHitEvidence? _hitEvidence;
+
+    internal long HitEpoch { get { lock (_hitGate) return _hitEpoch; } }
+    internal long ClickDeliveryEpoch { get { lock (_hitGate) return _clickDeliveryEpoch; } }
+    internal PresentationPacket? WheelOverlayBasis
+    {
+        get
+        {
+            var basis = _wheelOverlayBasis;
+            return basis is not null && CanKeepWheelBasis(basis, _selected) ? basis : null;
+        }
+    }
+    internal PresentationPacket? RawWheelOverlayBasisForTesting => _wheelOverlayBasis;
+    internal DisplayedMapHitEvidence? HitEvidence { get { lock (_hitGate) return _hitEvidence; } }
+    internal void InvalidateHitEvidence(bool keepDisplayed = false)
+    {
+        lock (_hitGate)
+        {
+            _hitEpoch = checked(_hitEpoch + 1);
+            _hitEvidence = keepDisplayed && _hitEvidence is { } previous ? previous with { Epoch = _hitEpoch } : null;
+            _lastHitDraw = null;
+            if (!keepDisplayed) { _wheelOverlayBasis = null; _wheelVisuallyDrawn = false; }
+        }
+    }
+
+    private void RecordHitDraw(long epoch, PresentationStamp? stamp, DisplayedMapHitEvidence? evidence,
+        bool retainSamePacket = false, PresentationPacket? drawnPacket = null)
+    {
+        lock (_hitGate)
+        {
+            if (epoch != _hitEpoch || (stamp is { } value && _lastHitDraw is { } latest && value.Revision < latest.Revision))
+                return;
+            if (stamp is not null) _lastHitDraw = stamp;
+            if (drawnPacket?.IsWheelPreview == true)
+            {
+                if (!_wheelVisuallyDrawn) _clickDeliveryEpoch = checked(_clickDeliveryEpoch + 1);
+                _wheelVisuallyDrawn = true;
+            }
+            else if (evidence is not null && drawnPacket is not null)
+            {
+                if (ReferenceEquals(drawnPacket, _selected)
+                    && drawnPacket.Overlay is { Overlays.Count: > 0 } && drawnPacket.OverlayPlan is not null)
+                {
+                    Interlocked.Exchange(ref _wheelOverlayBasis, drawnPacket);
+                    // Selection may have advanced between the check and store.
+                    // Recheck after publishing so a late draw cannot re-root it.
+                    DropIncompatibleWheelBasis(_selected);
+                }
+                _wheelVisuallyDrawn = false;
+            }
+            // A dirty redraw of the same immutable packet does not erase
+            // already drawn pixels outside the new clip.
+            if (_hitEvidence is { } previous && previous.Epoch == epoch && previous.Stamp == stamp
+                && (retainSamePacket || (evidence is not null && previous.Clip.Contains(evidence.Clip))))
+                return;
+            _hitEvidence = evidence is null ? null : evidence with { DeliveryEpoch = _clickDeliveryEpoch };
+        }
+    }
 
     internal PresentationPacket? BorrowLastTouchDraw(Func<PresentationPacket, PresentationPacket?> borrow)
     {
@@ -327,7 +392,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     private void KeepTouchDraw(PresentationPacket packet, PresentationLifetime<PresentationImages>.Lease lease)
     {
-        if (!keepLastDrawForTouch || packet.VisualOnly || !packet.CoversMap(lease.Value)) return;
+        if (!keepLastDrawForTouch || packet.VisualOnly || packet.WheelOverlay is not null || !packet.CoversMap(lease.Value)) return;
         PresentationPacket? old;
         lock (_touchDrawGate)
         {
@@ -392,7 +457,13 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         _stamp = update.Stamp;
         _ended = update.Ended;
         if (_ended) SetPressHold(null);
-        _selected = update.Ended ? null : candidate;
+        var next = update.Ended ? null : candidate;
+        // Pair atomic publication with the draw's publish/recheck only when
+        // the old packet could publish a basis. Ordinary packets take no lock.
+        if (old?.Overlay is { Overlays.Count: > 0 } && old.OverlayPlan is not null)
+            Interlocked.Exchange(ref _selected, next);
+        else _selected = next;
+        if (_wheelOverlayBasis is not null) DropIncompatibleWheelBasis(next);
         if (_selected is null) ClearLastTouchDraw(end: update.Ended);
         else DropIncompatibleTouchDraw(_selected);
         if (!ReferenceEquals(old?.DrawEligibility, _selected?.DrawEligibility))
@@ -407,6 +478,22 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         }
         return true;
     }
+
+    private void DropIncompatibleWheelBasis(PresentationPacket? selected)
+    {
+        // Never clear a basis published by a newer draw while checking the old one.
+        if (_wheelOverlayBasis is { } basis && !CanKeepWheelBasis(basis, selected))
+            Interlocked.CompareExchange(ref _wheelOverlayBasis, null, basis);
+    }
+
+    private static bool CanKeepWheelBasis(PresentationPacket basis, PresentationPacket? selected) =>
+        selected is { } next && ReferenceEquals(basis.Images, next.Images)
+        && ReferenceEquals(basis.Overlay?.Overlays, next.Overlay?.Overlays)
+        && ReferenceEquals(basis.OverlayPlan, next.OverlayPlan)
+        && basis.Position.LogicalSize == next.Position.LogicalSize
+        && basis.Position.DeviceScale == next.Position.DeviceScale
+        && (next.WheelOverlay is not null || (basis.Position == next.Position
+            && basis.Source == next.Source && basis.Destination == next.Destination));
 
     public override void OnRender(ImmediateDrawingContext context)
         => RenderWithFeature(context.TryGetFeature<ISkiaSharpApiLeaseFeature>());
@@ -425,16 +512,40 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     {
         var packet = _selected;
         if (_ended) return false;
+        var epoch = packet?.HitTicket?.Epoch ?? HitEpoch;
+        var logicalSize = packet?.Position.LogicalSize ?? default;
+        var hitClip = SKRect.Create(0, 0, (float)logicalSize.Width, (float)logicalSize.Height);
+        var capture = packet is not null && packet.HitTicket?.Supports(packet) == true && epoch == HitEpoch;
+        var retainSamePacket = false;
+        if (capture)
+        {
+            // LocalClipBounds can be larger than the painted region. Publish
+            // new evidence only when the entire viewport fits in the device clip.
+            capture = CoversHitViewport(canvas, hitClip);
+            retainSamePacket = !capture;
+        }
+        List<DrawnOverlay>? drawnOverlays = null;
+        var known = capture && HitEvidence is { } previous && previous.Stamp == packet!.Stamp && previous.Clip.Contains(hitClip)
+            ? previous : null;
         var pressHold = PressHold;
         // Revoking a running inertia packet may install the hold while this
         // render waits for that packet's eligibility gate.
-        bool DrawPressHold() => PressHold?.Draw(canvas) == true;
-        if (packet is null) return DrawPressHold();
+        bool WithoutEvidence(bool drawn)
+        {
+            if (drawn) RecordHitDraw(epoch, packet?.Stamp, null);
+            return drawn;
+        }
+        bool DrawPressHold() => WithoutEvidence(PressHold?.Draw(canvas) == true);
+        if (packet is null)
+        {
+            RecordHitDraw(epoch, null, null);
+            return DrawPressHold();
+        }
         // Neither a new stamp nor an old raster at a different center may
         // interrupt the drag. An aligned preview or completion can replace it.
-        if (pressHold?.Draw(canvas, packet) == true) return true;
+        if (pressHold?.Draw(canvas, packet) == true) return WithoutEvidence(true);
         var eligibility = packet.DrawEligibility;
-        bool DrawHandoff() => eligibility?.Handoff?.Draw(eligibility, canvas) == true || DrawPressHold();
+        bool DrawHandoff() => WithoutEvidence(eligibility?.Handoff?.Draw(eligibility, canvas) == true) || DrawPressHold();
         var drewMap = false;
         using (var lease = packet.Images.TryAcquire())
         {
@@ -452,6 +563,9 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             else DrawSelectedPacket(lease);
             KeepTouchDraw(packet, lease);
         }
+        RecordHitDraw(epoch, packet.Stamp, capture
+            ? known ?? new DisplayedMapHitEvidence(epoch, packet.Stamp, packet.Viewport, hitClip, drawnOverlays!.AsReadOnly())
+            : null, retainSamePacket, drawnPacket: packet);
         if (drewMap && pressHold!.ReplacedAfterDraw(packet))
             Interlocked.CompareExchange(ref _pressHold, null, pressHold);
         if (!packet.VisualOnly && packet.Stamp.Revision > _postedRevision)
@@ -466,14 +580,40 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
         void DrawSelectedPacket(PresentationLifetime<PresentationImages>.Lease lease)
         {
-            try { PresentationRenderer.Render(packet, lease, canvas); }
+            try
+            {
+                if (lease.Value.IsBackgroundOnly || lease.Value.Scene is not null)
+                {
+                    capture = false;
+                    retainSamePacket = false;
+                }
+                if (capture && known is null) drawnOverlays = [];
+                PresentationRenderer.Render(packet, lease, canvas, drawnOverlays);
+            }
             catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
             {
+                RecordHitDraw(epoch, packet.Stamp, null);
                 if (exception is not (OperationCanceledException or ObsoleteFrameRenderException)
                     && packet.LoadTicket is { } ticket && ticket.Matches(packet)) ticket.DrawFailed();
                 throw;
             }
         }
+    }
+
+    private static bool CoversHitViewport(SKCanvas canvas, SKRect logicalViewport)
+    {
+        if (logicalViewport.IsEmpty || !canvas.IsClipRect) return false;
+        var matrix = canvas.TotalMatrix;
+        if (!SkiaTileRenderer.IsDeviceScaledStartMatrix(matrix)) return false;
+        var viewport = matrix.MapRect(logicalViewport);
+        var clip = canvas.DeviceClipBounds;
+        // PresentationRenderer uses a non-antialiased ClipRect for this
+        // viewport. Skia rounds each transformed hard-clip edge to the
+        // nearest device pixel, with ties toward positive infinity.
+        return clip.Left <= RasterEdge(viewport.Left) && clip.Top <= RasterEdge(viewport.Top)
+            && clip.Right >= RasterEdge(viewport.Right) && clip.Bottom >= RasterEdge(viewport.Bottom);
+
+        static double RasterEdge(float value) => Math.Floor((double)value + 0.5);
     }
 }
 

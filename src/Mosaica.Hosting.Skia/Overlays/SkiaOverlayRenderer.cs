@@ -42,8 +42,9 @@ internal static class SkiaOverlayRenderer
     internal static ProjectedOverlayPlan CreatePlan(MapSnapshot snapshot) =>
         ProjectedOverlayPlan.Create(snapshot ?? throw new ArgumentNullException(nameof(snapshot)));
 
-    internal static void Render(SkiaRenderSurface surface, ViewportSnapshot viewport, MapSnapshot snapshot) =>
-        Render(surface, viewport, CreatePlan(snapshot), snapshot.Overlays);
+    internal static void Render(SkiaRenderSurface surface, ViewportSnapshot viewport, MapSnapshot snapshot,
+        IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? preparedImages = null) =>
+        RenderCapturingDrawn(surface, viewport, CreatePlan(snapshot), snapshot.Overlays, preparedImages: preparedImages);
 
     /// <summary>Projects overlays into a capture raster, without changing the accepted snapshot or canvas matrix.</summary>
     internal static void RenderAtViewport(SkiaRenderSurface surface, ViewportSnapshot viewport, MapSnapshot snapshot)
@@ -70,10 +71,17 @@ internal static class SkiaOverlayRenderer
     }
 
     internal static void Render(
+        SkiaRenderSurface surface, ViewportSnapshot viewport, ProjectedOverlayPlan plan,
+        IReadOnlyList<MapOverlay>? capturedOverlays = null) =>
+        RenderCapturingDrawn(surface, viewport, plan, capturedOverlays, null);
+
+    internal static void RenderCapturingDrawn(
         SkiaRenderSurface surface,
         ViewportSnapshot viewport,
         ProjectedOverlayPlan plan,
-        IReadOnlyList<MapOverlay>? capturedOverlays = null)
+        IReadOnlyList<MapOverlay>? capturedOverlays = null,
+        List<DrawnOverlay>? drawn = null,
+        IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? preparedImages = null)
     {
         ArgumentNullException.ThrowIfNull(surface);
         ArgumentNullException.ThrowIfNull(viewport);
@@ -88,7 +96,54 @@ internal static class SkiaOverlayRenderer
 
         using var frame = new SkiaTileRenderer().BeginFrame(surface, viewport);
         if (frame.IsNoOp) return;
+        DrawItems(() => frame.Surface.Canvas, frame.Surface.Adapter.DrawPath, plan, drawn, preparedImages);
+    }
 
+    // The compositor already supplies a viewport clip and canvas transform.
+    // Its dirty clip can cover a small part of an otherwise retained map.
+    // This pass only paints overlay shapes; it does not start a tile frame
+    // or claim a backing surface larger than the area it may write into.
+    internal static void RenderCompositionOverlay(SKCanvas canvas, ProjectedOverlayPlan plan,
+        IReadOnlyList<MapOverlay> capturedOverlays, List<DrawnOverlay>? drawn,
+        IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? preparedImages)
+        => RenderCompositionOverlayCore(canvas, plan, capturedOverlays, drawn, preparedImages, 1, 1, 0, 0);
+
+    internal static void RenderWheelCompositionOverlay(SKCanvas canvas, ProjectedOverlayPlan plan,
+        IReadOnlyList<MapOverlay> capturedOverlays,
+        IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? preparedImages,
+        float scaleX, float scaleY, float x, float y)
+        => RenderCompositionOverlayCore(canvas, plan, capturedOverlays, null, preparedImages, scaleX, scaleY, x, y);
+
+    private static void RenderCompositionOverlayCore(SKCanvas canvas, ProjectedOverlayPlan plan,
+        IReadOnlyList<MapOverlay> capturedOverlays, List<DrawnOverlay>? drawn,
+        IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? preparedImages,
+        float scaleX, float scaleY, float x, float y)
+    {
+        HooksForTesting?.CapturedOverlaysObserved?.Invoke(capturedOverlays);
+        if (plan.Items.Count == 0)
+        {
+            HooksForTesting?.StageObserved?.Invoke("Empty");
+            return;
+        }
+        if (!SkiaTileRenderer.IsDeviceScaledStartMatrix(canvas.TotalMatrix))
+            throw new InvalidOperationException("A composition overlay needs a finite positive uniform canvas scale and finite translation.");
+        if (canvas.IsClipEmpty) return;
+        var save = canvas.Save();
+        try
+        {
+            if (!float.IsFinite(scaleX) || !float.IsFinite(scaleY) || scaleX <= 0 || scaleY <= 0
+                || !float.IsFinite(x) || !float.IsFinite(y))
+                throw new InvalidOperationException("Invalid wheel overlay transform.");
+            canvas.Translate(x, y);
+            canvas.Scale(scaleX, scaleY);
+            DrawItems(() => canvas, canvas.DrawPath, plan, drawn, preparedImages);
+        }
+        finally { canvas.RestoreToCount(save); }
+    }
+
+    private static void DrawItems(Func<SKCanvas> getCanvas, Action<SKPath, SKPaint> drawPath, ProjectedOverlayPlan plan,
+        List<DrawnOverlay>? drawn, IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? preparedImages)
+    {
         var hooks = HooksForTesting;
         SkiaOverlayDrawResourceScope? resources = null;
         ExceptionDispatchInfo? bodyException = null;
@@ -100,20 +155,25 @@ internal static class SkiaOverlayRenderer
             foreach (var item in plan.Items)
             {
                 if (!item.Source.IsVisible) continue;
+                SKRect? icon = null, text = null;
                 switch (item)
                 {
                     case ProjectedMarker marker:
-                        DrawMarker(frame, marker, resources);
+                        DrawMarker(drawPath, marker, resources);
+                        if (marker.Source is MapMarker { Icon: not null } or MapMarker { Text: not null })
+                            SkiaMarkerAdornments.Draw(getCanvas(), marker, out icon, out text, preparedImages);
                         break;
                     case ProjectedLine line:
-                        DrawLine(frame, line, resources);
+                        DrawLine(drawPath, line, resources);
                         break;
                     case ProjectedPolygon polygon:
-                        DrawPolygon(frame, polygon, resources);
+                        DrawPolygon(drawPath, polygon, resources);
                         break;
                     default:
                         throw new InvalidOperationException("Unknown projected overlay type.");
                 }
+                drawn?.Add(new(item, icon, text));
+                hooks?.ItemDrawn?.Invoke(item.Source.Id);
             }
         }
         catch (Exception exception)
@@ -149,7 +209,7 @@ internal static class SkiaOverlayRenderer
     }
 
     private static void DrawMarker(
-        SkiaRenderFrame frame,
+        Action<SKPath, SKPaint> drawPath,
         ProjectedMarker projected,
         SkiaOverlayDrawResourceScope resources)
     {
@@ -159,17 +219,17 @@ internal static class SkiaOverlayRenderer
             ToFloat(marker.Diameter / 2));
         var fill = resources.GetPaint(marker.FillColor, 1, SKPaintStyle.Fill, 0,
             SKStrokeCap.Butt, SKStrokeJoin.Miter, "MarkerFill");
-        resources.Draw(frame, path, fill, "MarkerFill");
+        resources.Draw(drawPath, path, fill, "MarkerFill");
         if (marker.StrokeColor is { } stroke)
         {
             var outline = resources.GetPaint(stroke, 1, SKPaintStyle.Stroke, marker.StrokeWidth,
                 SKStrokeCap.Butt, SKStrokeJoin.Miter, "MarkerStroke");
-            resources.Draw(frame, path, outline, "MarkerStroke");
+            resources.Draw(drawPath, path, outline, "MarkerStroke");
         }
     }
 
     private static void DrawLine(
-        SkiaRenderFrame frame,
+        Action<SKPath, SKPaint> drawPath,
         ProjectedLine projected,
         SkiaOverlayDrawResourceScope resources)
     {
@@ -178,11 +238,11 @@ internal static class SkiaOverlayRenderer
         AddOpenPath(path, projected.Points);
         var paint = resources.GetPaint(line.Color, line.Opacity, SKPaintStyle.Stroke, line.Width,
             Cap(line.LineCap), Join(line.LineJoin), "PolylineStroke");
-        resources.Draw(frame, path, paint, "PolylineStroke");
+        resources.Draw(drawPath, path, paint, "PolylineStroke");
     }
 
     private static void DrawPolygon(
-        SkiaRenderFrame frame,
+        Action<SKPath, SKPaint> drawPath,
         ProjectedPolygon projected,
         SkiaOverlayDrawResourceScope resources)
     {
@@ -193,23 +253,23 @@ internal static class SkiaOverlayRenderer
         foreach (var hole in projected.Holes) AddRing(path, hole);
         var fill = resources.GetPaint(polygon.FillColor, polygon.FillOpacity, SKPaintStyle.Fill, 0,
             SKStrokeCap.Butt, SKStrokeJoin.Miter, "PolygonFill");
-        resources.Draw(frame, path, fill, "PolygonFill");
+        resources.Draw(drawPath, path, fill, "PolygonFill");
         if (polygon.OutlineColor is { } outline)
         {
             var paint = resources.GetPaint(outline, polygon.OutlineOpacity, SKPaintStyle.Stroke,
                 polygon.OutlineWidth, SKStrokeCap.Butt, Join(polygon.OutlineJoin), "PolygonOutline");
-            resources.Draw(frame, path, paint, "PolygonOutline");
+            resources.Draw(drawPath, path, paint, "PolygonOutline");
         }
     }
 
-    private static void AddOpenPath(SKPath path, IReadOnlyList<ScreenPoint> points)
+    internal static void AddOpenPath(SKPath path, IReadOnlyList<ScreenPoint> points)
     {
         path.MoveTo(ToFloat(points[0].X), ToFloat(points[0].Y));
         for (var i = 1; i < points.Count; i++)
             path.LineTo(ToFloat(points[i].X), ToFloat(points[i].Y));
     }
 
-    private static void AddRing(SKPath path, IReadOnlyList<ScreenPoint> points)
+    internal static void AddRing(SKPath path, IReadOnlyList<ScreenPoint> points)
     {
         AddOpenPath(path, points);
         path.Close();
@@ -222,7 +282,7 @@ internal static class SkiaOverlayRenderer
         return result;
     }
 
-    private static SKStrokeCap Cap(MapOverlayLineCap value) => value switch
+    internal static SKStrokeCap Cap(MapOverlayLineCap value) => value switch
     {
         MapOverlayLineCap.Butt => SKStrokeCap.Butt,
         MapOverlayLineCap.Round => SKStrokeCap.Round,
@@ -230,7 +290,7 @@ internal static class SkiaOverlayRenderer
         _ => throw new ArgumentOutOfRangeException(nameof(value)),
     };
 
-    private static SKStrokeJoin Join(MapOverlayLineJoin value) => value switch
+    internal static SKStrokeJoin Join(MapOverlayLineJoin value) => value switch
     {
         MapOverlayLineJoin.Miter => SKStrokeJoin.Miter,
         MapOverlayLineJoin.Round => SKStrokeJoin.Round,
@@ -242,6 +302,7 @@ internal static class SkiaOverlayRenderer
 
 internal sealed class SkiaOverlayRendererTestHooks
 {
+    internal Action<string>? ItemDrawn { get; set; }
     internal Action<string>? StageObserved { get; set; }
     internal Action<IReadOnlyList<MapOverlay>>? CapturedOverlaysObserved { get; set; }
     internal Action<string, SKObject>? NativeCreated { get; set; }

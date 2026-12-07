@@ -40,6 +40,7 @@ public sealed class ControlBoundaryTests
             "Mosaica.Control.MapCamera",
             "Mosaica.Control.MapCameraChangedEventArgs",
             "Mosaica.Control.MapCameraRequestedEventArgs",
+            "Mosaica.Control.MapClickedEventArgs",
             "Mosaica.Control.MapContent",
             "Mosaica.Control.MapFrameInvalidatedEventArgs",
             "Mosaica.Control.MapLoadFailure",
@@ -48,6 +49,8 @@ public sealed class ControlBoundaryTests
             "Mosaica.Control.MapLoadStateChangedEventArgs",
             "Mosaica.Control.MapMarker",
             "Mosaica.Control.MapMarkerAnchor",
+            "Mosaica.Control.MapMarkerIcon",
+            "Mosaica.Control.MapMarkerText",
             "Mosaica.Control.MapModel",
             "Mosaica.Control.MapOverlay",
             "Mosaica.Control.MapOverlayColor",
@@ -108,7 +111,10 @@ public sealed class ControlBoundaryTests
         AssertMembers<MapContent>("Constructor:.ctor", "Property:Assets", "Property:AttributionPolicy", "Property:RuntimeBinding", "Property:Sources", "Property:Style");
         AssertMembers<MapOverlay>("Property:Id", "Property:IsVisible", "Property:Kind", "Property:ZIndex");
         Assert.Empty(typeof(MapOverlay).GetConstructors());
-        AssertMembers<MapMarker>("Constructor:.ctor", "Property:Anchor", "Property:Diameter", "Property:FillColor", "Property:Position", "Property:StrokeColor", "Property:StrokeWidth");
+        AssertMembers<MapMarker>("Constructor:.ctor", "Constructor:.ctor", "Property:Anchor", "Property:Diameter", "Property:FillColor", "Property:Icon", "Property:Position", "Property:StrokeColor", "Property:StrokeWidth", "Property:Text");
+        AssertMembers<MapMarkerIcon>("Constructor:.ctor", "Property:Width", "Property:Height");
+        AssertMembers<MapMarkerText>("Constructor:.ctor", "Property:Value", "Property:Color", "Property:FontSize");
+        AssertMembers<MapClickedEventArgs>("Property:Location", "Property:Overlays");
         AssertMembers<MapPolyline>("Constructor:.ctor", "Property:Color", "Property:LineCap", "Property:LineJoin", "Property:Opacity", "Property:Points", "Property:Width");
         AssertMembers<MapPolygon>("Constructor:.ctor", "Property:Exterior", "Property:FillColor", "Property:FillOpacity", "Property:Holes", "Property:OutlineColor", "Property:OutlineJoin", "Property:OutlineOpacity", "Property:OutlineWidth");
         AssertMembers<MapSnapshot>("Property:Attribution", "Property:Camera", "Property:Content", "Method:HitTest", "Property:IsRunning", "Property:Overlays", "Property:Revision", "Property:Viewport", "Property:VisibleSourceIds");
@@ -126,7 +132,7 @@ public sealed class ControlBoundaryTests
         AssertMembers<MapRelativeZoomRequestedEventArgs>("Constructor:.ctor", "Property:Anchor", "Property:InputSequence", "Property:ZoomDelta");
         AssertMembers(typeof(IMapRelativeZoomInputAdapter), "Event:RelativeZoomRequested");
         AssertMembers<MapViewportRequestedEventArgs>("Constructor:.ctor", "Property:InputSequence", "Property:Viewport");
-        AssertMembers<MapModel>("Method:AddOverlay", "Constructor:.ctor", "Event:FrameInvalidated", "Event:PresentationFaulted", "Method:DisposeAsync", "Method:RemoveOverlay", "Method:ReplaceOverlays", "Method:SetCamera", "Method:SetContent", "Method:SetViewport", "Property:Snapshot", "Event:SnapshotChanged", "Method:StartAsync", "Method:StopAsync", "Method:UpdateOverlay");
+        AssertMembers<MapModel>("Method:AddOverlay", "Constructor:.ctor", "Event:Clicked", "Event:FrameInvalidated", "Event:PresentationFaulted", "Method:DisposeAsync", "Method:HitTest", "Method:RemoveOverlay", "Method:ReplaceOverlays", "Method:SetCamera", "Method:SetContent", "Method:SetViewport", "Property:Snapshot", "Event:SnapshotChanged", "Method:StartAsync", "Method:StopAsync", "Method:UpdateOverlay");
     }
 
     [Fact]
@@ -249,6 +255,7 @@ public sealed class ControlBoundaryTests
                      .Where(property => property.Name != nameof(AttributionDeclaration.Reason)
                          && property.Name != nameof(AttributionSnapshot.SupplementalEntry)
                          && !(property.DeclaringType == typeof(MapLoadFailure) && property.Name == nameof(MapLoadFailure.SourceId))
+                         && !(property.DeclaringType == typeof(MapMarker) && property.Name is nameof(MapMarker.Icon) or nameof(MapMarker.Text))
                          && !(property.DeclaringType == typeof(MapSnapshot) && property.Name == nameof(MapSnapshot.Content))))
             if (!property.PropertyType.IsValueType)
                 Assert.Equal(NullabilityState.NotNull, nullability.Create(property).ReadState);
@@ -283,6 +290,9 @@ public sealed class ControlBoundaryTests
                 "MapContent..ctor(sources,style,runtimeBinding,assets,attributionPolicy)",
                 "MapFrameInvalidatedEventArgs..ctor(revision,sequence)",
                 "MapMarker..ctor(id,position,fillColor,diameter,anchor,isVisible,zIndex,strokeColor,strokeWidth)",
+                "MapMarker..ctor(id,position,fillColor,icon,text,diameter,anchor,isVisible,zIndex,strokeColor,strokeWidth)",
+                "MapMarkerIcon..ctor(png,width,height)",
+                "MapMarkerText..ctor(value,color,fontSize)",
                 "MapModel..ctor(adapter,camera,viewport)",
                 "MapOverlayColor..ctor(Red,Green,Blue,Alpha)",
                 "MapPolygon..ctor(id,exterior,holes,fillColor,fillOpacity,outlineColor,outlineWidth,outlineOpacity,outlineJoin,isVisible,zIndex)",
@@ -298,7 +308,8 @@ public sealed class ControlBoundaryTests
         foreach (var callable in callables)
         {
             foreach (var parameter in callable.GetParameters().Where(parameter => !parameter.ParameterType.IsValueType))
-                Assert.Equal(NullabilityState.NotNull, nullability.Create(parameter).ReadState);
+                Assert.Equal(callable.DeclaringType == typeof(MapMarker) && parameter.Name is "icon" or "text"
+                    ? NullabilityState.Nullable : NullabilityState.NotNull, nullability.Create(parameter).ReadState);
             if (callable is MethodInfo { ReturnType.IsValueType: false } method)
                 Assert.Equal(NullabilityState.NotNull, nullability.Create(method.ReturnParameter).ReadState);
         }

@@ -625,6 +625,26 @@ public sealed class OverlayModelTests
     }
 
     [Fact]
+    public void OverlayProjectionReusesUnchangedGeometryAfterFirstAndMiddleRemoval()
+    {
+        using var holder = new SyncModel(Model());
+        var model = holder.Value;
+        model.ReplaceOverlays(new[] { "first", "a", "middle", "b" }.Select(id => (MapOverlay)new MapMarker(id, default, Red)).ToArray());
+        var first = ProjectedOverlayPlan.Create(model.Snapshot);
+        model.RemoveOverlay("first");
+        var afterFirst = ProjectedOverlayPlan.Create(model.Snapshot);
+        Assert.Equal(new[] { "a", "middle", "b" }, afterFirst.Items.Select(i => i.Source.Id));
+        Assert.Equal(0, afterFirst.Diagnostics.MarkerProjectionCount);
+        Assert.Equal(3, afterFirst.Diagnostics.ReusedItemCount);
+        model.RemoveOverlay("middle");
+        var final = ProjectedOverlayPlan.Create(model.Snapshot);
+        Assert.Equal(new[] { "a", "b" }, final.Items.Select(i => i.Source.Id));
+        Assert.Equal(0, final.Diagnostics.MarkerProjectionCount);
+        Assert.Equal(2, final.Diagnostics.ReusedItemCount);
+        Assert.Same(first.Items[^1], final.Items[^1]);
+    }
+
+    [Fact]
     public void P9_6a_A3_CameraAndViewportChangesInvalidateEveryProjectedItem()
     {
         var mutations = new Action<MapModel>[]
@@ -668,7 +688,7 @@ public sealed class OverlayModelTests
     }
 
     [Fact]
-    public void P9_6a_A4_IndexShiftReprojectsAndCurrentOrderControlsPainterAndHitOrder()
+    public void P9_6a_A4_IndexShiftReusesGeometryAndCurrentOrderControlsPainterAndHitOrder()
     {
         using var holder = new SyncModel(Model());
         var model = holder.Value;
@@ -685,7 +705,8 @@ public sealed class OverlayModelTests
         {
             var plan = ProjectedOverlayPlan.Create(current);
             Assert.Equal(["new", "first", "second"], plan.Items.Select(item => item.Source.Id));
-            Assert.Equal(0, plan.Diagnostics.ReusedItemCount);
+            Assert.Equal(2, plan.Diagnostics.ReusedItemCount);
+            Assert.Equal(1, plan.Diagnostics.MarkerProjectionCount);
             Assert.Same(second, current.HitTest(new ScreenPoint(100, 50)));
         }
         finally

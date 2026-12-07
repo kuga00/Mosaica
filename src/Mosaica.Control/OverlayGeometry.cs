@@ -91,14 +91,12 @@ internal sealed class ProjectedOverlayPlan
         var canReuse = previous is not null
             && previous._camera.Equals(snapshot.Camera)
             && previous._viewport.Equals(snapshot.Viewport);
+        var bySource = canReuse ? new Dictionary<MapOverlay, ProjectedOverlay>(ReferenceEqualityComparer.Instance) : null;
+        if (bySource is not null)
+            foreach (var item in previous!._items) bySource.Add(item.Source, item);
         foreach (var (overlay, index) in ordered)
         {
-            if (canReuse
-                && RuntimeKindMatches(overlay)
-                && previous!.TryGetItem(index, out var candidate)
-                && ReferenceEquals(candidate.Source, overlay)
-                && candidate.Source.GetType() == overlay.GetType()
-                && candidate.Source.Kind == overlay.Kind)
+            if (bySource is not null && bySource.TryGetValue(overlay, out var candidate))
             {
                 projected.Add(candidate);
                 reused++;
@@ -136,29 +134,6 @@ internal sealed class ProjectedOverlayPlan
                 omitted,
                 null));
     }
-
-    private bool TryGetItem(int snapshotIndex, out ProjectedOverlay item)
-    {
-        foreach (var candidate in _items)
-        {
-            if (candidate.SnapshotIndex == snapshotIndex)
-            {
-                item = candidate;
-                return true;
-            }
-        }
-
-        item = null!;
-        return false;
-    }
-
-    private static bool RuntimeKindMatches(MapOverlay overlay) => overlay switch
-    {
-        MapMarker marker => marker.Kind == MapOverlayKind.Marker,
-        MapPolyline line => line.Kind == MapOverlayKind.Polyline,
-        MapPolygon polygon => polygon.Kind == MapOverlayKind.Polygon,
-        _ => false,
-    };
 
     internal MapOverlay? HitTest(ScreenPoint point, double tolerance)
     {

@@ -78,7 +78,11 @@ internal sealed class MapTouchInteraction
     }
 
     internal TouchCameraRequest? Release(int id, ScreenPoint point, TimeSpan time, TouchCameraBasis basis)
+        => Release(id, point, time, basis, out _);
+
+    internal TouchCameraRequest? Release(int id, ScreenPoint point, TimeSpan time, TouchCameraBasis basis, out bool singleTap)
     {
+        singleTap = false;
         if (!_points.ContainsKey(id)) return null;
         Move(id, point);
         point = _points[id];
@@ -114,6 +118,7 @@ internal sealed class MapTouchInteraction
             return new(basis, point, point, 1);
         }
         _firstTap = _recentTap;
+        singleTap = true;
         return null;
     }
 

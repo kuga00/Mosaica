@@ -4,7 +4,7 @@ using Mosaica.Rendering;
 
 namespace Mosaica.Control;
 
-public sealed class MapModel : IAsyncDisposable
+public sealed partial class MapModel : IAsyncDisposable
 {
     private static readonly AsyncLocal<AdapterOperationContext?> AdapterContext = new();
     [ThreadStatic]
@@ -273,6 +273,9 @@ public sealed class MapModel : IAsyncDisposable
             var previous = _snapshot;
             var overlays = mutation(previous.Overlays);
             if (overlays is null) return previous.Revision;
+            if (_prepareOwnedOverlays is { } prepare) prepare(overlays);
+            else if (overlays.Any(static item => item is MapMarker { Icon: not null } or MapMarker { Text: not null }))
+                throw new ArgumentException("Marker images and text require a map owned by a compatible control.");
             var revision = checked(previous.Revision + 1);
             current = MapSnapshot.CreateWithReuseCandidate(revision, previous.IsRunning, previous.Camera, previous.Viewport,
                 previous.Content, previous.VisibleSourceIds, previous.Attribution, overlays,

@@ -102,12 +102,12 @@ internal sealed class SkiaOverlayDrawResourceScope : IDisposable
         return paint;
     }
 
-    internal void Draw(SkiaRenderFrame frame, SKPath path, SKPaint paint, string stage)
+    internal void Draw(Action<SKPath, SKPaint> drawPath, SKPath path, SKPaint paint, string stage)
     {
         ThrowIfDisposed();
         _hooks?.BeforeDraw?.Invoke(stage, path, paint);
         Increment(ref _drawSubmits);
-        frame.Surface.Adapter.DrawPath(path, paint);
+        drawPath(path, paint);
         _hooks?.AfterDraw?.Invoke(stage, path, paint);
     }
 

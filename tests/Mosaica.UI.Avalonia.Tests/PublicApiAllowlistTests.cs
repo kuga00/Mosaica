@@ -104,6 +104,7 @@ public sealed class PublicApiAllowlistTests
                 "P:IsTileVisibilityDiagnosticsEnabled",
                 "P:LoadFailures",
                 "P:LoadState",
+                "P:Map",
                 "P:MaximumZoom",
                 "P:MinimumZoom",
                 "P:Source",

@@ -19,6 +19,41 @@ namespace Mosaica.Demo.Avalonia.Tests;
 public sealed class SampleLifecycleTests
 {
     [Fact]
+    public Task StyleEntryDemoDrawsOverlaysAndReportsTheClickInItsTitle() => RunOnUiThread(async () =>
+    {
+        var path = Path.GetTempFileName();
+        var window = default(StyleEntryWindow);
+        try
+        {
+            File.WriteAllText(path, """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#123456"}}]}""");
+            window = new StyleEntryWindow(new StyleEntryOptions(new Uri(path), null));
+            var map = Assert.IsType<MapControl>(window.Content);
+            window.Show();
+            var center = default(Point);
+            for (int i = 0; i < 300; i++)
+            {
+                using var image = window.CaptureRenderedFrame();
+                center = new(map.Bounds.Width / 2, map.Bounds.Height / 2);
+                if (map.Map.HitTest(center.X, center.Y).Select(o => o.Id).SequenceEqual(["pin", "road", "area"])) break;
+                await Task.Delay(10);
+            }
+            Assert.Equal(new[] { "pin", "road", "area" }, map.Map.HitTest(center.X, center.Y).Select(o => o.Id));
+            window.MouseDown(center, global::Avalonia.Input.MouseButton.Left);
+            window.MouseUp(center, global::Avalonia.Input.MouseButton.Left);
+            for (int i = 0; !window.Title!.Contains("Click: pin, road, area", StringComparison.Ordinal) && i < 100; i++)
+                await Task.Delay(10);
+            Assert.Contains("Loaded", window.Title);
+            Assert.Contains("Click: pin, road, area", window.Title);
+        }
+        finally
+        {
+            window?.Close();
+            if (window?.Content is MapControl map) await map.DisposeAsync();
+            File.Delete(path);
+        }
+    });
+
+    [Fact]
     public Task B2_CapacityStateNotificationReachesExistingStatus() => RunOnUiThread(async () =>
     {
         var pendingPosts = new List<Action>();

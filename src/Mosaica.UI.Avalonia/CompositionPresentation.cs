@@ -6,6 +6,7 @@ using Avalonia.Rendering.Composition;
 using Avalonia.VisualTree;
 using Mosaica.Control;
 using Mosaica.Core;
+using Mosaica.Hosting.Skia;
 using Mosaica.Rendering.Skia;
 using SkiaSharp;
 using AvaloniaControl = Avalonia.Controls.Control;
@@ -31,6 +32,7 @@ public sealed partial class MapControl
     private long _compositionResourceId;
     private ulong? _wheelEarlyInput;
     private PresentationPacket? _wheelRetainedInputPacket;
+    private MapSnapshot? _wheelBeforeInput;
     private Action? _deferredWheelInvalidation;
     internal Action? BeforeWheelEarlyImageSendForTesting { get; set; }
     internal Action<PresentationMessage>? PresentationMessageSinkForTesting { get; set; }
@@ -84,6 +86,7 @@ public sealed partial class MapControl
     private void ArrangeCompositionPresentation(Size size)
     {
         if (_compositionMapHost is null || _compositionAttributionHost is null) return;
+        ObserveHitViewport(new SizeD(size.Width, size.Height), GetRenderScaling());
         _compositionMapHost.Measure(size);
         _compositionAttributionHost.Measure(size);
         _compositionMapHost.Arrange(new Rect(size));
@@ -94,6 +97,7 @@ public sealed partial class MapControl
 
     private void EndCompositionPresentation(PresentationInvalidation reason)
     {
+        _compositionHandler?.InvalidateHitEvidence();
         CancelTouch(releaseContacts: true);
         _compositionHandler?.ClearLastTouchDraw(end: true);
         EndResumedDrag();
@@ -169,6 +173,7 @@ public sealed partial class MapControl
     {
         _wheelEarlyInput = null;
         _wheelRetainedInputPacket = null;
+        _wheelBeforeInput = null;
     }
 
     internal void InvalidateCompositionSelection(PresentationInvalidation reason)
@@ -188,6 +193,9 @@ public sealed partial class MapControl
 
     private bool SendEmptyCompositionSelection(PresentationInvalidation reason)
     {
+        // A camera request alone has not changed the pixels. Keep the drawn
+        // evidence while the empty selection is still in transit.
+        _compositionHandler?.InvalidateHitEvidence(keepDisplayed: reason == PresentationInvalidation.Input);
         _compositionHandler?.ClearLastTouchDraw();
         CancelInertiaHandoff();
         ClearWheelEarlyImage();
@@ -213,7 +221,10 @@ public sealed partial class MapControl
         catch
         {
             if (ReferenceEquals(_compositionSelection, next))
-            { _compositionSelection = before; _compositionPacket = packet; _compositionResourceIdentity = identity; }
+            {
+                _compositionHandler?.InvalidateHitEvidence();
+                _compositionSelection = before; _compositionPacket = packet; _compositionResourceIdentity = identity;
+            }
             throw;
         }
     }
@@ -288,6 +299,7 @@ public sealed partial class MapControl
                 {
                     _wheelEarlyInput = sequence;
                     _wheelRetainedInputPacket = retained;
+                    _wheelBeforeInput = snapshot;
                 }
                 return;
             }
@@ -414,10 +426,10 @@ public sealed partial class MapControl
     }
 
     internal void TrySendWheelEarlyImageAfterApply(
-        AvaloniaMapPresentationAdapter adapter, MapSnapshot snapshot, ulong sequence)
+        AvaloniaMapPresentationAdapter adapter, MapSnapshot snapshot, ulong sequence, bool retryOverlayDuringRender = false)
     {
         var retained = _wheelRetainedInputPacket;
-        if (_disposed || _wheelEarlyInput != sequence || _presentationRenderDepth != 0
+        if (_disposed || _wheelEarlyInput != sequence || (_presentationRenderDepth != 0 && !retryOverlayDuringRender)
             || _compositionSession is not { } session || _compositionSelection is not { } selection
             || !ReferenceEquals(adapter, _presentationAdapter) || adapter.InputSequenceForTesting != sequence
             || !MatchesWheelPresentation(retained) || !HasCompositionPresentationForTesting || DirectAdapterFramesForTesting
@@ -426,8 +438,11 @@ public sealed partial class MapControl
             || _adapterFrameOwner is not { } owner || _adapterAcceptedSnapshot is not { } accepted)
             return;
 
+        var overlayBasis = accepted.Overlays.Count == 0 ? null : FindWheelOverlayBasis(retained, owner, accepted, snapshot);
+        if ((accepted.Overlays.Count != 0 || retryOverlayDuringRender) && overlayBasis is null) return;
         using var reference = owner.TryAcquirePresentationReference();
-        if (reference is null || adapter.TryGetReadyImageDisplay(reference, accepted, Bounds.Size) is not { } display
+        if (reference is null || adapter.TryGetReadyImageDisplay(reference, accepted, Bounds.Size,
+                compositionWheel: overlayBasis is not null) is not { } display
             || !ReferenceEquals(display.Snapshot, snapshot)
             || !ReferenceEquals(session, _compositionSession) || !ReferenceEquals(selection, _compositionSelection)
             || !ReferenceEquals(adapter, _presentationAdapter) || adapter.InputSequenceForTesting != sequence
@@ -439,7 +454,14 @@ public sealed partial class MapControl
         BeforeWheelEarlyImageSendForTesting?.Invoke();
         try
         {
-            SendCompositionFrame(owner, accepted, display.Transform, transferred: packet =>
+            if (overlayBasis is not null && (!IsCurrentWheelInput(session, adapter, snapshot, sequence)
+                || !ReferenceEquals(_styleEntryModel?.Snapshot, snapshot) || !MatchesWheelPresentation(retained)
+                || !adapter.IsReadyImageDisplayCurrent(display)
+                || !ReferenceEquals(FindWheelOverlayBasis(retained, owner, accepted, snapshot), overlayBasis)))
+                return;
+            SendCompositionFrame(owner, accepted, display.Transform, wheelOverlayBasis: overlayBasis, wheelInput: sequence,
+                wheelTarget: display.Snapshot, wheelEligibility: display.Eligibility,
+                transferred: packet =>
             {
                 // An empty selection also sets _wheelEarlyInput, but did not
                 // preserve a drawable predecessor.
@@ -454,6 +476,55 @@ public sealed partial class MapControl
         }
     }
 
+    private PresentationPacket? FindWheelOverlayBasis(PresentationPacket? retained, AcceptedFrameLifetime owner,
+        MapSnapshot accepted, MapSnapshot target)
+    {
+        if (retained is null || !ReferenceEquals(_compositionResourceIdentity, owner)
+            || _compositionHandler?.WheelOverlayBasis is not { } basis
+            || _styleEntryModel?.Snapshot is not { } desired
+            || !ReferenceEquals(desired.Content, target.Content)
+            || !ReferenceEquals(desired.Overlays, target.Overlays) || desired.Viewport != target.Viewport
+            || !ReferenceEquals(basis.Images, retained.Images) || basis.Images.IsClosed
+            || !ReferenceEquals(basis.Overlay?.Content, accepted.Content)
+            || !ReferenceEquals(basis.Overlay?.Overlays, accepted.Overlays)
+            || !ReferenceEquals(accepted.Overlays, target.Overlays)
+            || basis.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
+            || basis.Position.DeviceScale != GetRenderScaling())
+            return null;
+        return basis;
+    }
+
+    private bool KeepCurrentWheelOverlayPreview(AcceptedFrameLifetime owner) =>
+        _compositionPacket is { } packet
+        && _presentationAdapter is { } adapter
+        && _adapterAcceptedSnapshot is { Overlays.Count: > 0 } accepted
+        && _styleEntryModel?.Snapshot is { } desired
+        && adapter.SnapshotForTesting is { } target
+        && ((packet.WheelOverlay is { Target: { } wheelTarget, Eligibility: { } eligibility } wheel
+                && ReferenceEquals(desired, wheelTarget)
+                && IsCurrentWheelInput(_compositionSession, adapter, target, wheel.Input)
+                && adapter.IsImageTargetCurrent(wheelTarget, eligibility))
+            // The next wheel in the same gesture may be queued or applied
+            // before its hosting result arrives. A programmatic camera has
+            // neither the predecessor identity nor the incoming wheel origin.
+            || (_wheelEarlyInput is { } next && _wheelBeforeInput is { } before
+                && MatchesWheelPresentation(_wheelRetainedInputPacket)
+                && IsCurrentWheelInput(_compositionSession, adapter, target, next)
+                && (ReferenceEquals(desired, before) || desired.InputOriginSequence == next)
+                && (ReferenceEquals(target, before) || target.InputOriginSequence == next)))
+        && accepted.Viewport == target.Viewport && ReferenceEquals(accepted.Content, target.Content)
+        && accepted.VisibleSourceIds.SequenceEqual(target.VisibleSourceIds)
+        && FindWheelOverlayBasis(packet, owner, accepted, target) is not null;
+
+    private void RetryPendingWheelOverlayPreview()
+    {
+        // Hosting input results can arrive after Apply. The UI render path
+        // then gets the same scoped chance to issue the ready transform.
+        if (_wheelEarlyInput is { } sequence && _presentationAdapter is { } adapter
+            && adapter.SnapshotForTesting is { } target)
+            TrySendWheelEarlyImageAfterApply(adapter, target, sequence, retryOverlayDuringRender: true);
+    }
+
     private bool TryReframeCompositionRelease(MapCamera camera)
     {
         var packet = _compositionPacket;
@@ -461,7 +532,8 @@ public sealed partial class MapControl
         var sourceSnapshot = packet?.Overlay ?? packet?.InputSnapshot;
         var size = new SizeD(Bounds.Width, Bounds.Height);
         var dpi = GetRenderScaling();
-        if (_disposed || packet is null || _compositionSelection is null || _compositionRegistry is null
+        if (_disposed || packet is null || packet.WheelOverlay is not null
+            || _compositionSelection is null || _compositionRegistry is null
             || snapshot is not { IsRunning: true } || sourceSnapshot is null
             || !ReferenceEquals(sourceSnapshot.Content, snapshot.Content)
             || !ReferenceEquals(sourceSnapshot.Overlays, snapshot.Overlays)
@@ -532,6 +604,11 @@ public sealed partial class MapControl
         if (_compositionPacket is not { } packet || _compositionSelection is null || _compositionRegistry is null
             || packet.Position.LogicalSize == size && packet.Position.DeviceScale == dpi) return;
         var reason = packet.Position.DeviceScale != dpi ? PresentationInvalidation.DeviceScale : PresentationInvalidation.Resize;
+        if (packet.WheelOverlay is not null)
+        {
+            InvalidateCompositionSelection(reason);
+            return;
+        }
         // Only a complete, north-up CPU image with a finite nonempty logical
         // raster can survive this shape change. A scene requires exact source DPI.
         using var lease = packet.Images.TryAcquire();
@@ -553,6 +630,9 @@ public sealed partial class MapControl
         var position = packet.Position with { LogicalSize = size, DeviceScale = dpi };
         var viewport = new ViewportSnapshot(packet.Viewport.Camera, new ViewportMetrics(size, dpi));
         var overlayPlan = PresentationPacket.PrepareOverlay(packet.Overlay, viewport);
+        var hitTicket = _compositionHandler is { } handler
+            ? new DisplayedHitTicket(handler.HitEpoch, packet.HitTicket?.Supports(packet) == true)
+            : null;
         var next = _compositionSelection.Fork();
         var state = next.Select(new(checked(++_compositionResourceId), 0, position), ready: true);
         var reframed = packet with
@@ -563,7 +643,9 @@ public sealed partial class MapControl
             Position = position,
             Viewport = viewport,
             OverlayPlan = overlayPlan,
+            HitTicket = hitTicket,
         };
+        hitTicket?.Bind(reframed);
         // One atomic replacement message: no intermediate empty selection and no
         // pixel copy. The shared box must not be closed by this epoch transition.
         var before = _compositionSelection;
@@ -593,7 +675,8 @@ public sealed partial class MapControl
 
     private bool SendCompositionFrame(AcceptedFrameLifetime lifetime, MapSnapshot snapshot,
         RetainedImageTransform? transform = null, Action<PresentationPacket>? transferred = null,
-        bool newCandidate = false)
+        bool newCandidate = false, PresentationPacket? wheelOverlayBasis = null, ulong wheelInput = 0,
+        MapSnapshot? wheelTarget = null, PanPreviewDisplayEligibility? wheelEligibility = null)
     {
         if (_compositionRegistry is null || _compositionSelection is null) return false;
         var images = PresentationImages.TryCreate(lifetime);
@@ -620,10 +703,24 @@ public sealed partial class MapControl
             destination = new(0, 0, visible.Width, visible.Height);
         }
         var position = new PresentationPosition(target.Camera.CenterWorld, target.Camera.Zoom, visible, target.Metrics.DeviceScale);
+        WheelOverlayTransform? wheelOverlay = null;
+        if (wheelOverlayBasis is { } basis)
+        {
+            if (WheelOverlayTransform.TryCreate(basis, crop, destination, wheelInput) is not { } placement)
+            { images.Dispose(); return false; }
+            wheelOverlay = placement with { Target = wheelTarget, Eligibility = wheelEligibility };
+        }
+        var inputMatchesRaster = transform is null && source.Camera.CenterWorld == target.Camera.CenterWorld
+            && source.Camera.Zoom == target.Camera.Zoom && dpi == position.DeviceScale
+            && crop.X >= 0 && crop.Y >= 0 && crop.Width > 0 && crop.Height > 0
+            && crop.X + crop.Width <= images.Geometry.Width + 0.5
+            && crop.Y + crop.Height <= images.Geometry.Height + 0.5;
         return SendCompositionPacket(images, lifetime, crop, destination, target, snapshot, snapshot.Attribution, position,
             showLabels: transform is null || Math.Abs(target.Camera.Zoom - source.Camera.Zoom) <= 1,
             transferred: transferred, completeFrameInput: newCandidate && lifetime.Frame.IsComplete
-                ? snapshot.InputOriginSequence : null, loadTicket: newCandidate ? lifetime.LoadTicket : null);
+                ? snapshot.InputOriginSequence : null, loadTicket: newCandidate ? lifetime.LoadTicket : null,
+            supportsHits: inputMatchesRaster, isWheelPreview: wheelInput != 0, wheelOverlay: wheelOverlay,
+            wheelOverlayBasis: wheelOverlayBasis);
     }
 
     private ViewportSnapshot CompositionTargetFromImage(ViewportSnapshot source, PresentationRect destination,
@@ -674,10 +771,14 @@ public sealed partial class MapControl
         Action<PresentationPacket, PresentationLifetime<PresentationImages>.Lease>? recordInertiaDrawn = null,
         Action<SKCanvas, SizeD>? inertiaBackground = null,
         PresentationRect? inertiaSceneCoverage = null, bool visualOnly = false, ulong? completeFrameInput = null,
-        MapLoadDrawTicket? loadTicket = null)
+        MapLoadDrawTicket? loadTicket = null, bool supportsHits = false, bool isWheelPreview = false,
+        WheelOverlayTransform? wheelOverlay = null, PresentationPacket? wheelOverlayBasis = null)
     {
         if (_compositionRegistry is null || _compositionSelection is null) { images.Dispose(); return false; }
         var previous = _compositionPacket;
+        var hitTicket = _compositionHandler is { } handler
+            ? new DisplayedHitTicket(handler.HitEpoch, supportsHits && _styleEntryModel is not null)
+            : null;
         var sameResource = ReferenceEquals(resourceIdentity, _compositionResourceIdentity)
             && previous is not null && !previous.Images.IsClosed;
         PresentationLifetime<PresentationImages> box;
@@ -690,9 +791,12 @@ public sealed partial class MapControl
                 && ReferenceEquals(previous.Attribution, attribution) && previous.ShowLabels == showLabels
                 && ReferenceEquals(previous.InputSnapshot, inputSnapshot) && previous.InputVisualCenter == inputVisualCenter
                 && ReferenceEquals(previous.DrawEligibility, drawEligibility) && previous.VisualOnly == visualOnly
+                && previous.HitTicket?.Epoch == hitTicket?.Epoch
+                && (previous.HitTicket?.Supports(previous) == true) == (supportsHits && _styleEntryModel is not null)
+                && previous.IsWheelPreview == isWheelPreview && previous.WheelOverlay == wheelOverlay
                 && ReferenceEquals(previous.InertiaBackground, inertiaBackground)
                 && previous.InertiaSceneCoverage == inertiaSceneCoverage) return true;
-            var overlayPlan = PresentationPacket.PrepareOverlay(overlay, viewport);
+            var overlayPlan = wheelOverlayBasis is { } basis ? basis.OverlayPlan : PresentationPacket.PrepareOverlay(overlay, viewport);
             var next = _compositionSelection.Fork();
             var sameSelection = sameResource && ReferenceEquals(previous!.Overlay, overlay)
                 && ReferenceEquals(previous.Attribution, attribution);
@@ -703,8 +807,12 @@ public sealed partial class MapControl
             { ShowLabels = showLabels, InputSnapshot = inputSnapshot, InputVisualCenter = inputVisualCenter, OverlayPlan = overlayPlan,
                 DrawEligibility = drawEligibility, RecordInertiaDrawn = recordInertiaDrawn, VisualOnly = visualOnly,
                 CompleteFrameInput = completeFrameInput,
-                InertiaBackground = inertiaBackground, InertiaSceneCoverage = inertiaSceneCoverage, LoadTicket = loadTicket };
+                InertiaBackground = inertiaBackground, InertiaSceneCoverage = inertiaSceneCoverage, LoadTicket = loadTicket,
+                HitTicket = hitTicket, IsWheelPreview = isWheelPreview, WheelOverlay = wheelOverlay,
+                MarkerImages = wheelOverlayBasis is { } drawnBasis ? drawnBasis.MarkerImages
+                    : SkiaMarkerAdornments.CaptureImages(overlay?.Overlays) };
             loadTicket?.Bind(packet);
+            hitTicket?.Bind(packet);
             var before = _compositionSelection;
             var previousIdentity = _compositionResourceIdentity;
             // Reserve the stamp before the external send boundary so a reentrant

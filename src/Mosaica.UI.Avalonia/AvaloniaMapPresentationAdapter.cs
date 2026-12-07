@@ -360,11 +360,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     }
 
     internal ReadyImageDisplay? TryGetReadyImageDisplay(
-        AcceptedFrameReference reference, MapSnapshot? accepted, Size visible)
+        AcceptedFrameReference reference, MapSnapshot? accepted, Size visible, bool compositionWheel = false)
     {
         lock (_gate)
         {
-            if (!TryGetImageTargetLocked(accepted, visible, out var target)
+            if (!TryGetImageTargetLocked(accepted, visible, out var target, compositionWheel)
                 || !reference.TryGetReadyImages(out var image, out var labels)) return null;
             var viewport = CreateViewport(target!.Camera, target.Viewport);
             if (!RetainedImageTransform.TryCreate(reference.Frame.Viewport, viewport, out var transform,
@@ -417,7 +417,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         }
     }
 
-    private bool TryGetImageTargetLocked(MapSnapshot? accepted, Size visible, out MapSnapshot? target)
+    private bool TryGetImageTargetLocked(MapSnapshot? accepted, Size visible, out MapSnapshot? target,
+        bool compositionWheel = false)
     {
         target = _imageAppliedSnapshot;
         return !(_disposed || _unavailable || !_attached || _stopped
@@ -426,7 +427,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 || target is null || !ReferenceEquals(target, _snapshot)
                 || !ImageOriginMatches(target, result) || accepted is null
                 || !ReferenceEquals(accepted.Content, target.Content)
-                || accepted.Overlays.Count != 0 || target.Overlays.Count != 0
+                || (compositionWheel ? !ReferenceEquals(accepted.Overlays, target.Overlays)
+                    : accepted.Overlays.Count != 0 || target.Overlays.Count != 0)
                 || accepted.Viewport != target.Viewport
                 || !accepted.VisibleSourceIds.SequenceEqual(target.VisibleSourceIds)
                 || target.Viewport.Width != visible.Width || target.Viewport.Height != visible.Height);
@@ -511,7 +513,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal bool IsPreviewDisplayCurrent(ReadyPreviewDisplay display)
         => IsImageTargetCurrent(display.Snapshot, display.Eligibility);
 
-    private bool IsImageTargetCurrent(MapSnapshot snapshot, PanPreviewDisplayEligibility eligibility)
+    internal bool IsImageTargetCurrent(MapSnapshot snapshot, PanPreviewDisplayEligibility eligibility)
     {
         lock (_gate)
             return !_disposed && !_unavailable && !_stopped && _attached
@@ -2212,6 +2214,7 @@ public sealed partial class MapControl
         internal OverlayDrawOperation? PreviousOverlay { get; set; }
         internal AdapterFrameIdentity? PreviousIdentity { get; }
         internal MapSnapshot? PreviousSnapshot { get; }
+        internal IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? PreviousOverlayImages { get; init; }
         internal MapSnapshot? PreviousFrameSnapshot { get; }
         internal AttributionPresentationCommit? AttributionCommit { get; }
         internal AdapterTransactionOutcome Outcome { get; set; }
@@ -2225,6 +2228,8 @@ public sealed partial class MapControl
     private OverlayDrawOperation? _adapterOverlayOperation;
     private AdapterFrameIdentity? _adapterFrameIdentity;
     private MapSnapshot? _adapterAcceptedSnapshot;
+    // The accepted capture can outlive its retired draw operation across detach.
+    private IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? _adapterAcceptedOverlayImages;
     // The immutable snapshot that produced the currently retained base frame.
     // Overlay-only commits advance _adapterAcceptedSnapshot without replacing
     // this capture, so a visual render cannot churn an identical session frame.
@@ -2922,7 +2927,10 @@ public sealed partial class MapControl
                 previousIdentity,
                 previousSnapshot,
                 previousFrameSnapshot,
-                attributionCommit);
+                attributionCommit)
+            {
+                PreviousOverlayImages = _adapterAcceptedOverlayImages,
+            };
             _adapterPresentationTransaction = transaction;
 
             // This is the accepted linearization point.  No external
@@ -2933,6 +2941,7 @@ public sealed partial class MapControl
             _adapterFrameOwner = lifetime;
             _adapterFrameIdentity = candidate.Identity;
             _adapterAcceptedSnapshot = candidate.Snapshot;
+            _adapterAcceptedOverlayImages = candidateOverlay?.MarkerImages;
             _adapterFrameSnapshot = candidate.Snapshot;
             _adapterPendingOverlaySnapshot = null;
             _adapterOverlayOperation = candidateOverlay;
@@ -3089,6 +3098,12 @@ public sealed partial class MapControl
         {
             if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
             {
+                if (_adapterAcceptedSnapshot is { Overlays.Count: > 0 }
+                    && (_compositionPacket?.WheelOverlay is not null || _wheelRetainedInputPacket is not null))
+                {
+                    RetryPendingWheelOverlayPreview();
+                    if (KeepCurrentWheelOverlayPreview(lifetime)) return;
+                }
                 using var reference = lifetime.TryAcquirePresentationReference();
                 if (reference is null || _adapterAcceptedSnapshot is not { } snapshot) return;
                 _presentationAdapter!.TryGetCompositionImagePlacement(reference, snapshot, Bounds.Size, out var transform);
@@ -3759,6 +3774,7 @@ public sealed partial class MapControl
         _adapterFrameOwner = transaction.PreviousLifetime;
         _adapterFrameIdentity = transaction.PreviousIdentity;
         _adapterAcceptedSnapshot = transaction.PreviousSnapshot;
+        _adapterAcceptedOverlayImages = transaction.PreviousOverlayImages;
         _adapterFrameSnapshot = transaction.PreviousFrameSnapshot;
         _adapterOverlayOperation = transaction.PreviousOverlay;
 
@@ -3792,6 +3808,7 @@ public sealed partial class MapControl
         _adapterFrameOwner = transaction.PreviousLifetime;
         _adapterFrameIdentity = transaction.PreviousIdentity;
         _adapterAcceptedSnapshot = transaction.PreviousSnapshot;
+        _adapterAcceptedOverlayImages = transaction.PreviousOverlayImages;
         _adapterFrameSnapshot = transaction.PreviousFrameSnapshot;
         _adapterOverlayOperation = null;
 
@@ -3822,6 +3839,7 @@ public sealed partial class MapControl
         _adapterOverlayOperation = null;
         _adapterFrameIdentity = null;
         _adapterAcceptedSnapshot = null;
+        _adapterAcceptedOverlayImages = null;
         _adapterFrameSnapshot = null;
         _adapterPendingRender = false;
         transaction.Outcome = AdapterTransactionOutcome.TerminalAborted;
@@ -3864,13 +3882,15 @@ public sealed partial class MapControl
         var hasAcceptedSnapshot = _adapterAcceptedSnapshot is not null;
         if (!hasAcceptedSnapshot && this.IsAttachedToVisualTree()) return;
 
+        var images = SkiaMarkerAdornments.CaptureImages(snapshot.Overlays);
         var operation = _presentationAdapter?.IsAttachedForTesting == true
-            ? CreateAdapterOverlay(snapshot)
+            ? CreateAdapterOverlay(snapshot, images)
             : null;
         var previous = _adapterOverlayOperation;
         if (hasAcceptedSnapshot)
         {
             _adapterAcceptedSnapshot = snapshot;
+            _adapterAcceptedOverlayImages = images;
             _adapterPendingOverlaySnapshot = null;
         }
         else
@@ -3887,7 +3907,11 @@ public sealed partial class MapControl
     }
 
     private static OverlayDrawOperation? CreateAdapterOverlay(MapSnapshot snapshot) =>
-        snapshot.Overlays.Count == 0 ? null : new OverlayDrawOperation(snapshot);
+        CreateAdapterOverlay(snapshot, SkiaMarkerAdornments.CaptureImages(snapshot.Overlays));
+
+    private static OverlayDrawOperation? CreateAdapterOverlay(MapSnapshot snapshot,
+        IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? images) =>
+        snapshot.Overlays.Count == 0 ? null : new OverlayDrawOperation(snapshot, images);
 
     /// <summary>
     /// Recreates only the compositor operation from the last accepted
@@ -3900,7 +3924,7 @@ public sealed partial class MapControl
         EnsureUiThread();
         ArgumentNullException.ThrowIfNull(acceptedSnapshot);
         if (!ReferenceEquals(_adapterAcceptedSnapshot, acceptedSnapshot)) return;
-        var operation = CreateAdapterOverlay(acceptedSnapshot);
+        var operation = CreateAdapterOverlay(acceptedSnapshot, _adapterAcceptedOverlayImages);
         var previous = _adapterOverlayOperation;
         _adapterPendingOverlaySnapshot = null;
         _adapterOverlayOperation = operation;
@@ -4016,6 +4040,7 @@ public sealed partial class MapControl
         _adapterOverlayOperation = null;
         _adapterFrameIdentity = null;
         _adapterAcceptedSnapshot = null;
+        _adapterAcceptedOverlayImages = null;
         _adapterFrameSnapshot = null;
         _adapterPendingRender = false;
         _adapterPendingOverlaySnapshot = null;
@@ -4125,6 +4150,7 @@ public sealed partial class MapControl
         if (acceptedSnapshot?.Revision == identity.SnapshotRevision)
         {
             _adapterAcceptedSnapshot = acceptedSnapshot;
+            _adapterAcceptedOverlayImages = SkiaMarkerAdornments.CaptureImages(acceptedSnapshot.Overlays);
             _adapterFrameSnapshot = acceptedSnapshot;
             _adapterPendingOverlaySnapshot = null;
         }

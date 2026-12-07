@@ -37,6 +37,14 @@ public sealed class MapMarker : MapOverlay
         double diameter = 16, MapMarkerAnchor anchor = MapMarkerAnchor.Center,
         bool isVisible = true, int zIndex = 0,
         MapOverlayColor? strokeColor = null, double strokeWidth = 0)
+        : this(id, position, fillColor, null, null, diameter, anchor, isVisible, zIndex, strokeColor, strokeWidth)
+    { }
+
+    public MapMarker(string id, LngLat position, MapOverlayColor fillColor,
+        MapMarkerIcon? icon, MapMarkerText? text,
+        double diameter = 16, MapMarkerAnchor anchor = MapMarkerAnchor.Center,
+        bool isVisible = true, int zIndex = 0,
+        MapOverlayColor? strokeColor = null, double strokeWidth = 0)
         : base(id, MapOverlayKind.Marker, isVisible, zIndex)
     {
         OverlayValidation.Position(position, nameof(position));
@@ -49,6 +57,8 @@ public sealed class MapMarker : MapOverlay
         Anchor = anchor;
         StrokeColor = strokeColor;
         StrokeWidth = strokeWidth;
+        Icon = icon;
+        Text = text;
     }
 
     public LngLat Position { get; }
@@ -57,6 +67,8 @@ public sealed class MapMarker : MapOverlay
     public MapOverlayColor? StrokeColor { get; }
     public double StrokeWidth { get; }
     public double Diameter { get; }
+    public MapMarkerIcon? Icon { get; }
+    public MapMarkerText? Text { get; }
 }
 
 public sealed class MapPolyline : MapOverlay

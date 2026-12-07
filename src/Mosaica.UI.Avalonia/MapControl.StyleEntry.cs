@@ -26,13 +26,47 @@ public sealed partial class MapControl
     private bool _styleInputApplied;
     private readonly HashSet<Task> _styleEntryTasks = [];
     private MapModel? _styleEntryModel;
+    private IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? _registeredMarkerImages;
+    internal IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? RegisteredMarkerImagesForTesting =>
+        _registeredMarkerImages;
     private OwnedMapContent? _styleEntryContent;
+    private Size? _styleEntryArrangedSize;
     internal StyleEntryFailure? LatestStyleEntryFailure { get; private set; }
     internal MapModel? StyleEntryModelForTesting => _styleEntryModel;
     internal AvaloniaMapPresentationAdapter? StyleEntryAdapterForTesting => _presentationAdapter;
     internal bool IsDesiredStyleEntryContent(MapContent content) => ReferenceEquals(_styleEntryModel?.Snapshot.Content, content);
     internal Func<Uri?, Task>? BeforeStyleEntryPublicationForTesting { get; set; }
     internal int StyleEntryPendingWorkForTesting { get { lock (_styleEntryTasks) return _styleEntryTasks.Count; } }
+    internal bool StyleEntryWaitingForViewportForTesting => _styleRequest?.Prepared is not null;
+
+    /// <summary>The map owned by this control. The caller does not start or dispose it.</summary>
+    public MapModel Map
+    {
+        get
+        {
+            EnsureUiThread();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return GetOrCreateStyleEntryModel(_styleEntryArrangedSize ?? Bounds.Size);
+        }
+    }
+
+    private MapModel GetOrCreateStyleEntryModel(Size size)
+    {
+        if (_styleEntryModel is { } existing) return existing;
+        var viewport = new MapViewport(size.Width, size.Height, GetRenderScaling());
+        var camera = new MapCamera(Center, Zoom);
+        var model = new MapModel(CreatePresentationAdapter(), camera, viewport);
+        model.BindOwnedOverlays(overlays =>
+        {
+            EnsureUiThread();
+            _registeredMarkerImages = SkiaMarkerAdornments.Prepare(overlays);
+        }, HitTestDisplayedOverlays);
+        model.AdapterApplyFailed += (_, snapshot) => ObserveMapLoadResult(snapshot, MapLoadState.Failed,
+            [new(MapLoadFailureKind.Rendering)], () => ReferenceEquals(model.Snapshot, snapshot));
+        _styleEntryModel = model;
+        _styleAppliedCamera = camera;
+        return model;
+    }
 
     public void SetMapStyle(MapStyle style)
     {
@@ -60,7 +94,21 @@ public sealed partial class MapControl
         CancelStyleRequest(clearLoadState: false);
         _styleEntryInput = input;
         _styleInputApplied = false;
-        if (!StartStyleRequestIfReady(Bounds.Size)) ClearLoadNotification();
+        if (!StartStyleRequestIfReady(_styleEntryArrangedSize ?? Bounds.Size)) ClearLoadNotification();
+    }
+
+    private void ResumeOrStartStyleEntry(Size size)
+    {
+        _styleEntryArrangedSize = size;
+        if (size.Width <= 0 || size.Height <= 0) return;
+        if (_styleRequest is { Prepared: { } candidate } request && IsCurrentStyleRequest(request))
+        {
+            request.Prepared = null;
+            var result = FinishStyleEntry(request, candidate, null);
+            if (result.Unused is { } unused) TrackStyleTask(CloseStyleContentAsync(unused));
+            if (result.Start is { } start) TrackStyleTask(ObserveStyleStartAsync(request.Id, start));
+        }
+        else StartStyleRequestIfReady(size);
     }
 
     private bool StartStyleRequestIfReady(Size size)
@@ -85,6 +133,12 @@ public sealed partial class MapControl
         _loadContent = null;
         if (clearLoadState) ClearLoadNotification();
         if (request is null) return;
+        if (request.Prepared is { } prepared)
+        {
+            request.Prepared = null;
+            TrackStyleTask(CloseStyleContentAsync(prepared));
+            return;
+        }
         try { request.Cancel.Cancel(); }
         catch (AggregateException) { /* The generation is already invalidated. */ }
     }
@@ -115,17 +169,7 @@ public sealed partial class MapControl
             var outcome = await Dispatcher.UIThread.InvokeAsync(() => FinishStyleEntry(request, candidate, fault));
             candidate = outcome.Unused;
             if (outcome.Start is { } start)
-            {
-                try { await start.ConfigureAwait(false); }
-                catch (Exception ex) when (!MapStyle.IsFatal(ex))
-                {
-                    await Dispatcher.UIThread.InvokeAsync(() =>
-                    {
-                        if (request.Id == _latestStyleEntryRequest && !_disposed && this.IsAttachedToVisualTree())
-                            RecordStyleEntryFailure(request.Id, ex, MapLoadFailureKind.Rendering);
-                    });
-                }
-            }
+                await ObserveStyleStartAsync(request.Id, start).ConfigureAwait(false);
         }
         finally
         {
@@ -134,10 +178,30 @@ public sealed partial class MapControl
         }
     }
 
+    private async Task ObserveStyleStartAsync(Guid requestId, Task start)
+    {
+        try { await start.ConfigureAwait(false); }
+        catch (Exception ex) when (!MapStyle.IsFatal(ex))
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (requestId == _latestStyleEntryRequest && !_disposed && this.IsAttachedToVisualTree())
+                    RecordStyleEntryFailure(requestId, ex, MapLoadFailureKind.Rendering);
+            });
+        }
+    }
+
     private (OwnedMapContent? Unused, Task? Start) FinishStyleEntry(MapStyleRequest request,
         OwnedMapContent? candidate, Exception? fault)
     {
         if (!IsCurrentStyleRequest(request)) return (candidate, null);
+        var size = _styleEntryArrangedSize ?? Bounds.Size;
+        if (fault is null && candidate is not null && _styleEntryModel?.Snapshot.IsRunning != true
+            && (size.Width <= 0 || size.Height <= 0))
+        {
+            request.Prepared = candidate;
+            return (null, null);
+        }
         _styleRequest = null;
         // Do not repeatedly retry a failure on subsequent layout passes.
         _styleInputApplied = true;
@@ -150,16 +214,13 @@ public sealed partial class MapControl
 
         try
         {
-            var model = _styleEntryModel;
-            if (model is null)
+            var model = GetOrCreateStyleEntryModel(size);
+            if (!model.Snapshot.IsRunning)
             {
-                var viewport = new MapViewport(Bounds.Width, Bounds.Height, GetRenderScaling());
                 var camera = new MapCamera(Center, Zoom);
-                model = new MapModel(CreatePresentationAdapter(), camera, viewport);
-                _styleEntryModel = model;
+                model.SetViewport(new(size.Width, size.Height, GetRenderScaling()));
+                model.SetCamera(camera);
                 _styleAppliedCamera = camera;
-                model.AdapterApplyFailed += (_, snapshot) => ObserveMapLoadResult(snapshot, MapLoadState.Failed,
-                    [new(MapLoadFailureKind.Rendering)], () => ReferenceEquals(model.Snapshot, snapshot));
             }
             _loadContent = candidate.Content;
             model.SetContent(candidate.Content);
@@ -207,6 +268,7 @@ public sealed partial class MapControl
         try { await Task.WhenAll(tasks).ConfigureAwait(false); }
         catch (Exception ex) { Interlocked.CompareExchange(ref _disposeFault, ex, null); }
         var model = Interlocked.Exchange(ref _styleEntryModel, null);
+        _registeredMarkerImages = null;
         if (model is not null)
         {
             try { await model.DisposeAsync().ConfigureAwait(false); }
@@ -225,6 +287,7 @@ public sealed partial class MapControl
     private sealed record StyleEntryInput(MapStyle? Style, Uri? Uri, MapStyleLoadOptions? Options);
     private sealed class MapStyleRequest(StyleEntryInput input)
     {
+        internal OwnedMapContent? Prepared { get; set; }
         internal StyleEntryInput Input { get; } = input;
         internal CancellationTokenSource Cancel { get; } = new();
         internal Guid Id { get; } = Guid.NewGuid();

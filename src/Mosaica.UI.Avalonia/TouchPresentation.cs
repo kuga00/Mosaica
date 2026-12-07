@@ -87,7 +87,8 @@ public sealed partial class MapControl
 
     private PresentationPacket? BorrowTouchRaster(PresentationPacket packet, MapSnapshot snapshot)
     {
-        if (packet.VisualOnly || packet.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
+        if (packet.VisualOnly || packet.WheelOverlay is not null
+            || packet.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
             || packet.Position.DeviceScale != GetRenderScaling()
             || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !SamePreviewInputs(basis, snapshot)
             || packet.Images.TryAcquire() is not { } lease) return null;

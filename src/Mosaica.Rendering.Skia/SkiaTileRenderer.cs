@@ -1317,7 +1317,7 @@ public sealed partial class SkiaTileRenderer :
         }
     }
 
-    private static bool IsDeviceScaledStartMatrix(SKMatrix matrix) =>
+    internal static bool IsDeviceScaledStartMatrix(SKMatrix matrix) =>
         float.IsFinite(matrix.ScaleX) && float.IsFinite(matrix.ScaleY)
         && float.IsFinite(matrix.SkewX) && float.IsFinite(matrix.SkewY)
         && float.IsFinite(matrix.TransX) && float.IsFinite(matrix.TransY)

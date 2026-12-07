@@ -47,6 +47,8 @@ public sealed partial class MapControl
     {
         if (!IsTouchAdapter(e)) return false;
         var p = e.GetPosition(this);
+        bool stoppedGlide = _touchGlide is not null;
+        bool stoppedPan = false;
         if (_disposed || !CanStartPointerInput()) return true;
         if (!_touch.HasContacts) StopTouchGlide();
         if (!_touch.HasContacts && TryActivateAttributionAt(p))
@@ -63,7 +65,8 @@ public sealed partial class MapControl
             _touchReservation = null;
             ResetWheelInput();
             CancelDoubleClickCandidate();
-            if (!EndPanInertia(commit: true, handToPress: true)) RetirePanForTouch();
+            stoppedPan = EndPanInertia(commit: true, handToPress: true);
+            if (!stoppedPan) RetirePanForTouch();
             if (!ReferenceEquals(_touchEpoch, epoch) || !ReferenceEquals(_presentationAdapter, adapter)
                 || adapter.ReadTouchCameraBasis() is not { } basis || basis.Snapshot.Viewport != TouchViewport())
             { ConsumeTouch(e); return true; }
@@ -73,9 +76,13 @@ public sealed partial class MapControl
             && _touch.Press(e.Pointer.Id, ToScreen(p), TouchTime(), current))
         {
             if (_touch.Count == 1 && !_touch.Suppressed && _touchPointers.Count == 0)
+            {
                 _touchFlickPosition = p;
+                _touchClickPress = e.Pointer.IsPrimary && !stoppedGlide && !stoppedPan ? BeginMapClick(e.Pointer, p) : null;
+            }
             else
             {
+                _touchClickPress = null;
                 _touchFlickPosition = null; // A pinch never becomes a flick on finger-up.
                 _touchFlickSamples.Clear();
             }
@@ -137,8 +144,12 @@ public sealed partial class MapControl
             ? _touchFlickSamples.AtRelease(time) : null;
         _touchFlickPosition = null;
         _touchFlickSamples.Clear();
+        bool singleTap = false;
         var tap = _touchBasis is { } basis
-            ? _touch.Release(pointer.Id, ToScreen(point), time, basis) : null;
+            ? _touch.Release(pointer.Id, ToScreen(point), time, basis, out singleTap) : null;
+        var click = _touchClickPress;
+        _touchClickPress = null;
+        var captured = ReferenceEquals(pointer.Captured, this);
         if (tap is null && epoch is not null && flick is { } motion
             && double.Hypot(motion.Displacement.X, motion.Displacement.Y) >= 4
             && (_touch.HasWork || _touchDisplay is { HasChanged: true }))
@@ -151,6 +162,8 @@ public sealed partial class MapControl
             else
                 ScheduleTouchMotion();
             TryFinishTouchPresentation();
+            if (singleTap && captured && click is not null && ReferenceEquals(click.Pointer, pointer))
+                FinishMapClick(click, 12);
         }
         ConsumeTouch(e);
         return true;
@@ -183,6 +196,7 @@ public sealed partial class MapControl
     {
         if (!_touchPointers.TryGetValue(pointer.Id, out var owned) || !ReferenceEquals(pointer, owned)
             || ReferenceEquals(pointer.Captured, this)) return;
+        _touchClickPress = null;
         _touchPointers.Remove(pointer.Id);
         ResetTouchFlick();
         _touch.AbortContacts();
@@ -194,6 +208,7 @@ public sealed partial class MapControl
 
     private void CancelTouch(bool releaseContacts)
     {
+        _touchClickPress = null;
         ResetTouchFlick();
         _touchEpoch = null;
         _touchReservation = null;

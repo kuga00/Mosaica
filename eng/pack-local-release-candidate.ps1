@@ -33,7 +33,7 @@ $packageSpecs = @(
     [pscustomobject]@{ Id = 'Mosaica.Style.Http'; Project = 'src/Mosaica.Style.Http/Mosaica.Style.Http.csproj'; Dependencies = @('Mosaica.Core', 'Mosaica.Style') },
     [pscustomobject]@{ Id = 'Mosaica.Rendering'; Project = 'src/Mosaica.Rendering/Mosaica.Rendering.csproj'; Dependencies = @('Mosaica.Core', 'Mosaica.Style') },
     [pscustomobject]@{ Id = 'Mosaica.Rendering.Skia'; Project = 'src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj'; Dependencies = @('Mosaica.Rendering') },
-    [pscustomobject]@{ Id = 'Mosaica.Hosting.Skia'; Project = 'src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj'; Dependencies = @('Mosaica.Control', 'Mosaica.Core', 'Mosaica.Style', 'Mosaica.Rendering', 'Mosaica.Rendering.Skia') },
+    [pscustomobject]@{ Id = 'Mosaica.Hosting.Skia'; Project = 'src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj'; Dependencies = @('Mosaica.Control', 'Mosaica.Control.Http', 'Mosaica.Control.PmTiles', 'Mosaica.Core', 'Mosaica.PmTiles.Http', 'Mosaica.PmTiles.Io', 'Mosaica.Style', 'Mosaica.Rendering', 'Mosaica.Rendering.Skia') },
     [pscustomobject]@{ Id = 'Mosaica.Control'; Project = 'src/Mosaica.Control/Mosaica.Control.csproj'; Dependencies = @('Mosaica.Core', 'Mosaica.Style', 'Mosaica.Rendering') },
     [pscustomobject]@{ Id = 'Mosaica.Control.Http'; Project = 'src/Mosaica.Control.Http/Mosaica.Control.Http.csproj'; Dependencies = @('Mosaica.Control', 'Mosaica.Style.Http', 'Mosaica.Core.Http') },
     [pscustomobject]@{ Id = 'Mosaica.Control.PmTiles'; Project = 'src/Mosaica.Control.PmTiles/Mosaica.Control.PmTiles.csproj'; Dependencies = @('Mosaica.Control', 'Mosaica.PmTiles') },

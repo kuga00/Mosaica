@@ -17,7 +17,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class HeadlessMapRendererCoreTests
 {
     [Fact]
-    public void A1_A9_E2AddsOnlyTheApprovedAtomicPublicSurfaceAndKeepsOneWayControlReference()
+    public void A1_A9_E2KeepsOneWayControlReferenceAndApprovedPublicTypes()
     {
         var assembly = typeof(MapSession).Assembly;
         Assert.Equal(
@@ -27,6 +27,8 @@ public sealed class HeadlessMapRendererCoreTests
                 typeof(HeadlessFrameReadiness), typeof(HeadlessMapRenderer),
                 typeof(HeadlessRenderOptions), typeof(HeadlessRenderResult),
                 typeof(MapFrame), typeof(MapFrameInvalidatedEventArgs), typeof(MapSession),
+                typeof(MapStyle), typeof(MapStyleLoadOptions), typeof(MapStyleLoadException),
+                typeof(MapResourceKind), typeof(IMapResourceResolver), typeof(MapRangeSource),
             }
                 .OrderBy(static type => type.FullName, StringComparer.Ordinal),
             assembly.GetExportedTypes()
@@ -2661,7 +2663,7 @@ public sealed class HeadlessMapRendererCoreTests
     private static HeadlessCoreRenderResult Result(MapSnapshot snapshot) =>
         new([137, 80, 78, 71], 16, 16, snapshot.Revision, snapshot.Attribution, true);
 
-    private static async Task<MapSnapshot> SnapshotAsync(
+    internal static async Task<MapSnapshot> SnapshotAsync(
         MapContent content,
         double width,
         double height,

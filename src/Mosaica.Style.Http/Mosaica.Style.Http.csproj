@@ -11,5 +11,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Mosaica.Style.Http.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Hosting.Skia" />
   </ItemGroup>
 </Project>

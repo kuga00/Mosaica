@@ -18,6 +18,7 @@ public sealed class HttpStyleAssetResolver : IStyleAssetResolver
     private readonly HttpClient _client;
     private readonly HttpStyleAssetResolverOptions _options;
     private readonly Func<Uri, HttpRequestMessage> _requestFactory;
+    private readonly Func<string, string, Uri> _resolveUri;
 
     public HttpStyleAssetResolver(
         HttpClient client,
@@ -29,11 +30,13 @@ public sealed class HttpStyleAssetResolver : IStyleAssetResolver
     internal HttpStyleAssetResolver(
         HttpClient client,
         HttpStyleAssetResolverOptions? options,
-        Func<Uri, HttpRequestMessage> requestFactory)
+        Func<Uri, HttpRequestMessage> requestFactory,
+        Func<string, string, Uri>? resolveUri = null)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
         _options = options ?? HttpStyleAssetResolverOptions.Default;
         _requestFactory = requestFactory ?? throw new ArgumentNullException(nameof(requestFactory));
+        _resolveUri = resolveUri ?? ResolveHttpUri;
     }
 
     public ValueTask<StyleAssetResult> ResolveAsync(
@@ -62,7 +65,7 @@ public sealed class HttpStyleAssetResolver : IStyleAssetResolver
         try
         {
             var expanded = ExpandGlyphTemplate(request.OriginalReference, request.FontStack, request.Range);
-            uri = ResolveHttpUri(expanded, request.Base.Value);
+            uri = _resolveUri(expanded, request.Base.Value);
         }
         catch (Exception exception) when (IsLocalValidationException(exception))
         {
@@ -80,7 +83,7 @@ public sealed class HttpStyleAssetResolver : IStyleAssetResolver
         int limit;
         try
         {
-            uri = ResolveHttpUri(request.OriginalReference, request.Base.Value);
+            uri = _resolveUri(request.OriginalReference, request.Base.Value);
             var suffix = GetSpriteSuffix(request.ArtifactKind, request.PixelRatio);
             uri = AppendPathSuffix(uri, suffix);
             limit = request.ArtifactKind is SpriteArtifactKind.Json

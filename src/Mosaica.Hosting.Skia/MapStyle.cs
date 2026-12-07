@@ -1,0 +1,224 @@
+using System.Text;
+using Mosaica.Core.Sources;
+using Mosaica.Core.Http;
+using Mosaica.Style;
+
+namespace Mosaica.Hosting.Skia;
+
+public sealed class MapStyle
+{
+    internal const int MaxStyleBytes = 16 * 1024 * 1024;
+
+    internal StyleDocumentContext Context { get; }
+    internal MapStyleLoadOptions Options { get; }
+    internal IReadOnlyList<MapStyleSourcePlan> Sources { get; }
+
+    private MapStyle(StyleDocumentContext context, MapStyleLoadOptions options, IReadOnlyList<MapStyleSourcePlan> sources)
+        => (Context, Options, Sources) = (context, options, sources);
+
+    public static async ValueTask<MapStyle> LoadAsync(Uri styleUri, MapStyleLoadOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(styleUri);
+        ValidateUri(styleUri, nameof(styleUri));
+        cancellationToken.ThrowIfCancellationRequested();
+        options ??= new();
+        Uri basis = styleUri;
+        byte[] bytes;
+        try
+        {
+            var router = new MapResourceRouter(options);
+            var physical = router.Map(styleUri);
+            using var request = new HttpRequestMessage(HttpMethod.Get, styleUri);
+            using var response = await router.FetchAsync(MapResourceKind.Style, request, physical, cancellationToken)
+                .ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            if (physical.Equals(styleUri) && MapResourceRouter.IsHttp(styleUri) && response.RequestMessage?.RequestUri is { } effective)
+            {
+                if (!MapResourceRouter.IsHttp(effective) || effective.Fragment.Length != 0
+                    || styleUri.Scheme == "https" && effective.Scheme != "https")
+                    throw new HttpRequestException("The style response reported an unsupported final URI.");
+                basis = effective;
+            }
+            var length = response.Content.Headers.ContentLength;
+            if (length > MaxStyleBytes) throw StyleTooLarge();
+            using var buffer = new StyleBuffer((int)(length ?? 0));
+            // Stream into our bounded destination. ReadAsStreamAsync can first
+            // buffer the entire response for a custom HttpContent implementation.
+            await response.Content.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+            bytes = buffer.ToArray();
+        }
+        catch (Exception ex) when (!IsFatal(ex))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new MapStyleLoadException(styleUri, reading: true, ex);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        return ParseCore(bytes, basis, styleUri, options, cancellationToken);
+    }
+
+    public static ValueTask<MapStyle> LoadFileAsync(string absolutePath, MapStyleLoadOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(absolutePath);
+        if (!Path.IsPathFullyQualified(absolutePath)) throw new ArgumentException("The style path must be absolute.", nameof(absolutePath));
+        return LoadAsync(new Uri(Path.GetFullPath(absolutePath), UriKind.Absolute), options, cancellationToken);
+    }
+
+    public static MapStyle Parse(string json, Uri? baseUri = null, MapStyleLoadOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        if (baseUri is not null) ValidateUri(baseUri, nameof(baseUri));
+        return ParseCore(Encoding.UTF8.GetBytes(json), baseUri, baseUri, options ?? new(), default);
+    }
+
+    internal ValueTask<OwnedMapContent> BuildContentAsync(CancellationToken token) => MapContentAssembler.BuildAsync(this, token);
+
+    private static MapStyle ParseCore(ReadOnlySpan<byte> json, Uri? basis, Uri? source, MapStyleLoadOptions options,
+        CancellationToken token)
+    {
+        try
+        {
+            var context = StyleDocumentContext.Load(json, new StyleBaseLocation(basis?.AbsoluteUri ?? ""));
+            var skipped = context.Style.Diagnostics.FirstOrDefault(d =>
+                d.Scope == RecoveryScope.Source && d.Disposition == DiagnosticDisposition.SkipSource);
+            if (skipped is not null)
+                throw new StyleCompileException(skipped.Code, skipped.JsonPath, skipped.Message);
+            if (context.Style.Glyphs is { } glyph) _ = MapResourceRouter.Resolve(glyph, basis);
+            if (context.Style.Sprite is { } sprite) _ = MapResourceRouter.Resolve(sprite, basis);
+            var plans = context.Style.Sources.Select(s => MapStyleSourcePlan.Create(s, basis)).ToArray();
+            token.ThrowIfCancellationRequested();
+            return new(context, options, plans);
+        }
+        catch (Exception ex) when (!IsFatal(ex))
+        {
+            token.ThrowIfCancellationRequested();
+            throw new MapStyleLoadException(source, reading: false, ex);
+        }
+    }
+
+    internal static bool IsFatal(Exception ex) => ex is OutOfMemoryException or StackOverflowException or AccessViolationException;
+
+    private static void ValidateUri(Uri uri, string name)
+    {
+        if (!MapResourceRouter.IsFileOrHttp(uri) || uri.Fragment.Length != 0)
+            throw new ArgumentException("The style URI must be an absolute HTTP(S) or file URI without a fragment.", name);
+    }
+
+    private static InvalidDataException StyleTooLarge() =>
+        new($"The style document exceeds the {MaxStyleBytes}-byte limit.");
+
+    private sealed class StyleBuffer(int capacity) : Stream
+    {
+        private readonly MemoryStream _bytes = new(capacity);
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        internal byte[] ToArray() => _bytes.ToArray();
+
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (buffer.Length > MaxStyleBytes - _bytes.Length) throw StyleTooLarge();
+            int required = (int)_bytes.Length + buffer.Length;
+            if (required > _bytes.Capacity)
+                _bytes.Capacity = Math.Min(MaxStyleBytes, Math.Max(required, Math.Max(256, _bytes.Capacity * 2)));
+            _bytes.Write(buffer);
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _bytes.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+}
+
+internal enum MapStyleSourceKind { PmTiles, TileJson, HttpTiles }
+
+internal sealed record MapStyleSourcePlan(StyleSourceDeclaration Source, MapStyleSourceKind Kind,
+    Uri? Uri, TileUriTemplate? Template)
+{
+    private const string ArchiveScheme = "pmtiles://";
+    private const string ArchiveTemplate = "/{z}/{x}/{y}";
+
+    internal static MapStyleSourcePlan Create(StyleSourceDeclaration source, Uri? basis)
+    {
+        try
+        {
+            var descriptor = source.Reference;
+            var url = descriptor.SingleReference;
+            var count = descriptor.TileTemplates.Count;
+            if (count > 1 || url is not null && count > 0)
+                throw new NotSupportedException("Use exactly one source URL or one tile template, not both.");
+            var raw = url ?? (count == 1 ? descriptor.TileTemplates[0] : throw new ArgumentException("Missing source reference."));
+            if (raw.StartsWith(ArchiveScheme, StringComparison.OrdinalIgnoreCase))
+            {
+                var inner = raw[ArchiveScheme.Length..];
+                if (inner.Contains('#')) throw new ArgumentException("PMTiles archive URIs do not accept fragments.");
+                if (url is null)
+                {
+                    int q = inner.IndexOf('?');
+                    var path = q < 0 ? inner : inner[..q];
+                    if (!path.EndsWith(ArchiveTemplate, StringComparison.Ordinal))
+                        throw new NotSupportedException("A PMTiles template must end with /{z}/{x}/{y}.");
+                    inner = path[..^ArchiveTemplate.Length] + (q < 0 ? "" : inner[q..]);
+                }
+                if (inner.Length == 0 || inner.StartsWith('?') || inner.Contains('{') || inner.Contains('}'))
+                    throw new ArgumentException("The PMTiles archive path is invalid.");
+                var archive = MapResourceRouter.Resolve(inner, basis);
+                if (!MapResourceRouter.IsFileOrHttp(archive)) throw new NotSupportedException("Unsupported PMTiles archive URI.");
+                return new(source, MapStyleSourceKind.PmTiles, archive, null);
+            }
+            if (url is not null)
+            {
+                var uri = MapResourceRouter.Resolve(url, basis);
+                if (uri.Scheme != "https" || uri.Fragment.Length != 0)
+                    throw new NotSupportedException("TileJSON requires an absolute HTTPS URI without a fragment.");
+                return new(source, MapStyleSourceKind.TileJson, uri, null);
+            }
+            var template = ResolveTemplate(raw, basis);
+            _ = new HttpTileEndpoint(template);
+            return new(source, MapStyleSourceKind.HttpTiles, null, template);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or UriFormatException)
+        {
+            throw new StyleCompileException(StyleErrorCode.Unsupported, $"sources.{source.Id}", ex.Message, ex);
+        }
+    }
+
+    private static TileUriTemplate ResolveTemplate(string raw, Uri? basis)
+    {
+        if (!raw.StartsWith('/') && Uri.TryCreate(raw, UriKind.Absolute, out _)) return new TileUriTemplate(raw);
+        // URI resolution must not escape the template's braces.
+        var keys = new[] { "{z}", "{x}", "{y}" };
+        var markers = keys.Select((_, index) => $"mos-template-{index}-value").ToArray();
+        if (markers.Any(marker => raw.Contains(marker, StringComparison.Ordinal) ||
+            basis?.AbsoluteUri.Contains(marker, StringComparison.Ordinal) == true))
+            throw new ArgumentException("A tile template uses a reserved marker.");
+        for (int i = 0; i < keys.Length; i++) raw = raw.Replace(keys[i], markers[i], StringComparison.Ordinal);
+        if (raw.Contains('{') || raw.Contains('}')) throw new ArgumentException("Unsupported tile placeholder.");
+        var resolved = MapResourceRouter.Resolve(raw, basis).AbsoluteUri;
+        for (int i = 0; i < keys.Length; i++) resolved = resolved.Replace(markers[i], keys[i], StringComparison.Ordinal);
+        return new TileUriTemplate(resolved);
+    }
+}

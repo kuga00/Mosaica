@@ -22,7 +22,7 @@ public sealed class PublicApiAllowlistTests
     }
 
     [Fact]
-    public void E2HostingSurfaceAddsOnlyTheAtomicHeadlessContract()
+    public void HostingSurfaceContainsOnlyTheApprovedHeadlessAndStyleContracts()
     {
         var actual = typeof(MapSession).Assembly
             .GetExportedTypes()
@@ -42,6 +42,8 @@ public sealed class PublicApiAllowlistTests
                 typeof(MapFrame),
                 typeof(MapFrameInvalidatedEventArgs),
                 typeof(MapSession),
+                typeof(MapStyle), typeof(MapStyleLoadOptions), typeof(MapStyleLoadException),
+                typeof(MapResourceKind), typeof(IMapResourceResolver), typeof(MapRangeSource),
             }.OrderBy(static type => type.FullName, StringComparer.Ordinal),
             actual);
     }
@@ -116,7 +118,7 @@ public sealed class PublicApiAllowlistTests
     }
 
     [Fact]
-    public void E1ProjectGraphAddsControlOnlyInTheHostingDirection()
+    public void ProjectGraphKeepsStyleAssemblyInTheHostingDirection()
     {
         var root = FindRepositoryRoot();
         static string[] References(string path) => XDocument.Load(path)
@@ -126,7 +128,8 @@ public sealed class PublicApiAllowlistTests
             .ToArray();
 
         Assert.Equal(
-            new[] { "Mosaica.Control", "Mosaica.Core", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style" },
+            new[] { "Mosaica.Control", "Mosaica.Control.Http", "Mosaica.Control.PmTiles", "Mosaica.Core",
+                "Mosaica.PmTiles.Http", "Mosaica.PmTiles.Io", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style" },
             References(Path.Combine(root, "src", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.csproj")));
         Assert.DoesNotContain("Mosaica.Hosting.Skia",
             References(Path.Combine(root, "src", "Mosaica.Control", "Mosaica.Control.csproj")));

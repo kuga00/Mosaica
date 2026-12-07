@@ -1212,6 +1212,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
     private void ApplyOnUi(MapSnapshot snapshot, CancellationToken cancellationToken)
     {
+        if (snapshot.Content is { } content && OwnedMapContent.Find(content) is not null
+            && !_control.IsDesiredStyleEntryContent(content)) return;
         var (applyAttempt, ownsApplyAttempt) = BeginApplyAttempt(snapshot);
         try
         {
@@ -1386,7 +1388,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 snapshot.Content.Style.Style,
                 snapshot.Content.RuntimeBinding,
                 bindings,
-                correlation);
+                correlation,
+                OwnedMapContent.Find(snapshot.Content));
             if (!IsCurrentApply(applyAttempt)) return;
             lock (_gate)
             {

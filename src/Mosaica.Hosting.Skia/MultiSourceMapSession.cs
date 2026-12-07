@@ -25,6 +25,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private readonly TaskCompletionSource _disposeCompletion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<Task> _retirements = [];
+    private readonly Dictionary<Task, OwnedMapContent> _ownedBranchRetirements = [];
+    private OwnedMapContent? _contentOwner;
+    private OwnedMapContent.AsyncLease? _contentLease;
     private Exception? _firstRetirementFault;
     private Task? _lastRetirementCompletionForTesting;
     private Task? _lastRetirementTrackingCompletionForTesting;
@@ -343,7 +346,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         CompiledStyle style,
         StyleRuntimeBinding runtimeBinding,
         IReadOnlyList<MultiSourceBranchBinding> bindings,
-        R0SubmissionCorrelation correlation)
+        R0SubmissionCorrelation correlation,
+        OwnedMapContent? owner = null)
     {
         ArgumentNullException.ThrowIfNull(style);
         ArgumentNullException.ThrowIfNull(runtimeBinding);
@@ -400,11 +404,14 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         Action? geometryCacheCleanup = null;
         StyleAssetSnapshotResolver? candidateSnapshot = null;
         var snapshotCommitted = false;
+        OwnedMapContent.AsyncLease? incomingLease = null;
+        OwnedContentRetirement? ownerRetirement = null;
         lock (_gate)
         {
             try
             {
                 ThrowIfDisposedLocked();
+                if (!ReferenceEquals(owner, _contentOwner)) incomingLease = owner?.Acquire();
                 var nextGeneration = checked(_generation + 1);
                 candidateSnapshot = new StyleAssetSnapshotResolver(runtimeBinding.AssetResolver);
                 candidate = _running
@@ -453,6 +460,16 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         submittedEvent = capture;
                 }
                 retirement = RegisterRetirementLocked(retired, retiredRuntime);
+                if (!ReferenceEquals(owner, _contentOwner))
+                {
+                    if (_contentLease is { } previousLease)
+                        ownerRetirement = RegisterOwnerRetirementLocked(previousLease,
+                            _ownedBranchRetirements.Where(pair => ReferenceEquals(pair.Value, _contentOwner))
+                                .Select(pair => pair.Key).ToArray());
+                    _contentOwner = owner;
+                    _contentLease = incomingLease;
+                    incomingLease = null;
+                }
             }
             catch (Exception exception)
             {
@@ -461,6 +478,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 {
                     rollback ??= RegisterRetirementLocked(candidate.Branches, candidate.Runtime);
                 }
+                if (incomingLease is not null)
+                    ownerRetirement = RegisterOwnerRetirementLocked(incomingLease,
+                        rollback is null ? [] : [rollback.Completion]);
                 failure = ExceptionDispatchInfo.Capture(exception);
             }
         }
@@ -468,6 +488,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         {
             rollback?.Start();
             retirement?.Start();
+            ownerRetirement?.Start();
             geometryCacheCleanup?.Invoke();
             failure?.Throw();
         }
@@ -1573,6 +1594,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             _retirementCleanupObserverForTesting,
             _retirementCleanupFailureForTesting);
         _retirements.Add(retirement.Completion);
+        if (_contentOwner is { } owner) _ownedBranchRetirements.Add(retirement.Completion, owner);
         _lastRetirementCompletionForTesting = retirement.Completion;
         _lastRetirementTrackingCompletionForTesting = retirement.TrackingCompletion;
         _ = retirement.Completion.ContinueWith(
@@ -1586,6 +1608,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                             ?? completed.Exception;
                     }
                     _retirements.Remove(completed);
+                    _ownedBranchRetirements.Remove(completed);
                 }
                 retirement.MarkTrackingCompleted();
             },
@@ -1597,6 +1620,21 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         return retirement;
     }
 
+    private OwnedContentRetirement RegisterOwnerRetirementLocked(OwnedMapContent.AsyncLease lease, Task[] drains)
+    {
+        var retirement = new OwnedContentRetirement(lease, drains);
+        _retirements.Add(retirement.Completion);
+        _ = retirement.Completion.ContinueWith(completed =>
+        {
+            lock (_gate)
+            {
+                if (completed.IsFaulted) _firstRetirementFault ??= completed.Exception?.InnerException;
+                _retirements.Remove(completed);
+            }
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return retirement;
+    }
+
     public ValueTask DisposeAsync()
     {
         _tileLayerContext?.ThrowIfPresentationReentry();
@@ -1605,6 +1643,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         Task[] prior;
         Task[] linePhaseDrains;
         Task[] monitors;
+        OwnedMapContent.AsyncLease? contentLease;
         lock (_gate)
         {
             if (_disposed) return new ValueTask(_disposeCompletion.Task);
@@ -1620,6 +1659,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             runtime = _runtime;
             prior = _retirements.ToArray();
             monitors = _liveBranchMonitors.Keys.ToArray();
+            contentLease = _contentLease;
+            _contentLease = null;
+            _contentOwner = null;
             _branches = [];
             _branchMonitorTasks = [];
             _runtime = null;
@@ -1629,7 +1671,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             _currentR0Correlation = default;
         }
         _lifetime.Cancel();
-        _ = DisposeCoreAsync(branches, runtime, prior, linePhaseDrains, monitors);
+        _ = DisposeCoreAsync(branches, runtime, prior, linePhaseDrains, monitors, contentLease);
         return new ValueTask(_disposeCompletion.Task);
     }
 
@@ -1638,7 +1680,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         SymbolPreparationRuntime? runtime,
         Task[] prior,
         Task[] linePhaseDrains,
-        Task[] monitors)
+        Task[] monitors, OwnedMapContent.AsyncLease? contentLease)
     {
         Exception? firstFault = null;
         Exception? monitorFault = null;
@@ -1685,6 +1727,11 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         catch (Exception exception) { firstFault ??= exception; }
         finally
         {
+            if (contentLease is not null)
+            {
+                try { await contentLease.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception exception) { firstFault ??= exception; }
+            }
             lock (_gate) _retirements.RemoveAll(static task => task.IsCompleted);
             try { DisposeGeometryRasterCache(); }
             catch (Exception exception) { firstFault ??= exception; }
@@ -1736,6 +1783,25 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             if (_geometryCacheDisposed) return;
             _geometryCacheDisposed = true;
             _geometryRasterCache.Dispose();
+        }
+    }
+
+    private sealed class OwnedContentRetirement(OwnedMapContent.AsyncLease lease, Task[] drains)
+    {
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task Completion => _completion.Task;
+        internal void Start() => _ = RunAsync();
+
+        private async Task RunAsync()
+        {
+            try { await Task.WhenAll(drains).ConfigureAwait(false); }
+            catch (Exception) { /* Branch retirement tracks its own failure. */ }
+            try
+            {
+                await lease.DisposeAsync().ConfigureAwait(false);
+                _completion.TrySetResult();
+            }
+            catch (Exception ex) { _completion.TrySetException(ex); }
         }
     }
 

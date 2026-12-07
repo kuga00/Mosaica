@@ -271,6 +271,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         StyleRuntimeBindingProperty.Changed.AddClassHandler<MapControl>(
             static (control, args) => control.OnStyleRuntimeBindingChanged(args));
         SourceProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnSourceChanged(args));
+        StyleUriProperty.Changed.AddClassHandler<MapControl>(static (control, _) => control.OnStyleUriChanged());
+        StyleLoadOptionsProperty.Changed.AddClassHandler<MapControl>(static (control, _) => control.OnStyleLoadOptionsChanged());
         IsTileVisibilityDiagnosticsEnabledProperty.Changed.AddClassHandler<MapControl>(
             static (control, args) => control.OnTileVisibilityDiagnosticsEnabledChanged(args));
     }
@@ -812,6 +814,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         var arranged = base.ArrangeOverride(finalSize);
         ArrangeCompositionPresentation(arranged);
         UpdatePresentationViewport(new SizeD(arranged.Width, arranged.Height), GetRenderScaling());
+        StartStyleRequestIfReady(arranged);
         return arranged;
     }
 
@@ -824,6 +827,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         base.OnAttachedToVisualTree(e);
+        StartStyleRequestIfReady(Bounds.Size);
         if (!EndPanInertia(commit: false)) ResetWheelInput();
         if (AttachPresentationAdapter())
         {
@@ -851,6 +855,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         StopPointerInteraction(refreshCoverage: false);
+        CancelStyleRequest();
         if (DetachPresentationAdapter())
         {
             RequestInvalidate();
@@ -1233,6 +1238,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         StopPointerInteraction(refreshCoverage: false);
         EndCompositionPresentation(PresentationInvalidation.Dispose);
         _disposed = true;
+        CancelStyleRequest();
 
         NotifyPresentationControlDisposed();
 
@@ -1268,6 +1274,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
         finally
         {
+            await DisposeStyleEntryAsync().ConfigureAwait(false);
             var correlationCollector = Interlocked.Exchange(ref _r0CorrelationCollector, null);
             try
             {

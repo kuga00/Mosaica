@@ -9,17 +9,20 @@ public sealed partial class App : Application
     private readonly SampleOptions? _options;
     private readonly string? _usageError;
     private readonly bool _retainedTileExperiment;
+    private readonly StyleEntryOptions? _styleEntry;
 
     public App()
         : this(null, null)
     {
     }
 
-    internal App(SampleOptions? options, string? usageError, bool retainedTileExperiment = false)
+    internal App(SampleOptions? options, string? usageError, bool retainedTileExperiment = false,
+        StyleEntryOptions? styleEntry = null)
     {
         _options = options;
         _usageError = usageError;
         _retainedTileExperiment = retainedTileExperiment;
+        _styleEntry = styleEntry;
     }
 
     public override void Initialize() => AvaloniaXamlLoader.Load(this);
@@ -28,6 +31,12 @@ public sealed partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
+            if (_styleEntry is { } styleEntry)
+            {
+                desktop.MainWindow = new StyleEntryWindow(styleEntry);
+                base.OnFrameworkInitializationCompleted();
+                return;
+            }
             if (_retainedTileExperiment)
             {
                 desktop.MainWindow = new RetainedTileExperimentWindow();

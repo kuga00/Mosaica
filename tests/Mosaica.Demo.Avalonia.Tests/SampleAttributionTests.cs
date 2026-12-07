@@ -3309,7 +3309,7 @@ public sealed class SampleAttributionTests
             "--zoom", "<zoom>",
         ];
         private const string CanonicalLocalReleaseCandidateScriptSha256 =
-            "90b03adb35c298a50ec71081a1c61c9e97d1ff83cd96ce3d08a8917c909e1380";
+            "74919d7b6255969a663e5e52767161172bd123e733f49bd6fd4622c539a30051";
 
         internal static void AssertRootReadme(string text)
         {

@@ -218,11 +218,19 @@ public sealed class MapContent
 {
     public MapContent(IReadOnlyList<MapSourceBinding> sources, MapStyleBinding style, StyleRuntimeBinding runtimeBinding,
         IReadOnlyList<MapAssetBinding> assets, AttributionPolicy attributionPolicy)
+        : this(sources, style, runtimeBinding, assets, attributionPolicy, includeUnusedDeclarations: false) { }
+
+    internal static MapContent FromStyle(IReadOnlyList<MapSourceBinding> sources, MapStyleBinding style,
+        StyleRuntimeBinding runtimeBinding, IReadOnlyList<MapAssetBinding> assets) =>
+        new(sources, style, runtimeBinding, assets, AttributionPolicy.AllowUnknown, includeUnusedDeclarations: true);
+
+    private MapContent(IReadOnlyList<MapSourceBinding> sources, MapStyleBinding style, StyleRuntimeBinding runtimeBinding,
+        IReadOnlyList<MapAssetBinding> assets, AttributionPolicy attributionPolicy, bool includeUnusedDeclarations)
     {
         Sources = MapSourceBinding.Snapshot(sources); Style = style ?? throw new ArgumentNullException(nameof(style));
         RuntimeBinding = runtimeBinding ?? throw new ArgumentNullException(nameof(runtimeBinding));
         Assets = MapSourceBinding.Snapshot(assets); AttributionPolicy = AttributionValidation.Enum(attributionPolicy, nameof(attributionPolicy));
-        Validate();
+        Validate(includeUnusedDeclarations);
     }
 
     public IReadOnlyList<MapSourceBinding> Sources { get; }
@@ -255,7 +263,7 @@ public sealed class MapContent
         return (Array.AsReadOnly(visible), AttributionAggregator.Resolve(requirements, contributions, AttributionPolicy));
     }
 
-    private void Validate()
+    private void Validate(bool includeUnusedDeclarations)
     {
         if (Sources.Count == 0 && (Style.Style.Layers.Count != 0 || Style.Style.Backgrounds.Count == 0))
             throw new ArgumentException("At least one source binding is required unless the style contains only supported backgrounds.", nameof(Sources));
@@ -268,7 +276,9 @@ public sealed class MapContent
             throw new ArgumentException("Source key or contribution does not match its binding.", nameof(Sources));
         if (Sources.Select(source => source.StyleSourceId).Distinct(StringComparer.Ordinal).Count() != Sources.Count
             || Sources.Select(source => source.ResourceKey.BindingId).Distinct().Count() != Sources.Count) throw new ArgumentException("Source bindings must be unique.", nameof(Sources));
-        var referenced = Style.Style.Layers.Select(layer => layer.SourceId).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        var layerSources = Style.Style.Layers.Select(layer => layer.SourceId);
+        var referenced = (includeUnusedDeclarations ? Style.Style.Sources.Select(source => source.Id).Concat(layerSources)
+            : layerSources).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         var bound = Sources.Select(source => source.StyleSourceId).Order(StringComparer.Ordinal).ToArray();
         if (!referenced.SequenceEqual(bound, StringComparer.Ordinal)) throw new ArgumentException("Source bindings must exactly cover compiled layers.", nameof(Sources));
         ValidateAsset(AttributionResourceKind.Glyphs, Style.Style.Glyphs);

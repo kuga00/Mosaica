@@ -14,7 +14,16 @@ public static class TileJsonMapSourceBinding
         CompiledStyle style,
         string styleSourceId,
         HttpMvtTileSourceOptions? sourceOptions,
-        IReadOnlyList<AttributionDeclarationInput> callerInputs)
+        IReadOnlyList<AttributionDeclarationInput> callerInputs) =>
+        CreateCore(tileClient, document, style, styleSourceId, sourceOptions, callerInputs, null);
+
+    internal static TileJsonBoundSource CreateResolved(HttpClient tileClient, TileJsonDocument document,
+        CompiledStyle style, string styleSourceId, Uri expectedRequest) =>
+        CreateCore(tileClient, document, style, styleSourceId, null, [], expectedRequest);
+
+    private static TileJsonBoundSource CreateCore(HttpClient tileClient, TileJsonDocument document,
+        CompiledStyle style, string styleSourceId, HttpMvtTileSourceOptions? sourceOptions,
+        IReadOnlyList<AttributionDeclarationInput> callerInputs, Uri? expectedRequest)
     {
         ArgumentNullException.ThrowIfNull(tileClient);
         ArgumentNullException.ThrowIfNull(document);
@@ -30,11 +39,12 @@ public static class TileJsonMapSourceBinding
             ?? throw new ArgumentException("Style source id is not present in the style.", nameof(styleSourceId));
         if (declaration.Reference.TileTemplates.Count != 0)
             throw new NotSupportedException("A style source with inline tiles cannot be bound through TileJSON.");
-        if (declaration.Reference.SingleReference is null
-            || !string.Equals(
+        if (declaration.Reference.SingleReference is null ||
+            (expectedRequest is not null ? !expectedRequest.Equals(document.RequestUri) :
+            !string.Equals(
                 declaration.Reference.SingleReference,
                 document.RequestUri.OriginalString,
-                StringComparison.Ordinal))
+                StringComparison.Ordinal)))
             throw new ArgumentException("The style source URL does not match the TileJSON request URI.", nameof(document));
         if (document.Tiles.Count != 1)
             throw new NotSupportedException("Exactly one TileJSON tile template is supported.");
@@ -75,7 +85,7 @@ public static class TileJsonMapSourceBinding
         return new TileJsonBoundSource(source, binding);
     }
 
-    private static int ExactZoom(double value, string parameterName)
+    internal static int ExactZoom(double value, string parameterName)
     {
         if (!double.IsFinite(value)
             || value != Math.Truncate(value)

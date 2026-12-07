@@ -1,0 +1,7 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:maps="using:Mosaica.UI.Avalonia"
+        x:Class="Mosaica.UI.Avalonia.Tests.MapStyleEntryWindow"
+        Width="100" Height="80">
+  <maps:MapControl Name="FixtureMap" StyleUri="https://maps.example/unused.json" />
+</Window>

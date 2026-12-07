@@ -9,5 +9,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Mosaica.Control.Http.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Hosting.Skia" />
   </ItemGroup>
 </Project>

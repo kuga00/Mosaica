@@ -1,12 +1,12 @@
 namespace Mosaica.Style;
 
-public enum StyleAssetResourceKind
+internal enum StyleAssetResourceKind
 {
     Glyphs = 0,
     Sprite = 1,
 }
 
-public sealed class StyleAssetAttributionMetadata
+internal sealed class StyleAssetAttributionMetadata
 {
     public StyleAssetAttributionMetadata(
         StyleAssetResourceKind kind,
@@ -53,7 +53,7 @@ public sealed class StyleAssetAttributionMetadata
         value is null ? null : ValidateText(value, parameterName);
 }
 
-public interface IStyleAssetAttributionProvider
+internal interface IStyleAssetAttributionProvider
 {
     bool TryGetAttributionMetadata(
         StyleAssetResourceKind kind,

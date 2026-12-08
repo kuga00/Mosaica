@@ -1,7 +1,7 @@
 namespace Mosaica.PmTiles;
 
 /// <summary>Compression identifiers used by PMTiles v3.</summary>
-public enum PmTilesCompression : byte
+internal enum PmTilesCompression : byte
 {
     Unknown = 0,
     None = 1,

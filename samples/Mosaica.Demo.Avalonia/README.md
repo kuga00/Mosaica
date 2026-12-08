@@ -1,5 +1,7 @@
 # Mosaica Avalonia source example
 
+> この Demo は既存の開発・診断用です。以下の内部組み立て手順は、配布パッケージから使える公開 API の例ではありません。
+
 このディレクトリは canonical source example です。公開 API の組み立て方を読み取り、利用者の
 アプリへコピーできます。sample executable は not packaged であり、not release-ready です。
 NuGet、バイナリ、地図データ、Style、glyph、sprite の配布を宣言するものではありません。

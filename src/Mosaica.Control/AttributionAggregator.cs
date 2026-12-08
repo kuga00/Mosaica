@@ -1,6 +1,6 @@
 namespace Mosaica.Control;
 
-public static class AttributionAggregator
+internal static class AttributionAggregator
 {
     public static AttributionResolution Resolve(
         IReadOnlyList<AttributionRequirement> requirements,

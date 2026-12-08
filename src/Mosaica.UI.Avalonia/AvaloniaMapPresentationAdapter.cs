@@ -2315,7 +2315,7 @@ public sealed partial class MapControl
         => CreatePresentationAdapterCore();
 
     /// <summary>Creates the framework-neutral presentation adapter owned by a MapModel.</summary>
-    public IMapPresentationAdapter CreatePresentationAdapter()
+    internal IMapPresentationAdapter CreatePresentationAdapter()
         => CreatePresentationAdapterCore();
 
     private AvaloniaMapPresentationAdapter CreatePresentationAdapterCore()

@@ -15,9 +15,10 @@ public sealed class RuntimeDiagnosticNormalizationTests
     [InlineData(1, FailureKind.PropertyTypeMismatch, "layers[3].layout.icon-image")]
     public void A7_SymbolFailuresNormalizeToFeatureSkipLabelDiagnostics(
         int roleValue,
-        FailureKind failureKind,
+        object failureKindValue,
         string expectedPath)
     {
+        var failureKind = (FailureKind)failureKindValue;
         var role = (SymbolDiagnosticRole)roleValue;
         var occurrence = SymbolRuntimeDiagnosticFactory.Create(3, role, failureKind);
         var diagnostic = occurrence.Diagnostic;

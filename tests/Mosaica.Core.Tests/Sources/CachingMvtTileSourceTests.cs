@@ -24,8 +24,9 @@ public class CachingMvtTileSourceTests
     [InlineData(NoDataReason.Empty, true)]
     [InlineData(NoDataReason.OutOfBounds, false)]
     [InlineData(NoDataReason.OutOfZoomRange, false)]
-    public async Task NoData_IsCachedOnlyWhenItCameFromTheServer(NoDataReason reason, bool cached)
+    public async Task NoData_IsCachedOnlyWhenItCameFromTheServer(object reasonValue, bool cached)
     {
+        var reason = (NoDataReason)reasonValue;
         var inner = new FakeSource(_ => MvtFetchResult.FromNoData(Tile, reason));
         var cache = new CachingMvtTileSource(inner);
         await cache.FetchAsync(Tile, default);

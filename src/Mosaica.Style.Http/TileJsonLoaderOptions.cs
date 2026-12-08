@@ -1,6 +1,6 @@
 namespace Mosaica.Style.Http;
 
-public sealed class TileJsonLoaderOptions
+internal sealed class TileJsonLoaderOptions
 {
     public const int DefaultMaxResponseBytes = 1_048_576;
     public const int DefaultMaxDepth = 32;

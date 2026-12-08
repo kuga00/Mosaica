@@ -1,7 +1,7 @@
 namespace Mosaica.Core.Mvt;
 
 /// <summary>Stage at which decoding failed.</summary>
-public enum MvtDecodeStage
+internal enum MvtDecodeStage
 {
     /// <summary>Protobuf parsing: corrupt bytes or missing required fields.</summary>
     Wire,
@@ -36,7 +36,7 @@ public enum MvtDecodeStage
 /// Stage and position identify where the error occurred.
 /// </para>
 /// </remarks>
-public sealed class MvtDecodeException : Exception
+internal sealed class MvtDecodeException : Exception
 {
     /// <summary>Stage that failed.</summary>
     public MvtDecodeStage Stage { get; }

@@ -96,8 +96,9 @@ public sealed class StyleCompilerS3aTests
     public void InvalidStops_AreLayerDiagnosticsWithFirstFailurePath(
         string paint,
         string path,
-        StyleErrorCode code)
+        object codeValue)
     {
+        var code = (StyleErrorCode)codeValue;
         var type = paint.StartsWith("{\"fill-", StringComparison.Ordinal)
             ? "fill"
             : "line";

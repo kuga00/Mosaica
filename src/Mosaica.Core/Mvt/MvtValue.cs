@@ -1,7 +1,7 @@
 namespace Mosaica.Core.Mvt;
 
 /// <summary>Type of a feature attribute value.</summary>
-public enum MvtValueKind
+internal enum MvtValueKind
 {
     /// <summary>
     /// Unset, as in default(MvtValue).
@@ -48,7 +48,7 @@ public enum MvtValueKind
 /// Implicit conversion could change expression evaluation.
 /// </para>
 /// </remarks>
-public readonly struct MvtValue : IEquatable<MvtValue>
+internal readonly struct MvtValue : IEquatable<MvtValue>
 {
     private readonly string? _string;
     private readonly double _floating;

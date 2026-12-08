@@ -3,7 +3,7 @@ using Mosaica.Core.Sources;
 
 namespace Mosaica.Style.Http;
 
-public sealed class TileJsonDocument
+internal sealed class TileJsonDocument
 {
     internal TileJsonDocument(
         Uri requestUri,

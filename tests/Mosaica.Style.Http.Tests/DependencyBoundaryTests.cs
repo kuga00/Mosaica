@@ -8,25 +8,6 @@ namespace Mosaica.Style.Http.Tests;
 public sealed class DependencyBoundaryTests
 {
     [Fact]
-    public void A9_PublicSurfaceContainsOnlyTheApprovedResolverAndOptionsTypes()
-    {
-        var assembly = typeof(HttpStyleAssetResolver).Assembly;
-        var exported = assembly.GetExportedTypes()
-            .OrderBy(type => type.FullName, StringComparer.Ordinal)
-            .ToArray();
-
-        Assert.Equal(
-            [
-                typeof(HttpStyleAssetResolver),
-                typeof(HttpStyleAssetResolverOptions),
-                typeof(TileJsonDocument),
-                typeof(TileJsonLoader),
-                typeof(TileJsonLoaderOptions),
-            ],
-            exported);
-    }
-
-    [Fact]
     public void A9_ProductionReferencesOnlyCoreAndStyle()
     {
         var references = typeof(HttpStyleAssetResolver).Assembly

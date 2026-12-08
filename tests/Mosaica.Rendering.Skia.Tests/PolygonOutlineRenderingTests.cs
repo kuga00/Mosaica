@@ -70,8 +70,9 @@ public sealed class PolygonOutlineRenderingTests
     [InlineData(""" ["==","$type","Polygon"] """, MvtGeometryKind.Polygon)]
     [InlineData(""" ["==","$type","LineString"] """, MvtGeometryKind.LineString)]
     [InlineData(""" ["all",[">=",["zoom"],0],["==",["geometry-type"],"Polygon"]] """, MvtGeometryKind.Polygon)]
-    public void FiltersSeeOriginalGeometryAndNeverDrawPoints(string filter, MvtGeometryKind expected)
+    public void FiltersSeeOriginalGeometryAndNeverDrawPoints(string filter, object expectedValue)
     {
+        var expected = (MvtGeometryKind)expectedValue;
         var renderer = new SkiaTileRenderer();
         var style = Compile(filter: filter);
         var polygon = Polygon(Rectangle(120, 120, 180, 180));

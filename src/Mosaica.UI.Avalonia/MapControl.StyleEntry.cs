@@ -63,6 +63,7 @@ public sealed partial class MapControl
         }, HitTestDisplayedOverlays);
         model.AdapterApplyFailed += (_, snapshot) => ObserveMapLoadResult(snapshot, MapLoadState.Failed,
             [new(MapLoadFailureKind.Rendering)], () => ReferenceEquals(model.Snapshot, snapshot));
+        model.SetLoadStatus(LoadState, LoadFailures);
         _styleEntryModel = model;
         _styleAppliedCamera = camera;
         return model;
@@ -118,8 +119,7 @@ public sealed partial class MapControl
         var request = new MapStyleRequest(input);
         _styleRequest = request;
         _latestStyleEntryRequest = request.Id;
-        LoadState = MapLoadState.Loading;
-        LoadFailures = [];
+        SetStyleLoadStatus(MapLoadState.Loading, []);
         QueueLoadNotification(request.Id, MapLoadState.Loading, []);
         TrackStyleTask(PrepareStyleEntryAsync(request));
         return true;

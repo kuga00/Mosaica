@@ -11,7 +11,7 @@ namespace Mosaica.Hosting.Skia;
 /// Caller-owned source, style, binding, renderer, and viewport inputs are
 /// never disposed by this type.
 /// </summary>
-public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
+internal sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
 {
     private readonly object _gate = new();
     private readonly SkiaTileRenderer _renderer;
@@ -1921,7 +1921,7 @@ public sealed class MapSession : IAsyncDisposable, IMapSessionDiagnosticsBridge
     }
 }
 
-public sealed class MapFrameInvalidatedEventArgs : EventArgs
+internal sealed class MapFrameInvalidatedEventArgs : EventArgs
 {
     public MapFrameInvalidatedEventArgs(long generation, long submissionRevision)
     {

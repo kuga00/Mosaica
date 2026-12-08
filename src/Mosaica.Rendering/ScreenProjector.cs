@@ -3,7 +3,7 @@ using Mosaica.Core;
 namespace Mosaica.Rendering;
 
 /// <summary>Numerically stable helpers shared by coordinate and backend code.</summary>
-public static class RenderMath
+internal static class RenderMath
 {
     public static double Scale2Pow(double baseValue, double exponent)
     {
@@ -74,7 +74,7 @@ public static class RenderMath
 }
 
 /// <summary>Projects tile-local and unwrapped world points into logical screen pixels.</summary>
-public sealed class ScreenProjector : IScreenProjector
+internal sealed class ScreenProjector : IScreenProjector
 {
     private readonly double _worldPixelsPerMeter;
     private readonly double _anchorX;

@@ -70,58 +70,6 @@ public sealed class DependencyBoundaryTests
     }
 
     [Fact]
-    public void RenderingExportedTopLevelTypesMatchTheApprovedAllowlist()
-    {
-        var expected = new[]
-        {
-            typeof(PreparedTileLease<>),
-            typeof(ITilePreparer<>),
-            typeof(RenderBackendKind),
-            typeof(PreparedTileKey),
-            typeof(PhysicalPoint),
-            typeof(PhysicalRect),
-            typeof(ScreenPoint),
-            typeof(IRenderSurface),
-            typeof(IRenderFrame),
-            typeof(IPreparedDrawable),
-            typeof(IPreparedTile),
-            typeof(ITileRenderer<,,>),
-            typeof(RenderInputPoint),
-            typeof(IScreenProjector),
-            typeof(IRuntimeDiagnosticSink),
-            typeof(RuntimeAssetRequestIdentity),
-            typeof(RuntimeDiagnosticEvent),
-            typeof(RuntimeDiagnosticEntry),
-            typeof(RuntimeDiagnosticCollector),
-            typeof(RenderMath),
-            typeof(ScreenProjector),
-            typeof(TileLoadOutcomeKind),
-            typeof(TileLoadOutcome),
-            typeof(TileAcquireResult<>),
-            typeof(TileSnapshotItem),
-            typeof(TileLoadRequest),
-            typeof(TileLoadCoordinatorOptions),
-            typeof(TileSnapshotHandle<>),
-            typeof(TileLoadCoordinator<>),
-            typeof(LabelFrameItem<>),
-            typeof(ILabelFramePlanner<>),
-            typeof(ResolvedLabelFramePlan<>),
-            typeof(LabelPlacementResult),
-            typeof(LabelGlyphDrawCommand),
-            typeof(ILabelRenderer<,>),
-            typeof(StyleRuntimeBinding),
-        };
-        var actual = typeof(ScreenProjector).Assembly
-            .GetExportedTypes()
-            .Where(type => !type.IsNested)
-            .ToArray();
-
-        Assert.Equal(
-            expected.Select(type => type.FullName).OrderBy(name => name, StringComparer.Ordinal),
-            actual.Select(type => type.FullName).OrderBy(name => name, StringComparer.Ordinal));
-    }
-
-    [Fact]
     public void CoreAndStyleDoNotReferenceRendering()
     {
         Assert.DoesNotContain(

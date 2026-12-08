@@ -596,9 +596,10 @@ public class StyleCompilerTests
     [InlineData("""{"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[{"id":"a","type":"fill","source":"s","source-layer":""}]}""", StyleErrorCode.InvalidValue, "layers[0].source-layer")]
     public void MissingOrBlankLayerSourceReferences_AreDiagnosed(
         string json,
-        StyleErrorCode expectedCode,
+        object expectedCodeValue,
         string expectedPath)
     {
+        var expectedCode = (StyleErrorCode)expectedCodeValue;
         var style = StyleCompiler.Compile(json);
         var diagnostic = Assert.Single(style.Diagnostics);
         Assert.Empty(style.Layers);
@@ -625,9 +626,10 @@ public class StyleCompilerTests
     [InlineData(",\"layout\":{\"line-cap\":\"round\"}", DiagnosticDisposition.DefaultProperty, true)]
     public void UnsupportedPaintOrLayoutProperty_IsRejected(
         string fields,
-        DiagnosticDisposition expectedDisposition,
+        object expectedDispositionValue,
         bool expectedLayer)
     {
+        var expectedDisposition = (DiagnosticDisposition)expectedDispositionValue;
         var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(fields));
 
         Assert.Equal(expectedLayer, style.Layers.Count == 1);

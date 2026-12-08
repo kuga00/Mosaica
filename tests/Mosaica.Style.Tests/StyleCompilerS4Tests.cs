@@ -80,8 +80,9 @@ public sealed class StyleCompilerS4Tests
     public void InvalidLayoutCapJoinUsesDefaultPropertyRecovery(
         string property,
         string value,
-        StyleErrorCode code)
+        object codeValue)
     {
+        var code = (StyleErrorCode)codeValue;
         var style = StyleCompiler.Compile(
             StyleTestData.StyleWithLayerFields(
                 ",\"layout\":{" + JsonProperty(property, value) + "}",
@@ -101,8 +102,9 @@ public sealed class StyleCompilerS4Tests
     [InlineData("[0,0]", StyleErrorCode.InvalidValue)]
     [InlineData("[1,\"bad\"]", StyleErrorCode.InvalidValue)]
     [InlineData("{\"stops\":[[0,[2,1]]]}" , StyleErrorCode.Unsupported)]
-    public void InvalidDashArrayUsesDefaultPropertyRecovery(string value, StyleErrorCode code)
+    public void InvalidDashArrayUsesDefaultPropertyRecovery(string value, object codeValue)
     {
+        var code = (StyleErrorCode)codeValue;
         var style = StyleCompiler.Compile(
             StyleTestData.StyleWithLayerFields(
                 ",\"paint\":{" + JsonProperty("line-dasharray", value) + "}",

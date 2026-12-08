@@ -58,10 +58,12 @@ public sealed class HttpStyleAssetResolverTests
     [InlineData(SpriteArtifactKind.Json, SpritePixelRatio.TwoX, "@2x.json")]
     [InlineData(SpriteArtifactKind.Png, SpritePixelRatio.TwoX, "@2x.png")]
     public async Task A2_SpriteSuffixesAreAppendedToEscapedPathBeforeQueryAndFragment(
-        SpriteArtifactKind artifact,
-        SpritePixelRatio ratio,
+        object artifactValue,
+        object ratioValue,
         string suffix)
     {
+        var artifact = (SpriteArtifactKind)artifactValue;
+        var ratio = (SpritePixelRatio)ratioValue;
         var handler = new RecordingHandler(_ => Response(HttpStatusCode.OK, [9]));
         using var client = new HttpClient(handler);
         var context = LoadStyle(

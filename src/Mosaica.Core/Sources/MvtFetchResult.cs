@@ -24,7 +24,7 @@
 /// request needs no network access.
 /// </para>
 /// </remarks>
-public abstract class MvtFetchResult
+internal abstract class MvtFetchResult
 {
     // Prevent external derivation. New states require changing this file.
     private protected MvtFetchResult(TileId tile, MvtFetchMetadata? metadata)
@@ -131,7 +131,7 @@ public abstract class MvtFetchResult
     /// The result owns the bytes in <see cref="Payload"/>, independently
     /// of the lifetime of the HTTP response or stream.
     /// </remarks>
-    public sealed class Data : MvtFetchResult
+    internal sealed class Data : MvtFetchResult
     {
         // Only Create on this type can call its private constructor.
         // An internal constructor would let friend assemblies such as Mosaica.Core.Http
@@ -167,7 +167,7 @@ public abstract class MvtFetchResult
     /// <summary>
     /// No data was available. This is not a failure.
     /// </summary>
-    public sealed class NoData : MvtFetchResult
+    internal sealed class NoData : MvtFetchResult
     {
         private NoData(TileId tile, NoDataReason reason, MvtFetchMetadata? metadata)
             : base(tile, metadata) =>
@@ -195,7 +195,7 @@ public abstract class MvtFetchResult
     /// <summary>
     /// Transient failure worth retrying.
     /// </summary>
-    public sealed class TransientFailure : MvtFetchResult
+    internal sealed class TransientFailure : MvtFetchResult
     {
         private TransientFailure(TileId tile, FailureInfo failure, MvtFetchMetadata? metadata)
             : base(tile, metadata) =>
@@ -217,7 +217,7 @@ public abstract class MvtFetchResult
     /// <summary>
     /// Permanent failure. Retrying will not change the outcome.
     /// </summary>
-    public sealed class PermanentFailure : MvtFetchResult
+    internal sealed class PermanentFailure : MvtFetchResult
     {
         private PermanentFailure(TileId tile, FailureInfo failure, MvtFetchMetadata? metadata)
             : base(tile, metadata) =>

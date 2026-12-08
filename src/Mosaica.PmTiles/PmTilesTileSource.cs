@@ -19,7 +19,7 @@ namespace Mosaica.PmTiles;
 /// operation and shared flight to settle.
 /// </para>
 /// </remarks>
-public sealed class PmTilesTileSource : IMvtTileSource, IAsyncDisposable
+internal sealed class PmTilesTileSource : IMvtTileSource, IAsyncDisposable
 {
     private const int HeaderReadBytes = 16 * 1024;
 

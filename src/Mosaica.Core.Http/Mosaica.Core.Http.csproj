@@ -17,6 +17,10 @@
   <!-- Test HttpStatusClassifier directly as a pure function. -->
   <ItemGroup>
     <InternalsVisibleTo Include="Mosaica.Core.Http.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Control.Http" />
+    <InternalsVisibleTo Include="Mosaica.Control.Http.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Hosting.Skia" />
   </ItemGroup>
 
 </Project>

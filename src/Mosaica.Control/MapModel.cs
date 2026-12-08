@@ -4,7 +4,7 @@ using Mosaica.Rendering;
 
 namespace Mosaica.Control;
 
-public sealed partial class MapModel : IAsyncDisposable
+public sealed partial class MapModel
 {
     private static readonly AsyncLocal<AdapterOperationContext?> AdapterContext = new();
     [ThreadStatic]
@@ -43,7 +43,7 @@ public sealed partial class MapModel : IAsyncDisposable
     internal Action? BeforeInputExceptionPostGateForTesting { get; set; }
     internal Action<MapInputOriginResult>? BeforeInputOriginNotificationForTesting { get; set; }
 
-    public MapModel(IMapPresentationAdapter adapter, MapCamera camera, MapViewport viewport)
+    internal MapModel(IMapPresentationAdapter adapter, MapCamera camera, MapViewport viewport)
     {
         _adapter = adapter ?? throw new ArgumentNullException(nameof(adapter));
         _inputOriginCapability = adapter as IMapInputOriginCapability;
@@ -69,14 +69,15 @@ public sealed partial class MapModel : IAsyncDisposable
         _worker = Task.Run(WorkerAsync);
     }
 
-    public MapSnapshot Snapshot { get { lock (_gate) return _snapshot; } }
-    public event EventHandler<MapSnapshotChangedEventArgs>? SnapshotChanged;
-    public event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated;
-    public event EventHandler<MapPresentationFaultedEventArgs>? PresentationFaulted;
+    public MapCamera Camera => Snapshot.Camera;
+    internal MapSnapshot Snapshot { get { lock (_gate) return _snapshot; } }
+    internal event EventHandler<MapSnapshotChangedEventArgs>? SnapshotChanged;
+    internal event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated;
+    internal event EventHandler<MapPresentationFaultedEventArgs>? PresentationFaulted;
 
     public ulong SetCamera(MapCamera value) { MapCamera.Validate(value); return SetSnapshot(value, null, null); }
-    public ulong SetViewport(MapViewport value) { MapViewport.Validate(value); return SetSnapshot(null, value, null); }
-    public ulong SetContent(MapContent? value) => SetSnapshot(null, null, new OptionalContent(value));
+    internal ulong SetViewport(MapViewport value) { MapViewport.Validate(value); return SetSnapshot(null, value, null); }
+    internal ulong SetContent(MapContent? value) => SetSnapshot(null, null, new OptionalContent(value));
 
     public ulong AddOverlay(MapOverlay overlay)
     {
@@ -124,7 +125,7 @@ public sealed partial class MapModel : IAsyncDisposable
         return MutateOverlays(_ => replacement);
     }
 
-    public ValueTask StartAsync(CancellationToken cancellationToken = default)
+    internal ValueTask StartAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Task task;
@@ -157,7 +158,7 @@ public sealed partial class MapModel : IAsyncDisposable
             : new ValueTask(WaitCallerAsync(task, cancellationToken));
     }
 
-    public ValueTask StopAsync(CancellationToken cancellationToken = default)
+    internal ValueTask StopAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Task task; CancellationTokenSource? cancel = null;
@@ -180,7 +181,7 @@ public sealed partial class MapModel : IAsyncDisposable
             : new ValueTask(WaitCallerAsync(task, cancellationToken));
     }
 
-    public ValueTask DisposeAsync()
+    internal ValueTask DisposeAsync()
     {
         CancellationTokenSource? cancel;
         lock (_gate)

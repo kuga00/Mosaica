@@ -3,7 +3,7 @@ using Mosaica.Core;
 namespace Mosaica.PmTiles;
 
 /// <summary>Converts canonical XYZ tiles to and from PMTiles Hilbert tile ids.</summary>
-public static class PmTilesTileId
+internal static class PmTilesTileId
 {
     /// <summary>The highest zoom representable by the PMTiles tile-id space.</summary>
     public const int MaxZoom = 26;

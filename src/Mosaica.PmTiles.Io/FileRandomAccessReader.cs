@@ -6,7 +6,7 @@ namespace Mosaica.PmTiles.Io;
 /// <summary>
 /// Reads a local file through offset-based asynchronous I/O.
 /// </summary>
-public sealed class FileRandomAccessReader : IRandomAccessReader, IDisposable
+internal sealed class FileRandomAccessReader : IRandomAccessReader, IDisposable
 {
     private readonly SafeFileHandle _handle;
     private int _disposed;

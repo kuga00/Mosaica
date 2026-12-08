@@ -39,7 +39,7 @@ namespace Mosaica.PmTiles.Http;
 /// implemented in Stage 4a; only the resource length is checked between reads.
 /// </para>
 /// </remarks>
-public sealed class HttpRangeReader : IRandomAccessReader
+internal sealed class HttpRangeReader : IRandomAccessReader
 {
     private const string ContentRangeHeader = "Content-Range";
     private const string ContentEncodingHeader = "Content-Encoding";

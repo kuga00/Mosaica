@@ -24,7 +24,7 @@ namespace Mosaica.Core;
 /// This type controls only the range of tiles to fetch.
 /// </para>
 /// </remarks>
-public readonly struct TilePyramidSpec : IEquatable<TilePyramidSpec>
+internal readonly struct TilePyramidSpec : IEquatable<TilePyramidSpec>
 {
     /// <summary>Lowest available zoom.</summary>
     public int MinZoom { get; }

@@ -9,7 +9,7 @@ namespace Mosaica.Core.Sources;
 /// independent of transport such as HTTP or files.
 /// </para>
 /// </remarks>
-public sealed class MvtTileSourceDescriptor
+internal sealed class MvtTileSourceDescriptor
 {
     /// <summary>
     /// Creates a source descriptor.

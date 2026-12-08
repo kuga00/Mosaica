@@ -1,7 +1,7 @@
 namespace Mosaica.PmTiles;
 
 /// <summary>A decoded PMTiles directory entry.</summary>
-public readonly record struct PmTilesDirectoryEntry(
+internal readonly record struct PmTilesDirectoryEntry(
     long TileId,
     long Offset,
     long Length,

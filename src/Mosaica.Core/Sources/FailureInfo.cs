@@ -5,7 +5,7 @@ namespace Mosaica.Core.Sources;
 /// A failure may have no exception (for example, an HTTP 500 response), so
 /// <see cref="Exception"/> and <see cref="Message"/> are both meaningful.
 /// </remarks>
-public sealed class FailureInfo
+internal sealed class FailureInfo
 {
     /// <summary>Creates a failure description with an optional underlying exception.</summary>
     /// <param name="message">A non-blank description without leading or trailing whitespace.</param>

@@ -19,7 +19,7 @@ namespace Mosaica.Core.Sources;
 ///  (see <see cref="Intersects"/>).
 /// </para>
 /// </remarks>
-public readonly struct GeoBounds : IEquatable<GeoBounds>
+internal readonly struct GeoBounds : IEquatable<GeoBounds>
 {
     /// <summary>Western longitude in degrees. A value above <see cref="East"/> crosses the antimeridian.</summary>
     public double West { get; }

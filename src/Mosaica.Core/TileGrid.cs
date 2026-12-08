@@ -3,7 +3,7 @@ namespace Mosaica.Core;
 /// <summary>
 /// Tile grid operations.
 /// </summary>
-public static class TileGrid
+internal static class TileGrid
 {
     /// <summary>
     /// Splits an unwrapped X into a canonical tile and world wrap count.

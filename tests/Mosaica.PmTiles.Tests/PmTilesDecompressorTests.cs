@@ -20,8 +20,9 @@ public sealed class PmTilesDecompressorTests
     [Theory]
     [InlineData(PmTilesCompression.Gzip)]
     [InlineData(PmTilesCompression.Brotli)]
-    public void StandardCompressionRoundTrips(PmTilesCompression compression)
+    public void StandardCompressionRoundTrips(object compressionValue)
     {
+        var compression = (PmTilesCompression)compressionValue;
         var source = Encoding.UTF8.GetBytes(new string('a', 100_000));
         var compressed = Compress(source, compression);
 
@@ -76,8 +77,9 @@ public sealed class PmTilesDecompressorTests
     [Theory]
     [InlineData(PmTilesCompression.Unknown)]
     [InlineData(PmTilesCompression.Zstd)]
-    public void UnsupportedCompressionIsRejected(PmTilesCompression compression)
+    public void UnsupportedCompressionIsRejected(object compressionValue)
     {
+        var compression = (PmTilesCompression)compressionValue;
         Assert.Throws<NotSupportedException>(() =>
             PmTilesDecompressor.Decompress([1], compression, 1024));
     }

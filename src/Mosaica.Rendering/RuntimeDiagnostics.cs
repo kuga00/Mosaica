@@ -3,13 +3,13 @@ using Mosaica.Style;
 namespace Mosaica.Rendering;
 
 /// <summary>Receives a runtime diagnostic after it has been stored by the collector.</summary>
-public interface IRuntimeDiagnosticSink
+internal interface IRuntimeDiagnosticSink
 {
     void Report(RuntimeDiagnosticEvent @event);
 }
 
 /// <summary>An immutable asset identity exposed in runtime diagnostic snapshots.</summary>
-public sealed class RuntimeAssetRequestIdentity : IEquatable<RuntimeAssetRequestIdentity>
+internal sealed class RuntimeAssetRequestIdentity : IEquatable<RuntimeAssetRequestIdentity>
 {
     private readonly IReadOnlyList<string> _fontStack;
 
@@ -68,7 +68,7 @@ public sealed class RuntimeAssetRequestIdentity : IEquatable<RuntimeAssetRequest
 }
 
 /// <summary>A runtime diagnostic delivered to an optional sink.</summary>
-public sealed class RuntimeDiagnosticEvent
+internal sealed class RuntimeDiagnosticEvent
 {
     internal RuntimeDiagnosticEvent(StyleDiagnostic diagnostic, RuntimeAssetRequestIdentity? assetRequest)
     {
@@ -81,7 +81,7 @@ public sealed class RuntimeDiagnosticEvent
 }
 
 /// <summary>An immutable aggregate of repeated runtime diagnostic occurrences.</summary>
-public sealed class RuntimeDiagnosticEntry
+internal sealed class RuntimeDiagnosticEntry
 {
     internal RuntimeDiagnosticEntry(
         StyleDiagnostic diagnostic,
@@ -108,7 +108,7 @@ public sealed class RuntimeDiagnosticEntry
 }
 
 /// <summary>Collects revision-bound runtime diagnostics and provides immutable snapshots.</summary>
-public sealed class RuntimeDiagnosticCollector
+internal sealed class RuntimeDiagnosticCollector
 {
     private readonly object _gate = new();
     private readonly CompiledStyle _style;

@@ -1,7 +1,7 @@
 namespace Mosaica.Style;
 
 /// <summary>Identifies the part of a style or rendered feature affected by recovery.</summary>
-public enum RecoveryScope
+internal enum RecoveryScope
 {
     Root = 0,
     Source,
@@ -11,7 +11,7 @@ public enum RecoveryScope
 }
 
 /// <summary>Describes the recovery action taken after a style error.</summary>
-public enum DiagnosticDisposition
+internal enum DiagnosticDisposition
 {
     SkipSource = 0,
     SkipLayer,
@@ -21,7 +21,7 @@ public enum DiagnosticDisposition
 }
 
 /// <summary>Describes a style error from which compilation or rendering recovered.</summary>
-public sealed class StyleDiagnostic
+internal sealed class StyleDiagnostic
 {
     public StyleDiagnostic(
         StyleErrorCode code,

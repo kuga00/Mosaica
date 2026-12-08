@@ -1,7 +1,7 @@
 namespace Mosaica.Style.Http;
 
 /// <summary>Configures the per-use response limits of the HTTP asset resolver.</summary>
-public sealed class HttpStyleAssetResolverOptions
+internal sealed class HttpStyleAssetResolverOptions
 {
     public const int DefaultMaxGlyphBytes = 4 * 1024 * 1024;
     public const int DefaultMaxSpriteJsonBytes = 4 * 1024 * 1024;

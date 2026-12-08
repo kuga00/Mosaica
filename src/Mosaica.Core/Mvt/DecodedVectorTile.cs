@@ -7,7 +7,7 @@ namespace Mosaica.Core.Mvt;
 /// This object graph uses Mosaica types rather than wire types,
 /// so changing protobuf implementations does not affect consumers.
 /// </remarks>
-public sealed class DecodedVectorTile
+internal sealed class DecodedVectorTile
 {
     internal DecodedVectorTile(IReadOnlyList<DecodedLayer> layers)
     {
@@ -21,7 +21,7 @@ public sealed class DecodedVectorTile
 /// <summary>
 /// A layer within a tile.
 /// </summary>
-public sealed class DecodedLayer
+internal sealed class DecodedLayer
 {
     internal DecodedLayer(
         string name,
@@ -57,7 +57,7 @@ public sealed class DecodedLayer
 /// <summary>
 /// A feature within a layer.
 /// </summary>
-public sealed class DecodedFeature
+internal sealed class DecodedFeature
 {
     internal DecodedFeature(
         ulong? id,

@@ -7,7 +7,7 @@ namespace Mosaica.Core.Sources;
 /// Cache hits return the same <see cref="MvtFetchResult"/> instance. Mutating the
 /// underlying data array via MemoryMarshal or similar APIs corrupts cached data.
 /// </remarks>
-public sealed class CachingMvtTileSource : IMvtTileSource
+internal sealed class CachingMvtTileSource : IMvtTileSource
 {
     private readonly IMvtTileSource _inner;
     private readonly CachingMvtTileSourceOptions _options;

@@ -22,4 +22,4 @@ namespace Mosaica.Core;
 /// </remarks>
 /// <param name="X">Easting in meters.</param>
 /// <param name="Y">Northing in meters.</param>
-public readonly record struct WorldXY(double X, double Y);
+internal readonly record struct WorldXY(double X, double Y);

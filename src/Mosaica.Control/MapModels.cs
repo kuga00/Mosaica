@@ -38,7 +38,7 @@ public readonly record struct MapCamera
     public double Zoom { get; }
 }
 
-public readonly record struct MapViewport
+internal readonly record struct MapViewport
 {
     public MapViewport(double width, double height, double deviceScale)
     {
@@ -87,17 +87,17 @@ public sealed class AttributionSnapshot
         new(revision, resolution) { SupplementalEntry = supplementalEntry, SourceGaps = sourceGaps ?? [] };
 
     public ulong Revision { get; }
-    public AttributionComplianceState ComplianceState { get; }
+    internal AttributionComplianceState ComplianceState { get; }
     public IReadOnlyList<AttributionEntry> Entries { get; }
     /// <summary>Display-only credit supplied by the host, separate from resolved attribution.</summary>
     public AttributionEntry? SupplementalEntry { get; private init; }
     /// <summary>Visible data sources without resolved attribution, regardless of supplemental credit.</summary>
     public IReadOnlyList<AttributionSourceGap> SourceGaps { get; private init; } = [];
-    public IReadOnlyList<AttributionIssue> Issues { get; }
-    public IReadOnlyList<AttributionResourceKey> CoveredResources { get; }
+    internal IReadOnlyList<AttributionIssue> Issues { get; }
+    internal IReadOnlyList<AttributionResourceKey> CoveredResources { get; }
 }
 
-public sealed class MapSnapshot
+internal sealed class MapSnapshot
 {
     private enum OverlayPlanState
     {
@@ -280,28 +280,28 @@ public sealed class MapSnapshot
     }
 }
 
-public sealed class MapSnapshotChangedEventArgs : EventArgs
+internal sealed class MapSnapshotChangedEventArgs : EventArgs
 {
     internal MapSnapshotChangedEventArgs(MapSnapshot previous, MapSnapshot current) { Previous = previous; Current = current; }
     public MapSnapshot Previous { get; }
     public MapSnapshot Current { get; }
 }
 
-public sealed class MapFrameInvalidatedEventArgs : EventArgs
+internal sealed class MapFrameInvalidatedEventArgs : EventArgs
 {
     public MapFrameInvalidatedEventArgs(ulong revision, ulong sequence) { Revision = revision; Sequence = sequence; }
     public ulong Revision { get; }
     public ulong Sequence { get; }
 }
 
-public sealed class MapPresentationFaultedEventArgs : EventArgs
+internal sealed class MapPresentationFaultedEventArgs : EventArgs
 {
     internal MapPresentationFaultedEventArgs(ulong revision, Exception exception) { Revision = revision; Exception = exception ?? throw new ArgumentNullException(nameof(exception)); }
     public ulong Revision { get; }
     public Exception Exception { get; }
 }
 
-public sealed class MapCameraRequestedEventArgs : EventArgs
+internal sealed class MapCameraRequestedEventArgs : EventArgs
 {
     public MapCameraRequestedEventArgs(MapCamera camera, ulong inputSequence) { Camera = camera; InputSequence = inputSequence; }
     public MapCamera Camera { get; }
@@ -309,7 +309,7 @@ public sealed class MapCameraRequestedEventArgs : EventArgs
 }
 
 /// <summary>Requests a relative zoom about a logical viewport point.</summary>
-public sealed class MapRelativeZoomRequestedEventArgs : EventArgs
+internal sealed class MapRelativeZoomRequestedEventArgs : EventArgs
 {
     public MapRelativeZoomRequestedEventArgs(double zoomDelta, ScreenPoint anchor, ulong inputSequence)
     {
@@ -327,7 +327,7 @@ public sealed class MapRelativeZoomRequestedEventArgs : EventArgs
 }
 
 /// <summary>Optional relative-zoom input supported by presentation adapters.</summary>
-public interface IMapRelativeZoomInputAdapter
+internal interface IMapRelativeZoomInputAdapter
 {
     event EventHandler<MapRelativeZoomRequestedEventArgs>? RelativeZoomRequested;
 }
@@ -373,14 +373,14 @@ internal interface IMapInputOriginCapability
     void OnInputOriginCallbackFailure(ulong inputSequence);
 }
 
-public sealed class MapViewportRequestedEventArgs : EventArgs
+internal sealed class MapViewportRequestedEventArgs : EventArgs
 {
     public MapViewportRequestedEventArgs(MapViewport viewport, ulong inputSequence) { Viewport = viewport; InputSequence = inputSequence; }
     public MapViewport Viewport { get; }
     public ulong InputSequence { get; }
 }
 
-public interface IMapPresentationAdapter : IAsyncDisposable
+internal interface IMapPresentationAdapter : IAsyncDisposable
 {
     event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated;
     event EventHandler<MapCameraRequestedEventArgs>? CameraRequested;

@@ -9,7 +9,7 @@ namespace Mosaica.PmTiles;
 /// HTTP-specific code sets <see cref="IsTransient"/>; the PMTiles layer maps the
 /// value to a permanent or transient fetch result without knowing about HTTP.
 /// </remarks>
-public sealed class PmTilesTransportException : IOException
+internal sealed class PmTilesTransportException : IOException
 {
     /// <summary>
     /// Creates a classified transport failure.

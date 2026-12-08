@@ -1,7 +1,7 @@
 namespace Mosaica.PmTiles;
 
 /// <summary>Safe exact and bounded reads for <see cref="IRandomAccessReader"/>.</summary>
-public static class RandomAccessReadExtensions
+internal static class RandomAccessReadExtensions
 {
     /// <summary>
     /// Reads until the destination is full or the resource ends.

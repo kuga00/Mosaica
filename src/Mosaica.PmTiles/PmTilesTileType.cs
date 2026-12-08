@@ -1,7 +1,7 @@
 namespace Mosaica.PmTiles;
 
 /// <summary>Tile payload formats defined by PMTiles v3.</summary>
-public enum PmTilesTileType : byte
+internal enum PmTilesTileType : byte
 {
     Unknown = 0,
     Mvt = 1,

@@ -14,7 +14,7 @@ namespace Mosaica.Core;
 /// belong to the rendering context, not the camera.
 /// </para>
 /// </remarks>
-public readonly struct CameraState : IEquatable<CameraState>
+internal readonly struct CameraState : IEquatable<CameraState>
 {
     /// <summary>
     /// Map center, always represented internally as <see cref="WorldXY"/>.

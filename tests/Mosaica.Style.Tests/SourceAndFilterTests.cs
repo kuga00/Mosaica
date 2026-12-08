@@ -31,9 +31,10 @@ public class SourceAndFilterTests
     [InlineData(",\"tiles\":[\"x\"],\"unknown\":1", StyleErrorCode.Unsupported, "sources.source.unknown")]
     public void InvalidSourceValues_AreDiagnosed(
         string fields,
-        StyleErrorCode expectedCode,
+        object expectedCodeValue,
         string expectedPath)
     {
+        var expectedCode = (StyleErrorCode)expectedCodeValue;
         var style = StyleCompiler.Compile(StyleTestData.StyleWithSourceFields(fields));
         var diagnostic = Assert.Single(style.Diagnostics);
         Assert.Empty(style.Sources);
@@ -61,9 +62,10 @@ public class SourceAndFilterTests
     [InlineData("""{"version":8,"sources":{"s":{"url":"x"}},"layers":[]}""", StyleErrorCode.MissingRequiredProperty, "sources.s.type")]
     public void InvalidSourceIdentityOrType_IsDiagnosed(
         string json,
-        StyleErrorCode expectedCode,
+        object expectedCodeValue,
         string expectedPath)
     {
+        var expectedCode = (StyleErrorCode)expectedCodeValue;
         var style = StyleCompiler.Compile(json);
         var diagnostic = Assert.Single(style.Diagnostics);
         Assert.Empty(style.Sources);
@@ -207,9 +209,10 @@ public class SourceAndFilterTests
     [InlineData("""["!=",["geometry-type"],"LineString"]""", MvtGeometryKind.Polygon, true)]
     public void GeometryTypeExpression_UsesFeatureKind(
         string expression,
-        MvtGeometryKind kind,
+        object kindValue,
         bool expected)
     {
+        var kind = (MvtGeometryKind)kindValue;
         var filter = CompileFilter(expression);
 
         Assert.Equal(expected, filter.Matches(StyleTestData.Feature(kind)));

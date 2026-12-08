@@ -132,9 +132,11 @@ public sealed class PlatformArchitectureFreezeTests
         var wpfSource = File.ReadAllText(Path.Combine(Root(), "tests", "PlatformProbes", "Mosaica.Control.WpfProbe", "PublicControlProbe.cs"));
         foreach (var token in new[]
         {
-            "new MapContent(", "model.SetContent(content)", "model.StartAsync()", "model.SetCamera(",
-            "model.SetViewport(", "model.StopAsync()", "model.DisposeAsync()",
+            "ExercisePublicModel(MapModel model)", "model.Camera", "model.SetCamera(",
+            "model.LoadState;", "model.LoadFailures;",
         }) Assert.Single(Regex.Matches(wpfSource, Regex.Escape(token), RegexOptions.CultureInvariant));
+        foreach (var internalEntry in new[] { "new MapModel(", ".SetContent(", ".StartAsync(", ".SetViewport(", ".StopAsync(", ".DisposeAsync(" })
+            Assert.DoesNotContain(internalEntry, wpfSource, StringComparison.Ordinal);
 
         var capabilities = manifestDocument.RootElement.GetProperty("capabilities").EnumerateArray().ToArray();
         Assert.Equal(CapabilityIds, capabilities.Select(static capability => capability.GetProperty("id").GetString()));

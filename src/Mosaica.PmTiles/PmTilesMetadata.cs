@@ -1,7 +1,7 @@
 namespace Mosaica.PmTiles;
 
 /// <summary>Attribution metadata captured while opening a PMTiles archive.</summary>
-public sealed class PmTilesMetadata
+internal sealed class PmTilesMetadata
 {
     internal PmTilesMetadata(
         string contentIdentity,

@@ -4,7 +4,7 @@ using Mosaica.Core.Sources;
 namespace Mosaica.Style;
 
 /// <summary>Describes a glyph asset binding retained from a style document.</summary>
-public sealed class GlyphAssetBindingRequest
+internal sealed class GlyphAssetBindingRequest
 {
     internal GlyphAssetBindingRequest(
         string originalReference,
@@ -37,21 +37,21 @@ public sealed class GlyphAssetBindingRequest
 }
 
 /// <summary>Identifies the artifact requested from a sprite reference.</summary>
-public enum SpriteArtifactKind
+internal enum SpriteArtifactKind
 {
     Json = 0,
     Png = 1,
 }
 
 /// <summary>Identifies the pixel ratio requested from a sprite reference.</summary>
-public enum SpritePixelRatio
+internal enum SpritePixelRatio
 {
     OneX = 1,
     TwoX = 2,
 }
 
 /// <summary>Describes a sprite asset binding retained from a style document.</summary>
-public sealed class SpriteAssetBindingRequest
+internal sealed class SpriteAssetBindingRequest
 {
     internal SpriteAssetBindingRequest(
         string originalReference,
@@ -87,7 +87,7 @@ public sealed class SpriteAssetBindingRequest
 /// <see cref="OperationCanceledException"/> rather than converting it to a
 /// <see cref="StyleAssetResult"/>.
 /// </summary>
-public interface IStyleAssetResolver
+internal interface IStyleAssetResolver
 {
     /// <summary>Resolves one glyph request.</summary>
     /// <param name="request">The binding request to resolve.</param>
@@ -113,14 +113,14 @@ public interface IStyleAssetResolver
 }
 
 /// <summary>Indicates whether a failed asset resolution may be retried.</summary>
-public enum StyleAssetRetryDisposition
+internal enum StyleAssetRetryDisposition
 {
     Transient = 0,
     Terminal = 1,
 }
 
 /// <summary>Closed union of raw style asset resolution outcomes.</summary>
-public abstract class StyleAssetResult
+internal abstract class StyleAssetResult
 {
     private protected StyleAssetResult()
     {
@@ -155,7 +155,7 @@ public abstract class StyleAssetResult
     }
 
     /// <summary>Represents an asset whose raw bytes were found.</summary>
-    public sealed class Found : StyleAssetResult
+    internal sealed class Found : StyleAssetResult
     {
         internal Found(ReadOnlyMemory<byte> bytes)
         {
@@ -167,7 +167,7 @@ public abstract class StyleAssetResult
     }
 
     /// <summary>Represents an asset that could not be found.</summary>
-    public sealed class NotFound : StyleAssetResult
+    internal sealed class NotFound : StyleAssetResult
     {
         internal NotFound()
         {
@@ -175,7 +175,7 @@ public abstract class StyleAssetResult
     }
 
     /// <summary>Represents an asset resolution failure.</summary>
-    public sealed class Failure : StyleAssetResult
+    internal sealed class Failure : StyleAssetResult
     {
         internal Failure(FailureInfo reason, StyleAssetRetryDisposition retryDisposition)
         {

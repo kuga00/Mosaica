@@ -20,6 +20,37 @@ public sealed class MapLoadNotificationTests
     private static readonly byte[] CenterPointTile = [26, 19, 120, 2, 10, 1, 118, 18, 9, 24, 1, 34, 5, 9, 128, 32, 128, 32, 40, 128, 32];
     private static readonly Uri StyleAddress = new("https://fixture.test/style.json");
 
+    [Fact]
+    public Task FirstStyleFailureIsAvailableWhenMapIsObtainedWithoutReplayingOlderEvents() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var client = new HttpClient(new Handler((_, _) => new ValueTask<HttpResponseMessage>(response.Task)));
+            var control = new MapControl { StyleLoadOptions = new() { HttpClient = client }, StyleUri = StyleAddress };
+            var window = TestWindow(control);
+            try
+            {
+                window.Show();
+                await Pump(window, () => control.LoadState == MapLoadState.Loading);
+                Assert.Null(control.StyleEntryModelForTesting);
+                response.SetResult(Text("not-json"));
+                await Pump(window, () => control.LoadState == MapLoadState.Failed);
+                Assert.Null(control.StyleEntryModelForTesting);
+                var model = control.Map;
+                Assert.Equal(MapLoadState.Failed, model.LoadState);
+                Assert.Equal(MapLoadFailureKind.Style, Assert.Single(model.LoadFailures).Kind);
+                var events = 0;
+                model.LoadStateChanged += (_, _) => events++;
+                for (int i = 0; i < 3; i++)
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    await Dispatcher.UIThread.InvokeAsync(() => { });
+                }
+                Assert.Equal(0, events);
+            }
+            finally { window.Close(); await control.DisposeAsync(); }
+        });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -33,7 +64,7 @@ public sealed class MapLoadNotificationTests
             {
                 window.Show();
                 map.SetMapStyle(MapStyle.Parse(Background));
-                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                await Pump(window, () => map.Map.LoadState == MapLoadState.Loaded);
                 var previous = map.AdapterAcceptedSnapshotForTesting;
                 Assert.NotNull(previous);
                 var drawnCount = notifications.Count;
@@ -50,7 +81,7 @@ public sealed class MapLoadNotificationTests
                 map.SetMapStyle(MapStyle.Parse(Background.Replace("#123456", "#654321")));
                 await Pump(window, () => intercepted.Any(m => m.Packet?.LoadTicket is not null)
                     && !ReferenceEquals(map.AdapterAcceptedSnapshotForTesting, previous));
-                Assert.Equal(MapLoadState.Loading, map.LoadState);
+                Assert.Equal(MapLoadState.Loading, map.Map.LoadState);
                 Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loaded, MapLoadState.Loading }, notifications);
                 var handler = Assert.IsType<PresentationHandler>(map.CompositionHandlerForTesting);
                 foreach (var message in intercepted) handler.Apply(message);
@@ -63,7 +94,7 @@ public sealed class MapLoadNotificationTests
                 var heldDraws = new List<Action>();
                 handler.PostForTesting = heldDraws.Add;
                 map.SetMapStyle(MapStyle.Parse(Background));
-                await Pump(window, () => map.LoadState == MapLoadState.Loading
+                await Pump(window, () => map.Map.LoadState == MapLoadState.Loading
                     && intercepted.Any(m => m.Packet?.LoadTicket is not null));
                 foreach (var message in intercepted) handler.Apply(message);
                 Assert.True(handler.Render(surface.Canvas));
@@ -115,13 +146,13 @@ public sealed class MapLoadNotificationTests
             var notifications = Observe(map);
             try
             {
-                Assert.Null(map.LoadState);
-                Assert.Empty(map.LoadFailures);
+                Assert.Null(map.Map.LoadState);
+                Assert.Empty(map.Map.LoadFailures);
                 window.Show();
                 map.StyleUri = StyleAddress;
-                await Pump(window, () => map.LoadState == MapLoadState.Failed);
+                await Pump(window, () => map.Map.LoadState == MapLoadState.Failed);
                 Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Failed }, notifications);
-                var failure = Assert.Single(map.LoadFailures);
+                var failure = Assert.Single(map.Map.LoadFailures);
                 Assert.Equal((kind, id), (failure.Kind, failure.SourceId));
                 Assert.DoesNotContain(sentinel, failure.Reason);
                 Assert.DoesNotContain("https:", failure.Reason);
@@ -165,22 +196,22 @@ public sealed class MapLoadNotificationTests
                 var previous = map.AdapterAcceptedSnapshotForTesting;
                 notifications.Clear();
                 map.SetMapStyle(MapStyle.Parse(VectorStyle(TileSource, background), options: new() { HttpClient = client }));
-                await Pump(window, () => map.LoadState == MapLoadState.Loading && tileStarted.Task.IsCompleted);
+                await Pump(window, () => map.Map.LoadState == MapLoadState.Loading && tileStarted.Task.IsCompleted);
                 Assert.Equal(new[] { MapLoadState.Loading }, notifications);
                 if (!background) Assert.Same(previous, map.AdapterAcceptedSnapshotForTesting);
                 release.TrySetResult();
                 if (stagger)
                 {
                     await Pump(window, () => Volatile.Read(ref requested) > 1);
-                    Assert.Equal(MapLoadState.Loading, map.LoadState);
-                    Assert.Empty(map.LoadFailures);
+                    Assert.Equal(MapLoadState.Loading, map.Map.LoadState);
+                    Assert.Empty(map.Map.LoadFailures);
                 }
                 releaseRemaining.TrySetResult();
-                await Pump(window, () => map.LoadState == final);
+                await Pump(window, () => map.Map.LoadState == final);
                 Assert.Equal(new[] { MapLoadState.Loading, final }, notifications);
                 if (background) Assert.True(handler.Calls > 1);
-                if (final == MapLoadState.Loaded) Assert.Empty(map.LoadFailures);
-                else Assert.Equal((MapLoadFailureKind.Tile, "roads"), (Assert.Single(map.LoadFailures).Kind, map.LoadFailures[0].SourceId));
+                if (final == MapLoadState.Loaded) Assert.Empty(map.Map.LoadFailures);
+                else Assert.Equal((MapLoadFailureKind.Tile, "roads"), (Assert.Single(map.Map.LoadFailures).Kind, map.Map.LoadFailures[0].SourceId));
             }
             finally { release.TrySetResult(); releaseRemaining.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
@@ -194,12 +225,12 @@ public sealed class MapLoadNotificationTests
             var warnings = new List<MapLoadState>();
             try
             {
-                map.LoadStateChanged += (_, _) => throw new InvalidOperationException("test-only subscriber failure");
-                map.LoadStateChanged += (_, change) =>
+                map.Map.LoadStateChanged += (_, _) => throw new InvalidOperationException("test-only subscriber failure");
+                map.Map.LoadStateChanged += (_, change) =>
                 {
                     if (change.State == MapLoadState.Failed) map.SetMapStyle(MapStyle.Parse(Background));
                 };
-                map.LoadStateChanged += (_, change) => warnings.Add(change.State);
+                map.Map.LoadStateChanged += (_, change) => warnings.Add(change.State);
                 using var client = new HttpClient(new Handler((_, _) => new(HttpStatusCode.NotFound)));
                 map.StyleLoadOptions = new() { HttpClient = client };
                 window.Show();
@@ -207,7 +238,7 @@ public sealed class MapLoadNotificationTests
                 await Pump(window, () => map.LoadState == MapLoadState.Loaded);
                 Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loading, MapLoadState.Loaded }, warnings);
                 map.StyleUri = null; // SetMapStyle is the live input.
-                Assert.Equal(MapLoadState.Loaded, map.LoadState);
+                Assert.Equal(MapLoadState.Loaded, map.Map.LoadState);
             }
             finally { window.Close(); await map.DisposeAsync(); }
         });
@@ -223,37 +254,39 @@ public sealed class MapLoadNotificationTests
             try
             {
                 window.Show();
-                Assert.Null(map.LoadState);
+                var model = map.Map;
+                Assert.Null(model.LoadState);
                 map.SetMapStyle(MapStyle.Parse(Background));
-                await Pump(window, () => map.LoadState == MapLoadState.Loading);
+                await Pump(window, () => model.LoadState == MapLoadState.Loading);
                 gate.TrySetResult();
-                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
-                Assert.Empty(map.LoadFailures);
+                await Pump(window, () => model.LoadState == MapLoadState.Loaded);
+                Assert.Empty(model.LoadFailures);
                 map.SetMapStyle(MapStyle.Parse(Background.Replace("#123456", "#654321")));
-                Assert.Equal(MapLoadState.Loading, map.LoadState);
-                Assert.Empty(map.LoadFailures);
-                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
-                var camera = new List<MapCameraChangedEventArgs>();
-                map.CameraChanged += (_, change) =>
-                {
-                    Assert.True(Dispatcher.UIThread.CheckAccess());
-                    camera.Add(change);
-                };
+                Assert.Equal(MapLoadState.Loading, model.LoadState);
+                Assert.Empty(model.LoadFailures);
+                await Pump(window, () => model.LoadState == MapLoadState.Loaded);
+                var camera = new List<(object? Sender, bool OnUiThread, MapCameraChangedEventArgs Change)>();
+                model.CameraChanged += (sender, change) => camera.Add((sender, Dispatcher.UIThread.CheckAccess(), change));
                 map.Zoom = 3;
                 Assert.Empty(camera);
                 await Pump(window, () => camera.Count == 1);
-                Assert.Equal((2d, 3d), (camera[0].Previous.Zoom, camera[0].Current.Zoom));
+                Assert.Equal((2d, 3d), (camera[0].Change.Previous.Zoom, camera[0].Change.Current.Zoom));
                 map.Zoom = 3;
                 Assert.Single(camera);
                 window.MouseWheel(new Point(120, 90), new Vector(0, 1));
                 await Pump(window, () => camera.Count == 2);
-                Assert.Equal(camera[0].Current, camera[1].Previous);
+                Assert.Equal(camera[0].Change.Current, camera[1].Change.Previous);
                 window.MouseDown(new Point(120, 90), MouseButton.Left);
                 window.MouseMove(new Point(200, 130));
                 window.MouseUp(new Point(200, 130), MouseButton.Left);
                 await Pump(window, () => camera.Count == 3);
-                Assert.Equal(camera[1].Current, camera[2].Previous);
-                Assert.NotEqual(camera[2].Previous.Center, camera[2].Current.Center);
+                Assert.Equal(camera[1].Change.Current, camera[2].Change.Previous);
+                Assert.NotEqual(camera[2].Change.Previous.Center, camera[2].Change.Current.Center);
+                Assert.All(camera, notification =>
+                {
+                    Assert.Same(model, notification.Sender);
+                    Assert.True(notification.OnUiThread);
+                });
             }
             finally { gate.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
@@ -280,7 +313,7 @@ public sealed class MapLoadNotificationTests
                     initial.VisibleSourceIds, initial.Attribution);
 
                 var notifications = new List<MapCameraChangedEventArgs>();
-                map.CameraChanged += (_, args) => notifications.Add(args);
+                map.Map.CameraChanged += (_, args) => notifications.Add(args);
                 bool reentered = false;
                 map.PropertyChanged += (_, args) =>
                 {
@@ -339,7 +372,7 @@ public sealed class MapLoadNotificationTests
                 {
                     PresentationRenderer.AfterMapForTesting = originalHook;
                     Assert.True(handler.Render(surface.Canvas));
-                    await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                    await Pump(window, () => map.Map.LoadState == MapLoadState.Loaded);
                     Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loaded }, states);
                 }
                 else
@@ -347,8 +380,8 @@ public sealed class MapLoadNotificationTests
                     var fault = new InvalidOperationException("unsafe-render-message");
                     PresentationRenderer.AfterMapForTesting = () => throw fault;
                     Assert.Same(fault, Record.Exception(() => handler.Render(surface.Canvas)));
-                    await Pump(window, () => map.LoadState == MapLoadState.Failed);
-                    var reason = Assert.Single(map.LoadFailures);
+                    await Pump(window, () => map.Map.LoadState == MapLoadState.Failed);
+                    var reason = Assert.Single(map.Map.LoadFailures);
                     Assert.Equal(MapLoadFailureKind.Rendering, reason.Kind);
                     Assert.DoesNotContain(fault.Message, reason.Reason);
                     Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Failed }, states);
@@ -391,10 +424,10 @@ public sealed class MapLoadNotificationTests
             {
                 window.Show();
                 map.SetMapStyle(MapStyle.Parse(json, options: new() { HttpClient = client }));
-                await Pump(window, () => map.LoadState == MapLoadState.PartiallyLoaded);
+                await Pump(window, () => map.Map.LoadState == MapLoadState.PartiallyLoaded);
                 Assert.True(assetCalls > 0);
                 Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.PartiallyLoaded }, notifications);
-                Assert.Equal(kind, Assert.Single(map.LoadFailures).Kind);
+                Assert.Equal(kind, Assert.Single(map.Map.LoadFailures).Kind);
                 Assert.True(map.CompositionDrawnRevisionForTesting > 0);
             }
             finally { window.Close(); await map.DisposeAsync(); }
@@ -447,7 +480,7 @@ public sealed class MapLoadNotificationTests
                 releaseDeferred.SetResult();
                 await Pump(window, () => map.LoadState == MapLoadState.PartiallyLoaded);
                 Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.PartiallyLoaded }, states);
-                Assert.Equal(MapLoadFailureKind.Glyph, Assert.Single(map.LoadFailures).Kind);
+                Assert.Equal(MapLoadFailureKind.Glyph, Assert.Single(map.Map.LoadFailures).Kind);
                 Assert.Equal(limit + 1, Volatile.Read(ref requests));
             }
             finally
@@ -506,7 +539,7 @@ public sealed class MapLoadNotificationTests
             {
                 window.Show();
                 map.SetMapStyle(MapStyle.Parse(VectorStyle(TileSource, true), options: new() { HttpClient = client }));
-                await Pump(window, () => map.LoadState == MapLoadState.Loading && entered.Task.IsCompleted);
+                await Pump(window, () => map.Map.LoadState == MapLoadState.Loading && entered.Task.IsCompleted);
                 map.SetMapStyle(MapStyle.Parse(Background));
                 await Pump(window, () => map.LoadState == MapLoadState.Loaded);
                 release.TrySetResult();
@@ -524,13 +557,15 @@ public sealed class MapLoadNotificationTests
 
     private static List<MapLoadState> Observe(MapControl map)
     {
+        var model = map.Map;
         var states = new List<MapLoadState>();
-        map.LoadStateChanged += (_, args) =>
+        model.LoadStateChanged += (sender, args) =>
         {
-            var state = map.LoadState;
-            var failures = map.LoadFailures;
+            var state = model.LoadState;
+            var failures = model.LoadFailures;
             // Assert outside the subscriber, since the control isolates subscriber exceptions.
-            states.Add(state == args.State && ReferenceEquals(failures, args.Failures) && Dispatcher.UIThread.CheckAccess()
+            states.Add(ReferenceEquals(sender, model) && state == args.State
+                && ReferenceEquals(failures, args.Failures) && Dispatcher.UIThread.CheckAccess()
                 ? args.State : (MapLoadState)(-1));
         };
         return states;

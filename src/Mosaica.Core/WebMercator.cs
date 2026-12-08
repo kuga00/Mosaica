@@ -18,7 +18,7 @@ namespace Mosaica.Core;
 /// at the poles, so Web Mercator cuts off latitude to form a square world.
 /// </para>
 /// </remarks>
-public static class WebMercator
+internal static class WebMercator
 {
     /// <summary>
     /// The logical pixel width of one tile at its native zoom level.

@@ -31,7 +31,7 @@ namespace Mosaica.Core.Mvt;
 /// Only byte length is known before parsing reveals element counts.
 /// </para>
 /// </remarks>
-public static class MvtDecoder
+internal static class MvtDecoder
 {
     /// <summary>Supported MVT major version.</summary>
     public const uint SupportedVersion = 2;

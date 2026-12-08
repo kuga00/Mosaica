@@ -127,8 +127,9 @@ public sealed class FeatureTokenTests
 
     [Theory]
     [MemberData(nameof(TokenValues))]
-    public void A5_ValuesMatchEcmaScriptUnderNonEnglishCultures(MvtValue value, string expected)
+    public void A5_ValuesMatchEcmaScriptUnderNonEnglishCultures(object valueValue, string expected)
     {
+        var value = (MvtValue)valueValue;
         var original = System.Globalization.CultureInfo.CurrentCulture;
         try
         {

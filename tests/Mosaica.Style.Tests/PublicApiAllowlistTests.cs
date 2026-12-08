@@ -16,11 +16,11 @@ public sealed class PublicApiAllowlistTests
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
 
-        Assert.Equal(["Mosaica.Control", "Mosaica.Hosting.Skia", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style.Tests"], friends);
+        Assert.Equal(new[] { "Mosaica.Control", "Mosaica.Control.Http", "Mosaica.Control.Http.Tests", "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Control.Tests", "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Rendering.Skia.Tests", "Mosaica.Rendering.Tests", "Mosaica.Style.Http", "Mosaica.Style.Http.Tests", "Mosaica.Style.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf.RuntimeHarness", "Mosaica.UI.Wpf.Tests" }, friends);
     }
 
     [Fact]
-    public void StyleAssemblyExposesOnlyTheApprovedTypesAndMembers()
+    public void InternalStyleTypesRetainTheirDeclaredContracts()
     {
         var expectedTypes = new[]
         {
@@ -63,14 +63,7 @@ public sealed class PublicApiAllowlistTests
             typeof(StyleSourceType),
         };
 
-        var assembly = typeof(CompiledStyle).Assembly;
-        var actualTypes = assembly
-            .GetExportedTypes()
-            .Where(static type => type.Namespace == "Mosaica.Style")
-            .OrderBy(static type => type.FullName)
-            .ToArray();
-
-        Assert.Equal(expectedTypes.OrderBy(static type => type.FullName), actualTypes);
+        Assert.All(expectedTypes, type => Assert.False(type.IsVisible));
 
         var approved = ApprovedMembers();
         Assert.Equal(

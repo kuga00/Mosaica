@@ -6,7 +6,7 @@ using Mosaica.Style.Http;
 
 namespace Mosaica.Control.Http;
 
-public static class TileJsonMapSourceBinding
+internal static class TileJsonMapSourceBinding
 {
     public static TileJsonBoundSource Create(
         HttpClient tileClient,

@@ -9,7 +9,7 @@ namespace Mosaica.Core.Sources;
 /// Report such misses as values rather than exceptions.
 /// </para>
 /// </remarks>
-public enum TileAvailability
+internal enum TileAvailability
 {
     /// <summary>Within coverage. A fetch may proceed.</summary>
     Available = 0,

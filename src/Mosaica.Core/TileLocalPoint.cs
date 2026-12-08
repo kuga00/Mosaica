@@ -23,7 +23,7 @@ namespace Mosaica.Core;
 /// The default (0, 0) is the valid northwest corner.
 /// </para>
 /// </remarks>
-public readonly struct TileLocalPoint : IEquatable<TileLocalPoint>
+internal readonly struct TileLocalPoint : IEquatable<TileLocalPoint>
 {
     /// <summary>Eastward coordinate, from zero at the west to Extent at the east.</summary>
     public double X { get; }

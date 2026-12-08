@@ -73,12 +73,15 @@ public sealed class StyleCompilerS1bTests
     [InlineData("\"s\":{\"type\":\"vector\",\"url\":\"x\",\"attribution\":42}", StyleErrorCode.InvalidValue, "sources.s.attribution", RecoveryScope.Property, DiagnosticDisposition.DefaultProperty, true)]
     public void SourceContract_UsesExactFirstDiagnostic(
         string sourceEntry,
-        StyleErrorCode expectedCode,
+        object expectedCodeValue,
         string expectedPath,
-        RecoveryScope expectedScope,
-        DiagnosticDisposition expectedDisposition,
+        object expectedScopeValue,
+        object expectedDispositionValue,
         bool sourceIsRetained)
     {
+        var expectedCode = (StyleErrorCode)expectedCodeValue;
+        var expectedScope = (RecoveryScope)expectedScopeValue;
+        var expectedDisposition = (DiagnosticDisposition)expectedDispositionValue;
         var style = StyleCompiler.Compile(StyleWithSourceEntry(sourceEntry));
 
         var diagnostic = Assert.Single(style.Diagnostics);
@@ -146,9 +149,10 @@ public sealed class StyleCompilerS1bTests
     [InlineData("{\"id\":\"a\",\"type\":\"fill\",\"source\":\"s\",\"source-layer\":42}", StyleErrorCode.InvalidValue, "layers[0].source-layer")]
     public void MissingOrInvalidLayerSourceReferences_SkipOnlyThatLayer(
         string layer,
-        StyleErrorCode expectedCode,
+        object expectedCodeValue,
         string expectedPath)
     {
+        var expectedCode = (StyleErrorCode)expectedCodeValue;
         var json = """
             {"version":8,"sources":{"s":{"type":"vector","url":"x"}},"layers":[LAYER,{"id":"ok","type":"fill","source":"s","source-layer":"x"}]}
             """.Replace("LAYER", layer, StringComparison.Ordinal);
@@ -287,9 +291,10 @@ public sealed class StyleCompilerS1bTests
     public void PaintAndLayoutProperties_UseIndividualRecovery(
         string section,
         string values,
-        DiagnosticDisposition expectedDisposition,
+        object expectedDispositionValue,
         bool layerSurvives)
     {
+        var expectedDisposition = (DiagnosticDisposition)expectedDispositionValue;
         var type = section == "layout" || values.Contains("line-", StringComparison.Ordinal) ? "line" : "fill";
         var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields($",\"{section}\":{values}", type));
 

@@ -19,7 +19,7 @@ namespace Mosaica.Core.Http;
 /// This type does not implement <see cref="IDisposable"/>.
 /// </para>
 /// </remarks>
-public sealed class HttpMvtTileSource : IMvtTileSource
+internal sealed class HttpMvtTileSource : IMvtTileSource
 {
     private readonly HttpClient _client;
     private readonly HttpTileEndpoint _endpoint;

@@ -87,8 +87,11 @@ public sealed class SpriteAssetManagerTests
     [InlineData(1, SpritePixelRatio.OneX)]
     [InlineData(1.25, SpritePixelRatio.TwoX)]
     [InlineData(2, SpritePixelRatio.TwoX)]
-    public void A1_SelectPixelRatioIsTotalForFinitePositiveScales(double scale, SpritePixelRatio expected) =>
+    public void A1_SelectPixelRatioIsTotalForFinitePositiveScales(double scale, object expectedValue)
+    {
+        var expected = (SpritePixelRatio)expectedValue;
         Assert.Equal(expected, SpriteAssetManager.SelectPixelRatio(scale));
+    }
 
     [Theory]
     [InlineData(0)]

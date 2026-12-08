@@ -1,14 +1,11 @@
 using Mosaica.Core.Mvt;
 using System.Text;
 using System.Globalization;
-using System.Runtime.CompilerServices;
-
-[assembly: InternalsVisibleTo("Mosaica.Style.Tests")]
 
 namespace Mosaica.Style;
 
 /// <summary>Inputs supplied when a typed style value is resolved.</summary>
-public readonly struct StyleEvaluationContext
+internal readonly struct StyleEvaluationContext
 {
     public StyleEvaluationContext(double zoom, DecodedFeature? feature)
     {
@@ -26,7 +23,7 @@ public readonly struct StyleEvaluationContext
 }
 
 /// <summary>Classifies a typed style-value evaluation failure.</summary>
-public enum FailureKind
+internal enum FailureKind
 {
     FeatureRequiredButNull = 0,
     PropertyMissing,
@@ -34,7 +31,7 @@ public enum FailureKind
 }
 
 /// <summary>Represents either a resolved value or a recoverable evaluation failure.</summary>
-public readonly struct EvaluationResult<T>
+internal readonly struct EvaluationResult<T>
 {
     internal EvaluationResult(bool isSuccess, T value, FailureKind failure)
     {

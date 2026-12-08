@@ -2,7 +2,7 @@ using Mosaica.Control;
 
 namespace Mosaica.Hosting.Skia;
 
-public sealed class HeadlessMapRenderer : IAsyncDisposable
+internal sealed class HeadlessMapRenderer : IAsyncDisposable
 {
     private readonly HeadlessMapRendererCore _core;
     private readonly HeadlessAttributionTestHooks? _attributionHooks;

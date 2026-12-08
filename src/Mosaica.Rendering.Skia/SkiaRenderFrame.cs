@@ -4,7 +4,7 @@ using Mosaica.Rendering;
 namespace Mosaica.Rendering.Skia;
 
 /// <summary>A frame-scoped Skia save/transform/clip boundary.</summary>
-public sealed class SkiaRenderFrame : IRenderFrame
+internal sealed class SkiaRenderFrame : IRenderFrame
 {
     private readonly int _creationThreadId;
     private readonly int? _checkpoint;

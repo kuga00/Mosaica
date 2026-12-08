@@ -5,7 +5,7 @@ using Mosaica.Style;
 
 namespace Mosaica.Control;
 
-public sealed class MapSourceBinding
+internal sealed class MapSourceBinding
 {
     private MapSourceBinding(IMvtTileSource source, CompiledStyle style, string styleSourceId,
         AttributionResourceKey key, IReadOnlyList<AttributionContribution> inputs)
@@ -158,7 +158,7 @@ public sealed class MapSourceBinding
     }
 }
 
-public sealed class MapStyleBinding
+internal sealed class MapStyleBinding
 {
     internal MapStyleBinding(CompiledStyle style, AttributionResourceKey key, IReadOnlyList<AttributionContribution> inputs)
     {
@@ -184,7 +184,7 @@ public sealed class MapStyleBinding
     public IReadOnlyList<AttributionContribution> Inputs { get; }
 }
 
-public sealed class MapAssetBinding
+internal sealed class MapAssetBinding
 {
     private MapAssetBinding(AttributionResourceKind kind, AttributionResourceKey key, IReadOnlyList<AttributionContribution> inputs)
     { Kind = kind; ResourceKey = key; Inputs = inputs; }
@@ -215,7 +215,7 @@ public sealed class MapAssetBinding
     public IReadOnlyList<AttributionContribution> Inputs { get; }
 }
 
-public sealed class MapContent
+internal sealed class MapContent
 {
     public MapContent(IReadOnlyList<MapSourceBinding> sources, MapStyleBinding style, StyleRuntimeBinding runtimeBinding,
         IReadOnlyList<MapAssetBinding> assets, AttributionPolicy attributionPolicy)

@@ -20,7 +20,7 @@ namespace Mosaica.Core.Sources;
 /// Duplicating its rules would invite divergence.
 /// </para>
 /// </remarks>
-public sealed class MvtFetchMetadata
+internal sealed class MvtFetchMetadata
 {
     /// <summary>
     /// Creates metadata. All arguments are optional.

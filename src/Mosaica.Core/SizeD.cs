@@ -9,7 +9,7 @@ namespace Mosaica.Core;
 /// is valid before layout completes.
 /// </para>
 /// </remarks>
-public readonly struct SizeD : IEquatable<SizeD>
+internal readonly struct SizeD : IEquatable<SizeD>
 {
     /// <summary>Finite, nonnegative width.</summary>
     public double Width { get; }

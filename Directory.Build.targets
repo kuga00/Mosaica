@@ -80,4 +80,58 @@
           Visible="false" />
   </ItemGroup>
 
+  <!-- Pack always collects a separate build. A Release build alone is still
+       a development build, so solution tests and Demo keep their friends. -->
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(MosaicaPackAssembly)' != 'true'">
+    <TargetsForTfmSpecificBuildOutput>$(TargetsForTfmSpecificBuildOutput);_UseMosaicaPackAssembly</TargetsForTfmSpecificBuildOutput>
+    <TargetsForTfmSpecificDebugSymbolsInPackage>$(TargetsForTfmSpecificDebugSymbolsInPackage);_UseMosaicaPackSymbols</TargetsForTfmSpecificDebugSymbolsInPackage>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(IsPackable)' == 'true' and '$(MosaicaPackAssembly)' == 'true'">
+    <_MosaicaShippingFriend Include="Mosaica.Core;Mosaica.Style;Mosaica.Rendering;Mosaica.Rendering.Skia;Mosaica.Control;Mosaica.PmTiles;Mosaica.PmTiles.Io;Mosaica.PmTiles.Http;Mosaica.Core.Http;Mosaica.Style.Http;Mosaica.Control.Http;Mosaica.Control.PmTiles;Mosaica.Hosting.Skia;Mosaica.UI.Avalonia" />
+    <_MosaicaDevelopmentFriend Include="@(InternalsVisibleTo)" Exclude="@(_MosaicaShippingFriend)" />
+    <InternalsVisibleTo Remove="@(_MosaicaDevelopmentFriend)" />
+  </ItemGroup>
+
+  <!-- The outer build already built the regular references. Use normal paths
+       for all references, including those added transitively by the SDK. -->
+  <PropertyGroup Condition="'$(MosaicaPackAssembly)' == 'true'">
+    <_GlobalPropertiesToRemoveFromProjectReferences>$(_GlobalPropertiesToRemoveFromProjectReferences);MosaicaPackAssembly;BuildProjectReferences</_GlobalPropertiesToRemoveFromProjectReferences>
+  </PropertyGroup>
+
+  <Target Name="_BuildMosaicaPackAssembly" DependsOnTargets="Build" Returns="@(_MosaicaPackAssemblyOutput)">
+    <ItemGroup>
+      <_MosaicaPackAssemblyOutput Include="$(TargetPath)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_CollectMosaicaPackAssembly">
+    <Error Condition="'$(NoBuild)' == 'true'"
+           Text="Mosaica pack does not support --no-build: the distribution assembly must be built separately from the development DLL." />
+    <MSBuild Projects="$(MSBuildProjectFullPath)"
+             Targets="_BuildMosaicaPackAssembly"
+             Properties="MosaicaPackAssembly=true;GeneratePackageOnBuild=false;BuildProjectReferences=false"
+             RemoveProperties="OutDir;OutputPath;BaseOutputPath;IntermediateOutputPath;AppendTargetFrameworkToOutputPath">
+      <Output TaskParameter="TargetOutputs" ItemName="_MosaicaPackAssemblyOutput" />
+    </MSBuild>
+    <Error Condition="'@(_MosaicaPackAssemblyOutput->Count())' != '1' or !Exists('@(_MosaicaPackAssemblyOutput)') or '@(_MosaicaPackAssemblyOutput)' == '$(TargetPath)'"
+           Text="Pack did not produce a distinct Mosaica distribution assembly." />
+  </Target>
+
+  <Target Name="_UseMosaicaPackAssembly" DependsOnTargets="_CollectMosaicaPackAssembly">
+    <ItemGroup>
+      <BuiltProjectOutputGroupOutput Update="@(BuiltProjectOutputGroupOutput)" Condition="'%(BuiltProjectOutputGroupOutput.IsKeyOutput)' == 'true'">
+        <FinalOutputPath>@(_MosaicaPackAssemblyOutput)</FinalOutputPath>
+      </BuiltProjectOutputGroupOutput>
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_UseMosaicaPackSymbols" DependsOnTargets="_CollectMosaicaPackAssembly">
+    <ItemGroup>
+      <DebugSymbolsProjectOutputGroupOutput Update="@(DebugSymbolsProjectOutputGroupOutput)" Condition="'%(DebugSymbolsProjectOutputGroupOutput.TargetPath)' == '$(AssemblyName).pdb'">
+        <FinalOutputPath>@(_MosaicaPackAssemblyOutput->'%(RootDir)%(Directory)%(Filename).pdb')</FinalOutputPath>
+      </DebugSymbolsProjectOutputGroupOutput>
+    </ItemGroup>
+  </Target>
+
 </Project>

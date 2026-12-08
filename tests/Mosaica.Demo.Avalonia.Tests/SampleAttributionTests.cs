@@ -4,6 +4,8 @@ using System.Text;
 using System.Text.Json;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
@@ -1580,31 +1582,21 @@ public sealed class SampleAttributionTests
         public void P8_5a_A5_ConsumerUsesCanonicalPublicOnlyCompositionAndAllPackageRoots()
         {
             var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
-            foreach (var contract in new[]
-            {
-                "StyleDocumentContext.Load", "StyleRuntimeBinding", "IStyleAssetResolver",
-                "MapSourceBinding.CreateCaller", "MapStyleBinding.Create", "MapContent",
-                 "MapMarker", "MapPolyline", "MapPolygon", "HitTest(",
-                 "TileJsonMapSourceBinding", "PmTilesMapSourceBinding", "TileJsonBoundSource",
-                 "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
-                 "HttpStyleAssetResolver", "HttpRangeReader", "FileRandomAccessReader",
-                "HttpMvtTileSource", "HttpTileEndpoint", "HttpMvtTileSourceOptions",
-            })
-                Assert.Contains(contract, script, StringComparison.Ordinal);
-            var sourceStart = script.IndexOf("$consumerCode = @'", StringComparison.Ordinal);
-            var sourceEnd = script.IndexOf("'@", sourceStart + 1, StringComparison.Ordinal);
-            Assert.True(sourceStart >= 0 && sourceEnd > sourceStart, "Consumer source here-string is missing.");
-            var consumerSource = script[(sourceStart + "$consumerCode = @'".Length)..sourceEnd];
+            const string marker = "$consumerCode = @'";
+            var sourceStart = script.IndexOf(marker, StringComparison.Ordinal);
+            Assert.True(sourceStart >= 0, "Consumer source here-string is missing.");
+            var sourceEnd = script.IndexOf("'@", sourceStart + marker.Length, StringComparison.Ordinal);
+            Assert.True(sourceEnd > sourceStart, "Consumer source here-string is not closed.");
+            var consumerSource = script[(sourceStart + marker.Length)..sourceEnd];
             PublicationBoundary.AssertPublicCompositionSource(consumerSource);
-            PublicationBoundary.AssertPublicRootParameterTypes(consumerSource);
-            Assert.DoesNotContain("<ProjectReference", consumerSource, StringComparison.OrdinalIgnoreCase);
-            Assert.DoesNotContain("internal ", consumerSource, StringComparison.Ordinal);
-            Assert.Contains("Mosaica.Core.Sources", consumerSource, StringComparison.Ordinal);
+            foreach (var packageId in ExpectedConsumerRoots)
+                Assert.Contains($"PackageReference Include=\"{packageId}\"", script, StringComparison.Ordinal);
+
             foreach (var contract in new[]
             {
-                "IStyleAssetResolver", "MapSourceBinding.CreateCaller", "TileJsonMapSourceBinding",
-                "PmTilesMapSourceBinding", "HttpStyleAssetResolver", "HttpRangeReader",
-                "MapMarker", "MapPolyline", "MapPolygon",
+                "MapStyle.LoadAsync(", "control.SetMapStyle(", "control.StyleUri =",
+                "MapRangeSource(", "control.CurrentAttribution", "MapMarker", "MapPolyline", "MapPolygon",
+                "model.HitTest(", "model.Clicked +=", "model.LoadStateChanged +=", "model.CameraChanged +=",
             })
             {
                 var mutated = consumerSource.Replace(contract, string.Empty, StringComparison.Ordinal);
@@ -1612,15 +1604,17 @@ public sealed class SampleAttributionTests
             }
             foreach (var mutation in new[]
             {
-                ("TileJsonDocument tileJson", "string tileJson"),
-                ("CompiledStyle style", "object style"),
-                ("PmTilesTileSource pmTiles", "object pmTiles"),
-                ("IReadOnlyList<AttributionDeclarationInput> callerInputs", "IReadOnlyList<string> callerInputs"),
+                ("MapControl control", "object control"),
+                ("IMapResourceResolver resolver", "object resolver"),
+                ("ValueTask<MapRangeSource?> OpenRangeAsync(", "ValueTask<object?> OpenRangeAsync("),
             })
             {
                 var mutated = consumerSource.Replace(mutation.Item1, mutation.Item2, StringComparison.Ordinal);
-                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPublicRootParameterTypes(mutated));
+                Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertPublicCompositionSource(mutated));
             }
+
+            Assert.Throws<InvalidDataException>(() =>
+                PublicationBoundary.AssertPublicCompositionSource(consumerSource + "\nnew MapModel("));
         }
 
         [Fact]
@@ -2122,6 +2116,92 @@ public sealed class SampleAttributionTests
                 Assert.Equal(64, (GetFileHash(archive)).Length);
                 Assert.Equal(64, (GetFileHash(symbols)).Length);
             }
+        }
+
+        [Fact]
+        public void PackageAssembliesExposeOnlyTheApprovedShippingFriends()
+        {
+            // Approved S7a distribution graph, independent of the pack implementation.
+            (string Assembly, string Friends)[] expected =
+            [
+                ("Control", "Control.Http Control.PmTiles Hosting.Skia UI.Avalonia"),
+                ("Control.Http", "Hosting.Skia"),
+                ("Control.PmTiles", "Hosting.Skia"),
+                ("Core", "Control Control.Http Core.Http Hosting.Skia PmTiles Rendering Rendering.Skia Style Style.Http UI.Avalonia"),
+                ("Core.Http", "Control.Http Hosting.Skia"),
+                ("Hosting.Skia", "UI.Avalonia"),
+                ("PmTiles", "Control.PmTiles Hosting.Skia PmTiles.Http PmTiles.Io"),
+                ("PmTiles.Http", "Hosting.Skia"),
+                ("PmTiles.Io", "Hosting.Skia"),
+                ("Rendering", "Control Hosting.Skia Rendering.Skia UI.Avalonia"),
+                ("Rendering.Skia", "Hosting.Skia UI.Avalonia"),
+                ("Style", "Control Control.Http Control.PmTiles Hosting.Skia Rendering Rendering.Skia Style.Http UI.Avalonia"),
+                ("Style.Http", "Control.Http Hosting.Skia"),
+                ("UI.Avalonia", ""),
+            ];
+            Assert.Equal(14, expected.Length);
+            Assert.Equal(41, expected.Sum(row => row.Friends.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length));
+            Assert.Equal(expected.Select(row => "Mosaica." + row.Assembly).Order(StringComparer.Ordinal),
+                ExpectedPackageIds.Order(StringComparer.Ordinal));
+            foreach (var (assembly, friends) in expected)
+            {
+                var name = "Mosaica." + assembly;
+                var stem = Path.Combine(_fixture.OutputDirectory, $"{name}.0.1.0-preview.1");
+                AssertPackagedFriends(stem + ".nupkg", stem + ".snupkg", name,
+                    friends.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(friend => "Mosaica." + friend));
+            }
+        }
+
+        private static void AssertPackagedFriends(string archive, string symbolsArchive, string assembly, IEnumerable<string> friends)
+        {
+            using var package = ZipFile.OpenRead(archive);
+            // Additional managed assemblies must not be hidden in ref/, runtimes/,
+            // satellite folders, or any other payload path.
+            var dll = Assert.Single(package.Entries, entry =>
+                entry.FullName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal($"lib/net10.0/{assembly}.dll", dll.FullName);
+            using var stream = dll.Open();
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            buffer.Position = 0;
+            using var pe = new PEReader(buffer);
+            var metadata = pe.GetMetadataReader();
+            var definition = metadata.GetAssemblyDefinition();
+            Assert.Equal(assembly, metadata.GetString(definition.Name));
+            var actual = new List<string>();
+            foreach (var handle in definition.GetCustomAttributes())
+            {
+                var attribute = metadata.GetCustomAttribute(handle);
+                if (attribute.Constructor.Kind != HandleKind.MemberReference) continue;
+                var constructor = metadata.GetMemberReference((MemberReferenceHandle)attribute.Constructor);
+                if (constructor.Parent.Kind != HandleKind.TypeReference) continue;
+                var type = metadata.GetTypeReference((TypeReferenceHandle)constructor.Parent);
+                if (!metadata.StringComparer.Equals(type.Namespace, "System.Runtime.CompilerServices") ||
+                    !metadata.StringComparer.Equals(type.Name, "InternalsVisibleToAttribute")) continue;
+                var blob = metadata.GetBlobReader(attribute.Value);
+                Assert.Equal((ushort)1, blob.ReadUInt16());
+                actual.Add(Assert.IsType<string>(blob.ReadSerializedString()));
+            }
+
+            var expected = friends.Order(StringComparer.Ordinal).ToArray();
+            Assert.True(expected.SequenceEqual(actual.Order(StringComparer.Ordinal), StringComparer.Ordinal),
+                $"{assembly} packaged InternalsVisibleTo: expected [{string.Join(", ", expected)}]; actual [{string.Join(", ", actual.Order(StringComparer.Ordinal))}].");
+
+            using var symbols = ZipFile.OpenRead(symbolsArchive);
+            var pdb = Assert.Single(symbols.Entries, entry =>
+                entry.FullName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal($"lib/net10.0/{assembly}.pdb", pdb.FullName);
+            using var pdbStream = pdb.Open();
+            using var pdbBuffer = new MemoryStream();
+            pdbStream.CopyTo(pdbBuffer);
+            pdbBuffer.Position = 0;
+            using var provider = MetadataReaderProvider.FromPortablePdbStream(pdbBuffer);
+            var pdbIdentity = new BlobContentId(provider.GetMetadataReader().DebugMetadataHeader!.Id);
+            var codeView = Assert.Single(pe.ReadDebugDirectory(), entry => entry.Type == DebugDirectoryEntryType.CodeView);
+            var dllIdentity = pe.ReadCodeViewDebugDirectoryData(codeView);
+            Assert.True(codeView.IsPortableCodeView && dllIdentity.Age == 1 &&
+                dllIdentity.Guid == pdbIdentity.Guid && codeView.Stamp == pdbIdentity.Stamp,
+                $"{assembly} packaged Portable PDB ID does not match the packaged DLL.");
         }
 
         [Fact]
@@ -3309,7 +3389,7 @@ public sealed class SampleAttributionTests
             "--zoom", "<zoom>",
         ];
         private const string CanonicalLocalReleaseCandidateScriptSha256 =
-            "74919d7b6255969a663e5e52767161172bd123e733f49bd6fd4622c539a30051";
+            "e4dee459fd59ac5ad44b3e028f19c173e612285235a0ca6906871d4223b26d75";
 
         internal static void AssertRootReadme(string text)
         {
@@ -4419,34 +4499,28 @@ public sealed class SampleAttributionTests
             ArgumentNullException.ThrowIfNull(source);
             foreach (var token in new[]
             {
-                "StyleDocumentContext.Load", "StyleRuntimeBinding", "IStyleAssetResolver",
-                "MapSourceBinding.CreateCaller", "MapStyleBinding.Create", "MapContent",
-                "MapMarker", "MapPolyline", "MapPolygon", "HitTest(",
-                "TileJsonMapSourceBinding", "PmTilesMapSourceBinding", "TileJsonBoundSource",
-                "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
-                "HttpStyleAssetResolver", "HttpRangeReader", "FileRandomAccessReader",
-                "HttpMvtTileSource", "HttpTileEndpoint", "HttpMvtTileSourceOptions",
+                "MapControl control", "IMapResourceResolver resolver", "new MapStyleLoadOptions",
+                "MapStyle.LoadAsync(", "control.Map", "control.SetMapStyle(", "control.StyleUri =",
+                "ValueTask<HttpResponseMessage?> FetchAsync(", "ValueTask<MapRangeSource?> OpenRangeAsync(",
+                "new MapRangeSource(", "MapResourceKind.PmTilesArchive", "new MapCustomAttribution",
+                "control.CurrentAttribution", "model.SetCamera(", "model.ReplaceOverlays(",
+                "MapMarker", "MapPolyline", "MapPolygon", "model.HitTest(", "model.Clicked +=",
+                "model.LoadStateChanged +=", "model.CameraChanged +=", "control.DisposeAsync()",
             })
             {
                 if (!source.Contains(token, StringComparison.Ordinal))
                     throw new InvalidDataException($"Package-only consumer is missing public contract: {token}");
             }
-            if (source.Contains("<ProjectReference", StringComparison.OrdinalIgnoreCase)
-                || Regex.IsMatch(source, @"(?m)\binternal\s", RegexOptions.CultureInvariant))
-                throw new InvalidDataException("Package-only consumer references an internal/repository contract.");
-        }
 
-        internal static void AssertPublicRootParameterTypes(string source)
-        {
-            foreach (var signature in new[]
-            {
-                "TileJsonDocument tileJson", "CompiledStyle style", "PmTilesTileSource pmTiles",
-                "IReadOnlyList<AttributionDeclarationInput> callerInputs",
-            })
-            {
-                if (!source.Contains(signature, StringComparison.Ordinal))
-                    throw new InvalidDataException($"Package-only consumer changed the public root parameter type: {signature}");
-            }
+            if (source.Contains("<ProjectReference", StringComparison.OrdinalIgnoreCase)
+                || Regex.IsMatch(source, @"(?m)\binternal\s", RegexOptions.CultureInvariant)
+                || new[]
+                {
+                    "IMvtTileSource", "IStyleAssetResolver", "MapSourceBinding", "AttributionDeclarationInput",
+                    "RequireResolved", "FileRandomAccessReader", "HttpRangeReader", "CreatePresentationAdapter",
+                    "new MapModel(", "new MapViewport(", "model.StartAsync(", "model.DisposeAsync(",
+                }.Any(token => source.Contains(token, StringComparison.Ordinal)))
+                throw new InvalidDataException("Package-only consumer references an internal/repository contract.");
         }
 
         internal static IReadOnlyList<(string ArchivePath, string PackageId)> AssertPackResults(

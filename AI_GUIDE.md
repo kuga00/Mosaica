@@ -1,5 +1,7 @@
 # AI guide for Mosaica consumers
 
+> The legacy recipes below are for repository maintainers; their internal composition types are not available to package consumers.
+
 この文書はAIへMosaica利用コードを依頼するための正本です。Mosaica `0.1.0-preview.1`は.NET 10向けの
 local-only release candidateで、NuGet.org公開済みでもgeneral releaseでもありません。公開APIのmember-idは
 [Getting started](GETTING_STARTED.md)のregistryに対応します。唯一の完全なC# compositionは

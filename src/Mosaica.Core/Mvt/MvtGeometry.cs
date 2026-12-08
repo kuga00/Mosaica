@@ -3,7 +3,7 @@ using System.Collections.ObjectModel;
 namespace Mosaica.Core.Mvt;
 
 /// <summary>Geometry type.</summary>
-public enum MvtGeometryKind
+internal enum MvtGeometryKind
 {
     /// <summary>One or more points.</summary>
     Point,
@@ -22,7 +22,7 @@ public enum MvtGeometryKind
 /// <see cref="TileLocalPoint"/> preserves buffered coordinates outside the tile.
 /// The extent comes from <see cref="DecodedLayer.Extent"/>.
 /// </remarks>
-public abstract class MvtGeometry
+internal abstract class MvtGeometry
 {
     private protected MvtGeometry()
     {
@@ -39,7 +39,7 @@ public abstract class MvtGeometry
 /// An MVT MoveTo count of two or more denotes a MultiPoint.
 /// A shared type saves callers from branching on point count.
 /// </remarks>
-public sealed class MvtPointGeometry : MvtGeometry
+internal sealed class MvtPointGeometry : MvtGeometry
 {
     internal MvtPointGeometry(IReadOnlyList<TileLocalPoint> points)
     {
@@ -54,7 +54,7 @@ public sealed class MvtPointGeometry : MvtGeometry
 }
 
 /// <summary>One or more polylines.</summary>
-public sealed class MvtLineGeometry : MvtGeometry
+internal sealed class MvtLineGeometry : MvtGeometry
 {
     internal MvtLineGeometry(IReadOnlyList<IReadOnlyList<TileLocalPoint>> lines)
     {
@@ -69,7 +69,7 @@ public sealed class MvtLineGeometry : MvtGeometry
 }
 
 /// <summary>One or more polygons.</summary>
-public sealed class MvtPolygonGeometry : MvtGeometry
+internal sealed class MvtPolygonGeometry : MvtGeometry
 {
     internal MvtPolygonGeometry(IReadOnlyList<MvtPolygon> polygons)
     {
@@ -97,7 +97,7 @@ public sealed class MvtPolygonGeometry : MvtGeometry
 /// Exterior and interior rings therefore need at least three points.
 /// </para>
 /// </remarks>
-public sealed class MvtPolygon
+internal sealed class MvtPolygon
 {
     internal MvtPolygon(
         IReadOnlyList<TileLocalPoint> exterior,

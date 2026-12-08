@@ -16,17 +16,12 @@ public sealed class PublicApiAllowlistTests
             .ToArray();
 
         Assert.Equal(
-            [
-                "Mosaica.Hosting.Skia",
-                "Mosaica.Hosting.Skia.Tests",
-                "Mosaica.Rendering.Skia.Tests",
-                "Mosaica.UI.Avalonia",
-            ],
+            new[] { "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.Rendering.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf", "Mosaica.UI.Wpf.Tests" },
             friends);
     }
 
     [Fact]
-    public void SkiaAssemblyExposesOnlyTheApprovedTypesAndMembers()
+    public void InternalSkiaTypesRetainTheirDeclaredContracts()
     {
         var expectedTypes = new[]
         {
@@ -40,13 +35,7 @@ public sealed class PublicApiAllowlistTests
             typeof(SkiaTileRenderer),
         };
 
-        var assembly = typeof(SkiaTileRenderer).Assembly;
-        var actualTypes = assembly
-            .GetExportedTypes()
-            .Where(static type => type.Namespace == "Mosaica.Rendering.Skia")
-            .OrderBy(static type => type.FullName)
-            .ToArray();
-        Assert.Equal(expectedTypes.OrderBy(static type => type.FullName), actualTypes);
+        Assert.All(expectedTypes, type => Assert.False(type.IsVisible));
 
         var approved = ApprovedMembers();
         Assert.Equal(

@@ -5,10 +5,8 @@ namespace Mosaica.UI.Avalonia;
 
 public sealed partial class MapControl
 {
-    public MapLoadState? LoadState { get; private set; }
-    public IReadOnlyList<MapLoadFailure> LoadFailures { get; private set; } = [];
-    public event EventHandler<MapLoadStateChangedEventArgs>? LoadStateChanged;
-    public event EventHandler<MapCameraChangedEventArgs>? CameraChanged;
+    internal MapLoadState? LoadState { get; private set; }
+    internal IReadOnlyList<MapLoadFailure> LoadFailures { get; private set; } = [];
 
     private readonly Queue<Action> _notifications = new();
     private bool _notificationDrainScheduled;
@@ -31,8 +29,14 @@ public sealed partial class MapControl
     private void ClearLoadNotification()
     {
         _loadContent = null;
-        LoadState = null;
-        LoadFailures = [];
+        SetStyleLoadStatus(null, []);
+    }
+
+    private void SetStyleLoadStatus(MapLoadState? state, IReadOnlyList<MapLoadFailure> failures)
+    {
+        LoadState = state;
+        LoadFailures = failures;
+        _styleEntryModel?.SetLoadStatus(state, failures);
     }
 
     private void QueueLoadNotification(Guid request, MapLoadState state, IReadOnlyList<MapLoadFailure> failures,
@@ -47,31 +51,26 @@ public sealed partial class MapControl
             if (state != MapLoadState.Loading && LoadState == state && LoadFailures.Count == failures.Count
                 && LoadFailures.Zip(failures).All(pair => pair.First.Kind == pair.Second.Kind
                     && pair.First.SourceId == pair.Second.SourceId)) return;
-            LoadState = state;
-            LoadFailures = failures.Count == 0 ? Array.Empty<MapLoadFailure>() : Array.AsReadOnly(failures.ToArray());
-            PublishNotification(LoadStateChanged, new MapLoadStateChangedEventArgs(state, LoadFailures), IsCurrent);
+            SetStyleLoadStatus(state, failures.Count == 0 ? Array.Empty<MapLoadFailure>() : Array.AsReadOnly(failures.ToArray()));
+            _styleEntryModel?.PublishLoadStateChanged(new MapLoadStateChangedEventArgs(state, LoadFailures),
+                IsCurrent, ObserveNotificationFault);
         });
     }
 
-    private void PublishNotification<T>(EventHandler<T>? callbacks, T args, Func<bool> isCurrent) where T : EventArgs
+    private bool ObserveNotificationFault(Exception error)
     {
-        if (callbacks is null) return;
-        foreach (EventHandler<T> callback in callbacks.GetInvocationList())
-        {
-            if (!isCurrent()) return;
-            try { callback(this, args); }
-            catch (Exception ex) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(ex))
-            { _notificationSubscriberFault ??= ex; }
-        }
+        if (AvaloniaMapPresentationAdapter.IsProcessFatal(error)) return false;
+        _notificationSubscriberFault ??= error;
+        return true;
     }
 
     internal void ObserveStyleCamera(AvaloniaMapPresentationAdapter adapter, MapCamera camera)
     {
-        if (_styleEntryModel is null || _styleAppliedCamera is not { } previous || previous == camera) return;
+        if (_styleEntryModel is not { } model || _styleAppliedCamera is not { } previous || previous == camera) return;
         _styleAppliedCamera = camera;
         var args = new MapCameraChangedEventArgs(previous, camera);
-        PostNotification(() => PublishNotification(CameraChanged, args,
-            () => !_disposed && ReferenceEquals(_presentationAdapter, adapter)));
+        PostNotification(() => model.PublishCameraChanged(args,
+            () => !_disposed && ReferenceEquals(_presentationAdapter, adapter), ObserveNotificationFault));
     }
 
     internal void ObserveMapLoadResult(MapSnapshot snapshot, MapLoadState state, IReadOnlyList<MapLoadFailure> failures,

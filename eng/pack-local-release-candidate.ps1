@@ -760,99 +760,81 @@ if ($projectXml -match '(?i)<\s*ProjectReference\b') {
     throw 'Package-only consumer must not contain a repository ProjectReference.'
 }
 $consumerCode = @'
-using System;
-using System.Collections.Generic;
 using System.Net.Http;
-using System.Threading.Tasks;
-  using Mosaica.Control;
-  using Mosaica.Control.Http;
-  using Mosaica.Control.PmTiles;
-  using Mosaica.Core;
-  using Mosaica.Core.Http;
-  using Mosaica.Core.Sources;
-  using Mosaica.PmTiles;
-  using Mosaica.PmTiles.Http;
-using Mosaica.PmTiles.Io;
-using Mosaica.Rendering;
-using Mosaica.Style;
-using Mosaica.Style.Http;
+using Mosaica.Control;
+using Mosaica.Core;
+using Mosaica.Hosting.Skia;
 using Mosaica.UI.Avalonia;
 
 public static class PublicPackageComposition
 {
+    // Compile-only witness. The pack script builds this project; it does not launch a window.
     public static void Main() { }
 
-    public static async Task RunAsync(
-        MapControl control,
-        IMvtTileSource source,
-        IStyleAssetResolver assetResolver,
-        IReadOnlyList<MapAssetBinding> assetBindings,
-        byte[] styleJson,
-        string sourceId,
-        Uri attributionUri)
+    public static async Task UseMapAsync(MapControl control, Uri styleUri,
+        IMapResourceResolver resolver, CancellationToken cancellationToken)
     {
-        var context = StyleDocumentContext.Load(styleJson, new StyleBaseLocation("caller-style"));
-        var runtime = new StyleRuntimeBinding(context, assetResolver);
-        var attribution = new AttributionDeclarationInput(
-            AttributionInputKind.Caller,
-            0,
-            AttributionDeclaration.Declared(new[]
-            {
-                new AttributionEntry(
-                    "caller-declared",
-                    "Caller-declared data and style",
-                    new[] { new AttributionLink(AttributionLinkKind.License, "Caller license", attributionUri) }),
-            }));
-        var sourceBinding = MapSourceBinding.CreateCaller(
-            source, context.Style, sourceId, "caller-data", AttributionResourceOriginKind.Caller,
-            new[] { attribution });
-        var styleBinding = MapStyleBinding.Create(context.Style, new[] { attribution });
-        var content = new MapContent(new[] { sourceBinding }, styleBinding, runtime, assetBindings,
-            AttributionPolicy.RequireResolved);
-        var adapter = control.CreatePresentationAdapter();
-        var model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 2), new MapViewport(800, 600, 1));
+        var options = new MapStyleLoadOptions
+        {
+            ResourceResolver = resolver,
+            CustomAttribution = new MapCustomAttribution { Text = "Example credit" },
+        };
+        var model = control.Map;
+        model.LoadStateChanged += OnLoadStateChanged;
+        model.CameraChanged += OnCameraChanged;
+        model.Clicked += OnClicked;
         try
         {
-            model.SetContent(content);
-            model.ReplaceOverlays(new MapOverlay[]
-            {
-                new MapMarker("marker", new LngLat(0, 0), new MapOverlayColor(220, 50, 50, 255)),
-                new MapPolyline("route", new[] { new LngLat(-1, 0), new LngLat(1, 0) },
+            control.StyleLoadOptions = options;
+            control.StyleUri = styleUri;
+            MapStyle style = await MapStyle.LoadAsync(styleUri, options, cancellationToken);
+            control.SetMapStyle(style);
+
+            var center = new LngLat(0, 0);
+            model.SetCamera(new MapCamera(center, 2));
+            model.ReplaceOverlays(
+            [
+                new MapMarker("marker", center, new MapOverlayColor(220, 50, 50, 255)),
+                new MapPolyline("route", [new LngLat(-1, 0), new LngLat(1, 0)],
                     new MapOverlayColor(40, 90, 220, 255), 4),
-                new MapPolygon("area", new[] { new LngLat(-1, -1), new LngLat(1, -1), new LngLat(0, 1) },
-                    Array.Empty<IReadOnlyList<LngLat>>(), new MapOverlayColor(40, 180, 100, 180)),
-            });
-            await model.StartAsync();
-            _ = model.Snapshot.HitTest(new ScreenPoint(400, 300));
+                new MapPolygon("area", [new LngLat(-1, -1), new LngLat(1, -1), new LngLat(0, 1)],
+                    [], new MapOverlayColor(40, 180, 100, 180)),
+            ]);
+            _ = model.HitTest(400, 300);
+            _ = model.Camera;
+            _ = model.LoadState;
+            _ = model.LoadFailures;
+            _ = control.CurrentAttribution?.Entries;
         }
         finally
         {
-            await model.DisposeAsync();
+            model.LoadStateChanged -= OnLoadStateChanged;
+            model.CameraChanged -= OnCameraChanged;
+            model.Clicked -= OnClicked;
             await control.DisposeAsync();
         }
     }
 
-    private static void PublicRootTypes(
-        HttpClient client,
-        Uri uri,
-        TileJsonDocument tileJson,
-        CompiledStyle style,
-        PmTilesTileSource pmTiles,
-        IReadOnlyList<AttributionDeclarationInput> callerInputs)
+    private static void OnLoadStateChanged(object? sender, MapLoadStateChangedEventArgs args) => _ = args.State;
+    private static void OnCameraChanged(object? sender, MapCameraChangedEventArgs args) => _ = args.Current;
+    private static void OnClicked(object? sender, MapClickedEventArgs args) => _ = args.Overlays;
+}
+
+public sealed class ExampleResolver(Uri archiveUri, ReadOnlyMemory<byte> archive) : IMapResourceResolver
+{
+    public ValueTask<HttpResponseMessage?> FetchAsync(MapResourceKind kind, HttpRequestMessage request,
+        CancellationToken cancellationToken) => ValueTask.FromResult<HttpResponseMessage?>(null);
+
+    public ValueTask<MapRangeSource?> OpenRangeAsync(MapResourceKind kind, Uri uri, CancellationToken cancellationToken)
     {
-        TileJsonBoundSource tileJsonBinding = TileJsonMapSourceBinding.Create(client, tileJson, style, "source", null, callerInputs);
-        MapSourceBinding pmTilesBinding = PmTilesMapSourceBinding.Create(pmTiles, style, "source", callerInputs);
-        MapSourceBinding replacedPmTilesBinding = PmTilesMapSourceBinding.CreateWithVerifiedStyleAttributionReplacement(
-            pmTiles, style, "source", callerInputs, "attribution");
-        _ = tileJsonBinding;
-        _ = pmTilesBinding;
-        _ = replacedPmTilesBinding;
-        _ = new HttpStyleAssetResolver(client, new HttpStyleAssetResolverOptions());
-        _ = new HttpRangeReader(client, uri);
-        _ = typeof(FileRandomAccessReader);
-        _ = typeof(HttpMvtTileSource);
-        _ = typeof(HttpTileEndpoint);
-        _ = typeof(HttpMvtTileSourceOptions);
+        if (kind != MapResourceKind.PmTilesArchive || uri != archiveUri)
+            return ValueTask.FromResult<MapRangeSource?>(null);
+        return ValueTask.FromResult<MapRangeSource?>(new MapRangeSource(archive.Length, (offset, target, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            archive.Slice((int)offset, target.Length).CopyTo(target);
+            return ValueTask.FromResult(target.Length);
+        }));
     }
 }
 '@

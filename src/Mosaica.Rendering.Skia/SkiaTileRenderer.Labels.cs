@@ -595,7 +595,7 @@ internal sealed class SkiaLabelIconWork
     internal SKRect Destination { get; }
 }
 
-public sealed partial class SkiaTileRenderer
+internal sealed partial class SkiaTileRenderer
 {
     private static readonly byte[] IdentityLookup = Enumerable.Range(0, 256).Select(static value => (byte)value).ToArray();
     private static readonly AsyncLocal<SkiaSdfTextProfile?> SdfProfileObserver = new();

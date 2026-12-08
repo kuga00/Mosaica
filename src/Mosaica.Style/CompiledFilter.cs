@@ -6,7 +6,7 @@ using Mosaica.Core.Mvt;
 namespace Mosaica.Style;
 
 /// <summary>A pure feature filter. Geometry suitability is handled by <see cref="CompiledLayer.Matches"/>.</summary>
-public sealed class CompiledFilter
+internal sealed class CompiledFilter
 {
     private readonly FilterNode _root;
 

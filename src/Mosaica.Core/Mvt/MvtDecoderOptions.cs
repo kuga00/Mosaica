@@ -22,7 +22,7 @@ namespace Mosaica.Core.Mvt;
 /// checks that all values are positive when called.
 /// </para>
 /// </remarks>
-public sealed class MvtDecoderOptions
+internal sealed class MvtDecoderOptions
 {
     /// <summary>Default limits.</summary>
     public static MvtDecoderOptions Default { get; } = new();

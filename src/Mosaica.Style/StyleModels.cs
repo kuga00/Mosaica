@@ -5,13 +5,13 @@ using Mosaica.Core.Sources;
 namespace Mosaica.Style;
 
 /// <summary>Source types supported by the validated minimal style subset.</summary>
-public enum StyleSourceType
+internal enum StyleSourceType
 {
     Vector = 0,
 }
 
 /// <summary>Layer types supported by the validated minimal style subset.</summary>
-public enum StyleLayerType
+internal enum StyleLayerType
 {
     Fill = 0,
     Line = 1,
@@ -37,7 +37,7 @@ internal enum LineJoin
 }
 
 /// <summary>Classifies an expression by the data on which it depends.</summary>
-public enum ExpressionClass
+internal enum ExpressionClass
 {
     Constant = 0,
     Camera,
@@ -47,7 +47,7 @@ public enum ExpressionClass
 
 /// <summary>Describes all runtime inputs read by an expression.</summary>
 [Flags]
-public enum StyleDependencies
+internal enum StyleDependencies
 {
     None = 0,
     FeatureProperties = 1 << 0,
@@ -59,7 +59,7 @@ public enum StyleDependencies
 }
 
 /// <summary>A backend-neutral RGBA color.</summary>
-public readonly struct StyleColor : IEquatable<StyleColor>
+internal readonly struct StyleColor : IEquatable<StyleColor>
 {
     internal StyleColor(byte r, byte g, byte b, byte a)
     {
@@ -87,7 +87,7 @@ public readonly struct StyleColor : IEquatable<StyleColor>
 }
 
 /// <summary>A validated vector source declaration, not connected to a transport.</summary>
-public sealed class StyleSourceDeclaration
+internal sealed class StyleSourceDeclaration
 {
     internal StyleSourceDeclaration(
         string id,
@@ -125,7 +125,7 @@ public sealed class StyleSourceDeclaration
 }
 
 /// <summary>Constant fill paint in the validated minimal style subset.</summary>
-public sealed class FillPaint
+internal sealed class FillPaint
 {
     internal FillPaint(StyleColor color, double opacity, StyleColor outlineColor)
     {
@@ -140,7 +140,7 @@ public sealed class FillPaint
 }
 
 /// <summary>Constant line paint in the validated minimal style subset.</summary>
-public sealed class LinePaint
+internal sealed class LinePaint
 {
     internal LinePaint(
         StyleColor color,
@@ -174,7 +174,7 @@ public sealed class LinePaint
 }
 
 /// <summary>A validated, immutable style layer.</summary>
-public sealed class CompiledLayer
+internal sealed class CompiledLayer
 {
     private readonly StyleValue<StyleColor>? _fillColor;
     private readonly StyleValue<double>? _fillOpacity;
@@ -774,7 +774,7 @@ internal sealed record CompiledBackground(string Id, int DocumentLayerIndex, dou
 internal readonly record struct BackgroundPaint(StyleColor Color, double Opacity);
 
 /// <summary>An immutable style compiled from the validated minimal subset of MapLibre Style JSON.</summary>
-public sealed class CompiledStyle
+internal sealed class CompiledStyle
 {
     private static long _nextRevision;
 

@@ -702,7 +702,7 @@ public sealed class ReleaseReadinessTests
         if (consumer.Contains("ProjectReference", StringComparison.OrdinalIgnoreCase) ||
             consumer.Contains("InternalsVisibleTo", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("package-only consumer crosses the repository boundary");
-        foreach (var phrase in new[] { "StyleDocumentContext.Load", "MapContent", "MapMarker", "MapPolyline", "MapPolygon", "HitTest(" })
+        foreach (var phrase in new[] { "MapStyle.LoadAsync(", "control.SetMapStyle(", "MapMarker", "MapPolyline", "MapPolygon", "HitTest(" })
             if (!consumer.Contains(phrase, StringComparison.Ordinal))
                 throw new InvalidDataException($"consumer composition is missing '{phrase}'");
         foreach (var phrase in new[] { "<clear />", "mosaica-local", "external-seed", "Mosaica.*", "<RestorePackagesPath>" })

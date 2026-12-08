@@ -127,7 +127,7 @@ internal readonly record struct MapSessionFrameObservation(
     bool Included);
 
 /// <summary>One canonical tile lease and one visible world-copy placement.</summary>
-public readonly record struct LabelFrameItem<TPrepared>
+internal readonly record struct LabelFrameItem<TPrepared>
     where TPrepared : IPreparedTile
 {
     public LabelFrameItem(TilePlacement Placement, PreparedTileLease<TPrepared> Lease)
@@ -178,7 +178,7 @@ public readonly record struct LabelFrameItem<TPrepared>
 }
 
 /// <summary>Builds one backend-neutral label plan for a visible frame.</summary>
-public interface ILabelFramePlanner<TPrepared>
+internal interface ILabelFramePlanner<TPrepared>
     where TPrepared : IPreparedTile
 {
     ResolvedLabelFramePlan<TPrepared> PrepareFrame(
@@ -188,7 +188,7 @@ public interface ILabelFramePlanner<TPrepared>
 }
 
 /// <summary>Consumes a resolved backend-neutral label plan.</summary>
-public interface ILabelRenderer<TPrepared, TFrame>
+internal interface ILabelRenderer<TPrepared, TFrame>
     where TPrepared : IPreparedTile
     where TFrame : IRenderFrame
 {
@@ -196,7 +196,7 @@ public interface ILabelRenderer<TPrepared, TFrame>
 }
 
 /// <summary>An immutable draw payload for one resolved label.</summary>
-public sealed class LabelPlacementResult
+internal sealed class LabelPlacementResult
 {
     internal LabelPlacementResult(
         string groupId,
@@ -295,7 +295,7 @@ public sealed class LabelPlacementResult
 }
 
 /// <summary>An immutable draw payload for one glyph.</summary>
-public sealed class LabelGlyphDrawCommand
+internal sealed class LabelGlyphDrawCommand
 {
     internal LabelGlyphDrawCommand(
         int codePoint,
@@ -368,7 +368,7 @@ public sealed class LabelGlyphDrawCommand
 /// The caller owns this frame plan and must invoke <see cref="Dispose"/> from a
 /// <c>finally</c> block after drawing, including when drawing or submission fails.
 /// </remarks>
-public sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
+internal sealed class ResolvedLabelFramePlan<TPrepared> : IDisposable
     where TPrepared : IPreparedTile
 {
     private readonly LeaseDrawPin<TPrepared>[] _pins;

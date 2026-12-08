@@ -3,7 +3,7 @@ namespace Mosaica.Core;
 /// <summary>
 /// Determines the tiles needed to render a viewport.
 /// </summary>
-public static class TileCoverage
+internal static class TileCoverage
 {
     /// <summary>
     /// Maximum tile count for one coverage calculation.

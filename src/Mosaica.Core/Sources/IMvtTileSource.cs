@@ -39,7 +39,7 @@ namespace Mosaica.Core.Sources;
 /// requests and propagating cancellation.
 /// </para>
 /// </remarks>
-public interface IMvtTileSource
+internal interface IMvtTileSource
 {
     /// <summary>Descriptor for this source.</summary>
     MvtTileSourceDescriptor Descriptor { get; }

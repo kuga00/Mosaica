@@ -2,7 +2,7 @@ using Mosaica.Core.Http;
 
 namespace Mosaica.Control.Http;
 
-public sealed class TileJsonBoundSource
+internal sealed class TileJsonBoundSource
 {
     internal TileJsonBoundSource(HttpMvtTileSource source, MapSourceBinding binding)
     {

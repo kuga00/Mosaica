@@ -11,7 +11,7 @@ namespace Mosaica.Hosting.Skia;
 /// label plan.  It has no session lifecycle dependency and may outlive its
 /// creating <see cref="MapSession"/>.
 /// </summary>
-public sealed class MapFrame : IDisposable
+internal sealed class MapFrame : IDisposable
 {
     internal static Action<string>? RenderStageObserverForTesting { get; set; }
     internal static Action? ConstructorObserverForTesting { get; set; }

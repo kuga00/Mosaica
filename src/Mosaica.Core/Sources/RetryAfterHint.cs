@@ -21,7 +21,7 @@ namespace Mosaica.Core.Sources;
 /// each instance contains exactly one value.
 /// </para>
 /// </remarks>
-public sealed class RetryAfterHint
+internal sealed class RetryAfterHint
 {
     private RetryAfterHint(TimeSpan? delta, DateTimeOffset? date)
     {

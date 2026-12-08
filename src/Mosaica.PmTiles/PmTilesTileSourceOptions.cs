@@ -6,7 +6,7 @@ namespace Mosaica.PmTiles;
 /// untrusted input.  The decompressor and directory decoder enforce the same
 /// limits before allocating or retaining data.
 /// </remarks>
-public sealed class PmTilesTileSourceOptions
+internal sealed class PmTilesTileSourceOptions
 {
     /// <summary>Default compressed section limit (8 MiB).</summary>
     public const int DefaultMaxCompressedBytes = 8 * 1024 * 1024;

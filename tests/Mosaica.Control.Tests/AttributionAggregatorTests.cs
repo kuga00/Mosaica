@@ -52,8 +52,9 @@ public sealed class AttributionAggregatorTests
     [Theory]
     [InlineData(AttributionPolicy.RequireResolved)]
     [InlineData(AttributionPolicy.AllowUnknown)]
-    public void A2_RequiredMissingAndUnknownAreHasUnknown(AttributionPolicy policy)
+    public void A2_RequiredMissingAndUnknownAreHasUnknown(object policyValue)
     {
+        var policy = (AttributionPolicy)policyValue;
         var missing = Key(resourceId: "missing");
         var unknown = Key(resourceId: "unknown", bindingId: Guid.NewGuid());
         var result = AttributionAggregator.Resolve(
@@ -155,9 +156,11 @@ public sealed class AttributionAggregatorTests
     [InlineData(AttributionPolicy.RequireResolved, AttributionComplianceState.Invalid)]
     [InlineData(AttributionPolicy.AllowUnknown, AttributionComplianceState.HasUnknown)]
     public void A2_ExtraAndBindingMismatchRespectPolicy(
-        AttributionPolicy policy,
-        AttributionComplianceState expectedState)
+        object policyValue,
+        object expectedStateValue)
     {
+        var policy = (AttributionPolicy)policyValue;
+        var expectedState = (AttributionComplianceState)expectedStateValue;
         var required = Key(resourceId: "roads");
         var mismatch = Key(resourceId: "roads", contentIdentity: "other", bindingId: Guid.NewGuid());
         var extra = Key(resourceId: "buildings", bindingId: Guid.NewGuid());
@@ -261,7 +264,7 @@ public sealed class AttributionAggregatorTests
         Assert.Equal(new[] { "sequence-0", "sequence-1" }, result.Entries.Select(entry => entry.ProviderId));
     }
 
-    public static TheoryData<AttributionResourceKind, AttributionInputKind, bool> ProvenanceMatrix => new()
+    public static TheoryData<object, object, bool> ProvenanceMatrix => new()
     {
         { AttributionResourceKind.Data, AttributionInputKind.StyleMetadata, true },
         { AttributionResourceKind.Data, AttributionInputKind.ContainerMetadata, true },
@@ -284,10 +287,12 @@ public sealed class AttributionAggregatorTests
     [Theory]
     [MemberData(nameof(ProvenanceMatrix))]
     public void A2_ResourceKindAndInputKindProvenanceMatrixIsExact(
-        AttributionResourceKind resourceKind,
-        AttributionInputKind inputKind,
+        object resourceKindValue,
+        object inputKindValue,
         bool allowed)
     {
+        var resourceKind = (AttributionResourceKind)resourceKindValue;
+        var inputKind = (AttributionInputKind)inputKindValue;
         var key = Key(resourceKind);
         AttributionResolution Resolve() => AttributionAggregator.Resolve(
             new[] { new AttributionRequirement(key, true) },
@@ -310,9 +315,11 @@ public sealed class AttributionAggregatorTests
     [InlineData(AttributionPolicy.RequireResolved, AttributionComplianceState.Invalid)]
     [InlineData(AttributionPolicy.AllowUnknown, AttributionComplianceState.HasUnknown)]
     public void A2_RequiredBindingMismatchIsNotMisreportedAsMissing(
-        AttributionPolicy policy,
-        AttributionComplianceState expectedState)
+        object policyValue,
+        object expectedStateValue)
     {
+        var policy = (AttributionPolicy)policyValue;
+        var expectedState = (AttributionComplianceState)expectedStateValue;
         var required = Key(resourceId: "roads");
         var mismatch = Key(resourceId: "roads", contentIdentity: "other", bindingId: Guid.NewGuid());
         var result = AttributionAggregator.Resolve(

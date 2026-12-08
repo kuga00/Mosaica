@@ -19,7 +19,7 @@ namespace Mosaica.Core;
 /// Constraints such as maxBounds may adjust it later.
 /// </para>
 /// </remarks>
-public sealed record ViewportSnapshot
+internal sealed record ViewportSnapshot
 {
     /// <summary>View center, scale and orientation.</summary>
     public CameraState Camera { get; }

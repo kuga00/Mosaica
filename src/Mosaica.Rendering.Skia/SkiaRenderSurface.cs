@@ -9,7 +9,7 @@ namespace Mosaica.Rendering.Skia;
 /// A Skia surface that either owns an offscreen <see cref="SKSurface"/> or borrows
 /// an existing canvas. Borrowed canvases are never disposed by this type.
 /// </summary>
-public sealed class SkiaRenderSurface : IRenderSurface
+internal sealed class SkiaRenderSurface : IRenderSurface
 {
     private readonly SKSurface? _ownedSurface;
     private readonly ICanvasAdapter _canvas;

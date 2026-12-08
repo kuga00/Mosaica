@@ -1,7 +1,7 @@
 namespace Mosaica.Core.Sources;
 
 /// <summary>Capacity and expiration settings for the in-memory tile cache.</summary>
-public sealed class CachingMvtTileSourceOptions
+internal sealed class CachingMvtTileSourceOptions
 {
     public const long DefaultMaxPayloadBytes = 64L * 1024 * 1024;
     public const int DefaultMaxEntries = 4096;

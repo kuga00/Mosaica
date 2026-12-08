@@ -1,76 +1,27 @@
-using System.Text;
 using System.Reflection;
 using Mosaica.Control;
 using Mosaica.Core;
-using Mosaica.Core.Mvt;
-using Mosaica.Core.Sources;
-using Mosaica.Rendering;
-using Mosaica.Style;
 
 PublicGraphGuard.Verify([
     typeof(MapModel).Assembly,
     typeof(LngLat).Assembly,
-    typeof(StyleDocumentContext).Assembly,
-    typeof(StyleRuntimeBinding).Assembly,
+    Assembly.Load("Mosaica.Style"),
+    Assembly.Load("Mosaica.Rendering"),
 ]);
 PublicGraphGuard.VerifyTypeShape(typeof(Dictionary<string, List<RecursiveConstraint<RecursiveNode>>>));
 
-var adapter = new ProbeAdapter();
-await using var model = new MapModel(adapter,
-    new MapCamera(new LngLat(139.75, 35.68), 3.25), new MapViewport(320.5, 240.25, 1.5));
-var callbacks = 0;
-model.SnapshotChanged += (_, _) => callbacks++;
-var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(
-    "{\"version\":8,\"sources\":{\"a\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"l\",\"type\":\"line\",\"source\":\"a\",\"source-layer\":\"r\"}]}"), new StyleBaseLocation("probe"));
-var notRequired = new AttributionDeclarationInput(AttributionInputKind.Caller, 0,
-    AttributionDeclaration.NotRequired("public probe"));
-var source = new ProbeSource();
-var content = new MapContent([
-        MapSourceBinding.CreateCaller(source, context.Style, "a", "public-probe",
-            AttributionResourceOriginKind.Caller, [notRequired])],
-    MapStyleBinding.Create(context.Style, [notRequired]),
-    new StyleRuntimeBinding(context, new ProbeResolver()), Array.Empty<MapAssetBinding>(),
-    AttributionPolicy.RequireResolved);
-model.SetContent(content);
-await model.StartAsync();
-model.SetCamera(new MapCamera(new LngLat(140.125, 36.5), 4.75));
-model.SetViewport(new MapViewport(640.25, 480.5, 1.25));
-await model.StopAsync();
-if (adapter.ApplyCount < 1 || adapter.StopCount != 1 || callbacks < 4 || model.Snapshot.Revision < 3
-    || model.Snapshot.IsRunning || model.Snapshot.Content is null)
-    throw new InvalidOperationException("Public lifecycle evidence was incomplete.");
+var camera = new MapCamera(new LngLat(139.75, 35.68), 3.25);
+var marker = new MapMarker("test", camera.Center, new MapOverlayColor(0, 175, 90, 255));
+if (marker.Position != camera.Center || camera.Zoom != 3.25
+    || typeof(MapModel).GetConstructors().Length != 0
+    || typeof(IAsyncDisposable).IsAssignableFrom(typeof(MapModel)))
+    throw new InvalidOperationException("Published model or value boundary changed.");
+
 var project = File.ReadAllText(Path.Combine(Environment.CurrentDirectory, "src", "Mosaica.Control", "Mosaica.Control.csproj"));
 if (!project.Contains("<IsPackable>false</IsPackable>", StringComparison.Ordinal)
     || project.Split("<ProjectReference", StringSplitOptions.None).Length - 1 != 3)
     throw new InvalidOperationException("Control project boundary changed.");
 Console.Write("PUBLIC_CONTROL_PROBE_OK schema=1\n");
-
-sealed class ProbeAdapter : IMapPresentationAdapter
-{
-    public event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated { add { } remove { } }
-    public event EventHandler<MapCameraRequestedEventArgs>? CameraRequested { add { } remove { } }
-    public event EventHandler<MapViewportRequestedEventArgs>? ViewportRequested { add { } remove { } }
-    public int ApplyCount { get; private set; }
-    public int StopCount { get; private set; }
-    public ValueTask ApplyAsync(MapSnapshot snapshot, CancellationToken cancellationToken) { ApplyCount++; return ValueTask.CompletedTask; }
-    public ValueTask StopAsync(CancellationToken cancellationToken) { StopCount++; return ValueTask.CompletedTask; }
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-}
-
-sealed class ProbeResolver : IStyleAssetResolver
-{
-    public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken) =>
-        ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
-    public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) =>
-        ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());
-}
-
-sealed class ProbeSource : IMvtTileSource
-{
-    public MvtTileSourceDescriptor Descriptor { get; } = new("a", new TilePyramidSpec(0, 30, false));
-    public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) =>
-        ValueTask.FromResult<MvtFetchResult>(MvtFetchResult.FromData(tile, [1]));
-}
 
 class RecursiveConstraint<T> where T : RecursiveConstraint<T> { }
 sealed class RecursiveNode : RecursiveConstraint<RecursiveNode> { }

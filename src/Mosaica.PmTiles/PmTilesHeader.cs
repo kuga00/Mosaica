@@ -7,7 +7,7 @@ namespace Mosaica.PmTiles;
 /// <summary>
 /// The fixed 127-byte PMTiles v3 header.
 /// </summary>
-public sealed class PmTilesHeader
+internal sealed class PmTilesHeader
 {
     /// <summary>The serialized PMTiles v3 header length.</summary>
     public const int SerializedLength = 127;

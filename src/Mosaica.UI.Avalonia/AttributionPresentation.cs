@@ -13,7 +13,7 @@ public enum AttributionDisplayMode
     HostProvided = 1,
 }
 
-public sealed class AttributionSnapshotChangedEventArgs : EventArgs
+internal sealed class AttributionSnapshotChangedEventArgs : EventArgs
 {
     internal AttributionSnapshotChangedEventArgs(AttributionSnapshot current) =>
         Current = current ?? throw new ArgumentNullException(nameof(current));

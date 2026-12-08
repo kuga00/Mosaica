@@ -35,7 +35,7 @@ public sealed class DocumentationGuideTests
     }
 
     [Fact]
-    public void A2_PublicTypeAndMemberRegistriesResolveByReflection()
+    public void A2_LegacyCompositionRegistriesResolveByReflection()
     {
         var gettingStarted = Read("GETTING_STARTED.md");
         AssertRegistries(gettingStarted);
@@ -262,7 +262,7 @@ public sealed class DocumentationGuideTests
             Require(row.Package == row.Assembly, $"Package/assembly mismatch for {row.Type}.");
             Require(allowedPackages[row.Recipe].Contains(row.Package, StringComparer.Ordinal), $"Package {row.Package} is not allowed for {row.Recipe}.");
             var type = assemblies[row.Assembly].GetType(row.Type, throwOnError: false, ignoreCase: false);
-            Require(type is { IsPublic: true } || type is { IsNestedPublic: true }, $"Public type not found: {row.Type}.");
+            Require(type is not null, $"Legacy composition type not found: {row.Type}.");
         }
         foreach (var required in new[]
         {
@@ -294,9 +294,11 @@ public sealed class DocumentationGuideTests
             var parameters = row.Parameters == "-" ? [] : SplitTypeList(row.Parameters);
             var candidates = row.Kind switch
             {
-                "constructor" => type.GetConstructors(BindingFlags.Public | BindingFlags.Instance).Cast<MethodBase>(),
-                "method" => type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static).Where(method => method.Name == row.Name),
-                "property-get" => type.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static)
+                "constructor" => type.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                    .Where(constructor => constructor.IsPublic || constructor.IsAssembly).Cast<MethodBase>(),
+                "method" => type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
+                    .Where(method => method.Name == row.Name && (method.IsPublic || method.IsAssembly)),
+                "property-get" => type.GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
                     .Where(property => property.Name == row.Name && property.GetMethod is not null).Select(static property => property.GetMethod!),
                 _ => throw new InvalidDataException($"Unknown member kind {row.Kind} for {row.Id}."),
             };
@@ -304,7 +306,7 @@ public sealed class DocumentationGuideTests
                 (candidate.IsStatic ? "static" : "instance") == row.Invocation &&
                 candidate.GetParameters().Select(static parameter => FormatType(parameter.ParameterType)).SequenceEqual(parameters, StringComparer.Ordinal) &&
                 (candidate is ConstructorInfo ? "-" : FormatType(((MethodInfo)candidate).ReturnType)) == row.ReturnType);
-            var resolved = match ?? throw new InvalidDataException($"Public member signature not found: {row.Id}.");
+            var resolved = match ?? throw new InvalidDataException($"Legacy composition member signature not found: {row.Id}.");
             var signatureTypes = new List<Type>();
             if (resolved is MethodInfo methodInfo)
                 signatureTypes.Add(methodInfo.ReturnType);

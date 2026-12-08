@@ -1,5 +1,7 @@
 # Getting started with Mosaica
 
+> Maintainer reference for the repository's legacy composition. The recipes and registries below describe internal project-to-project usage, not the S7 shipping API. The package-only example is tracked separately in S7c.
+
 Mosaica は .NET 10 向けのローカル release candidate (`0.1.0-preview.1`) です。現在の成果物は
 NuGet.org へ公開済みではなく、general release でもありません。完全な public-only composition は
 [canonical Avalonia source example](samples/Mosaica.Demo.Avalonia/README.md)、AIへ依頼する場合は

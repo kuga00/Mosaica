@@ -11,7 +11,7 @@ namespace Mosaica.Core.Sources;
 /// Fetch results, cache keys and diagnostics keep the original XYZ.
 /// </para>
 /// </remarks>
-public enum TileScheme
+internal enum TileScheme
 {
     /// <summary>Y increases southward, as on most web maps.</summary>
     Xyz = 0,

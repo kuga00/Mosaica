@@ -129,8 +129,9 @@ public sealed class TileLoadCoordinatorDiagnosticTests
     [Theory]
     [InlineData(TileLoadOutcomeKind.TransientFailure)]
     [InlineData(TileLoadOutcomeKind.NoData)]
-    public async Task P9_7a1_A4_TerminalOutcomeNeverBecomesReadyResident(TileLoadOutcomeKind expected)
+    public async Task P9_7a1_A4_TerminalOutcomeNeverBecomesReadyResident(object expectedValue)
     {
+        var expected = (TileLoadOutcomeKind)expectedValue;
         var tile = new TileId(8, 7, expected == TileLoadOutcomeKind.NoData ? 0 : 1);
         var source = new CoordinatorFakeSource
         {

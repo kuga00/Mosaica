@@ -6,7 +6,7 @@ namespace Mosaica.PmTiles;
 /// A fully decoded PMTiles directory. Offset decoding is eager because each
 /// offset may depend on the previous entry's length.
 /// </summary>
-public sealed class PmTilesDirectory
+internal sealed class PmTilesDirectory
 {
     internal const int MaxEntryCount = 2_000_000;
 

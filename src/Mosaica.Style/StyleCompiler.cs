@@ -7,7 +7,7 @@ using Mosaica.Core.Sources;
 namespace Mosaica.Style;
 
 /// <summary>Compiles the validated minimal subset of MapLibre Style JSON into immutable IR.</summary>
-public static class StyleCompiler
+internal static class StyleCompiler
 {
     private static readonly StyleColor Black = new(0, 0, 0, 255);
     private static readonly GeoBounds DefaultBounds = new(-180, -85.051129, 180, 85.051129);

@@ -19,7 +19,7 @@ namespace Mosaica.Core;
 /// which would violate the positive scale invariant.
 /// </para>
 /// </remarks>
-public sealed record ViewportMetrics
+internal sealed record ViewportMetrics
 {
     /// <summary>Screen size in logical pixels.</summary>
     public SizeD LogicalSize { get; }

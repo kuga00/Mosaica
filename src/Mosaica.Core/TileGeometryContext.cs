@@ -22,7 +22,7 @@ namespace Mosaica.Core;
 /// Allocate once per layer, not per point.
 /// </para>
 /// </remarks>
-public sealed record TileGeometryContext
+internal sealed record TileGeometryContext
 {
     /// <summary>Canonical tile and world wrap count.</summary>
     public TilePlacement Placement { get; }

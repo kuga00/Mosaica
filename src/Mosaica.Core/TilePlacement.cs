@@ -21,7 +21,7 @@ namespace Mosaica.Core;
 /// </remarks>
 /// <param name="Tile">Canonical tile identifier.</param>
 /// <param name="Wrap">World wrap count. Zero denotes the original world.</param>
-public readonly record struct TilePlacement(TileId Tile, int Wrap)
+internal readonly record struct TilePlacement(TileId Tile, int Wrap)
 {
     /// <summary>
     /// Unwrapped X coordinate (X + Wrap * 2^Z).

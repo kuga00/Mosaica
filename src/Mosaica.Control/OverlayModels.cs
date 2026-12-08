@@ -2,7 +2,7 @@ using Mosaica.Core;
 
 namespace Mosaica.Control;
 
-public enum MapOverlayKind { Marker = 0, Polyline = 1, Polygon = 2 }
+internal enum MapOverlayKind { Marker = 0, Polyline = 1, Polygon = 2 }
 
 public enum MapMarkerAnchor
 {
@@ -26,7 +26,7 @@ public abstract class MapOverlay
     }
 
     public string Id { get; }
-    public MapOverlayKind Kind { get; }
+    internal MapOverlayKind Kind { get; }
     public bool IsVisible { get; }
     public int ZIndex { get; }
 }

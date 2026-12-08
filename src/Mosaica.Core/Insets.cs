@@ -12,7 +12,7 @@ namespace Mosaica.Core;
 /// Each inset is finite and nonnegative. The all-zero default is valid.
 /// </para>
 /// </remarks>
-public readonly struct Insets : IEquatable<Insets>
+internal readonly struct Insets : IEquatable<Insets>
 {
     /// <summary>No padding.</summary>
     public static Insets Zero => default;

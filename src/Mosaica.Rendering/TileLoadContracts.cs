@@ -5,7 +5,7 @@ using Mosaica.Core.Sources;
 namespace Mosaica.Rendering;
 
 /// <summary>Non-owning status values returned by the coordinator.</summary>
-public enum TileLoadOutcomeKind
+internal enum TileLoadOutcomeKind
 {
     Pending = 0,
     Ready,
@@ -21,7 +21,7 @@ public enum TileLoadOutcomeKind
 }
 
 /// <summary>A typed, non-owning result for one requested tile.</summary>
-public sealed class TileLoadOutcome
+internal sealed class TileLoadOutcome
 {
     private TileLoadOutcome(
         TileLoadOutcomeKind kind,
@@ -82,7 +82,7 @@ public sealed class TileLoadOutcome
 }
 
 /// <summary>Result of the sole lease-issuing path, <c>TryAcquire</c>.</summary>
-public sealed class TileAcquireResult<TPrepared>
+internal sealed class TileAcquireResult<TPrepared>
     where TPrepared : IPreparedTile
 {
     internal TileAcquireResult(TileLoadOutcome outcome, PreparedTileLease<TPrepared>? lease)
@@ -98,7 +98,7 @@ public sealed class TileAcquireResult<TPrepared>
 }
 
 /// <summary>A canonical tile and caller-supplied scheduling rank for a snapshot.</summary>
-public readonly record struct TileSnapshotItem(TilePlacement Placement, int Priority)
+internal readonly record struct TileSnapshotItem(TilePlacement Placement, int Priority)
 {
     public TileSnapshotItem(TileId tile, int priority = 0)
         : this(new TilePlacement(tile, 0), priority)
@@ -109,7 +109,7 @@ public readonly record struct TileSnapshotItem(TilePlacement Placement, int Prio
 }
 
 /// <summary>Alias-shaped request type for callers that prefer a load-oriented name.</summary>
-public readonly record struct TileLoadRequest(TilePlacement Placement, int Priority)
+internal readonly record struct TileLoadRequest(TilePlacement Placement, int Priority)
 {
     public TileLoadRequest(TileId tile, int priority = 0)
         : this(new TilePlacement(tile, 0), priority)
@@ -122,7 +122,7 @@ public readonly record struct TileLoadRequest(TilePlacement Placement, int Prior
 }
 
 /// <summary>Options for a tile load coordinator.</summary>
-public sealed class TileLoadCoordinatorOptions
+internal sealed class TileLoadCoordinatorOptions
 {
     public const int DefaultMaxConcurrentFetches = 4;
     public const int DefaultMaxConcurrentDecodePreparesCap = 4;
@@ -171,7 +171,7 @@ public sealed class TileLoadCoordinatorOptions
 }
 
 /// <summary>A generation-tagged pull handle returned by <see cref="TileLoadCoordinator{TPrepared}.SubmitSnapshot"/>.</summary>
-public sealed class TileSnapshotHandle<TPrepared>
+internal sealed class TileSnapshotHandle<TPrepared>
     where TPrepared : IPreparedTile
 {
     internal TileSnapshotHandle(

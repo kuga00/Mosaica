@@ -3,20 +3,20 @@ using Mosaica.Control;
 namespace Mosaica.Hosting.Skia;
 
 [Flags]
-public enum HeadlessAttributionOutput
+internal enum HeadlessAttributionOutput
 {
     None = 0,
     BurnIntoImage = 1,
     AdjacentManifest = 2,
 }
 
-public enum HeadlessFrameReadiness
+internal enum HeadlessFrameReadiness
 {
     FirstMatchingFrame = 0,
     CompleteVisibleTiles = 1,
 }
 
-public sealed class HeadlessAttributionTextOptions
+internal sealed class HeadlessAttributionTextOptions
 {
     private const int MaximumFontBytes = 16_777_216;
     private readonly byte[] _openTypeFontBytes;
@@ -37,7 +37,7 @@ public sealed class HeadlessAttributionTextOptions
     internal byte[] CopyFontBytes() => _openTypeFontBytes.ToArray();
 }
 
-public sealed class HeadlessRenderOptions
+internal sealed class HeadlessRenderOptions
 {
     private const HeadlessAttributionOutput DefinedOutputs =
         HeadlessAttributionOutput.BurnIntoImage | HeadlessAttributionOutput.AdjacentManifest;
@@ -72,7 +72,7 @@ public sealed class HeadlessRenderOptions
     public HeadlessAttributionTextOptions? TextOptions { get; }
 }
 
-public sealed class HeadlessRenderResult
+internal sealed class HeadlessRenderResult
 {
     private readonly byte[] _imageBytes;
 

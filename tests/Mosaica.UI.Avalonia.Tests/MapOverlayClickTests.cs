@@ -411,7 +411,7 @@ public sealed class MapOverlayClickTests
             var window = new Window { Width = 1280, Height = 800, Content = map };
             var model = map.Map;
             var stateChanges = new List<MapLoadState>();
-            map.LoadStateChanged += (_, e) => stateChanges.Add(e.State);
+            map.Map.LoadStateChanged += (_, e) => stateChanges.Add(e.State);
             var clicks = new List<MapClickedEventArgs>();
             model.Clicked += (_, e) => clicks.Add(e);
             try
@@ -424,7 +424,7 @@ public sealed class MapOverlayClickTests
                 window.Show();
                 map.SetMapStyle(MapStyle.Parse(Background));
                 var center = new Point(640, 400);
-                await Pump(window, () => map.LoadState == MapLoadState.Loaded
+                await Pump(window, () => map.Map.LoadState == MapLoadState.Loaded
                     && Ids(model, center.X, center.Y).SequenceEqual(["center"]));
                 var handler = map.CompositionHandlerForTesting!;
                 using var full = SKSurface.Create(new SKImageInfo(1280, 800));
@@ -445,7 +445,7 @@ public sealed class MapOverlayClickTests
                 MouseClick(window, center, MouseButton.Left);
                 Dispatcher.UIThread.RunJobs();
                 Assert.Equal("center", Assert.Single(Assert.Single(clicks).Overlays).Id);
-                Assert.Equal(MapLoadState.Loaded, map.LoadState);
+                Assert.Equal(MapLoadState.Loaded, map.Map.LoadState);
                 Assert.DoesNotContain(MapLoadState.Failed, stateChanges);
             }
             finally { window.Close(); await map.DisposeAsync(); }
@@ -470,12 +470,12 @@ public sealed class MapOverlayClickTests
             map.StyleLoadOptions = new() { HttpClient = http };
             window.Show();
             map.StyleUri = UriA;
-            await Pump(window, () => map.LoadState == MapLoadState.Loaded && Ids(model).SequenceEqual(["pin"]));
+            await Pump(window, () => map.Map.LoadState == MapLoadState.Loaded && Ids(model).SequenceEqual(["pin"]));
             Assert.Same(pin, Assert.Single(model.HitTest(Center.X, Center.Y)));
             map.StyleUri = UriB;
             await Pump(window, () => map.LoadState == MapLoadState.Loaded && Ids(model).SequenceEqual(["pin"]));
             map.StyleUri = null;
-            Assert.Null(map.LoadState);
+            Assert.Null(map.Map.LoadState);
             Assert.Same(model, map.Map);
             Assert.Same(pin, Assert.Single(model.HitTest(Center.X, Center.Y)));
         }
@@ -510,7 +510,7 @@ public sealed class MapOverlayClickTests
             Assert.Null(model.Snapshot.Content);
             Assert.Null(map.AdapterAcceptedSnapshotForTesting);
             Assert.Equal(0, transport.TileRequests);
-            Assert.Equal(MapLoadState.Loading, map.LoadState);
+            Assert.Equal(MapLoadState.Loading, map.Map.LoadState);
             if (clearWhileParked)
             {
                 map.StyleUri = null;
@@ -520,13 +520,13 @@ public sealed class MapOverlayClickTests
             if (clearWhileParked)
             {
                 await Pump(window, () => map.Bounds.Width == 400 && map.StyleEntryPendingWorkForTesting == 0);
-                Assert.Null(map.LoadState);
+                Assert.Null(map.Map.LoadState);
                 Assert.False(model.Snapshot.IsRunning);
                 Assert.Equal(0, transport.TileRequests);
                 Assert.Equal("prestart", Assert.Single(model.Snapshot.Overlays).Id);
                 return;
             }
-            await Pump(window, () => map.LoadState == MapLoadState.Loaded && Ids(model).SequenceEqual(["prestart"]));
+            await Pump(window, () => map.Map.LoadState == MapLoadState.Loaded && Ids(model).SequenceEqual(["prestart"]));
             Assert.True(model.Snapshot.IsRunning);
             Assert.Equal(400, model.Snapshot.Viewport.Width);
             Assert.Same(model, map.Map);
@@ -866,7 +866,7 @@ public sealed class MapOverlayClickTests
         {
             window.Show();
             map.SetMapStyle(MapStyle.Parse(WithTiles, options: new() { HttpClient = http }));
-            await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+            await Pump(window, () => map.Map.LoadState == MapLoadState.Loaded);
             var adapter = map.StyleEntryAdapterForTesting!;
             var branch = Assert.Single(adapter.SessionForTesting.BranchesForTesting);
             var handle = branch.Handle!;

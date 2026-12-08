@@ -812,7 +812,11 @@ public sealed class SampleLifecycleTests
         }
         Assert.False(File.Exists(Path.Combine(sampleDirectory, "LabelTraceWriter.cs")));
         var renderingProject = File.ReadAllText(LocateRepositoryFile("src/Mosaica.Rendering/Mosaica.Rendering.csproj"));
-        Assert.DoesNotContain("Mosaica.Demo.Avalonia", renderingProject, StringComparison.Ordinal);
+        var renderingFriends = System.Xml.Linq.XDocument.Parse(renderingProject).Descendants("InternalsVisibleTo")
+            .Select(node => (string?)node.Attribute("Include"))
+            .Where(name => name is not null && name.StartsWith("Mosaica.Demo.", StringComparison.Ordinal))
+            .Order(StringComparer.Ordinal);
+        Assert.Equal(new[] { "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests" }, renderingFriends);
     }
 
     [Fact]

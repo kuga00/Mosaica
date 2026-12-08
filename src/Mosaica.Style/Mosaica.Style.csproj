@@ -13,6 +13,23 @@
     <InternalsVisibleTo Include="Mosaica.Hosting.Skia" />
     <InternalsVisibleTo Include="Mosaica.Rendering.Skia" />
     <InternalsVisibleTo Include="Mosaica.Rendering" />
+    <InternalsVisibleTo Include="Mosaica.UI.Wpf.RuntimeHarness" />
+    <InternalsVisibleTo Include="Mosaica.Control.Http" />
+    <InternalsVisibleTo Include="Mosaica.Control.Http.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Control.PmTiles" />
+    <InternalsVisibleTo Include="Mosaica.Control.PmTiles.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Control.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia" />
+    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Hosting.Skia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Rendering.Skia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Rendering.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Style.Http" />
+    <InternalsVisibleTo Include="Mosaica.Style.Http.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Style.Tests" />
+    <InternalsVisibleTo Include="Mosaica.UI.Avalonia" />
+    <InternalsVisibleTo Include="Mosaica.UI.Avalonia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.UI.Wpf.Tests" />
   </ItemGroup>
 
 </Project>

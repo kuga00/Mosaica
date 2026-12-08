@@ -12,10 +12,11 @@ namespace Mosaica.UI.Avalonia.Tests;
 public sealed class StyleRuntimeBindingTests
 {
     [Fact]
-    public void MapControlExposesBindingProperty()
+    public void MapControlRetainsInternalBindingProperty()
     {
         Assert.Equal(typeof(StyleRuntimeBinding), MapControl.StyleRuntimeBindingProperty.PropertyType);
-        Assert.Equal(typeof(StyleRuntimeBinding), typeof(MapControl).GetProperty(nameof(MapControl.StyleRuntimeBinding))!.PropertyType);
+        Assert.Equal(typeof(StyleRuntimeBinding), typeof(MapControl).GetProperty(nameof(MapControl.StyleRuntimeBinding),
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.PropertyType);
     }
 
     [Fact]

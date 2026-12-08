@@ -50,8 +50,8 @@ internal sealed class StyleEntryWindow : Window
         Width = 1280;
         Height = 800;
         _map = new MapControl { Center = new LngLat(139.7671, 35.6812), Zoom = 14 };
-        _map.LoadStateChanged += OnMapLoadStateChanged;
         _windowMap = _map.Map;
+        _windowMap.LoadStateChanged += OnMapLoadStateChanged;
         _windowMap.Clicked += OnMapClicked;
         AddExampleOverlays();
         Content = _map;
@@ -102,7 +102,7 @@ internal sealed class StyleEntryWindow : Window
 
     private async Task CloseAsync()
     {
-        _map.LoadStateChanged -= OnMapLoadStateChanged;
+        _windowMap.LoadStateChanged -= OnMapLoadStateChanged;
         _windowMap.Clicked -= OnMapClicked;
         try { await _map.DisposeAsync(); }
         finally

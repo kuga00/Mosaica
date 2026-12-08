@@ -10,7 +10,7 @@ namespace Mosaica.Core.Http;
 /// not silently change the other. Only the defaults match.
 /// </para>
 /// </remarks>
-public sealed class HttpMvtTileSourceOptions
+internal sealed class HttpMvtTileSourceOptions
 {
     /// <summary>Default limit (8 MiB).</summary>
     public const int DefaultMaxResponseBytes = 8 * 1024 * 1024;

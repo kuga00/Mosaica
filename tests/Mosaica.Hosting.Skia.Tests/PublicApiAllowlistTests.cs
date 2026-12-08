@@ -17,35 +17,8 @@ public sealed class PublicApiAllowlistTests
             .ToArray();
 
         Assert.Equal(
-            new[] { "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf" },
+            new[] { "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf" },
             friends);
-    }
-
-    [Fact]
-    public void HostingSurfaceContainsOnlyTheApprovedHeadlessAndStyleContracts()
-    {
-        var actual = typeof(MapSession).Assembly
-            .GetExportedTypes()
-            .Where(static type => type.Namespace == "Mosaica.Hosting.Skia")
-            .OrderBy(static type => type.FullName, StringComparer.Ordinal)
-            .ToArray();
-
-        Assert.Equal(
-            new[]
-            {
-                typeof(HeadlessAttributionOutput),
-                typeof(HeadlessAttributionTextOptions),
-                typeof(HeadlessFrameReadiness),
-                typeof(HeadlessMapRenderer),
-                typeof(HeadlessRenderOptions),
-                typeof(HeadlessRenderResult),
-                typeof(MapFrame),
-                typeof(MapFrameInvalidatedEventArgs),
-                typeof(MapSession),
-                typeof(MapStyle), typeof(MapStyleLoadOptions), typeof(MapStyleLoadException), typeof(MapCustomAttribution),
-                typeof(MapResourceKind), typeof(IMapResourceResolver), typeof(MapRangeSource),
-            }.OrderBy(static type => type.FullName, StringComparer.Ordinal),
-            actual);
     }
 
     [Fact]

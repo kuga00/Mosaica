@@ -2,14 +2,14 @@ using System.Collections.ObjectModel;
 
 namespace Mosaica.Control;
 
-public enum AttributionDeclarationKind
+internal enum AttributionDeclarationKind
 {
     Declared,
     NotRequired,
     Unknown,
 }
 
-public enum AttributionResourceKind
+internal enum AttributionResourceKind
 {
     Data,
     Style,
@@ -17,7 +17,7 @@ public enum AttributionResourceKind
     Sprite,
 }
 
-public enum AttributionResourceOriginKind
+internal enum AttributionResourceOriginKind
 {
     Uri,
     File,
@@ -26,7 +26,7 @@ public enum AttributionResourceOriginKind
     Generated,
 }
 
-public enum AttributionInputKind
+internal enum AttributionInputKind
 {
     ContainerMetadata,
     StyleMetadata,
@@ -42,20 +42,20 @@ public enum AttributionLinkKind
     Provider,
 }
 
-public enum AttributionPolicy
+internal enum AttributionPolicy
 {
     RequireResolved,
     AllowUnknown,
 }
 
-public enum AttributionComplianceState
+internal enum AttributionComplianceState
 {
     Resolved,
     HasUnknown,
     Invalid,
 }
 
-public enum AttributionIssueKind
+internal enum AttributionIssueKind
 {
     Missing,
     Unknown,
@@ -65,7 +65,7 @@ public enum AttributionIssueKind
     BindingMismatch,
 }
 
-public sealed class AttributionResourceKey : IEquatable<AttributionResourceKey>
+internal sealed class AttributionResourceKey : IEquatable<AttributionResourceKey>
 {
     internal AttributionResourceKey(
         AttributionResourceKind kind,
@@ -106,7 +106,7 @@ public sealed class AttributionResourceKey : IEquatable<AttributionResourceKey>
         BindingId);
 }
 
-public sealed class AttributionRequirement
+internal sealed class AttributionRequirement
 {
     public AttributionRequirement(AttributionResourceKey key, bool required)
     {
@@ -177,7 +177,7 @@ public sealed class AttributionEntry : IEquatable<AttributionEntry>
     }
 }
 
-public sealed class AttributionDeclaration
+internal sealed class AttributionDeclaration
 {
     private AttributionDeclaration(
         AttributionDeclarationKind kind,
@@ -212,7 +212,7 @@ public sealed class AttributionDeclaration
         AttributionValidation.Text(reason, nameof(reason)));
 }
 
-public sealed class AttributionDeclarationInput
+internal sealed class AttributionDeclarationInput
 {
     public AttributionDeclarationInput(
         AttributionInputKind inputKind,
@@ -229,7 +229,7 @@ public sealed class AttributionDeclarationInput
     public AttributionDeclaration Declaration { get; }
 }
 
-public sealed class AttributionContribution
+internal sealed class AttributionContribution
 {
     internal AttributionContribution(
         AttributionResourceKey key,
@@ -261,7 +261,7 @@ public sealed class AttributionContribution
     internal string? InvalidReason { get; }
 }
 
-public sealed class AttributionIssue
+internal sealed class AttributionIssue
 {
     internal AttributionIssue(
         AttributionIssueKind kind,
@@ -281,7 +281,7 @@ public sealed class AttributionIssue
     public IReadOnlyList<AttributionInputKind> InputKinds { get; }
 }
 
-public sealed class AttributionResolution
+internal sealed class AttributionResolution
 {
     internal AttributionResolution(
         AttributionComplianceState complianceState,
@@ -301,7 +301,7 @@ public sealed class AttributionResolution
     public IReadOnlyList<AttributionResourceKey> CoveredResources { get; }
 }
 
-public static class AttributionProfiles
+internal static class AttributionProfiles
 {
     public static AttributionDeclarationInput OpenStreetMap(long inputSequence)
     {

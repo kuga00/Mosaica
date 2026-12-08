@@ -8,7 +8,7 @@ using Mosaica.Core.Sources;
 
 namespace Mosaica.Style.Http;
 
-public sealed class TileJsonLoader : IAsyncDisposable
+internal sealed class TileJsonLoader : IAsyncDisposable
 {
     private static readonly AsyncLocal<LoadOperation?> CurrentOperation = new();
     private readonly object _gate = new();

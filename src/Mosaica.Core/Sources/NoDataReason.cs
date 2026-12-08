@@ -9,7 +9,7 @@ namespace Mosaica.Core.Sources;
 /// so diagnostics can separate configuration errors from missing data.
 /// </para>
 /// </remarks>
-public enum NoDataReason
+internal enum NoDataReason
 {
     /// <summary>Zoom outside source coverage. No network request.</summary>
     OutOfZoomRange = 0,

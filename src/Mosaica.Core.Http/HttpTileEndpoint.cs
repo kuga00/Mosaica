@@ -11,7 +11,7 @@ namespace Mosaica.Core.Http;
 /// applies the selected tile scheme and validates that the expanded URI is
 /// suitable for HTTP before a source is constructed.
 /// </remarks>
-public sealed class HttpTileEndpoint
+internal sealed class HttpTileEndpoint
 {
     /// <summary>
     /// Creates an HTTP endpoint from a transport-agnostic tile template.

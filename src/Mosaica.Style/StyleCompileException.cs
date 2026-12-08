@@ -1,7 +1,7 @@
 namespace Mosaica.Style;
 
 /// <summary>Reports a failure to compile the validated minimal subset of MapLibre Style JSON.</summary>
-public sealed class StyleCompileException : Exception
+internal sealed class StyleCompileException : Exception
 {
     internal StyleCompileException(
         StyleErrorCode code,
@@ -25,7 +25,7 @@ public sealed class StyleCompileException : Exception
 }
 
 /// <summary>Identifies categories of style compilation failure.</summary>
-public enum StyleErrorCode
+internal enum StyleErrorCode
 {
     Syntax = 0,
     MissingRequiredProperty,

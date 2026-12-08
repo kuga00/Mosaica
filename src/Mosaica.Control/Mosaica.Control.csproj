@@ -19,5 +19,11 @@
     <InternalsVisibleTo Include="Mosaica.UI.Avalonia.Tests" />
     <InternalsVisibleTo Include="Mosaica.UI.Wpf" />
     <InternalsVisibleTo Include="Mosaica.UI.Wpf.Tests" />
+    <InternalsVisibleTo Include="Mosaica.UI.Wpf.RuntimeHarness" />
+    <InternalsVisibleTo Include="Mosaica.Control.Http.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Control.PmTiles.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia" />
+    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Hosting.Skia.Tests" />
   </ItemGroup>
 </Project>

@@ -3,7 +3,7 @@ using System.Collections.ObjectModel;
 namespace Mosaica.Style;
 
 /// <summary>Describes the raw source references retained from a style document.</summary>
-public sealed class SourceReferenceDescriptor
+internal sealed class SourceReferenceDescriptor
 {
     internal SourceReferenceDescriptor(
         string? singleReference,
@@ -23,7 +23,7 @@ public sealed class SourceReferenceDescriptor
 }
 
 /// <summary>Wraps the opaque base location supplied by the style owner.</summary>
-public sealed class StyleBaseLocation
+internal sealed class StyleBaseLocation
 {
     public StyleBaseLocation(string value)
     {
@@ -36,7 +36,7 @@ public sealed class StyleBaseLocation
 }
 
 /// <summary>Pairs a compiled style with the base location used to load it.</summary>
-public sealed class StyleDocumentContext
+internal sealed class StyleDocumentContext
 {
     private StyleDocumentContext(CompiledStyle style, StyleBaseLocation baseLocation)
     {
@@ -159,7 +159,7 @@ public sealed class StyleDocumentContext
 }
 
 /// <summary>Describes one source binding requested from a document context.</summary>
-public sealed class SourceBindingRequest
+internal sealed class SourceBindingRequest
 {
     internal SourceBindingRequest(
         string sourceId,

@@ -8,4 +8,10 @@
     <ProjectReference Include="..\Mosaica.PmTiles\Mosaica.PmTiles.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia" />
+    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia.Tests" />
+    <InternalsVisibleTo Include="Mosaica.Hosting.Skia" />
+    <InternalsVisibleTo Include="Mosaica.PmTiles.Io.Tests" />
+  </ItemGroup>
 </Project>

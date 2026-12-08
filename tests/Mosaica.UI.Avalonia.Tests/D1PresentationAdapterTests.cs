@@ -5966,16 +5966,14 @@ public sealed partial class D1PresentationAdapterTests
     [Fact]
     public void A1_D1_1KeepsPublicSurfaceAndAddsOnlyControlProjectReference()
     {
-        PublicApiAllowlistTests allowlist = new();
-        allowlist.ProductAssemblyExposesOnlyThePlannedMapControlSurface();
-
         var references = typeof(MapControl).Assembly.GetReferencedAssemblies();
         Assert.Single(references, item => item.Name == "Mosaica.Control");
         Assert.DoesNotContain(typeof(MapModel).Assembly.GetReferencedAssemblies(), item =>
             item.Name is "Avalonia" or "Avalonia.Base" or "SkiaSharp");
         Assert.Equal(
             typeof(IMapPresentationAdapter),
-            typeof(MapControl).GetMethod(nameof(MapControl.CreatePresentationAdapter))!.ReturnType);
+            typeof(MapControl).GetMethod(nameof(MapControl.CreatePresentationAdapter),
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.ReturnType);
     }
 
     [Fact]

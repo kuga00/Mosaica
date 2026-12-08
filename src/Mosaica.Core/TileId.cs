@@ -17,7 +17,7 @@ namespace Mosaica.Core;
 /// so constructor validation suffices to preserve the invariants.
 /// </para>
 /// </remarks>
-public readonly struct TileId : IEquatable<TileId>
+internal readonly struct TileId : IEquatable<TileId>
 {
     /// <summary>
     /// Maximum zoom level, keeping tile counts below 2^31 per axis.

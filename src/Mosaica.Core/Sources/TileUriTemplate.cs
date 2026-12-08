@@ -26,7 +26,7 @@ namespace Mosaica.Core.Sources;
 /// sources using schemes such as file://.
 /// </para>
 /// </remarks>
-public sealed class TileUriTemplate
+internal sealed class TileUriTemplate
 {
     private const string ZoomPlaceholder = "z";
     private const string ColumnPlaceholder = "x";

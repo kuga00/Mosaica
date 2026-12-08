@@ -159,8 +159,9 @@ public sealed class TileLoadCoordinatorAcceptanceTests
     [InlineData(true, TileLoadOutcomeKind.PermanentFailure)]
     public async Task FetchFailureKindsBecomeTypedOutcomes(
         bool permanent,
-        TileLoadOutcomeKind expected)
+        object expectedValue)
     {
+        var expected = (TileLoadOutcomeKind)expectedValue;
         var source = new CoordinatorFakeSource
         {
             FetchHandler = (tile, _) => new ValueTask<MvtFetchResult>(

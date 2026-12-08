@@ -4,7 +4,7 @@ using Mosaica.Style;
 namespace Mosaica.Control.PmTiles;
 
 /// <summary>Binds one opened PMTiles source to its style and attribution metadata.</summary>
-public static class PmTilesMapSourceBinding
+internal static class PmTilesMapSourceBinding
 {
     /// <summary>Creates a binding whose archive identity cannot be replaced by the caller.</summary>
     public static MapSourceBinding Create(

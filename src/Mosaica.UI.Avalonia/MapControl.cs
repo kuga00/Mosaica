@@ -346,11 +346,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         AvaloniaProperty.Register<MapControl, double>(
             nameof(Zoom), defaultValue: 0, coerce: static (control, value) => ((MapControl)control).CoerceZoom(value));
 
-    public static readonly StyledProperty<CompiledStyle?> StyleProperty =
+    internal static readonly StyledProperty<CompiledStyle?> StyleProperty =
         AvaloniaProperty.Register<MapControl, CompiledStyle?>(
             nameof(Style), coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
 
-    public static readonly StyledProperty<StyleRuntimeBinding?> StyleRuntimeBindingProperty =
+    internal static readonly StyledProperty<StyleRuntimeBinding?> StyleRuntimeBindingProperty =
             AvaloniaProperty.Register<MapControl, StyleRuntimeBinding?>(
                 nameof(StyleRuntimeBinding),
                 coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
@@ -385,7 +385,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         set => ReadyAdmissionBeforeCommitObserver.Value = value;
     }
 
-    public static readonly StyledProperty<IMvtTileSource?> SourceProperty =
+    internal static readonly StyledProperty<IMvtTileSource?> SourceProperty =
         AvaloniaProperty.Register<MapControl, IMvtTileSource?>(
             nameof(Source), coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
 
@@ -403,17 +403,17 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             static control => control.CurrentAttribution);
 
     /// <summary>Enables the opt-in tile visibility diagnostic capture and poll.</summary>
-    public static readonly StyledProperty<bool> IsTileVisibilityDiagnosticsEnabledProperty =
+    internal static readonly StyledProperty<bool> IsTileVisibilityDiagnosticsEnabledProperty =
         AvaloniaProperty.Register<MapControl, bool>(
             nameof(IsTileVisibilityDiagnosticsEnabled), defaultValue: false);
 
-    public static readonly DirectProperty<MapControl, string?> SourceStyleDiagnosticProperty =
+    internal static readonly DirectProperty<MapControl, string?> SourceStyleDiagnosticProperty =
         AvaloniaProperty.RegisterDirect<MapControl, string?>(
             nameof(SourceStyleDiagnostic),
             static control => control.SourceStyleDiagnostic);
 
     /// <summary>Read-only current tile visibility diagnostic snapshot.</summary>
-    public static readonly DirectProperty<MapControl, TileVisibilitySnapshot?>
+    internal static readonly DirectProperty<MapControl, TileVisibilitySnapshot?>
         TileVisibilitySnapshotProperty =
             AvaloniaProperty.RegisterDirect<MapControl, TileVisibilitySnapshot?>(
                 nameof(TileVisibilitySnapshot),
@@ -479,7 +479,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    public CompiledStyle? Style
+    internal CompiledStyle? Style
     {
         get => GetValue(StyleProperty);
         set
@@ -494,7 +494,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    public StyleRuntimeBinding? StyleRuntimeBinding
+    internal StyleRuntimeBinding? StyleRuntimeBinding
     {
         get => GetValue(StyleRuntimeBindingProperty);
         set
@@ -509,7 +509,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    public IMvtTileSource? Source
+    internal IMvtTileSource? Source
     {
         get => GetValue(SourceProperty);
         set
@@ -537,14 +537,14 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     public AttributionSnapshot? CurrentAttribution => _currentAttribution;
 
-    public event EventHandler<AttributionSnapshotChangedEventArgs>? AttributionSnapshotChanged;
+    internal event EventHandler<AttributionSnapshotChangedEventArgs>? AttributionSnapshotChanged;
 
     /// <summary>Gets or sets whether tile visibility diagnostics are enabled.</summary>
     /// <remarks>
     /// Disabled by default. Enabling updates <see cref="TileVisibilitySnapshot"/>.
     /// Read the notification delivery notes before subscribing.
     /// </remarks>
-    public bool IsTileVisibilityDiagnosticsEnabled
+    internal bool IsTileVisibilityDiagnosticsEnabled
     {
         get => GetValue(IsTileVisibilityDiagnosticsEnabledProperty);
         set
@@ -559,7 +559,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    public string? SourceStyleDiagnostic => _sourceStyleDiagnostic;
+    internal string? SourceStyleDiagnostic => _sourceStyleDiagnostic;
 
     /// <summary>Gets the current diagnostic snapshot, or <see langword="null"/> when off.</summary>
     /// <remarks>
@@ -580,7 +580,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     /// that work and calling back into the map causes reentrancy.
     /// </para>
     /// </remarks>
-    public TileVisibilitySnapshot? TileVisibilitySnapshot => _tileVisibilitySnapshot;
+    internal TileVisibilitySnapshot? TileVisibilitySnapshot => _tileVisibilitySnapshot;
 
     internal event EventHandler<LegacyMapCameraChangedEventArgs>? LegacyCameraChanged;
 

@@ -13,7 +13,7 @@ namespace Mosaica.PmTiles;
 /// <see cref="OperationCanceledException"/> unless that caller token was also
 /// canceled. Implementations must not retain the caller's token after return.
 /// </remarks>
-public interface IRandomAccessReader
+internal interface IRandomAccessReader
 {
     /// <summary>Reads at <paramref name="offset"/> into the supplied buffer.</summary>
     /// <param name="offset">A non-negative byte offset.</param>

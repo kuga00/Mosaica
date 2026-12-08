@@ -6,7 +6,7 @@ namespace Mosaica.Rendering;
 /// A non-owning view of a prepared tile. The raw prepared tile is deliberately
 /// not exposed; renderers can only use it through the lease Draw overload.
 /// </summary>
-public sealed class PreparedTileLease<TPrepared> : IDisposable
+internal sealed class PreparedTileLease<TPrepared> : IDisposable
     where TPrepared : IPreparedTile
 {
     private static readonly AsyncLocal<Action<PreparedTileKey>?> ReleaseObserver = new();
@@ -120,7 +120,7 @@ internal sealed class LeaseDrawPin<TPrepared> : IDisposable
 }
 
 /// <summary>Prepare-only portion of a renderer, shared with the load coordinator.</summary>
-public interface ITilePreparer<TPrepared>
+internal interface ITilePreparer<TPrepared>
     where TPrepared : IPreparedTile
 {
     RenderBackendKind BackendKind { get; }

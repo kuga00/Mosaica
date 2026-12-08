@@ -13,7 +13,7 @@ namespace Mosaica.Rendering;
 /// All mutable indexes are linearized by one gate; user code is always invoked
 /// after leaving that gate.
 /// </summary>
-public sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
+internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
     where TPrepared : IPreparedTile
 {
     private readonly object _gate = new();

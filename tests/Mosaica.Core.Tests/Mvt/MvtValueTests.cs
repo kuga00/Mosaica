@@ -74,8 +74,9 @@ public class MvtValueTests
     [InlineData(MvtValueKind.UInt64)]
     [InlineData(MvtValueKind.SInt64)]
     [InlineData(MvtValueKind.Bool)]
-    public void ConstructedValues_AreSet(MvtValueKind kind)
+    public void ConstructedValues_AreSet(object kindValue)
     {
+        var kind = (MvtValueKind)kindValue;
         var value = Sample(kind);
 
         Assert.Equal(kind, value.Kind);

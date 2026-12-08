@@ -51,8 +51,9 @@ public sealed class SpriteIndexDecoderTests
     [Theory]
     [InlineData(SpritePixelRatio.OneX, 2)]
     [InlineData(SpritePixelRatio.TwoX, 1)]
-    public void Style04_ActualRatioIsIndependentOfRequestedRatio(SpritePixelRatio requested, int actual)
+    public void Style04_ActualRatioIsIndependentOfRequestedRatio(object requestedValue, int actual)
     {
+        var requested = (SpritePixelRatio)requestedValue;
         var json = Encoding.UTF8.GetBytes($"{{\"神社\":{{\"x\":0,\"y\":0,\"width\":64,\"height\":64,\"pixelRatio\":{actual},\"visible\":true}}}}");
         var entry = Assert.Single(new SpriteIndexDecoder().Decode(json, requested).Entries).Value;
         Assert.Equal(actual, entry.PixelRatio);

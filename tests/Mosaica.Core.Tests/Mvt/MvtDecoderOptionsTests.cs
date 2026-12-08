@@ -63,7 +63,7 @@ public class MvtDecoderOptionsTests
         Assert.True(options.MaxTotalDecodedPoints >= options.MaxPointsPerFeature);
     }
 
-    public static TheoryData<MvtDecoderOptions> InvalidOptions =>
+    public static TheoryData<object> InvalidOptions =>
     [
         new MvtDecoderOptions { MaxTileBytes = 0 },
         new MvtDecoderOptions { MaxTileBytes = -1 },
@@ -85,8 +85,9 @@ public class MvtDecoderOptionsTests
 
     [Theory]
     [MemberData(nameof(InvalidOptions))]
-    public void NonPositiveLimit_ThrowsAtDecodeTime(MvtDecoderOptions options)
+    public void NonPositiveLimit_ThrowsAtDecodeTime(object optionsValue)
     {
+        var options = (MvtDecoderOptions)optionsValue;
         // Validate on Decode, not on construction.
         Assert.Throws<ArgumentOutOfRangeException>(() => MvtDecoder.Decode(MinimalTile(), options));
     }

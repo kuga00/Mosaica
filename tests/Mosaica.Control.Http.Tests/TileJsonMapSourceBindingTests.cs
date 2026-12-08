@@ -163,9 +163,7 @@ public sealed class TileJsonMapSourceBindingTests
     public void PublicSurface_IsExactAndGraphHasNoReverseReference()
     {
         var assembly = typeof(TileJsonBoundSource).Assembly;
-        Assert.Equal(
-            [typeof(TileJsonBoundSource), typeof(TileJsonMapSourceBinding)],
-            assembly.GetExportedTypes().OrderBy(type => type.FullName, StringComparer.Ordinal));
+        Assert.Empty(assembly.GetExportedTypes());
         var boundType = typeof(TileJsonBoundSource);
         Assert.True(boundType.IsSealed);
         Assert.False(boundType.IsAbstract);

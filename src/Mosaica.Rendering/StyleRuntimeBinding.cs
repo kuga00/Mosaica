@@ -6,7 +6,7 @@ namespace Mosaica.Rendering;
 /// Immutable, non-owning inputs used to bind a style document to the
 /// runtime asset and symbol-preparation pipeline.
 /// </summary>
-public sealed class StyleRuntimeBinding
+internal sealed class StyleRuntimeBinding
 {
     public StyleRuntimeBinding(
         StyleDocumentContext context,

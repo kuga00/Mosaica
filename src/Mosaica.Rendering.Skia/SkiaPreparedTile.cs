@@ -9,7 +9,7 @@ using SkiaSharp;
 namespace Mosaica.Rendering.Skia;
 
 /// <summary>Immutable paint values stored by a prepared drawable.</summary>
-public readonly record struct SkiaPaintDescriptor(StyleColor Color, double Opacity, double Width = 0)
+internal readonly record struct SkiaPaintDescriptor(StyleColor Color, double Opacity, double Width = 0)
 {
     internal SkiaPaintDescriptor(
         StyleColor color,
@@ -37,7 +37,7 @@ public readonly record struct SkiaPaintDescriptor(StyleColor Color, double Opaci
 }
 
 /// <summary>A prepared feature. Native paths are never modified during drawing.</summary>
-public sealed class SkiaPreparedFeature
+internal sealed class SkiaPreparedFeature
 {
     internal SkiaPreparedFeature(
         MvtGeometryKind kind,
@@ -64,7 +64,7 @@ public sealed class SkiaPreparedFeature
 }
 
 /// <summary>One decoded layer/extent drawing batch.</summary>
-public sealed class SkiaExtentBatch
+internal sealed class SkiaExtentBatch
 {
     internal SkiaExtentBatch(uint extent, IReadOnlyList<SkiaPreparedFeature> features)
     {
@@ -77,7 +77,7 @@ public sealed class SkiaExtentBatch
 }
 
 /// <summary>A style layer and its decoded-layer batches in source order.</summary>
-public sealed class SkiaPreparedDrawable : IPreparedDrawable
+internal sealed class SkiaPreparedDrawable : IPreparedDrawable
 {
     internal SkiaPreparedDrawable(CompiledLayer layer, IReadOnlyList<SkiaExtentBatch> batches)
     {
@@ -103,7 +103,7 @@ internal sealed class SkiaPreparedTileTestHooks
     internal Func<PreparedTileKey, PreparedTileKey>? KeyOverride { get; init; }
 }
 
-public sealed class SkiaPreparedTile : IPreparedTile
+internal sealed class SkiaPreparedTile : IPreparedTile
 {
     private int _disposed;
     private readonly PreparedSymbolTileData? _preparedSymbols;

@@ -161,8 +161,9 @@ public sealed class PmTilesMapSourceBindingTests
     [InlineData("{\"mosaica\":{\"isAttributionNotRequired\":true}}", AttributionDeclarationKind.NotRequired)]
     public async Task VerifiedReplacementPreservesContainerMetadataAndArchiveIdentity(
         string metadata,
-        AttributionDeclarationKind containerKind)
+        object containerKindValue)
     {
+        var containerKind = (AttributionDeclarationKind)containerKindValue;
         await using var source = await Open(metadata);
         var binding = PmTilesMapSourceBinding.CreateWithVerifiedStyleAttributionReplacement(
             source,
@@ -369,15 +370,11 @@ public sealed class PmTilesMapSourceBindingTests
         Assert.DoesNotContain("<ProjectReference Include=\"..\\Mosaica.PmTiles", controlProject, StringComparison.Ordinal);
 
         Assert.Equal(
-            new[]
-            {
-                "Mosaica.Control.Http", "Mosaica.Control.PmTiles", "Mosaica.Control.Tests", "Mosaica.Hosting.Skia",
-                "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf", "Mosaica.UI.Wpf.Tests",
-            },
+            new[] { "Mosaica.Control.Http", "Mosaica.Control.Http.Tests", "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Control.Tests", "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf", "Mosaica.UI.Wpf.RuntimeHarness", "Mosaica.UI.Wpf.Tests" },
             typeof(MapSourceBinding).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>()
                 .Select(value => value.AssemblyName).Order(StringComparer.Ordinal));
         Assert.Equal(
-            new[] { "Mosaica.Control.PmTiles", "Mosaica.PmTiles.Tests" },
+            new[] { "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia", "Mosaica.PmTiles.Http", "Mosaica.PmTiles.Http.Tests", "Mosaica.PmTiles.Io", "Mosaica.PmTiles.Io.Tests", "Mosaica.PmTiles.Tests" },
             typeof(PmTilesTileSource).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>()
                 .Select(value => value.AssemblyName).Order(StringComparer.Ordinal));
     }

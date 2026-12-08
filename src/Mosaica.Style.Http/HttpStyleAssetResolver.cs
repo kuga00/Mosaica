@@ -7,7 +7,7 @@ using Mosaica.Style;
 namespace Mosaica.Style.Http;
 
 /// <summary>Resolves style glyph and sprite assets through a borrowed <see cref="HttpClient"/>.</summary>
-public sealed class HttpStyleAssetResolver : IStyleAssetResolver
+internal sealed class HttpStyleAssetResolver : IStyleAssetResolver
 {
     private const string InvalidReferenceMessage = "HTTP asset reference is invalid.";
     private const string StatusFailureMessage = "HTTP asset response returned an unsuccessful status.";

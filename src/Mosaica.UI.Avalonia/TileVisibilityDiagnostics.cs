@@ -6,7 +6,7 @@ using Mosaica.Rendering.Skia;
 namespace Mosaica.UI.Avalonia;
 
 /// <summary>Reason a current tile placement is or is not visible to the draw plan.</summary>
-public enum TileVisibilityState
+internal enum TileVisibilityState
 {
     /// <summary>The placement was included in a completed draw plan.</summary>
     IncludedInDrawPlan = 0,
@@ -31,7 +31,7 @@ public enum TileVisibilityState
 }
 
 /// <summary>Immutable visibility information for one world-copy placement.</summary>
-public sealed class TileVisibilityEntry
+internal sealed class TileVisibilityEntry
 {
     internal TileVisibilityEntry(
         TilePlacement placement,
@@ -64,7 +64,7 @@ public sealed class TileVisibilityEntry
 }
 
 /// <summary>Immutable, current-only snapshot of tile visibility diagnostics.</summary>
-public sealed class TileVisibilitySnapshot
+internal sealed class TileVisibilitySnapshot
 {
     internal TileVisibilitySnapshot(
         long snapshotId,

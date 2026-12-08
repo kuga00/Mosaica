@@ -5,10 +5,8 @@ using System.Runtime.InteropServices;
 namespace Mosaica.Control.Tests;
 
 /// <summary>
-/// Small source-shape gates for the P8-5c-2 desktop evidence boundary.  The
-/// runtime harness is intentionally package-only, so these checks live in the
-/// existing lightweight contract-test assembly and do not become a harness
-/// dependency.
+/// Source-shape gates for the independent package-only startup and
+/// source-only synthetic rendering checks.
 /// </summary>
 public sealed class DesktopProbeContractTests
 {
@@ -25,6 +23,32 @@ public sealed class DesktopProbeContractTests
         Assert.Throws<InvalidDataException>(() => ValidateWorkflow(workflow.Replace("if ($failed) { throw", "# failure is ignored\n          if ($false) { throw", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidateWorkflow(workflow.Replace("windows: ${{ steps.capture-conclusion.outputs.windows }}", "windows: ${{ steps.capture-conclusion.outputs.missing }}", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidateWorkflow(workflow.Replace("if ((Normalize-Conclusion $aggregateRaw) -eq 'failure') { $failed = $true }", "# aggregate fallback removed", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidateWorkflow(workflow.Replace(
+            "        id: package-probe", "        id: package-probe\n        continue-on-error: true", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidateWorkflow(workflow.Replace(
+            "      - name: Run source-only synthetic map rendering probe",
+            "      - name: Run source-only synthetic map rendering probe\n        continue-on-error: true", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void A4_WorkflowRejectsSkippingEitherRequiredDesktopProbe()
+    {
+        var workflow = Read(".github/workflows/release-readiness.yml");
+        ValidateWorkflow(workflow);
+
+        foreach (var id in new[] { "package-probe", "render-probe" })
+        {
+            var skipped = workflow.Replace($"        id: {id}",
+                $"        id: {id}\n        if: false", StringComparison.Ordinal);
+            Assert.NotEqual(workflow, skipped);
+            var failure = Assert.Throws<InvalidDataException>(() => ValidateWorkflow(skipped));
+            Assert.Contains(id, failure.Message, StringComparison.Ordinal);
+        }
+
+        const string reject = "if ($requiredProbeMissing) { $conclusion = 'failure' }";
+        var acceptsSkippedOutcome = workflow.Replace(reject, "# skipped outcome ignored", StringComparison.Ordinal);
+        Assert.NotEqual(workflow, acceptsSkippedOutcome);
+        Assert.Throws<InvalidDataException>(() => ValidateWorkflow(acceptsSkippedOutcome));
     }
 
     [Fact]
@@ -110,7 +134,10 @@ public sealed class DesktopProbeContractTests
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace(".nupkg.metadata", ".metadata-omitted", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("Get-FileHash -LiteralPath $cachedArchive", "Get-FileHash -LiteralPath $archivePath", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("<package pattern=\"Mosaica.*\" />", "<package pattern=\"*\" />", StringComparison.Ordinal)));
-        Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("-p:RepositoryCommit=$head", "-p:RepositoryCommit=unknown", StringComparison.Ordinal)));
+        var pack = Read("eng/s7b-pack.ps1");
+        ValidateSharedPack(pack);
+        Assert.Throws<InvalidDataException>(() => ValidateSharedPack(pack.Replace("-p:RepositoryCommit=$head", "-p:RepositoryCommit=unknown", StringComparison.Ordinal)));
+        Assert.Throws<InvalidDataException>(() => ValidateSharedPack(pack.Replace("'restore', $project", "'build', $project", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("cacheRoot = $sourceCache", "cacheRoot = Get-CacheRoot", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("nuget.org-preseed", "mosaica-only", StringComparison.Ordinal)));
         Assert.Throws<InvalidDataException>(() => ValidatePrepareIsolation(script.Replace("expectedPackageFiles", "seedPackageFilesOmitted", StringComparison.Ordinal)));
@@ -237,23 +264,27 @@ public sealed class DesktopProbeContractTests
     [Fact]
     public void A4_PackageOnlyHarnessHasNoRepositoryEscapeOrTestSeam()
     {
-        var project = Read("tests/PlatformProbes/Mosaica.UI.Avalonia.RuntimeHarness/Mosaica.UI.Avalonia.RuntimeHarness.csproj");
-        var program = Read("tests/PlatformProbes/Mosaica.UI.Avalonia.RuntimeHarness/Program.cs");
-        var content = Read("tests/PlatformProbes/Mosaica.UI.Avalonia.RuntimeHarness/SyntheticMapContent.cs");
-        ValidatePackageOnlyProject(project, program + Environment.NewLine + content);
+        var project = Read("eng/fixtures/s7b-consumer/PackageOnlyConsumer.csproj");
+        var program = Read("eng/fixtures/s7b-consumer/Program.cs");
+        ValidatePackageOnlyProject(project, program);
+        var xaml = Read("eng/fixtures/s7b-consumer/ProbeWindow.axaml");
+        Require(xaml, "<mosaica:MapControl");
+        var sourceHarness = Read("tests/PlatformProbes/Mosaica.UI.Avalonia.RuntimeHarness/Mosaica.UI.Avalonia.RuntimeHarness.csproj");
+        Assert.Contains("<ProjectReference ", sourceHarness, StringComparison.Ordinal);
+        Assert.DoesNotContain("<PackageReference ", sourceHarness, StringComparison.Ordinal);
 
         Assert.Throws<InvalidDataException>(() => ValidatePackageOnlyProject(
             project.Replace("<IsPackable>false</IsPackable>", "<IsPackable>true</IsPackable>", StringComparison.Ordinal), program));
         Assert.Throws<InvalidDataException>(() => ValidatePackageOnlyProject(
-            project.Replace("Version=\"0.1.0-preview.1\"", "Version=\"0.1.0-preview.2\"", StringComparison.Ordinal), program));
+            project.Replace("Version=\"[0.1.0-preview.1]\"", "Version=\"[0.1.0-preview.2]\"", StringComparison.Ordinal), program));
         Assert.Throws<InvalidDataException>(() => ValidatePackageOnlyProject(
             project + "<ProjectReference Include=\"..\\..\\src\\Mosaica.Core\\Mosaica.Core.csproj\" />", program));
         Assert.Throws<InvalidDataException>(() => ValidatePackageOnlyProject(
             project, program + "typeof(object).GetType(); System.Reflection.BindingFlags.Public;"));
         Assert.Throws<InvalidDataException>(() => ValidatePackageOnlyProject(
-            project.Replace("Include=\"Mosaica.PmTiles.Io\"", "Include=\"Mosaica.PmTiles.Http\"", StringComparison.Ordinal), program));
+            project.Replace("Include=\"Mosaica.Avalonia\"", "Include=\"Mosaica.UI.Avalonia\"", StringComparison.Ordinal), program));
         Assert.Throws<InvalidDataException>(() => ValidatePackageOnlyProject(
-            project.Replace("Include=\"Mosaica.PmTiles.Io\"", "Include=\"Mosaica.UI.Avalonia\"", StringComparison.Ordinal), program));
+            project.Replace("</ItemGroup>", "<PackageReference Include=\"Mosaica\" Version=\"[0.1.0-preview.1]\" /></ItemGroup>", StringComparison.Ordinal), program));
     }
 
     [Fact]
@@ -371,6 +402,18 @@ public sealed class DesktopProbeContractTests
         Require(value, "macos-latest");
         Require(value, "ubuntu-latest");
         Require(value, "fail-fast: false");
+        ValidateRequiredProbe(value, "Run package-only desktop probe", "package-probe",
+            "prepare-desktop-probe.ps1", "packageArgs");
+        ValidateRequiredProbe(value, "Run source-only synthetic map rendering probe", "render-probe",
+            "run-desktop-render-probe.ps1", "renderArgs");
+        var capture = Regex.Match(value, @"(?ms)^      - name: Capture raw OS conclusion\r?\n(?<body>.*?)(?=^  desktop-conclusions:)");
+        var captureBody = capture.Groups["body"].Value;
+        Require(captureBody, "if: always()");
+        Require(captureBody, "$packageOutcome = '${{ steps.package-probe.outcome }}'");
+        Require(captureBody, "$renderOutcome = '${{ steps.render-probe.outcome }}'");
+        Require(captureBody, "$requiredProbeMissing = $conclusion -eq 'success' -and ($packageOutcome -ne 'success' -or $renderOutcome -ne 'success')");
+        Require(captureBody, "if ($requiredProbeMissing) { $conclusion = 'failure' }");
+        Require(captureBody, "if ($requiredProbeMissing) { throw ");
         Require(value, "timeout-minutes: 10");
         Require(value, "outputs:");
         Require(value, "windows: ${{ steps.capture-conclusion.outputs.windows }}");
@@ -401,13 +444,25 @@ public sealed class DesktopProbeContractTests
         Require(value, "if ((Normalize-Conclusion $aggregateRaw) -eq 'failure') { $failed = $true }");
         Require(value, "if ($failed) { throw");
         ValidateMatrixPairs(value);
-        if (value.Split("-RuntimeIdentifier '${{ matrix.rid }}'", StringSplitOptions.None).Length - 1 != 3)
-            throw new InvalidDataException("each desktop OS must pass its matrix RID to prepare-desktop-probe");
         if (value.Contains("RuntimeIdentifier osx-x64", StringComparison.Ordinal))
             throw new InvalidDataException("macOS must use the arm64 matrix RID");
         if (Regex.IsMatch(value, "(?i)(nuget\\s+push|upload-artifact|git\\s+(?:commit|push|tag)|secret|credential)"))
             throw new InvalidDataException("workflow has an external publication boundary");
         ValidateDispatchSelection(value, "all");
+    }
+
+    private static void ValidateRequiredProbe(string workflow, string title, string id, string script, string arguments)
+    {
+        var steps = Regex.Matches(workflow, $@"(?ms)^      - name: {Regex.Escape(title)}\r?\n(?<body>.*?)(?=^      - name:)");
+        if (steps.Count != 1)
+            throw new InvalidDataException($"expected one required {id} step");
+        var body = steps[0].Groups["body"].Value;
+        Require(body, $"        id: {id}");
+        if (Regex.IsMatch(body, @"(?m)^        (?:if:|continue-on-error:)"))
+            throw new InvalidDataException($"required {id} step can be skipped or ignored");
+        Require(body, "RuntimeIdentifier = '${{ matrix.rid }}'");
+        Require(body, $"if ('${{{{ matrix.os }}}}' -eq 'ubuntu-latest') {{ ${arguments}.UseXvfb = $true }}");
+        Require(body, $"& ./eng/{script} @{arguments}");
     }
 
     private static void ValidateMatrixPairs(string value)
@@ -560,6 +615,7 @@ public sealed class DesktopProbeContractTests
         Require(value, "external-seed");
         Require(value, "<clear />");
         Require(value, "<package pattern=\"Mosaica.*\" />");
+        Require(value, "<package pattern=\"Mosaica\" />");
         Require(value, "<package pattern=\"*\" />");
         Require(value, "--configfile");
         Require(value, "--packages");
@@ -636,13 +692,12 @@ public sealed class DesktopProbeContractTests
         Require(value, "$env:APPDATA = $isolatedAppData");
         Require(value, "$env:LOCALAPPDATA = $isolatedAppData");
         Require(value, "rev-parse --verify HEAD");
-        Require(value, "-p:RepositoryCommit=$head");
+        Require(value, "Invoke-MosaicaPackageBuild $packageSpecs $repositoryRoot $packScratch $version $head $releaseNotesUrl");
         Require(value, "repositoryHead = $head");
         Require(value, "Test-RuntimeIdentifierCompatible");
-        Require(value, "record.RuntimeIdentifier");
-        Require(value, "OverlayPresentations");
-        Require(value, "AfterCallbacks");
-        Require(value, "AfterSequence");
+        Require(value, "PACKAGE_XAML_WINDOW_OK");
+        Require(value, "PACKAGE_SKIA_NATIVE_PIXEL_OK");
+        Require(value, "PACKAGE_PUBLIC_API_OK assemblies=14 exportedTypes=34");
         Require(value, "project.assets.json");
         Require(value, ".nupkg.metadata");
         Require(value, "Get-FileHash -LiteralPath $archivePath");
@@ -658,6 +713,14 @@ public sealed class DesktopProbeContractTests
             throw new InvalidDataException("runtime pack versions were inferred or manually enumerated");
         if (value.Contains("$cacheRoot = Get-CacheRoot", StringComparison.Ordinal))
             throw new InvalidDataException("package-only phase fell back to the user cache");
+    }
+
+    private static void ValidateSharedPack(string value)
+    {
+        Require(value, "-p:RepositoryCommit=$head");
+        var restore = value.IndexOf("'restore', $project", StringComparison.Ordinal);
+        var pack = value.IndexOf("'pack', $project", StringComparison.Ordinal);
+        if (restore < 0 || pack <= restore) throw new InvalidDataException("explicit restore must precede packaging");
     }
 
     private static void ValidateRestoreSourcesFixture(
@@ -781,26 +844,15 @@ public sealed class DesktopProbeContractTests
             throw new InvalidDataException("package-only project references repository internals");
         Require(project, "<IsPackable>false</IsPackable>");
         Require(project, "<IsPublishable>false</IsPublishable>");
-        var mosaicaReferences = Regex.Matches(project, "<PackageReference\\s+Include=\"(Mosaica\\.[^\"]+)\"\\s+Version=\"([^\"]+)\"", RegexOptions.IgnoreCase);
-        if (mosaicaReferences.Count != 5) throw new InvalidDataException("expected five exact Mosaica package roots");
-        var expectedIds = new[]
-        {
-            "Mosaica.UI.Avalonia",
-            "Mosaica.Control.Http",
-            "Mosaica.Control.PmTiles",
-            "Mosaica.PmTiles.Http",
-            "Mosaica.PmTiles.Io",
-        };
-        var ids = mosaicaReferences.Select(match => match.Groups[1].Value).ToArray();
-        if (!ids.SequenceEqual(expectedIds, StringComparer.Ordinal) || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
-            throw new InvalidDataException("package-only project does not use the exact canonical Mosaica package ID set");
-        foreach (Match match in mosaicaReferences)
-        {
-            if (!string.Equals(match.Groups[2].Value, "0.1.0-preview.1", StringComparison.Ordinal))
-                throw new InvalidDataException("Mosaica package version is not fixed");
-        }
-        if (Regex.IsMatch(sources, "(?i)System\\.Reflection|BindingFlags|GetType\\s*\\(|<Compile\\s+Include="))
-            throw new InvalidDataException("harness uses reflection or source inclusion");
+        var references = Regex.Matches(project, "<PackageReference\\s+Include=\"([^\"]+)\"\\s+Version=\"([^\"]+)\"");
+        if (references.Count != 1 || references[0].Groups[1].Value != "Mosaica.Avalonia" ||
+            references[0].Groups[2].Value != "[0.1.0-preview.1]")
+            throw new InvalidDataException("expected one exact Mosaica.Avalonia package root");
+        if (Regex.IsMatch(sources, "(?i)BindingFlags|GetType\\s*\\(|<Compile\\s+Include=|CreatePresentationAdapter\\s*\\("))
+            throw new InvalidDataException("package consumer uses a private access or source inclusion seam");
+        foreach (var token in new[] { "SHA256.HashData", "assembly.Location", "ShippingAssembliesExposeOnlyApprovedTypes",
+            "ShippingTypesExposeOnlyApprovedMembersAndSignatures", "PACKAGE_XAML_WINDOW_OK", "PACKAGE_SKIA_NATIVE_PIXEL_OK" })
+            Require(sources, token);
     }
 
     private static void ValidateRuntimeObservation(string value)

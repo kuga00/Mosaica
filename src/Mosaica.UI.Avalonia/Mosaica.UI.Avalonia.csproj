@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <IsPackable>true</IsPackable>
+    <IsPackable>false</IsPackable>
     <RootNamespace>Mosaica.UI.Avalonia</RootNamespace>
   </PropertyGroup>
 
@@ -11,6 +11,9 @@
     <ProjectReference Include="..\Mosaica.Hosting.Skia\Mosaica.Hosting.Skia.csproj" />
     <ProjectReference Include="..\Mosaica.Style\Mosaica.Style.csproj" />
     <ProjectReference Include="..\Mosaica.Control\Mosaica.Control.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mosaica.UI.Avalonia.RuntimeHarness" />
   </ItemGroup>
 
   <ItemGroup>

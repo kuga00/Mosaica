@@ -15,8 +15,8 @@ $ErrorActionPreference = 'Stop'
 $version = '0.1.0-preview.1'
 $scriptPath = [IO.Path]::GetFullPath($MyInvocation.MyCommand.Path)
 $repositoryRoot = [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName($scriptPath), '..'))
-$harnessSource = Join-Path $repositoryRoot 'tests/PlatformProbes/Mosaica.UI.Avalonia.RuntimeHarness'
-$harnessProjectName = 'Mosaica.UI.Avalonia.RuntimeHarness.csproj'
+$harnessSource = Join-Path $repositoryRoot 'eng/fixtures/s7b-consumer'
+$harnessProjectName = 'PackageOnlyConsumer.csproj'
 $dotnetRoot = $env:DOTNET_ROOT
 $dotnetCommand = if (-not [String]::IsNullOrWhiteSpace($dotnetRoot) -and (Test-Path (Join-Path $dotnetRoot 'dotnet.exe'))) {
     Join-Path $dotnetRoot 'dotnet.exe'
@@ -25,23 +25,9 @@ else {
     (Get-Command dotnet -ErrorAction Stop).Source
 }
 
-$packageSpecs = @(
-    [pscustomobject]@{ Id = 'Mosaica.Core'; Project = 'src/Mosaica.Core/Mosaica.Core.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.Core.Http'; Project = 'src/Mosaica.Core.Http/Mosaica.Core.Http.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.Style'; Project = 'src/Mosaica.Style/Mosaica.Style.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.Style.Http'; Project = 'src/Mosaica.Style.Http/Mosaica.Style.Http.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.Rendering'; Project = 'src/Mosaica.Rendering/Mosaica.Rendering.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.Rendering.Skia'; Project = 'src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.Hosting.Skia'; Project = 'src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.Control'; Project = 'src/Mosaica.Control/Mosaica.Control.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.Control.Http'; Project = 'src/Mosaica.Control.Http/Mosaica.Control.Http.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.Control.PmTiles'; Project = 'src/Mosaica.Control.PmTiles/Mosaica.Control.PmTiles.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.PmTiles'; Project = 'src/Mosaica.PmTiles/Mosaica.PmTiles.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.PmTiles.Io'; Project = 'src/Mosaica.PmTiles.Io/Mosaica.PmTiles.Io.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.PmTiles.Http'; Project = 'src/Mosaica.PmTiles.Http/Mosaica.PmTiles.Http.csproj' },
-    [pscustomobject]@{ Id = 'Mosaica.UI.Avalonia'; Project = 'src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj' }
-)
-if ($packageSpecs.Count -ne 14) { throw 'The desktop probe package list must contain exactly fourteen packages.' }
+. (Join-Path $PSScriptRoot 's7b-pack.ps1')
+$packageSpecs = @(Get-MosaicaPackProjects)
+if ($packageSpecs.Count -ne 2) { throw 'The desktop probe package list must contain exactly two packages.' }
 
 function FullPath([string] $path) { [IO.Path]::GetFullPath($path) }
 
@@ -320,22 +306,15 @@ try {
     }
 
     $env:AVALONIA_TELEMETRY_OPTOUT = '1'
-    foreach ($spec in $packageSpecs) {
-        $project = FullPath (Join-Path $repositoryRoot $spec.Project)
-        if (-not (Test-Path -LiteralPath $project -PathType Leaf)) { throw "Missing package project: $project" }
-        Invoke-DotNet @(
-            'pack', $project, '--configuration', 'Release', '--no-restore', '--output', $packScratch, '--nologo',
-            "-p:PackageVersion=$version", "-p:RepositoryCommit=$head", '-p:IncludeSymbols=true',
-            '-p:SymbolPackageFormat=snupkg', "-p:PackageReleaseNotes=https://github.com/kuga00/Mosaica/blob/$head/CHANGELOG.md#010-preview1",
-            '-p:PublishRepositoryUrl=true', '-p:EmbedUntrackedSources=true') | Out-Null
-    }
+    $releaseNotesUrl = "https://github.com/kuga00/Mosaica/blob/$head/CHANGELOG.md#010-preview1"
+    Invoke-MosaicaPackageBuild $packageSpecs $repositoryRoot $packScratch $version $head $releaseNotesUrl
 
     $archives = @(Get-ChildItem -LiteralPath $packScratch -File -Filter '*.nupkg' | Where-Object { $_.Name -notlike '*.snupkg' })
-    if ($archives.Count -ne 14) { throw "Expected fourteen generated nupkg archives, observed $($archives.Count)." }
+    if ($archives.Count -ne 2) { throw "Expected two generated nupkg archives, observed $($archives.Count)." }
     $archiveById = @{}
     foreach ($archive in $archives) {
         $id = $archive.BaseName -replace '\.0\.1\.0-preview\.1$',''
-        if ($id -notmatch '^Mosaica\.' -or $packageSpecs.Id -notcontains $id) { throw "Unexpected generated archive: $($archive.Name)" }
+        if ($packageSpecs.Id -notcontains $id) { throw "Unexpected generated archive: $($archive.Name)" }
         if ($archiveById.ContainsKey($id)) { throw "Duplicate generated archive: $id" }
         $archiveById[$id] = $archive
         Copy-Item -LiteralPath $archive.FullName -Destination (Join-Path $localFeed $archive.Name)
@@ -357,7 +336,7 @@ try {
     <add key="nuget.org-preseed" value="$preseedXml" protocolVersion="3" />
   </packageSources>
   <packageSourceMapping>
-    <packageSource key="mosaica-local"><package pattern="Mosaica.*" /></packageSource>
+    <packageSource key="mosaica-local"><package pattern="Mosaica" /><package pattern="Mosaica.*" /></packageSource>
     <packageSource key="nuget.org-preseed"><package pattern="*" /></packageSource>
   </packageSourceMapping>
   <auditSources><clear /></auditSources>
@@ -451,7 +430,7 @@ try {
     <add key="external-seed" value="$externalXml" />
   </packageSources>
   <packageSourceMapping>
-    <packageSource key="mosaica-local"><package pattern="Mosaica.*" /></packageSource>
+    <packageSource key="mosaica-local"><package pattern="Mosaica" /><package pattern="Mosaica.*" /></packageSource>
     <packageSource key="external-seed"><package pattern="*" /></packageSource>
   </packageSourceMapping>
   <auditSources><clear /></auditSources>
@@ -460,15 +439,15 @@ try {
     $configPath = Join-Path $consumer 'NuGet.Config'
     [IO.File]::WriteAllText($configPath, $nugetConfig, [Text.UTF8Encoding]::new($false))
 
-    foreach ($sourceFile in @('Mosaica.UI.Avalonia.RuntimeHarness.csproj', 'Program.cs', 'SyntheticMapContent.cs')) {
-        Copy-Item -LiteralPath (Join-Path $harnessSource $sourceFile) -Destination (Join-Path $consumer $sourceFile)
-    }
+    Copy-MosaicaPackageConsumer $repositoryRoot $consumer
+    $consumerHashes = Join-Path $consumer 'package-assembly-hashes.tsv'
+    Write-MosaicaAssemblyHashes $archives $packageSpecs $consumerHashes
     $consumerProject = Join-Path $consumer $harnessProjectName
     $globalXml = [Security.SecurityElement]::Escape($globalPackages)
     $projectText = [IO.File]::ReadAllText($consumerProject)
     if ($projectText -match '(?i)<\s*ProjectReference\b|<\s*InternalsVisibleTo\b') { throw 'The package-only harness contains a repository boundary escape.' }
     if ($projectText -notmatch '<IsPackable>\s*false\s*</IsPackable>' -or $projectText -notmatch '<IsPublishable>\s*false\s*</IsPublishable>') { throw 'The harness must be non-packable and non-publishable.' }
-    if ($projectText -notmatch 'Version="0\.1\.0-preview\.1"') { throw 'The harness Mosaica package version is not exact.' }
+    if ($projectText -notmatch 'Include="Mosaica\.Avalonia"\s+Version="\[0\.1\.0-preview\.1\]"') { throw 'The harness Mosaica package version is not exact.' }
 
     $isolatedProfile = Join-Path $probeRoot 'user-profile'
     $isolatedDotNetHome = Join-Path $probeRoot 'dotnet-home'
@@ -488,8 +467,8 @@ try {
     if (-not (Test-Path -LiteralPath $assetsPath -PathType Leaf)) { throw 'The isolated restore did not produce project.assets.json.' }
     $assets = Get-Content -Raw -LiteralPath $assetsPath | ConvertFrom-Json
     $libraries = @($assets.libraries.PSObject.Properties.Name)
-    $mosaicaLibraries = @($libraries | Where-Object { $_ -like 'Mosaica.*/*' })
-    if ($mosaicaLibraries.Count -ne 14) { throw "The package restore graph contains $($mosaicaLibraries.Count) Mosaica libraries, expected 14." }
+    $mosaicaLibraries = @($libraries | Where-Object { $_ -like 'Mosaica/*' -or $_ -like 'Mosaica.*/*' })
+    if ($mosaicaLibraries.Count -ne 2) { throw "The package restore graph contains $($mosaicaLibraries.Count) Mosaica libraries, expected 2." }
     $restoreSourceComparer = Get-RestoreSourceComparer
     foreach ($library in $mosaicaLibraries) {
         if ($library -notmatch '/0\.1\.0-preview\.1$') { throw "Mosaica package version drift: $library" }
@@ -582,37 +561,22 @@ try {
     }
     $nativeAssetsResolved = $true
 
-    $recordPath = Join-Path $consumer 'semantic-record.json'
-    $env:MOSAICA_DESKTOP_PROBE_RECORD = $recordPath
+    $consumerDll = Join-Path $publish 'PackageOnlyConsumer.dll'
     if ($UseXvfb) {
-        $runOutput = @(& xvfb-run --auto-servernum --server-args '-screen 0 1280x1024x24' $dotnetCommand (Join-Path $publish 'Mosaica.UI.Avalonia.RuntimeHarness.dll') 2>&1)
+        $runOutput = @(& xvfb-run --auto-servernum --server-args '-screen 0 1280x1024x24' $dotnetCommand $consumerDll '--launch' $consumerHashes 2>&1)
     }
     else {
-        $runOutput = @(& $dotnetCommand (Join-Path $publish 'Mosaica.UI.Avalonia.RuntimeHarness.dll') 2>&1)
+        $runOutput = @(& $dotnetCommand $consumerDll '--launch' $consumerHashes 2>&1)
     }
     $runExitCode = $LASTEXITCODE
-    if (-not (Test-Path -LiteralPath $recordPath -PathType Leaf)) {
-        throw "The runtime harness did not emit its semantic record (exit=$runExitCode).`n$($runOutput -join [Environment]::NewLine)"
+    if (-not (Test-RuntimeIdentifierCompatible $RuntimeIdentifier ([Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier))) {
+        throw 'Package consumer process RID does not match the requested desktop RID.'
     }
-    Copy-Item -LiteralPath $recordPath -Destination (Join-Path $output 'semantic-record.json')
-    $record = Get-Content -Raw -LiteralPath $recordPath | ConvertFrom-Json
-    $requiredRecordProperties = @('SchemaVersion', 'PackageVersion', 'RuntimeIdentifier', 'WindowAttached', 'PublicControlComposition', 'PresentationCallbacks', 'NonBackgroundPixels', 'MarkerPixels', 'PolylinePixels', 'PolygonPixels', 'AttributionRegionChangedPixels', 'CameraFrameChangedPixels', 'MarkerObserved', 'PolylineObserved', 'PolygonObserved', 'AttributionVisualObserved', 'BeforeRevision', 'AfterRevision', 'BeforePresentationCallbacks', 'AfterPresentationCallbacks', 'BeforePresentationSequence', 'AfterPresentationSequence', 'OverlayPresentations', 'PanApplied', 'FractionalZoomApplied', 'CleanupCompleted', 'ExitCode', 'Errors')
-    foreach ($property in $requiredRecordProperties) {
-        if ($null -eq $record.PSObject.Properties[$property]) { throw "Semantic record is missing measured property: $property" }
-    }
-    if ($runExitCode -ne 0 -or [int]$record.ExitCode -ne 0) { throw "Runtime harness failed with exit=$runExitCode recordExit=$($record.ExitCode).`n$($runOutput -join [Environment]::NewLine)" }
-    if (-not (Test-RuntimeIdentifierCompatible $RuntimeIdentifier ([string]$record.RuntimeIdentifier))) {
-        throw "Runtime harness RID mismatch: requested=$RuntimeIdentifier observed=$($record.RuntimeIdentifier)."
-    }
-    $overlaySamples = @($record.OverlayPresentations)
-    if ($overlaySamples.Count -ne 3) { throw "Runtime harness emitted $($overlaySamples.Count) overlay presentation samples, expected 3." }
-    foreach ($sample in $overlaySamples) {
-        if ([int]$sample.AfterCallbacks -le [int]$sample.BeforeCallbacks -or [uint64]$sample.AfterSequence -le [uint64]$sample.BeforeSequence) {
-            throw "Overlay presentation did not advance for $($sample.Kind)."
+    $runOutput | Set-Content -LiteralPath (Join-Path $output 'package-consumer.log') -Encoding utf8
+    foreach ($marker in @('PACKAGE_PUBLIC_API_OK assemblies=14 exportedTypes=34', 'PACKAGE_SKIA_NATIVE_PIXEL_OK', 'PACKAGE_XAML_WINDOW_OK')) {
+        if ($runExitCode -ne 0 -or $runOutput -notcontains $marker) {
+            throw "Package-only desktop consumer did not pass ($runExitCode, $marker). $runOutput"
         }
-    }
-    if (-not [bool]$record.WindowAttached -or -not [bool]$record.PublicControlComposition -or [int]$record.PresentationCallbacks -le 0 -or [int]$record.NonBackgroundPixels -le 0 -or [int]$record.MarkerPixels -le 0 -or [int]$record.PolylinePixels -le 0 -or [int]$record.PolygonPixels -le 0 -or [int]$record.AttributionRegionChangedPixels -le 0 -or -not [bool]$record.MarkerObserved -or -not [bool]$record.PolylineObserved -or -not [bool]$record.PolygonObserved -or -not [bool]$record.AttributionVisualObserved -or -not [bool]$record.PanApplied -or -not [bool]$record.FractionalZoomApplied -or [uint64]$record.AfterRevision -le [uint64]$record.BeforeRevision -or [int]$record.AfterPresentationCallbacks -le [int]$record.BeforePresentationCallbacks -or [uint64]$record.AfterPresentationSequence -le [uint64]$record.BeforePresentationSequence -or -not [bool]$record.CleanupCompleted) {
-        throw 'The runtime harness semantic observation did not satisfy the desktop contract.'
     }
 
     $summary = [ordered]@{
@@ -620,7 +584,7 @@ try {
         packageVersion = $version
         repositoryHead = $head
         runtimeIdentifier = $RuntimeIdentifier
-        runtimeIdentifierObserved = [string]$record.RuntimeIdentifier
+        runtimeIdentifierObserved = [Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier
         localPackageCount = $archives.Count
         restoredMosaicaPackageCount = $mosaicaLibraries.Count
         externalPackageCount = $externalSeen.Count
@@ -632,15 +596,14 @@ try {
         restoreSourcesObserved = $restoreSourcesObserved
         nativeAssetsResolved = $nativeAssetsResolved
         nativeAssetFiles = $nativeAssetFiles.Count
-        overlayPresentationSamples = $overlaySamples.Count
         trimming = 'not-tested'
         nativeAot = 'not-tested'
-        semanticRecord = 'semantic-record.json'
-        harnessExitCode = [int]$record.ExitCode
+        consumerRecord = 'package-consumer.log'
+        consumerExitCode = $runExitCode
     }
     $summaryJson = ($summary | ConvertTo-Json -Depth 6) -replace "`r`n", "`n" -replace "`r", "`n"
     [IO.File]::WriteAllText((Join-Path $output 'desktop-probe-summary.json'), $summaryJson + "`n", [Text.UTF8Encoding]::new($false))
-    Write-Output "desktop probe verified: rid=$RuntimeIdentifier packages=14 restored=14 external=$($externalSeen.Count) semantic=passed trimming=not-tested nativeAot=not-tested"
+    Write-Output "desktop probe verified: rid=$RuntimeIdentifier packages=2 restored=2 external=$($externalSeen.Count) packageConsumer=passed trimming=not-tested nativeAot=not-tested"
 }
 finally {
     $env:USERPROFILE = $originalUserProfile

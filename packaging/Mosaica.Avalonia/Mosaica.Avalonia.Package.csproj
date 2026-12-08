@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <PackageId>Mosaica.Avalonia</PackageId>
+    <!-- Local S7b preview metadata; version, description and license presentation
+         are provisional until release preparation. -->
+    <Description>Mosaica Avalonia adapter. Local preview, not an external release.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <MosaicaDistributionProject Include="../../src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj" />
+    <ProjectReference Include="../Mosaica/Mosaica.Package.csproj" />
+    <PackageReference Include="Avalonia" Version="12.1.1" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.1" />
+    <PackageReference Include="Avalonia.Skia" Version="12.1.1" />
+  </ItemGroup>
+  <Import Project="../Mosaica.Pack.targets" />
+</Project>

@@ -10,17 +10,14 @@ file never authorizes an upload, tag, push, or publication.
 - [ ] **Source commit/tree** — `eng/pack-local-release-candidate.ps1` records
   `HEAD` and `HEAD^{tree}` in `release-manifest.json`; a clean worktree must be
   confirmed before a candidate is selected (**manual/user decision**).
-- [ ] **Version** — all fourteen package entries in `release-manifest.json`
-  are `0.1.0-preview.1` (**evidence: `release-manifest.json`**).
-- [ ] **Package set** — exactly these fourteen IDs are present, with one
-  `.nupkg` and one `.snupkg` pair each: `Mosaica.Core`, `Mosaica.Core.Http`,
-  `Mosaica.Style`, `Mosaica.Style.Http`, `Mosaica.Rendering`,
-  `Mosaica.Rendering.Skia`, `Mosaica.Hosting.Skia`, `Mosaica.Control`,
-  `Mosaica.Control.Http`, `Mosaica.Control.PmTiles`, `Mosaica.PmTiles`,
-  `Mosaica.PmTiles.Io`, `Mosaica.PmTiles.Http`, `Mosaica.UI.Avalonia`
+- [ ] **Version** — both package entries in `release-manifest.json`
+  are `0.1.0-preview.1`. Version, description and license presentation are
+  provisional pending release preparation (**evidence: `release-manifest.json`**).
+- [ ] **Package set** — exactly two IDs are present, with one
+  `.nupkg` and one `.snupkg` pair each: `Mosaica` (13 DLLs) and `Mosaica.Avalonia` (1 DLL)
   (**evidence: `release-manifest.json`; `eng/pack-local-release-candidate.ps1`**).
-- [ ] **Dependency closure** — internal edges are fixed to the fourteen-package
-  graph and build-only dependencies do not leak (**evidence: pack script
+- [ ] **Dependency closure** — the sole internal edge is `Mosaica.Avalonia`
+  → `Mosaica`; build-only dependencies do not leak (**evidence: pack script
   archive audit and package-only consumer**).
 - [ ] **Digest manifest** — every pair has an ordinally sorted SHA-256 entry;
   the manifest contains no absolute path, fixture, provider URL, or secret
@@ -33,7 +30,7 @@ file never authorizes an upload, tag, push, or publication.
 - [ ] **Release notes** — every nuspec points to
   `https://github.com/kuga00/Mosaica/blob/<HEAD>/CHANGELOG.md#010-preview1`
   (**evidence: pack script nuspec audit; source: `CHANGELOG.md`**).
-- [ ] **Symbols** — each package has exactly one portable PDB in its `.snupkg`
+- [ ] **Symbols** — each shipped DLL has exactly one matching portable PDB in its `.snupkg`
   (**evidence: pack script symbol audit**).
 - [ ] **Source Link** — each portable PDB has a Source Link document map whose
   URLs are commit-addressed to the same `HEAD` (**evidence: pack script PDB
@@ -43,6 +40,11 @@ file never authorizes an upload, tag, push, or publication.
   **manual/user decision**).
 
 ## Runtime and support evidence
+
+The S7b desktop gate checks two independent paths on each existing OS/RID:
+the package-only consumer (isolated restore, XAML startup and native Skia)
+and the source-only RuntimeHarness (synthetic map rendering and interactions).
+Both must pass. Earlier 14-package results below are historical evidence only.
 
 - [ ] **Support matrix** — `platform-support.json` is the source of truth and
   uses only `preview`, `compile-only`, or `not-tested`; generated

@@ -4,8 +4,10 @@ using System.Text;
 using System.Text.Json;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
@@ -1000,30 +1002,19 @@ public sealed class SampleAttributionTests
     public void P8_5a_A1_PackableProjectSetIsExactlyTheReleaseCandidateManifest()
     {
         var root = RepoDirectory();
-        var projects = GitLines(root, "ls-files", "*.csproj");
+        string[] expected =
+        [
+            "packaging/Mosaica.Avalonia/Mosaica.Avalonia.Package.csproj",
+            "packaging/Mosaica/Mosaica.Package.csproj",
+        ];
+        // The two new pack entry points must also be checked before their first commit.
+        var projects = GitLines(root, "ls-files", "*.csproj").Concat(expected).Distinct(StringComparer.Ordinal);
         var packable = projects
             .Where(project => string.Equals(
                 MsBuildEvaluation.Read(root, project, includeItems: false).RequiredProperty("IsPackable"),
                 "true", StringComparison.OrdinalIgnoreCase))
             .Order(StringComparer.Ordinal)
             .ToArray();
-        var expected = new[]
-        {
-            "src/Mosaica.Control.Http/Mosaica.Control.Http.csproj",
-            "src/Mosaica.Control.PmTiles/Mosaica.Control.PmTiles.csproj",
-            "src/Mosaica.Control/Mosaica.Control.csproj",
-            "src/Mosaica.Core.Http/Mosaica.Core.Http.csproj",
-            "src/Mosaica.Core/Mosaica.Core.csproj",
-            "src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj",
-            "src/Mosaica.PmTiles.Http/Mosaica.PmTiles.Http.csproj",
-            "src/Mosaica.PmTiles.Io/Mosaica.PmTiles.Io.csproj",
-            "src/Mosaica.PmTiles/Mosaica.PmTiles.csproj",
-            "src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj",
-            "src/Mosaica.Rendering/Mosaica.Rendering.csproj",
-            "src/Mosaica.Style.Http/Mosaica.Style.Http.csproj",
-            "src/Mosaica.Style/Mosaica.Style.csproj",
-            "src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj",
-        }.Order(StringComparer.Ordinal).ToArray();
         Assert.Equal(expected, packable);
         var wpf = MsBuildEvaluation.Read(root, "src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj", includeItems: false);
         Assert.Equal("false", wpf.RequiredProperty("IsPackable"), ignoreCase: true);
@@ -1044,14 +1035,15 @@ public sealed class SampleAttributionTests
             Assert.Contains(token, props, StringComparison.Ordinal);
 
         var targets = File.ReadAllText(Repo("Directory.Build.targets"));
-        foreach (var packageId in new[]
+        Assert.Contains("PackageReadmeFile>README.md<", props, StringComparison.Ordinal);
+        Assert.Contains("PACKAGE_README.md", targets, StringComparison.Ordinal);
+        Assert.Contains("LICENSE", targets, StringComparison.Ordinal);
+        foreach (var id in new[] { "Mosaica", "Mosaica.Avalonia" })
         {
-            "Mosaica.Core", "Mosaica.Core.Http", "Mosaica.Style", "Mosaica.Style.Http",
-            "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Hosting.Skia", "Mosaica.Control",
-            "Mosaica.Control.Http", "Mosaica.Control.PmTiles", "Mosaica.PmTiles", "Mosaica.PmTiles.Io",
-            "Mosaica.PmTiles.Http", "Mosaica.UI.Avalonia",
-        })
-            Assert.Contains($"MSBuildProjectName)' == '{packageId}", targets, StringComparison.Ordinal);
+            var project = File.ReadAllText(Repo($"packaging/{id}/{id}.Package.csproj"));
+            Assert.Contains($"<PackageId>{id}</PackageId>", project, StringComparison.Ordinal);
+            Assert.Contains("provisional", project, StringComparison.Ordinal);
+        }
 
         var readme = File.ReadAllText(Repo("PACKAGE_README.md"));
         foreach (var phrase in new[]
@@ -1468,20 +1460,8 @@ public sealed class SampleAttributionTests
     /// </summary>
     public sealed class PackageAcceptanceTests : IClassFixture<CanonicalPackageFixture>
     {
-        private static readonly string[] ExpectedPackageIds =
-        [
-            "Mosaica.Control", "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
-            "Mosaica.Core", "Mosaica.Core.Http", "Mosaica.Hosting.Skia",
-            "Mosaica.PmTiles", "Mosaica.PmTiles.Http", "Mosaica.PmTiles.Io",
-            "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Style",
-            "Mosaica.Style.Http", "Mosaica.UI.Avalonia",
-        ];
-
-        private static readonly string[] ExpectedConsumerRoots =
-        [
-            "Mosaica.UI.Avalonia", "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
-            "Mosaica.PmTiles.Http", "Mosaica.PmTiles.Io",
-        ];
+        private static readonly string[] ExpectedPackageIds = ["Mosaica", "Mosaica.Avalonia"];
+        private static readonly string[] ExpectedConsumerRoots = ["Mosaica.Avalonia"];
 
         private readonly CanonicalPackageFixture _fixture;
 
@@ -1492,8 +1472,8 @@ public sealed class SampleAttributionTests
         {
             Assert.Equal(0, _fixture.ExitCode);
             AssertMarkerMatchesManifest(_fixture.OutputText, _fixture.ManifestText);
-            Assert.Equal(14, _fixture.PackageArchives.Count);
-            Assert.Equal(14, _fixture.SymbolArchives.Count);
+            Assert.Equal(2, _fixture.PackageArchives.Count);
+            Assert.Equal(2, _fixture.SymbolArchives.Count);
         }
 
         [Fact]
@@ -1536,7 +1516,7 @@ public sealed class SampleAttributionTests
         }
 
         private static string Marker(string candidateWord, string provenance) =>
-            $"local release {candidateWord} verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance={provenance} decision=hold";
+            $"local release {candidateWord} verified: packages=2 symbols=2 consumerRoots=1 mosaicaClosure=2 provenance={provenance} decision=hold";
 
         private static void AssertMarkerMatchesManifest(string output, string manifestJson)
         {
@@ -1562,18 +1542,20 @@ public sealed class SampleAttributionTests
                 throw new InvalidDataException("release verification marker does not match manifest provenance");
             var packageCount = root.GetProperty("packages").GetArrayLength().ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (match.Groups["packages"].Value != packageCount || match.Groups["symbols"].Value != packageCount
-                || match.Groups["roots"].Value != "5" || match.Groups["closure"].Value != packageCount)
+                || match.Groups["roots"].Value != "1" || match.Groups["closure"].Value != packageCount)
                 throw new InvalidDataException("release verification marker counts do not match manifest");
         }
 
         [Fact]
-        public void P8_5a_A5_ConsumerHasExactlyFiveDirectRootsAndFourteenMosaicaClosure()
+        public void P8_5a_A5_ConsumerHasOneDirectRootAndTwoPackageClosure()
         {
-            Assert.Contains("consumerRoots=5", _fixture.OutputText, StringComparison.Ordinal);
-            Assert.Contains("mosaicaClosure=14", _fixture.OutputText, StringComparison.Ordinal);
-            var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
+            Assert.Contains("consumerRoots=1", _fixture.OutputText, StringComparison.Ordinal);
+            Assert.Contains("mosaicaClosure=2", _fixture.OutputText, StringComparison.Ordinal);
+            var script = File.ReadAllText(Repo("eng/fixtures/s7b-consumer/PackageOnlyConsumer.csproj"));
             foreach (var packageId in ExpectedConsumerRoots)
                 Assert.Contains($"PackageReference Include=\"{packageId}\"", script, StringComparison.Ordinal);
+            Assert.DoesNotContain("ProjectReference", script, StringComparison.Ordinal);
+            Assert.DoesNotContain("InternalsVisibleTo", script, StringComparison.Ordinal);
             Assert.DoesNotContain("PackageReference Include=\"Mosaica.Core\"", script, StringComparison.Ordinal);
             Assert.DoesNotContain("PackageReference Include=\"Mosaica.Rendering\"", script, StringComparison.Ordinal);
         }
@@ -1589,8 +1571,7 @@ public sealed class SampleAttributionTests
             Assert.True(sourceEnd > sourceStart, "Consumer source here-string is not closed.");
             var consumerSource = script[(sourceStart + marker.Length)..sourceEnd];
             PublicationBoundary.AssertPublicCompositionSource(consumerSource);
-            foreach (var packageId in ExpectedConsumerRoots)
-                Assert.Contains($"PackageReference Include=\"{packageId}\"", script, StringComparison.Ordinal);
+            Assert.Contains("Copy-MosaicaPackageConsumer", script, StringComparison.Ordinal);
 
             foreach (var contract in new[]
             {
@@ -1671,8 +1652,9 @@ public sealed class SampleAttributionTests
             Assert.Contains("Get-EvaluatedPackageReferences", script, StringComparison.Ordinal);
             Assert.Contains("$externalManifest", script, StringComparison.Ordinal);
             Assert.Contains("$manifestIds", script, StringComparison.Ordinal);
-            Assert.Contains("$specIds", script, StringComparison.Ordinal);
-            Assert.Contains("External dependency manifest IDs do not exactly match package specifications", script, StringComparison.Ordinal);
+            Assert.Contains("$shippingProjects", script, StringComparison.Ordinal);
+            Assert.Contains("The external dependency manifest does not cover all fourteen shipping projects", script, StringComparison.Ordinal);
+            Assert.Contains("Missing external policy for $id", script, StringComparison.Ordinal);
             Assert.Contains("Assert-ExternalManifest", script, StringComparison.Ordinal);
             Assert.Contains("PrivateAssets", script, StringComparison.Ordinal);
             Assert.Contains("IncludeAssets", script, StringComparison.Ordinal);
@@ -1822,7 +1804,13 @@ public sealed class SampleAttributionTests
             Assert.Contains("rev-parse --verify HEAD", script, StringComparison.Ordinal);
             Assert.Contains("safe.directory=", script, StringComparison.Ordinal);
             Assert.Contains("Invoke-DotNet @('msbuild', $projectPath, '-nologo', '-getItem:PackageReference')", script, StringComparison.Ordinal);
-            Assert.Contains("'--configuration', 'Release', '--no-restore', '--output'", script, StringComparison.Ordinal);
+            var sharedPath = Repo("eng/s7b-pack.ps1");
+            var sharedRaw = File.ReadAllBytes(sharedPath);
+            Assert.Equal("5655585eef5f6a3a42510fae7c1e3f0e0e950c8300f840f0e5e1eab22e6a4f45",
+                Convert.ToHexStringLower(SHA256.HashData(sharedRaw)));
+            var shared = Encoding.UTF8.GetString(sharedRaw);
+            Assert.Contains("'--configuration', 'Release', '--no-restore', '--output'", shared, StringComparison.Ordinal);
+            Assert.Contains("'restore', $project, '-p:Configuration=Release'", shared, StringComparison.Ordinal);
             Assert.Contains("'--configfile', $configPath, '--packages', $globalPackages, '--no-cache', '-p:NuGetAudit=false', '--nologo'", script, StringComparison.Ordinal);
             Assert.Contains("Invoke-DotNet @('build', $consumerProject, '--no-restore', '--nologo')", script, StringComparison.Ordinal);
             // The positive acceptance above deliberately enters through the
@@ -1923,8 +1911,8 @@ public sealed class SampleAttributionTests
             }
 
             var newItemMutation = script.Replace(
-                "    Write-Output \"local release $candidateWord verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance=$provenanceStatus decision=hold\"",
-                "    New-Item -ItemType Directory -Path $repositoryRoot | Out-Null\n    Write-Output \"local release $candidateWord verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance=$provenanceStatus decision=hold\"",
+                "    Write-Output \"local release $candidateWord verified: packages=2 symbols=2 consumerRoots=1 mosaicaClosure=2 provenance=$provenanceStatus decision=hold\"",
+                "    New-Item -ItemType Directory -Path $repositoryRoot | Out-Null\n    Write-Output \"local release $candidateWord verified: packages=2 symbols=2 consumerRoots=1 mosaicaClosure=2 provenance=$provenanceStatus decision=hold\"",
                 StringComparison.Ordinal);
             Assert.NotEqual(script, newItemMutation);
             Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertLocalReleaseCandidateScriptPolicy(newItemMutation));
@@ -1933,7 +1921,7 @@ public sealed class SampleAttributionTests
             // names.  These mutations must be rejected by the positive AST
             // member allowlist even though they do not introduce a new
             // CommandAst or trip the legacy publication regex.
-            const string canonicalMarker = "    Write-Output \"local release $candidateWord verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance=$provenanceStatus decision=hold\"";
+            const string canonicalMarker = "    Write-Output \"local release $candidateWord verified: packages=2 symbols=2 consumerRoots=1 mosaicaClosure=2 provenance=$provenanceStatus decision=hold\"";
             var memberMutations = new[]
             {
                 script.Replace(
@@ -2065,11 +2053,11 @@ public sealed class SampleAttributionTests
                 "<clear />", "mosaica-local", "external-seed", "packageSourceMapping",
                 "<package pattern=\"Mosaica.*\" />", "<package pattern=\"*\" />",
                 "--configfile", "--packages", "--no-cache", "NuGet.Config",
-                "RestorePackagesPath", "project.assets.json",
+                "Write-MosaicaAssemblyHashes", "project.assets.json",
             })
                 Assert.Contains(token, script, StringComparison.Ordinal);
             Assert.DoesNotContain("nuget.org", script, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("if ($projectXml -match '(?i)<\\s*ProjectReference\\b')", script, StringComparison.Ordinal);
+            Assert.Contains("if ($projectXml -match '(?i)<\\s*(ProjectReference|InternalsVisibleTo)\\b')", script, StringComparison.Ordinal);
         }
 
         [Fact]
@@ -2106,7 +2094,18 @@ public sealed class SampleAttributionTests
                 {
                     Assert.Contains(package.Entries, entry => entry.FullName.Equals("README.md", StringComparison.Ordinal));
                     Assert.Contains(package.Entries, entry => entry.FullName.Equals("LICENSE", StringComparison.Ordinal));
-                    Assert.Contains(package.Entries, entry => entry.FullName.Equals($"lib/net10.0/{packageId}.dll", StringComparison.Ordinal));
+                    var dlls = package.Entries.Where(entry => entry.FullName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
+                    Assert.Equal(packageId == "Mosaica" ? 13 : 1, dlls.Count());
+                    var notices = package.GetEntry("VerticalPointText.Notices.txt");
+                    if (packageId == "Mosaica")
+                    {
+                        Assert.NotNull(notices);
+                        using var stream = notices.Open();
+                        using var buffer = new MemoryStream();
+                        stream.CopyTo(buffer);
+                        Assert.Equal(File.ReadAllBytes(Repo("src/Mosaica.Rendering/VerticalPointText.Notices.txt")), buffer.ToArray());
+                    }
+                    else Assert.Null(notices);
                 }
                 using (var symbolPackage = ZipFile.OpenRead(symbols))
                 {
@@ -2141,25 +2140,41 @@ public sealed class SampleAttributionTests
             ];
             Assert.Equal(14, expected.Length);
             Assert.Equal(41, expected.Sum(row => row.Friends.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length));
-            Assert.Equal(expected.Select(row => "Mosaica." + row.Assembly).Order(StringComparer.Ordinal),
-                ExpectedPackageIds.Order(StringComparer.Ordinal));
+            foreach (var packageId in ExpectedPackageIds)
+            {
+                var members = expected.Where(row => (row.Assembly == "UI.Avalonia") == (packageId == "Mosaica.Avalonia"))
+                    .Select(row => "Mosaica." + row.Assembly).Order(StringComparer.Ordinal).ToArray();
+                var packageStem = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.1");
+                using var archive = ZipFile.OpenRead(packageStem + ".nupkg");
+                using var symbols = ZipFile.OpenRead(packageStem + ".snupkg");
+                Assert.Equal(members.Select(name => $"lib/net10.0/{name}.dll").Order(StringComparer.Ordinal), archive.Entries
+                    .Where(entry => entry.FullName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    .Select(entry => entry.FullName).Order(StringComparer.Ordinal));
+                Assert.Equal(members.Select(name => $"lib/net10.0/{name}.pdb").Order(StringComparer.Ordinal), symbols.Entries
+                    .Where(entry => entry.FullName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase))
+                    .Select(entry => entry.FullName).Order(StringComparer.Ordinal));
+            }
             foreach (var (assembly, friends) in expected)
             {
                 var name = "Mosaica." + assembly;
-                var stem = Path.Combine(_fixture.OutputDirectory, $"{name}.0.1.0-preview.1");
+                var packageId = assembly == "UI.Avalonia" ? "Mosaica.Avalonia" : "Mosaica";
+                var stem = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.1");
                 AssertPackagedFriends(stem + ".nupkg", stem + ".snupkg", name,
                     friends.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(friend => "Mosaica." + friend));
+                var developmentFriends = Assembly.Load(name).GetCustomAttributes<InternalsVisibleToAttribute>()
+                    .Select(attribute => attribute.AssemblyName);
+                Assert.Equal(assembly is "Core" or "Control" or "Rendering" or "Style" or "UI.Avalonia",
+                    developmentFriends.Contains("Mosaica.UI.Avalonia.RuntimeHarness", StringComparer.Ordinal));
             }
         }
 
         private static void AssertPackagedFriends(string archive, string symbolsArchive, string assembly, IEnumerable<string> friends)
         {
             using var package = ZipFile.OpenRead(archive);
-            // Additional managed assemblies must not be hidden in ref/, runtimes/,
-            // satellite folders, or any other payload path.
+            // The caller already checked the membership of the entire archive,
+            // including ref/, runtimes/ and satellite folders.
             var dll = Assert.Single(package.Entries, entry =>
-                entry.FullName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
-            Assert.Equal($"lib/net10.0/{assembly}.dll", dll.FullName);
+                entry.FullName.Equals($"lib/net10.0/{assembly}.dll", StringComparison.Ordinal));
             using var stream = dll.Open();
             using var buffer = new MemoryStream();
             stream.CopyTo(buffer);
@@ -2189,8 +2204,7 @@ public sealed class SampleAttributionTests
 
             using var symbols = ZipFile.OpenRead(symbolsArchive);
             var pdb = Assert.Single(symbols.Entries, entry =>
-                entry.FullName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase));
-            Assert.Equal($"lib/net10.0/{assembly}.pdb", pdb.FullName);
+                entry.FullName.Equals($"lib/net10.0/{assembly}.pdb", StringComparison.Ordinal));
             using var pdbStream = pdb.Open();
             using var pdbBuffer = new MemoryStream();
             pdbStream.CopyTo(pdbBuffer);
@@ -2208,8 +2222,8 @@ public sealed class SampleAttributionTests
         public void P8_5a_A5_ConsumerOutputIsOutsideRepositoryAndArchiveSetIsBounded()
         {
             Assert.False(PublicationBoundary.IsWithin(RepoDirectory(), _fixture.OutputDirectory));
-            Assert.Equal(14, _fixture.PackageArchives.Count);
-            Assert.Equal(14, _fixture.SymbolArchives.Count);
+            Assert.Equal(2, _fixture.PackageArchives.Count);
+            Assert.Equal(2, _fixture.SymbolArchives.Count);
             Assert.All(_fixture.PackageArchives.Concat(_fixture.SymbolArchives), archive =>
             {
                 Assert.False(PublicationBoundary.IsWithin(RepoDirectory(), archive));
@@ -3389,7 +3403,7 @@ public sealed class SampleAttributionTests
             "--zoom", "<zoom>",
         ];
         private const string CanonicalLocalReleaseCandidateScriptSha256 =
-            "e4dee459fd59ac5ad44b3e028f19c173e612285235a0ca6906871d4223b26d75";
+            "46c95b48aba1458a6eab41dcbe61a50a2140723b9fa2f99b3f61fcb38e2cabab";
 
         internal static void AssertRootReadme(string text)
         {
@@ -3710,16 +3724,13 @@ public sealed class SampleAttributionTests
         {
             var required = new[]
             {
-                "[string] $OutputDirectory", "0.1.0-preview.1", "Mosaica.UI.Avalonia",
+                "[string] $OutputDirectory", "0.1.0-preview.1", "Mosaica.Avalonia",
                 "--configuration", "Release", "--no-restore", "--output", "IncludeSymbols=true",
                 "SymbolPackageFormat=snupkg", "packageSourceMapping", "mosaica-local", "external-seed",
-                "project.assets.json", ".nupkg.metadata", "consumerRoots=5", "mosaicaClosure=14",
-                "Mosaica.Core", "Mosaica.Core.Http", "Mosaica.Style", "Mosaica.Style.Http",
-                "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Hosting.Skia",
-                "Mosaica.Control", "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
-                "Mosaica.PmTiles", "Mosaica.PmTiles.Io", "Mosaica.PmTiles.Http",
+                "project.assets.json", ".nupkg.metadata", "consumerRoots=1", "mosaicaClosure=2",
+                "Invoke-MosaicaPackageBuild", "Write-MosaicaAssemblyHashes",
                 "Get-EvaluatedPackageReferences", "Assert-DotNetArguments", "PrivateAssets", "IncludeAssets", "probeRootCreated",
-                "Assert-PortablePdbDocuments", "Assert-TextMetadataSafe", "Test-ZipEntryNameSafe", "$rawName", "$manifestIds", "$specIds", "MetadataReaderProvider", "safe.directory=",
+                "Assert-PortablePdbDocuments", "Assert-TextMetadataSafe", "Test-ZipEntryNameSafe", "$rawName", "$manifestIds", "$shippingProjects", "MetadataReaderProvider", "safe.directory=",
                 "'-getItem:PackageReference'", "$arguments.Count -eq 9",
             };
             foreach (var value in required)
@@ -3755,7 +3766,7 @@ public sealed class SampleAttributionTests
                 $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
                 if ($errors.Count -gt 0) { [Console]::Error.WriteLine('PowerShell parse error'); exit 2 }
                 $allowedFunctions = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-                @('Get-FullPath','Normalize-LocalSource','Test-IsWithin','Invoke-DotNet','Assert-DotNetArguments','Get-EvaluatedPackageReferences','Read-XmlText','Read-Nuspec','Get-NuspecMetadata','Get-NuspecDependencies','Get-ArchiveEntryBytes','Test-PdbDocumentPath','Assert-PortablePdbDocuments','Get-MetadataText','Assert-TextMetadataSafe','Test-ZipEntryNameSafe','Assert-Archive','Get-CacheRoot','Find-ExternalArchive','Escape-Xml','Normalize-DependencyVersion','Test-ConsumerVisibleReference','Get-ReferenceManifestKey','Assert-ExternalManifest') | ForEach-Object { [void]$allowedFunctions.Add($_) }
+                @('Get-FullPath','Normalize-LocalSource','Test-IsWithin','Invoke-DotNet','Assert-DotNetArguments','Get-EvaluatedPackageReferences','Read-XmlText','Read-Nuspec','Get-NuspecMetadata','Get-NuspecDependencies','Get-ArchiveEntryBytes','Test-PdbDocumentPath','Assert-PortablePdbDocuments','Get-MetadataText','Assert-TextMetadataSafe','Test-ZipEntryNameSafe','Assert-Archive','Get-CacheRoot','Find-ExternalArchive','Escape-Xml','Normalize-DependencyVersion','Test-ConsumerVisibleReference','Get-ReferenceManifestKey','Assert-ExternalManifest','Test-MosaicaPackageId','Get-MosaicaPackProjects','Invoke-MosaicaPackageBuild','Copy-MosaicaPackageConsumer','Write-MosaicaAssemblyHashes') | ForEach-Object { [void]$allowedFunctions.Add($_) }
                 $allowedCommands = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
                 @('ConvertFrom-Json','ConvertTo-Json','Copy-Item','ForEach-Object','Get-ChildItem','Get-Content','Get-FileHash','Get-Variable','Group-Object','Join-Path','New-Item','Out-Null','Remove-Item','Select-Object','Set-StrictMode','Sort-Object','Test-Path','Where-Object','Write-Output','dotnet','git') | ForEach-Object { [void]$allowedCommands.Add($_) }
                 $violations = [System.Collections.Generic.List[string]]::new()
@@ -3772,7 +3783,7 @@ public sealed class SampleAttributionTests
                     try { return ($reader.ReadToEnd() | ConvertFrom-Json) }
                     finally { $reader.Dispose(); $stream.Dispose(); $input.Dispose() }
                 }
-                $allowedFunctionShapes = ConvertFrom-CompressedJson 'vVhrb+JGFP0rlmXJoNqom1X3gyWkZglEtF2Ckk26KrGisX2BWcYz3plxNrTqf69m/MCw2EBMyhfAHt953HPPOdezf0yKYjA98xqkO3xGJEUSoikKV2gBtzAHDjQEYTomS0zPvKcryr5T0zERXwjTm5lWwtlXCOUUyaXpO2bIUipN792/Thn6Ugjg0v0ML/ITSBQhie7QHBpiIh4u8TPomI5pAZV8XRN8TJ/ZCtwrJicg60P+2rFjEaSYRLZjVNfsGLZLGWELZqufC5BjCbG3ewJ2t2b+oQhRAu6XmDTsh7AQkRFA1HxCl9m2Dx9Mb5QSMlHPOqYlEgg/rsfRzMKRry7MERFQM9OE8RgR/De4V5AAjYCG6wfgAjPaMO1TrxiziXpRiarAo5aUJ6wujIJX3cKODIH4Io2BSjH7xW8+zCnjEgUEplFwxcLsoVMh55jWElBd1j6DkO5Y/InlEjedHoeECSwZX98ypjBqsVQmqfrlIhqpL6qvdx6pkX9md5JjuvA9b/gtRUR08mccw0Jc4jkKpVDRnGLkgMUJ4lgw6nveDY8wRWS8oIzDAAnoGi7jm+idraXvhDTyqbrdgxj6Q+H6jqU8bALtU0PKByhcQn4s+59vA5fObHzTU0N8zxuwOMAUOjvpcAy73L19ri13ZiJLnwUvEjgtnhgSUDjsXUrJcZBK6Ni6Juxu70F9dxUW4JuCwt4ZjTKeIpO6xaqzKYnrE6J4DkL+DusjU3TRItXV5bUgzM5vDFNXJc6wQkZFGgPX0LQDTO2mfU9SRYclt+FG6YpyXqjEe386JYWMzvEi5bU7vgUU5Qs7koDORJHv/HNF+lAXSRPJXzgZKr5UinRA2Tn6rnXrzatay2Jvmgn9Vl2/f5V7SFC42mMd3CL7SGJGlYW4BQJIgHYTLmUuByEZz/9nzKriFHSuB+X249F0k8J55ILbt56zH49mfv+23OiAxTGWfS1R6rbtJt6YhiSN4G4dB4yIvuRpNnPiZZfy6CNV17IvaJqsFjsz5xuYMAmib/HKv3tOinmmaUCwWG4Wc89JdbZhHEB0TyVH4QqijDfy5dSV7wjTyB3mBHLYCkWlf+mNlYZWL2wcjRWWAvN/WC+1wTfhPRZ8beS9I6o5QXyb614RI0P7Ya9fpLFQn4aQWCePV1sNC14SCCVE5eMtvPeCsAAVuBcN288hoJns41o2KgcHFMV6KAYx+9lvxfwaopFmtJZOc8vHVYzmeXzcvi5mtwvINlu0eadp78WPOMqI+bLQoWO0qjXAddXlwtGu39no53v/TJ6lU4GUUUVOtwk6g3xXD1jggGy62lc4wtdL9GxInzFnVJ2I73nXIEeMRMDVsK2bP90lEGJEstu+590LnZA5JtB1DLtH0wUoEdWirKq63rgfmakbXSdXmEOoxKz1u4byTcMOnvaaglz/u28CkV3Z6p7DpG5EsB4kp9Dp7guei1NJ/oi+41S2E9mAVrBKBXDd4TaEKbhSvR47eETOMX2CTuWXmByIeFDLX930aqE4V8dbqk7LEg8RjXCEJLQu7k3x7i3v7FwVWeUj8lPWN0vGcowdZ1JQg+b03EVP0muQl2mEZV+/1DuaL0aHGbpiNbd7J8N6Kvumdkd+lPXSAlV5SXcgZuEbfsCt/x8='
+                $allowedFunctionShapes = ConvertFrom-CompressedJson 'vVhtb+JGEP4rlmXJRrVJctf2g6VKlwBJ6TUEJZfcqRRFiz3ANsuub3edC63636tdbGN8eIGYNF9i493nmX2ZmWdm9I9N0QLs0D4XArgMznk0x89g+zZL7NC+p0+UfaO2byM+E3Y4sh20GtG+TAkZqLm+7YgEootlPx45OB6rH6aICLDHvh2xlEo7PPvXfyMmydMdRF0mByDP+SxdAJXCSJiPMQL2XiRwisg1ongKQhoQcaxs5DAFDjQCRf7Bc6ACoBfTektSB14SiCTExXQj2ZBxiSYEhvGky6I99k0f1BDJueaiki/VwxxQbCb6BC/yGiSKkUR3aAqHkmwH77BkGVwzgXCEhih6QjPoMCrSBXADAYeECSwZX94ypvbXibJJ+n07VU9EKIHgy4IYkPPzvgSIm+AQFhlBLjGNi4uy279iSIDGQKNlu6+vTOmHB+ACMzXciVA0B8MWXEHhzD11KBdLqe9c7W5UTu5dAyzKJI5AjE7HRzKOA4oXeijeBdsp9qUOrn5u7xmRFEmIs+t5W3bWGts8NVHFQuUClvcbwzTQj5Wbq94JkspXOPsLItmqCy2vtcRJVsDaF+uhc1sNSxr1b9pqyDgMO2wxwRS8UY8+Y86oCjrjMLwCeclIDFwN2/j4w10CEUZk9XkchvcC+JCzKSbQ8i23TdMZSNe33GS1NOEad+J15lY237dcxCWeokj+P3Q6I7a3nfS7wwlLd6oc+yx3gulJFybp7ISCPDttn55k1+WGkmUeW9sxIW7DJRtu9WOxyrejeDvoqk82IlorldHZ+FhI74+G9NPRkH5uiBQhGuMYSWgIw+gUzxqHuwwn5bUZfH8c7XHZZWrk9M6MsAkimT/XSd89sW5SmaSyizlE6uo3A0sQByqbYaQCuE7UzWBUkjRB5BpW6dmd0sffFLMG1LWEzU66PinXowxSlSK6ubbDRo1xCyjOZljfFWCmoPV6Fq0vY53ojkXgxFnVUsJ7vxUvP7jDsKpeVoimvLz6CEsD4mMNVJ8+syfICtb6+R88d5JiErv+Ok1n98O33CCgLOAgJOPgZu+EzVhtZt6fFV4gKpN2CdEEKMEBo2RZ/vYrEnMQzTkXolhrSXUq2mxZ6nEGsi9hEVY17BHWvN7JrXu9iuhKcmYjsjyhPxa607cqUTY/J3339RKScJBegTxPYyx/0e2TQw5vs9i9UDtmDKx6mNLPujnwfeXLdBxXT8/rQlCX83o4ASRgwCSIe05qLBswvkAE/w1B4bPLdVVZ6xpF5bndRdaov6ti+I6lPDLUuN5ISI7pbFzU4KsZPQLKpdvnUnI8SSV4rg7xbqv9oP63bN8O4Kvt295WRmujpq87nFcbqwv9Y1ladA2OZOZG+GqCs0db5FDIbR2SBtfHEasB240rZbFDupjbLTsIzKAb9sMp5VwTzpcF2aFodirjTyBkkFeID1jgCVnH51fkSI3XF5+xnGNTICmq8EpIM1i5B6ohUgaIqugYUP279ye1sr/R3cqrw7D3NUVEeNkc39o00s9HdtgiQRwLRsdheMNjTBHpzyjj0EECWlbA+Brd2zC9AmllVLWNCD15M3noVmBdhHIe23cJwdJzT9zW6HR8JFznUXUg11A/NoCK5pjEm3BNLNtskhowS73yobmYyAXlLq/5Aye6Z6mixo7mOEffKrGljPaZY1loBNV5X0zIciXQTL3VNHmaaX1Q1QubGm+DdPwf'
                 function Get-FunctionShapeKey([string] $name, [string] $op, [object[]] $arguments) {
                     $argumentText = if ($null -eq $arguments -or $arguments.Count -eq 0) { @() } else { @($arguments | ForEach-Object { if ($null -eq $_) { '<null>' } else { [string]$_ } }) }
                     return $name + [char]31 + $op + [char]31 + ($argumentText -join [char]30)
@@ -3798,7 +3809,7 @@ public sealed class SampleAttributionTests
                 # are all part of the canonical script contract.
                 $allowedTypes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
                 @(
-                    'Collections.Generic.HashSet[string]', 'Collections.Generic.Queue[object]',
+                    'Collections.Generic.HashSet[string]', 'Collections.Generic.Queue[object]', 'Convert',
                     'DateTimeOffset', 'Environment', 'Environment+SpecialFolder', 'Globalization.CultureInfo', 'Guid', 'IO.Compression.ZipFile',
                     'IO.Directory', 'IO.File', 'IO.MemoryStream', 'IO.Path', 'IO.StreamReader',
                     'Regex', 'Security.SecurityElement', 'String', 'StringComparer',
@@ -3890,18 +3901,19 @@ public sealed class SampleAttributionTests
                     'Xml.Linq.LoadOptions|PreserveWhitespace' = 2
                 }
                 $allowedInstanceProperties = @{
-                    "'net10.0'" = 1
+                    '''net10.0''' = 1
                     '$kind' = 1
+                    'Assemblies' = 4
                     'BaseName' = 5
-                    'Count' = 46
+                    'Count' = 47
                     'CustomDebugInformation' = 1
                     'Dependencies' = 2
                     'Documents' = 2
                     'DtdProcessing' = 1
-                    'Entries' = 7
+                    'Entries' = 8
                     'file' = 4
                     'frameworks' = 1
-                    'FullName' = 22
+                    'FullName' = 24
                     'Group' = 2
                     'Groups' = 5
                     'Hash' = 5
@@ -3920,7 +3932,7 @@ public sealed class SampleAttributionTests
                     'PackageReference' = 2
                     'Path' = 3
                     'PrivateAssets' = 3
-                    'Project' = 9
+                    'Project' = 8
                     'Properties' = 7
                     'PSObject' = 7
                     'restore' = 1
@@ -3939,19 +3951,19 @@ public sealed class SampleAttributionTests
                 # Exact receiver/member/argument tuples are checked as a multiset.
                 # This prevents a same-signature call from swapping in a path or
                 # receiver that merely preserves the aggregate count.
-                $allowedMemberShapes = ConvertFrom-CompressedJson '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'
+                $allowedMemberShapes = ConvertFrom-CompressedJson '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'
                 # Keep aggregate call quotas derived from the same canonical
                 # receiver/member/argument tuples as the exact shape gate.
                 # This avoids a stale count when the script adds a guarded
                 # read-only call while preserving mutation detection.
                 $allowedStaticCalls = @{}
                 foreach ($shape in @($allowedMemberShapes.static)) {
-                    $key = [string]$shape.receiver + '|' + [string]$shape.member + '|' + @($shape.args).Count
+                    $key = [string]$shape.receiver + '|' + [string]$shape.member + '|' + @($shape.args | Where-Object { $null -ne $_ }).Count
                     $allowedStaticCalls[$key] = [int]$shape.count + ($allowedStaticCalls[$key] ?? 0)
                 }
                 $allowedInstanceCalls = @{}
                 foreach ($shape in @($allowedMemberShapes.instance)) {
-                    $key = [string]$shape.member + '|' + @($shape.args).Count
+                    $key = [string]$shape.member + '|' + @($shape.args | Where-Object { $null -ne $_ }).Count
                     $allowedInstanceCalls[$key] = [int]$shape.count + ($allowedInstanceCalls[$key] ?? 0)
                 }
                 function Get-MemberShapeKey([string] $kind, [string] $receiver, [string] $member, [object[]] $arguments) {
@@ -4067,6 +4079,8 @@ public sealed class SampleAttributionTests
                 }
                 foreach ($command in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
                     $name = $command.GetCommandName()
+                    if ($command.InvocationOperator.ToString() -eq 'Dot' -and
+                        $command.Extent.Text -ceq ". (Join-Path `$engDirectory 's7b-pack.ps1')") { continue }
                     if ([string]::IsNullOrWhiteSpace($name)) { [void]$violations.Add('dynamic-command'); continue }
                     if ($command.InvocationOperator.ToString() -in @('Dot','Ampersand') -and $name -notin @('dotnet','git')) {
                         [void]$violations.Add('delegated-command:' + $name); continue

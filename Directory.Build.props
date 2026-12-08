@@ -14,11 +14,10 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
 
     <!--
-      The library package contract is centralized here so all fourteen
-      release-candidate projects carry exactly the same preview metadata.
-      IsPackable remains a project decision; samples and tests opt out in
-      their own projects.
+      Only the two distribution entry points opt in to temporary package
+      metadata. Library and tool projects are not independently distributed.
     -->
+    <IsPackable>false</IsPackable>
     <PackageVersion>0.1.0-preview.1</PackageVersion>
     <Version>$(PackageVersion)</Version>
     <Authors>kuga00</Authors>

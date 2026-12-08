@@ -6,9 +6,9 @@ support. The package graph is intended for a .NET 10 Avalonia consumer.
 
 ## Choosing packages
 
-Most Avalonia applications start with `Mosaica.UI.Avalonia` and add only the
-source/style transport packages they use. The canonical public-only
-composition is in
+Avalonia applications reference `Mosaica.Avalonia`, which brings in
+`Mosaica`. The component's CLR namespace remains `Mosaica.UI.Avalonia`.
+The canonical public-only composition is in
 [`samples/Mosaica.Demo.Avalonia/README.md`](https://github.com/kuga00/Mosaica/blob/main/samples/Mosaica.Demo.Avalonia/README.md).
 The sample source is a repository guide, not a package payload and not a
 release-ready application.
@@ -23,12 +23,9 @@ package archive):
 - [Preview changelog](https://github.com/kuga00/Mosaica/blob/main/CHANGELOG.md)
 - [Release-readiness checklist](https://github.com/kuga00/Mosaica/blob/main/RELEASE_CHECKLIST.md)
 
-The local candidate has these package roots: `Mosaica.Core`,
-`Mosaica.Core.Http`, `Mosaica.Style`, `Mosaica.Style.Http`,
-`Mosaica.Rendering`, `Mosaica.Rendering.Skia`, `Mosaica.Hosting.Skia`,
-`Mosaica.Control`, `Mosaica.Control.Http`, `Mosaica.Control.PmTiles`,
-`Mosaica.PmTiles`, `Mosaica.PmTiles.Io`, `Mosaica.PmTiles.Http`, and
-`Mosaica.UI.Avalonia`.
+The local candidate has two packages: `Mosaica` (13 DLLs, including the
+VerticalPointText notices) and `Mosaica.Avalonia` (one DLL). Version,
+description and license presentation are provisional for release preparation.
 
 ## Application responsibilities
 

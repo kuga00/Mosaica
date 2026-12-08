@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <PackageId>Mosaica</PackageId>
+    <!-- Local S7b preview metadata; version, description and license presentation
+         are provisional until release preparation. -->
+    <Description>Mosaica core bundle. Local preview, not an external release.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <MosaicaDistributionProject Include="../../src/Mosaica.Core/Mosaica.Core.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.Core.Http/Mosaica.Core.Http.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.Style/Mosaica.Style.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.Style.Http/Mosaica.Style.Http.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.Rendering/Mosaica.Rendering.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.Control/Mosaica.Control.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.Control.Http/Mosaica.Control.Http.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.Control.PmTiles/Mosaica.Control.PmTiles.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.PmTiles/Mosaica.PmTiles.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.PmTiles.Io/Mosaica.PmTiles.Io.csproj" />
+    <MosaicaDistributionProject Include="../../src/Mosaica.PmTiles.Http/Mosaica.PmTiles.Http.csproj" />
+    <PackageReference Include="Google.Protobuf" Version="3.35.1" />
+    <PackageReference Include="SkiaSharp" Version="3.119.4" />
+    <None Include="../../src/Mosaica.Rendering/VerticalPointText.Notices.txt" Pack="true" PackagePath="VerticalPointText.Notices.txt" />
+  </ItemGroup>
+  <Import Project="../Mosaica.Pack.targets" />
+</Project>

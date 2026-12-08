@@ -44,26 +44,23 @@ jobs:
         shell: pwsh
         run: dotnet test tests/Mosaica.Control.Tests/Mosaica.Control.Tests.csproj --no-restore --nologo --filter FullyQualifiedName~DesktopProbeContractTests
 
-      - name: Run package-only desktop probe (Windows)
-        if: matrix.os == 'windows-latest'
+      - name: Run package-only desktop probe
+        id: package-probe
         shell: pwsh
         run: |
           $output = Join-Path $env:RUNNER_TEMP ('mosaica-desktop-probe-' + $env:GITHUB_RUN_ID + '-' + '${{ strategy.job-index }}')
-          pwsh -NoProfile -File eng/prepare-desktop-probe.ps1 -OutputDirectory $output -RuntimeIdentifier '${{ matrix.rid }}'
+          $packageArgs = @{ OutputDirectory = $output; RuntimeIdentifier = '${{ matrix.rid }}' }
+          if ('${{ matrix.os }}' -eq 'ubuntu-latest') { $packageArgs.UseXvfb = $true }
+          & ./eng/prepare-desktop-probe.ps1 @packageArgs
 
-      - name: Run package-only desktop probe (macOS)
-        if: matrix.os == 'macos-latest'
+      - name: Run source-only synthetic map rendering probe
+        id: render-probe
         shell: pwsh
         run: |
-          $output = Join-Path $env:RUNNER_TEMP ('mosaica-desktop-probe-' + $env:GITHUB_RUN_ID + '-' + '${{ strategy.job-index }}')
-          pwsh -NoProfile -File eng/prepare-desktop-probe.ps1 -OutputDirectory $output -RuntimeIdentifier '${{ matrix.rid }}'
-
-      - name: Run package-only desktop probe (Ubuntu)
-        if: matrix.os == 'ubuntu-latest'
-        shell: pwsh
-        run: |
-          $output = Join-Path $env:RUNNER_TEMP ('mosaica-desktop-probe-' + $env:GITHUB_RUN_ID + '-' + '${{ strategy.job-index }}')
-          pwsh -NoProfile -File eng/prepare-desktop-probe.ps1 -OutputDirectory $output -RuntimeIdentifier '${{ matrix.rid }}' -UseXvfb
+          $output = Join-Path $env:RUNNER_TEMP ('mosaica-render-probe-' + $env:GITHUB_RUN_ID + '-' + '${{ strategy.job-index }}')
+          $renderArgs = @{ OutputDirectory = $output; RuntimeIdentifier = '${{ matrix.rid }}' }
+          if ('${{ matrix.os }}' -eq 'ubuntu-latest') { $renderArgs.UseXvfb = $true }
+          & ./eng/run-desktop-render-probe.ps1 @renderArgs
 
       - name: Capture raw OS conclusion
         id: capture-conclusion
@@ -73,6 +70,10 @@ jobs:
           $allowed = @('success', 'failure', 'cancelled', 'skipped')
           $conclusion = '${{ job.status }}'
           if ([string]::IsNullOrWhiteSpace($conclusion) -or $allowed -notcontains $conclusion) { $conclusion = 'skipped' }
+          $packageOutcome = '${{ steps.package-probe.outcome }}'
+          $renderOutcome = '${{ steps.render-probe.outcome }}'
+          $requiredProbeMissing = $conclusion -eq 'success' -and ($packageOutcome -ne 'success' -or $renderOutcome -ne 'success')
+          if ($requiredProbeMissing) { $conclusion = 'failure' }
           $outputName = switch ('${{ matrix.os }}') {
             'windows-latest' { 'windows' }
             'macos-latest' { 'macos' }
@@ -82,6 +83,7 @@ jobs:
           if ($null -ne $outputName) {
             Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ($outputName + '=' + $conclusion)
           }
+          if ($requiredProbeMissing) { throw "Required desktop probes did not both succeed: package=$packageOutcome render=$renderOutcome." }
 
   desktop-conclusions:
     name: desktop-conclusions

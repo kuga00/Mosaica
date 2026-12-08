@@ -11,10 +11,10 @@
     <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Mosaica.UI.Avalonia" Version="0.1.0-preview.1" />
-    <PackageReference Include="Mosaica.Control.Http" Version="0.1.0-preview.1" />
-    <PackageReference Include="Mosaica.Control.PmTiles" Version="0.1.0-preview.1" />
-    <PackageReference Include="Mosaica.PmTiles.Http" Version="0.1.0-preview.1" />
-    <PackageReference Include="Mosaica.PmTiles.Io" Version="0.1.0-preview.1" />
+    <ProjectReference Include="../../../src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj" />
+    <ProjectReference Include="../../../src/Mosaica.Control/Mosaica.Control.csproj" />
+    <ProjectReference Include="../../../src/Mosaica.Core/Mosaica.Core.csproj" />
+    <ProjectReference Include="../../../src/Mosaica.Rendering/Mosaica.Rendering.csproj" />
+    <ProjectReference Include="../../../src/Mosaica.Style/Mosaica.Style.csproj" />
   </ItemGroup>
 </Project>

@@ -7,14 +7,7 @@ namespace Mosaica.Demo.Avalonia.Tests;
 
 public sealed class ReleaseReadinessTests
 {
-    private static readonly string[] PackageIds =
-    [
-        "Mosaica.Core", "Mosaica.Core.Http", "Mosaica.Style", "Mosaica.Style.Http",
-        "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Hosting.Skia",
-        "Mosaica.Control", "Mosaica.Control.Http", "Mosaica.Control.PmTiles",
-        "Mosaica.PmTiles", "Mosaica.PmTiles.Io", "Mosaica.PmTiles.Http",
-        "Mosaica.UI.Avalonia",
-    ];
+    private static readonly string[] PackageIds = ["Mosaica", "Mosaica.Avalonia"];
 
     [Fact]
     public void A1_ReleaseNotesAndChecklistHaveEvidenceOrManualDecisions()
@@ -44,7 +37,7 @@ public sealed class ReleaseReadinessTests
         var props = File.ReadAllText(Path.Combine(root, "Directory.Build.props"));
         AssertSourceLinkProps(props);
 
-        var packageMutation = script.Replace("$packageSpecs.Count -ne 14", "$packageSpecs.Count -ne 13", StringComparison.Ordinal);
+        var packageMutation = script.Replace("$packageSpecs.Count -ne 2", "$packageSpecs.Count -ne 3", StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() => AssertPackAuditContract(packageMutation));
         var sourceLinkMutation = script.Replace("$sourceLinkKind", "sourceLinkRecordKindRemoved", StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() => AssertPackAuditContract(sourceLinkMutation));
@@ -58,7 +51,7 @@ public sealed class ReleaseReadinessTests
     }
 
     [Fact]
-    public void A2_ReleaseManifestSchemaKeepsFourteenDigestsAndUntestedFields()
+    public void A2_ReleaseManifestSchemaKeepsTwoPackagePairsAndUntestedFields()
     {
         var fixture = new JsonObject
         {
@@ -114,7 +107,7 @@ public sealed class ReleaseReadinessTests
         cleanAudit["releaseNotes"]!["status"] = "audit-only";
         Assert.Throws<InvalidDataException>(() => AssertManifestContract(cleanAudit.ToJsonString()));
 
-        packages.RemoveAt(13);
+        packages.RemoveAt(PackageIds.Length - 1);
         Assert.Throws<InvalidDataException>(() => AssertManifestContract(fixture.ToJsonString()));
         packages.Add(new JsonObject
         {
@@ -401,7 +394,7 @@ public sealed class ReleaseReadinessTests
     {
         foreach (var phrase in new[]
         {
-            "exactly these fourteen IDs", "release-manifest.json", "Source Link",
+            "exactly two IDs", "release-manifest.json", "Source Link",
             "0.1.0-preview.1", "not-tested", "manual/user decision", "unsigned-preview",
             "NuGet push", "Final decision", "hold", "P8-5c-2", "P8-5c-3",
         })
@@ -411,12 +404,13 @@ public sealed class ReleaseReadinessTests
 
     private static void AssertPackAuditContract(string script)
     {
+        var shared = File.ReadAllText(Path.Combine(Root(), "eng", "s7b-pack.ps1"));
         foreach (var id in PackageIds)
-            if (!script.Contains($"Id = '{id}'", StringComparison.Ordinal))
+            if (!shared.Contains($"Id = '{id}'", StringComparison.Ordinal))
                 throw new InvalidDataException($"package id missing: {id}");
         foreach (var phrase in new[]
         {
-            "$packageSpecs.Count -ne 14", "Expected exactly fourteen package specifications",
+            "$packageSpecs.Count -ne 2", "Expected exactly two package specifications",
             "release-manifest.json", "$sourceLinkKind", "Source Link document",
             "PackageReleaseNotes=$releaseNotesUrl", "PublishRepositoryUrl=true",
             "EmbedUntrackedSources=true", "worktreeClean", "changelogTrackedInHead", "sourceTreeMatchesHead",
@@ -424,7 +418,8 @@ public sealed class ReleaseReadinessTests
             "trimming", "nativeAot", "unsigned-preview", "decision =",
             "HEAD^{tree}", "git diff --check",
         })
-            if (!script.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+            if (!script.Contains(phrase, StringComparison.OrdinalIgnoreCase) &&
+                !shared.Contains(phrase, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"pack audit contract is missing '{phrase}'");
     }
 
@@ -475,7 +470,7 @@ public sealed class ReleaseReadinessTests
         var packages = root.GetProperty("packages").EnumerateArray().ToArray();
         if (packages.Length != PackageIds.Length ||
             !packages.Select(static package => package.GetProperty("id").GetString()!).SequenceEqual(PackageIds.Order(StringComparer.Ordinal), StringComparer.Ordinal))
-            throw new InvalidDataException("manifest package set is not the exact fourteen-package set");
+            throw new InvalidDataException("manifest package set is not the exact two-package set");
         var packageIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var package in packages)
         {
@@ -705,7 +700,7 @@ public sealed class ReleaseReadinessTests
         foreach (var phrase in new[] { "MapStyle.LoadAsync(", "control.SetMapStyle(", "MapMarker", "MapPolyline", "MapPolygon", "HitTest(" })
             if (!consumer.Contains(phrase, StringComparison.Ordinal))
                 throw new InvalidDataException($"consumer composition is missing '{phrase}'");
-        foreach (var phrase in new[] { "<clear />", "mosaica-local", "external-seed", "Mosaica.*", "<RestorePackagesPath>" })
+        foreach (var phrase in new[] { "<clear />", "mosaica-local", "external-seed", "Mosaica.*", "Write-MosaicaAssemblyHashes" })
             if (!script.Contains(phrase, StringComparison.Ordinal))
                 throw new InvalidDataException($"isolated feed contract is missing '{phrase}'");
     }

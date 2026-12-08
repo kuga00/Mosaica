@@ -7,6 +7,9 @@ using Avalonia.Media;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
+#if MOSAICA_PACKAGE_PROBE
+using Assert = S7bProbe.ProbeAssert;
+#endif
 
 namespace Mosaica.UI.Avalonia.Tests;
 
@@ -86,7 +89,9 @@ public sealed class ShippingPublicApiTests
 
     private static readonly NullabilityInfoContext Nullability = new();
 
+#if !MOSAICA_PACKAGE_PROBE
     [Fact]
+#endif
     public void ShippingAssembliesExposeOnlyApprovedTypes()
     {
         Assert.Equal(14, Shipments.Length);
@@ -100,7 +105,9 @@ public sealed class ShippingPublicApiTests
         }
     }
 
+#if !MOSAICA_PACKAGE_PROBE
     [Fact]
+#endif
     public void ShippingTypesExposeOnlyApprovedMembersAndSignatures()
     {
         Assert.Equal(34, Members.Count);

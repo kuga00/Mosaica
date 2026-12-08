@@ -1,0 +1,7 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:mosaica="using:Mosaica.UI.Avalonia"
+        x:Class="S7bProbe.ProbeWindow"
+        Width="420" Height="240" Title="Mosaica package probe">
+  <mosaica:MapControl x:Name="MapView" />
+</Window>

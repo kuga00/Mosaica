@@ -26,27 +26,15 @@ if ($PSBoundParameters.ContainsKey('PipelineInput') -or $PSBoundParameters.Count
     throw 'Only -OutputDirectory is accepted by the canonical local release candidate script.'
 }
 
-$packageSpecs = @(
-    [pscustomobject]@{ Id = 'Mosaica.Core'; Project = 'src/Mosaica.Core/Mosaica.Core.csproj'; Dependencies = @() },
-    [pscustomobject]@{ Id = 'Mosaica.Core.Http'; Project = 'src/Mosaica.Core.Http/Mosaica.Core.Http.csproj'; Dependencies = @('Mosaica.Core') },
-    [pscustomobject]@{ Id = 'Mosaica.Style'; Project = 'src/Mosaica.Style/Mosaica.Style.csproj'; Dependencies = @('Mosaica.Core') },
-    [pscustomobject]@{ Id = 'Mosaica.Style.Http'; Project = 'src/Mosaica.Style.Http/Mosaica.Style.Http.csproj'; Dependencies = @('Mosaica.Core', 'Mosaica.Style') },
-    [pscustomobject]@{ Id = 'Mosaica.Rendering'; Project = 'src/Mosaica.Rendering/Mosaica.Rendering.csproj'; Dependencies = @('Mosaica.Core', 'Mosaica.Style') },
-    [pscustomobject]@{ Id = 'Mosaica.Rendering.Skia'; Project = 'src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj'; Dependencies = @('Mosaica.Rendering') },
-    [pscustomobject]@{ Id = 'Mosaica.Hosting.Skia'; Project = 'src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj'; Dependencies = @('Mosaica.Control', 'Mosaica.Control.Http', 'Mosaica.Control.PmTiles', 'Mosaica.Core', 'Mosaica.PmTiles.Http', 'Mosaica.PmTiles.Io', 'Mosaica.Style', 'Mosaica.Rendering', 'Mosaica.Rendering.Skia') },
-    [pscustomobject]@{ Id = 'Mosaica.Control'; Project = 'src/Mosaica.Control/Mosaica.Control.csproj'; Dependencies = @('Mosaica.Core', 'Mosaica.Style', 'Mosaica.Rendering') },
-    [pscustomobject]@{ Id = 'Mosaica.Control.Http'; Project = 'src/Mosaica.Control.Http/Mosaica.Control.Http.csproj'; Dependencies = @('Mosaica.Control', 'Mosaica.Style.Http', 'Mosaica.Core.Http') },
-    [pscustomobject]@{ Id = 'Mosaica.Control.PmTiles'; Project = 'src/Mosaica.Control.PmTiles/Mosaica.Control.PmTiles.csproj'; Dependencies = @('Mosaica.Control', 'Mosaica.PmTiles') },
-    [pscustomobject]@{ Id = 'Mosaica.PmTiles'; Project = 'src/Mosaica.PmTiles/Mosaica.PmTiles.csproj'; Dependencies = @('Mosaica.Core') },
-    [pscustomobject]@{ Id = 'Mosaica.PmTiles.Io'; Project = 'src/Mosaica.PmTiles.Io/Mosaica.PmTiles.Io.csproj'; Dependencies = @('Mosaica.PmTiles') },
-    [pscustomobject]@{ Id = 'Mosaica.PmTiles.Http'; Project = 'src/Mosaica.PmTiles.Http/Mosaica.PmTiles.Http.csproj'; Dependencies = @('Mosaica.PmTiles') },
-    [pscustomobject]@{ Id = 'Mosaica.UI.Avalonia'; Project = 'src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj'; Dependencies = @('Mosaica.Core', 'Mosaica.Rendering', 'Mosaica.Rendering.Skia', 'Mosaica.Hosting.Skia', 'Mosaica.Style', 'Mosaica.Control') }
-)
+. (Join-Path $engDirectory 's7b-pack.ps1')
+$packageSpecs = @(Get-MosaicaPackProjects)
+if ($packageSpecs.Count -ne 2) { throw 'Expected exactly two package specifications.' }
 $packageIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($spec in $packageSpecs) {
     if (-not $packageIds.Add($spec.Id)) { throw "Duplicate package specification: $($spec.Id)" }
 }
-if ($packageSpecs.Count -ne 14) { throw "Expected exactly fourteen package specifications, observed $($packageSpecs.Count)." }
+$shippingProjects = @($packageSpecs.Assemblies | ForEach-Object { "src/$_/$_.csproj" })
+function Test-MosaicaPackageId([string] $id) { $id -eq 'Mosaica' -or $id -like 'Mosaica.*' }
 
 # This is an independent release-policy manifest.  It deliberately does not
 # derive expected values from the evaluated project: evaluation is the thing
@@ -79,12 +67,11 @@ $externalManifest = @{
         [pscustomobject]@{ Id = 'SkiaSharp'; Version = '3.119.4'; PrivateAssets = ''; IncludeAssets = '' }
     )
 }
-if ($externalManifest.Count -ne $packageSpecs.Count) { throw 'External dependency manifest does not cover exactly fourteen packages.' }
-$manifestIds = @($externalManifest.Keys | Sort-Object)
-$specIds = @($packageSpecs | ForEach-Object { $_.Id } | Sort-Object)
-if (($manifestIds -join "`n") -cne ($specIds -join "`n")) {
-    throw "External dependency manifest IDs do not exactly match package specifications: expected $($specIds -join ', '), actual $($manifestIds -join ', ')"
+$bundleExternalManifest = @{
+    'Mosaica' = @($externalManifest['Mosaica.Core'][0], $externalManifest['Mosaica.Rendering.Skia'][0])
+    'Mosaica.Avalonia' = @($externalManifest['Mosaica.UI.Avalonia'] | Where-Object Id -ne 'SkiaSharp')
 }
+if ($externalManifest.Keys.Count -ne $shippingProjects.Count) { throw 'The external dependency manifest does not cover all fourteen shipping projects.' }
 
 function Get-FullPath([string] $path) {
     return [IO.Path]::GetFullPath($path)
@@ -130,7 +117,7 @@ if (@([IO.Directory]::EnumerateFileSystemEntries($output)).Count -ne 0) {
 }
 
 function Invoke-DotNet([string[]] $arguments) {
-    if ($arguments.Count -eq 0 -or $arguments[0] -notin @('pack', 'restore', 'build', 'msbuild')) {
+    if ($arguments.Count -eq 0 -or $arguments[0] -notin @('pack', 'restore', 'build', 'msbuild', 'exec')) {
         throw 'Only the allowlisted dotnet pack/restore/build/msbuild operations are permitted.'
     }
     Assert-DotNetArguments $arguments
@@ -151,7 +138,7 @@ function Assert-DotNetArguments([string[]] $arguments) {
             $ok = $arguments.Count -eq 4
             $ok = $ok -and $arguments[2] -ceq '-nologo'
             $ok = $ok -and $arguments[3] -ceq '-getItem:PackageReference'
-            $ok = $ok -and ($packageProjects -contains $project)
+            $ok = $ok -and (($packageProjects -contains $project) -or ($shippingProjects | Where-Object { (Get-FullPath (Join-Path $repositoryRoot $_)) -eq $project }))
             if (-not $ok) {
                 throw 'msbuild PackageReference evaluation arguments are not canonical.'
             }
@@ -177,6 +164,12 @@ function Assert-DotNetArguments([string[]] $arguments) {
             }
         }
         'restore' {
+            if ($packageProjects -contains $project) {
+                if ($arguments.Count -ne 5 -or $arguments[2] -cne '-p:Configuration=Release' -or $arguments[3] -cne "-p:PackageVersion=$version" -or $arguments[4] -cne '--nologo') {
+                    throw 'Package project restore arguments are not canonical.'
+                }
+                return
+            }
             $ok = $arguments.Count -eq 9
             $ok = $ok -and $project -ceq (Get-FullPath $consumerProject)
             $ok = $ok -and $arguments[2] -ceq '--configfile'
@@ -197,6 +190,12 @@ function Assert-DotNetArguments([string[]] $arguments) {
             $ok = $ok -and $arguments[3] -ceq '--nologo'
             if (-not $ok) {
                 throw 'dotnet build arguments are not canonical.'
+            }
+        }
+        'exec' {
+            if ($arguments.Count -ne 4 -or $project -cne $consumerDll -or
+                $arguments[2] -cne '--api-only' -or $arguments[3] -cne $consumerHashes) {
+                throw 'Package API probe arguments are not canonical.'
             }
         }
         default { throw "Unsupported dotnet verb: $verb" }
@@ -513,19 +512,32 @@ function Assert-Archive([string] $archivePath, [pscustomobject] $spec, [bool] $s
             }
             if ($readmeText -match '(?i)japan-20260806|C:\\Users\\|C:/Users/|(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])') { throw "README.md contains a fixture, absolute path, or digest in $archivePath" }
             if ($null -eq ($archive.Entries | Where-Object { $_.FullName -eq 'LICENSE' })) { throw "LICENSE is missing in $archivePath" }
-            $assemblyEntry = @($archive.Entries | Where-Object { $_.FullName -eq "lib/net10.0/$($spec.Id).dll" })
-            if ($assemblyEntry.Count -ne 1) { throw "Expected exactly one net10.0 assembly for $($spec.Id) in $archivePath" }
-            $actualInternal = @(Get-NuspecDependencies $document | Where-Object { $_.Id -like 'Mosaica.*' } | ForEach-Object { $_.Id } | Sort-Object -Unique)
+            $actualDlls = @($archive.Entries | Where-Object FullName -match '(?i)\.dll$' | ForEach-Object FullName | Sort-Object)
+            $expectedDlls = @($spec.Assemblies | ForEach-Object { "lib/net10.0/$_.dll" } | Sort-Object)
+            if (($actualDlls -join '|') -cne ($expectedDlls -join '|')) { throw "Packaged DLL set mismatch for $($spec.Id): expected $expectedDlls, observed $actualDlls." }
+            $notices = @($archive.Entries | Where-Object { [IO.Path]::GetFileName($_.FullName) -ieq 'VerticalPointText.Notices.txt' })
+            if ($spec.Id -eq 'Mosaica') {
+                $original = [IO.File]::ReadAllBytes((Join-Path $repositoryRoot 'src/Mosaica.Rendering/VerticalPointText.Notices.txt'))
+                if ($notices.Count -ne 1 -or $notices[0].FullName -cne 'VerticalPointText.Notices.txt' -or
+                    [Convert]::ToBase64String((Get-ArchiveEntryBytes $notices[0])) -cne [Convert]::ToBase64String($original)) {
+                    throw 'VerticalPointText.Notices.txt is missing, misplaced or differs from the original.'
+                }
+            }
+            elseif ($notices.Count -ne 0) { throw 'Unexpected VerticalPointText notices in Avalonia package.' }
+            $actualInternal = @(Get-NuspecDependencies $document | Where-Object { (Test-MosaicaPackageId $_.Id) } | ForEach-Object { $_.Id } | Sort-Object)
             $expectedInternal = @($spec.Dependencies | Sort-Object -Unique)
             if (($actualInternal -join "`n") -cne ($expectedInternal -join "`n")) { throw "Internal dependency edge mismatch for $($spec.Id): expected $($expectedInternal -join ', '), actual $($actualInternal -join ', ')" }
             foreach ($dependency in Get-NuspecDependencies $document) {
-                if ($dependency.Id -like 'Mosaica.*' -and $dependency.Version -cne $version) { throw "Non-fixed internal dependency version in ${archivePath}: $($dependency.Id)=$($dependency.Version)" }
+                if ((Test-MosaicaPackageId $dependency.Id) -and $dependency.Version -cne $version) { throw "Non-fixed internal dependency version in ${archivePath}: $($dependency.Id)=$($dependency.Version)" }
                 if ($dependency.Id -eq 'Grpc.Tools') { throw "Grpc.Tools leaked into consumer dependencies: ${archivePath}" }
             }
         }
         else {
             $symbolPdbEntries = @($archive.Entries | Where-Object { $_.FullName -match '(?i)\.pdb$' })
-            if ($symbolPdbEntries.Count -ne 1) { throw "Symbol archive must contain exactly one portable PDB in $archivePath" }
+            $expectedPdbs = @($spec.Assemblies | ForEach-Object { "lib/net10.0/$_.pdb" } | Sort-Object)
+            if ((($symbolPdbEntries.FullName | Sort-Object) -join '|') -cne ($expectedPdbs -join '|')) {
+                throw "Symbol archive Portable PDB set mismatch for $($spec.Id)."
+            }
         }
     }
     finally { $archive.Dispose() }
@@ -585,14 +597,11 @@ $originalDotNetHome = $env:DOTNET_CLI_HOME
 $originalAddGlobalToolsToPath = $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
 $env:AVALONIA_TELEMETRY_OPTOUT = '1'
 
-foreach ($spec in $packageSpecs) {
-    $projectPath = Get-FullPath ([IO.Path]::Combine($repositoryRoot, $spec.Project))
-    Invoke-DotNet @('pack', $projectPath, '--configuration', 'Release', '--no-restore', '--output', $output, '--nologo', "-p:PackageVersion=$version", "-p:RepositoryCommit=$head", '-p:IncludeSymbols=true', '-p:SymbolPackageFormat=snupkg', "-p:PackageReleaseNotes=$releaseNotesUrl", '-p:PublishRepositoryUrl=true', '-p:EmbedUntrackedSources=true') | Out-Null
-}
+Invoke-MosaicaPackageBuild $packageSpecs $repositoryRoot $output $version $head $releaseNotesUrl
 
 $nupkgs = @(Get-ChildItem -LiteralPath $output -File -Filter '*.nupkg' | Where-Object { $_.Name -notlike '*.snupkg' })
 $snupkgs = @(Get-ChildItem -LiteralPath $output -File -Filter '*.snupkg')
-if ($nupkgs.Count -ne 14 -or $snupkgs.Count -ne 14) { throw "Expected fourteen nupkg and fourteen snupkg files, observed $($nupkgs.Count)/$($snupkgs.Count)." }
+if ($nupkgs.Count -ne 2 -or $snupkgs.Count -ne 2) { throw "Expected two nupkg and two snupkg files, observed $($nupkgs.Count)/$($snupkgs.Count)." }
 $specById = @{}; foreach ($spec in $packageSpecs) { $specById[$spec.Id] = $spec }
 foreach ($archive in $nupkgs) {
     $id = $archive.BaseName -replace '\.0\.1\.0-preview\.1$',''
@@ -620,7 +629,7 @@ function Get-ReferenceManifestKey([pscustomobject] $reference) {
 }
 
 function Assert-ExternalManifest([string] $packageId, [object[]] $evaluated, [object[]] $expected) {
-    $actualExternal = @($evaluated | Where-Object { $_.Id -notlike 'Mosaica.*' })
+    $actualExternal = @($evaluated | Where-Object { -not (Test-MosaicaPackageId $_.Id) })
     $actualKeys = @($actualExternal | ForEach-Object { Get-ReferenceManifestKey $_ } | Sort-Object)
     $expectedKeys = @($expected | ForEach-Object { Get-ReferenceManifestKey $_ } | Sort-Object)
     if (($actualKeys -join "`n") -cne ($expectedKeys -join "`n")) {
@@ -631,12 +640,18 @@ function Assert-ExternalManifest([string] $packageId, [object[]] $evaluated, [ob
     }
 }
 
+foreach ($relativeProject in $shippingProjects) {
+    $id = [IO.Path]::GetFileNameWithoutExtension($relativeProject)
+    if (-not $externalManifest.ContainsKey($id)) { throw "Missing external policy for $id." }
+    $references = @(Get-EvaluatedPackageReferences (Get-FullPath (Join-Path $repositoryRoot $relativeProject)))
+    Assert-ExternalManifest $id $references @($externalManifest[$id])
+}
 foreach ($archive in $nupkgs) {
     $id = $archive.BaseName -replace '\.0\.1\.0-preview\.1$',''
     $document = Read-Nuspec $archive.FullName
-    $actualExternal = @(Get-NuspecDependencies $document | Where-Object { $_.Id -notlike 'Mosaica.*' })
+    $actualExternal = @(Get-NuspecDependencies $document | Where-Object { -not (Test-MosaicaPackageId $_.Id) })
     $references = @($evaluatedPackageReferencesById[$id])
-    $expectedManifest = @($externalManifest[$id])
+    $expectedManifest = @($bundleExternalManifest[$id])
     Assert-ExternalManifest $id $references $expectedManifest
     $expectedExternal = @($expectedManifest | Where-Object { Test-ConsumerVisibleReference $_ })
     $expectedKeys = @($expectedExternal | ForEach-Object { "$($_.Id)/$(Normalize-DependencyVersion $_.Version)" } | Sort-Object)
@@ -697,7 +712,7 @@ try {
     $externalQueue = [Collections.Generic.Queue[object]]::new()
     foreach ($archive in $nupkgs) {
         Copy-Item -LiteralPath $archive.FullName -Destination $localFeed
-        foreach ($dependency in Get-NuspecDependencies (Read-Nuspec $archive.FullName) | Where-Object { $_.Id -notlike 'Mosaica.*' }) { $externalQueue.Enqueue($dependency) }
+        foreach ($dependency in Get-NuspecDependencies (Read-Nuspec $archive.FullName) | Where-Object { -not (Test-MosaicaPackageId $_.Id) }) { $externalQueue.Enqueue($dependency) }
     }
     $cacheRoot = Get-CacheRoot
     while ($externalQueue.Count -gt 0) {
@@ -707,7 +722,7 @@ try {
         if (-not $externalSeen.Add($key)) { continue }
         Copy-Item -LiteralPath $cached.Path -Destination $externalFeed
         foreach ($child in Get-NuspecDependencies (Read-Nuspec $cached.Path)) {
-            if ($child.Id -notlike 'Mosaica.*') { $externalQueue.Enqueue($child) }
+            if (-not (Test-MosaicaPackageId $child.Id)) { $externalQueue.Enqueue($child) }
         }
     }
 
@@ -723,7 +738,7 @@ try {
   <add key="external-seed" value="$externalFeedXml" />
   </packageSources>
   <packageSourceMapping>
-    <packageSource key="mosaica-local"><package pattern="Mosaica.*" /></packageSource>
+    <packageSource key="mosaica-local"><package pattern="Mosaica" /><package pattern="Mosaica.*" /></packageSource>
     <packageSource key="external-seed"><package pattern="*" /></packageSource>
   </packageSourceMapping>
   <auditSources><clear /></auditSources>
@@ -732,33 +747,15 @@ try {
 $configPath = Join-Path $consumerRoot 'NuGet.Config'
 [IO.File]::WriteAllText($configPath, $nugetConfig, [Text.UTF8Encoding]::new($false))
 $consumerProject = Join-Path $consumerRoot 'PackageOnlyConsumer.csproj'
-$consumerSource = Join-Path $consumerRoot 'Program.cs'
-$globalXml = Escape-Xml $globalPackages
-$projectXml = @"
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <IsPackable>false</IsPackable>
-    <RestorePackagesPath>$globalXml</RestorePackagesPath>
-    <BaseOutputPath>$(Escape-Xml (Join-Path $consumerRoot 'bin'))\</BaseOutputPath>
-    <BaseIntermediateOutputPath>$(Escape-Xml (Join-Path $consumerRoot 'obj'))\</BaseIntermediateOutputPath>
-  </PropertyGroup>
-  <ItemGroup>
-    <PackageReference Include="Mosaica.UI.Avalonia" Version="$version" />
-    <PackageReference Include="Mosaica.Control.Http" Version="$version" />
-    <PackageReference Include="Mosaica.Control.PmTiles" Version="$version" />
-    <PackageReference Include="Mosaica.PmTiles.Http" Version="$version" />
-    <PackageReference Include="Mosaica.PmTiles.Io" Version="$version" />
-  </ItemGroup>
-</Project>
-"@
-[IO.File]::WriteAllText($consumerProject, $projectXml, [Text.UTF8Encoding]::new($false))
-if ($projectXml -match '(?i)<\s*ProjectReference\b') {
-    throw 'Package-only consumer must not contain a repository ProjectReference.'
+$consumerSource = Join-Path $consumerRoot 'PublicPackageComposition.cs'
+Copy-MosaicaPackageConsumer $repositoryRoot $consumerRoot
+$projectXml = [IO.File]::ReadAllText($consumerProject)
+if ($projectXml -match '(?i)<\s*(ProjectReference|InternalsVisibleTo)\b') {
+    throw 'Package-only consumer must not contain project references or IVT.'
 }
+$consumerHashes = Join-Path $consumerRoot 'package-assembly-hashes.tsv'
+Write-MosaicaAssemblyHashes $nupkgs $packageSpecs $consumerHashes
+
 $consumerCode = @'
 using System.Net.Http;
 using Mosaica.Control;
@@ -768,9 +765,7 @@ using Mosaica.UI.Avalonia;
 
 public static class PublicPackageComposition
 {
-    // Compile-only witness. The pack script builds this project; it does not launch a window.
-    public static void Main() { }
-
+    // Compile-only public API witness alongside the XAML and assembly probes.
     public static async Task UseMapAsync(MapControl control, Uri styleUri,
         IMapResourceResolver resolver, CancellationToken cancellationToken)
     {
@@ -868,7 +863,7 @@ $externalMapping = $mappingElements | Where-Object { $_.Attribute('key').Value -
 $localPatterns = if ($null -eq $localMapping) { @() } else { @($localMapping.Elements() | Where-Object { $_.Name.LocalName -eq 'package' } | ForEach-Object { [string]$_.Attribute('pattern').Value }) }
 $externalPatterns = if ($null -eq $externalMapping) { @() } else { @($externalMapping.Elements() | Where-Object { $_.Name.LocalName -eq 'package' } | ForEach-Object { [string]$_.Attribute('pattern').Value }) }
 $mappingIsExact = $null -ne $localMapping -and $null -ne $externalMapping -and
-    ($localPatterns -join '|') -ceq 'Mosaica.*' -and
+    ($localPatterns -join '|') -ceq 'Mosaica|Mosaica.*' -and
     ($externalPatterns -join '|') -ceq '*'
 if ($mappingElements.Count -ne 2 -or -not $mappingIsExact) {
     throw 'Package-only NuGet.Config source mapping is not exact.'
@@ -889,16 +884,21 @@ if ($mappingElements.Count -ne 2 -or -not $mappingIsExact) {
     $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'
     Invoke-DotNet @('restore', $consumerProject, '--configfile', $configPath, '--packages', $globalPackages, '--no-cache', '-p:NuGetAudit=false', '--nologo') | Out-Null
     Invoke-DotNet @('build', $consumerProject, '--no-restore', '--nologo') | Out-Null
+    $consumerDll = Get-FullPath (Join-Path $consumerRoot 'bin/Debug/net10.0/PackageOnlyConsumer.dll')
+    $apiOutput = @(Invoke-DotNet @('exec', $consumerDll, '--api-only', $consumerHashes))
+    if ($apiOutput -notcontains 'PACKAGE_PUBLIC_API_OK assemblies=14 exportedTypes=34') {
+        throw 'Package-only public API verification did not complete.'
+    }
     $assetsPath = Join-Path (Join-Path $consumerRoot 'obj') 'project.assets.json'
     if (-not [IO.File]::Exists($assetsPath)) { throw 'Package-only consumer did not produce project.assets.json.' }
     $assets = Get-Content -Raw $assetsPath | ConvertFrom-Json
     $framework = $assets.project.frameworks.'net10.0'
     $direct = @($framework.dependencies.PSObject.Properties.Name | Sort-Object)
-    $expectedDirect = @('Mosaica.Control.Http', 'Mosaica.Control.PmTiles', 'Mosaica.PmTiles.Http', 'Mosaica.PmTiles.Io', 'Mosaica.UI.Avalonia') | Sort-Object
+    $expectedDirect = @('Mosaica.Avalonia')
     if (($direct -join "`n") -cne ($expectedDirect -join "`n")) { throw "Package-only direct roots mismatch: $($direct -join ', ')" }
     $libraries = @($assets.libraries.PSObject.Properties.Name)
-    $mosaicaLibraries = @($libraries | Where-Object { $_ -like 'Mosaica.*/*' })
-    if ($mosaicaLibraries.Count -ne 14) { throw "Package-only Mosaica closure mismatch: $($mosaicaLibraries.Count)" }
+    $mosaicaLibraries = @($libraries | Where-Object { Test-MosaicaPackageId ($_.Split('/')[0]) })
+    if ($mosaicaLibraries.Count -ne 2) { throw "Package-only Mosaica closure mismatch: $($mosaicaLibraries.Count)" }
     foreach ($library in $mosaicaLibraries) {
         if ($library -notmatch '/0\.1\.0-preview\.1$') { throw "Package-only closure has version drift: $library" }
         $libraryName = $library.Split('/')[0]
@@ -988,7 +988,7 @@ if ($mappingElements.Count -ne 2 -or -not $mappingIsExact) {
         generatedAtUtc = $generatedAtUtc
         sourceState = [ordered]@{ head = $head; tree = $tree; worktreeClean = $worktreeClean; changelogTrackedInHead = $changelogTrackedInHead; sourceTreeMatchesHead = $sourceTreeMatchesHead }
         signature = [ordered]@{ status = 'unsigned-preview'; certificate = 'not-used' }
-        sourceLink = [ordered]@{ status = $sourceLinkManifestStatus; repository = 'https://github.com/kuga00/Mosaica'; commit = $head; symbolPdbCount = $snupkgs.Count }
+        sourceLink = [ordered]@{ status = $sourceLinkManifestStatus; repository = 'https://github.com/kuga00/Mosaica'; commit = $head; symbolPdbCount = @($packageSpecs.Assemblies).Count }
         releaseNotes = [ordered]@{ status = $releaseNotesManifestStatus; url = $releaseNotesUrl }
         nativeRuntime = [ordered]@{ status = 'not-tested'; limitation = 'P8-5c-2 desktop runtime evidence is pending.' }
         trimming = [ordered]@{ status = 'not-tested'; limitation = 'Trimmed publish compatibility is not claimed.' }
@@ -999,7 +999,7 @@ if ($mappingElements.Count -ne 2 -or -not $mappingIsExact) {
     $manifestPath = Join-Path $output 'release-manifest.json'
     $manifestJson = ($releaseManifest | ConvertTo-Json -Depth 10) -replace "`r`n", "`n" -replace "`r", "`n"
     [IO.File]::WriteAllText($manifestPath, $manifestJson + "`n", [Text.UTF8Encoding]::new($false))
-    Write-Output "local release $candidateWord verified: packages=14 symbols=14 consumerRoots=5 mosaicaClosure=14 provenance=$provenanceStatus decision=hold"
+    Write-Output "local release $candidateWord verified: packages=2 symbols=2 consumerRoots=1 mosaicaClosure=2 provenance=$provenanceStatus decision=hold"
     Write-Output "release manifest generated: release-manifest.json sourceLink=$sourceLinkManifestStatus releaseNotes=$releaseNotesManifestStatus decision=hold"
 }
 finally {

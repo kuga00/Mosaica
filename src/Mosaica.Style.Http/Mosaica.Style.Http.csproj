@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <IsPackable>true</IsPackable>
+    <IsPackable>false</IsPackable>
     <RootNamespace>Mosaica.Style.Http</RootNamespace>
   </PropertyGroup>
 

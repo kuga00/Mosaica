@@ -1,0 +1,48 @@
+<Project>
+  <PropertyGroup>
+    <IncludeBuildOutput>true</IncludeBuildOutput>
+    <PackageTags>Mosaica;maps;vector-tiles;preview</PackageTags>
+    <TargetsForTfmSpecificBuildOutput>$(TargetsForTfmSpecificBuildOutput);_PackMosaicaDlls</TargetsForTfmSpecificBuildOutput>
+    <TargetsForTfmSpecificDebugSymbolsInPackage>$(TargetsForTfmSpecificDebugSymbolsInPackage);_PackMosaicaPdbs</TargetsForTfmSpecificDebugSymbolsInPackage>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="@(MosaicaDistributionProject)" PrivateAssets="all" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <Target Name="_CollectMosaicaPackAssembly">
+    <Error Condition="'$(NoBuild)' == 'true'"
+           Text="Mosaica pack does not support --no-build: the distribution assembly must be built separately from the development DLL." />
+    <MSBuild Projects="@(MosaicaDistributionProject)" Targets="_BuildMosaicaPackAssembly"
+             BuildInParallel="$(BuildInParallel)"
+             Properties="Configuration=$(Configuration);MosaicaPackAssembly=true;GeneratePackageOnBuild=false;BuildProjectReferences=false"
+             RemoveProperties="OutDir;OutputPath;BaseOutputPath;IntermediateOutputPath;AppendTargetFrameworkToOutputPath">
+      <Output TaskParameter="TargetOutputs" ItemName="_MosaicaDistributionAssembly" />
+    </MSBuild>
+    <RemoveDuplicates Inputs="@(_MosaicaDistributionAssembly->'%(Filename)')">
+      <Output TaskParameter="Filtered" ItemName="_MosaicaDistinctAssemblies" />
+    </RemoveDuplicates>
+    <Error Condition="'@(_MosaicaDistinctAssemblies->Count())' != '@(MosaicaDistributionProject->Count())' or '@(_MosaicaDistributionAssembly->Count())' != '@(_MosaicaDistinctAssemblies->Count())'"
+           Text="Unexpected number of distinct Mosaica distribution assemblies." />
+    <Error Condition="!Exists('%(_MosaicaDistributionAssembly.Identity)') or !Exists('%(_MosaicaDistributionAssembly.PdbPath)') or !$([System.String]::Copy('%(_MosaicaDistributionAssembly.Identity)').Replace('\', '/').Contains('/bin/mosaica-pack/'))"
+           Text="Missing or non-distribution DLL/PDB: %(_MosaicaDistributionAssembly.Identity)." />
+  </Target>
+  <Target Name="_PackMosaicaDlls" DependsOnTargets="_CollectMosaicaPackAssembly">
+    <ItemGroup>
+      <BuiltProjectOutputGroupOutput Remove="@(BuiltProjectOutputGroupOutput)" Condition="'%(BuiltProjectOutputGroupOutput.IsKeyOutput)' == 'true'" />
+      <BuildOutputInPackage Include="@(_MosaicaDistributionAssembly)">
+        <FinalOutputPath>%(Identity)</FinalOutputPath>
+        <TargetPath>%(Filename)%(Extension)</TargetPath>
+      </BuildOutputInPackage>
+    </ItemGroup>
+  </Target>
+  <Target Name="_PackMosaicaPdbs" DependsOnTargets="_CollectMosaicaPackAssembly">
+    <ItemGroup>
+      <DebugSymbolsProjectOutputGroupOutput Remove="@(DebugSymbolsProjectOutputGroupOutput)"
+           Condition="'%(DebugSymbolsProjectOutputGroupOutput.TargetPath)' == '$(AssemblyName).pdb'" />
+      <TfmSpecificDebugSymbolsFile Include="@(_MosaicaDistributionAssembly->'%(PdbPath)')">
+        <FinalOutputPath>%(_MosaicaDistributionAssembly.PdbPath)</FinalOutputPath>
+        <TargetPath>%(_MosaicaDistributionAssembly.Filename).pdb</TargetPath>
+        <TargetFramework>$(TargetFramework)</TargetFramework>
+      </TfmSpecificDebugSymbolsFile>
+    </ItemGroup>
+  </Target>
+</Project>

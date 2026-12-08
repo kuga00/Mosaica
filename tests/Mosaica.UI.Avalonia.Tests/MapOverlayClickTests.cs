@@ -1,5 +1,6 @@
 using System.Net;
 using Avalonia;
+using Avalonia.Media.Imaging;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
@@ -116,6 +117,105 @@ public sealed class MapOverlayClickTests
                 Assert.Equal(1, clicks);
             }
             finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task LateWheelResultDrawsHeldMapThroughTheExpectedCompositionPath(bool overlays) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Zoom = 14.75 };
+            var window = new Window { Width = 400, Height = 300, Content = map };
+            var model = map.Map;
+            var messages = new List<PresentationMessage>();
+            try
+            {
+                if (overlays)
+                    model.AddOverlay(new MapMarker("pin", default, Fill,
+                        new MapMarkerIcon(Png(8, 8, SKColors.Green), 14, 14), null));
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.CompositionHandlerForTesting?.HitEvidence is not null
+                    && map.AdapterFrameLifetimeForTesting?.HasReadyImages == true);
+                var basis = map.CompositionPacketForTesting!;
+                var handler = map.CompositionHandlerForTesting!;
+                var adapter = map.StyleEntryAdapterForTesting!;
+                Assert.Equal(14.75, basis.Position.Zoom);
+                if (overlays) Assert.Same(basis.Images, handler.WheelOverlayBasis?.Images);
+                var imageInfo = new SKImageInfo(400, 300);
+                var initialCenter = new Point(200, 150);
+                var anchor = new Point(170, 120);
+                var ground = new SKColor(0x12, 0x34, 0x56);
+                using (var initialSurface = SKSurface.Create(imageInfo)!)
+                {
+                    initialSurface.Canvas.Clear(SKColors.Magenta);
+                    Assert.True(handler.Render(initialSurface.Canvas));
+                    using var initial = initialSurface.Snapshot();
+                    using var pixels = SKBitmap.FromImage(initial);
+                    Assert.Equal(overlays ? SKColors.Green : ground, pixels.GetPixel((int)initialCenter.X, (int)initialCenter.Y));
+                }
+                map.PresentationMessageSinkForTesting = messages.Add;
+                adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+                var input = adapter.InputSequenceForTesting + 1;
+                var forcedApply = false;
+                var earlySends = 0;
+                map.BeforeWheelEarlyImageSendForTesting = () => earlySends++;
+                model.BeforeInputOriginNotificationForTesting = result =>
+                {
+                    if (result.InputSequence != input || result.Outcome != MapInputOriginOutcome.Changed) return;
+                    var applied = model.Snapshot;
+                    Assert.Equal(input, applied.InputOriginSequence);
+                    Assert.Equal(15, applied.Camera.Zoom);
+                    adapter.ApplyAsync(applied, CancellationToken.None).GetAwaiter().GetResult();
+                    Assert.Same(applied, adapter.SnapshotForTesting);
+                    Assert.DoesNotContain(messages, m => m.Packet?.Position.Zoom == 15);
+                    forcedApply = true;
+                };
+                Assert.True(map.ApplyWheelForTesting(1, anchor));
+                Assert.True(forcedApply);
+                model.BeforeInputOriginNotificationForTesting = null;
+                using (var target = new RenderTargetBitmap(new PixelSize(400, 300)))
+                using (var drawing = target.CreateDrawingContext())
+                    map.Render(drawing);
+                var preview = Assert.IsType<PresentationPacket>(map.CompositionPacketForTesting);
+                Assert.Equal(15, preview.Position.Zoom);
+                Assert.Equal(overlays, preview.WheelOverlay is not null);
+                Assert.Equal(overlays ? 1 : 0, earlySends);
+                Assert.Same(basis.Images, preview.Images);
+                if (overlays)
+                {
+                    Assert.Equal(input, preview.WheelOverlay?.Input);
+                    Assert.Same(basis.OverlayPlan, preview.OverlayPlan);
+                }
+                // Zoom about the input anchor, independently of the preview's
+                // placement. Compare its actual mapping and sample these same
+                // independently calculated coordinates on a fresh surface.
+                var magnification = Math.Pow(2, 15 - 14.75);
+                var expectedX = anchor.X + (initialCenter.X - anchor.X) * magnification;
+                var expectedY = anchor.Y + (initialCenter.Y - anchor.Y) * magnification;
+                var priorX = basis.Source.X + basis.Source.Width * initialCenter.X / imageInfo.Width;
+                var priorY = basis.Source.Y + basis.Source.Height * initialCenter.Y / imageInfo.Height;
+                var actualX = preview.Destination.X + (priorX - preview.Source.X) * preview.Destination.Width / preview.Source.Width;
+                var actualY = preview.Destination.Y + (priorY - preview.Source.Y) * preview.Destination.Height / preview.Source.Height;
+                Assert.Equal(expectedX, actualX, precision: 5);
+                Assert.Equal(expectedY, actualY, precision: 5);
+                foreach (var message in messages) handler.Apply(message);
+                using var currentSurface = SKSurface.Create(imageInfo)!;
+                currentSurface.Canvas.Clear(SKColors.Cyan);
+                Assert.True(handler.Render(currentSurface.Canvas));
+                using var image = currentSurface.Snapshot();
+                using var updated = SKBitmap.FromImage(image);
+                Assert.Equal(overlays ? SKColors.Green : ground, updated.GetPixel((int)expectedX, (int)expectedY));
+                Assert.Equal(ground, updated.GetPixel((int)expectedX, (int)expectedY - 24));
+            }
+            finally
+            {
+                model.BeforeInputOriginNotificationForTesting = null;
+                map.PresentationMessageSinkForTesting = null;
+                window.Close();
+                await map.DisposeAsync();
+            }
         });
 
     [Theory]

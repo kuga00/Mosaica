@@ -478,6 +478,70 @@ public sealed partial class D1PresentationAdapterTests
         finally { await fixture.Close(); }
     });
 
+    [Theory]
+    [InlineData("bearing")]
+    [InlineData("below")]
+    [InlineData("above")]
+    [InlineData("arithmetic")]
+    public void RetainedTransformRejectsIncompatibleBoundsAndOnlyExtendsZoomWhenAsked(string condition)
+    {
+        var metrics = new ViewportMetrics(new SizeD(320, 320), 1);
+        ViewportSnapshot At(double zoom, double bearing = 0, ViewportMetrics? size = null) =>
+            new(new CameraState(default, zoom, bearing, Insets.Zero), size ?? metrics);
+        var source = At(12);
+        Assert.True(RetainedImageTransform.TryCreate(source, At(13), out _));
+        Assert.True(RetainedImageTransform.TryCreate(source, At(11), out _));
+        if (condition == "bearing")
+        {
+            Assert.False(RetainedImageTransform.TryCreate(source, At(12, bearing: 10), out _));
+            return;
+        }
+        if (condition is "below" or "above")
+        {
+            var zoom = condition == "below" ? 10d : 14d;
+            Assert.False(RetainedImageTransform.TryCreate(source, At(zoom), out _));
+            Assert.True(RetainedImageTransform.TryCreate(source, At(zoom), out _, allowExtendedZoom: true));
+            return;
+        }
+        Assert.False(RetainedImageTransform.TryCreate(source, At(1200), out _, allowExtendedZoom: true));
+        Assert.False(RetainedImageTransform.TryCreate(source, At(-1200), out _, allowExtendedZoom: true));
+        Assert.False(RetainedImageTransform.TryCreate(
+            At(12, size: new ViewportMetrics(new SizeD(0, 320), 1)), source, out _));
+    }
+
+    [Fact]
+    public Task ReadyImagePlacementRejectsOffscreenRaster() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var f = new ZoomEarlyImageFixture();
+            try
+            {
+                await f.Start();
+                var owner = f.Control.AdapterFrameLifetimeForTesting!;
+                var accepted = f.Control.AdapterAcceptedSnapshotForTesting!;
+                using var image = owner.TryAcquirePresentationReference()!;
+                var messages = new List<PresentationMessage>();
+                f.Control.PresentationMessageSinkForTesting = messages.Add;
+                f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+                await f.ApplyCamera(15);
+                Assert.NotNull(f.Adapter.TryGetReadyImageDisplay(image, accepted, new Size(320, 320)));
+                messages.Clear();
+                var camera = new MapCamera(new LngLat(1, 0), 15);
+                await f.ApplyInput(() => Assert.True(f.Adapter.RequestCamera(camera)));
+                var target = new ViewportSnapshot(new CameraState(WebMercator.Project(camera.Center), 15, 0, Insets.Zero),
+                    new ViewportMetrics(new SizeD(320, 320), 1));
+                Assert.Equal(camera, f.Adapter.SnapshotForTesting?.Camera);
+                Assert.True(RetainedImageTransform.TryCreate(owner.Frame.Viewport, target, out var placement, allowExtendedZoom: true));
+                Assert.True(placement.Destination.Right < 0);
+                Assert.Null(f.Adapter.TryGetReadyImageDisplay(image, accepted, new Size(320, 320)));
+                f.Render();
+                Assert.DoesNotContain(messages, message => message.Packet?.Destination ==
+                    new PresentationRect(placement.Destination.X, placement.Destination.Y,
+                        placement.Destination.Width, placement.Destination.Height));
+            }
+            finally { await f.Close(); }
+        });
+
     private sealed class ZoomEarlyImageFixture
     {
         private readonly Window _window;

@@ -220,6 +220,26 @@ public sealed partial class PresentationHandlerTests
     });
 
     [Fact]
+    public Task MissingSkiaFeatureDoesNotReportDrawOrRetireSelection() => Stage1AcceptanceTests.RunOnUiThread(() =>
+    {
+        var posts = new List<PresentationDrawn>();
+        var handler = new PresentationHandler(posts.Add) { PostForTesting = action => action() };
+        var packet = Packet(1, MapA, OverlayA);
+        try
+        {
+            Assert.True(handler.Apply(new PresentationMessage(packet.Stamp, packet)));
+            Assert.False(handler.RenderWithFeature(null));
+            Assert.Equal(1, handler.MissingSkiaCount);
+            Assert.Empty(posts);
+            Assert.False(packet.Images.IsClosed);
+            AssertPixels(handler, MapA, OverlayA);
+            Assert.Equal(packet.Stamp, Assert.Single(posts).Stamp);
+        }
+        finally { packet.Images.Close(); }
+        return Task.CompletedTask;
+    });
+
+    [Fact]
     public Task OverlayExceptionReturnsLeaseAndDoesNotPostDrawn() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
         var posts = new List<PresentationDrawn>();

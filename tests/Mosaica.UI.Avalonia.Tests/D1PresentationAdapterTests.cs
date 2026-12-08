@@ -1109,13 +1109,20 @@ public sealed partial class D1PresentationAdapterTests
         }
     }
 
+    [Fact]
+    public Task BusyTileContextDoesNotReplaceOrBlockVisiblePanRaster() =>
+        VerifyRetainedTilePreviewBoundary("busy");
+
     [Theory]
     [InlineData("symbol")]
     [InlineData("overlay")]
     [InlineData("throw")]
     [InlineData("release")]
     [InlineData("dispose")]
-    public async Task RetainedTilePreviewRejectsExcludedContentAndReclaimsInterruptedCapture(string boundary)
+    public Task RetainedTilePreviewRejectsExcludedContentAndReclaimsInterruptedCapture(string boundary) =>
+        VerifyRetainedTilePreviewBoundary(boundary);
+
+    private static async Task VerifyRetainedTilePreviewBoundary(string boundary)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -1123,7 +1130,12 @@ public sealed partial class D1PresentationAdapterTests
             var window = new Window { Width = 768, Height = 320, Content = control };
             var setup = CreatePixelContent("tile-terminal", "#ff0000", "credit", includeEmptySymbol: boundary == "symbol");
             using var release = new ManualResetEventSlim();
+            using var releaseGate = new ManualResetEventSlim();
             var entered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gateReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gateEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gateHoldExpired = 0;
+            Task? gateHolder = null;
             var injected = new InvalidOperationException("capture hook failure");
             Task? worker = null;
             MapModel? model = null;
@@ -1149,6 +1161,9 @@ public sealed partial class D1PresentationAdapterTests
                 window.MouseMove(new Point(-640, 160));
                 window.MouseUp(new Point(-640, 160), MouseButton.Left);
                 await Ready();
+                var tileContext = adapter.SessionForTesting.TileLayerContextForTesting!;
+                var contextGate = boundary == "busy" ? tileContext.GetType()
+                    .GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(tileContext)! : null;
                 control.BeforePanBufferCaptureForTesting = lifetime =>
                 {
                     if (Math.Abs(lifetime.Frame.Viewport.Camera.CenterWorld.X - origin.X) > .001) return;
@@ -1168,6 +1183,37 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.NotNull(worker);
                 var held = await entered.Task;
                 Assert.False(held.IsFrameDisposedForTesting);
+                if (boundary == "busy")
+                {
+                    gateHolder = Task.Run(() =>
+                    {
+                        lock (contextGate!)
+                        {
+                            gateEntered.TrySetResult();
+                            if (!releaseGate.Wait(TimeSpan.FromSeconds(5)))
+                                Volatile.Write(ref gateHoldExpired, 1);
+                        }
+                        gateReleased.TrySetResult();
+                    });
+                    await gateEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    // Preparation may have already selected a scene. Require a
+                    // fresh scene acquisition for the now blocked candidate.
+                    typeof(MapControl).GetMethod("RetireTilePreview", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .Invoke(control, [false]);
+                    drawsBeforeReturn = control.RetainedTilePreviewDrawsForTesting;
+                    control.RequestAdapterInvalidate();
+                    using var capture = window.CaptureRenderedFrame();
+                    using var pixels = Decode(capture);
+                    Assert.True(Volatile.Read(ref gateHoldExpired) == 0 && !gateReleased.Task.IsCompleted,
+                        "The pan raster must be drawn before releasing the tile gate.");
+                    Assert.Equal(drawsBeforeReturn, control.RetainedTilePreviewDrawsForTesting);
+                    using (var visual = control.CompositionPacketForTesting!.Images.TryAcquire()!)
+                        Assert.Null(visual.Value.Scene);
+                    Assert.Contains(pixels.Pixels, IsRed);
+                    releaseGate.Set();
+                    await gateReleased.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    control.RequestAdapterInvalidate();
+                }
                 if (boundary is "symbol" or "overlay")
                 {
                     Assert.Equal(0, control.RetainedTilePreviewDrawsForTesting);
@@ -1258,7 +1304,9 @@ public sealed partial class D1PresentationAdapterTests
             }
             finally
             {
+                releaseGate.Set();
                 release.Set();
+                if (gateHolder is not null) await gateHolder.WaitAsync(TimeSpan.FromSeconds(5));
                 if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(5));
                 control.BeforePanBufferCaptureForTesting = null;
                 window.Close();

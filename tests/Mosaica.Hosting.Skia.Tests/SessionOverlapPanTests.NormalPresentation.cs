@@ -723,6 +723,80 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
     }
 
+    [Theory]
+    [InlineData("borrowed", "BorrowedSurface")]
+    [InlineData("matrix", "Matrix")]
+    [InlineData("clip", "ClipBounds")]
+    [InlineData("backing", "BackingSize")]
+    public async Task NormalRetainedRenderRejectsIncompatibleOwnedOrBorrowedTarget(string mismatch, string reason)
+    {
+        await using var fixture = await Fixture.Create(retained: true, budget: 4L * 1024 * 1024);
+        var session = fixture.Session;
+        var context = session.TileLayerContextForTesting!;
+        using var initial = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        CheckNormalPixels(initial, fixture.Context, 128, [A, B]);
+        using var scene = Assert.IsType<SkiaTileImageScene>(context.TryAcquireCompleteScene(initial));
+        var cached = context.DiagnosticsForTesting;
+        Assert.True(cached.GeneratedImages > 0 && cached.RetainedBytes > 0);
+        var protection = context.SceneProtectionForTesting;
+        fixture.ReleaseC.TrySetResult();
+        session.SetViewport(At(640));
+        await fixture.Ready();
+        using var final = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+        var metrics = final.Viewport.Metrics;
+        var physical = metrics.PhysicalSize;
+        using var surface = SkiaRenderSurface.CreateOwned(mismatch == "backing"
+            ? new ViewportMetrics(new SizeD(metrics.LogicalSize.Width + 32, metrics.LogicalSize.Height), metrics.DeviceScale)
+            : metrics);
+        surface.Canvas.Clear(SKColors.White);
+        if (mismatch == "matrix") surface.Canvas.Translate(1, 0);
+        if (mismatch == "clip") surface.Canvas.ClipRect(new SKRect(0, 0, (float)physical.Width - 1, (float)physical.Height));
+        if (mismatch == "backing")
+        {
+            surface.Canvas.ClipRect(new SKRect(0, 0, (float)physical.Width, (float)physical.Height));
+            Assert.NotEqual(physical, surface.BackingSize);
+            Assert.True(surface.Canvas.IsClipRect);
+            Assert.Equal(new SKRectI(0, 0, (int)physical.Width, (int)physical.Height), surface.Canvas.DeviceClipBounds);
+        }
+        using var borrowed = mismatch == "borrowed"
+            ? SkiaRenderSurface.Borrow(surface.Canvas, surface.BackingSize, new PhysicalPoint(0, 0))
+            : null;
+        var counts = context.PathCountsForTesting;
+        var retirements = 0;
+        context.BeforeRetirementForTesting = () => retirements++;
+        try
+        {
+            var error = Record.Exception(() => final.Render(borrowed ?? surface));
+            // Read admission counters first: a downstream exception alone must
+            // not stand in for rejection at the retained boundary.
+            Assert.Equal((counts.Admitted, counts.Fallback + 1), context.PathCountsForTesting);
+            Assert.Contains($"lastRejection={reason};", context.AdmissionDiagnosticForTesting);
+            Assert.Equal(0, retirements);
+            Assert.Equal(cached, context.DiagnosticsForTesting);
+            Assert.Equal(protection, context.SceneProtectionForTesting);
+            if (mismatch == "borrowed")
+            {
+                Assert.Null(error);
+                using var actual = surface.OwnedSurface!.Snapshot();
+                using var bitmap = SKBitmap.FromImage(actual);
+                Assert.Contains(bitmap.Pixels, color => color != SKColors.White);
+            }
+            else
+            {
+                Assert.Equal(mismatch == "matrix" ? "A borrowed canvas must start with an identity matrix."
+                    : "A borrowed canvas clip must cover the complete backing surface.",
+                    Assert.IsType<InvalidOperationException>(error).Message);
+            }
+            using var old = SkiaRenderSurface.CreateOwned(initial.Viewport.Metrics);
+            old.Canvas.Clear(SKColors.White);
+            scene.Draw(old.Canvas, initial.Viewport);
+            using var image = old.OwnedSurface!.Snapshot();
+            using var pixels = SKBitmap.FromImage(image);
+            Assert.Equal(new SKColor(127, 63, 191, 255), pixels.GetPixel(136, 40));
+        }
+        finally { context.BeforeRetirementForTesting = null; }
+    }
+
     [Fact]
     public async Task NormalRenderConcurrentSessionDisposeWaitsForDrawAndDrainsImages()
     {

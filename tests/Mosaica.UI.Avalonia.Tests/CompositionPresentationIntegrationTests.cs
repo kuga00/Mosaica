@@ -5,12 +5,127 @@ using Avalonia.Input;
 using Avalonia.Media.Imaging;
 using Mosaica.Control;
 using Mosaica.Core;
+using Mosaica.Rendering.Skia;
 using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Theory]
+    [InlineData("scene")]
+    [InlineData("wheel")]
+    [InlineData("uncovered")]
+    public Task MetricsChangeDoesNotReframeIncompatibleCompositionPacket(string source) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var world = TileGrid.TileLocalToWorld(new TileLocalPoint(256, 256),
+                new TileGeometryContext(new TilePlacement(new TileId(3, 4, 4), 0), 512));
+            var center = WebMercator.Unproject(world);
+            var control = new MapControl { Center = center, Zoom = 3 };
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            var model = control.Map;
+            var adapter = control.StyleEntryAdapterForTesting!;
+            var content = CreatePixelContent("reframe-metrics", "#ff0000", "credit");
+            var messages = new List<PresentationMessage>();
+            try
+            {
+                window.Show();
+                model.SetContent(content.Content);
+                if (source == "wheel") model.AddOverlay(new MapMarker("pin", center, new(0, 255, 0, 255), 20));
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true }
+                        && control.AdapterFrameLifetimeForTesting?.HasReadyImages == true
+                        && control.CompositionPacketForTesting is not null
+                        && (source != "wheel" || control.CompositionHandlerForTesting?.WheelOverlayBasis is not null);
+                });
+                var handler = control.CompositionHandlerForTesting!;
+                control.PresentationMessageSinkForTesting = messages.Add;
+                adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+                if (source == "wheel")
+                {
+                    Assert.True(control.ApplyWheelForTesting(1, new Point(160, 160)));
+                    await Eventually(() =>
+                    {
+                        using var capture = window.CaptureRenderedFrame();
+                        return control.CompositionPacketForTesting?.WheelOverlay is not null;
+                    });
+                }
+                else if (source == "scene")
+                {
+                    using var frame = control.AdapterFrameLifetimeForTesting!.TryAcquirePresentationReference()!;
+                    using var surface = SkiaRenderSurface.CreateOwned(frame.Frame.Viewport.Metrics);
+                    frame.Frame.Render(surface);
+                    var context = adapter.SessionForTesting.TileLayerContextForTesting!;
+                    var acquire = context.GetType().GetMethod("TryAcquireCompleteScene",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                    using var scene = Assert.IsAssignableFrom<IDisposable>(acquire.Invoke(context, [frame.Frame]));
+                    var send = typeof(MapControl).GetMethod("SendCompositionScene",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                    Assert.Equal(true, send.Invoke(control, [scene, frame.Frame.Viewport, model.Snapshot, null]));
+                }
+                foreach (var message in messages) handler.Apply(message);
+                messages.Clear();
+                var old = control.CompositionPacketForTesting!;
+                var metrics = new SizeD(240, 240);
+                using (var lease = old.Images.TryAcquire()!)
+                {
+                    if (source == "scene") Assert.NotNull(lease.Value.Scene);
+                    else
+                    {
+                        Assert.Null(lease.Value.Scene);
+                        Assert.Equal(source == "wheel", old.WheelOverlay is not null);
+                        if (source == "uncovered") metrics = new SizeD(lease.Value.Geometry.Width + 32, 320);
+                        var sx = old.Destination.Width / old.Source.Width;
+                        var sy = old.Destination.Height / old.Source.Height;
+                        var x = old.Destination.X - old.Source.X * sx + (metrics.Width - old.Position.LogicalSize.Width) / 2;
+                        var y = old.Destination.Y - old.Source.Y * sy + (metrics.Height - old.Position.LogicalSize.Height) / 2;
+                        var covers = x <= 0 && y <= 0 && x + lease.Value.Geometry.Width * sx >= metrics.Width
+                            && y + lease.Value.Geometry.Height * sy >= metrics.Height;
+                        Assert.Equal(source == "wheel", covers);
+                    }
+                    using var actual = SKSurface.Create(new SKImageInfo(320, 320))!;
+                    Assert.True(handler.Render(actual.Canvas));
+                    using var image = actual.Snapshot();
+                    using var pixels = SKBitmap.FromImage(image);
+                    Assert.Contains(pixels.Pixels, IsRed);
+                }
+
+                var input = adapter.InputSequenceForTesting;
+                var reframe = typeof(MapControl).GetMethod("ReframeCompositionMetrics",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                reframe.Invoke(control, [metrics, 1d]);
+                Assert.Equal(input, adapter.InputSequenceForTesting);
+                Assert.Null(Assert.Single(messages).Packet);
+                Assert.Null(control.CompositionPacketForTesting);
+                Assert.DoesNotContain(messages, message => ReferenceEquals(message.Packet?.Images, old.Images));
+                foreach (var message in messages) handler.Apply(message);
+                using (var empty = SKSurface.Create(new SKImageInfo(320, 320))!)
+                    Assert.False(handler.Render(empty.Canvas));
+
+                control.PresentationMessageSinkForTesting = null;
+                adapter.AllowFrameCandidateAcquisitionForTesting = null;
+                window.Width = metrics.Width;
+                window.Height = metrics.Height;
+                await Eventually(() =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    using var pixels = Decode(capture);
+                    return control.CompositionDrawnPositionForTesting?.LogicalSize == metrics
+                        && pixels.Pixels.Any(IsRed);
+                });
+            }
+            finally
+            {
+                control.PresentationMessageSinkForTesting = null;
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

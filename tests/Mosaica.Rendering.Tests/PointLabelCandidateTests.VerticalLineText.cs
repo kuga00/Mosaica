@@ -15,7 +15,7 @@ public sealed partial class PointLabelCandidateTests
     [InlineData("山ABCD谷", "山ABCD谷", "100001")]
     [InlineData("山Ab谷", "山Ab谷", "1001")]
     [InlineData("12号", "12号", "111")]
-    [InlineData("山1-2谷", "山1︲2谷", "11111")]
+    [InlineData("山1-2谷", "山1-2谷", "11011")]
     [InlineData("山1.Ab谷", "山1.Ab谷", "100001")]
     [InlineData("山　谷", "山　谷", "101")]
     [InlineData("山ー・谷", "山ー・谷", "1011")]

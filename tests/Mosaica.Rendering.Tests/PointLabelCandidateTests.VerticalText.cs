@@ -8,61 +8,68 @@ public sealed partial class PointLabelCandidateTests
     private const string VerticalPointLayout = """ "text-writing-mode":["vertical"],"text-padding":0 """;
 
     [Theory]
-    [InlineData(0x3007, true)]
-    [InlineData(0x3008, false)]
-    [InlineData(0x3011, false)]
-    [InlineData(0x3012, true)]
-    [InlineData(0x3013, true)]
-    [InlineData(0x3014, false)]
-    [InlineData(0x301F, false)]
-    [InlineData(0x3020, true)]
-    [InlineData(0xFE48, true)]
-    [InlineData(0xFE49, false)]
-    [InlineData(0xFE4F, false)]
-    [InlineData(0xFE50, true)]
-    [InlineData(0xFE57, true)]
-    [InlineData(0xFE58, false)]
-    [InlineData(0xFE5E, false)]
-    [InlineData(0xFE5F, true)]
-    [InlineData(0xFE62, true)]
-    [InlineData(0xFE63, false)]
-    [InlineData(0xFE66, false)]
-    [InlineData(0xFE67, true)]
-    [InlineData(0xFF07, true)]
-    [InlineData(0xFF08, false)]
-    [InlineData(0xFF09, false)]
-    [InlineData(0xFF0A, true)]
-    [InlineData(0xFF1A, false)]
-    [InlineData(0xFF1E, false)]
-    [InlineData(0xFF1F, true)]
-    [InlineData(0xFF5A, true)]
-    [InlineData(0xFF5B, false)]
-    [InlineData(0xFFDF, false)]
-    [InlineData(0xFFE0, true)]
-    [InlineData(0xFFE2, true)]
-    [InlineData(0xFFE3, false)]
-    [InlineData(0xFFE4, true)]
-    [InlineData(0xFFE7, true)]
-    [InlineData(0xFFE8, false)]
-    [InlineData(0xFFEF, false)]
-    [InlineData(0xFFF0, true)]
-    public void VerticalPointUprightClassificationPreservesReferenceExclusionBoundaries(int codePoint, bool upright)
+    // Unicode 17.0 VerticalOrientation.txt: use U and Tu, not Tr or R.
+    [InlineData(0x00A9, true)]  // U
+    [InlineData(0x2619, true)]  // U
+    [InlineData(0x261A, false)] // R
+    [InlineData(0x261F, false)] // R
+    [InlineData(0x2620, true)]  // U
+    [InlineData(0x3001, true)]  // Tu
+    [InlineData(0x3007, true)]  // U
+    [InlineData(0x3008, false)] // Tr
+    [InlineData(0x3012, true)]  // U
+    [InlineData(0x30A0, false)] // Tr
+    [InlineData(0x30FC, false)] // Tr
+    [InlineData(0xFF00, false)] // default R
+    [InlineData(0xFF07, true)]  // U
+    [InlineData(0xFF08, false)] // Tr
+    [InlineData(0xFFF0, true)]  // U (reserved)
+    public void VerticalPointUprightClassificationUsesUnicodeBoundaries(int codePoint, bool upright)
     {
         Assert.Equal(upright, VerticalPointText.HasUprightCharacter([codePoint]));
     }
 
     [Theory]
-    [InlineData(0x2619, true)]
-    [InlineData(0x261A, false)]
-    [InlineData(0x261F, false)]
-    [InlineData(0x2620, true)]
-    [InlineData(0x2422, true)]
-    [InlineData(0x2423, false)]
-    [InlineData(0x2424, true)]
-    public void VerticalPointPunctuationPreservesNeutralExclusionBoundaries(int neighbor, bool replaces)
+    [InlineData(0x00A9, true)]  // U; no separate neighbor class.
+    [InlineData(0x3001, true)]  // Tu.
+    [InlineData(0x30FC, false)] // Tr, no replacement.
+    [InlineData(0x0061, false)] // R, no replacement.
+    [InlineData(0xFF08, true)]  // Tr, but has a replacement.
+    public void VerticalPointPunctuationUsesUprightOrReplaceableNeighbors(int neighbor, bool replaces)
     {
-        Assert.Equal(replaces ? 0x30FB : 0x2E, VerticalPointText.ReplacePunctuation([0x65E5, 0x2E, neighbor])[1]);
-        Assert.Equal(replaces ? 0x30FB : 0x2E, VerticalPointText.ReplacePunctuation([neighbor, 0x2E, 0x65E5])[1]);
+        Assert.Equal(replaces ? 0xFE11 : 0x3001, VerticalPointText.ReplacePunctuation([0x65E5, 0x3001, neighbor])[1]);
+        Assert.Equal(replaces ? 0xFE11 : 0x3001, VerticalPointText.ReplacePunctuation([neighbor, 0x3001, 0x65E5])[1]);
+    }
+
+    [Theory]
+    [InlineData(0x3001, 0xFE11)]
+    [InlineData(0xFF08, 0xFE35)]
+    [InlineData(0xFF64, 0xFE11)]
+    [InlineData(0x002E, 0x002E)]
+    [InlineData(0x2025, 0xFE30)]
+    [InlineData(0x005F, 0xFE33)]
+    public void VerticalPointPunctuationUsesUnicodeCompatibilityForms(int input, int expected)
+    {
+        // A punctuation mark at the edge has only one neighbor to check.
+        Assert.Equal(expected, VerticalPointText.ReplacePunctuation([0x65E5, input])[1]);
+    }
+
+    [Fact]
+    public void VerticalTextGeneratedRangesAreSortedDisjointAndMerged()
+    {
+        AssertMerged(VerticalTextTables.Upright);
+        AssertMerged(VerticalTextTables.Arabic);
+
+        static void AssertMerged(ReadOnlySpan<(int Start, int End)> ranges)
+        {
+            Assert.False(ranges.IsEmpty);
+            for (var i = 0; i < ranges.Length; i++)
+            {
+                Assert.InRange(ranges[i].Start, 0, ranges[i].End);
+                Assert.InRange(ranges[i].End, 0, 0x10FFFF);
+                if (i > 0) Assert.True(ranges[i - 1].End + 1 < ranges[i].Start);
+            }
+        }
     }
 
     [Theory]
@@ -106,7 +113,7 @@ public sealed partial class PointLabelCandidateTests
     [Theory]
     [InlineData("日、語", "日︑語", true)]
     [InlineData("（日本）", "︵日本︶", true)]
-    [InlineData("日.語", "日・語", true)]
+    [InlineData("日.語", "日.語", true)]
     [InlineData("日.A", "日.A", true)]
     [InlineData("日ー・語", "日ー・語", true)]
     [InlineData("A.9", "A.9", false)]

@@ -22,7 +22,6 @@
     <MosaicaDistributionProject Include="../../src/Mosaica.PmTiles.Http/Mosaica.PmTiles.Http.csproj" />
     <PackageReference Include="Google.Protobuf" Version="3.35.1" />
     <PackageReference Include="SkiaSharp" Version="3.119.4" />
-    <None Include="../../src/Mosaica.Rendering/VerticalPointText.Notices.txt" Pack="true" PackagePath="VerticalPointText.Notices.txt" />
   </ItemGroup>
   <Import Project="../Mosaica.Pack.targets" />
 </Project>

@@ -515,15 +515,6 @@ function Assert-Archive([string] $archivePath, [pscustomobject] $spec, [bool] $s
             $actualDlls = @($archive.Entries | Where-Object FullName -match '(?i)\.dll$' | ForEach-Object FullName | Sort-Object)
             $expectedDlls = @($spec.Assemblies | ForEach-Object { "lib/net10.0/$_.dll" } | Sort-Object)
             if (($actualDlls -join '|') -cne ($expectedDlls -join '|')) { throw "Packaged DLL set mismatch for $($spec.Id): expected $expectedDlls, observed $actualDlls." }
-            $notices = @($archive.Entries | Where-Object { [IO.Path]::GetFileName($_.FullName) -ieq 'VerticalPointText.Notices.txt' })
-            if ($spec.Id -eq 'Mosaica') {
-                $original = [IO.File]::ReadAllBytes((Join-Path $repositoryRoot 'src/Mosaica.Rendering/VerticalPointText.Notices.txt'))
-                if ($notices.Count -ne 1 -or $notices[0].FullName -cne 'VerticalPointText.Notices.txt' -or
-                    [Convert]::ToBase64String((Get-ArchiveEntryBytes $notices[0])) -cne [Convert]::ToBase64String($original)) {
-                    throw 'VerticalPointText.Notices.txt is missing, misplaced or differs from the original.'
-                }
-            }
-            elseif ($notices.Count -ne 0) { throw 'Unexpected VerticalPointText notices in Avalonia package.' }
             $actualInternal = @(Get-NuspecDependencies $document | Where-Object { (Test-MosaicaPackageId $_.Id) } | ForEach-Object { $_.Id } | Sort-Object)
             $expectedInternal = @($spec.Dependencies | Sort-Object -Unique)
             if (($actualInternal -join "`n") -cne ($expectedInternal -join "`n")) { throw "Internal dependency edge mismatch for $($spec.Id): expected $($expectedInternal -join ', '), actual $($actualInternal -join ', ')" }

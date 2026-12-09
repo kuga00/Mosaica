@@ -934,6 +934,15 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         }
     }
 
+    internal bool IsRetainedOverlayWheelApplyPending(ulong input)
+    {
+        lock (_gate)
+            return !_disposed && !_unavailable && !_stopped && _attached && _inputSequence == input
+                && _imageInputState != ImageInputState.Suppressed
+                && (_activeApplyRevision is not null || _imageInputState == ImageInputState.Pending
+                    || !ReferenceEquals(_imageAppliedSnapshot, _snapshot));
+    }
+
     internal bool RetryAcquisition(AcquisitionRequest request)
     {
         lock (_gate)
@@ -3104,6 +3113,7 @@ public sealed partial class MapControl
                     RetryPendingWheelOverlayPreview();
                     if (KeepCurrentWheelOverlayPreview(lifetime)) return;
                 }
+                if (TryGetRetainedOverlayWheel(out _, out _)) return;
                 using var reference = lifetime.TryAcquirePresentationReference();
                 if (reference is null || _adapterAcceptedSnapshot is not { } snapshot) return;
                 _presentationAdapter!.TryGetCompositionImagePlacement(reference, snapshot, Bounds.Size, out var transform);

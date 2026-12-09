@@ -300,6 +300,8 @@ public sealed partial class MapControl
                     _wheelEarlyInput = sequence;
                     _wheelRetainedInputPacket = retained;
                     _wheelBeforeInput = snapshot;
+                    if ((retained.Overlay ?? retained.InputSnapshot)?.Overlays.Count > 0)
+                        _retainedOverlayWheel = new(adapter!, session!, sequence, snapshot!, retained);
                 }
                 return;
             }
@@ -839,6 +841,7 @@ public sealed partial class MapControl
                 if (ReferenceEquals(_compositionSelection, next))
                 {
                     ClearWheelEarlyImage();
+                    _retainedOverlayWheel = null;
                     transferred?.Invoke(packet);
                 }
             }

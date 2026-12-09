@@ -1022,6 +1022,21 @@ public sealed class SampleAttributionTests
     }
 
     [Fact]
+    public void S7c_PublicSampleUsesOnlyThePreviewPackageAndStaysOutsideTheSolution()
+    {
+        const string sample = "samples/Mosaica.Sample.Avalonia/Mosaica.Sample.Avalonia.csproj";
+        var project = XDocument.Load(Repo(sample));
+        Assert.DoesNotContain(project.Descendants(), item => item.Name.LocalName is "ProjectReference" or "InternalsVisibleTo");
+        var package = Assert.Single(project.Descendants("PackageReference"));
+        Assert.Equal("Mosaica.Avalonia", (string?)package.Attribute("Include"));
+        Assert.Equal("[0.1.0-preview.1]", (string?)package.Attribute("Version"));
+        Assert.Equal("false", project.Descendants("IsPackable").Single().Value);
+        Assert.Equal("false", project.Descendants("IsPublishable").Single().Value);
+        Assert.DoesNotContain("Mosaica.Sample.Avalonia", File.ReadAllText(Repo("Mosaica.slnx")), StringComparison.Ordinal);
+        Assert.Contains("<mosaica:MapControl", File.ReadAllText(Repo("samples/Mosaica.Sample.Avalonia/MainWindow.axaml")), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void P8_5a_A2_CommonMetadataAndPackageReadmeContractAreExplicit()
     {
         var props = File.ReadAllText(Repo("Directory.Build.props"));
@@ -4584,7 +4599,8 @@ public sealed class SampleAttributionTests
                         throw new InvalidDataException($"Unsafe ZIP entry name: {rawName}");
                     var name = rawName;
                     if (!names.Add(name)) throw new InvalidDataException($"Duplicate ZIP entry: {name}");
-                    if (SampleIdentities.Any(identity => name.Contains(identity, StringComparison.OrdinalIgnoreCase))
+                    if (name.Contains("Mosaica.Sample.Avalonia", StringComparison.OrdinalIgnoreCase)
+                        || SampleIdentities.Any(identity => name.Contains(identity, StringComparison.OrdinalIgnoreCase))
                         || Regex.IsMatch(name, @"(?i)Mosaica\.Demo\.Avalonia\.(?:dll|pdb|deps\.json|runtimeconfig\.json)$"))
                         throw new InvalidDataException($"Package contains sample identity: {name}");
                     if (entry.FullName.EndsWith('/')) continue;

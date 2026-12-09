@@ -1,0 +1,38 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:mosaica="using:Mosaica.UI.Avalonia"
+        x:Class="Mosaica.Sample.Avalonia.MainWindow"
+        Title="Mosaica — 公開APIサンプル" Width="950" Height="650"
+        MinWidth="460" MinHeight="360" Background="White" Foreground="#182533">
+  <Window.Styles>
+    <Style Selector="Button">
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="{TemplateBinding Background}" BorderBrush="#6A7C8A"
+                  BorderThickness="1" CornerRadius="4" Padding="12,5">
+            <ContentPresenter Content="{TemplateBinding Content}" />
+          </Border>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="Button:pointerover">
+      <Setter Property="Opacity" Value="0.8" />
+    </Style>
+    <Style Selector="Button:disabled">
+      <Setter Property="Opacity" Value="0.45" />
+    </Style>
+  </Window.Styles>
+  <Grid RowDefinitions="Auto,*,Auto">
+    <StackPanel Margin="12,8" Spacing="6">
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <TextBlock Text="地図" VerticalAlignment="Center" />
+        <Button x:Name="GsiProvider" Content="地理院" />
+        <Button x:Name="OsmProvider" Content="OSM Japan" />
+      </StackPanel>
+      <TextBlock x:Name="LoadStatus" TextWrapping="Wrap" />
+    </StackPanel>
+    <mosaica:MapControl Grid.Row="1" x:Name="MapView" Zoom="14" />
+    <TextBlock Grid.Row="2" x:Name="ClickResult" Margin="12,8"
+               TextWrapping="Wrap" Text="クリック結果: 地図またはマーカーをクリック" />
+  </Grid>
+</Window>

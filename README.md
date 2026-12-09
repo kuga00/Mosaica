@@ -8,7 +8,8 @@ MapLibre Style Spec を理解できる、C# ファーストなネイティブ地
 
 - [Getting started](GETTING_STARTED.md): package選択、Avalonia/local/remote、headless、overlay、ownershipとDispose順
 - [AI guide](AI_GUIDE.md): exact 4つのcopy-ready prompt、公開API registry、生成結果checklist、EpoxySample migration対応
-- [Canonical Avalonia source example](samples/Mosaica.Demo.Avalonia/README.md): 唯一の完全なpublic-only C# composition
+- [配布パッケージだけで動く Avalonia サンプル](samples/Mosaica.Sample.Avalonia/README.md): 公開 API で地図の切り替え・重ねるもの・クリックを試す
+- [Canonical Avalonia source example / 既存 Demo](samples/Mosaica.Demo.Avalonia/README.md): 既存の組み立ての参考資料と、リポジトリ内で計測・診断するためのアプリ
 - [Platform support matrix](PLATFORM_SUPPORT.md): runtime/compile evidenceと未確認surface
 
 現在のpackageは`0.1.0-preview.1`の未公開のローカルpreview用packageです。公開候補は未選定です。NuGet.org公開済みでもgeneral releaseでも
@@ -26,7 +27,7 @@ optionはありません。候補archiveのSource LinkはHEADへcommit-addressed
 地図data、Style JSON、PMTiles/tile、glyph、spriteは利用者所有です。Mosaicaは第三者resourceのlicenseを
 保証しません。applicationはdata/style/asset providerの条件を確認し、必要なattributionを隠さず表示します。
 
-> **canonical source example**: [Avalonia の最小構成例](samples/Mosaica.Demo.Avalonia/README.md) は、公開 API を組み立てるための読み取り・コピー用ソース例です。sample は `IsPackable=false` / `IsPublishable=false` で、not packaged・not release-ready です。NuGet やバイナリの配布を意味しません。
+> **canonical source example**: [既存 Demo の構成資料](samples/Mosaica.Demo.Avalonia/README.md) と [公開 API の実行例](samples/Mosaica.Sample.Avalonia/README.md) は別です。どちらも `IsPackable=false` / `IsPublishable=false` で、not packaged・not release-ready です。NuGet やバイナリの配布を意味しません。
 
 ## ターゲットフレームワーク
 

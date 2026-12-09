@@ -1806,7 +1806,7 @@ public sealed class SampleAttributionTests
             Assert.Contains("Invoke-DotNet @('msbuild', $projectPath, '-nologo', '-getItem:PackageReference')", script, StringComparison.Ordinal);
             var sharedPath = Repo("eng/s7b-pack.ps1");
             var sharedRaw = File.ReadAllBytes(sharedPath);
-            Assert.Equal("5655585eef5f6a3a42510fae7c1e3f0e0e950c8300f840f0e5e1eab22e6a4f45",
+            Assert.Equal("1481e74d4dfef0c0d61472f814e091eb40eace928c7638936722d17a3b667c34",
                 Convert.ToHexStringLower(SHA256.HashData(sharedRaw)));
             var shared = Encoding.UTF8.GetString(sharedRaw);
             Assert.Contains("'--configuration', 'Release', '--no-restore', '--output'", shared, StringComparison.Ordinal);

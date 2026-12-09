@@ -40,17 +40,17 @@ function Write-MosaicaAssemblyHashes([IO.FileInfo[]] $archives, [object[]] $spec
     $rows = foreach ($spec in $specs) {
         $archive = @($archives | Where-Object { $_.Name -eq "$($spec.Id).0.1.0-preview.1.nupkg" })
         if ($archive.Count -ne 1) { throw "Missing assembly hash source for $($spec.Id)." }
-        $zip = [IO.Compression.ZipFile]::OpenRead($archive[0].FullName)
+        $archiveReader = [IO.Compression.ZipFile]::OpenRead($archive[0].FullName)
         try {
             foreach ($name in $spec.Assemblies) {
-                $entry = $zip.GetEntry("lib/net10.0/$name.dll")
+                $entry = $archiveReader.GetEntry("lib/net10.0/$name.dll")
                 if ($null -eq $entry) { throw "Missing packaged DLL: $name." }
                 $bytes = $entry.Open()
                 try { "$name" + [char]9 + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) }
                 finally { $bytes.Dispose() }
             }
         }
-        finally { $zip.Dispose() }
+        finally { $archiveReader.Dispose() }
     }
     [IO.File]::WriteAllLines($path, [string[]]$rows)
 }

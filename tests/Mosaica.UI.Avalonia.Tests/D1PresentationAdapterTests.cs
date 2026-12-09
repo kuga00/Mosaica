@@ -4351,34 +4351,51 @@ public sealed partial class D1PresentationAdapterTests
                 await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
                 var target = new MapCamera(new LngLat(0.01, 0), 0);
                 Assert.True(adapter.RequestCamera(target));
-                MultiSourceMapFrame? frame = null;
-                await Eventually(() =>
+                // RequestCamera accepts the input before the model/adapter have
+                // applied it. An already complete frame can still be for the old camera.
+                await Eventually(() => model.Snapshot.Camera == target
+                    && ReferenceEquals(adapter.SnapshotForTesting, model.Snapshot));
+                var targetSnapshot = model.Snapshot;
+                var targetCamera = PanBufferViewport.Create(targetSnapshot).Camera;
+                var frame = await AcquireFrame(targetSnapshot);
+
+                async Task<MultiSourceMapFrame> AcquireFrame(MapSnapshot expected)
                 {
-                    var candidate = adapter.TryAcquireFrameCandidate();
-                    if (candidate is null) return false;
-                    if (!candidate.Identity.IsComplete) { candidate.Frame.Dispose(); return false; }
-                    frame = candidate.Frame; return true;
-                });
-                Assert.NotEmpty(frame!.LabelPlanForTesting.Placements);
+                    var camera = PanBufferViewport.Create(expected).Camera;
+                    MultiSourceMapFrame? result = null;
+                    await Eventually(() =>
+                    {
+                        var candidate = adapter.TryAcquireFrameCandidate();
+                        if (candidate is null) return false;
+                        if (!candidate.Identity.IsComplete || candidate.Identity.SnapshotRevision != expected.Revision
+                            || candidate.Frame.Viewport.Camera != camera)
+                        {
+                            candidate.Frame.Dispose();
+                            return false;
+                        }
+                        result = candidate.Frame;
+                        return true;
+                    });
+                    return result!;
+                }
                 var metrics = frame.Viewport.Metrics;
                 var budget = new RetainedImageBudget();
                 Assert.True(RetainedImageBudget.TryCountPixels(metrics.LogicalSize.Width,
                     metrics.LogicalSize.Height, dpi, out var pixels));
                 lifetime = new AcceptedFrameLifetime(frame, budget, budget.TryReserve(4 * pixels)!);
                 owner = lifetime.AcquireOwnerReference();
+                Assert.Equal(targetCamera, frame.Viewport.Camera);
+                Assert.NotEmpty(frame.LabelPlanForTesting.Placements);
+                var request = Assert.IsType<R0SubmissionCapture>(frame.RequestCorrelationForTesting).RequestKey;
+                Assert.Equal(target, request.Camera);
+                Assert.Equal(targetSnapshot.Viewport, request.Viewport);
                 Assert.NotNull(invalidateRuntime);
                 Assert.True(invalidateRuntime());
-                MultiSourceMapFrame? comparisonFrame = null;
-                await Eventually(() =>
-                {
-                    var candidate = adapter.TryAcquireFrameCandidate();
-                    if (candidate is null) return false;
-                    if (!candidate.Identity.IsComplete) { candidate.Frame.Dispose(); return false; }
-                    comparisonFrame = candidate.Frame; return true;
-                });
-                Assert.Equal(frame.Viewport, comparisonFrame!.Viewport);
-                Assert.Equal(frame.LabelPlanForTesting.Placements.Count, comparisonFrame.LabelPlanForTesting.Placements.Count);
+                var comparisonFrame = await AcquireFrame(targetSnapshot);
                 using var expectedLifetime = new ParityLifetimeOwner(comparisonFrame, pixels);
+                Assert.Equal(frame.Viewport, comparisonFrame.Viewport);
+                Assert.Equal(frame.LabelPlanForTesting.Placements.Count, comparisonFrame.LabelPlanForTesting.Placements.Count);
+                Assert.Equal(request, Assert.IsType<R0SubmissionCapture>(comparisonFrame.RequestCorrelationForTesting).RequestKey);
                 await Task.Run(expectedLifetime.Lifetime.GenerateSeparatedImages);
                 Assert.True(expectedLifetime.Lifetime.TryGetReadyImages(out var expectedGeometry, out var expectedLabels));
                 var collector = control.R0CorrelationCollectorForTesting!;

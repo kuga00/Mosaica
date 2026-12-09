@@ -1,5 +1,6 @@
 using System.Reflection;
 using Avalonia;
+using Avalonia.Media.Imaging;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
@@ -9,6 +10,54 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Theory]
+    [InlineData(1d)]
+    [InlineData(-1d)]
+    public Task WheelAcquire_EquivalentZeroOverlayResendKeepsWorkerTarget(double direction) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var f = new ZoomEarlyImageFixture();
+            using var barrier = new WheelAcquisitionBarrier(f.Control);
+            try
+            {
+                await f.Start();
+                using var capture = new CompositionCapture(f.Control);
+                await f.ApplyWheel(direction, new Point(91, 123));
+                var request = f.Adapter.SnapshotForTesting!;
+                var preview = f.Control.CompositionPacketForTesting!;
+                Assert.Empty(preview.Overlay!.Overlays);
+                Assert.True(preview.IsWheelPreview);
+                Assert.Null(preview.WheelOverlay);
+                barrier.Install();
+                var sync = 0;
+                f.Adapter.BeforeSynchronousFrameCandidateAcquisitionForTesting = () => sync++;
+
+                using (var image = new RenderTargetBitmap(new PixelSize(320, 320)))
+                using (var drawing = image.CreateDrawingContext())
+                    f.Control.RenderRetainedAdapterFrame(drawing);
+                capture.Submit();
+
+                // Check the fallback before packet identity so removing the
+                // narrow reuse branch fails for synchronous acquisition itself.
+                Assert.Equal(0, sync);
+                Assert.Same(preview, f.Control.CompositionPacketForTesting);
+                await Eventually(() => barrier.Entered.Task.IsCompleted);
+                Assert.NotEqual(Environment.CurrentManagedThreadId, barrier.Entered.Task.Result.Thread);
+
+                barrier.Release();
+                await Eventually(() =>
+                {
+                    capture.Submit();
+                    return f.Control.AdapterAcceptedSnapshotForTesting?.Revision == request.Revision
+                        && f.Control.AdapterFrameIdentityForTesting is { IsComplete: true };
+                });
+                Assert.False(f.Control.CompositionPacketForTesting!.IsWheelPreview);
+                using var feature = new InjectedSkiaFeature(320, 320, 1);
+                Assert.True(capture.Draw(feature));
+            }
+            finally { barrier.Release(); await f.Close(); }
+        });
+
     [Theory]
     [InlineData(1d)]
     [InlineData(-1d)]

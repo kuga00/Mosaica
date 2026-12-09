@@ -122,6 +122,86 @@ public sealed class MapOverlayClickTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public Task ActualZeroOverlayWheelPreviewCancelsQueuedClickOnlyAfterDraw(bool drawPreview) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Zoom = 14.75 };
+            var window = WindowFor(map);
+            var model = map.Map;
+            var clicks = new List<MapClickedEventArgs>();
+            model.Clicked += (_, args) => clicks.Add(args);
+            var messages = new List<PresentationMessage>();
+            var point = new Point(105, 94);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.CompositionHandlerForTesting?.HitEvidence is not null
+                    && map.AdapterFrameLifetimeForTesting?.HasReadyImages == true);
+                var handler = map.CompositionHandlerForTesting!;
+                var old = Assert.IsType<DisplayedMapHitEvidence>(handler.HitEvidence);
+                var oldPacket = map.CompositionPacketForTesting!;
+                var adapter = map.StyleEntryAdapterForTesting!;
+                adapter.AllowFrameCandidateAcquisitionForTesting = static () => false;
+                map.PresentationMessageSinkForTesting = messages.Add;
+                Assert.True(map.ApplyWheelForTesting(1, Center));
+                await Pump(window, () => messages.Any(m => m.Packet is { IsWheelPreview: true }));
+                var preview = Assert.Single(messages, m => m.Packet is { IsWheelPreview: true });
+                Assert.Empty(preview.Packet!.Overlay!.Overlays);
+                Assert.Null(preview.Packet.WheelOverlay);
+                Assert.Same(old, handler.HitEvidence);
+
+                var pointer = new Pointer(104, PointerType.Mouse, true);
+                Press(map, window, pointer, point);
+                Release(map, window, pointer, point);
+                Assert.Empty(clicks);
+                foreach (var message in messages.TakeWhile(m => !ReferenceEquals(m.Packet, preview.Packet)))
+                    handler.Apply(message);
+                Assert.True(handler.Apply(preview));
+                Assert.False(handler.Apply(new PresentationMessage(oldPacket.Stamp, oldPacket)));
+                using var surface = SKSurface.Create(new SKImageInfo(400, 300))!;
+                if (drawPreview) Assert.True(handler.Render(surface.Canvas));
+                Dispatcher.UIThread.RunJobs();
+                if (!drawPreview)
+                {
+                    var click = Assert.Single(clicks);
+                    Assert.Empty(click.Overlays);
+                    Assert.Equal(old.Location(point.X, point.Y), click.Location);
+                    return;
+                }
+                Assert.Empty(clicks);
+
+                adapter.AllowFrameCandidateAcquisitionForTesting = null;
+                map.RequestAdapterInvalidate();
+                var previewIndex = messages.IndexOf(preview);
+                int formalIndex = -1;
+                await Pump(window, () => (formalIndex = messages.FindIndex(previewIndex + 1, m =>
+                    m.Packet is { IsWheelPreview: false, HitTicket: { } ticket } packet
+                    && packet.Position.Zoom == model.Snapshot.Camera.Zoom
+                    && ticket.Epoch == handler.HitEpoch && ticket.Supports(packet))) >= 0);
+                // Draw that packet before delivering any later messages, as the
+                // compositor is allowed to draw between message deliveries.
+                for (int i = previewIndex + 1; i < formalIndex; i++) handler.Apply(messages[i]);
+                var formal = messages[formalIndex];
+                Assert.True(handler.Apply(formal));
+                Assert.True(handler.Render(surface.Canvas));
+                var current = Assert.IsType<DisplayedMapHitEvidence>(handler.HitEvidence);
+                Assert.Equal(formal.Stamp, current.Stamp);
+                var location = current.Location(point.X, point.Y);
+                Assert.NotEqual(old.Location(point.X, point.Y), location);
+                Press(map, window, pointer, point);
+                Release(map, window, pointer, point);
+                Dispatcher.UIThread.RunJobs();
+                var next = Assert.Single(clicks);
+                Assert.Empty(next.Overlays);
+                Assert.Equal(location, next.Location);
+            }
+            finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public Task LateWheelResultDrawsHeldMapThroughTheExpectedCompositionPath(bool overlays) =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {

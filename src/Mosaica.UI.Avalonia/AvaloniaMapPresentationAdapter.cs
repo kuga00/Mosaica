@@ -3075,7 +3075,7 @@ public sealed partial class MapControl
         else RenderRetainedAdapterFrame(context);
     }
 
-    private void RenderRetainedAdapterFrame(DrawingContext context)
+    internal void RenderRetainedAdapterFrame(DrawingContext context)
     {
         // A custom sink can synchronously re-enter Render.  The outer sink is
         // already presenting the accepted tuple, so submitting it again
@@ -3108,7 +3108,7 @@ public sealed partial class MapControl
                 if (reference is null || _adapterAcceptedSnapshot is not { } snapshot) return;
                 _presentationAdapter!.TryGetCompositionImagePlacement(reference, snapshot, Bounds.Size, out var transform);
                 if (transform is null && System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) != 0) return;
-                SendCompositionFrame(lifetime, snapshot, transform);
+                SendCompositionFrame(lifetime, snapshot, transform, reuseCurrentWheelPreview: true);
                 return;
             }
             var presentationReference = lifetime.TryAcquirePresentationReference();

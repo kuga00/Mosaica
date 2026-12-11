@@ -106,6 +106,17 @@ public sealed partial class MapControl
 
     private void ClearPressPresentationHold() => _compositionHandler?.SetPressHold(null);
 
+    // Inside the inertia draw gate: an admitted inertia draw has finished, so
+    // run.Drawn is what actually painted. Hand exactly that frame, display-only,
+    // to the hold the stopping wheel is about to start.
+    private void ReserveInertiaForWheel(PanInertiaRun run, InertiaDrawn? drawn, PanPreviewDisplayEligibility gate)
+    {
+        _wheelHandoffToken = 0;
+        if (_compositionHandler is not { } handler || DirectAdapterFramesForTesting
+            || drawn is null || !CanShowInertiaPreview(run)) return;
+        handler.ReserveWheelHandoff(drawn.Packet, gate, NextWheelHandoffToken());
+    }
+
     private void CheckPressPresentationCompatibility(MapSnapshot? snapshot)
     {
         if (_compositionHandler?.PressHold is { Basis: var basis } && (snapshot is not { IsRunning: true }
@@ -344,7 +355,7 @@ public sealed partial class MapControl
         }
     }
 
-    internal bool EndPanInertia(bool commit, bool naturalEnd = false, bool handToPress = false)
+    internal bool EndPanInertia(bool commit, bool naturalEnd = false, bool handToPress = false, bool handToWheel = false)
     {
         EnsureUiThread();
         if (_panInertia is not { } run)
@@ -359,8 +370,11 @@ public sealed partial class MapControl
         // Revoking the last draw gate waits for an admitted asynchronous draw.
         // Read only afterward so a frame that actually painted can win, but
         // an animation tick or a packet merely sent cannot win.
+        var revokedGate = _inertiaPacketEligibility;
         RevokeInertiaPacketEligibility(canCommit && naturalEnd ? run : null,
-            canCommit && handToPress ? () => HoldInertiaForPress(run, run.Drawn) : null);
+            canCommit && handToPress ? () => HoldInertiaForPress(run, run.Drawn)
+            : canCommit && handToWheel && revokedGate is not null ? () => ReserveInertiaForWheel(run, run.Drawn, revokedGate)
+            : null);
         // Before the first inertia draw, keep the same end point as an ordinary release.
         var target = naturalEnd ? run.Center : run.Drawn?.Center ?? run.DragEnd;
         var camera = new MapCamera(target, run.Basis.Camera.Zoom);

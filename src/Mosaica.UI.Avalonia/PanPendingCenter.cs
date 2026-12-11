@@ -116,10 +116,15 @@ public sealed partial class MapControl
         && pending.Generation == request.Generation && pending.Submission == request.Submission;
 
     private bool CanSubmitPendingPanCenter(PendingPanCenter pending) =>
-        _presentationRenderDepth == 0 && !_adapterTransferInProgress
-        && _adapterPresentationTransaction is not { Outcome: AdapterTransactionOutcome.Active }
+        _presentationRenderDepth == 0 && !_adapterTransferInProgress && HasFreePanCenterSlots(pending);
+
+    // The slot conditions alone: whether the post at the end of this Render
+    // could submit the intent (render depth and transfer are not yet released).
+    private bool HasFreePanCenterSlots(PendingPanCenter pending) =>
+        _adapterPresentationTransaction is not { Outcome: AdapterTransactionOutcome.Active }
         && _frameAcquisition is null && _panBufferWork is null
-        && _wheelFrameAcquisition is null && _discardedWheelRequest is null && !_wheelAcquisitionCleanup
+        && _wheelFrameAcquisition is null && _heldFrameAcquisition is null
+        && _discardedWheelRequest is null && !_wheelAcquisitionCleanup
         && _separatedFrameWork is null && _readySingleWork is null && _pairCapacityCandidate is null
         && pending.Adapter.PanBufferGeneration is null;
 
@@ -138,16 +143,23 @@ public sealed partial class MapControl
     private void SubmitPendingPanCenter(PendingPanCenter pending)
     {
         if (!ReferenceEquals(_postedPanCenter, pending)) return;
+        var submitted = SubmitPendingPanCenterCore(pending);
+        AfterPendingPanCenterPost(pending, submitted);
+    }
+
+    // True only when a pan buffer request was actually submitted.
+    private bool SubmitPendingPanCenterCore(PendingPanCenter pending)
+    {
         _postedPanCenter = null;
-        if (!ReferenceEquals(_pendingPanCenter, pending)) return;
+        if (!ReferenceEquals(_pendingPanCenter, pending)) return false;
         if (pending.Inertia is { } run)
         {
-            if (!IsCurrentPanCenterContext(pending)) { _pendingPanCenter = null; return; }
-            if (!CanSubmitPendingPanCenter(pending) || pending.Adapter.GetAcquisitionRequest() is not { } request) return;
+            if (!IsCurrentPanCenterContext(pending)) { _pendingPanCenter = null; return false; }
+            if (!CanSubmitPendingPanCenter(pending) || pending.Adapter.GetAcquisitionRequest() is not { } request) return false;
             _pendingPanCenter = null;
-            if (!NeedsInertiaPanBuffer(run)) return;
+            if (!NeedsInertiaPanBuffer(run)) return false;
             var predicted = PredictInertiaPanCenter(run);
-            if (pending.Adapter.IsCurrentPanBufferCenter(predicted)) return;
+            if (pending.Adapter.IsCurrentPanBufferCenter(predicted)) return false;
             var started = _animationClock.GetTimestamp();
             if (pending.Adapter.RequestPanBuffer(predicted, () =>
                     IsCurrentPanCenterContext(pending) && CanSubmitPendingPanCenter(pending)
@@ -158,23 +170,24 @@ public sealed partial class MapControl
             {
                 run.BufferGeneration = pending.Adapter.PanBufferGeneration;
                 run.BufferStarted = started;
+                return true;
             }
-            return;
+            return false;
         }
         if (!IsCurrentPanCenterContext(pending) || _panInputCenter != pending.Center)
         {
             _pendingPanCenter = null;
-            return;
+            return false;
         }
-        if (!CanSubmitPendingPanCenter(pending) || pending.Adapter.GetAcquisitionRequest() is not { } live) return;
+        if (!CanSubmitPendingPanCenter(pending) || pending.Adapter.GetAcquisitionRequest() is not { } live) return false;
         _pendingPanCenter = null; // Consume once, before a call that can reenter.
         if (!IsSamePanSubmission(pending, live)
             || _panPreviewImage is not { IsDisplayEligible: true, HasImage: true } basis
             || basis.Viewport.Metrics.DeviceScale != pending.Scale
             || basis.Viewport.Camera.BearingDegrees != 0 || basis.Viewport.Camera.PaddingLogical != Insets.Zero
             || !TryGetNeededPanCenter(out var center)
-            || center != pending.Center || pending.Adapter.IsCurrentPanBufferCenter(center)) return;
-        pending.Adapter.RequestPanBuffer(center, () =>
+            || center != pending.Center || pending.Adapter.IsCurrentPanBufferCenter(center)) return false;
+        return pending.Adapter.RequestPanBuffer(center, () =>
             IsCurrentPanCenterContext(pending) && _panInputCenter == center && CanSubmitPendingPanCenter(pending)
             && pending.Adapter.GetAcquisitionRequest() is { } current && IsSamePanSubmission(pending, current));
     }

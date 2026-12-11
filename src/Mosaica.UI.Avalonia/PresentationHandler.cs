@@ -13,7 +13,25 @@ using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia;
 
-internal sealed record PresentationMessage(PresentationStamp Stamp, PresentationPacket? Packet, bool Ended = false);
+internal sealed record PresentationMessage(PresentationStamp Stamp, PresentationPacket? Packet, bool Ended = false)
+{
+    // Only an input invalidation carries this. It asks the compositor to keep
+    // the last drawn map visible until a qualified replacement is drawn.
+    internal PresentationHoldTarget? Hold { get; init; }
+    // The UI's hold generation when it sent this message; 0 when not holding.
+    internal long HoldGeneration { get; init; }
+}
+
+// Immutable facts the compositor checks without reading UI state. Center and
+// Zoom are the requested camera when the input names one (a drag).
+internal sealed record PresentationHoldTarget(long Generation, MapSnapshot Basis, SizeD LogicalSize,
+    double DeviceScale, WorldXY? Center = null, double? Zoom = null)
+{
+    // Nonzero only for the wheel that stopped inertia and reserved a handoff.
+    internal long HandoffToken { get; init; }
+}
+
+internal readonly record struct PresentationHoldReplacement(long Generation, WorldXY Center, double Zoom);
 internal sealed record PresentationDrawn(PresentationStamp Stamp, PresentationPosition Position, PresentationPacket? Packet = null);
 
 // The compositor may redraw between revocation and the next selection. This
@@ -286,6 +304,36 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     private volatile PresentationPacket? _wheelOverlayBasis;
     private PresentationStamp? _lastHitDraw;
     private DisplayedMapHitEvidence? _hitEvidence;
+    // The last map actually drawn, borrowed from its existing image box. It is
+    // drawn only as pixels: never hit, load or formal drawn evidence.
+    private readonly object _standInGate = new();
+    private PresentationPacket? _standIn;
+    private PresentationPacket? _reserved;
+    private PanPreviewDisplayEligibility? _reservedGate;
+    private long _reservedToken;
+    private bool _terminated;
+    private long _appliedHoldGeneration;
+    // The last hold generation whose empty selection was applied here, and
+    // whether a map is actually held, published together under one lock. The UI
+    // treats a newer generation as pending, never as "nothing is held".
+    internal (long Generation, bool Held) HoldState
+    {
+        get { lock (_standInGate) return (_appliedHoldGeneration, _holdTarget is not null && _standIn is not null); }
+    }
+    internal long AppliedHoldGeneration => HoldState.Generation;
+    // For the UI's pending-hold decision only: the stamp last drawn whole.
+    internal PresentationStamp? LastWholeDrawStamp { get { lock (_standInGate) return _lastWholeDraw; } }
+    private PresentationStamp? _lastWholeDraw;
+    private PresentationHoldTarget? _holdTarget;
+    private long _standInFloor;
+    private volatile bool _hasStandIn;
+    private long _appliedRevision;
+
+    internal bool HasStandIn => _hasStandIn;
+    internal PresentationHoldTarget? HoldTarget { get { lock (_standInGate) return _holdTarget; } }
+    internal PresentationPacket? StandInForTesting { get { lock (_standInGate) return _standIn; } }
+    // Posted on the UI thread when a hold generation ends in the compositor.
+    internal Action<long>? OnHoldReleased { get; set; }
 
     internal long HitEpoch { get { lock (_hitGate) return _hitEpoch; } }
     internal long ClickDeliveryEpoch { get { lock (_hitGate) return _clickDeliveryEpoch; } }
@@ -369,6 +417,297 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         try { packet?.Images.Close(); }
         catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
         { onTouchDrawCleanupFault?.Invoke(exception); }
+    }
+
+    private static MapSnapshot? SourceOf(PresentationPacket packet) => packet.InputSnapshot ?? packet.Overlay;
+
+    private static bool SameMapInputs(MapSnapshot? left, MapSnapshot? right) =>
+        left is not null && right is not null && ReferenceEquals(left.Content, right.Content)
+        && ReferenceEquals(left.Overlays, right.Overlays) && left.VisibleSourceIds.SequenceEqual(right.VisibleSourceIds);
+
+    private static bool SameSurface(PresentationPacket packet, SizeD size, double scale) =>
+        packet.Position.LogicalSize == size && packet.Position.DeviceScale == scale;
+
+    // Runs inside Apply, before the replaced selection's box is closed. A hold
+    // borrows the old selection only if it was actually drawn over the whole
+    // viewport; otherwise it may adopt a wheel handoff reserved under the
+    // inertia draw gate. Nothing is pinned outside a hold or a reservation.
+    private void UpdateHold(PresentationMessage update, PresentationPacket? old)
+    {
+        var retire = new List<PresentationPacket>(2);
+        long? released = null;
+        lock (_standInGate)
+        {
+            if (_terminated)
+            {
+                // After a terminal close no late hold or borrow may restart it.
+            }
+            else if (update.Ended || update.Packet is null && update.Hold is null)
+            {
+                // A non-input invalidation, End or Stop: the old pixels must go.
+                released = _holdTarget?.Generation;
+                CloseStandInLocked(retire, update.Stamp.Revision);
+            }
+            else if (update.Packet is null)
+            {
+                var hold = update.Hold!;
+                if (_holdTarget is { } previous && previous.Generation != hold.Generation)
+                    released = previous.Generation;
+                _holdTarget = hold;
+                if (old is not null && old.Stamp == _lastWholeDraw && old.Stamp.Revision > _standInFloor
+                    && TryBorrow(old) is { } drawn)
+                    Replace(drawn);
+                else if (_reserved is { } reserved && hold.HandoffToken != 0 && hold.HandoffToken == _reservedToken)
+                {
+                    // Only the wheel that stopped the inertia consumes its handoff.
+                    Replace(reserved);
+                    _reserved = null;
+                }
+                if (_standIn is { } held && !SuitsHold(held, hold)) Replace(null);
+                if (_reserved is { } stale) retire.Add(stale);
+                _reserved = null;
+                _reservedGate = null;
+                if (_standIn is null)
+                {
+                    // Nothing can be held for this generation: no hold at all,
+                    // and tell the UI once so it resumes its ordinary path.
+                    _holdTarget = null;
+                    released = hold.Generation;
+                }
+                _appliedHoldGeneration = Math.Max(_appliedHoldGeneration, hold.Generation);
+            }
+            else if (_holdTarget is { } current && update.HoldGeneration != current.Generation)
+            {
+                // The UI no longer holds for this generation (another kind of
+                // input took over): the held pixels go with the hold.
+                released = current.Generation;
+                _holdTarget = null;
+                Replace(null);
+            }
+            else if (_holdTarget is { } holding && SourceOf(update.Packet) is { } next
+                && (!SameMapInputs(holding.Basis, next)
+                    || !SameSurface(update.Packet, holding.LogicalSize, holding.DeviceScale)))
+            {
+                released = holding.Generation;
+                _holdTarget = null;
+                Replace(null);
+            }
+            _hasStandIn = _standIn is not null;
+
+            void Replace(PresentationPacket? next)
+            {
+                if (_standIn is { } previous) retire.Add(previous);
+                _standIn = next;
+            }
+        }
+        foreach (var packet in retire) RetireOptionalTouchDraw(packet);
+        if (released is { } generation) PostHoldReleased(generation);
+    }
+
+    private void CloseStandInLocked(List<PresentationPacket> retire, long floor)
+    {
+        if (_standIn is { } held) retire.Add(held);
+        if (_reserved is { } reserved) retire.Add(reserved);
+        _standIn = null;
+        _reserved = null;
+        _reservedGate = null;
+        _holdTarget = null;
+        _standInFloor = Math.Max(_standInFloor, floor);
+        _hasStandIn = false;
+    }
+
+    // The box is still open here (Apply closes the old selection afterwards).
+    // Only a drawable map with checkable inputs is borrowed; never its rights.
+    private static PresentationPacket? TryBorrow(PresentationPacket packet)
+    {
+        if (SourceOf(packet) is null || packet.Images.TryAcquire() is not { } lease) return null;
+        if (lease.Value.IsBackgroundOnly || !packet.CoversMap(lease.Value)) { lease.Dispose(); return null; }
+        return packet with
+        {
+            Images = new(PresentationImages.Borrow(lease)), DrawEligibility = null,
+            RecordInertiaDrawn = null, LoadTicket = null, HitTicket = null,
+            HoldReplacement = null, HoldProvisional = null,
+        };
+    }
+
+    // Called on the UI thread from inside the inertia eligibility gate, so an
+    // admitted inertia draw has finished and `drawn` is what actually painted.
+    // A wheel that stops inertia hands exactly that frame to its coming hold.
+    // `gate` is the inertia packet eligibility being revoked; `token` names the
+    // wheel input chain that will consume this handoff in its hold.
+    internal void ReserveWheelHandoff(PresentationPacket drawn, PanPreviewDisplayEligibility gate, long token)
+    {
+        if (TryBorrow(drawn) is not { } borrowed) return;
+        PresentationPacket? retire;
+        lock (_standInGate)
+        {
+            if (_ended || _terminated) retire = borrowed;
+            else
+            {
+                retire = _reserved;
+                _reserved = borrowed;
+                _reservedGate = gate;
+                _reservedToken = token;
+            }
+        }
+        RetireOptionalTouchDraw(retire);
+    }
+
+    // End, Detach and Dispose: a latch, unlike budget reclaim. No later hold,
+    // borrow or reservation is admitted on this handler.
+    internal void CloseForTerminal()
+    {
+        lock (_standInGate) _terminated = true;
+        ReleaseStandIn();
+    }
+
+    internal bool HasWheelHandoffForTesting { get { lock (_standInGate) return _reserved is not null; } }
+
+    // Terminal, Detach, Dispose and budget reclaim: close admission now, not
+    // when a later End message arrives. An already admitted draw keeps its own
+    // temporary lease until its finally.
+    internal void ReleaseStandIn()
+    {
+        var retire = new List<PresentationPacket>(2);
+        long? released;
+        lock (_standInGate)
+        {
+            released = _holdTarget?.Generation;
+            CloseStandInLocked(retire, Volatile.Read(ref _appliedRevision) + 1);
+        }
+        foreach (var packet in retire) RetireOptionalTouchDraw(packet);
+        if (released is { } generation) PostHoldReleased(generation);
+    }
+
+    private static bool SuitsHold(PresentationPacket standIn, PresentationHoldTarget hold) =>
+        SameMapInputs(SourceOf(standIn), hold.Basis) && SameSurface(standIn, hold.LogicalSize, hold.DeviceScale);
+
+    // A replacement must carry this hold generation's mark, be placed at the
+    // confirmed camera and be for the same map inputs and surface.
+    private static bool QualifiesForHold(PresentationPacket packet, PresentationHoldTarget hold) =>
+        packet.HoldReplacement is { } mark && mark.Generation == hold.Generation
+        && SameSurface(packet, hold.LogicalSize, hold.DeviceScale)
+        && SameMapInputs(SourceOf(packet), hold.Basis)
+        && IsAt(packet.Position, mark.Center, mark.Zoom);
+
+    // A provisional image an existing wheel/pan/inertia path made for this
+    // hold generation. It may show while its own draw rights hold; it never
+    // releases the hold and never becomes hit evidence.
+    private static bool IsProvisionalForHold(PresentationPacket packet, PresentationHoldTarget hold) =>
+        packet.HoldProvisional == hold.Generation && packet.HoldProvisionalEligibility is { IsEligible: true }
+        && SameSurface(packet, hold.LogicalSize, hold.DeviceScale)
+        // A preview made before any accepted snapshot names no inputs; the UI
+        // marked it for this generation after its own path's checks.
+        && (SourceOf(packet) is not { } source || SameMapInputs(source, hold.Basis));
+
+    private static bool IsAt(PresentationPosition actual, WorldXY center, double zoom)
+    {
+        if (actual.Zoom != zoom) return false;
+        var worldWidth = 2 * WebMercator.WorldExtentMeters;
+        var dx = actual.Center.X - center.X;
+        dx -= Math.Round(dx / worldWidth) * worldWidth;
+        var halfPixel = worldWidth / (1024 * Math.Pow(2, zoom));
+        return Math.Abs(dx) <= halfPixel && Math.Abs(actual.Center.Y - center.Y) <= halfPixel;
+    }
+
+    private void ReleaseHold(PresentationHoldTarget hold)
+    {
+        PresentationPacket? retire;
+        lock (_standInGate)
+        {
+            if (!ReferenceEquals(_holdTarget, hold)) return;
+            _holdTarget = null;
+            retire = _standIn;
+            _standIn = null;
+            _hasStandIn = false;
+        }
+        RetireOptionalTouchDraw(retire);
+        PostHoldReleased(hold.Generation);
+    }
+
+    private void PostHoldReleased(long generation)
+    {
+        if (OnHoldReleased is not { } released) return;
+        if (PostForTesting is { } post) post(() => released(generation));
+        else Dispatcher.UIThread.Post(() => released(generation));
+    }
+
+    // Draws the held map (hold) or the wheel handoff reserved under the inertia
+    // gate (no hold yet, selected inertia packet revoked). Moves it map-only to
+    // the hold camera only when the moved raster still covers the viewport.
+    private bool DrawStandIn(SKCanvas canvas, PresentationHoldTarget? hold, PresentationPacket? revoked)
+    {
+        PresentationPacket? standIn;
+        lock (_standInGate)
+        {
+            standIn = hold is not null ? _standIn
+                : revoked is not null && _reservedGate is { } gate && ReferenceEquals(revoked.DrawEligibility, gate)
+                    ? _reserved : null;
+            if (standIn is null) return false;
+        }
+        if (hold is not null ? !SuitsHold(standIn, hold)
+            : revoked is null || !SameMapInputs(SourceOf(standIn), SourceOf(revoked))
+                || !SameSurface(standIn, revoked.Position.LogicalSize, revoked.Position.DeviceScale)) return false;
+        using var lease = standIn.Images.TryAcquire();
+        if (lease is null || lease.Value.IsBackgroundOnly || IsReleased(lease.Value)) return false;
+        var draw = hold is { Center: { } center, Zoom: { } zoom }
+            ? MoveMapOnlyCovering(standIn, lease.Value, center, zoom) ?? standIn
+            : standIn;
+        PresentationRenderer.Render(draw, lease, canvas);
+        ClearHitForHeldDraw();
+        return true;
+    }
+
+    // Composition thread only. A selected packet that drew over the whole
+    // viewport supersedes a wheel handoff reservation.
+    private void MarkWholeDraw(PresentationPacket packet)
+    {
+        PresentationPacket? retire;
+        lock (_standInGate)
+        {
+            _lastWholeDraw = packet.Stamp;
+            retire = _reserved;
+            _reserved = null;
+        }
+        RetireOptionalTouchDraw(retire);
+    }
+
+    // A held map is only ever optional: never touch pixels whose native image
+    // was already released by their owner.
+    private static bool IsReleased(PresentationImages images) =>
+        images.Scene is null && (images.Geometry.Handle == IntPtr.Zero || images.Labels is { Handle: 0 });
+
+    private void ClearHitForHeldDraw()
+    {
+        lock (_hitGate)
+        {
+            _hitEvidence = null;
+            _wheelOverlayBasis = null;
+            _wheelVisuallyDrawn = false;
+        }
+    }
+
+    internal static PresentationPacket? MoveMapOnlyCovering(PresentationPacket packet, PresentationImages images,
+        WorldXY center, double zoom)
+    {
+        if (images.Scene is not null || images.IsBackgroundOnly || packet.Position.Zoom != zoom
+            || images.SourcePreview is not null && SourceOf(packet)?.Overlays.Count != 0) return null;
+        var source = packet.Source;
+        if (source.Width <= 0 || source.Height <= 0) return null;
+        var sx = packet.Destination.Width / source.Width;
+        var sy = packet.Destination.Height / source.Height;
+        var whole = packet with
+        {
+            Source = new(0, 0, images.Geometry.Width, images.Geometry.Height),
+            Destination = new(packet.Destination.X - source.X * sx, packet.Destination.Y - source.Y * sy,
+                images.Geometry.Width * sx, images.Geometry.Height * sy),
+            InertiaSceneCoverage = null,
+        };
+        if (whole.MoveMapOnly(center) is not { } moved) return null;
+        var rect = moved.Destination;
+        var size = packet.Position.LogicalSize;
+        return double.IsFinite(rect.X) && double.IsFinite(rect.Y) && rect.X <= 0 && rect.Y <= 0
+            && rect.X + rect.Width >= size.Width && rect.Y + rect.Height >= size.Height ? moved : null;
     }
 
     private void DropIncompatibleTouchDraw(PresentationPacket? replacement)
@@ -455,6 +794,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         }
         var old = _selected;
         _stamp = update.Stamp;
+        Volatile.Write(ref _appliedRevision, update.Stamp.Revision);
         _ended = update.Ended;
         if (_ended) SetPressHold(null);
         var next = update.Ended ? null : candidate;
@@ -466,6 +806,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         if (_wheelOverlayBasis is not null) DropIncompatibleWheelBasis(next);
         if (_selected is null) ClearLastTouchDraw(end: update.Ended);
         else DropIncompatibleTouchDraw(_selected);
+        UpdateHold(update, old);
         if (!ReferenceEquals(old?.DrawEligibility, _selected?.DrawEligibility))
             old?.DrawEligibility?.Handoff?.Replaced(old.DrawEligibility);
         try
@@ -536,23 +877,46 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             return drawn;
         }
         bool DrawPressHold() => WithoutEvidence(PressHold?.Draw(canvas) == true);
+        var hold = HoldTarget;
         if (packet is null)
         {
             RecordHitDraw(epoch, null, null);
-            return DrawPressHold();
+            return DrawPressHold() || hold is not null && DrawStandIn(canvas, hold, null);
         }
         // Neither a new stamp nor an old raster at a different center may
         // interrupt the drag. An aligned preview or completion can replace it.
         if (pressHold?.Draw(canvas, packet) == true) return WithoutEvidence(true);
+        // During an input hold: (1) a qualified replacement draws and releases
+        // the hold; (2) a provisional image for this hold draws under its own
+        // rights but is never evidence; (3) anything else must not overwrite
+        // the screen: draw the held map, or nothing.
+        var qualified = hold is not null && QualifiesForHold(packet, hold);
+        var provisional = hold is not null && !qualified && IsProvisionalForHold(packet, hold);
+        if (hold is not null && !qualified && !provisional)
+        {
+            if (DrawStandIn(canvas, hold, null)) return true;
+            ClearHitForHeldDraw();
+            return false;
+        }
+        if (provisional) capture = false;
         var eligibility = packet.DrawEligibility;
-        bool DrawHandoff() => WithoutEvidence(eligibility?.Handoff?.Draw(eligibility, canvas) == true) || DrawPressHold();
+        bool DrawHandoff() => WithoutEvidence(eligibility?.Handoff?.Draw(eligibility, canvas) == true) || DrawPressHold()
+            || (hold is not null ? DrawStandIn(canvas, hold, null)
+                : eligibility is { IsEligible: false } && DrawStandIn(canvas, null, packet));
         var drewMap = false;
+        var replacedMap = false;
         using (var lease = packet.Images.TryAcquire())
         {
             if (lease is null) return DrawHandoff();
             drewMap = pressHold is not null && packet.CoversMap(lease.Value);
             if (!drewMap && DrawPressHold()) return true;
-            if (eligibility is not null)
+            if (provisional && eligibility is null)
+            {
+                // A provisional image draws only while its proving right holds.
+                if (!packet.HoldProvisionalEligibility!.TryDraw(() => DrawSelectedPacket(lease)))
+                    return DrawStandIn(canvas, hold, null);
+            }
+            else if (eligibility is not null)
             {
                 if (!eligibility.TryDraw(() =>
                     {
@@ -562,7 +926,12 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             }
             else DrawSelectedPacket(lease);
             KeepTouchDraw(packet, lease);
+            // A dirty-clip redraw is not a whole replacement of the held map.
+            var wholeViewport = CoversHitViewport(canvas, hitClip) && !lease.Value.IsBackgroundOnly;
+            replacedMap = wholeViewport && lease.Value.Scene is null;
+            if (wholeViewport && packet.CoversMap(lease.Value)) MarkWholeDraw(packet);
         }
+        if (qualified && replacedMap) ReleaseHold(hold!);
         RecordHitDraw(epoch, packet.Stamp, capture
             ? known ?? new DisplayedMapHitEvidence(epoch, packet.Stamp, packet.Viewport, hitClip, drawnOverlays!.AsReadOnly())
             : null, retainSamePacket, drawnPacket: packet);

@@ -84,6 +84,8 @@ public sealed partial class D1PresentationAdapterTests
         [InlineData(319.75, true)]
         public Task ReleaseUsesPositiveAreaPreviewIntersection(double left, bool accepted) => Run(false, fixture =>
         {
+            Assert.True(fixture.Draw()); // the selected map has drawn over the whole viewport
+            using var drawnBefore = fixture.LastPixels();
             var packet = fixture.Control.CompositionPacketForTesting!;
             using var lease = packet.Images.TryAcquire()!;
             var placed = packet with
@@ -96,7 +98,19 @@ public sealed partial class D1PresentationAdapterTests
             Assert.True(fixture.Adapter.RequestReleaseCamera(fixture.Model.Snapshot.Camera));
             Assert.Equal(accepted, fixture.Messages[0].Packet is not null);
             Assert.True(fixture.Handler.Apply(fixture.Messages[0]));
-            Assert.Equal(accepted, fixture.Draw());
+            // A rejected placement is never adopted. Since the input hold
+            // (stage 6 restore fix), only the map that actually drew before the
+            // input may remain visible, and only as pixels without evidence.
+            Assert.True(fixture.Draw());
+            if (!accepted)
+            {
+                // The held map is the drawn placement, pixel for pixel, not the rejected one.
+                Assert.NotNull(fixture.Messages[0].Hold);
+                Assert.Equal(packet.Destination, fixture.Handler.StandInForTesting!.Destination);
+                using var held = fixture.LastPixels();
+                Assert.Equal(drawnBefore.Pixels, held.Pixels);
+                Assert.Null(fixture.Handler.HitEvidence);
+            }
             return Task.CompletedTask;
         });
 
@@ -262,6 +276,9 @@ public sealed partial class D1PresentationAdapterTests
             fixture.Window.MouseDown(new Point(160, 160), MouseButton.Left);
             fixture.Window.MouseMove(new Point(180, 160));
             fixture.Render(); fixture.ApplyAll();
+            Assert.True(fixture.Draw());
+            using var drawnBefore = fixture.LastPixels();
+            var drawnRevision = fixture.Control.CompositionDrawnRevisionForTesting;
             var packet = fixture.Control.CompositionPacketForTesting!;
             var incompatible = condition switch
             {
@@ -278,10 +295,23 @@ public sealed partial class D1PresentationAdapterTests
             if (condition == "closed") packet.Images.Close();
             var boundary = fixture.Messages.Count;
             fixture.Window.MouseUp(new Point(180, 160), MouseButton.Left);
+            // The incompatible release is still not re-adopted: an input empty selection.
             Assert.Null(fixture.Messages[boundary].Packet);
             Assert.True(fixture.Handler.Apply(fixture.Messages[boundary]));
             fixture.Messages.Clear();
-            Assert.False(fixture.Draw());
+            if (condition == "closed")
+            {
+                // A closed resource is never borrowed again.
+                Assert.False(fixture.Draw());
+                return Task.CompletedTask;
+            }
+            // Input hold: only the map that actually drew before release stays,
+            // pixel for pixel, with no hit evidence and no new drawn position.
+            Assert.True(fixture.Draw());
+            using var held = fixture.LastPixels();
+            Assert.Equal(drawnBefore.Pixels, held.Pixels);
+            Assert.Null(fixture.Handler.HitEvidence);
+            Assert.Equal(drawnRevision, fixture.Control.CompositionDrawnRevisionForTesting);
             return Task.CompletedTask;
         });
 
@@ -334,6 +364,8 @@ public sealed partial class D1PresentationAdapterTests
             fixture.Window.MouseDown(new Point(160, 160), MouseButton.Left);
             fixture.Window.MouseMove(new Point(180, 160));
             fixture.Render(); fixture.ApplyAll();
+            Assert.True(fixture.Draw()); // drawn over the whole viewport before the input
+            using var drawnBefore = fixture.LastPixels();
             fixture.Messages.Clear();
             if (input == "camera") Assert.True(fixture.Adapter.RequestCamera(new(new(1, 0), 1)));
             else if (input == "wheel") fixture.Window.MouseWheel(new Point(160, 160), new Vector(0, 1));
@@ -344,9 +376,17 @@ public sealed partial class D1PresentationAdapterTests
             }
             if (input != "capture-lost")
             {
+                var drawnRevision = fixture.Control.CompositionDrawnRevisionForTesting;
                 Assert.Null(fixture.Messages[0].Packet);
                 Assert.True(fixture.Handler.Apply(fixture.Messages[0]));
-                Assert.False(fixture.Draw());
+                // The old selection is not restored. Input hold: exactly the map
+                // drawn before the input stays, as pixels without evidence.
+                Assert.NotNull(fixture.Messages[0].Hold);
+                Assert.True(fixture.Draw());
+                using var held = fixture.LastPixels();
+                Assert.Equal(drawnBefore.Pixels, held.Pixels);
+                Assert.Null(fixture.Handler.HitEvidence);
+                Assert.Equal(drawnRevision, fixture.Control.CompositionDrawnRevisionForTesting);
             }
             else Assert.DoesNotContain(fixture.Messages, message => message.Packet is not null);
             return Task.CompletedTask;

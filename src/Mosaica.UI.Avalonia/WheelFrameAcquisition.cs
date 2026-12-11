@@ -126,7 +126,8 @@ public sealed partial class MapControl
     // job, even if input or lifecycle has already invalidated the first.
     private bool TryStartWheelFrame()
     {
-        if (_wheelFrameAcquisition is not null || _frameAcquisition is not null) return true;
+        if (_wheelFrameAcquisition is not null || _frameAcquisition is not null || _heldFrameAcquisition is not null)
+            return true;
         var retained = _retainedOverlayWheel;
         if ((_wheelAcquisitionTarget is not { } active || !IsCurrentWheelAcquisitionTarget(active))
             && !TryStartRetainedOverlayWheel())

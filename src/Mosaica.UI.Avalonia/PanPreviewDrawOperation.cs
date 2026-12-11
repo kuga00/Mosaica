@@ -128,6 +128,7 @@ internal sealed class PanPreviewImage : IDisposable
         }
     }
     internal bool IsDisplayEligible => _displayEligibility?.IsEligible ?? true;
+    internal PanPreviewDisplayEligibility? DisplayEligibility => _displayEligibility;
 
     internal bool TryDrawIfEligible(Action draw) =>
         _displayEligibility?.TryDraw(draw) ?? DrawWithoutEligibility(draw);

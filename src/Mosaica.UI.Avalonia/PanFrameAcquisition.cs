@@ -207,6 +207,8 @@ public sealed partial class MapControl
         if (request is not { } next) return true;
         if (panBufferOnly && adapter.PanBufferGeneration != next.Generation) return true;
         if (_lastAcquisition == next && ReferenceEquals(_lastAcquisitionEpoch, _panInteractionEpoch)) return true;
+        // One acquisition at a time: a running held job owns the slot.
+        if (_heldFrameAcquisition is not null) return true;
         _lastAcquisition = next;
         _lastAcquisitionEpoch = _panInteractionEpoch;
         var acquisition = new FrameAcquisition(adapter, next, _panInteractionEpoch, Bounds.Size,

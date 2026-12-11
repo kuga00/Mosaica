@@ -1822,14 +1822,14 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.True(adapter.RequestCamera(new MapCamera(accepted.Camera.Center, sourceZoom + 0.5)));
                     var inside = model.Snapshot;
                     var insideResult = deferred.Results.Last();
-                    using (var stale = new InjectedSkiaFeature(320, 320, 1))
-                    {
-                        submissions.DeliverMessages();
-                        Assert.False(submissions.Deliver(heldGeometryOnly));
-                        Assert.False(submissions.Draw(stale));
-                        using var bitmap = stale.Snapshot();
-                        Assert.All(bitmap.Pixels, p => Assert.Equal(InjectedSkiaFeature.Sentinel, p));
-                    }
+                    submissions.DeliverMessages();
+                    Assert.False(submissions.Deliver(heldGeometryOnly)); // the stale packet is never re-adopted
+                    // Input hold (stage 6 restore fix): heldGeometryOnly was drawn over the
+                    // whole viewport just above ("outside-drawn"), so exactly that map
+                    // stays, pixel for pixel, without hit evidence.
+                    Assert.NotNull(control.CompositionHandlerForTesting!.HoldTarget);
+                    Check(heldGeometryOnly, Math.Pow(2, 1.25), "inside-held-drawn-map", false);
+                    Assert.Null(control.CompositionHandlerForTesting.HitEvidence);
                     Check(Submit(), Math.Pow(2, 1.25), "inside-pending-no-label-revival", false);
                     if (resultFirst) adapter.DeliverInputOriginResultForTesting(insideResult);
                     else await adapter.ApplyAsync(inside, CancellationToken.None);
@@ -4718,6 +4718,7 @@ public sealed partial class D1PresentationAdapterTests
                 using (var lease = feature.Lease()) Assert.True(handler.Render(lease.SkCanvas));
                 using var result = feature.Snapshot();
                 Assert.True(ContainsColor(result, IsRed));
+                var drawnBeforeNoOp = result.Pixels;
 
                 // Force the next new transform through the public wheel input,
                 // then issue a real NoOp synchronously inside its send boundary.
@@ -4743,9 +4744,14 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.False(handler.Apply(new PresentationMessage(handoff!.Stamp, handoff)));
                 using (var skippedFeature = new InjectedSkiaFeature(320, 320, 1))
                 {
-                    using (var lease = skippedFeature.Lease()) Assert.False(handler.Render(lease.SkCanvas));
+                    // The skipped transform is never drawn. Input hold (stage 6
+                    // restore fix): the zoom-2 map drawn above stays, pixel for
+                    // pixel (not the skipped transform), without hit evidence.
+                    Assert.NotNull(handler.HoldTarget);
+                    using (var lease = skippedFeature.Lease()) Assert.True(handler.Render(lease.SkCanvas));
                     using var skipped = skippedFeature.Snapshot();
-                    Assert.All(skipped.Pixels, color => Assert.True(IsSentinel(color)));
+                    Assert.Equal(drawnBeforeNoOp, skipped.Pixels);
+                    Assert.Null(handler.HitEvidence);
                 }
 
                 PresentationPacket? fallback = messages.Skip(cutoff + 1).LastOrDefault(message => message.Packet is not null)?.Packet;

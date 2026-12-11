@@ -179,8 +179,16 @@ public sealed partial class D1PresentationAdapterTests
                         await f.ApplyInput(() => Assert.True(f.Adapter.RequestViewport(new MapViewport(310, 320, 1))));
                     else if (mode == "inside-render")
                     {
+                        // This case exercises the path without an input hold (a
+                        // reentrant wheel inside a synchronous Render acquisition):
+                        // with no selection, the camera input can expect no held map.
+                        f.ForceEmptyWheelPath();
                         await f.ApplyCamera(14.5);
                         f.ForceEmptyWheelPath();
+                        var handler = f.Control.CompositionHandlerForTesting!;
+                        Assert.Null(handler.HoldTarget);
+                        Assert.False(handler.HasStandIn);
+                        Assert.False(f.Control.CompositionHoldDisplayedForTesting);
                         var entered = false;
                         f.Adapter.SessionForTesting.BeforeCompositePointPlanForTesting = () =>
                         {

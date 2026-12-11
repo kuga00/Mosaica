@@ -237,6 +237,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private void SetPanPreviewImage(PanPreviewImage? value)
     {
         if (!ReferenceEquals(_panPreviewImage, value)) _presentationAdapter?.ClearPreviewDrawnMapping();
+        RevokePreviewHoldRight(value);
         _panPreviewImage = value;
     }
     private PanPreviewImage? _panPreviewRetainedBase;
@@ -303,7 +304,13 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             // Drop only the optional compositor reference. A pinch that has
             // already borrowed an image owns a separate lease.
-            ReclaimOptionalTouchDraw = () => Volatile.Read(ref _compositionHandler)?.ClearLastTouchDraw(),
+            ReclaimOptionalTouchDraw = () =>
+            {
+                var handler = Volatile.Read(ref _compositionHandler);
+                handler?.ClearLastTouchDraw();
+                // A held stand-in is optional too: the next image must be reservable.
+                handler?.ReleaseStandIn();
+            },
         };
         var camera = new CameraState(WebMercator.Project(new LngLat(0, 0)), 0, 0, Insets.Zero);
         _controller = new MapController(
@@ -1191,7 +1198,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             StopTouchGlide();
             ClearPressPresentationHold();
-            EndPanInertia(commit: true);
+            EndPanInertia(commit: true, handToWheel: true);
             var adapter = _presentationAdapter!;
             var outermost = !_inputInteraction.IsHandlingWheel;
             try
@@ -2109,23 +2116,27 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         eligibility.Invalidate();
     }
 
-    internal void RetireTemporaryPanPreviewForNewRequest(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false) =>
-        RetireTemporaryPanPreviewForNewRequest(reappliedSnapshot, preserveSingle, null);
+    // inputSequence: only the input that is emitting itself (EmitInput) names
+    // its sequence; retiring the preview then keeps that same input's hold.
+    // Every other caller (Apply, pan-buffer ends) expires as before.
+    internal void RetireTemporaryPanPreviewForNewRequest(MapSnapshot? reappliedSnapshot = null, bool preserveSingle = false,
+        ulong? inputSequence = null) =>
+        RetireTemporaryPanPreviewForNewRequest(reappliedSnapshot, preserveSingle, null, inputSequence);
 
     private void RetireTemporaryPanPreviewForNewRequest(MapSnapshot? reappliedSnapshot, bool preserveSingle,
-        PanInertiaRun? handoffRun)
+        PanInertiaRun? handoffRun, ulong? inputSequence = null)
     {
         InvalidatePanBufferGeneration(reappliedSnapshot, preserveSingle, handoffRun: handoffRun);
         if (Dispatcher.UIThread.CheckAccess() && _panReleaseRequestInProgress) return;
         if (Dispatcher.UIThread.CheckAccess() && _panReleaseSnapshot is not null)
         {
-            ClearPanPreviewCore(suppressAcceptedFrame: true, preserveSingle, handoffRun);
+            ClearPanPreviewCore(suppressAcceptedFrame: true, preserveSingle, handoffRun, keepHoldOfInput: inputSequence);
             return;
         }
         if (global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
             && (_panPreviewCandidateIdentity is not null || _panPreviewHeldForBuffer))
         {
-            ClearPanPreviewCore(suppressAcceptedFrame: true, preserveSingle, handoffRun);
+            ClearPanPreviewCore(suppressAcceptedFrame: true, preserveSingle, handoffRun, keepHoldOfInput: inputSequence);
             return;
         }
         RevokeTemporaryPanPreviewForNewRequest(handoffRun);

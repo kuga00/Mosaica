@@ -97,6 +97,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private bool _sessionContentRetired = true;
     private MapContent? _sessionConfiguredContent;
     private MapSnapshot? _lastSuccessfullyAppliedSnapshot;
+    // The last model change reported for an input, independent of R0 and of
+    // whether its Apply has reached the UI yet. NoOp/Rejected inherit it.
+    private (ulong Sequence, ulong Revision, MapCamera Camera, MapViewport Viewport)? _lastModelChange;
+    internal MapSnapshot? LastSuccessfullyAppliedSnapshot { get { lock (_gate) return _lastSuccessfullyAppliedSnapshot; } }
     private bool _sessionContentReuseEligible;
     private bool _forceSetContentAfterFailedApply;
     private ulong? _activeApplyRevision;
@@ -378,19 +382,28 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     }
 
     internal bool TryGetCompositionImagePlacement(AcceptedFrameReference reference,
-        MapSnapshot? accepted, Size visible, out RetainedImageTransform? transform)
+        MapSnapshot? accepted, Size visible, out RetainedImageTransform? transform) =>
+        TryGetCompositionImagePlacement(reference, accepted, visible, out transform, out _);
+
+    // `eligibility` is the revocable right that proves the placement: the ready
+    // display's, or the held mapping's.
+    internal bool TryGetCompositionImagePlacement(AcceptedFrameReference reference,
+        MapSnapshot? accepted, Size visible, out RetainedImageTransform? transform,
+        out PanPreviewDisplayEligibility? eligibility)
     {
         lock (_gate)
         {
             transform = null;
+            eligibility = null;
             var current = TryGetReadyImageDisplay(reference, accepted, visible);
-            if (current is not null) { transform = current.Transform; return true; }
+            if (current is not null) { transform = current.Transform; eligibility = current.Eligibility; return true; }
             if (_drawnMapping is not { } held || _heldMappingEligibility is not { IsEligible: true }
                 || !ReferenceEquals(held.Source, reference.Lifetime) || _disposed || _unavailable || !_attached || _stopped
                 || _imageInputState == ImageInputState.Suppressed || held.Visible != visible
                 || accepted is null || _snapshot is null || !SameMappingInputs(held.Accepted, accepted)
                 || !SameMappingInputs(held.Accepted, _snapshot)) return false;
             transform = held.Transform;
+            eligibility = _heldMappingEligibility;
             return true;
         }
     }
@@ -527,6 +540,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     protected override void OnHostingInputOriginResult(HostingInputOriginResult result)
     {
         BeforeInputOriginResultForTesting?.Invoke(result);
+        RecordHoldInputResult(result);
         if (result.Outcome is not HostingInputOriginOutcome.Changed)
             _control.RetireFailedPressInput(this, result.InputSequence);
         HandleImageInputResult(result);
@@ -607,6 +621,43 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             }
         }
         if (lossCount > 0) _control.RecordR0RequestCorrelationLoss(lossCount);
+    }
+
+    private void RecordHoldInputResult(HostingInputOriginResult result)
+    {
+        ulong required;
+        ulong? origin;
+        MapCamera camera;
+        MapViewport viewport;
+        lock (_gate)
+        {
+            if (result.Outcome == HostingInputOriginOutcome.Changed
+                && (_lastModelChange is not { } last || result.Revision >= last.Revision))
+                _lastModelChange = (result.InputSequence, result.Revision, result.Camera, result.Viewport);
+            if (_disposed || _unavailable || !_attached || _stopped || result.InputSequence != _inputSequence) return;
+            switch (result.Outcome)
+            {
+                case HostingInputOriginOutcome.Changed:
+                    (required, origin, camera, viewport) = (result.Revision, result.InputSequence, result.Camera, result.Viewport);
+                    break;
+                case HostingInputOriginOutcome.NoOp or HostingInputOriginOutcome.Rejected:
+                    if (_lastModelChange is { } change)
+                        (required, origin, camera, viewport) = (change.Revision, change.Sequence, change.Camera, change.Viewport);
+                    else if (_lastSuccessfullyAppliedSnapshot is { } applied)
+                        (required, origin, camera, viewport) = (applied.Revision, applied.InputOriginSequence, applied.Camera, applied.Viewport);
+                    else return;
+                    break;
+                default:
+                    return;
+            }
+        }
+        var sequence = result.InputSequence;
+        Dispatcher.UIThread.Post(() =>
+        {
+            lock (_gate)
+                if (_disposed || _unavailable || !_attached || _stopped || sequence != _inputSequence) return;
+            _control.OnHoldInputResolved(this, sequence, required, origin, camera, viewport);
+        });
     }
 
     protected override void OnHostingInputOriginCallbackFailure(ulong inputSequence)
@@ -1481,6 +1532,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                     _imageAppliedSnapshot = snapshot;
                 RetireHeldMappingIfAlignedLocked();
             }
+            if (IsCurrentApply(applyAttempt) && ReferenceEquals(SnapshotForTesting, snapshot))
+                _control.OnHoldApplyCompleted(this, snapshot);
             if (IsCurrentApply(applyAttempt) && TryReadOrigin(snapshot, out var appliedOrigin))
                 _control.TrySendWheelEarlyImageAfterApply(this, snapshot, appliedOrigin.InputSequence);
         }
@@ -1587,6 +1640,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     {
         _sessionConfiguredContent = null;
         _lastSuccessfullyAppliedSnapshot = null;
+        _lastModelChange = null;
         _sessionContentReuseEligible = false;
         _forceSetContentAfterFailedApply = false;
         _hasOutstandingPanBufferSubmission = false;
@@ -1649,7 +1703,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             _control.BeginSingleInput(sequence, viewport is not null);
             _control.RequestCompositionInputInvalidation(sequence, viewport, camera, ordinaryRelease ? conditionalCamera?.Target ?? camera : null,
                 relativeZoom: relativeZoom is not null || wheel is not null, touch: touch.HasValue);
-            _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true);
+            _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true, inputSequence: sequence);
             if (touch.HasValue) BeforeTouchSendForTesting?.Invoke();
         }
         catch (Exception ex) when ((conditionalCamera.HasValue || touch.HasValue) && !IsProcessFatal(ex))
@@ -2506,14 +2560,23 @@ public sealed partial class MapControl
             ? default
             : _presentationAdapter!.GetFrameTraceRequestIdentity();
         if (WaitForWheelRetry()) return true;
-        if (TryTakeWheelFrame(out var candidate))
+        AdapterFrameCandidate? candidate;
+        if (TryTakeHeldFrame(out var heldCandidate))
+        {
+            // Still running: continue exactly as if no candidate were ready, so
+            // the existing retained/pending displays keep updating.
+            candidate = heldCandidate;
+        }
+        else if (TryTakeWheelFrame(out candidate))
         {
             if (candidate is null) return true;
         }
         else if (!TryAcquirePanFrame(out candidate))
         {
             if (TryStartWheelFrame()) return true;
-            candidate = _presentationAdapter!.TryAcquireFrameCandidate();
+            // While a held map is on screen, never acquire synchronously here;
+            // continue as an acquisition without a ready candidate.
+            candidate = TryStartHeldFrame() ? null : _presentationAdapter!.TryAcquireFrameCandidate();
         }
         if (_acquisitionDisplayUnavailable)
         {
@@ -3116,9 +3179,11 @@ public sealed partial class MapControl
                 if (TryGetRetainedOverlayWheel(out _, out _)) return;
                 using var reference = lifetime.TryAcquirePresentationReference();
                 if (reference is null || _adapterAcceptedSnapshot is not { } snapshot) return;
-                _presentationAdapter!.TryGetCompositionImagePlacement(reference, snapshot, Bounds.Size, out var transform);
+                _presentationAdapter!.TryGetCompositionImagePlacement(reference, snapshot, Bounds.Size, out var transform,
+                    out var placementEligibility);
                 if (transform is null && System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) != 0) return;
-                SendCompositionFrame(lifetime, snapshot, transform, reuseCurrentWheelPreview: true);
+                SendCompositionFrame(lifetime, snapshot, transform, reuseCurrentWheelPreview: true,
+                    provisionalEligibility: placementEligibility);
                 return;
             }
             var presentationReference = lifetime.TryAcquirePresentationReference();
@@ -3289,7 +3354,8 @@ public sealed partial class MapControl
     private void ClearPanPreview(bool suppressAcceptedFrame = true, bool preserveSingle = false) =>
         ClearPanPreviewCore(suppressAcceptedFrame, preserveSingle, null);
 
-    private void ClearPanPreviewCore(bool suppressAcceptedFrame, bool preserveSingle, PanInertiaRun? handoffRun)
+    private void ClearPanPreviewCore(bool suppressAcceptedFrame, bool preserveSingle, PanInertiaRun? handoffRun,
+        ulong? keepHoldOfInput = null)
     {
         RetireTilePreview();
         InvalidatePanBufferGeneration(preserveSingle: preserveSingle, handoffRun: handoffRun);
@@ -3318,7 +3384,7 @@ public sealed partial class MapControl
         // old eligibility bit is no longer consulted by native composition;
         // carry that loss of display permission through the one message stream.
         if (wasTemporaryCandidatePreview && suppressAcceptedFrame)
-            InvalidateCompositionSelection(PresentationInvalidation.Input);
+            InvalidateCompositionSelection(PresentationInvalidation.Input, keepHoldOfInput);
     }
 
     private bool TryCaptureCurrentCandidatePreview(AdapterFrameCandidate candidate)

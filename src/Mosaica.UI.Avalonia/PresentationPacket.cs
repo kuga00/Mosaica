@@ -124,6 +124,15 @@ internal sealed record PresentationPacket(
     internal Action<PresentationPacket, PresentationLifetime<PresentationImages>.Lease>? RecordInertiaDrawn { get; init; }
     internal Action<SKCanvas, SizeD>? InertiaBackground { get; init; }
     internal PresentationRect? InertiaSceneCoverage { get; init; }
+    // Set only by the UI on a frame rendered for the confirmed camera of an
+    // input hold generation. It is never evidence for hits or formal draws.
+    internal PresentationHoldReplacement? HoldReplacement { get; init; }
+    // The hold generation an existing wheel/pan/inertia path made this
+    // provisional image for. It may show during that hold; never evidence.
+    internal long? HoldProvisional { get; init; }
+    // The revocable right of the existing path that proved this provisional
+    // image (ready display, wheel, pan preview, inertia). Required with the mark.
+    internal PanPreviewDisplayEligibility? HoldProvisionalEligibility { get; init; }
 
     internal bool CoversMap(PresentationImages images)
     {
@@ -136,9 +145,16 @@ internal sealed record PresentationPacket(
 
     // Both temporary handoffs use the same screen translation and world copy.
     // This copies presentation metadata only; the last actual draw is unchanged.
-    internal PresentationPacket? MoveInertiaImage(WorldXY requestedCenter)
+    internal PresentationPacket? MoveInertiaImage(WorldXY requestedCenter) =>
+        WheelOverlay is not null ? null : Translate(requestedCenter);
+
+    // A held map-only image: the overlay pass (including a wheel overlay) is
+    // dropped, never moved with the raster.
+    internal PresentationPacket? MoveMapOnly(WorldXY requestedCenter) =>
+        (this with { Overlay = null, OverlayPlan = null, WheelOverlay = null }).Translate(requestedCenter);
+
+    private PresentationPacket? Translate(WorldXY requestedCenter)
     {
-        if (WheelOverlay is not null) return null;
         var source = Viewport;
         var worldWidth = 2 * WebMercator.WorldExtentMeters;
         var center = new WorldXY(requestedCenter.X - Math.Round((requestedCenter.X - source.Camera.CenterWorld.X) / worldWidth)

@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
@@ -335,14 +336,27 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         AvaloniaProperty.Register<MapControl, LngLat>(
             nameof(Center), coerce: static (control, value) => ((MapControl)control).CoerceCenter(value));
 
-    /// <summary>Gets or sets the minimum camera zoom accepted by this control.</summary>
+    /// <summary>
+    /// Gets or sets the minimum camera zoom of this control. It can be set before or after
+    /// <see cref="Map"/> is first read; wheel, double-click, pinch, <see cref="Zoom"/> and
+    /// <see cref="MapModel.SetCamera"/> all stay inside the effective range. A value that is
+    /// not finite or outside 0..<see cref="TileId.MaxZoomLevel"/> throws
+    /// <see cref="ArgumentOutOfRangeException"/>. When it exceeds <see cref="MaximumZoom"/>, the
+    /// effective maximum becomes this value; the getters keep the requested values.
+    /// </summary>
     public static readonly StyledProperty<double> MinimumZoomProperty =
         AvaloniaProperty.Register<MapControl, double>(
             nameof(MinimumZoom),
             defaultValue: 0,
             coerce: static (control, value) => ((MapControl)control).CoerceMinimumZoom(value));
 
-    /// <summary>Gets or sets the maximum camera zoom accepted by this control.</summary>
+    /// <summary>
+    /// Gets or sets the maximum camera zoom of this control. It can be set before or after
+    /// <see cref="Map"/> is first read. A value that is not finite or outside
+    /// 0..<see cref="TileId.MaxZoomLevel"/> throws <see cref="ArgumentOutOfRangeException"/>.
+    /// When it is below <see cref="MinimumZoom"/>, the effective maximum is
+    /// <see cref="MinimumZoom"/>; the getter keeps the requested value.
+    /// </summary>
     public static readonly StyledProperty<double> MaximumZoomProperty =
         AvaloniaProperty.Register<MapControl, double>(
             nameof(MaximumZoom),
@@ -814,6 +828,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         ClaimLegacyForTesting(synchronizeCamera: false);
         ApplyCamera(center, zoom);
     }
+
+    /// <summary>Exposes the map to assistive technology as a named map control.</summary>
+    protected override AutomationPeer OnCreateAutomationPeer() => new MapControlAutomationPeer(this);
 
     protected override Size ArrangeOverride(Size finalSize)
     {
@@ -1603,18 +1620,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        var minimum = args.GetNewValue<double>();
-        var effectiveZoom = Math.Clamp(Zoom, minimum, MaximumZoom);
-        if (effectiveZoom == Zoom)
-        {
-            return;
-        }
-
-        // A range transaction supersedes an interactive callback before the
-        // camera state is changed.  The coalescer may retain the physical
-        // callback, but its generation is stale and it cannot submit it.
-        _interactiveRefresh.CancelWithoutRefresh();
-        ApplyCamera(Center, effectiveZoom);
+        ApplyZoomRange();
     }
 
     private void OnMaximumZoomChanged(AvaloniaPropertyChangedEventArgs args)
@@ -1625,13 +1631,40 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        var maximum = args.GetNewValue<double>();
-        var effectiveZoom = Math.Clamp(Zoom, MinimumZoom, maximum);
+        ApplyZoomRange();
+    }
+
+    // Runs for every committed bound, including a cleared value or a change of the
+    // effective priority. It first sends the committed pair to the model, which moves
+    // its range and camera together in one snapshot, so the model always holds the
+    // pair the getters show. Then it brings Zoom into the committed effective range;
+    // in adapter mode the property follows the model without sending a camera input.
+    private void ApplyZoomRange()
+    {
+        SubmitZoomRange(EffectiveZoomRange);
+        var effectiveZoom = EffectiveZoomRange.Clamp(Zoom);
         if (effectiveZoom == Zoom)
         {
             return;
         }
 
+        if (_presentationMode is MapPresentationMode.AdapterLive or MapPresentationMode.AdapterVacant)
+        {
+            _cameraBatch = true;
+            try
+            {
+                SetValue(ZoomProperty, effectiveZoom);
+            }
+            finally
+            {
+                _cameraBatch = false;
+            }
+            return;
+        }
+
+        // A range transaction supersedes an interactive callback before the
+        // camera state is changed.  The coalescer may retain the physical
+        // callback, but its generation is stale and it cannot submit it.
         _interactiveRefresh.CancelWithoutRefresh();
         ApplyCamera(Center, effectiveZoom);
     }
@@ -1928,25 +1961,29 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             throw new ArgumentException($"Zoom must be finite, but was {value}.", nameof(value));
         }
 
-        return Math.Clamp(value, MinimumZoom, MaximumZoom);
+        return EffectiveZoomRange.Clamp(value);
     }
+
+    /// <summary>
+    /// The one effective range made from the requested bounds. The getters keep
+    /// the requested values; when MinimumZoom exceeds MaximumZoom the effective
+    /// maximum is MinimumZoom.
+    /// </summary>
+    internal MapZoomRange EffectiveZoomRange => MapZoomRange.Normalize(MinimumZoom, MaximumZoom);
 
     private double CoerceMinimumZoom(double value)
     {
-        if (_presentationMode is MapPresentationMode.AdapterLive or MapPresentationMode.AdapterVacant
-            && value != GetValue(MinimumZoomProperty))
-        {
-            throw new InvalidOperationException("Zoom bounds are fixed in adapter mode.");
-        }
-        if (!double.IsFinite(value)
-            || value < 0
-            || value > TileId.MaxZoomLevel
-            || value > MaximumZoom)
+        if (!MapZoomRange.IsPhysical(value))
         {
             throw new ArgumentOutOfRangeException(
                 nameof(MinimumZoom),
                 value,
-                $"MinimumZoom must be finite and in [0, MaximumZoom] (MaximumZoom={MaximumZoom}).");
+                $"MinimumZoom must be finite and in [0, {TileId.MaxZoomLevel}].");
+        }
+
+        if (value != GetValue(MinimumZoomProperty))
+        {
+            ValidateZoomRange(MapZoomRange.Normalize(value, MaximumZoom));
         }
 
         return value;
@@ -1954,23 +1991,42 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private double CoerceMaximumZoom(double value)
     {
-        if (_presentationMode is MapPresentationMode.AdapterLive or MapPresentationMode.AdapterVacant
-            && value != GetValue(MaximumZoomProperty))
-        {
-            throw new InvalidOperationException("Zoom bounds are fixed in adapter mode.");
-        }
-        if (!double.IsFinite(value)
-            || value < 0
-            || value > TileId.MaxZoomLevel
-            || value < MinimumZoom)
+        if (!MapZoomRange.IsPhysical(value))
         {
             throw new ArgumentOutOfRangeException(
                 nameof(MaximumZoom),
                 value,
-                $"MaximumZoom must be finite and in [MinimumZoom, {TileId.MaxZoomLevel}] (MinimumZoom={MinimumZoom}).");
+                $"MaximumZoom must be finite and in [0, {TileId.MaxZoomLevel}].");
+        }
+
+        if (value != GetValue(MaximumZoomProperty))
+        {
+            ValidateZoomRange(MapZoomRange.Normalize(MinimumZoom, value));
         }
 
         return value;
+    }
+
+    // Before a bound commits: asks the live adapter's model whether it would accept
+    // the proposed range, without changing it. A rejection (attribution policy)
+    // propagates from the setter and leaves the bound, the model and the camera unchanged.
+    private void ValidateZoomRange(MapZoomRange range)
+    {
+        if (!_disposed && _presentationMode == MapPresentationMode.AdapterLive)
+        {
+            _presentationAdapter!.ValidateZoomRange(range);
+        }
+    }
+
+    // After a bound commits: sends the committed pair to the live adapter's model.
+    // The adapter records it even before a model is bound; a model that is created
+    // later starts with it.
+    private void SubmitZoomRange(MapZoomRange range)
+    {
+        if (!_disposed && _presentationMode == MapPresentationMode.AdapterLive)
+        {
+            _presentationAdapter!.SubmitZoomRange(range);
+        }
     }
 
     private static CameraState CreateCamera(LngLat center, double zoom) =>

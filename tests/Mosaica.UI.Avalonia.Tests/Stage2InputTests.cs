@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Threading;
+using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Core.Mvt;
 using Mosaica.Core.Sources;
@@ -262,7 +263,7 @@ public sealed class Stage2InputTests
                 Assert.Throws<ArgumentOutOfRangeException>(() => control.MaximumZoom = double.NaN);
                 Assert.Throws<ArgumentOutOfRangeException>(() => control.MaximumZoom = double.NegativeInfinity);
                 Assert.Throws<ArgumentOutOfRangeException>(() => control.MaximumZoom = TileId.MaxZoomLevel + 1d);
-                Assert.Throws<ArgumentOutOfRangeException>(() => control.MinimumZoom = 21);
+                Assert.Throws<ArgumentOutOfRangeException>(() => control.MinimumZoom = TileId.MaxZoomLevel + 1d);
                 Assert.Equal(beforeInvalidRange.MinimumZoom, control.MinimumZoom);
                 Assert.Equal(beforeInvalidRange.MaximumZoom, control.MaximumZoom);
                 Assert.Equal(beforeInvalidRange.Zoom, control.Zoom);
@@ -292,8 +293,10 @@ public sealed class Stage2InputTests
         });
     }
 
+    // C1 (approved change): a maximum below the minimum is not rejected; the
+    // effective maximum becomes the minimum and the getters keep the request.
     [Fact]
-    public void InvalidMaximumBelowMinimumIsTransactional()
+    public void MaximumBelowMinimumRaisesTheEffectiveMaximumToTheMinimum()
     {
         Stage1AcceptanceTests.RunOnHeadlessUi(() =>
         {
@@ -307,28 +310,21 @@ public sealed class Stage2InputTests
                 control.MinimumZoom = 5;
                 control.Zoom = 8;
 
-                var before = (
-                    MinimumZoom: control.MinimumZoom,
-                    MaximumZoom: control.MaximumZoom,
-                    Zoom: control.Zoom,
-                    Center: control.Center,
-                    Viewport: control.Viewport,
-                    Events: 0,
-                    Submits: control.SubmitCount,
-                    Invalidates: control.InvalidateRequestCount);
+                var center = control.Center;
                 var events = 0;
                 control.LegacyCameraChanged += (_, _) => events++;
 
-                Assert.Throws<ArgumentOutOfRangeException>(() => control.MaximumZoom = 4);
+                control.MaximumZoom = 4;
 
-                Assert.Equal(before.MinimumZoom, control.MinimumZoom);
-                Assert.Equal(before.MaximumZoom, control.MaximumZoom);
-                Assert.Equal(before.Zoom, control.Zoom);
-                Assert.Equal(before.Center, control.Center);
-                Assert.Same(before.Viewport, control.Viewport);
-                Assert.Equal(0, events);
-                Assert.Equal(before.Submits, control.SubmitCount);
-                Assert.Equal(before.Invalidates, control.InvalidateRequestCount);
+                Assert.Equal(5, control.MinimumZoom);
+                Assert.Equal(4, control.MaximumZoom);
+                Assert.Equal(MapZoomRange.Normalize(5, 5), control.EffectiveZoomRange);
+                Assert.Equal(5, control.Zoom);
+                Assert.Equal(5, control.Viewport.Camera.Zoom);
+                Assert.Equal(center, control.Center);
+                Assert.Equal(1, events);
+                control.Zoom = 9;
+                Assert.Equal(5, control.Zoom);
             }
             finally
             {

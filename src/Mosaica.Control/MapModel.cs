@@ -51,8 +51,13 @@ public sealed partial class MapModel
         MapViewport.Validate(viewport);
         var empty = new AttributionResolution(AttributionComplianceState.Resolved,
             Array.Empty<AttributionEntry>(), Array.Empty<AttributionIssue>(), Array.Empty<AttributionResourceKey>());
-        _snapshot = MapSnapshot.Create(0, false, camera, viewport, null, Array.Empty<string>(), new AttributionSnapshot(0, empty),
-            Array.AsReadOnly(Array.Empty<MapOverlay>()));
+        // The host's range is read and the handle installed in one step, so no
+        // range request can fall between them.
+        var zoomRange = adapter is IMapZoomRangeInputAdapter rangeAdapter
+            ? rangeAdapter.ZoomRangeInput.Bind(SetZoomRange, ValidateZoomRange)
+            : MapZoomRange.Physical;
+        _snapshot = MapSnapshot.Create(0, false, ClampToRange(camera, zoomRange), viewport, null, Array.Empty<string>(),
+            new AttributionSnapshot(0, empty), Array.AsReadOnly(Array.Empty<MapOverlay>()), null, zoomRange);
         _state = LifecycleState.Stopped;
         _commands = Channel.CreateUnbounded<LifecycleCommand>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
         _adapter.FrameInvalidated += OnFrameInvalidated;
@@ -75,9 +80,36 @@ public sealed partial class MapModel
     internal event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated;
     internal event EventHandler<MapPresentationFaultedEventArgs>? PresentationFaulted;
 
+    /// <summary>
+    /// Sets the camera. A camera outside the physical zoom range is rejected; a zoom inside
+    /// the physical range but outside this map's effective range is clamped to that range,
+    /// keeping the center.
+    /// </summary>
     public ulong SetCamera(MapCamera value) { MapCamera.Validate(value); return SetSnapshot(value, null, null); }
     internal ulong SetViewport(MapViewport value) { MapViewport.Validate(value); return SetSnapshot(null, value, null); }
     internal ulong SetContent(MapContent? value) => SetSnapshot(null, null, new OptionalContent(value));
+
+    /// <summary>
+    /// Changes the effective zoom range. The camera is moved into the new range in
+    /// the same snapshot; a range-only change still publishes a new revision.
+    /// </summary>
+    internal ulong SetZoomRange(MapZoomRange value) => SetSnapshot(null, null, null, value);
+
+    /// <summary>
+    /// Throws what <see cref="SetZoomRange"/> would throw for this range (an attribution
+    /// policy rejection), without changing anything.
+    /// </summary>
+    internal void ValidateZoomRange(MapZoomRange value)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var current = _snapshot;
+            var camera = ClampToRange(current.Camera, value);
+            if (camera.Zoom == current.Camera.Zoom) return;
+            ThrowIfAttributionRejected(current.Content, Resolve(current.Content, camera.Zoom).Resolution);
+        }
+    }
 
     public ulong AddOverlay(MapOverlay overlay)
     {
@@ -204,6 +236,8 @@ public sealed partial class MapModel
                 conditionalCameraAdapter.ConditionalCameraInput.Unbind();
             if (_adapter is IMapTouchCameraInputAdapter touchCameraAdapter)
                 touchCameraAdapter.TouchCameraInput.Unbind();
+            if (_adapter is IMapZoomRangeInputAdapter rangeAdapter)
+                rangeAdapter.ZoomRangeInput.Unbind();
             cancel = _runCancellation;
             _commands.Writer.TryWrite(new LifecycleCommand(LifecycleCommandKind.Dispose, null));
         }
@@ -211,42 +245,47 @@ public sealed partial class MapModel
         return IsAdapterReentry() ? ValueTask.CompletedTask : new ValueTask(_disposeCompletion.Task);
     }
 
-    private ulong SetSnapshot(MapCamera? camera, MapViewport? viewport, OptionalContent? content)
+    private ulong SetSnapshot(MapCamera? camera, MapViewport? viewport, OptionalContent? content,
+        MapZoomRange? zoomRange = null)
     {
         var tracking = IsInputOriginTrackingEnabled;
         SnapshotMutation mutation;
         lock (_gate)
         {
-            mutation = SetSnapshotLocked(camera, viewport, content, null, tracking);
+            mutation = SetSnapshotLocked(camera, viewport, content, null, tracking, zoomRange);
         }
         NotifyInputOriginResult(mutation.Superseded);
         return mutation.Revision;
     }
 
     private SnapshotMutation SetSnapshotLocked(MapCamera? camera, MapViewport? viewport, OptionalContent? content,
-        ulong? inputOriginSequence, bool tracking)
+        ulong? inputOriginSequence, bool tracking, MapZoomRange? zoomRange = null)
     {
         ThrowIfDisposed();
         var previous = _snapshot;
-        var nextCamera = camera ?? previous.Camera;
+        var nextRange = zoomRange ?? previous.ZoomRange;
+        // The central invariant: every published camera is inside its snapshot's
+        // range. Relative inputs already solved their anchor at an in-range zoom;
+        // absolute cameras keep their center and only have the zoom clamped.
+        var nextCamera = ClampToRange(camera ?? previous.Camera, nextRange);
         var nextViewport = viewport ?? previous.Viewport;
         var nextContent = content is null ? previous.Content : content.Value.Value;
-        if (camera is not null && camera.Value.Equals(previous.Camera)
-            || viewport is not null && viewport.Value.Equals(previous.Viewport)
-            || content is not null && SameContent(nextContent, previous.Content))
+        if (nextRange == previous.ZoomRange
+            && (camera is not null && nextCamera.Equals(previous.Camera)
+                || viewport is not null && viewport.Value.Equals(previous.Viewport)
+                || content is not null && SameContent(nextContent, previous.Content)
+                || zoomRange is not null))
             return new SnapshotMutation(previous.Revision, false, null);
 
         var revision = checked(previous.Revision + 1);
         var resolved = Resolve(nextContent, nextCamera.Zoom);
-        if (nextContent?.AttributionPolicy == AttributionPolicy.RequireResolved
-            && resolved.Resolution.ComplianceState != AttributionComplianceState.Resolved)
-            throw new InvalidOperationException("Attribution policy rejected the proposed map state.");
+        ThrowIfAttributionRejected(nextContent, resolved.Resolution);
 
         var attribution = AttributionSnapshot.Create(revision, resolved.Resolution, nextContent?.SupplementalEntry,
             nextContent?.GetSourceGaps(resolved.Visible, resolved.Resolution));
         var current = MapSnapshot.CreateWithReuseCandidate(revision, previous.IsRunning, nextCamera, nextViewport,
             nextContent, resolved.Visible, attribution, previous.Overlays,
-            previous.TryGetMaterializedOverlayPlan(), tracking ? inputOriginSequence : null);
+            previous.TryGetMaterializedOverlayPlan(), nextRange, tracking ? inputOriginSequence : null);
         var nextCameraRevision = nextCamera != previous.Camera
             ? checked(_wheelCameraRevision + 1)
             : _wheelCameraRevision;
@@ -280,7 +319,7 @@ public sealed partial class MapModel
             var revision = checked(previous.Revision + 1);
             current = MapSnapshot.CreateWithReuseCandidate(revision, previous.IsRunning, previous.Camera, previous.Viewport,
                 previous.Content, previous.VisibleSourceIds, previous.Attribution, overlays,
-                previous.TryGetMaterializedOverlayPlan());
+                previous.TryGetMaterializedOverlayPlan(), previous.ZoomRange);
             _snapshot = current;
             if (_state == LifecycleState.Running)
                 superseded = QueueApplyLocked(current, tracking);
@@ -300,6 +339,16 @@ public sealed partial class MapModel
         for (var i = 0; i < overlays.Count; i++) if (string.Equals(overlays[i].Id, id, StringComparison.Ordinal)) return i;
         return -1;
     }
+
+    private static void ThrowIfAttributionRejected(MapContent? content, AttributionResolution resolution)
+    {
+        if (content?.AttributionPolicy == AttributionPolicy.RequireResolved
+            && resolution.ComplianceState != AttributionComplianceState.Resolved)
+            throw new InvalidOperationException("Attribution policy rejected the proposed map state.");
+    }
+
+    private static MapCamera ClampToRange(MapCamera camera, MapZoomRange range) =>
+        range.Contains(camera.Zoom) ? camera : new MapCamera(camera.Center, range.Clamp(camera.Zoom));
 
     private static (IReadOnlyList<string> Visible, AttributionResolution Resolution) Resolve(MapContent? content, double zoom)
     {
@@ -330,7 +379,7 @@ public sealed partial class MapModel
             previous = _snapshot;
             current = MapSnapshot.CreateWithReuseCandidate(previous.Revision, true, previous.Camera, previous.Viewport, previous.Content,
                 previous.VisibleSourceIds, previous.Attribution, previous.Overlays,
-                previous.TryGetMaterializedOverlayPlan());
+                previous.TryGetMaterializedOverlayPlan(), previous.ZoomRange);
             _snapshot = current; _state = LifecycleState.Running;
             if (ReferenceEquals(_startCompletion, completion)) _startCompletion = null;
             if (ReferenceEquals(_restartCompletion, completion)) _restartCompletion = null;
@@ -368,7 +417,7 @@ public sealed partial class MapModel
             {
                 previous = _snapshot; current = MapSnapshot.CreateWithReuseCandidate(previous.Revision, false, previous.Camera, previous.Viewport,
                     previous.Content, previous.VisibleSourceIds, previous.Attribution, previous.Overlays,
-                    previous.TryGetMaterializedOverlayPlan()); _snapshot = current;
+                    previous.TryGetMaterializedOverlayPlan(), previous.ZoomRange); _snapshot = current;
                 EnqueueEventLocked(() => InvokeSafely(SnapshotChanged, new MapSnapshotChangedEventArgs(previous, current), current.Revision));
             }
             if (!disposing && _state != LifecycleState.Disposing) _state = LifecycleState.Stopped;
@@ -450,7 +499,7 @@ public sealed partial class MapModel
         // HandleInput holds _gate: the desired camera, viewport and update are
         // one linearized operation, independent of delayed presentation applies.
         var current = _snapshot;
-        var zoom = Math.Clamp(current.Camera.Zoom + zoomDelta, 0, TileId.MaxZoomLevel);
+        var zoom = current.ZoomRange.Clamp(current.Camera.Zoom + zoomDelta);
         if (zoom == current.Camera.Zoom) return new SnapshotMutation(current.Revision, false, null);
         var metrics = new ViewportMetrics(
             new SizeD(current.Viewport.Width, current.Viewport.Height), current.Viewport.DeviceScale);
@@ -540,7 +589,7 @@ public sealed partial class MapModel
                         else
                         {
                             var target = MapTouchCamera.Apply(_snapshot.Camera, _snapshot.Viewport,
-                                gesture.From, gesture.To, gesture.ZoomDelta);
+                                gesture.From, gesture.To, gesture.ZoomDelta, _snapshot.ZoomRange);
                             mutation = SetSnapshotLocked(target, null, null, tracking ? sequence : null, tracking);
                             touchResult = new(mutation.Changed ? ConditionalCameraOutcome.Applied : ConditionalCameraOutcome.NoOp,
                                 ReadTouchCameraBasisLocked());
@@ -565,7 +614,8 @@ public sealed partial class MapModel
                     else if (wheel is { } step)
                     {
                         var accumulated = step.ExactZoomDelta == 0 && step.Version == CurrentWheelVersion;
-                        var target = MapWheelStepCamera.Apply(_snapshot.Camera, _snapshot.Viewport, step, accumulated);
+                        var target = MapWheelStepCamera.Apply(_snapshot.Camera, _snapshot.Viewport, step, accumulated,
+                            _snapshot.ZoomRange);
                         mutation = SetSnapshotLocked(target, null, null, tracking ? sequence : null, tracking);
                         wheelResult = new(accumulated, CurrentWheelVersion, mutation.Changed,
                             mutation.Revision, _snapshot.Camera, _snapshot.Viewport);

@@ -6023,8 +6023,13 @@ public sealed partial class D1PresentationAdapterTests
             second.DisposeAsync().AsTask().GetAwaiter().GetResult();
             control.DisposeAsync().AsTask().GetAwaiter().GetResult();
 
+            // C1: non-default bounds no longer block adapter mode; the adapter
+            // records the effective range for the model it will be bound to.
             var bounded = new MapControl { MinimumZoom = 1 };
-            Assert.Throws<InvalidOperationException>(() => bounded.CreatePresentationAdapterForTesting());
+            var boundedAdapter = bounded.CreatePresentationAdapterForTesting();
+            Assert.Equal(MapZoomRange.Normalize(1, TileId.MaxZoomLevel),
+                ((IMapZoomRangeInputAdapter)boundedAdapter).ZoomRangeInput.Requested);
+            boundedAdapter.DisposeAsync().AsTask().GetAwaiter().GetResult();
             bounded.DisposeAsync().AsTask().GetAwaiter().GetResult();
 
             var legacy = new MapControl { Source = new Source("s") };
@@ -12976,10 +12981,15 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(snapshot.Camera.Center, control.Center);
             Assert.Equal(snapshot.Camera.Zoom, control.Zoom);
 
-            Assert.Throws<InvalidOperationException>(() => control.MinimumZoom = 1);
-            Assert.Throws<InvalidOperationException>(() => control.SetValue(MapControl.MaximumZoomProperty, 20d));
-            Assert.Equal(0, control.MinimumZoom);
-            Assert.Equal(TileId.MaxZoomLevel, control.MaximumZoom);
+            // C1: bounds are accepted in adapter mode. They reach the adapter's
+            // range input, and an in-range camera sends no camera input.
+            var beforeBounds = events.Count;
+            control.MinimumZoom = 1;
+            control.SetValue(MapControl.MaximumZoomProperty, 20d);
+            Assert.Equal(1, control.MinimumZoom);
+            Assert.Equal(20, control.MaximumZoom);
+            Assert.Equal(MapZoomRange.Normalize(1, 20), ((IMapZoomRangeInputAdapter)adapter).ZoomRangeInput.Requested);
+            Assert.Equal(beforeBounds, events.Count);
             await control.DisposeAsync();
         });
     }
@@ -13002,12 +13012,16 @@ public sealed partial class D1PresentationAdapterTests
             unclaimed.Center = new LngLat(40, 15);
             unclaimed.SetValue(MapControl.ZoomProperty, 6d);
             Assert.Equal(MapPresentationMode.AdapterVacant, unclaimed.PresentationModeForTesting);
-            Assert.Throws<InvalidOperationException>(() => unclaimed.MinimumZoom = 1);
-            Assert.Throws<InvalidOperationException>(() => unclaimed.SetValue(MapControl.MaximumZoomProperty, 20d));
-            Assert.Equal(0, unclaimed.MinimumZoom);
-            Assert.Equal(TileId.MaxZoomLevel, unclaimed.MaximumZoom);
+            // C1: a vacant control accepts bounds; the next adapter starts with them.
+            unclaimed.MinimumZoom = 1;
+            unclaimed.SetValue(MapControl.MaximumZoomProperty, 20d);
+            Assert.Equal(1, unclaimed.MinimumZoom);
+            Assert.Equal(20, unclaimed.MaximumZoom);
+            Assert.Equal(6, unclaimed.Zoom);
 
             var secondAdapter = unclaimed.CreatePresentationAdapterForTesting();
+            Assert.Equal(MapZoomRange.Normalize(1, 20),
+                ((IMapZoomRangeInputAdapter)secondAdapter).ZoomRangeInput.Requested);
             secondAdapter.SetAttached(true);
             var reverseEvents = 0;
             secondAdapter.CameraRequested += (_, _) => reverseEvents++;

@@ -157,7 +157,7 @@ public sealed partial class MapControl
         if (ReferenceEquals(pointer.Captured, this)) pointer.Capture(null);
         if (ReferenceEquals(epoch, _touchEpoch))
         {
-            if (tap is { } request && request.Expected.Snapshot.Camera.Zoom < TileId.MaxZoomLevel)
+            if (tap is { } request && request.Expected.Snapshot.Camera.Zoom < request.Expected.Snapshot.ZoomRange.Maximum)
                 SubmitTouchMotion(epoch!, request, null);
             else
                 ScheduleTouchMotion();

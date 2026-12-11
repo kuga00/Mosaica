@@ -39,7 +39,10 @@ internal sealed class MapWheelStepInput
 
 internal static class MapWheelStepCamera
 {
-    internal static double Zoom(double current, int steps)
+    internal static double Zoom(double current, int steps) => Zoom(current, steps, MapZoomRange.Physical);
+
+    // A range edge off the 0.25 grid is reached exactly: the grid target is clamped to the edge.
+    internal static double Zoom(double current, int steps, MapZoomRange range)
     {
         if (steps == 0) return current;
         var scaled = current * 4;
@@ -47,16 +50,21 @@ internal static class MapWheelStepCamera
         var target = Math.Abs(scaled - nearest) <= 1e-9 * Math.Max(1, scaled)
             ? nearest + steps
             : steps > 0 ? Math.Ceiling(scaled) + steps - 1 : Math.Floor(scaled) + steps + 1;
-        return Math.Clamp(target / 4, 0, TileId.MaxZoomLevel);
+        return range.Clamp(target / 4);
     }
 
     internal static MapCamera Apply(MapCamera camera, MapViewport viewport, int steps, ScreenPoint anchor) =>
-        AtZoom(camera, viewport, Zoom(camera.Zoom, steps), anchor);
+        Apply(camera, viewport, steps, anchor, MapZoomRange.Physical);
 
-    internal static MapCamera Apply(MapCamera camera, MapViewport viewport, WheelStepRequest request, bool accumulated) =>
+    internal static MapCamera Apply(MapCamera camera, MapViewport viewport, int steps, ScreenPoint anchor,
+        MapZoomRange range) =>
+        AtZoom(camera, viewport, Zoom(camera.Zoom, steps, range), anchor);
+
+    internal static MapCamera Apply(MapCamera camera, MapViewport viewport, WheelStepRequest request, bool accumulated,
+        MapZoomRange range) =>
         request.ExactZoomDelta != 0
-            ? AtZoom(camera, viewport, Math.Clamp(camera.Zoom + request.ExactZoomDelta, 0, TileId.MaxZoomLevel), request.Anchor)
-            : Apply(camera, viewport, accumulated ? request.Accumulated.Count : request.Single.Count, request.Anchor);
+            ? AtZoom(camera, viewport, range.Clamp(camera.Zoom + request.ExactZoomDelta), request.Anchor)
+            : Apply(camera, viewport, accumulated ? request.Accumulated.Count : request.Single.Count, request.Anchor, range);
 
     internal static MapCamera AtZoom(MapCamera camera, MapViewport viewport, double zoom, ScreenPoint anchor)
     {

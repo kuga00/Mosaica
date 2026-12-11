@@ -26,12 +26,13 @@ internal sealed class MapTouchCameraInput
 
 internal static class MapTouchCamera
 {
-    internal static MapCamera Apply(MapCamera camera, MapViewport viewport, ScreenPoint from, ScreenPoint to, double zoomDelta)
+    internal static MapCamera Apply(MapCamera camera, MapViewport viewport, ScreenPoint from, ScreenPoint to, double zoomDelta,
+        MapZoomRange range)
     {
         if (!double.IsFinite(from.X) || !double.IsFinite(from.Y) || !double.IsFinite(to.X)
             || !double.IsFinite(to.Y) || !double.IsFinite(zoomDelta))
             throw new ArgumentOutOfRangeException(nameof(zoomDelta), "The touch anchors and zoom delta must be finite.");
-        var zoom = Math.Clamp(camera.Zoom + zoomDelta, 0, TileId.MaxZoomLevel);
+        var zoom = range.Clamp(camera.Zoom + zoomDelta);
         if (from == to) return MapWheelStepCamera.AtZoom(camera, viewport, zoom, from);
         var metrics = new ViewportMetrics(new SizeD(viewport.Width, viewport.Height), viewport.DeviceScale);
         var center = WebMercator.Project(camera.Center);

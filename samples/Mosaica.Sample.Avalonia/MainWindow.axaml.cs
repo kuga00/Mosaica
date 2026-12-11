@@ -36,6 +36,9 @@ public sealed partial class MainWindow : Window
         _status = this.FindControl<TextBlock>("LoadStatus")!;
         _click = this.FindControl<TextBlock>("ClickResult")!;
         _map.Center = TokyoStation;
+        // The range given at startup is set through the public properties only.
+        if (inputs.MinimumZoom is { } minimum) _map.MinimumZoom = minimum;
+        if (inputs.MaximumZoom is { } maximum) _map.MaximumZoom = maximum;
         _model = _map.Map;
         _model.AddOverlay(new MapMarker("tokyo-station", TokyoStation, new MapOverlayColor(212, 50, 43, 255),
             diameter: 20, strokeColor: new MapOverlayColor(255, 255, 255, 255), strokeWidth: 2));

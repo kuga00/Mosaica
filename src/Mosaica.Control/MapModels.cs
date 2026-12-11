@@ -130,27 +130,41 @@ internal sealed class MapSnapshot
         _overlayPlanState = OverlayPlanState.Unmaterialized;
     }
 
+    // Keeps the physical range. Its shape is unchanged: tests find it by reflection.
     internal static MapSnapshot Create(ulong revision, bool isRunning, MapCamera camera, MapViewport viewport,
         MapContent? content, IReadOnlyList<string> visibleSourceIds, AttributionSnapshot attribution,
         IReadOnlyList<MapOverlay> overlays, ulong? inputOriginSequence = null) =>
-        new(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution, inputOriginSequence)
-        { Overlays = overlays ?? throw new ArgumentNullException(nameof(overlays)) };
+        Create(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution, overlays,
+            inputOriginSequence, MapZoomRange.Physical);
 
+    internal static MapSnapshot Create(ulong revision, bool isRunning, MapCamera camera, MapViewport viewport,
+        MapContent? content, IReadOnlyList<string> visibleSourceIds, AttributionSnapshot attribution,
+        IReadOnlyList<MapOverlay> overlays, ulong? inputOriginSequence, MapZoomRange zoomRange) =>
+        new(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution, inputOriginSequence)
+        {
+            Overlays = overlays ?? throw new ArgumentNullException(nameof(overlays)),
+            ZoomRange = zoomRange,
+        };
+
+    // The range is required: every model rebuild must carry the previous range forward.
     internal static MapSnapshot CreateWithReuseCandidate(ulong revision, bool isRunning, MapCamera camera,
         MapViewport viewport, MapContent? content, IReadOnlyList<string> visibleSourceIds,
         AttributionSnapshot attribution, IReadOnlyList<MapOverlay> overlays, ProjectedOverlayPlan? reuseCandidate,
-        ulong? inputOriginSequence = null) =>
+        MapZoomRange zoomRange, ulong? inputOriginSequence = null) =>
         CreateWithCandidate(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution, overlays,
-            reuseCandidate, inputOriginSequence);
+            reuseCandidate, zoomRange, inputOriginSequence);
 
     private static MapSnapshot CreateWithCandidate(ulong revision, bool isRunning, MapCamera camera,
         MapViewport viewport, MapContent? content, IReadOnlyList<string> visibleSourceIds,
         AttributionSnapshot attribution, IReadOnlyList<MapOverlay> overlays, ProjectedOverlayPlan? reuseCandidate,
-        ulong? inputOriginSequence)
+        MapZoomRange zoomRange, ulong? inputOriginSequence)
     {
         var snapshot = new MapSnapshot(revision, isRunning, camera, viewport, content, visibleSourceIds, attribution,
             inputOriginSequence)
-        { Overlays = overlays ?? throw new ArgumentNullException(nameof(overlays)) };
+        {
+            Overlays = overlays ?? throw new ArgumentNullException(nameof(overlays)),
+            ZoomRange = zoomRange,
+        };
         snapshot._reuseCandidate = reuseCandidate;
         return snapshot;
     }
@@ -163,6 +177,8 @@ internal sealed class MapSnapshot
     public IReadOnlyList<string> VisibleSourceIds { get; }
     public AttributionSnapshot Attribution { get; }
     public IReadOnlyList<MapOverlay> Overlays { get; private init; }
+    /// <summary>The effective zoom range of the model that produced this snapshot.</summary>
+    internal MapZoomRange ZoomRange { get; private init; } = MapZoomRange.Physical;
     internal ulong? InputOriginSequence { get; }
 
     internal ProjectedOverlayPlan GetOverlayPlan()

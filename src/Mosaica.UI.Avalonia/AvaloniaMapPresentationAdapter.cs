@@ -53,7 +53,7 @@ internal sealed record AdapterFrameCandidate(
     AttributionSnapshot Attribution,
     MapSnapshot Snapshot);
 
-internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter, IMapWheelStepInputAdapter, IMapConditionalCameraInputAdapter, IMapTouchCameraInputAdapter
+internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginParticipant, IMapPresentationAdapter, IMapRelativeZoomInputAdapter, IMapWheelStepInputAdapter, IMapConditionalCameraInputAdapter, IMapTouchCameraInputAdapter, IMapZoomRangeInputAdapter
 {
     private const int MaxPendingR0RequestKeys = R0CorrelationCollector.DefaultCapacity;
     private readonly record struct PendingR0Input(
@@ -82,6 +82,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private readonly MapWheelStepInput _wheelStepInput = new();
     MapWheelStepInput IMapWheelStepInputAdapter.WheelStepInput => _wheelStepInput;
     internal WheelCameraVersion? ReadWheelVersion() => _wheelStepInput.ReadVersion();
+    private readonly MapZoomRangeInput _zoomRangeInput = new();
+    MapZoomRangeInput IMapZoomRangeInputAdapter.ZoomRangeInput => _zoomRangeInput;
+    // The control's effective range; a bound model receives it in the same call.
+    internal void SubmitZoomRange(MapZoomRange range) => _zoomRangeInput.Submit(range);
+    internal void ValidateZoomRange(MapZoomRange range) => _zoomRangeInput.Validate(range);
 
     private readonly object _gate = new();
     private readonly MapControl _control;
@@ -744,6 +749,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal Func<Task>? BeforeSessionDisposeForTesting { get; set; }
     internal Exception? FaultForTesting { get { lock (_gate) return _fault; } }
     internal MapSnapshot? SnapshotForTesting { get { lock (_gate) return _snapshot; } }
+    // Observes the R0 predicted target camera of each input (called under the adapter gate).
+    internal Action<MapCamera>? R0PredictionObserverForTesting { get; set; }
     internal MapSnapshot? SnapshotForPanRelease { get { lock (_gate) return _snapshot; } }
     internal Action<MapSnapshot>? BeforeApplyOnUiForTesting { get; set; }
     internal Action<HostingInputOriginResult>? BeforeInputOriginResultForTesting { get; set; }
@@ -1795,13 +1802,17 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     {
         var currentCamera = _r0PredictedCamera ?? _snapshot!.Camera;
         var currentViewport = _r0PredictedViewport ?? _snapshot!.Viewport;
+        // Predict with the range of the snapshot this prediction is based on; the
+        // actual input result wins if the model's range changed meanwhile.
+        var zoomRange = _snapshot?.ZoomRange ?? MapZoomRange.Physical;
         var targetCamera = conditionalCamera?.Target ?? camera ?? currentCamera;
         var targetViewport = viewport ?? currentViewport;
         if (relativeZoom is { } zoom)
-            targetCamera = ApplyRelativeZoom(currentCamera, currentViewport, zoom);
+            targetCamera = ApplyRelativeZoom(currentCamera, currentViewport, zoom, zoomRange);
         if (wheel is { } step)
-            targetCamera = MapWheelStepCamera.Apply(currentCamera, currentViewport, step, accumulated: true);
+            targetCamera = MapWheelStepCamera.Apply(currentCamera, currentViewport, step, accumulated: true, zoomRange);
 
+        R0PredictionObserverForTesting?.Invoke(targetCamera);
         var cameraChanged = touch || targetCamera != currentCamera;
         var stateChanged = cameraChanged || targetViewport != currentViewport;
         var awaitActual = touch || wheel is not null || conditionalCamera is not null || _pendingR0Inputs?.Exists(input => input.AwaitActual) == true;
@@ -2106,9 +2117,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private static MapCamera ApplyRelativeZoom(
         MapCamera current,
         MapViewport viewport,
-        (double ZoomDelta, ScreenPoint Anchor) request)
+        (double ZoomDelta, ScreenPoint Anchor) request,
+        MapZoomRange range)
     {
-        var zoom = Math.Clamp(current.Zoom + request.ZoomDelta, 0, TileId.MaxZoomLevel);
+        var zoom = range.Clamp(current.Zoom + request.ZoomDelta);
         if (zoom == current.Zoom)
             return current;
 
@@ -2390,10 +2402,9 @@ public sealed partial class MapControl
             throw new InvalidOperationException("Legacy presentation already owns this control.");
         if (_presentationMode == MapPresentationMode.AdapterLive)
             throw new InvalidOperationException("A presentation adapter is already live.");
-        if (MinimumZoom != 0 || MaximumZoom != TileId.MaxZoomLevel)
-            throw new InvalidOperationException("Adapter mode requires canonical zoom bounds.");
-
         var adapter = new AvaloniaMapPresentationAdapter(this, this.IsAttachedToVisualTree());
+        // No model is bound yet: this only records the range the model starts with.
+        adapter.SubmitZoomRange(EffectiveZoomRange);
         _presentationAdapter = adapter;
         _presentationMode = MapPresentationMode.AdapterLive;
         _interactiveRefresh.CancelWithoutRefresh();

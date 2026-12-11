@@ -22,13 +22,15 @@ internal static class Program
     }
 }
 
-internal sealed record SampleInputs(Uri? GsiStyle, Uri? OsmStyle, string? GsiArchiveKey, Uri? GsiArchive)
+internal sealed record SampleInputs(Uri? GsiStyle, Uri? OsmStyle, string? GsiArchiveKey, Uri? GsiArchive,
+    double? MinimumZoom = null, double? MaximumZoom = null)
 {
     internal static SampleInputs Empty { get; } = new(null, null, null, null);
 
     internal const string Usage =
         "--gsi-style <HTTPS URL|path> --osm-style <HTTPS URL|path> " +
-        "[--gsi-archive-key <pmtiles://https://…> --gsi-pmtiles <path>]";
+        "[--gsi-archive-key <pmtiles://https://…> --gsi-pmtiles <path>]" + "\n" +
+        "[--min-zoom <0-30> --max-zoom <0-30>] (MapControl.MinimumZoom / MaximumZoom)";
 
     internal static SampleInputs Parse(string[] args)
     {
@@ -37,7 +39,8 @@ internal sealed record SampleInputs(Uri? GsiStyle, Uri? OsmStyle, string? GsiArc
         {
             var option = args[i];
             if (i + 1 == args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
-                option is not ("--gsi-style" or "--osm-style" or "--gsi-archive-key" or "--gsi-pmtiles") ||
+                option is not ("--gsi-style" or "--osm-style" or "--gsi-archive-key" or "--gsi-pmtiles"
+                    or "--min-zoom" or "--max-zoom") ||
                 string.IsNullOrWhiteSpace(args[i + 1]) || !options.TryAdd(option, args[i + 1]))
                 throw new ArgumentException($"Unknown, duplicate or incomplete option: {option}");
         }
@@ -51,7 +54,16 @@ internal sealed record SampleInputs(Uri? GsiStyle, Uri? OsmStyle, string? GsiArc
         if (key is not null && (!key.StartsWith("pmtiles://https://", StringComparison.Ordinal) ||
             key.Contains('{') || key.Contains('}') || key.Contains('#')))
             throw new ArgumentException("Specify an exact HTTPS PMTiles archive key, without the tile template or fragment.");
-        return new(gsi, osm, key, file is null ? null : ReadFile(file));
+        return new(gsi, osm, key, file is null ? null : ReadFile(file), ReadZoom("--min-zoom"), ReadZoom("--max-zoom"));
+
+        double? ReadZoom(string option)
+        {
+            if (!options.TryGetValue(option, out var value)) return null;
+            if (!double.TryParse(value, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var zoom) || !double.IsFinite(zoom) || zoom < 0 || zoom > 30)
+                throw new ArgumentException($"{option} requires a number from 0 to 30.");
+            return zoom;
+        }
 
         Uri? ReadStyle(string option)
         {

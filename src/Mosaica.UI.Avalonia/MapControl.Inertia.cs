@@ -115,6 +115,7 @@ public sealed partial class MapControl
         if (_compositionHandler is not { } handler || DirectAdapterFramesForTesting
             || drawn is null || !CanShowInertiaPreview(run)) return;
         handler.ReserveWheelHandoff(drawn.Packet, gate, NextWheelHandoffToken());
+        BorrowInertiaWheelSource(drawn.Packet, _wheelHandoffToken);
     }
 
     private void CheckPressPresentationCompatibility(MapSnapshot? snapshot)

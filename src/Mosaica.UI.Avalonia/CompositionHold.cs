@@ -51,15 +51,21 @@ public sealed partial class MapControl
     {
         var handoff = wheel ? _wheelHandoffToken : 0;
         _wheelHandoffToken = 0;
+        var previous = _compositionHold;
         _compositionHold = null;
         if (_compositionSession is not { } session || _presentationAdapter is not { } adapter
-            || adapter.SnapshotForTesting is not { IsRunning: true } basis) return null;
+            || adapter.SnapshotForTesting is not { IsRunning: true } basis)
+        {
+            BindInertiaWheelSource(sequence, handoff, previous, null, wheel);
+            return null;
+        }
         var handler = _compositionHandler;
         var expects = handler is not null && (handler.HasStandIn || handoff != 0
             || _compositionPacket is { } selected && handler.LastWholeDrawStamp == selected.Stamp);
         var hold = new CompositionHold(checked(++_compositionHoldGeneration), sequence, session, adapter)
         { ExpectsHeldMap = expects };
         _compositionHold = hold;
+        BindInertiaWheelSource(sequence, handoff, previous, hold, wheel);
         return hold.Target = new(hold.Generation, basis, new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling(),
             camera is { } requested ? WebMercator.Project(requested.Center) : null, camera?.Zoom)
         { HandoffToken = handoff };
@@ -91,6 +97,8 @@ public sealed partial class MapControl
     private void OnCompositionHoldReleased(long generation)
     {
         if (_compositionHold?.Generation != generation) return;
+        if (Volatile.Read(ref _inertiaWheelSource) is { } source && source.Generation == generation)
+            ReleaseInertiaWheelSource(source);
         _compositionHold = null;
         if (this.IsAttachedToVisualTree()) RequestAdapterInvalidateSafe();
     }
@@ -133,6 +141,7 @@ public sealed partial class MapControl
     private void EndCompositionHold()
     {
         _compositionHold = null;
+        ReleaseInertiaWheelSource();
         try { SendEmptyCompositionSelection(PresentationInvalidation.Input); }
         catch (Exception error) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(error))
         {
@@ -160,6 +169,7 @@ public sealed partial class MapControl
             return;
         }
         hold.Confirmed = snapshot;
+        TrySendInheritedInertiaWheelPreview(hold, snapshot);
         TryAdvanceCompositionHold(hold);
     }
 

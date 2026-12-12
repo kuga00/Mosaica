@@ -87,7 +87,9 @@ public sealed partial class MapControl
 
     private PresentationPacket? BorrowTouchRaster(PresentationPacket packet, MapSnapshot snapshot)
     {
-        if (packet.VisualOnly || packet.WheelOverlay is not null
+        // The inertia wheel's provisional image belongs to its own hold
+        // generation only: never a raster for touch.
+        if (packet.VisualOnly || packet.WheelOverlay is not null || packet.HoldProvisionalStaysInGeneration
             || packet.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
             || packet.Position.DeviceScale != GetRenderScaling()
             || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !SamePreviewInputs(basis, snapshot)

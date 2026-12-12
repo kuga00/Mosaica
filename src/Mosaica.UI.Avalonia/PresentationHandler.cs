@@ -15,8 +15,8 @@ namespace Mosaica.UI.Avalonia;
 
 internal sealed record PresentationMessage(PresentationStamp Stamp, PresentationPacket? Packet, bool Ended = false)
 {
-    // Only an input invalidation carries this. It asks the compositor to keep
-    // the last drawn map visible until a qualified replacement is drawn.
+    // An input invalidation (or the marked inertia-wheel continuation) carries
+    // this. Keep the last drawn map until a qualified replacement is drawn.
     internal PresentationHoldTarget? Hold { get; init; }
     // The UI's hold generation when it sent this message; 0 when not holding.
     internal long HoldGeneration { get; init; }
@@ -448,14 +448,17 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
                 released = _holdTarget?.Generation;
                 CloseStandInLocked(retire, update.Stamp.Revision);
             }
-            else if (update.Packet is null)
+            else if (update.Packet is null
+                || update is { Hold: { } continuation, Packet.HoldProvisionalStaysInGeneration: true }
+                    && update.Packet.HoldProvisional == continuation.Generation
+                    && update.HoldGeneration == continuation.Generation)
             {
                 var hold = update.Hold!;
                 if (_holdTarget is { } previous && previous.Generation != hold.Generation)
                     released = previous.Generation;
                 _holdTarget = hold;
                 if (old is not null && old.Stamp == _lastWholeDraw && old.Stamp.Revision > _standInFloor
-                    && TryBorrow(old) is { } drawn)
+                    && !old.HoldProvisionalStaysInGeneration && TryBorrow(old) is { } drawn)
                     Replace(drawn);
                 else if (_reserved is { } reserved && hold.HandoffToken != 0 && hold.HandoffToken == _reservedToken)
                 {
@@ -731,7 +734,8 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     private void KeepTouchDraw(PresentationPacket packet, PresentationLifetime<PresentationImages>.Lease lease)
     {
-        if (!keepLastDrawForTouch || packet.VisualOnly || packet.WheelOverlay is not null || !packet.CoversMap(lease.Value)) return;
+        if (!keepLastDrawForTouch || packet.VisualOnly || packet.WheelOverlay is not null
+            || packet.HoldProvisionalStaysInGeneration || !packet.CoversMap(lease.Value)) return;
         PresentationPacket? old;
         lock (_touchDrawGate)
         {
@@ -903,6 +907,10 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         bool DrawHandoff() => WithoutEvidence(eligibility?.Handoff?.Draw(eligibility, canvas) == true) || DrawPressHold()
             || (hold is not null ? DrawStandIn(canvas, hold, null)
                 : eligibility is { IsEligible: false } && DrawStandIn(canvas, null, packet));
+        // The inertia wheel's provisional image draws only as a provisional
+        // image of its own live hold generation (above); with no hold it is
+        // never an ordinary packet: take the existing fallback instead.
+        if (hold is null && packet.HoldProvisionalStaysInGeneration) return DrawHandoff();
         var drewMap = false;
         var replacedMap = false;
         using (var lease = packet.Images.TryAcquire())

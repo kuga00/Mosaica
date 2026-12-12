@@ -309,6 +309,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             {
                 var handler = Volatile.Read(ref _compositionHandler);
                 handler?.ClearLastTouchDraw();
+                // So is the UI's borrow of the frame a stopped inertia handed
+                // over. First: releasing the stand-in posts the hold's end,
+                // which may take the source away on the UI thread.
+                ReclaimInertiaWheelSource();
                 // A held stand-in is optional too: the next image must be reservable.
                 handler?.ReleaseStandIn();
             },
@@ -1230,6 +1234,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             finally
             {
                 if (outermost) FinishDeferredWheelInvalidation();
+                // A wheel that sent no input never takes the stopped frame.
+                if (outermost && Volatile.Read(ref _inertiaWheelSource) is { Input: null } unbound)
+                    ReleaseInertiaWheelSource(unbound);
             }
         }
 

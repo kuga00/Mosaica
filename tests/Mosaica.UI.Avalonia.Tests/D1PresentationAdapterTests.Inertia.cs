@@ -1412,12 +1412,13 @@ public sealed partial class D1PresentationAdapterTests
             _capture = new CompositionCapture(Control);
         }
 
-        internal static async Task<InertiaFixture> Create(bool direct = false, string? background = null, double zoom = 2)
+        internal static async Task<InertiaFixture> Create(bool direct = false, string? background = null, double zoom = 2,
+            MapContent? content = null)
         {
             var f = new InertiaFixture(direct, zoom);
             try
             {
-                f.Model.SetContent(CreatePixelContent("inertia", "#ff0000", "inertia credit", background: background).Content);
+                f.Model.SetContent(content ?? CreatePixelContent("inertia", "#ff0000", "inertia credit", background: background).Content);
                 await f.Model.StartAsync();
                 if (direct)
                     await Eventually(() =>

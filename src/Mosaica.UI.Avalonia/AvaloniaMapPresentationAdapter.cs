@@ -1542,7 +1542,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             if (IsCurrentApply(applyAttempt) && ReferenceEquals(SnapshotForTesting, snapshot))
                 _control.OnHoldApplyCompleted(this, snapshot);
             if (IsCurrentApply(applyAttempt) && TryReadOrigin(snapshot, out var appliedOrigin))
+            {
+                _control.TrySendInertiaWheelPreview(this, snapshot, appliedOrigin.InputSequence);
                 _control.TrySendWheelEarlyImageAfterApply(this, snapshot, appliedOrigin.InputSequence);
+            }
         }
         else
         {
@@ -2680,6 +2683,15 @@ public sealed partial class MapControl
         }
         if (useCurrentCandidateFallback && candidate is { } fallbackCandidate)
         {
+            // This branch handles only incomplete candidates. Do not rasterize
+            // one on the UI thread over a live inertia-wheel placement: it
+            // can contain only the new background and overlays. The next
+            // readiness notification still permits a complete replacement.
+            if (HasCurrentInertiaWheelPlacement())
+            {
+                fallbackCandidate.Frame.Dispose();
+                return true;
+            }
             // Once the old raster is wholly outside the viewport, never blend
             // it into or submit it instead of a current candidate. After a
             // temporary fallback expires, keep the accepted owner alive but
@@ -3181,6 +3193,7 @@ public sealed partial class MapControl
         {
             if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
             {
+                if (KeepsInertiaWheelHold()) return;
                 if (_adapterAcceptedSnapshot is { Overlays.Count: > 0 }
                     && (_compositionPacket?.WheelOverlay is not null || _wheelRetainedInputPacket is not null))
                 {

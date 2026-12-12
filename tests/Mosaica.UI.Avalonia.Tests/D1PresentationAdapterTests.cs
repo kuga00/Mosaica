@@ -13908,7 +13908,7 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     private static Setup CreateTwoSourcePixelContent(bool includeCredits = false, byte[]? tile = null,
-        TilePyramidSpec? pyramid = null)
+        TilePyramidSpec? pyramid = null, bool whiteCandidate = false)
     {
         const string json = """
             {"version":8,"sources":{"blue":{"type":"vector","tiles":["x"]},"red":{"type":"vector","tiles":["x"]}},
@@ -13916,7 +13916,10 @@ public sealed partial class D1PresentationAdapterTests
                {"id":"blue-line","type":"line","source":"blue","source-layer":"roads","paint":{"line-color":"#0000ff","line-width":16}},
                {"id":"red-line","type":"line","source":"red","source-layer":"roads","paint":{"line-color":"#ff0000","line-width":8}}]}
             """;
-        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var styled = whiteCandidate ? json.Replace("#0000ff", "#ffffff", StringComparison.Ordinal)
+            .Replace("\"layers\":[", "\"layers\":[{\"id\":\"ground\",\"type\":\"background\",\"paint\":{\"background-color\":[\"step\",[\"zoom\"],\"#ffffff\",2,\"#00ff00\"]}},",
+                StringComparison.Ordinal) : json;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(styled), new StyleBaseLocation("base"));
         var sources = new[] { new Source("blue", tile ?? PixelLineTile(), pyramid), new Source("red", tile ?? PixelLineTile(), pyramid) };
         var bindings = sources.Select(source =>
         {

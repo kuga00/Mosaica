@@ -133,6 +133,10 @@ internal sealed record PresentationPacket(
     // The revocable right of the existing path that proved this provisional
     // image (ready display, wheel, pan preview, inertia). Required with the mark.
     internal PanPreviewDisplayEligibility? HoldProvisionalEligibility { get; init; }
+    // A provisional image of the wheel that stopped inertia (QUAL-08). It
+    // shows only within its own hold generation: the next generation never
+    // borrows it as the held map, unlike the other provisional images.
+    internal bool HoldProvisionalStaysInGeneration { get; init; }
 
     internal bool CoversMap(PresentationImages images)
     {

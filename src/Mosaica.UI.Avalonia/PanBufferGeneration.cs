@@ -60,6 +60,9 @@ public sealed partial class MapControl
         internal Task? Task { get; set; }
         internal Exception? Error { get; set; }
         internal ProgressCapture? Progress { get; init; }
+        internal PanPreviewDisplayEligibility? Temporary { get; init; }
+        internal RetainedImageBudget.Reservation? TemporaryReservation;
+        internal object? TemporaryEpoch { get; init; }
         internal ResumedDrag? Resumed { get; init; }
         internal long CapacityVersion;
         internal bool IsValid { get { lock (_gate) return !_invalid; } }
@@ -107,6 +110,7 @@ public sealed partial class MapControl
         InvalidateFrameAcquisition();
         RetireTilePreview(invalidateDisplay: !preserveReleasePresentation);
         Volatile.Read(ref _panBufferWork)?.Invalidate();
+        CancelTemporaryPreview();
         InvalidateSeparatedFrameGeneration(reappliedSnapshot, preserveSingle);
         if (Dispatcher.UIThread.CheckAccess()) ClearPendingProgress();
         else Interlocked.Exchange(ref _pendingProgressCancellation, 1);
@@ -192,9 +196,13 @@ public sealed partial class MapControl
 
     private void StartPanWork(PanBufferWork work, AcceptedFrameReference owner, FrameTraceContext? trace)
     {
-        if (_panBufferWork is not null) throw new InvalidOperationException("Pan worker slot is occupied.");
-        _panBufferWork = work;
+        if (work.Temporary is null)
+        {
+            if (_panBufferWork is not null) throw new InvalidOperationException("Pan worker slot is occupied.");
+            _panBufferWork = work;
+        }
         Dispatcher.UIThread.ShutdownStarted += work.OnDispatcherShutdown;
+        if (work.Temporary is not null && SeparatedDispatcher.HasShutdownStarted) work.Invalidate();
         work.Task = GeneratePanBufferAsync(work, owner, trace);
         _ = work.Task.ContinueWith(_ =>
         {
@@ -202,11 +210,19 @@ public sealed partial class MapControl
             {
                 void Complete()
                 {
-                    if (!ReferenceEquals(_panBufferWork, work)) return;
-                    DrainPanWork();
+                    if (work.Temporary is not null)
+                    {
+                        if (!ReferenceEquals(_temporaryWork, work)) return;
+                        DrainTemporaryPreview();
+                    }
+                    else
+                    {
+                        if (!ReferenceEquals(_panBufferWork, work)) return;
+                        DrainPanWork();
+                    }
                     if (!_disposed && this.IsAttachedToVisualTree()) RequestAdapterInvalidate();
                 }
-                if (PanDrainPostForTesting is { } post) post(Complete);
+                if (work.Temporary is null && PanDrainPostForTesting is { } post) post(Complete);
                 else Dispatcher.UIThread.Post(Complete);
             }
             catch (Exception error) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(error))
@@ -238,7 +254,25 @@ public sealed partial class MapControl
                     {
                         // Keep the owner alive: Capture acquires its own short
                         // presentation reference before reading the frame.
-                        if (work.Progress is { } progress)
+                        if (work.Temporary is { } eligibility)
+                        {
+                            if (work.IsValid) BeforeTemporaryCaptureForTesting?.Invoke(work.Lifetime);
+                            if (work.IsValid)
+                            {
+                                var image = PanPreviewImage.Capture(work.Lifetime, work.Candidate.Snapshot, trace,
+                                    eligibility, () => !work.IsValid, reserved: work.TemporaryReservation);
+                                work.TemporaryReservation = null; // transferred to the image
+                                try
+                                {
+                                    owner.Dispose();
+                                    image.ImageReservation!.ReduceTo((long)image.Image.Width * image.Image.Height);
+                                    work.Store(image);
+                                    image = null;
+                                }
+                                finally { image?.Dispose(); }
+                            }
+                        }
+                        else if (work.Progress is { } progress)
                         {
                             if (work.IsValid) BeforeProgressCaptureForTesting?.Invoke(work.Lifetime);
                             if (work.IsValid) work.Store(PanPreviewImage.CaptureProgress(work.Lifetime,
@@ -277,7 +311,8 @@ public sealed partial class MapControl
             }
             void Finish()
             {
-                if (work.Progress is null) FinishPanBufferGeneration(work, trace);
+                if (work.Temporary is not null) FinishTemporaryPreview(work);
+                else if (work.Progress is null) FinishPanBufferGeneration(work, trace);
                 else FinishProgressCapture(work);
             }
             if (PanHandoffForTesting is { } handoff) await handoff(Finish).ConfigureAwait(false);
@@ -301,15 +336,17 @@ public sealed partial class MapControl
             FrameRenderObsolescence.Cleanup(ref cleanupFailure, () =>
             {
                 owner.Dispose();
-                AfterPanOwnerCleanupForTesting?.Invoke();
+                if (work.Temporary is null) AfterPanOwnerCleanupForTesting?.Invoke();
             });
             FrameRenderObsolescence.Cleanup(ref cleanupFailure, work.Invalidate);
+            FrameRenderObsolescence.Cleanup(ref cleanupFailure, () => work.TemporaryReservation?.Dispose());
             FrameRenderObsolescence.Cleanup(ref cleanupFailure, () =>
             {
                 if (work.Progress is { } progress) Interlocked.Exchange(ref progress.Basis, null)?.Dispose();
             });
             FrameRenderObsolescence.Cleanup(ref cleanupFailure, () => Dispatcher.UIThread.ShutdownStarted -= work.OnDispatcherShutdown);
-            FrameRenderObsolescence.Cleanup(ref cleanupFailure, () => BeforePanWorkerCleanupForTesting?.Invoke());
+            if (work.Temporary is null)
+                FrameRenderObsolescence.Cleanup(ref cleanupFailure, () => BeforePanWorkerCleanupForTesting?.Invoke());
             if (cleanupFailure is not null)
             {
                 if (AvaloniaMapPresentationAdapter.IsProcessFatal(cleanupFailure.SourceException)) cleanupFailure.Throw();
@@ -390,13 +427,18 @@ public sealed partial class MapControl
             }
             PanPreviewImage? previous = null;
             if (!work.TryAdopt(replacement => IsCurrent()
-                    && PanPreviewIntersects(replacement, _panPreviewVisualCenter ?? Center), replacement =>
+                    && (PanPreviewIntersects(replacement, _panPreviewVisualCenter ?? Center)
+                        // A deferred drag still needs a current basis to submit the next
+                        // center. Offscreen pixels are never presented by RenderPanPreview.
+                        || (_panPreviewCandidateIdentity is not null && _pendingPanCenter is not null
+                            && work.Adapter.IsSeparatedFrameCurrent(candidate.Identity))), replacement =>
                 {
                     previous = _panPreviewImage;
                     SetPanPreviewImage(replacement);
                 })) return;
-            if (_panPreviewHeldForBuffer)
+            if (_panPreviewHeldForBuffer || _panPreviewCandidateIdentity is not null)
             {
+                _panPreviewCandidateIdentity = null;
                 _panPreviewHeldForBuffer = false;
                 Interlocked.Exchange(ref _panPreviewDisplayEligibility, null)?.Invalidate();
             }

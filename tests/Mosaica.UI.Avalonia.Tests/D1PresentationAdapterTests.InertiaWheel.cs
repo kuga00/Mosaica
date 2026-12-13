@@ -321,6 +321,12 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.True(acquiredPartial, $"issued={issued}; gated={setup.Sources[1].GatedFetches}; worker starts={f.Control.HeldAcquisitionStartsForTesting}; hold={f.Control.CompositionHoldGenerationForTesting}; sync={sync}");
                 Assert.True(setup.Sources[1].GatedFetches > 0);
                 f.RenderWithoutDrawing();
+                if (revoke)
+                    await Eventually(() =>
+                    {
+                        f.RenderWithoutDrawing();
+                        return captured.Any(result => result.Published);
+                    });
                 using var incomplete = DrawComposition(f);
                 Assert.Equal(0, sync);
                 var handler = f.Control.CompositionHandlerForTesting!;

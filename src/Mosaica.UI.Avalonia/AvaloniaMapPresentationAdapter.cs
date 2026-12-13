@@ -2466,6 +2466,7 @@ public sealed partial class MapControl
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
         if (TryRenderTouchPresentation(context)) return true;
         DrainPanWork();
+        DrainTemporaryPreview();
         var resumed = _resumedDrag is { } drag && IsResumedDragCurrent(drag) ? drag : null;
         if (resumed is null && _frameAcquisition is { } acquisition && acquisition.Task?.IsCompleted != true
             && !(_panInertia is { } active && CanUseInertiaPanBuffer(active))
@@ -2645,6 +2646,10 @@ public sealed partial class MapControl
         bool? paddingMatchesForDecision = null;
         if (candidate is { Identity.IsComplete: true })
         {
+            // A stale completion cannot preempt a newer preview. Cancel generation
+            // independently of the displayed image, retired on transfer or expiry.
+            if (_presentationAdapter!.IsSeparatedFrameCurrent(candidate.Identity))
+                CancelTemporaryPreview();
             if (_panBufferWork is { Progress: not null } progressWork) progressWork.Invalidate();
             ClearPendingProgress();
         }
@@ -2718,10 +2723,8 @@ public sealed partial class MapControl
                     candidateCurrentForDecision));
             }
             System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
-            if (TryCaptureCurrentCandidatePreview(fallbackCandidate))
-                RenderPanPreview(context);
-            else
-                ClearPanPreview();
+            QueueTemporaryPreview(fallbackCandidate);
+            RenderWhileWaitingForPreview(context);
             return true;
         }
 
@@ -3411,92 +3414,14 @@ public sealed partial class MapControl
             InvalidateCompositionSelection(PresentationInvalidation.Input, keepHoldOfInput);
     }
 
-    private bool TryCaptureCurrentCandidatePreview(AdapterFrameCandidate candidate)
-    {
-        var sourceCamera = candidate.Frame.Viewport.Camera;
-        var adapter = _presentationAdapter;
-        var desiredCenter = _panPreviewVisualCenter ?? candidate.Snapshot.Camera.Center;
-        if (_disposed || _presentationMode != MapPresentationMode.AdapterLive
-            || adapter is null
-            || candidate.Identity.IsComplete
-            || candidate.Identity.Richness <= 0
-            || sourceCamera.Zoom != candidate.Snapshot.Camera.Zoom
-            || !adapter.IsFrameCurrentForPreview(candidate.Identity, sourceCamera))
-        {
-            candidate.Frame.Dispose();
-            return false;
-        }
-
-        var lifetime = new AcceptedFrameLifetime(candidate.Frame);
-        using var owner = lifetime.AcquireOwnerReference();
-        PanPreviewImage? captured = null;
-        var displayEligibility = new PanPreviewDisplayEligibility();
-        bool? current = null;
-        bool? intersects = null;
-        var published = false;
-        try
-        {
-            var traceContext = _frameTraceCollector is null
-                ? null
-                : CreateFrameTraceContext(candidate.Identity, kind: FrameTraceKind.Preview);
-            var previousEligibility = System.Threading.Interlocked.Exchange(
-                ref _panPreviewDisplayEligibility, displayEligibility);
-            previousEligibility?.Invalidate();
-            System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
-            captured = PanPreviewImage.Capture(
-                lifetime,
-                candidate.Snapshot,
-                traceContext,
-                displayEligibility);
-            AfterCandidatePreviewCaptureForTesting?.Invoke(candidate.Identity);
-
-            if (!displayEligibility.IsEligible
-                || !(current = CanRenderCandidatePreview(candidate.Identity, sourceCamera)).Value
-                || !(intersects = PanPreviewIntersects(captured, desiredCenter)).Value)
-            {
-                captured.Dispose();
-                displayEligibility.Invalidate();
-                System.Threading.Interlocked.CompareExchange(
-                    ref _panPreviewDisplayEligibility, null, displayEligibility);
-                return false;
-            }
-
-            var previous = _panPreviewImage;
-            var previousBase = _panPreviewRetainedBase;
-            if (_panPreviewCandidateIdentity is not null)
-                previous?.InvalidateDisplayEligibility();
-            SetPanPreviewImage(captured);
-            _panPreviewRetainedBase = null;
-            _panPreviewCandidateIdentity = candidate.Identity;
-            _panPreviewHeldForBuffer = false;
-            _panPreviewVisualCenter = desiredCenter;
-            captured = null;
-            previous?.Dispose();
-            previousBase?.Dispose();
-            published = true;
-            return true;
-        }
-        catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
-        {
-            captured?.Dispose();
-            displayEligibility.Invalidate();
-            System.Threading.Interlocked.CompareExchange(
-                ref _panPreviewDisplayEligibility, null, displayEligibility);
-            adapter.RecordRenderStageFault(exception);
-            return false;
-        }
-        finally
-        {
-            try { CandidatePreviewCaptureResultForTesting?.Invoke(new(candidate.Identity, current, intersects, published)); }
-            catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception)) { }
-        }
-    }
 
     private bool CanRenderCandidatePreview(AdapterFrameIdentity identity, CameraState sourceCamera) =>
         !_disposed
         && _presentationMode == MapPresentationMode.AdapterLive
         && _presentationAdapter is { } adapter
-        && adapter.IsFrameCurrentForPreview(identity, sourceCamera);
+        && adapter.IsFrameCurrentForPreview(identity, sourceCamera)
+        && adapter.IsSeparatedFrameCurrent(identity)
+        && _temporaryPreviewBounds == Bounds.Size && _temporaryPreviewScale == GetRenderScaling();
 
     private bool PanPreviewIntersects(PanPreviewImage preview, LngLat desiredCenter)
     {
@@ -3667,7 +3592,8 @@ public sealed partial class MapControl
             || (_panPreviewCandidateIdentity is { } candidateIdentity
                 && !CanRenderCandidatePreview(candidateIdentity, preview.Viewport.Camera)))
         {
-            ClearPanPreview();
+            if (_panPreviewCandidateIdentity is not null) DiscardPreviewPixels();
+            else ClearPanPreviewCore(true, false, null, _compositionHold?.Input);
             return false;
         }
         var traceContext = _frameTraceCollector is null ? null : CreateFrameTraceContext(preview);

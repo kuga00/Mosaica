@@ -161,12 +161,12 @@ internal sealed class PanPreviewImage : IDisposable
         MapSnapshot? snapshot,
         FrameTraceContext? traceContext = null,
         PanPreviewDisplayEligibility? displayEligibility = null, Func<bool>? isObsolete = null,
-        RetainedImageBudget? sharedBudget = null)
+        RetainedImageBudget? sharedBudget = null, RetainedImageBudget.Reservation? reserved = null)
     {
         using var reference = lifetime.TryAcquirePresentationReference()
             ?? throw new InvalidOperationException("The accepted frame was retired before pan capture.");
         return CaptureCore(reference, snapshot, traceContext, displayEligibility, isObsolete: isObsolete,
-            sharedBudget: sharedBudget);
+            sharedBudget: sharedBudget, reserved: reserved);
     }
 
     // The caller keeps this reference alive through the entire copy. All images
@@ -181,7 +181,7 @@ internal sealed class PanPreviewImage : IDisposable
     private static PanPreviewImage CaptureCore(AcceptedFrameReference reference, MapSnapshot? snapshot,
         FrameTraceContext? traceContext, PanPreviewDisplayEligibility? displayEligibility,
         SKImage? readyGeometry = null, SKImage? readyLabels = null, Func<bool>? isObsolete = null,
-        RetainedImageBudget? sharedBudget = null)
+        RetainedImageBudget? sharedBudget = null, RetainedImageBudget.Reservation? reserved = null)
     {
         var lifetime = reference.Lifetime;
         var viewport = reference.Frame.Viewport;
@@ -194,7 +194,7 @@ internal sealed class PanPreviewImage : IDisposable
         var pixels = checked((long)Math.Ceiling(size.Width) * (long)Math.Ceiling(size.Height));
         // The independent pan worker can also hold a buffered frame while
         // it snapshots the output. Reserve before any of these allocations.
-        var reservation = sharedBudget is null ? lifetime.ReservePanCapture(pixels)
+        var reservation = sharedBudget is null ? reserved ?? lifetime.ReservePanCapture(pixels)
             : pixels <= RetainedImageBudget.MaxImagePixels ? sharedBudget.TryReserveForPresentation(checked(3 * pixels)) : null;
         if (sharedBudget is not null && reservation is null) throw new PanResumeCapacityException();
         SKImage? result = null;
@@ -238,7 +238,7 @@ internal sealed class PanPreviewImage : IDisposable
         raster.Canvas.Flush();
         result = raster.Snapshot();
         }
-        if (sharedBudget is null) reservation?.ReduceTo(pixels);
+        if (sharedBudget is null && reserved is null) reservation?.ReduceTo(pixels);
         var preview = new PanPreviewImage(
             result,
             viewport,

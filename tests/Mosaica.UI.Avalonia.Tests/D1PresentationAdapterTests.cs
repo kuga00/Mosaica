@@ -5754,7 +5754,7 @@ public sealed partial class D1PresentationAdapterTests
                         BindingIds = setup.Content.Sources.Select(source => source.ResourceKey.BindingId).ToArray(),
                         ItemCount = 1
                     };
-                    typeof(MapControl).GetField("_panPreviewCandidateIdentity", fields)!.SetValue(control, identity);
+                    SeedTemporaryIdentity(control, adapter, identity);
                     typeof(MapControl).GetField("_panPreviewHeldForBuffer", fields)!.SetValue(control, false);
                 }
                 typeof(MapControl).GetField("_suppressRetainedFrameForPanPreview", fields)!.SetValue(control, 1);
@@ -5799,6 +5799,15 @@ public sealed partial class D1PresentationAdapterTests
                 await control.DisposeAsync();
             }
         });
+    }
+
+    private static void SeedTemporaryIdentity(MapControl control, AvaloniaMapPresentationAdapter adapter,
+        AdapterFrameIdentity identity)
+    {
+        ControlField("_temporaryPreviewBounds").SetValue(control, control.Bounds.Size);
+        ControlField("_temporaryPreviewScale").SetValue(control, TopLevel.GetTopLevel(control)!.RenderScaling);
+        ControlField("_panPreviewCandidateIdentity").SetValue(control,
+            identity with { InvalidationSequence = adapter.SessionForTesting.InvalidationSequence });
     }
 
     [Fact]
@@ -5857,9 +5866,7 @@ public sealed partial class D1PresentationAdapterTests
                     ItemCount = 1
                 };
                 Assert.True(adapter.IsFrameCurrentForPreview(identity, viewport.Camera));
-                typeof(MapControl).GetField("_panPreviewCandidateIdentity",
-                    BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .SetValue(control, identity);
+                SeedTemporaryIdentity(control, adapter, identity);
                 var generation = adapter.SessionGenerationForTesting;
                 window.MouseMove(new Point(260, 160));
                 Assert.True(adapter.SessionGenerationForTesting > generation);
@@ -10272,6 +10279,218 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     [Theory]
+    [InlineData("release")]
+    [InlineData("complete")]
+    [InlineData("queued")]
+    [InlineData("detach")]
+    [InlineData("shutdown")]
+    public Task PanPreviewCandidate_WorkerDoesNotBlockFormalFrame(string phase) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var control = new MapControl();
+            var window = new Window { Width = 320, Height = 320, Content = control };
+            window.Show();
+            var setup = CreateTwoSourcePixelContent();
+            control.Center = new LngLat(0, 0);
+            control.Zoom = 0.5;
+            var model = control.Map; // Only an owned model produces real click evidence.
+            var adapter = control.StyleEntryAdapterForTesting!;
+            using var resume = new ManualResetEventSlim();
+            var ui = Environment.CurrentManagedThreadId;
+            var entered = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var captures = 0;
+            var acquired = 0;
+            PanPreviewDrawOperation? queued = null;
+            var handoff = new TaskCompletionSource<Action>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var acquireThread = 0;
+            var renderThread = 0;
+            var observer = MultiSourceMapFrame.RenderStageObserverForTesting;
+            try
+            {
+                model.SetContent(setup.Content);
+                await model.StartAsync();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true };
+                });
+                var accepted = control.AdapterFrameIdentityForTesting;
+                setup.Sources[0].HoldAllTiles();
+                var target = new LngLat(-180, 0);
+                SeedSyntheticOffscreenBluePreview(control, target);
+                var dispatcher = new PairTestDispatcher();
+                if (phase == "shutdown") control.SeparatedDispatcher = dispatcher;
+                using var capacity = phase is "release" or "shutdown" ? control.ReserveResumedCapacityForTesting(0) : null;
+                adapter.AfterFrameAcquiredForTesting = () => Interlocked.Increment(ref acquired);
+                if (phase == "complete")
+                    control.PanHandoffForTesting = action =>
+                    {
+                        handoff.TrySetResult(action);
+                        return returned.Task;
+                    };
+                adapter.BeforeSynchronousFrameCandidateAcquisitionForTesting = () =>
+                    acquireThread = Environment.CurrentManagedThreadId;
+                control.BeforeTemporaryCaptureForTesting = _ =>
+                {
+                    Interlocked.Increment(ref captures);
+                    entered.TrySetResult(Environment.CurrentManagedThreadId);
+                    if (!resume.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException();
+                };
+                MultiSourceMapFrame.RenderStageObserverForTesting = stage =>
+                {
+                    if (stage == "BeginFrame") Interlocked.CompareExchange(ref renderThread, Environment.CurrentManagedThreadId, 0);
+                };
+                model.SetCamera(new MapCamera(target, 0));
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.TemporaryPreviewPendingForTesting;
+                });
+                if (phase == "shutdown")
+                {
+                    var waiting = control.WaitingTemporaryFrameForTesting!;
+                    var budget = ControlField("_separatedImageBudget").GetValue(control)!;
+                    bool Subscribed() => ((Delegate?)typeof(RetainedImageBudget)
+                        .GetField("Released", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(budget))
+                        ?.GetInvocationList().Any(d => d.Method.Name == "TemporaryCapacityReleased") == true;
+                    Assert.NotNull(waiting);
+                    Assert.True(Subscribed());
+                    Assert.Equal(0, waiting.DisposeCountForTesting);
+                    dispatcher.Stop();
+                    Assert.False(control.TemporaryPreviewPendingForTesting);
+                    Assert.False(Subscribed());
+                    Assert.Equal(0, dispatcher.SubscriberCount);
+                    Assert.Equal(1, waiting.DisposeCountForTesting);
+                    capacity!.Dispose();
+                    Assert.Equal(1, waiting.DisposeCountForTesting);
+                    Assert.Equal(0, captures);
+                    return;
+                }
+                if (phase == "release")
+                {
+                    Assert.NotNull(capacity);
+                    Assert.False(entered.Task.IsCompleted);
+                    capacity.Dispose();
+                }
+                await Eventually(() => entered.Task.IsCompleted);
+                Assert.NotEqual(ui, await entered.Task);
+                Assert.Equal(ui, acquireThread);
+                for (var i = 0; i < 3; i++)
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    using var pixels = Decode(frame);
+                    Assert.False(ContainsColor(pixels, IsBlue));
+                    Assert.False(ContainsColor(pixels, IsRed));
+                    Assert.Null(control.PanPreviewCandidateIdentityForTesting);
+                    Assert.Equal(accepted, control.AdapterFrameIdentityForTesting);
+                }
+                Assert.Equal(1, captures);
+                if (phase == "detach")
+                {
+                    window.Content = null;
+                    resume.Set();
+                    return;
+                }
+                PanPreviewImage? old = null;
+                resume.Set();
+                if (phase == "complete")
+                {
+                    await Eventually(() => handoff.Task.IsCompleted);
+                    Assert.Equal(await entered.Task, renderThread);
+                    control.PanHandoffForTesting = null;
+                }
+                else
+                {
+                    await Eventually(() =>
+                    {
+                        using var frame = window.CaptureRenderedFrame();
+                        return control.PanPreviewCandidateIdentityForTesting is not null;
+                    });
+                    Assert.Equal(await entered.Task, renderThread);
+                    old = control.PanPreviewImageForTesting;
+                    Assert.True(old!.IsDisplayEligible);
+                    var acquiredAtPublish = Volatile.Read(ref acquired);
+                    Assert.True(acquiredAtPublish > 0);
+                    for (var i = 0; i < 4; i++) { using var frame = window.CaptureRenderedFrame(); }
+                    Assert.Equal(acquiredAtPublish, Volatile.Read(ref acquired));
+                    Assert.Equal(1, captures);
+                    if (phase == "queued")
+                    {
+                        control.DirectAdapterFramesForTesting = true;
+                        control.PanPreviewCustomSinkForTesting = op =>
+                        {
+                            if (queued is null) queued = op;
+                            else op.Dispose();
+                        };
+                        using var targetBitmap = new global::Avalonia.Media.Imaging.RenderTargetBitmap(new PixelSize(320, 320));
+                        using (var context = targetBitmap.CreateDrawingContext()) control.Render(context);
+                        control.DirectAdapterFramesForTesting = false;
+                        control.PanPreviewCustomSinkForTesting = null;
+                        Assert.NotNull(queued);
+                    }
+                }
+                setup.Sources[0].ReleaseHeldTile();
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true } id && id != accepted;
+                });
+                var final = control.AdapterFrameIdentityForTesting;
+                var owner = control.AdapterFrameLifetimeForTesting;
+                if (phase is "complete" or "queued")
+                {
+                    using var feature = new InjectedSkiaFeature(320, 320, 1);
+                    var handler = control.CompositionHandlerForTesting!;
+                    Assert.True(handler.RenderWithFeature(feature));
+                    using var before = feature.Snapshot();
+                    var hit = handler.HitEvidence;
+                    Assert.NotNull(hit);
+                    if (queued is not null)
+                    {
+                        Assert.True(old!.HasImage); // Only the queued operation still holds it.
+                        Assert.False(old.IsDisplayEligible);
+                        PanPreviewDrawOperation.FeatureLookupForTesting = _ => feature;
+                        queued.Render(null!);
+                        queued.Dispose();
+                        queued = null;
+                        Assert.False(old!.HasImage);
+                    }
+                    else
+                    {
+                        (await handoff.Task)();
+                        returned.TrySetResult();
+                    }
+                    using var after = feature.Snapshot();
+                    Assert.Equal(before.Pixels, after.Pixels);
+                    Assert.Same(hit, handler.HitEvidence);
+                    Assert.Same(owner, control.AdapterFrameLifetimeForTesting);
+                    Assert.False(owner!.IsFrameDisposedForTesting);
+                }
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    return !control.TemporaryPreviewPendingForTesting;
+                });
+                Assert.Null(control.PanPreviewCandidateIdentityForTesting);
+                if (old is not null) Assert.False(old.IsDisplayEligible);
+                Assert.Equal(final, control.AdapterFrameIdentityForTesting);
+            }
+            finally
+            {
+                resume.Set();
+                returned.TrySetResult();
+                queued?.Dispose();
+                PanPreviewDrawOperation.FeatureLookupForTesting = null;
+                MultiSourceMapFrame.RenderStageObserverForTesting = observer;
+                setup.Sources[0].ReleaseHeldTile();
+                setup.Sources[1].ReleaseHeldTile();
+                window.Close();
+                await control.DisposeAsync();
+            }
+        });
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task PanBuffer_UsesCurrentIncompleteCandidateWhenAcceptedPreviewIsOffscreen(bool invalidateDuringCapture)
@@ -10390,7 +10609,12 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Equal(captures, outcomes.Select(outcome => outcome.Identity));
                     Assert.Equal(captures.Count, captures.Select(identity => (identity.SnapshotRevision,
                         identity.SessionGeneration, identity.SubmissionRevision, identity.InvalidationSequence)).Distinct().Count());
-                    Assert.All(outcomes, outcome =>
+                    if (invalidateDuringCapture)
+                    {
+                        Assert.False(outcomes[0].Current, diagnostics);
+                        Assert.False(outcomes[0].Published, diagnostics);
+                    }
+                    Assert.All(outcomes.Skip(invalidateDuringCapture ? 1 : 0), outcome =>
                     {
                         Assert.True(outcome.Current, diagnostics);
                         Assert.True(outcome.Intersects, diagnostics);

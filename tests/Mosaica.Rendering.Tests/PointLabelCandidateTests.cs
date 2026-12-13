@@ -13,6 +13,26 @@ namespace Mosaica.Rendering.Tests;
 [Collection("P0cD3Serial")]
 public sealed partial class PointLabelCandidateTests
 {
+    [Fact]
+    public async Task TextPaddingReusesPreparedTileAcrossIntegerZoomBuckets()
+    {
+        var style = StyleJson("A", "", extraLayout:
+            """ "text-anchor":"left","text-padding":["interpolate",["linear"],["zoom"],15,2,16,20] """);
+        await using var runtime = CreateRuntimeFromStyle(style,
+            glyphFactory: cp => new GlyphRecord((uint)cp, ReadOnlyMemory<byte>.Empty, 8, 12, 8, 12, 0, 10, 24));
+        using var prepared = runtime.PrepareTile("src", new(0, 0, 0), new DecodedVectorTile(
+            [new DecodedLayer("roads", 2, 512, [new DecodedFeature(null,
+                new MvtPointGeometry([new TileLocalPoint(256, 256)]), new Dictionary<string, MvtValue>())])]), new(1));
+        var planner = new PointLabelCandidatePlanner(runtime);
+        foreach (var (zoom, expected) in new[] { (15.0, 2), (15.5, 2), (16.0, 20), (15.75, 2) })
+        {
+            var candidate = Assert.Single(planner.PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(zoom, new WorldXY(0, 0))).Candidates).Candidate;
+            Assert.Equal(expected, candidate.ScreenAnchor.X - candidate.CollisionBounds.Left, 8);
+        }
+    }
+
     [Theory]
     [InlineData(12.25, 1, true)]
     [InlineData(12.75, 1, true)]

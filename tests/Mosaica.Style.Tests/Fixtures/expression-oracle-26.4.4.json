@@ -304,6 +304,337 @@
       ]
     },
     {
+      "name": "concat-empty",
+      "expression": [
+        "concat"
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": ""
+    },
+    {
+      "name": "concat-values",
+      "expression": [
+        "concat",
+        42,
+        null,
+        true,
+        [
+          "literal",
+          [
+            "東京"
+          ]
+        ]
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "42true[\"東京\"]"
+    },
+    {
+      "name": "coalesce-missing",
+      "expression": [
+        "coalesce",
+        [
+          "get",
+          "x"
+        ],
+        7
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 7
+    },
+    {
+      "name": "coalesce-wrong",
+      "expression": [
+        "coalesce",
+        [
+          "get",
+          "x"
+        ],
+        7
+      ],
+      "type": "number",
+      "properties": {
+        "x": "bad"
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 9
+    },
+    {
+      "name": "coalesce-failure",
+      "expression": [
+        "coalesce",
+        [
+          "length",
+          [
+            "get",
+            "x"
+          ]
+        ],
+        7
+      ],
+      "type": "number",
+      "properties": {
+        "x": 5
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 9
+    },
+    {
+      "name": "coalesce-lazy",
+      "expression": [
+        "coalesce",
+        7,
+        [
+          "length",
+          [
+            "get",
+            "x"
+          ]
+        ]
+      ],
+      "type": "number",
+      "properties": {
+        "x": 5
+      },
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 7
+    },
+    {
+      "name": "coalesce-empty",
+      "expression": [
+        "coalesce"
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Expected at least one argument."
+      ]
+    },
+    {
+      "name": "coalesce-static-number-invalid",
+      "expression": [
+        "coalesce",
+        [
+          "get",
+          "x"
+        ],
+        "bad"
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Expected number but found string instead."
+      ]
+    },
+    {
+      "name": "coalesce-static-inferred-invalid",
+      "expression": [
+        "typeof",
+        [
+          "coalesce",
+          1,
+          "bad"
+        ]
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "errors": [
+        "Expected number but found string instead."
+      ]
+    },
+    {
+      "name": "typeof-null",
+      "expression": [
+        "typeof",
+        [
+          "get",
+          "x"
+        ]
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "null"
+    },
+    {
+      "name": "typeof-number",
+      "expression": [
+        "typeof",
+        [
+          "get",
+          "x"
+        ]
+      ],
+      "type": "string",
+      "properties": {
+        "x": 42
+      },
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "number"
+    },
+    {
+      "name": "typeof-string",
+      "expression": [
+        "typeof",
+        [
+          "get",
+          "x"
+        ]
+      ],
+      "type": "string",
+      "properties": {
+        "x": "42"
+      },
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "string"
+    },
+    {
+      "name": "typeof-numbers",
+      "expression": [
+        "typeof",
+        [
+          "literal",
+          [
+            1,
+            2
+          ]
+        ]
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "array<number, 2>"
+    },
+    {
+      "name": "typeof-mixed",
+      "expression": [
+        "typeof",
+        [
+          "literal",
+          [
+            1,
+            "2"
+          ]
+        ]
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "array<value, 2>"
+    },
+    {
+      "name": "typeof-empty",
+      "expression": [
+        "typeof",
+        [
+          "literal",
+          []
+        ]
+      ],
+      "type": "string",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": "",
+      "expected": "array<value, 0>"
+    },
+    {
+      "name": "length-emoji",
+      "expression": [
+        "length",
+        "A😀"
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 2
+    },
+    {
+      "name": "length-combining",
+      "expression": [
+        "length",
+        "é"
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 2
+    },
+    {
+      "name": "length-array",
+      "expression": [
+        "length",
+        [
+          "literal",
+          [
+            1,
+            2
+          ]
+        ]
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 2
+    },
+    {
+      "name": "length-invalid",
+      "expression": [
+        "length",
+        3
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "errors": [
+        "Expected argument of type string or array, but found number instead."
+      ]
+    },
+    {
       "name": "linear",
       "expression": [
         "interpolate",

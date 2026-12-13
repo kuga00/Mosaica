@@ -989,6 +989,15 @@ internal static class StyleCompiler
 
     private static FillExtrusionNumericDescriptor ParseFillExtrusionNumeric(JsonElement element, string path)
     {
+        if (element.ValueKind == JsonValueKind.Array && element.GetArrayLength() == 2
+            && element[0].ValueKind == JsonValueKind.String && element[0].ValueEquals("get")
+            && element[1].ValueKind == JsonValueKind.String)
+        {
+            var name = element[1].GetString()!;
+            if (string.IsNullOrWhiteSpace(name))
+                throw Error(StyleErrorCode.InvalidValue, $"{path}[1]", "Expected a non-blank property name.");
+            return FillExtrusionNumericDescriptor.FromIdentity(name);
+        }
         if (element.ValueKind == JsonValueKind.Object)
         {
             var properties = ReadObject(element, path);
@@ -1186,7 +1195,7 @@ internal static class StyleCompiler
                         values.TextKeepUpright = ParseConstantBoolean(property.Value, propertyPath);
                         break;
                     case "text-padding":
-                        values.TextPadding = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        values.TextPadding = ParseSymbolPadding(property.Value, propertyPath);
                         break;
                     case "text-rotation-alignment":
                         values.TextRotationAlignment = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolRotationAlignment>(StringComparer.Ordinal)
@@ -1248,7 +1257,7 @@ internal static class StyleCompiler
                         values.IconOffset = ParseOffset(property.Value, propertyPath, "icon-offset");
                         break;
                     case "icon-padding":
-                        values.IconPadding = ParseConstantNumeric(property.Value, propertyPath, 0.0, double.MaxValue);
+                        values.IconPadding = ParseSymbolPadding(property.Value, propertyPath);
                         break;
                     case "icon-rotation-alignment":
                         values.IconRotationAlignment = ParseEnum(property.Value, propertyPath, new Dictionary<string, SymbolRotationAlignment>(StringComparer.Ordinal)
@@ -1616,8 +1625,49 @@ internal static class StyleCompiler
         return StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(result));
     }
 
+    private static StyleValue<double> ParseSymbolPadding(JsonElement element, string path)
+    {
+        if (element.ValueKind != JsonValueKind.Array)
+            return ParseConstantNumeric(element, path, 0, double.MaxValue);
+        if (element.GetArrayLength() == 0 || element[0].ValueKind != JsonValueKind.String
+            || element[0].GetString() is not ("step" or "interpolate"))
+            ThrowUnsupportedExpression(element, path);
+        var padding = ParseSymbolNumber(element, path, 2, 0);
+        if (padding.Dependencies != StyleDependencies.Zoom)
+            throw Error(StyleErrorCode.Unsupported, path, "Padding requires a zoom-only curve.");
+        return padding;
+    }
+
     private static StyleValue<SymbolPlacement> ParseSymbolPlacement(JsonElement element, string path)
     {
+        if (element.ValueKind == JsonValueKind.Array && element.GetArrayLength() >= 5
+            && element.GetArrayLength() % 2 == 1 && element[0].ValueKind == JsonValueKind.String
+            && element[0].ValueEquals("step") && element[1].ValueKind == JsonValueKind.Array
+            && element[1].GetArrayLength() == 1 && element[1][0].ValueKind == JsonValueKind.String
+            && element[1][0].ValueEquals("zoom"))
+        {
+            var steps = new List<CameraStop<SymbolPlacement>>();
+            var threshold = double.NegativeInfinity;
+            for (int i = 2; i < element.GetArrayLength(); i += 2)
+            {
+                if (i > 2)
+                {
+                    var next = ReadFiniteDouble(element[i - 1], $"{path}[{i - 1}]");
+                    if (next <= threshold)
+                        throw Error(StyleErrorCode.InvalidValue, path, "Placement step stops must strictly increase.");
+                    threshold = next;
+                }
+                var placement = RequiredStringValue(element[i], $"{path}[{i}]") switch
+                {
+                    "point" => SymbolPlacement.Point,
+                    "line" => SymbolPlacement.Line,
+                    "line-center" => SymbolPlacement.LineCenter,
+                    _ => throw Error(StyleErrorCode.InvalidValue, path, "Invalid placement step output.")
+                };
+                steps.Add(new(threshold, placement));
+            }
+            return StyleValue<SymbolPlacement>.DiscreteStops(steps);
+        }
         if (element.ValueKind == JsonValueKind.String)
         {
             return ParseEnum(element, path, new Dictionary<string, SymbolPlacement>(StringComparer.Ordinal)

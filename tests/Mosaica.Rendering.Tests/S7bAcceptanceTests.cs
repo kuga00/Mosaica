@@ -17,6 +17,30 @@ namespace Mosaica.Rendering.Tests;
 public sealed class S7bAcceptanceTests
 {
     [Fact]
+    public async Task IconPaddingReusesPreparedTileAcrossIntegerZoomBuckets()
+    {
+        var context = Context(StyleJson("", "marker", extraLayout:
+            """ "icon-padding":["step",["zoom"],2,15.5,20] """));
+        var resolver = new NoopResolver();
+        var slice = Slice("marker", SpritePixelRatio.OneX, 2, 4);
+        var hooks = Hooks(resolver, context,
+            ensure: ratio => SpriteEnsureResult.Accepted(AtlasIdentity(context, resolver, ratio)),
+            sprite: (_, _) => slice);
+        await using var runtime = new SymbolPreparationRuntime(context, resolver, GlyphBitmapLayout.Create(0, 0),
+            static () => { }, testHooks: hooks);
+        using var prepared = Prepare(runtime, new Dictionary<string, MvtValue>());
+        var planner = new PointLabelCandidatePlanner(runtime);
+        foreach (var (zoom, expected) in new[] { (15.0, 2), (15.5, 2), (16.0, 20), (15.75, 2) })
+        {
+            var icon = Assert.Single(planner.PrepareFrame(
+                [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
+                Viewport(zoom, 1)).IconCandidates);
+            var bounds = icon.Candidate.CollisionBounds;
+            Assert.Equal(icon.Layout.WidthLogical + 2 * expected, bounds.Right - bounds.Left, 8);
+        }
+    }
+
+    [Fact]
     public async Task A1_SelectsOneRatioPerFrameAndDoesNotEnsureWithoutVisibleIcon()
     {
         var style = StyleJson(string.Empty, "marker");

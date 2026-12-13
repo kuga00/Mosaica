@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Mosaica.Core.Mvt;
 
@@ -37,7 +39,7 @@ internal sealed class StyleExpression
         Parse(json, path, expected, new Dictionary<string, StyleExpression>(StringComparer.Ordinal), 0);
 
     private static StyleExpression Parse(JsonElement json, string path, ExpressionType expected,
-        Dictionary<string, StyleExpression> bindings, int depth)
+        Dictionary<string, StyleExpression> bindings, int depth, bool omitDynamicAssertion = false)
     {
         if (depth > 128) throw Invalid(path, "Expression nesting exceeds 128.");
         if (json.ValueKind != JsonValueKind.Array)
@@ -70,6 +72,39 @@ internal sealed class StyleExpression
             case "geometry-type":
                 Arity(0, 0);
                 result = new(op, ExpressionType.String, [], dependencies: StyleDependencies.GeometryType);
+                break;
+            case "concat":
+                result = Node(ExpressionType.String, Enumerable.Range(1, items.Length - 1).Select(i => Arg(i)).ToArray());
+                break;
+            case "coalesce":
+                Arity(1, int.MaxValue);
+                // Check known types while parsing, but only assert the selected value at runtime.
+                var alternatives = new StyleExpression[items.Length - 1];
+                var common = expected;
+                for (int i = 1; i < items.Length; i++)
+                {
+                    var child = Parse(items[i], $"{path}[{i}]", common, bindings, depth + 1,
+                        omitDynamicAssertion: true);
+                    if (i == 1 && common == ExpressionType.Value) common = child.Type;
+                    alternatives[i - 1] = child;
+                }
+                result = Node(alternatives.Any(child => child.Type == ExpressionType.Value)
+                    ? ExpressionType.Value : common, alternatives);
+                break;
+            case "typeof":
+                Arity(1, 1);
+                result = Node(ExpressionType.String, Arg(1));
+                break;
+            case "length":
+                Arity(1, 1);
+                var sequence = Arg(1);
+                if (sequence.Type is not (ExpressionType.String or ExpressionType.Array or ExpressionType.Value))
+                    throw Invalid(path, "length requires a string or array.");
+                result = Node(ExpressionType.Number, sequence);
+                break;
+            case "is-supported-script":
+                Arity(1, 1);
+                result = Node(ExpressionType.Boolean, Arg(1, ExpressionType.String));
                 break;
             case "get": case "has":
                 Arity(1, 2);
@@ -227,7 +262,8 @@ internal sealed class StyleExpression
             default:
                 throw new StyleCompileException(StyleErrorCode.Unsupported, path, $"Unsupported expression operator '{op}'.");
         }
-        result = Expect(result, expected, path);
+        if (!omitDynamicAssertion || result.Type != ExpressionType.Value)
+            result = Expect(result, expected, path);
         if (result.Dependencies == StyleDependencies.None && result.Operation != "constant")
         {
             try { return Constant(result.Evaluate(new StyleEvaluationContext(0, null))); }
@@ -292,6 +328,28 @@ internal sealed class StyleExpression
         {
             case "constant": return Literal is bool literalBool ? Box(literalBool) : Literal;
             case "zoom": return context.Zoom;
+            case "concat":
+                var joined = new StringBuilder();
+                for (var i = 0; i < Children.Count; i++)
+                {
+                    var part = E(i);
+                    joined.Append(part is object?[] or IReadOnlyDictionary<string, object?>
+                        ? JsonSerializer.Serialize(part, ConcatJson) : StringValue(part));
+                }
+                return joined.ToString();
+            case "coalesce":
+                for (var i = 0; i < Children.Count; i++)
+                    if (E(i) is { } chosen) return chosen;
+                return null;
+            case "typeof": return RuntimeTypeName(E(0));
+            case "length":
+                if (E(0) is not { } inputValue) throw new ExpressionEvaluationException();
+                if (inputValue is object?[] values) return (double)values.Length;
+                if (inputValue is not string characters) throw new ExpressionEvaluationException();
+                var length = 0;
+                foreach (var rune in characters.EnumerateRunes()) length++;
+                return (double)length;
+            case "is-supported-script": return Box(SupportedScript((string)E(0)!));
             case "geometry-type": return context.Feature is { } f ? FilterValueHelpers.GeometryTypeName(f.Kind) : "Unknown";
             case "var": return E(0);
             case "let": return E(Children.Count - 1);
@@ -420,6 +478,39 @@ internal sealed class StyleExpression
         double n => FeatureTokenStyleValue.FormatNumber(n),
         _ => JsonSerializer.Serialize(value)
     };
+
+    private static readonly JsonSerializerOptions ConcatJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    private static string RuntimeTypeName(object? value)
+    {
+        if (value is not object?[] items) return TypeOf(value).ToString().ToLowerInvariant();
+        var type = items.Length == 0 ? "value" : RuntimeTypeName(items[0]);
+        for (int i = 1; i < items.Length; i++)
+            if (RuntimeTypeName(items[i]) != type) { type = "value"; break; }
+        return FormattableString.Invariant($"array<{type}, {items.Length}>");
+    }
+
+    // GL JS v5.6.2 without RTL: BMP Script properties (Unicode 17.0, Node),
+    // plus Indic/Sinhala, Tibetan/Myanmar and Khmer blocks. Not a font coverage test.
+    private static bool SupportedScript(string text)
+    {
+        foreach (int c in text)
+            if (c is >= 0x0591 and <= 0x05C7 or >= 0x05D0 and <= 0x05EA or >= 0x05EF and <= 0x05F4
+                or >= 0x0600 and <= 0x0604 or >= 0x0606 and <= 0x060B or >= 0x060D and <= 0x061A
+                or >= 0x061C and <= 0x061E or >= 0x0620 and <= 0x063F or >= 0x0641 and <= 0x064A
+                or >= 0x0656 and <= 0x066F or >= 0x0671 and <= 0x06DC or >= 0x06DE and <= 0x070D
+                or >= 0x070F and <= 0x074A or >= 0x074D and <= 0x07B1 or >= 0x07C0 and <= 0x07FA
+                or >= 0x07FD and <= 0x082D or >= 0x0830 and <= 0x083E or >= 0x0840 and <= 0x085B
+                or 0x085E or >= 0x0860 and <= 0x086A or >= 0x0870 and <= 0x0891
+                or >= 0x0897 and <= 0x08E1 or >= 0x08E3 and <= 0x08FF
+                or >= 0x0900 and <= 0x0DFF or >= 0x0F00 and <= 0x109F or >= 0x1780 and <= 0x17FF
+                or >= 0xFB1D and <= 0xFB36 or >= 0xFB38 and <= 0xFB3C or 0xFB3E
+                or >= 0xFB40 and <= 0xFB41 or >= 0xFB43 and <= 0xFB44 or >= 0xFB46 and <= 0xFD3D
+                or >= 0xFD40 and <= 0xFDCF or >= 0xFDF0 and <= 0xFDFF
+                or >= 0xFE70 and <= 0xFE74 or >= 0xFE76 and <= 0xFEFC)
+                return false;
+        return true;
+    }
 
     private static object? FromMvt(MvtValue value) => value.Kind switch
     {

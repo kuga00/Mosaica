@@ -45,4 +45,5 @@ internal sealed class StyleDiagnostic
     public string Message { get; }
     public RecoveryScope Scope { get; }
     public DiagnosticDisposition Disposition { get; }
+    internal string? UnsupportedSourceId { get; init; }
 }

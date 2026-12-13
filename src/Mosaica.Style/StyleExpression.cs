@@ -178,9 +178,11 @@ internal sealed class StyleExpression
                 if (interpolated)
                 {
                     if (items[1].ValueKind != JsonValueKind.Array) throw Invalid(path, "Missing interpolation type.");
-                    var kind = items[1].EnumerateArray().ToArray();
-                    if (kind.Length == 1 && kind[0].ValueKind == JsonValueKind.String && kind[0].GetString() == "linear") { }
-                    else if (kind.Length == 2 && kind[0].ValueKind == JsonValueKind.String && kind[0].GetString() == "exponential")
+                    var kind = items[1];
+                    var count = kind.GetArrayLength();
+                    var name = count != 0 && kind[0].ValueKind == JsonValueKind.String ? kind[0].GetString() : null;
+                    if (name == "linear") { } // MapLibre ignores trailing elements for linear interpolation.
+                    else if (name == "exponential" && count == 2)
                     {
                         if (kind[1].ValueKind != JsonValueKind.Number || !kind[1].TryGetDouble(out baseValue) || !double.IsFinite(baseValue))
                             throw Invalid($"{path}[1][1]", "Exponential interpolation requires a finite numeric base.");

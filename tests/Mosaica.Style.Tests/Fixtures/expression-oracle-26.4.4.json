@@ -326,6 +326,52 @@
       "expected": 6
     },
     {
+      "name": "linear-extra-number",
+      "expression": [
+        "interpolate",
+        [
+          "linear",
+          1
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        2,
+        14,
+        10
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 6
+    },
+    {
+      "name": "linear-extra-string",
+      "expression": [
+        "interpolate",
+        [
+          "linear",
+          "x"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        2,
+        14,
+        10
+      ],
+      "type": "number",
+      "properties": {},
+      "zoom": 12,
+      "property": false,
+      "default": 9,
+      "expected": 6
+    },
+    {
       "name": "exponential",
       "expression": [
         "interpolate",

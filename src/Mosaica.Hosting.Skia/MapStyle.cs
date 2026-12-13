@@ -86,7 +86,10 @@ public sealed class MapStyle
         {
             var context = StyleDocumentContext.Load(json, new StyleBaseLocation(basis?.AbsoluteUri ?? ""));
             var skipped = context.Style.Diagnostics.FirstOrDefault(d =>
-                d.Scope == RecoveryScope.Source && d.Disposition == DiagnosticDisposition.SkipSource);
+                d.Scope == RecoveryScope.Source && d.Disposition == DiagnosticDisposition.SkipSource
+                && d.UnsupportedSourceId is null);
+            if (skipped is null && context.Style.Sources.Count == 0)
+                skipped = context.Style.UnsupportedSources.FirstOrDefault();
             if (skipped is not null)
                 throw new StyleCompileException(skipped.Code, skipped.JsonPath, skipped.Message);
             if (context.Style.Glyphs is { } glyph) _ = MapResourceRouter.Resolve(glyph, basis);

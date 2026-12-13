@@ -790,6 +790,7 @@ internal sealed class CompiledStyle
         Sources = sources;
         Layers = layers;
         Diagnostics = diagnostics;
+        UnsupportedSources = Array.AsReadOnly(diagnostics.Where(d => d.UnsupportedSourceId is not null).ToArray());
         Glyphs = glyphs;
         Sprite = sprite;
         Backgrounds = backgrounds ?? Array.Empty<CompiledBackground>();
@@ -807,6 +808,7 @@ internal sealed class CompiledStyle
     internal BackgroundPaint[] EvaluateBackgrounds(double zoom) => Backgrounds
         .Where(background => background.IsVisibleAt(zoom)).Select(background => background.Evaluate(zoom)).ToArray();
     public IReadOnlyList<StyleDiagnostic> Diagnostics { get; }
+    internal IReadOnlyList<StyleDiagnostic> UnsupportedSources { get; }
     public string? Glyphs { get; }
     public string? Sprite { get; }
 

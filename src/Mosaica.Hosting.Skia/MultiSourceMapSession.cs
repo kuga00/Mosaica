@@ -1057,7 +1057,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             if (terminalWithoutDrawable)
                 ObserveCurrentFailure(failures!);
             else if (notificationSettled && failures is not null)
+            {
+                var skipped = style.UnsupportedSources;
+                for (int i = 0; i < skipped.Count; i++)
+                    failures.Add(new(MapLoadFailureKind.Source, skipped[i].UnsupportedSourceId));
                 frame.LoadFailures = failures.ToArray();
+            }
             return frame;
         }
         catch (FrameAssetsUnavailableException)

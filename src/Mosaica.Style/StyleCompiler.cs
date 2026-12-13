@@ -38,11 +38,11 @@ internal static class StyleCompiler
         using (document)
         {
             using var normalized = new StyleJsonNormalization(document.RootElement);
-            return ParseRoot(normalized.Root, normalized);
+            return ParseRoot(normalized.Root, document.RootElement, normalized);
         }
     }
 
-    private static CompiledStyle ParseRoot(JsonElement root, StyleJsonNormalization normalized)
+    private static CompiledStyle ParseRoot(JsonElement root, JsonElement originalRoot, StyleJsonNormalization normalized)
     {
         RequireKind(root, JsonValueKind.Object, "$");
         var properties = ReadObject(root, "$");
@@ -88,7 +88,7 @@ internal static class StyleCompiler
         }
 
         var sourceStatuses = new Dictionary<string, StyleErrorCode?>(StringComparer.Ordinal);
-        var sources = ParseSources(sourcesElement, diagnostics, sourceStatuses);
+        var sources = ParseSources(sourcesElement, originalRoot.GetProperty("sources"), diagnostics, sourceStatuses);
         var layers = ParseLayers(layersElement, sourceStatuses, diagnostics, out var backgrounds);
 
         return new CompiledStyle(
@@ -122,12 +122,16 @@ internal static class StyleCompiler
 
     private static List<StyleSourceDeclaration> ParseSources(
         JsonElement element,
+        JsonElement originalSources,
         List<StyleDiagnostic> diagnostics,
         Dictionary<string, StyleErrorCode?> sourceStatuses)
     {
         RequireKind(element, JsonValueKind.Object, "sources");
         var declarations = new List<StyleSourceDeclaration>();
         var ids = new HashSet<string>(StringComparer.Ordinal);
+        var originals = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var property in originalSources.EnumerateObject())
+            originals[property.Name] = property.Value;
 
         foreach (var property in element.EnumerateObject())
         {
@@ -151,7 +155,8 @@ internal static class StyleCompiler
                 continue;
             }
 
-            var declaration = ParseSource(property.Name, property.Value, path, diagnostics, out var failureCode);
+            var declaration = ParseSource(property.Name, property.Value, originals[property.Name],
+                path, diagnostics, out var failureCode);
             sourceStatuses[property.Name] = failureCode;
             if (declaration is not null)
             {
@@ -165,6 +170,7 @@ internal static class StyleCompiler
     private static StyleSourceDeclaration? ParseSource(
         string id,
         JsonElement element,
+        JsonElement original,
         string path,
         List<StyleDiagnostic> diagnostics,
         out StyleErrorCode? failureCode)
@@ -173,6 +179,20 @@ internal static class StyleCompiler
         {
             RequireKind(element, JsonValueKind.Object, path);
             var properties = ReadObject(element, path);
+            if (properties.TryGetValue("type", out var kind) && kind.ValueKind == JsonValueKind.String
+                && kind.GetString() is "raster" or "raster-dem" or "geojson" or "image" or "video")
+            {
+                // Normalization keeps the last value. Do not treat a duplicate in this
+                // declaration as harmless just because its source kind is unsupported.
+                _ = ReadObject(original, path);
+                failureCode = StyleErrorCode.Unsupported;
+                diagnostics.Add(new StyleDiagnostic(StyleErrorCode.Unsupported, $"{path}.type",
+                    "Only vector sources are supported.", RecoveryScope.Source, DiagnosticDisposition.SkipSource)
+                    { UnsupportedSourceId = id });
+                return null;
+            }
+
+            // Keep the existing first-error order for malformed declarations.
             RejectUnknown(
                 properties,
                 path,

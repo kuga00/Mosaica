@@ -550,6 +550,86 @@ public sealed class MapLoadNotificationTests
             finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Theory]
+    [InlineData("raster.overlay", "raster.overlay")]
+    [InlineData("raster overlay", null)]
+    public Task UnsupportedSourceIsReportedOnlyForTheCurrentStyle(string id, string? expectedId) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            // One vector line in layer "v", drawn from the center to the right.
+            byte[] tile = [26, 23, 120, 2, 10, 1, 118, 18, 13, 24, 2, 34, 9, 9, 128, 32, 128, 32, 10, 128, 8, 0, 40, 128, 32];
+            var handler = new Handler((_, _) => new(HttpStatusCode.OK) { Content = new ByteArrayContent(tile) });
+            using var client = new HttpClient(handler);
+            var options = new MapStyleLoadOptions { HttpClient = client };
+            var map = new MapControl();
+            var model = map.Map;
+            var window = TestWindow(map);
+            var states = Observe(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(LineStyleWithRaster(id), options: options));
+                await Pump(window, () => model.LoadState == MapLoadState.PartiallyLoaded);
+                var failure = Assert.Single(model.LoadFailures);
+                Assert.Equal(MapLoadFailureKind.Source, failure.Kind);
+                Assert.Equal(expectedId, failure.SourceId);
+                Assert.Equal("A map source could not be opened.", failure.Reason);
+                Assert.True(handler.Calls > 0);
+                Assert.True(map.CompositionDrawnRevisionForTesting > 0);
+
+                map.SetMapStyle(MapStyle.Parse(LineStyleWithRaster(null), options: options));
+                await Pump(window, () => model.LoadState == MapLoadState.Loaded);
+                Assert.Same(model, map.Map);
+                Assert.Empty(model.LoadFailures);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.PartiallyLoaded, MapLoadState.Loading, MapLoadState.Loaded }, states);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Fact]
+    public Task UnsupportedSourceDoesNotMakeSettledNoDataFail() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var handler = new Handler((_, _) => new(HttpStatusCode.NotFound));
+            using var client = new HttpClient(handler);
+            var options = new MapStyleLoadOptions { HttpClient = client };
+            var map = new MapControl();
+            var model = map.Map;
+            var window = TestWindow(map);
+            var states = Observe(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(LineStyleWithRaster(null), options: options));
+                await Pump(window, () => states.Count >= 2 && model.LoadState != MapLoadState.Loading);
+                Assert.Equal(MapLoadState.Loaded, model.LoadState);
+                Assert.Empty(model.LoadFailures);
+                Assert.True(handler.Calls > 0);
+                var calls = handler.Calls;
+                var drawn = map.CompositionDrawnRevisionForTesting;
+                states.Clear();
+
+                map.SetMapStyle(MapStyle.Parse(LineStyleWithRaster("raster"), options: options));
+                await Pump(window, () => states.Count >= 2 && model.LoadState != MapLoadState.Loading);
+                Assert.DoesNotContain(MapLoadState.Failed, states);
+                Assert.True(map.CompositionDrawnRevisionForTesting > drawn);
+                Assert.True(handler.Calls > calls);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    private static string LineStyleWithRaster(string? id)
+    {
+        var sources = "\"roads\":" + TileSource;
+        var layers = """{"id":"road","type":"line","source":"roads","source-layer":"v"}""";
+        if (id is not null)
+        {
+            sources += $$""","{{id}}":{"type":"raster","tileSize":256}""";
+            layers += $$""",{"id":"overlay","type":"raster","source":"{{id}}"}""";
+        }
+        return $$"""{"version":8,"sources":{ {{sources}} },"layers":[{{layers}}]}""";
+    }
+
     private static string VectorStyle(string source, bool background = false) =>
         "{\"version\":8,\"sources\":{\"roads\":" + source + "},\"layers\":["
         + (background ? """{"id":"bg","type":"background","paint":{"background-color":"#123456"}},""" : "")

@@ -229,9 +229,9 @@ public sealed class S8bStraightLineTextTests
     [Fact]
     public async Task A2_LineTextRejectsEmptyMultilineShortAndDegenerateGeometry()
     {
-        static async Task<int> RunAsync(string text, IReadOnlyList<IReadOnlyList<TileLocalPoint>> parts)
+        static async Task<int> RunAsync(string text, IReadOnlyList<IReadOnlyList<TileLocalPoint>> parts, int maxWidth = 0)
         {
-            await using var runtime = CreateRuntime(text, "");
+            await using var runtime = CreateRuntime(text, "", maxWidth: maxWidth);
             using var prepared = Prepare(runtime, new MvtLineGeometry(parts));
             return new PointLabelCandidatePlanner(runtime).PrepareFrame(
                 [new VisiblePreparedSymbolTile(prepared, new TilePlacement(prepared.Tile, 0))],
@@ -256,6 +256,9 @@ public sealed class S8bStraightLineTextTests
 
         Assert.Equal(0, await RunAsync(string.Empty, [longPart]));
         Assert.Equal(0, await RunAsync("A\nA", [longPart]));
+        // Line placement retains Mosaica 357469d's width limit, not point wrapping.
+        Assert.Equal(0, await RunAsync("Turkmenistan", [longPart], 2));
+        Assert.True(await RunAsync("Turkmenistan", [longPart], 10) > 0);
         Assert.Equal(0, await RunAsync("A", [shortPart]));
         Assert.Equal(0, await RunAsync("A", [degenerate]));
 
@@ -1458,14 +1461,15 @@ public sealed class S8bStraightLineTextTests
         string extraLayout = "",
         IRuntimeDiagnosticSink? sink = null,
         Action<IReadOnlyList<string>, int>? ensureObserver = null,
-        string symbolPlacement = "line")
+        string symbolPlacement = "line",
+        int maxWidth = 0)
     {
         var placementJson = System.Text.Json.JsonSerializer.Serialize(symbolPlacement);
         var json = string.Concat(
             "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
             "{\"id\":\"line\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
             "\"layout\":{\"symbol-placement\":", placementJson, ",\"text-field\":", System.Text.Json.JsonSerializer.Serialize(text),
-            ",\"text-font\":[\"A\"],\"text-size\":24,\"text-line-height\":1,\"text-max-width\":0,\"icon-image\":",
+            ",\"text-font\":[\"A\"],\"text-size\":24,\"text-line-height\":1,\"text-max-width\":", maxWidth, ",\"icon-image\":",
             icon == "camera"
                 ? "{\"stops\":[[0,\"a\"],[10,\"b\"]]}"
                 : System.Text.Json.JsonSerializer.Serialize(icon),

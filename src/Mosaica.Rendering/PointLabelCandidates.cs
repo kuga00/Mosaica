@@ -501,6 +501,7 @@ internal sealed class PositionedGlyph
 /// <summary>Optional deterministic seams used by the acceptance tests.</summary>
 internal sealed class PointLabelCandidatePlannerTestHooks
 {
+    internal Action? PointBreakCompared { get; init; }
     internal Action? BeforeFrameStyleEvaluation { get; init; }
     internal Action? BeforeRetry { get; init; }
     internal Action<PreparedSymbolTileData>? BeforePreparedCandidateCommit { get; init; }
@@ -523,7 +524,7 @@ internal sealed class PointLabelCandidatePlannerTestHooks
 }
 
 /// <summary>Builds backend-neutral point text candidates from ready glyphs.</summary>
-internal sealed class PointLabelCandidatePlanner
+internal sealed partial class PointLabelCandidatePlanner
 {
     private readonly SymbolPreparationRuntime _runtime;
     private readonly PointLabelCandidatePlannerTestHooks? _testHooks;
@@ -4214,7 +4215,9 @@ internal sealed class PointLabelCandidatePlanner
         }
 
         var shapingSize = style.ShapingTextSize ?? style.TextSize;
-        var lines = WrapLines(drawable, style.TextMaxWidth * shapingSize, shapingSize / 24.0, style.TextLetterSpacing * shapingSize);
+        var lines = label.Geometry.IsLine
+            ? WrapLines(drawable, style.TextMaxWidth * shapingSize, shapingSize / 24.0, style.TextLetterSpacing * shapingSize)
+            : WrapPointText(text.ResolvedText, drawable, style.TextMaxWidth, style.TextLetterSpacing);
         if (lines.Count == 0) return false;
         if (text.Vertical)
             return TryBuildVerticalPointLayout(label, style, groupId, placement, viewport, projector,
@@ -4266,6 +4269,10 @@ internal sealed class PointLabelCandidatePlanner
                 var logicalLeft = glyphIndex == 0 ? 0.0 : -letterGap / 2.0;
                 var logicalRight = item.Glyph.Advance * scale
                     + (glyphIndex == line.Count - 1 ? 0.0 : letterGap / 2.0);
+                // Tight tracking can consume the entire cell inside an unbroken word.
+                // Preserve its center without moving the ink or changing the pen advance.
+                if (!label.Geometry.IsLine && logicalRight < logicalLeft)
+                    logicalLeft = logicalRight = (logicalLeft + logicalRight) / 2;
                 baselineRecords.Add(new BaselineRecord(
                     item.CodePoint,
                     item.Glyph,

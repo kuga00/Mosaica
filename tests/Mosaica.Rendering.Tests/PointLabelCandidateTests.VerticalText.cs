@@ -81,7 +81,7 @@ public sealed partial class PointLabelCandidateTests
     [InlineData("𠮷野", true)]
     public async Task VerticalPointOrientationIsChosenBeforeRequestingGlyphs(string text, bool vertical)
     {
-        await using var runtime = CreateRuntimeFromStyle(StyleJson(text, "", VerticalPointLayout), VerticalGlyph);
+        await using var runtime = CreateRuntimeFromStyle(StyleJson(text, "", VerticalPointLayout, textMaxWidthJson: "10"), VerticalGlyph);
         using var tile = Prepare(runtime, text);
         var preparedText = Assert.Single(tile.Labels).Text!;
         Assert.Equal(vertical, preparedText.Vertical);
@@ -104,10 +104,11 @@ public sealed partial class PointLabelCandidateTests
         using var tile = Prepare(runtime, text);
         var layout = Assert.Single(BuildVerticalCandidates(runtime, tile).Candidates).Layout;
         var glyphs = layout.CurvedGlyphs!;
-        Assert.Equal([0, 0, 0, 1, 1], glyphs.Select(glyph => glyph.Glyph.LineIndex).ToArray());
+        // The only interior break is after 日; NBSP stays inside the second column.
+        Assert.Equal([0, 1, 1, 1, 1], glyphs.Select(glyph => glyph.Glyph.LineIndex).ToArray());
         Assert.Equal([0.0, 0.0, 90.0, 0.0, 0.0], glyphs.Select(glyph => glyph.RotationDegreesScreen).ToArray());
-        Assert.Equal([56.0, 48.0], layout.LineWidths);
-        Assert.Equal(24, glyphs[1].BaselineX - glyphs[3].BaselineX, 8);
+        Assert.Equal([24.0, 80.0], layout.LineWidths);
+        Assert.Equal(24, glyphs[0].BaselineX - glyphs[4].BaselineX, 8);
     }
 
     [Theory]
@@ -167,7 +168,7 @@ public sealed partial class PointLabelCandidateTests
     public async Task VerticalPointAnchorRotatesTheNonSquareEnvelopeWithoutChangingTheAnchor(string anchor, double ax, double ay)
     {
         const string text = "日本語\n字";
-        var style = StyleJson(text, "", VerticalPointLayout + $",\"text-anchor\":\"{anchor}\"");
+        var style = StyleJson(text, "", VerticalPointLayout + $",\"text-anchor\":\"{anchor}\"", textMaxWidthJson: "10");
         await using var runtime = CreateRuntimeFromStyle(style, VerticalGlyph);
         using var tile = Prepare(runtime, text);
         var point = Assert.Single(BuildVerticalCandidates(runtime, tile).Candidates);
@@ -186,7 +187,7 @@ public sealed partial class PointLabelCandidateTests
     public async Task VerticalPointCollisionUsesOnlyTheVerticalCandidate()
     {
         const string text = "日本語";
-        var style = StyleJson(text, "", VerticalPointLayout + """, "text-anchor":"top-left","symbol-sort-key":1""");
+        var style = StyleJson(text, "", VerticalPointLayout + """, "text-anchor":"top-left","symbol-sort-key":1""", textMaxWidthJson: "10");
         await using var runtime = CreateRuntimeFromStyle(style, VerticalGlyph);
         using var tile = Prepare(runtime, text);
         var candidates = BuildVerticalCandidates(runtime, tile).Candidates.Select(item => item.Candidate).ToArray();

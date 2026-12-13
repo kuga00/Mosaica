@@ -3944,8 +3944,8 @@ public sealed partial class PointLabelCandidateTests
             [new VisiblePreparedSymbolTile(emptyPrepared, new TilePlacement(emptyPrepared.Tile, 0))],
             Viewport(0, new WorldXY(0, 0))).Candidates);
         Assert.Empty(empty.Layout.Glyphs);
-        Assert.Equal(2, empty.Layout.LineWidths.Count);
-        Assert.Equal(48, empty.Candidate.CollisionBounds.Bottom - empty.Candidate.CollisionBounds.Top, 10);
+        Assert.Single(empty.Layout.LineWidths);
+        Assert.Equal(24, empty.Candidate.CollisionBounds.Bottom - empty.Candidate.CollisionBounds.Top, 10);
     }
 
     [Theory]
@@ -4104,7 +4104,7 @@ public sealed partial class PointLabelCandidateTests
     }
 
     [Fact]
-    public async Task PrepareFrame_UsesHardLfAndTreatsCrAsDrawable()
+    public async Task PrepareFrame_UsesHardLfAndCrWithoutRequestingTheirGlyphs()
     {
         var lookedUp = new List<int>();
         var ensured = new List<int>();
@@ -4137,8 +4137,8 @@ public sealed partial class PointLabelCandidateTests
         var crCandidate = Assert.Single(new PointLabelCandidatePlanner(crRuntime).PrepareFrame(
             new[] { new VisiblePreparedSymbolTile(crPrepared, new TilePlacement(crPrepared.Tile, 0)) },
             Viewport(0, new WorldXY(0, 0))).Candidates);
-        Assert.Equal(3, crCandidate.Layout.Glyphs.Count);
-        Assert.Contains(0x000D, lookedUp);
+        Assert.Equal([0, 1], crCandidate.Layout.Glyphs.Select(g => g.LineIndex));
+        Assert.DoesNotContain(0x000D, lookedUp);
     }
 
     [Fact]
@@ -4161,14 +4161,14 @@ public sealed partial class PointLabelCandidateTests
             new[] { new VisiblePreparedSymbolTile(emptyPrepared, new TilePlacement(emptyPrepared.Tile, 0)) },
             Viewport(0, new WorldXY(0, 0))).Candidates);
         Assert.Empty(empty.Layout.Glyphs);
-        Assert.Equal(2, empty.Layout.LineWidths.Count);
+        Assert.Single(empty.Layout.LineWidths);
         Assert.Equal(24, empty.Layout.LineAdvance);
     }
 
     [Fact]
-    public async Task PrepareFrame_RechecksSpaceSuffixAndPreservesSpaceOnlyLfLines()
+    public async Task PrepareFrame_BalancesWordsAndPreservesSpaceOnlyLfLines()
     {
-        var style = StyleJson("A BC D\n \nA", "", textMaxWidthJson: "0.9");
+        var style = StyleJson("A BC D\n \nA", "", textMaxWidthJson: "0.7");
         await using var runtime = CreateRuntimeFromStyle(style);
         using var prepared = Prepare(runtime, "A BC D\n \nA");
 

@@ -1982,7 +1982,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             }
             else
             {
-                var resolved = ApplyTransform(textField.Value, transform.Value);
+                var resolved = ResolvePointText(textField.Value, transform.Value);
                 pathScope?.Record(new LabelPathDiagnosticEvent(
                     0,
                     LabelDiagnosticStage.D3Evaluation,
@@ -2434,7 +2434,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             }
             else
             {
-                var resolved = ApplyTransform(textField.Value, transform.Value);
+                var resolved = ResolvePointText(textField.Value, transform.Value);
                 var codePoints = EnumerateScalars(resolved);
                 var vertical = symbol.VerticalPointText && VerticalPointText.HasUprightCharacter(codePoints);
                 if (vertical) codePoints = VerticalPointText.ReplacePunctuation(codePoints);
@@ -2526,6 +2526,13 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
 
         return value.Evaluate(context);
+    }
+
+    // Normalize before both glyph demand and layout; line placement has its own contract.
+    private static string ResolvePointText(string value, SymbolTransform transform)
+    {
+        var text = ApplyTransform(value, transform);
+        return text.Contains('\r') ? text.Replace("\r\n", "\n").Replace('\r', '\n') : text;
     }
 
     private static string ApplyTransform(string value, SymbolTransform transform) => transform switch

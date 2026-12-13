@@ -363,6 +363,98 @@ public sealed class TileSubregionImagesTests
     private static PreparedTileLease<SkiaPreparedTile> Lease(SkiaPreparedTile prepared)
         => new(prepared.Key, _ => new LeaseDrawPin<SkiaPreparedTile>(prepared, static () => { }), static _ => { });
 
+    [Theory]
+    [InlineData(14, 1)]
+    [InlineData(14.5, 1)]
+    [InlineData(15, 1)]
+    [InlineData(15, 2)]
+    public void FillPattern_WorldPhaseAndSinglePeriod(double zoom, int dpi)
+    {
+        var renderer = new SkiaTileRenderer();
+        var tilePixels = 512 << ((int)zoom - 14);
+        var magnification = Math.Pow(2, zoom - Math.Floor(zoom));
+        foreach (var x in new[] { 9000, 9001 })
+        {
+            var placement = new TilePlacement(new TileId(14, x, 7000), 0);
+            using var prepared = PatternTile(placement);
+            using var lease = Lease(prepared);
+            using var missing = SkiaTileLayerRaster.Create(renderer, lease, placement, 0, zoom, dpi, SKColorType.Rgba8888);
+            using var blank = SKBitmap.FromImage(missing);
+            Assert.Equal(0, blank.GetPixel(0, 10).Alpha);
+            Assert.Equal(0, blank.GetPixel(20, 10).Alpha);
+            // Asymmetric five-pixel repeat, including fully transparent texels.
+            var bytes = new byte[5 * dpi * 4];
+            for (int i = 0; i < dpi; i++) bytes[i * 4] = bytes[i * 4 + 3] = 255;
+            prepared.TypedDrawables.Single().BindPattern(new SpriteImageSlice("stripe",
+                SpriteAssetManager.SelectPixelRatio(dpi), dpi, 5 * dpi, 1, bytes, false));
+            using var image = SkiaTileLayerRaster.Create(renderer, lease, placement, 0, zoom, dpi, SKColorType.Rgba8888);
+            using var full = SKBitmap.FromImage(image);
+            for (int i = 0; i < full.Width - 1; i++)
+            {
+                var phase = (x * tilePixels * dpi + (i + .5) / magnification - .5) % (5 * dpi);
+                var distance = Math.Min(5 * dpi - phase, Math.Max(0, phase - (dpi - 1)));
+                var expected = 128 * Math.Max(0, 1 - distance);
+                Assert.InRange(Math.Abs(full.GetPixel(i, 10).Alpha - expected), 0, 2);
+            }
+            if (zoom != 15) continue;
+            var region = Layout(1, 1, zoom, dpi);
+            using var part = SkiaTileLayerRaster.CreateSubregionGroup(renderer, lease, placement, [0], region, SKColorType.Rgba8888);
+            using var pixels = SKBitmap.FromImage(part);
+            for (int i = 0; i < 512 * dpi; i++)
+                Assert.Equal(full.GetPixel(512 * dpi + i, 512 * dpi + 10),
+                    pixels.GetPixel(TileSubregionLayout.Gutter + i, TileSubregionLayout.Gutter + 10));
+        }
+    }
+
+    [Fact]
+    public void FillPattern_AsymmetricRepeatContinuesAcrossFourTileCorners()
+    {
+        var renderer = new SkiaTileRenderer();
+        var bytes = new byte[5 * 3 * 4];
+        for (int i = 0; i < 15; i++)
+        {
+            bytes[4 * i + i % 3] = 255;
+            bytes[4 * i + 3] = 255;
+        }
+        // Offset one cell so both axes affect the expected color.
+        bytes[0] = 0;
+        bytes[1] = 255;
+        var slice = new SpriteImageSlice("stripe", SpritePixelRatio.OneX, 1, 5, 3, bytes, false);
+        foreach (var x in new[] { 9000, 9001 })
+        foreach (var y in new[] { 7000, 7001 })
+        {
+            var placement = new TilePlacement(new TileId(14, x, y), 0);
+            using var prepared = PatternTile(placement);
+            prepared.TypedDrawables.Single().BindPattern(slice);
+            using var lease = Lease(prepared);
+            using var image = SkiaTileLayerRaster.Create(renderer, lease, placement, 0, 14, 1, SKColorType.Rgba8888);
+            using var pixels = SKBitmap.FromImage(image);
+            for (int i = 0; i < 10; i++)
+            for (int j = 0; j < 6; j++)
+            {
+                var px = x == 9000 ? 511 - i : i;
+                var py = y == 7000 ? 511 - j : j;
+                var offset = 4 * (((y * 512 + py) % 3) * 5 + (x * 512 + px) % 5);
+                Assert.Equal(new SKColor(bytes[offset], bytes[offset + 1], bytes[offset + 2], 128),
+                    pixels.GetPixel(px, py));
+            }
+        }
+    }
+
+    private static SkiaPreparedTile PatternTile(TilePlacement placement)
+    {
+        var style = StyleCompiler.Compile("""
+            {"version":8,"sources":{"s":{"type":"vector","tiles":["unused"]}},"layers":[
+            {"id":"pattern","type":"fill","source":"s","source-layer":"land",
+             "paint":{"fill-pattern":"stripe","fill-color":"#00ff00","fill-opacity":0.5}}]}
+            """);
+        var path = new SKPath();
+        path.AddRect(new SKRect(0, 0, 512, 512));
+        return new SkiaPreparedTile(new PreparedTileKey("s", placement.Tile, default, style.Revision, RenderBackendKind.Skia),
+            [new SkiaPreparedDrawable(style.Layers.Single(), [new SkiaExtentBatch(512,
+                [new SkiaPreparedFeature(MvtGeometryKind.Polygon, [path], null, null)])])]);
+    }
+
     private static SkiaPreparedTile Prepare()
     {
         var style = StyleCompiler.Compile("""

@@ -88,6 +88,32 @@ internal sealed class SkiaPreparedDrawable : IPreparedDrawable
     public CompiledLayer Layer { get; }
     public IReadOnlyList<SkiaExtentBatch> Batches { get; }
     public IReadOnlyList<SkiaExtentBatch> ExtentBatches => Batches;
+
+    // Prepared tiles may be shared by frames at different display scales.
+    // Publish immutable atlas slices, never native paints or shaders.
+    private SpriteImageSlice? _oneX, _twoX;
+
+    internal bool HasPatternCandidates(double zoom)
+    {
+        if (!Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom))
+            return Batches.Any(static batch => batch.Features.Count != 0);
+
+        var bucketZoom = Math.Floor(zoom);
+        return Batches.Any(batch => batch.Features.Any(feature => MatchesBucket(feature, bucketZoom)));
+    }
+
+    internal bool MatchesBucket(SkiaPreparedFeature feature, double bucketZoom) =>
+        feature.FilterFeature is { } original && Layer.MatchesAtBucketZoom(original, bucketZoom);
+
+    internal void BindPattern(SpriteImageSlice slice)
+    {
+        if (slice.RequestedRatio == SpritePixelRatio.OneX) Volatile.Write(ref _oneX, slice);
+        else Volatile.Write(ref _twoX, slice);
+    }
+
+    internal SpriteImageSlice? PatternAt(double deviceScale) =>
+        SpriteAssetManager.SelectPixelRatio(deviceScale) == SpritePixelRatio.OneX
+            ? Volatile.Read(ref _oneX) : Volatile.Read(ref _twoX);
 }
 
 /// <summary>

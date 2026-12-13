@@ -167,6 +167,8 @@ public sealed class StyleCompilerB1Tests
                 }
 
                 var skipLayer = paint.Any(property => property.Key == "fill-pattern"
+                    && (layer["type"]?.GetValue<string>() != "fill" || property.Value is not JsonValue value
+                        || !value.TryGetValue<string>(out var name) || string.IsNullOrWhiteSpace(name))
                     || property.Key == "line-gap-width" && !(layer["type"]?.GetValue<string>() == "line"
                         && property.Value is JsonValue number && number.TryGetValue<double>(out var gap)
                         && double.IsFinite(gap) && gap == 0));

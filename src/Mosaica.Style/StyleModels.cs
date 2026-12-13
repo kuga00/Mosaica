@@ -299,7 +299,8 @@ internal sealed class CompiledLayer
         StyleValue<StyleColor> color,
         StyleValue<double> opacity,
         StyleValue<StyleColor> outlineColor,
-        int documentLayerIndex = -1)
+        int documentLayerIndex = -1,
+        string? fillPattern = null)
     {
         var fill = TryCreateConstantFill(color, opacity, outlineColor);
         return new CompiledLayer(
@@ -323,8 +324,10 @@ internal sealed class CompiledLayer
             null,
             null,
             null,
-            documentLayerIndex);
+            documentLayerIndex) { FillPattern = fillPattern };
     }
+
+    internal string? FillPattern { get; private init; }
 
     internal static CompiledLayer CreateLine(
         string id,

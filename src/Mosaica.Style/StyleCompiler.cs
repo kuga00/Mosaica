@@ -662,7 +662,8 @@ internal static class StyleCompiler
                 parsed.Color,
                 parsed.Opacity,
                 parsed.OutlineColor,
-                documentLayerIndex);
+                documentLayerIndex,
+                parsed.Pattern);
         }
 
         if (type == StyleLayerType.Symbol)
@@ -1787,6 +1788,7 @@ internal static class StyleCompiler
         var color = StyleValue<StyleColor>.Constant(Black);
         var outline = StyleValue<StyleColor>.Constant(Black);
         var opacity = StyleValue<double>.Constant(1.0);
+        string? pattern = null;
         var hasColor = false;
         foreach (var property in paint.EnumerateObject())
         {
@@ -1841,6 +1843,10 @@ internal static class StyleCompiler
                         $"Paint property '{property.Name}' is unsupported; the layer was skipped.");
                     skipLayer = true;
                     break;
+                case "fill-pattern" when property.Value.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(property.Value.GetString()):
+                    pattern = property.Value.GetString();
+                    break;
                 case "fill-pattern":
                 case "line-gap-width":
                     AddSkipLayerDiagnostic(
@@ -1871,7 +1877,7 @@ internal static class StyleCompiler
             outline = color;
         }
 
-        return new ParsedFillPaint(color, opacity, outline);
+        return new ParsedFillPaint(color, opacity, outline, pattern);
     }
 
     private static ParsedLinePaint ParseLinePaint(
@@ -3459,7 +3465,8 @@ internal static class StyleCompiler
     private readonly record struct ParsedFillPaint(
         StyleValue<StyleColor> Color,
         StyleValue<double> Opacity,
-        StyleValue<StyleColor> OutlineColor)
+        StyleValue<StyleColor> OutlineColor,
+        string? Pattern = null)
     {
         internal static ParsedFillPaint Default => new(
             StyleValue<StyleColor>.Constant(Black),

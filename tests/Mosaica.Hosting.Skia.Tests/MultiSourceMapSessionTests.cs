@@ -5625,10 +5625,16 @@ public sealed class MultiSourceMapSessionTests
         Assert.Contains(Pixels(labels), static pixel => (pixel >> 24) != 0);
     }
 
-    [Fact]
-    public async Task D0a_TransientSpriteFailureRemainsPartialUntilOwnerInvalidatesAndRetries()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task D0a_TransientSpriteFailureRemainsPartialUntilOwnerInvalidatesAndRetries(bool fillPattern)
     {
-        const string json = """
+        var json = fillPattern ? """
+            {"version":8,"sprite":"opaque-sprite","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"base","type":"fill","source":"a","source-layer":"land"},
+              {"id":"pattern","type":"fill","source":"a","source-layer":"land","paint":{"fill-pattern":"marker"}}]}
+            """ : """
             {"version":8,"sprite":"opaque-sprite","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
               {"id":"fill","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#ff0000"}},
               {"id":"icon","type":"symbol","source":"a","source-layer":"land","layout":{"icon-image":"marker"}}]}
@@ -9121,11 +9127,12 @@ public sealed class MultiSourceMapSessionTests
 
     private sealed class MixedGeometrySource(string id) : IMvtTileSource
     {
+        internal bool WetlandOnRight { get; init; }
         public MvtTileSourceDescriptor Descriptor { get; } =
             new(id, new TilePyramidSpec(0, 4, wrapX: true));
         public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) =>
             ValueTask.FromResult<MvtFetchResult>(MvtFetchResult.FromData(tile, MvtTile(
-                "land", 512,
+                WetlandOnRight && tile.X >= 4 ? "wetland" : "land", 512,
                 MvtFeature(3,
                 [
                     MoveTo(1), ZigZag(1), ZigZag(1),
@@ -9332,6 +9339,120 @@ public sealed class MultiSourceMapSessionTests
         {
             Assert.True(_pending.TryDequeue(out var source));
             source.TrySetResult(result);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, "marker")]
+    [InlineData(1.5, "marker")]
+    [InlineData(1, "missing")]
+    [InlineData(1, null)]
+    public async Task FillPattern_OnlyReadyLayersEnterRetainedGeometry(double dpi, string? name)
+    {
+        const string baseLayer = """{"id":"base","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#ff0000"}}""";
+        var pattern = $$$"""{"id":"pattern","type":"fill","source":"a","source-layer":"land","paint":{"fill-pattern":"{{{name}}}"}}""";
+        var onlyPattern = name == "marker" && dpi == 1;
+        var layers = name is null ? baseLayer : onlyPattern ? pattern : baseLayer + "," + pattern;
+        var json = $$$"""
+            {"version":8,"sprite":"opaque-sprite","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[{{{layers}}}]}
+            """;
+        var context = StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var resolver = new DelayedPatternResolver();
+        var viewport = new ViewportSnapshot(HeadlessRenderTests.Viewport().Camera, new ViewportMetrics(new SizeD(320, 240), dpi));
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a"))]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        using var first = await AcquireAsync(session, f => f.IsComplete == (name is null));
+        var before = onlyPattern ? new SKColor(0, 0, 0, 0) : SKColors.Red;
+        if (onlyPattern) Assert.Empty(first.Items);
+        Assert.Equal(before, Pixel(first));
+        Assert.All(first.Items, item => Assert.Equal(0, item.DocumentLayerIndex));
+        if (name is null)
+        {
+            Assert.Empty(resolver.Requests);
+            return;
+        }
+        resolver.Release.SetResult(true);
+        using var final = await AcquireAsync(session, f => f.IsComplete);
+        Assert.True(final.InvalidationSequence > first.InvalidationSequence);
+        var expected = name == "marker" ? SKColors.White : SKColors.Red;
+        Assert.Equal(expected, Pixel(final));
+        Assert.Equal(before, Pixel(first));
+        // A completed submission cannot be acquired twice. Pan slightly to
+        // request a fresh frame backed by the same sprite atlas.
+        var center = viewport.Camera.CenterWorld;
+        var moved = new ViewportSnapshot(new CameraState(new WorldXY(center.X + 1, center.Y),
+            viewport.Camera.Zoom, 0, Insets.Zero), viewport.Metrics);
+        session.SetViewport(moved);
+        using var again = await AcquireAsync(session, f => f.IsComplete && f.Viewport == moved);
+        Assert.Equal(expected, Pixel(again));
+        Assert.Equal(2, resolver.Requests.Count);
+        Assert.All(resolver.Requests, ratio => Assert.Equal(dpi == 1 ? SpritePixelRatio.OneX : SpritePixelRatio.TwoX, ratio));
+
+        static SKColor Pixel(MultiSourceMapFrame frame)
+        {
+            using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+            surface.Canvas.Clear(SKColors.Transparent);
+            frame.Render(surface);
+            using var image = surface.OwnedSurface!.Snapshot();
+            using var pixels = SKBitmap.FromImage(image);
+            return pixels.GetPixel(image.Width / 2, image.Height / 2);
+        }
+    }
+
+    [Theory]
+    [InlineData("wetland", "", false)]
+    [InlineData("land", """, "filter":["==","kind","wetland"]""", false)]
+    [InlineData("land", """, "filter":[">=",["zoom"],3.25]""", false)]
+    [InlineData("wetland", "", true)]
+    public async Task FillPattern_OnlyRequestsForMatchingTiles(string layer, string filter, bool wetlandOnRight)
+    {
+        var json = $$$"""
+            {"version":8,"sprite":"opaque-sprite","sources":{"a":{"type":"vector","tiles":["x"]}},"layers":[
+              {"id":"base","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#ff0000"}},
+              {"id":"pattern","type":"fill","source":"a","source-layer":"{{{layer}}}"{{{filter}}},"paint":{"fill-pattern":"marker"}}]}
+            """;
+        var context = StyleDocumentContext.Load(System.Text.Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        Assert.Equal(2, context.Style.Layers.Count);
+        var resolver = new DelayedPatternResolver();
+        var viewport = new ViewportSnapshot(new CameraState(new WorldXY(0, WebMercator.WorldExtentMeters / 8),
+            3.5, 0, Insets.Zero), new ViewportMetrics(new SizeD(320, 240), 1));
+        await using var session = new MultiSourceMapSession(viewport);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, resolver),
+            [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new MixedGeometrySource("a") { WetlandOnRight = wetlandOnRight })]);
+        session.Start();
+        await WaitForAllBranchOutcomesAsync(session);
+        using var first = await AcquireAsync(session, f => f.Items.Count > 0);
+        Assert.Equal(!wetlandOnRight, first.IsComplete);
+        using var surface = SkiaRenderSurface.CreateOwned(viewport.Metrics);
+        first.Render(surface);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var pixels = SKBitmap.FromImage(image);
+        Assert.Equal(SKColors.Red, pixels.GetPixel(80, 120));
+        if (!wetlandOnRight)
+        {
+            Assert.Empty(resolver.Requests);
+            return;
+        }
+        resolver.Release.SetResult(true);
+        using var final = await AcquireAsync(session, f => f.IsComplete);
+        Assert.Contains(final.Items, item => item.DocumentLayerIndex == 1 && item.Placement.Tile.X == 4);
+        Assert.Equal(2, resolver.Requests.Count);
+    }
+
+    private sealed class DelayedPatternResolver : IStyleAssetResolver
+    {
+        internal readonly ConcurrentQueue<SpritePixelRatio> Requests = new();
+        internal readonly TaskCompletionSource<bool> Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
+            => throw new InvalidOperationException();
+        public async ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken)
+        {
+            Requests.Enqueue(request.PixelRatio);
+            await Release.Task.WaitAsync(cancellationToken);
+            return await new FoundGlyphAndSpriteResolver().ResolveAsync(request, cancellationToken);
         }
     }
 

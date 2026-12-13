@@ -285,7 +285,7 @@ public sealed class StyleCompilerS1bTests
     [Theory]
     [InlineData("paint", "{\"fill-antialias\":false}", DiagnosticDisposition.DefaultProperty, true)]
     [InlineData("paint", "{\"line-blur\":1}", DiagnosticDisposition.DefaultProperty, true)]
-    [InlineData("paint", "{\"fill-pattern\":\"x\"}", DiagnosticDisposition.SkipLayer, false)]
+    [InlineData("paint", "{\"fill-pattern\":[\"get\",\"x\"]}", DiagnosticDisposition.SkipLayer, false)]
     [InlineData("paint", "{\"made-up\":1}", DiagnosticDisposition.SkipLayer, false)]
     [InlineData("paint", "{\"fill-translate\":[1,2],\"fill-translate-anchor\":\"map\"}", DiagnosticDisposition.SkipLayer, false)]
     public void PaintAndLayoutProperties_UseIndividualRecovery(

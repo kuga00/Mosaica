@@ -297,8 +297,10 @@ public sealed class StyleCompilerS2Tests
     }
 
     private static bool IsUnsupportedPaint(JsonObject layer, KeyValuePair<string, JsonNode?> property) =>
-        property.Key == "fill-pattern" || property.Key == "line-gap-width"
-        && layer["type"]?.GetValue<string>() != "line";
+        property.Key == "fill-pattern"
+            && (layer["type"]?.GetValue<string>() != "fill" || property.Value is not JsonValue value
+                || !value.TryGetValue<string>(out var name) || string.IsNullOrWhiteSpace(name))
+        || property.Key == "line-gap-width" && layer["type"]?.GetValue<string>() != "line";
 
     [Fact]
     public void FilterDiagnosticsFollowPropertyOccurrenceOrderAndLayerIsSkippedOnce()
@@ -309,7 +311,7 @@ public sealed class StyleCompilerS2Tests
               "sources": {"source": {"type": "vector", "tiles": ["x"]}},
               "layers": [
                 {"id":"bad-a", "type":"fill", "source":"source", "source-layer":"features",
-                 "paint":{"fill-pattern":"pattern"},
+                 "paint":{"fill-pattern":["get","pattern"]},
                  "filter":["nonsense-op"]},
                 {"id":"good-a", "type":"fill", "source":"source", "source-layer":"features"}
               ]
@@ -328,7 +330,7 @@ public sealed class StyleCompilerS2Tests
               "layers": [
                 {"id":"bad-b", "type":"fill", "source":"source", "source-layer":"features",
                  "filter":["nonsense-op"],
-                 "paint":{"fill-pattern":"pattern"}},
+                 "paint":{"fill-pattern":["get","pattern"]}},
                 {"id":"good-b", "type":"fill", "source":"source", "source-layer":"features"}
               ]
             }

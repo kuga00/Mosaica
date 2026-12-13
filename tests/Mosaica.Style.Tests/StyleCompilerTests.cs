@@ -407,11 +407,22 @@ public class StyleCompilerTests
     }
 
     [Fact]
+    public void FillPattern_AcceptsOnlyNonemptyNames()
+    {
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(",\"paint\":{\"fill-pattern\":\"wetland\"}"));
+        Assert.Empty(style.Diagnostics);
+        Assert.Equal("wetland", Assert.Single(style.Layers).FillPattern);
+        var empty = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(",\"paint\":{\"fill-pattern\":\"\"}"));
+        Assert.Empty(empty.Layers);
+        Assert.Equal(DiagnosticDisposition.SkipLayer, Assert.Single(empty.Diagnostics).Disposition);
+    }
+
+    [Fact]
     public void UnknownPaint_HasExactPropertyPathAndCode()
     {
         var style = StyleCompiler.Compile(
             StyleTestData.StyleWithLayerFields(
-                ",\"paint\":{\"fill-pattern\":\"x\"}"));
+                ",\"paint\":{\"fill-pattern\":[\"get\",\"x\"]}"));
 
         var diagnostic = Assert.Single(style.Diagnostics);
         Assert.Equal(StyleErrorCode.Unsupported, diagnostic.Code);
@@ -621,7 +632,7 @@ public class StyleCompilerTests
     }
 
     [Theory]
-    [InlineData(",\"paint\":{\"fill-pattern\":\"x\"}", DiagnosticDisposition.SkipLayer, false)]
+    [InlineData(",\"paint\":{\"fill-pattern\":[\"get\",\"x\"]}", DiagnosticDisposition.SkipLayer, false)]
     [InlineData(",\"paint\":{\"made-up\":1}", DiagnosticDisposition.SkipLayer, false)]
     [InlineData(",\"layout\":{\"line-cap\":\"round\"}", DiagnosticDisposition.DefaultProperty, true)]
     public void UnsupportedPaintOrLayoutProperty_IsRejected(

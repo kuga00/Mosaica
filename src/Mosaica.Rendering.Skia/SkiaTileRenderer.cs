@@ -509,7 +509,10 @@ internal sealed partial class SkiaTileRenderer :
                     frame.Surface.Adapter.Concat(transform.Matrix);
                     var clip = transform.GeometryClip;
                     frame.Surface.Adapter.ClipRect(clip.Left, clip.Top, clip.Right, clip.Bottom);
-                    DrawBatch(transform, frame.Surface.Adapter, resources);
+                    if (transform.Drawable.Layer.FillPattern is null)
+                        DrawBatch(transform, frame.Surface.Adapter, resources);
+                    else if (transform.Drawable.PatternAt(viewport.Metrics.DeviceScale) is { } slice)
+                        DrawPattern(transform, frame.Surface.Adapter, resources, placement, viewport.Camera.Zoom, slice);
                 }
                 catch (Exception exception)
                 {
@@ -632,8 +635,7 @@ internal sealed partial class SkiaTileRenderer :
     private static IReadOnlyList<ResolvedFeaturePaint> ResolveBatch(SkiaPreparedDrawable drawable,
         SkiaExtentBatch batch, SkiaPaintDescriptor paint, SkiaPaintDescriptor? outline, double zoom)
         => ResolveFeatures(drawable.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
-            ? batch.Features.Where(feature => feature.FilterFeature is { } original
-                && drawable.Layer.MatchesAtBucketZoom(original, Math.Floor(zoom))).ToArray()
+            ? batch.Features.Where(feature => drawable.MatchesBucket(feature, Math.Floor(zoom))).ToArray()
             : batch.Features, paint, outline, drawable.Layer.PaintDependencies.HasFlag(StyleDependencies.Zoom), zoom);
 
     internal sealed class SubregionPaints
@@ -712,6 +714,30 @@ internal sealed partial class SkiaTileRenderer :
         }
 
         return resolved;
+    }
+
+    private static void DrawPattern(PreparedBatchTransform transform, ICanvasAdapter canvas,
+        SkiaGeometryDrawResourceScope resources, TilePlacement placement, double zoom, SpriteImageSlice slice)
+    {
+        // Anchor to the unwrapped world at the integer zoom. The canvas already
+        // applies fractional zoom, DPI, bearing and any subregion translation.
+        var tilePixels = WebMercator.BaseTileSizeLogicalPx * Math.Pow(2, Math.Floor(zoom) - placement.Tile.Z);
+        var texels = tilePixels * slice.PixelRatio;
+        var extent = transform.Batch.Extent * (transform.UseDeviceSpaceGeometry ? (double)transform.LocalScale : 1);
+        var scale = (float)(extent / texels);
+        var matrix = SKMatrix.CreateScaleTranslation(scale, scale,
+            (float)(-(placement.UnwrappedX * texels % slice.PixelWidth) * scale),
+            (float)(-(placement.Tile.Y * texels % slice.PixelHeight) * scale));
+        using var entry = SkiaSpriteImageLease.Entry.Create(slice);
+        using var shader = entry.Image.ToShader(SKShaderTileMode.Repeat, SKShaderTileMode.Repeat,
+            new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None), matrix);
+        using var paint = new SKPaint { IsAntialias = true, Shader = shader };
+        foreach (var resolved in transform.Features)
+        {
+            paint.Color = SKColors.White.WithAlpha((byte)Math.Round(resolved.Paint.Opacity * 255));
+            foreach (var path in resolved.Feature.Paths)
+                DrawPath(path, paint, transform, canvas, resources);
+        }
     }
 
     private static void DrawBatch(

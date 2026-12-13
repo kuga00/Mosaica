@@ -890,6 +890,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             ulong linePromotionDigest = 0;
             LinePhasePresentationToken? linePhaseToken = null;
 
+            FrameAssetDemandReadiness? patterns = null;
             var items = new List<SourceLayerFrameItem<SkiaPreparedTile>>();
             foreach (var (branch, capture) in captures)
             {
@@ -899,6 +900,23 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     foreach (var drawable in pin.Raw.TypedDrawables)
                     {
                         if (!string.Equals(drawable.Layer.SourceId, branch.Binding.Identity.SourceId, StringComparison.Ordinal)) continue;
+                        if (drawable.Layer.FillPattern is { } name)
+                        {
+                            if (!drawable.Layer.IsVisibleAt(viewport.Camera.Zoom) || runtime.SpriteManager is not { } atlas
+                                || !drawable.HasPatternCandidates(viewport.Camera.Zoom))
+                                continue;
+                            var ratio = SpriteAssetManager.SelectPixelRatio(viewport.Metrics.DeviceScale);
+                            if (patterns is null)
+                            {
+                                runtime.EnsureSpriteAtlasRequested(ratio);
+                                patterns = runtime.GetSelectedFrameAssetReadiness([], ratio, false);
+                            }
+                            // Only include a ready layer in the geometry cache key. Arrival
+                            // then changes both the canonical slices and retained groups.
+                            if (!patterns.Value.SpritesResolved || !atlas.TryGetSprite(ratio, name, out var slice))
+                                continue;
+                            drawable.BindPattern(slice);
+                        }
                         items.Add(new SourceLayerFrameItem<SkiaPreparedTile>(
                             new CompositePreparedTileKey(branch.Binding.Identity, ready.Lease.Key),
                             drawable.Layer.DocumentLayerIndex,
@@ -957,11 +975,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         {
                             if (failures is not null)
                             {
-                                notificationSettled &= readiness.NotificationSettled;
+                                notificationSettled &= readiness.NotificationSettled && (patterns?.NotificationSettled ?? true);
                                 if (readiness.GlyphFailed) failures.Add(new(MapLoadFailureKind.Glyph));
-                                if (readiness.SpriteFailed) failures.Add(new(MapLoadFailureKind.Sprite));
+                                if (readiness.SpriteFailed || patterns?.SpriteFailed == true) failures.Add(new(MapLoadFailureKind.Sprite));
                             }
-                            complete = captures.All(static item => item.Capture.IsComplete) && readiness.IsResolved;
+                            complete = captures.All(static item => item.Capture.IsComplete) && readiness.IsResolved
+                                && (patterns?.SpritesResolved ?? true);
                             if (!complete && captures.All(static item => !item.Capture.HasDrawable)
                                 && style.EvaluateBackgrounds(viewport.Camera.Zoom).Length == 0)
                                 throw new FrameAssetsUnavailableException();

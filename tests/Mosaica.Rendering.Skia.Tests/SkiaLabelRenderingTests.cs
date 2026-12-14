@@ -2334,6 +2334,138 @@ public sealed class SkiaLabelRenderingTests
             baselineY,
             0);
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void LocalGlyphSearchOrderAndMetrics(int foundAt)
+    {
+        var names = new List<string?>();
+        var resolver = new SkiaLocalGlyphResolver((name, style, language, cp) =>
+        {
+            Assert.Equal(700, style.Weight);
+            Assert.Equal(SKFontStyleSlant.Italic, style.Slant);
+            Assert.Equal("ja", language);
+            names.Add(name);
+            return names.Count == foundAt ? SKTypeface.Default : null;
+        });
+        var glyph = resolver.Resolve(["Example Bold Italic"], 'A');
+        Assert.Equal(new string?[] { "Example Bold Italic", "Example", null }.Take(foundAt == 0 ? 3 : foundAt), names);
+        if (foundAt == 0) { Assert.Null(glyph); return; }
+        Assert.NotNull(glyph);
+        Assert.True(glyph.Bitmap.IsEmpty);
+        Assert.True(glyph.Advance > 0);
+        Assert.IsType<SkiaLocalFace>(glyph.LocalFace);
+    }
+
+    [Theory]
+    [InlineData(false, 0, 0, 0)]
+    [InlineData(true, 1, 0, 0)]
+    [InlineData(false, 0, 1, 90)]
+    [InlineData(true, 1, 1, -90)]
+    public void LocalGlyphDirectPixelsAndMixedAtlas(bool mixed, double halo, double blur, double rotation)
+    {
+        var resolver = new SkiaLocalGlyphResolver((_, _, _, _) => SKTypeface.Default);
+        var record = resolver.Resolve(["Example"], 'A')!;
+        var command = new LabelGlyphDrawCommand('A', default, 0, 0, record.Width, record.Height,
+            record.Left, record.Top, record.Advance, 0, -17, 0) { LocalFace = record.LocalFace };
+        var placement = new LabelPlacementResult("local", new ScreenPoint(64, 64), 24, 0,
+            LabelColor("#ff0000"), LabelColor("#0000ff"), 0.5, halo, blur,
+            mixed ? [command, Glyph(Enumerable.Repeat((byte)255, 64).ToArray(), 8, 8,
+                width: 8, height: 8, baselineX: -30, baselineY: -4)] : [command],
+            glyphRotations: mixed ? [rotation, 0] : [rotation]);
+        var previous = SkiaTileRenderer.GlyphAtlasSnapshotForTesting;
+        int builds = 0;
+        try
+        {
+            SkiaTileRenderer.GlyphAtlasSnapshotForTesting = _ => builds++;
+            using var plan = Plan(placement);
+            var renderer = new SkiaTileRenderer();
+            var size = new SizeD(128, 128);
+            using var surface = SkiaRenderSurface.CreateOwned(size, 1);
+            surface.Canvas.Clear(SKColors.Transparent);
+            using var frame = renderer.BeginFrame(surface, SkiaTestFixtures.Viewport(size));
+            renderer.DrawLabels(frame, plan);
+            Assert.Equal(mixed ? 1 : 0, builds);
+            using var image = surface.OwnedSurface!.Snapshot();
+            using var pixels = SKBitmap.FromImage(image);
+            Assert.Contains(pixels.Pixels, p => p.Red > 0 && p.Alpha > 90);
+            if (mixed)
+            {
+                var ink = (from y in Enumerable.Range(0, 128)
+                           from x in Enumerable.Range(0, 128)
+                           let p = pixels.GetPixel(x, y)
+                           where p.Red > 80 && p.Alpha > 64
+                           select (x, y)).ToArray();
+                var supplied = ink.Where(p => p.x < 52).ToArray();
+                var local = ink.Where(p => p.x >= 52).ToArray();
+                Assert.NotEmpty(supplied);
+                Assert.NotEmpty(local);
+                Assert.InRange(supplied.Average(p => p.x), 36, 40);
+                Assert.InRange(supplied.Average(p => p.y), 62, 66);
+                // Rotate the expected ink bounds around the baseline, not the
+                // ink center. A missing correction or a missed turn moves both axes.
+                var dx = record.Left + record.Width / 2d;
+                var dy = -record.Top + record.Height / 2d;
+                var cx = 64 + (rotation == 0 ? dx : dy);
+                var cy = 47 + (rotation == 0 ? dy : -dx);
+                Assert.InRange((local.Min(p => p.x) + local.Max(p => p.x)) / 2d, cx - 3, cx + 3);
+                Assert.InRange((local.Min(p => p.y) + local.Max(p => p.y)) / 2d, cy - 3, cy + 3);
+            }
+            if (halo == 0 && blur == 0)
+                Assert.InRange((int)pixels.Pixels.Max(p => p.Alpha), 120, 129);
+            else Assert.Contains(pixels.Pixels, p => p.Blue > 0);
+        }
+        finally { SkiaTileRenderer.GlyphAtlasSnapshotForTesting = previous; }
+    }
+
+    [Fact]
+    public async Task LocalGlyphRetiredFrameStillDrawsAfterInvalidationAndShutdown()
+    {
+        var context = StyleDocumentContext.Load("""
+            {"version":8,"glyphs":"glyphs","sources":{"src":{"type":"vector","tiles":["x"]}},
+            "layers":[{"id":"label","type":"symbol","source":"src","source-layer":"roads",
+            "layout":{"text-field":"東","text-font":["A"]}}]}
+            """u8.ToArray(), new StyleBaseLocation("base"));
+        var size = new SizeD(128, 128);
+        var viewport = SkiaTestFixtures.Viewport(size);
+        LabelGlyphDrawCommand command;
+        await using (var runtime = new SymbolPreparationRuntime(context, new FixtureGlyphResolver([10, 3, 10, 1, 65]),
+            GlyphBitmapLayout.Create(0, 0), () => { }, localGlyphResolver: new SkiaLocalGlyphResolver()))
+        {
+            using var tile = runtime.PrepareTile("src", new(0, 0, 0), new DecodedVectorTile(
+                [new DecodedLayer("roads", 2, 4096, [new DecodedFeature(null,
+                    new MvtPointGeometry([new TileLocalPoint(2048, 2048)]), new Dictionary<string, MvtValue>())])]), new(1));
+            runtime.EnsureFrameAssetDemands([tile], 1);
+            await WaitUntilAsync(() => !runtime.HasAssetWorkInFlight);
+            using (runtime.EnterLocalFrame(tile.Labels)) { }
+            await WaitUntilAsync(() => !runtime.HasAssetWorkInFlight);
+            using var scope = runtime.EnterLocalFrame(tile.Labels);
+            if (!runtime.TryGetGlyph(tile, ["A"], '東', out var glyph))
+            {
+                Assert.False(OperatingSystem.IsWindows(), "Windows must provide a glyph for 東.");
+                Assert.Null(new SkiaLocalGlyphResolver().Resolve(["A"], '東'));
+                return;
+            }
+            command = new('東', default, 0, 0, glyph.Width, glyph.Height, glyph.Left, glyph.Top,
+                glyph.Advance, 0, -17, 0) { LocalFace = glyph.LocalFace };
+            runtime.InvalidateGlyphDemandForTesting(["A"], '東');
+            Assert.False(runtime.TryGetGlyph(tile, ["A"], '東', out _));
+        }
+
+        using var plan = Plan(new LabelPlacementResult("old", new ScreenPoint(64, 64), 24, 0,
+            LabelColor("#ff0000"), LabelColor("#000000"), 1, 0, 0, [command]));
+        var renderer = new SkiaTileRenderer();
+        using var surface = SkiaRenderSurface.CreateOwned(size, 1);
+        surface.Canvas.Clear(SKColors.Transparent);
+        using var frame = renderer.BeginFrame(surface, viewport);
+        renderer.DrawLabels(frame, plan);
+        using var image = surface.OwnedSurface!.Snapshot();
+        using var pixels = SKBitmap.FromImage(image);
+        Assert.Contains(pixels.Pixels, p => p.Alpha > 0);
+    }
+
     private static LabelGlyphDrawCommand MetricsGlyph() =>
         Glyph(Array.Empty<byte>(), bitmapWidth: 0, bitmapHeight: 0);
 

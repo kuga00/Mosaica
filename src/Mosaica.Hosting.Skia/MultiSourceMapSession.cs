@@ -1454,7 +1454,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 () => invalidate(),
                 runtimeBinding.DiagnosticSink,
                 _glyphOptions,
-                spriteOptions: _spriteOptions);
+                spriteOptions: _spriteOptions,
+                localGlyphResolver: new SkiaLocalGlyphResolver());
             RuntimeInvalidationCreatedForTesting?.Invoke(invalidate);
             var preparer = new SkiaSymbolTilePreparer(_renderer, runtime);
             var labelPass = new SkiaLabelFramePass(runtime, _renderer, _lineCandidateHooksForTesting);

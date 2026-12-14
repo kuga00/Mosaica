@@ -2091,7 +2091,7 @@ public sealed partial class PointLabelCandidateTests
                     new FailureInfo("known terminal failure"),
                     StyleAssetRetryDisposition.Terminal,
                     1,
-                    true)
+                    false)
                 : null,
             TryGetGlyph = (_, codePoint) => codePoint < 256
                 ? null

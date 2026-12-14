@@ -45,6 +45,8 @@ internal sealed class GlyphRecord
         Advance = advance;
     }
 
+    internal LocalGlyphFace? LocalFace { get; init; }
+    internal long LocalRevision { get; init; }
     internal uint Id { get; }
     internal ReadOnlyMemory<byte> Bitmap { get; }
     internal int BitmapWidth { get; }

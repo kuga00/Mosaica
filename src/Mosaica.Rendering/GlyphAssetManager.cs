@@ -214,6 +214,16 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         }
     }
 
+    internal void TouchNotFound(PreparedGlyphRequest request, ulong epoch)
+    {
+        if (!TryCreateKey(request.FontStack, request.RepresentativeCodePoint, out var key, out _)) return;
+        lock (_gate)
+        {
+            if (_entries.TryGetValue(key, out var entry) && entry.IsNotFound && entry.FailureEpoch == epoch)
+                TouchReady(key, entry);
+        }
+    }
+
     internal GlyphCallbackFault? AssetCallbackFault
     {
         get { lock (_gate) return _assetCallbackFault; }
@@ -229,6 +239,28 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
     internal bool LifetimeDisposed
     {
         get { lock (_gate) return _lifetimeDisposed; }
+    }
+
+    // Do not pin the range or its bitmaps while the font worker is running.
+    internal object? MissingGeneration(IReadOnlyList<string> stack, int codePoint) =>
+        MissingGeneration(stack, codePoint, out _);
+
+    internal object? MissingGeneration(IReadOnlyList<string> stack, int codePoint, out bool pending)
+    {
+        pending = false;
+        if (!TryCreateKey(stack, codePoint, out var key, out _)) return null;
+        lock (_gate)
+        {
+            if (_controlState == GlyphAssetManagerControlState.Disposed) return null;
+            if (!_entries.TryGetValue(key, out var entry) || entry.State == EntryState.Pending)
+            {
+                pending = _controlState == GlyphAssetManagerControlState.Active;
+                return null;
+            }
+            return entry.IsNotFound || entry.State == EntryState.Ready &&
+                entry.Range is { } range && !range.Glyphs.ContainsKey((uint)codePoint)
+                ? entry.Generation : null;
+        }
     }
 
     internal bool TryGetGlyph(IReadOnlyList<string> fontStack, int codePoint, out GlyphRecord glyph)
@@ -305,7 +337,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
                 }
                 else
                 {
-                    if (entry.State == EntryState.Ready) TouchReady(key, entry);
+                    TouchReady(key, entry);
                     immediate = EntryResult(key, entry, identity);
                 }
             }
@@ -627,6 +659,11 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         }
         else if (result.Kind is GlyphLoadResultKind.NotFound or GlyphLoadResultKind.Failure)
         {
+            if (result.Kind == GlyphLoadResultKind.NotFound)
+            {
+                EvictReadyForPublishLocked(0);
+                entry.ReadyNode = _readyLru.AddLast(key);
+            }
             entry.State = result.Kind == GlyphLoadResultKind.NotFound
                 || result.RetryDisposition == StyleAssetRetryDisposition.Terminal
                     ? EntryState.TerminalFailure
@@ -696,7 +733,8 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
     private bool CanReserve()
     {
         var pending = _entries.Values.Count(e => e.State == EntryState.Pending);
-        var failures = _entries.Values.Count(e => e.State is EntryState.TerminalFailure or EntryState.TransientFailure)
+        var failures = _entries.Values.Count(e => !e.IsNotFound &&
+                e.State is EntryState.TerminalFailure or EntryState.TransientFailure)
             + _entries.Values.Count(e => e.FailureReservation);
         if (pending >= _options.MaxPendingFlights || failures >= _options.MaxFailureStates) return false;
 
@@ -746,21 +784,20 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
     {
         if (incomingCharge < 0 || incomingCharge > _options.MaxReadyBitmapBytes)
             throw new InvalidOperationException("Glyph ready bitmap charge is outside the configured budget.");
-        while ((_entries.Values.Count(static entry => entry.State == EntryState.Ready) >= _options.MaxReadyEntries
-                || _readyBitmapBytes > _options.MaxReadyBitmapBytes - incomingCharge)
-            && _readyLru.First is not null)
+        // Count pressure applies to both positive and negative range results.
+        // A byte-only eviction must leave zero-cost negative results alone.
+        var node = _readyLru.First;
+        while (_readyLru.Count >= _options.MaxReadyEntries ||
+               _readyBitmapBytes > _options.MaxReadyBitmapBytes - incomingCharge)
         {
-            var oldest = _readyLru.First.Value;
-            if (_entries.TryGetValue(oldest, out var entry))
-            {
-                _demandDiagnostics?.RecordGlyphReadyEviction();
-                RemoveEntry(oldest, entry);
-            }
-            else _readyLru.RemoveFirst();
+            if (node is null) throw new InvalidOperationException("Glyph ready cache invariant was violated.");
+            var key = node.Value;
+            node = node.Next;
+            var victim = _entries[key];
+            if (_readyLru.Count < _options.MaxReadyEntries && victim.IsNotFound) continue;
+            if (!victim.IsNotFound) _demandDiagnostics?.RecordGlyphReadyEviction();
+            RemoveEntry(key, victim);
         }
-        if (_entries.Values.Count(static entry => entry.State == EntryState.Ready) >= _options.MaxReadyEntries
-            || _readyBitmapBytes > _options.MaxReadyBitmapBytes - incomingCharge)
-            throw new InvalidOperationException("Glyph ready bitmap charge invariant was violated.");
     }
 
     private static long ComputeReadyBitmapCharge(GlyphRange range)
@@ -966,6 +1003,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         internal bool ReadyReservation;
         internal bool FailureReservation;
         internal long ReadyBitmapCharge;
+        internal readonly object Generation = new();
         internal bool IsNotFound;
         internal AssetRequestIdentity Identity;
     }

@@ -297,6 +297,7 @@ internal sealed class LabelPlacementResult
 /// <summary>An immutable draw payload for one glyph.</summary>
 internal sealed class LabelGlyphDrawCommand
 {
+    internal LocalGlyphFace? LocalFace { get; init; }
     internal LabelGlyphDrawCommand(
         int codePoint,
         ReadOnlyMemory<byte> bitmap,
@@ -993,7 +994,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                 glyph.Glyph.Advance,
                 layout?.CurvedGlyphs is { } curved ? curved[index].BaselineX : glyph.BaselineX,
                 layout?.CurvedGlyphs is { } curvedY ? curvedY[index].BaselineY : glyph.BaselineY,
-                glyph.LineIndex))
+                glyph.LineIndex) { LocalFace = glyph.Glyph.LocalFace })
             .ToArray()
             ?? Array.Empty<LabelGlyphDrawCommand>();
         var icon = payload.IconLayout is null ? null : new LabelIconDrawCommand(payload.IconLayout);

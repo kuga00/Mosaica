@@ -630,6 +630,7 @@ internal sealed partial class PointLabelCandidatePlanner
         internal HashSet<TextBundleKey> Selected { get; } = [];
         internal Dictionary<TextBundleKey, TextWorkingSetAdmission> Admissions { get; } = [];
         internal List<VisibleGlyphDemand> Demands { get; } = [];
+        internal List<PreparedLabelData> Labels { get; } = [];
         internal bool HasKnownGlyphFailure { get; set; }
     }
 
@@ -1095,6 +1096,7 @@ internal sealed partial class PointLabelCandidatePlanner
 
         // The live locals are the frame-local selection snapshot. Keep the
         // same paths, demands, icon intents, draw pins and diagnostic scope.
+        using var localScope = _runtime.EnterLocalFrame(textWorkingSet.Labels);
         using var assetPhaseScope = afterAssetsPrepared?.Invoke(
             _runtime.GetSelectedFrameAssetReadiness(textWorkingSet.Demands, spriteRatio, textWorkingSet.HasKnownGlyphFailure));
 
@@ -1699,7 +1701,7 @@ internal sealed partial class PointLabelCandidatePlanner
                 if (!style.TextOptional)
                 {
                     prerequisitesSettled = request is not null
-                        && _runtime.TryGetGlyphFailure(request, out _);
+                        && _runtime.MissingGlyphSettled(request, unresolvedCodePoint);
                 }
             }
 
@@ -2713,6 +2715,8 @@ internal sealed partial class PointLabelCandidatePlanner
             prerequisiteSnapshotDigest = HashUInt64(unchecked((ulong)glyph.Left), prerequisiteSnapshotDigest);
             prerequisiteSnapshotDigest = HashUInt64(unchecked((ulong)glyph.Top), prerequisiteSnapshotDigest);
             prerequisiteSnapshotDigest = HashUInt64(glyph.Advance, prerequisiteSnapshotDigest);
+            if (glyph.LocalFace is not null)
+                prerequisiteSnapshotDigest = HashUInt64((ulong)glyph.LocalRevision, prerequisiteSnapshotDigest);
             foreach (var value in glyph.Bitmap.Span)
             {
                 prerequisiteSnapshotDigest ^= value;
@@ -2808,6 +2812,12 @@ internal sealed partial class PointLabelCandidatePlanner
         var vertical = label.Layer.Symbol!.VerticalLineText && VerticalPointText.HasUprightCharacter(text.CodePoints)
             ? BuildVerticalLineShape(prepared, text, drawable, scale, letterGap, out missingVerticalCodePoint)
             : null;
+        if (vertical is not null)
+        {
+            prerequisiteSnapshotDigest = HashUInt64(1, prerequisiteSnapshotDigest);
+            foreach (var item in vertical.Glyphs)
+                prerequisiteSnapshotDigest = HashUInt64((ulong)item.Source.Glyph.LocalRevision, prerequisiteSnapshotDigest);
+        }
         template = new LineTextShapeTemplate(
             text.ResolvedText,
             text.FontStack,
@@ -3594,15 +3604,18 @@ internal sealed partial class PointLabelCandidatePlanner
         var capacity = _runtime.GlyphReadyCapacity;
         foreach (var bundle in ordered)
         {
-            if (bundle.Requests.Any(failed.ContainsKey))
-            {
-                selection.HasKnownGlyphFailure = true;
-                selection.Admissions[bundle.Key] = TextWorkingSetAdmission.KnownFailure;
-                continue;
-            }
+            var knownFailure = bundle.Requests.Any(request => failed.TryGetValue(request, out var failure) &&
+                (!failure.IsNotFound || !_runtime.CanSupplement ||
+                 bundle.Key.Label.Text!.CodePoints.Any(cp =>
+                     (cp >> 8) == (request.RepresentativeCodePoint >> 8) && !LocalIdeographs.Includes(cp))));
+            // An excluded label still depends on its negative answers. Keeping
+            // those answers resident prevents alternating misses on a still map.
+            var ranges = knownFailure
+                ? bundle.Requests.Where(request => failed.TryGetValue(request, out var f) && f.IsNotFound).ToArray()
+                : bundle.Requests;
 
             var additional = 0;
-            foreach (var request in bundle.Requests)
+            foreach (var request in ranges)
             {
                 if (!selectedIdentities.Contains(request)) additional++;
             }
@@ -3613,16 +3626,24 @@ internal sealed partial class PointLabelCandidatePlanner
                 continue;
             }
 
-            selection.Admissions[bundle.Key] = TextWorkingSetAdmission.Selected;
-            selection.Selected.Add(bundle.Key);
-            foreach (var request in bundle.Requests)
+            selectedIdentities.UnionWith(ranges);
+            if (knownFailure)
             {
-                selectedIdentities.Add(request);
+                selection.HasKnownGlyphFailure = true;
+                selection.Admissions[bundle.Key] = TextWorkingSetAdmission.KnownFailure;
+                continue;
             }
 
+            selection.Admissions[bundle.Key] = TextWorkingSetAdmission.Selected;
+            selection.Selected.Add(bundle.Key);
+            if (_runtime.CanSupplement) selection.Labels.Add(bundle.Key.Label);
             selection.Demands.AddRange(bundle.Demands);
         }
 
+        // Do this before Ensure can publish another range and evict a retained miss.
+        foreach (var (request, failure) in failed)
+            if (failure.IsNotFound && selectedIdentities.Contains(request))
+                _runtime.TouchNotFound(request, failure.FailureEpoch);
         return selection;
     }
 

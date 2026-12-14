@@ -476,10 +476,10 @@ public sealed class GlyphAssetManagerTests
         await WaitUntilAsync(() => pendingResolver.Calls > 0);
         await pendingManager.DisposeAsync();
 
-        var failureResolver = new QueueResolver();
+        var failureResolver = new DelegateResolver((_, _) => new(StyleAssetResult.FromFailure(new FailureInfo("terminal"), StyleAssetRetryDisposition.Terminal)));
         await using var failureManager = Create(failureResolver, new DiagnosticSink());
         for (var index = 0; index < 128; index++)
-            Assert.Equal(GlyphLoadResultKind.NotFound,
+            Assert.Equal(GlyphLoadResultKind.Failure,
                 (await failureManager.LoadRangeAsync(["Noto Sans"], CodePoint(index), CancellationToken.None)).Kind);
         Assert.Equal(GlyphEnsureResult.SuppressedQueuedInternally,
             failureManager.EnsureRangeRequested(["Noto Sans"], CodePoint(128)));
@@ -568,7 +568,7 @@ public sealed class GlyphAssetManagerTests
     {
         var resolver = new DelegateResolver((request, _) => request.Range == "0-255"
             ? new(StyleAssetResult.FromFound(Pbf("Noto Sans", 65, [1, 2, 3, 4])))
-            : new(StyleAssetResult.FromNotFound()));
+            : new(StyleAssetResult.FromFailure(new FailureInfo("terminal"), StyleAssetRetryDisposition.Terminal)));
         var options = GlyphAssetManagerOptions.Create(maxPendingFlights: 2, maxReadyEntries: 2, maxFailureStates: 1, maxSuppressedKeys: 2);
         await using var manager = Create(resolver, new DiagnosticSink(), options: options);
         await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None);
@@ -706,7 +706,7 @@ public sealed class GlyphAssetManagerTests
         var resolver = new DelegateResolver((request, _) => request.Range switch
         {
             "0-255" => new(firstGate.Task),
-            _ => new(StyleAssetResult.FromNotFound()),
+            _ => new(StyleAssetResult.FromFailure(new FailureInfo("terminal"), StyleAssetRetryDisposition.Terminal)),
         });
         var options = GlyphAssetManagerOptions.Create(
             maxPendingFlights: 1,
@@ -724,8 +724,8 @@ public sealed class GlyphAssetManagerTests
             GlyphEnsureResult.SuppressedQueuedInternally,
             manager.EnsureRangeRequested(["Noto Sans"], 600));
 
-        firstGate.SetResult(StyleAssetResult.FromNotFound());
-        Assert.Equal(GlyphLoadResultKind.NotFound, (await first).Kind);
+        firstGate.SetResult(StyleAssetResult.FromFailure(new FailureInfo("terminal"), StyleAssetRetryDisposition.Terminal));
+        Assert.Equal(GlyphLoadResultKind.Failure, (await first).Kind);
         await WaitUntilAsync(() => resolver.Calls == 2);
         await WaitUntilAsync(() => manager.TryGetFailure(["Noto Sans"], 300, out _));
 
@@ -1126,6 +1126,76 @@ public sealed class GlyphAssetManagerTests
     [Fact]
     public void A7_M18_InitialMaxFailureGenerationIsRejected()
         => Assert.Throws<ArgumentOutOfRangeException>(() => GlyphAssetManagerOptions.Create(initialFailureGeneration: ulong.MaxValue));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailureLimitCountsOnlyRealFailures(bool mixMissing)
+    {
+        var resolver = new DelegateResolver((request, _) =>
+            request.FontStack[0] == "absent" ? new(StyleAssetResult.FromNotFound()) :
+            new(StyleAssetResult.FromFailure(new FailureInfo("server"),
+                request.Range == "0-255" ? StyleAssetRetryDisposition.Transient : StyleAssetRetryDisposition.Terminal)));
+        await using var manager = Create(resolver, new DiagnosticSink());
+        for (var i = 0; i < 128; i++)
+        {
+            if (mixMissing) Assert.Equal(GlyphLoadResultKind.NotFound,
+                (await manager.LoadRangeAsync(["absent"], i * 256, default)).Kind);
+            Assert.Equal(GlyphLoadResultKind.Failure,
+                (await manager.LoadRangeAsync(["failed"], i * 256, default)).Kind);
+        }
+        Assert.Equal(GlyphEnsureResult.SuppressedQueuedInternally, manager.EnsureRangeRequested(["later"], 65));
+        Assert.Equal(mixMissing ? 256 : 128, resolver.Calls);
+    }
+
+    [Fact]
+    public async Task ReadyAndNotFoundShare512EntriesAndMissEpochChangesOnReload()
+    {
+        var attempts = 0;
+        var resolver = new DelegateResolver((request, _) =>
+        {
+            if (request.FontStack[0] == "target" && ++attempts <= 2)
+                return new(StyleAssetResult.FromNotFound());
+            return new(StyleAssetResult.FromFound(Pbf("A", 65, [1, 2, 3, 4])));
+        });
+        await using var manager = Create(resolver, new DiagnosticSink());
+        var old = await manager.LoadRangeAsync(["target"], 65, default);
+        var generation = manager.MissingGeneration(["target"], 65);
+        Assert.NotNull(generation);
+        for (int i = 0; i < 511; i++)
+            Assert.Equal(GlyphLoadResultKind.Ready, (await manager.LoadRangeAsync(["R" + i], 65, default)).Kind);
+        Assert.Equal(old.FailureEpoch, (await manager.LoadRangeAsync(["target"], 65, default)).FailureEpoch);
+        await manager.LoadRangeAsync(["R511"], 65, default);
+        Assert.False(manager.TryGetGlyph(["R0"], 65, out _));
+        Assert.True(manager.TryGetFailure(["target"], 65, out _));
+        for (var i = 1; i <= 512; i++) await manager.LoadRangeAsync(["R" + i], 65, default);
+        Assert.False(manager.TryGetFailure(["target"], 65, out _));
+        var next = await manager.LoadRangeAsync(["target"], 65, default);
+        Assert.True(next.FailureEpoch > old.FailureEpoch);
+        Assert.NotSame(generation, manager.MissingGeneration(["target"], 65));
+        for (var i = 1; i <= 512; i++) await manager.LoadRangeAsync(["R" + i], 65, default);
+        Assert.Equal(GlyphLoadResultKind.Ready, (await manager.LoadRangeAsync(["target"], 65, default)).Kind);
+        Assert.Null(manager.MissingGeneration(["target"], 65));
+        Assert.False(manager.TryGetFailure(["target"], 65, out _));
+        Assert.True(manager.TryGetGlyph(["target"], 65, out _));
+        Assert.Equal(3, attempts);
+    }
+
+    [Fact]
+    public async Task BitmapPressureAloneDoesNotDiscardNotFound()
+    {
+        var resolver = new DelegateResolver((request, _) => request.Range == "0-255"
+            ? new(StyleAssetResult.FromNotFound())
+            : new(StyleAssetResult.FromFound(Pbf("A", request.Range == "256-511" ? 256u : 512u, [1, 2, 3, 4]))));
+        await using var manager = Create(resolver, new DiagnosticSink(),
+            options: GlyphAssetManagerOptions.Create(maxReadyBitmapBytes: 4));
+        await manager.LoadRangeAsync(["A"], 65, default);
+        await manager.LoadRangeAsync(["A"], 256, default);
+        await manager.LoadRangeAsync(["A"], 512, default);
+        Assert.True(manager.TryGetFailure(["A"], 65, out var miss) && miss.IsNotFound);
+        Assert.False(manager.TryGetGlyph(["A"], 256, out _));
+        Assert.True(manager.TryGetGlyph(["A"], 512, out _));
+    }
 
     private static GlyphAssetManager Create(
         IStyleAssetResolver resolver,

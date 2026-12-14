@@ -140,7 +140,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         IRuntimeDiagnosticSink? sink = null,
         GlyphAssetManagerOptions? options = null,
         SymbolPreparationRuntimeTestHooks? testHooks = null,
-        SpriteAssetManagerOptions? spriteOptions = null)
+        SpriteAssetManagerOptions? spriteOptions = null,
+        ILocalGlyphResolver? localGlyphResolver = null)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
@@ -193,6 +194,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         _tryGetGlyphFailure = testHooks?.TryGetGlyphFailure
             ?? ((fontStack, codePoint) => _glyphManager.TryGetFailure(fontStack, codePoint, out var failure) ? failure : null);
         _glyphReadyCapacity = testHooks?.GlyphReadyCapacity ?? _glyphManager.ReadyCapacity;
+        if (localGlyphResolver is not null)
+            _localCache = new(_glyphManager, localGlyphResolver, InvalidateLineLabelPrerequisites);
         _ensureAtlasRequested = _spriteManager is null
             ? null
             : testHooks?.EnsureAtlasRequested ?? (ratio => _spriteManager.EnsureAtlasRequested(ratio));
@@ -279,8 +282,34 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal SymbolPreparationDiagnostics? PreparationDiagnostics => _preparationDiagnostics;
     internal LabelFrameDiagnostics? FrameDiagnostics => _frameDiagnostics;
     internal int GlyphReadyCapacity => _glyphReadyCapacity;
+    internal void TouchNotFound(PreparedGlyphRequest request, ulong epoch) =>
+        _glyphManager.TouchNotFound(request, epoch);
+    private readonly LocalGlyphCache? _localCache;
+    private readonly AsyncLocal<LocalGlyphFrame?> _localFrame = new();
+    internal bool CanSupplement => _localCache is not null;
     internal bool HasAssetWorkInFlight =>
-        _glyphManager.HasPendingWork || (_spriteManager?.HasPendingWork ?? false);
+        _glyphManager.HasPendingWork || (_spriteManager?.HasPendingWork ?? false) || _localCache?.Busy == true;
+
+    internal IDisposable? EnterLocalFrame(IEnumerable<PreparedLabelData> labels)
+    {
+        if (_localCache is null) return null;
+        var scope = new LocalScope(_localFrame, _localFrame.Value);
+        _localFrame.Value = _localCache.Prepare(labels);
+        return scope;
+    }
+
+    private sealed class LocalScope(AsyncLocal<LocalGlyphFrame?> current, LocalGlyphFrame? previous) : IDisposable
+    {
+        public void Dispose() => current.Value = previous;
+    }
+
+    internal bool MissingGlyphSettled(PreparedGlyphRequest request, int cp)
+    {
+        if (_localFrame.Value is { } frame && _glyphManager.MissingGeneration(request.FontStack, cp) is { } generation &&
+            LocalIdeographs.Includes(cp))
+            return frame.Records.ContainsKey(new(generation, cp));
+        return TryGetGlyphFailure(request, out _);
+    }
     internal void InvalidateGlyphDemandForTesting(IReadOnlyList<string> fontStack, int codePoint)
     {
         _glyphManager.Invalidate(fontStack, codePoint);
@@ -335,19 +364,21 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         var glyphsResolved = selectedDemands.All(demand => _glyphManager.IsDemandResolved(
             demand.Request.FontStack, demand.Request.RepresentativeCodePoint));
+        var local = _localFrame.Value;
+        glyphsResolved &= local?.Pending != true;
         var spritesResolved = spriteRatio is null || _spriteManager is null
             || _spriteManager.IsDemandResolved(spriteRatio.Value);
         if (!_observeFrameAssetFailures) return new FrameAssetDemandReadiness(glyphsResolved, spritesResolved);
 
         // Known failures excluded a visible bundle from selectedDemands before
         // Ensure, so the absence of a selected fetch is not evidence of success.
-        bool glyphFailed = hasKnownGlyphFailure;
-        bool glyphSettled = true;
+        bool glyphFailed = hasKnownGlyphFailure || local?.Failed == true;
+        bool glyphSettled = local?.Pending != true;
         foreach (var demand in selectedDemands)
         {
             var request = demand.Request;
-            if (_glyphManager.TryGetFailure(request.FontStack, request.RepresentativeCodePoint, out _))
-                glyphFailed = true;
+            if (_glyphManager.TryGetFailure(request.FontStack, request.RepresentativeCodePoint, out var failure))
+                glyphFailed |= !failure.IsNotFound || local?.Covered.Contains(request) != true;
             else if (!_glyphManager.IsDemandResolved(request.FontStack, request.RepresentativeCodePoint))
                 glyphSettled = false;
         }
@@ -721,6 +752,9 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         {
             if (prepared.IsDisposed || !IsOperational()) return false;
             var result = _tryGetGlyph(fontStack, codePoint);
+            if (result is null && _localFrame.Value is { } frame &&
+                _glyphManager.MissingGeneration(fontStack, codePoint) is { } generation)
+                frame.Records.TryGetValue(new(generation, codePoint), out result);
             if (prepared.IsDisposed || result is null) return false;
             glyph = result;
             return true;
@@ -2670,6 +2704,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         // Start both managers before observing either result so one manager's
         // disposal fault cannot prevent the other manager from beginning.
+        var localWorker = _localCache?.Stop() ?? Task.CompletedTask;
         var glyphDispose = DisposeManagerAsync(_glyphManager);
         var spriteDispose = _spriteManager is null
             ? Task.CompletedTask
@@ -2677,6 +2712,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         var failures = new List<Exception>();
         try
         {
+            try { await localWorker.ConfigureAwait(false); }
+            catch (Exception exception) { failures.Add(exception); }
             try { await glyphDispose.ConfigureAwait(false); }
             catch (Exception exception) { failures.Add(exception); }
             try { await spriteDispose.ConfigureAwait(false); }
@@ -2718,6 +2755,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
     private async Task CompleteExternalRetirementAsync()
     {
+        var localWorker = _localCache?.Stop() ?? Task.CompletedTask;
         var glyphDispose = DisposeManagerAsync(_glyphManager);
         var spriteDispose = _spriteManager is null
             ? Task.CompletedTask
@@ -2725,6 +2763,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         var failures = new List<Exception>();
         try
         {
+            try { await localWorker.ConfigureAwait(false); }
+            catch (Exception exception) { failures.Add(exception); }
             try { await glyphDispose.ConfigureAwait(false); }
             catch (Exception exception) { failures.Add(exception); }
             try { await spriteDispose.ConfigureAwait(false); }

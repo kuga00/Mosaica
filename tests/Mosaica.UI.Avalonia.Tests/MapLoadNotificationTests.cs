@@ -12,7 +12,7 @@ using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia.Tests;
 
-public sealed class MapLoadNotificationTests
+public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private const string Background = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#123456"}}]}""";
     private const string TileSource = """{"type":"vector","tiles":["https://fixture.test/tiles/{z}/{x}/{y}"]}""";
@@ -433,6 +433,82 @@ public sealed class MapLoadNotificationTests
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Theory]
+    [InlineData(HttpStatusCode.OK)]
+    [InlineData(HttpStatusCode.NotFound)]
+    public Task LocalGlyphsSettleAndDrawOffUi(HttpStatusCode status) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            const string label = "東京駅";
+            var json = "{\"version\":8,\"glyphs\":\"https://fixture.test/assets/{fontstack}/{range}.pbf\","
+                + "\"sources\":{\"roads\":" + TileSource + "},\"layers\":["
+                + """{"id":"bg","type":"background","paint":{"background-color":"#123456"}},{"id":"text","type":"symbol","source":"roads","source-layer":"v","layout":{"text-font":["Test"],"text-field":"東京駅"}}]}""";
+            using var client = new HttpClient(new Handler((uri, _) =>
+                uri.AbsolutePath.StartsWith("/tiles/", StringComparison.Ordinal)
+                    ? new(HttpStatusCode.OK) { Content = new ByteArrayContent(CenterPointTile) }
+                    : new(status) { Content = new ByteArrayContent([10, 6, 10, 4, 84, 101, 115, 116]) }));
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var states = Observe(map);
+            var ui = Environment.CurrentManagedThreadId;
+            var workers = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
+            var first = new System.Collections.Concurrent.ConcurrentDictionary<int, (int Thread, string Face, ushort Id, long Ticks)>();
+            map.BeforeSeparatedGenerationForTesting = map.BeforeSingleGenerationForTesting =
+                _ => workers.TryAdd(Environment.CurrentManagedThreadId, true);
+            Rendering.Skia.SkiaTileRenderer.LocalDrawForTesting = (face, cp, elapsed) =>
+                first.TryAdd(cp, (Environment.CurrentManagedThreadId, face.Typeface.FamilyName, face.GlyphId, elapsed));
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(json, options: new() { HttpClient = client }));
+                await Pump(window, () => map.LoadState is MapLoadState.Loaded or MapLoadState.PartiallyLoaded);
+                var fonts = new Rendering.Skia.SkiaLocalGlyphResolver();
+                if (label.Any(cp => fonts.Resolve(["Test"], cp) is null))
+                {
+                    Assert.False(OperatingSystem.IsWindows(), "Windows must resolve all three Japanese glyphs.");
+                    Assert.Equal(MapLoadState.PartiallyLoaded, map.LoadState);
+                    Assert.Equal(MapLoadFailureKind.Glyph, Assert.Single(map.LoadFailures).Kind);
+                    return;
+                }
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loaded }, states);
+                await Pump(window, () => label.All(cp => first.ContainsKey(cp)));
+                await Pump(window, () =>
+                {
+                    using var capture = window.CaptureRenderedFrame();
+                    if (capture is null) return false;
+                    using var pixels = new SKBitmap(144, 40, SKColorType.Bgra8888, SKAlphaType.Premul);
+                    capture.CopyPixels(new PixelRect(capture.PixelSize.Width / 2 - 72,
+                        capture.PixelSize.Height / 2 - 20, 144, 40), pixels.GetPixels(), pixels.ByteCount, pixels.RowBytes);
+                    const int x = 72, y = 20;
+                    var background = pixels.GetPixel(2, y);
+                    if (background != new SKColor(0x12, 0x34, 0x56) &&
+                        background != new SKColor(0x56, 0x34, 0x12)) return false;
+                    // The only feature is a centered label; require actual ink, not
+                    // just a successful DrawText callback or a Loaded notification.
+                    var ink = 0;
+                    for (var row = y - 20; row < y + 20; row++)
+                        for (var col = x - 48; col < x + 48; col++)
+                            if (pixels.GetPixel(col, row) != background) ink++;
+                    return ink >= 10;
+                });
+                foreach (var cp in label)
+                {
+                    var item = first[cp];
+                    Assert.NotEqual(ui, item.Thread);
+                    Assert.True(workers.ContainsKey(item.Thread));
+                    Assert.NotEqual(0, (int)item.Id);
+                    output.WriteLine($"{cp}: {item.Face} glyph={item.Id} draw={item.Thread} ticks={item.Ticks}");
+                }
+                output.WriteLine($"UI={ui} generation={string.Join(',', workers.Keys)} first={first.Count} elapsed={first.Values.Sum(v => v.Ticks) * 1000d / System.Diagnostics.Stopwatch.Frequency}ms");
+            }
+            finally
+            {
+                Rendering.Skia.SkiaTileRenderer.LocalDrawForTesting = null;
+                window.Close();
+                await map.DisposeAsync();
+            }
+        });
+
     [Fact]
     public Task GlyphRangeQueuedByTheExistingFlightLimitKeepsLoadingUntilItFinishes() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -652,6 +728,49 @@ public sealed class MapLoadNotificationTests
     }
 
     private static Window TestWindow(MapControl map) => new() { Width = 400, Height = 300, Content = map };
+
+    [Theory]
+    [InlineData(128)]
+    [InlineData(129)]
+    public Task LocalGlyphAllMissingRangesStillComplete(int count) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var layers = Enumerable.Range(0, count).Select(i =>
+                "{\"id\":\"text" + i + "\",\"type\":\"symbol\",\"source\":\"roads\",\"source-layer\":\"v\",\"layout\":{\"text-font\":[\"Test" +
+                (i / 64) + "\"],\"text-allow-overlap\":true,\"text-field\":\"" + (char)(0x4e00 + i % 64 * 256) + "\"}}");
+            var json = "{\"version\":8,\"glyphs\":\"https://fixture.test/assets/{fontstack}/{range}.pbf\","
+                + "\"sources\":{\"roads\":" + TileSource + "},\"layers\":["
+                + "{\"id\":\"bg\",\"type\":\"background\",\"paint\":{\"background-color\":\"#123456\"}},"
+                + string.Join(",", layers) + "]}";
+            var urls = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            using var client = new HttpClient(new Handler((uri, _) =>
+            {
+                if (uri.AbsolutePath.StartsWith("/tiles/", StringComparison.Ordinal))
+                    return new(HttpStatusCode.OK) { Content = new ByteArrayContent(CenterPointTile) };
+                urls.AddOrUpdate(uri.AbsolutePath, 1, (_, n) => n + 1);
+                return new(HttpStatusCode.NotFound);
+            }));
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var states = Observe(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(json, options: new() { HttpClient = client }));
+                await Pump(window, () => map.LoadState is MapLoadState.Loaded or MapLoadState.PartiallyLoaded);
+                Assert.Equal(count, urls.Count);
+                Assert.All(urls.Values, n => Assert.Equal(1, n));
+                var fonts = new Rendering.Skia.SkiaLocalGlyphResolver();
+                var available = Enumerable.Range(0, count)
+                    .Count(i => fonts.Resolve(["Test" + i / 64], 0x4e00 + i % 64 * 256) is not null);
+                if (OperatingSystem.IsWindows()) Assert.True(available > 0);
+                Assert.Equal(new[] { MapLoadState.Loading,
+                    available == count ? MapLoadState.Loaded : MapLoadState.PartiallyLoaded }, states);
+                await Pump(window, () => map.AdapterFrameIdentityForTesting is { IsComplete: true } id &&
+                    id.LabelPlacementCount >= available && map.CompositionDrawnRevisionForTesting > 0);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
 
     private static async Task Pump(Window window, Func<bool> condition)
     {

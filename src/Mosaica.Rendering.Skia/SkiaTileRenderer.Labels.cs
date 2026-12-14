@@ -845,7 +845,8 @@ internal sealed partial class SkiaTileRenderer
             ExceptionDispatchInfo? fatalCleanup = null;
             try
             {
-                var glyphs = validated.SelectMany(static item => item.Glyphs).ToArray();
+                var glyphs = validated.SelectMany(static item => item.Glyphs)
+                    .Where(static glyph => glyph.Command.LocalFace is null).ToArray();
                 if (glyphs.Length > 0)
                 {
                     atlas = SkiaGlyphAtlasLease.Build(glyphs);
@@ -1004,8 +1005,8 @@ internal sealed partial class SkiaTileRenderer
     {
         var x = glyph.BaselineX + (glyph.Left - paddingX) * fontScale;
         var y = glyph.BaselineY - (glyph.Top + paddingY) * fontScale;
-        var width = glyph.BitmapWidth * fontScale;
-        var height = glyph.BitmapHeight * fontScale;
+        var width = (glyph.LocalFace is null ? glyph.BitmapWidth : (double)glyph.Width) * fontScale;
+        var height = (glyph.LocalFace is null ? glyph.BitmapHeight : (double)glyph.Height) * fontScale;
         RequireFiniteFloat(x, nameof(glyph.BaselineX));
         RequireFiniteFloat(y, nameof(glyph.BaselineY));
         RequireFiniteFloat(width, nameof(glyph.BitmapWidth));
@@ -1120,6 +1121,14 @@ internal sealed partial class SkiaTileRenderer
             {
                 var glyph = placement.Glyphs[glyphIndex];
                 ArgumentNullException.ThrowIfNull(glyph);
+                if (glyph.LocalFace is SkiaLocalFace)
+                {
+                    var angle = placement.GlyphRotations.Count == 0 ? 0 : placement.GlyphRotations[glyphIndex];
+                    RequireFinite(angle, nameof(placement.GlyphRotations));
+                    glyphs.Add(new SkiaLabelGlyphWork(glyph, EmptyIdentity,
+                        ComputeGlyphDestination(glyph, lookup.FontScale, 0, 0), angle));
+                    continue;
+                }
                 if (glyph.Bitmap.Length == 0)
                 {
                     continue;
@@ -1285,7 +1294,7 @@ internal sealed partial class SkiaTileRenderer
         LabelPathPresentationLease? presentationLease,
         bool acquirePaintPerPass)
     {
-        if (placement.Glyphs.Count > 0 && atlas is null)
+        if (atlas is null && placement.Glyphs.Any(static glyph => glyph.Command.LocalFace is null))
         {
             throw new InvalidOperationException("The glyph atlas is missing for a glyph placement.");
         }
@@ -1323,6 +1332,12 @@ internal sealed partial class SkiaTileRenderer
         SKPaint? passPaint = null;
         foreach (var glyph in placement.Glyphs)
         {
+            if (glyph.Command.LocalFace is SkiaLocalFace face)
+            {
+                DrawLocal(frame.Surface.Canvas, glyph, placement, face, halo);
+                resources.GlyphDrawSubmit();
+                continue;
+            }
             if (!atlas!.TryGetEntry(glyph.Identity, out var entry))
             {
                 throw new InvalidOperationException("The glyph bitmap was not present in the frame-local atlas.");
@@ -1576,6 +1591,40 @@ internal sealed partial class SkiaTileRenderer
             && bottom > 0
             && left < width
             && top < height;
+    }
+
+    private static readonly SkiaBitmapIdentity EmptyIdentity = new(0, 0, default);
+
+    internal static Action<SkiaLocalFace, int, long>? LocalDrawForTesting { get; set; }
+
+    internal static void DrawLocal(SKCanvas canvas, SkiaLabelGlyphWork work, SkiaValidatedPlacement placement,
+        SkiaLocalFace face, bool halo)
+    {
+        var command = work.Command;
+        var x = (float)command.BaselineX;
+        var y = (float)command.BaselineY;
+        var scale = (float)placement.Lookup.FontScale;
+        var color = halo ? placement.Placement.HaloColor : placement.Placement.Color;
+        var alpha = halo ? placement.Lookup.HaloCombinedAlpha : placement.Lookup.FillCombinedAlpha;
+        using var font = new SKFont(face.Typeface, 24 * scale);
+        using var blur = halo && placement.Placement.HaloBlur > 0
+            ? SKMaskFilter.CreateBlur(SKBlurStyle.Normal, (float)placement.Placement.HaloBlur) : null;
+        using var paint = new SKPaint
+        {
+            Color = new SKColor(color.R, color.G, color.B, ToAlpha(alpha)),
+            IsAntialias = true,
+            Style = halo && placement.Placement.HaloWidth > 0 ? SKPaintStyle.StrokeAndFill : SKPaintStyle.Fill,
+            StrokeJoin = SKStrokeJoin.Round,
+            StrokeWidth = (float)(2 * placement.Placement.HaloWidth),
+            MaskFilter = blur
+        };
+        using var restore = new SKAutoCanvasRestore(canvas, true);
+        if (work.RotationDegreesScreen != 0) canvas.RotateDegrees((float)work.RotationDegreesScreen, x, y);
+        var observer = LocalDrawForTesting;
+        var start = observer is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+        canvas.DrawText(char.ConvertFromUtf32(command.CodePoint), x, y + face.Offset * scale,
+            SKTextAlign.Left, font, paint);
+        observer?.Invoke(face, command.CodePoint, System.Diagnostics.Stopwatch.GetTimestamp() - start);
     }
 
     internal static byte ToAlpha(double opacity) =>

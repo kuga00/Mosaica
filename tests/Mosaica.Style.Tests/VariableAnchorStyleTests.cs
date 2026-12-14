@@ -4,6 +4,7 @@ public sealed class VariableAnchorStyleTests
 {
     [Theory]
     [InlineData("")]
+    [InlineData("\"text-offset\":[1,0]")]
     [InlineData("\"text-radial-offset\":0.5")]
     [InlineData("\"text-radial-offset\":-1")]
     [InlineData("\"text-writing-mode\":[\"horizontal\"],\"icon-text-fit\":\"none\"")]
@@ -21,7 +22,6 @@ public sealed class VariableAnchorStyleTests
     [Theory]
     [InlineData("\"text-writing-mode\":[\"vertical\"]")]
     [InlineData("\"text-variable-anchor-offset\":[\"top\",[0,1]]")]
-    [InlineData("\"text-offset\":[1,0]")]
     [InlineData("\"icon-text-fit\":\"both\"")]
     [InlineData("\"text-allow-overlap\":true")]
     [InlineData("\"icon-allow-overlap\":true")]

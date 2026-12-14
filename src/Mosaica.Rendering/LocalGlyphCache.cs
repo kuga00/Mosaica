@@ -83,24 +83,30 @@ internal sealed class LocalGlyphCache(GlyphAssetManager manager, ILocalGlyphReso
         foreach (var label in labels)
         {
             if (!seen.Add(label) || label.Text is not { } text) continue;
-            foreach (var cp in text.CodePoints) Collect(cp);
+            for (int i = 0; i < text.CodePoints.Count; i++) Collect(i, text.CodePoints[i]);
             if (label.Geometry.IsLine && label.Layer.Symbol!.VerticalLineText &&
                 VerticalPointText.HasUprightCharacter(text.CodePoints))
+            {
+                int index = text.FirstNonSpace;
                 foreach (var character in VerticalLineText.Analyze(text.CodePoints))
-                    if (!text.CodePoints.Contains(character.CodePoint)) Collect(character.CodePoint);
+                {
+                    if (character.CodePoint != text.CodePoints[index]) Collect(index, character.CodePoint);
+                    index++;
+                }
+            }
 
-            void Collect(int cp)
+            void Collect(int index, int cp)
             {
                 if (!LocalIdeographs.Includes(cp)) return;
-                var request = text.GlyphRequests.FirstOrDefault(r => (r.RepresentativeCodePoint >> 8) == (cp >> 8));
+                var request = text.RequestAt(index, cp);
                 if (request is null) return;
                 // A range can finish between collection and the readiness callback.
                 // Never publish Loaded for a frame that did not inspect its contents.
-                var generation = manager.MissingGeneration(text.FontStack, cp, out var pending);
+                var generation = manager.MissingGeneration(request.FontStack, cp, out var pending);
                 frame.RangePending |= pending;
                 if (generation is null) return;
                 frame.Covered.Add(request);
-                needed.TryAdd(new(generation, cp), text.FontStack);
+                needed.TryAdd(new(generation, cp), request.FontStack);
             }
         }
         if (needed.Count == 0) return frame;

@@ -589,6 +589,19 @@ public sealed class SymbolStyleCompilerTests
             && symbolIndexes.Any(index => d.JsonPath.StartsWith($"layers[{index}]", StringComparison.Ordinal)));
     }
 
+    [Theory]
+    [InlineData("""["format","x",{"font-scale":2}]""", "font-scale")]
+    [InlineData("""["format","x",{"text-color":"red"}]""", "text-color")]
+    [InlineData("""["format","x",{"vertical-align":"top"}]""", "vertical-align")]
+    [InlineData("""["format",["image","icon"],{}]""", "image")]
+    public void FormatUnsupportedSectionSkipsLayerWithReason(string field, string reason)
+    {
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(
+            ",\"layout\":{\"text-field\":" + field + "}", "symbol"));
+        Assert.Empty(style.Layers);
+        Assert.Contains(style.Diagnostics, d => d.Disposition == DiagnosticDisposition.SkipLayer && d.Message.Contains(reason));
+    }
+
     private static CompiledLayer CompileLayer(string layout, string? paint = null)
     {
         var paintJson = paint is null ? string.Empty : $",\"paint\":{paint}";

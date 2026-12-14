@@ -6,6 +6,20 @@ namespace Mosaica.Rendering.Tests;
 public sealed class S8dCurvedLineCenterTests
 {
     [Fact]
+    public void ExplicitLineRowsResetTangentAndRotateRowDisplacement()
+    {
+        var path = Part((0, 0), (50, 0), (50, 50));
+        var a = new PositionedGlyph(65, Glyph(), -5, -12, 0);
+        var b = new PositionedGlyph(66, Glyph(), 5, 12, 1);
+        Assert.True(PointLabelCandidatePlanner.TryBuildCurvedGlyphs(
+            [a, b], path, 50, new(50, 0), 24, 0, 30, false, 2, out var placed, out _));
+        Assert.Equal(-12, placed![0].BaselineY, 6);
+        Assert.Equal(-12, placed[1].BaselineX, 6);
+        Assert.Equal(90, placed[1].RotationDegreesScreen, 6);
+        Assert.False(PointLabelCandidatePlanner.TryBuildCurvedGlyphs(
+            [a, new PositionedGlyph(66, Glyph(), 5, 12, 0)], path, 50, new(50, 0), 24, 0, 30, false, 2, out _, out _));
+    }
+    [Fact]
     public void A2_FinalizedBaselinesMapAlongAndNormalExactlyOnce()
     {
         var path = Part((0, 0), (100, 0));

@@ -1469,6 +1469,26 @@ public sealed class LabelFramePlanningTests
         Assert.Equal(1, second.ReleaseCount);
     }
 
+    [Fact]
+    public async Task PlannerRecordsOnlyWinningAnchorAndKeepsItWhenNoSymbolsWereEvaluated()
+    {
+        await using var runtime = CreateRuntime(variableAnchors: true);
+        using var prepared = Prepare(runtime, "A");
+        using var lease = CreateLease(prepared.Tile).Lease;
+        LabelFrameItem<FakePreparedTile>[] items = [new(new(prepared.Tile, 0), lease)];
+        var planner = CreatePlanner(runtime, _ => prepared);
+        using var frame = planner.PrepareFrame(items, Viewport(0), default);
+        var winner = Assert.Single(frame.Placements);
+        var saved = Assert.Single(runtime.AnchorHistory.Snapshot()!);
+        Assert.Equal(winner.GroupId, saved.Key);
+        Assert.Equal(SymbolAnchor.Left, saved.Value);
+
+        // Neither input performs a placement pass; both preserve the last resolved position.
+        using var empty = planner.PrepareFrame([], Viewport(0), default);
+        using var absent = CreatePlanner(runtime, _ => null).PrepareFrame(items, Viewport(0), default);
+        Assert.Equal(saved, Assert.Single(runtime.AnchorHistory.Snapshot()!));
+    }
+
     private static PointTextLabelFramePlanner<FakePreparedTile> CreatePlanner(
         SymbolPreparationRuntime runtime,
         Func<FakePreparedTile, PreparedSymbolTileData?> extractor,
@@ -1480,9 +1500,13 @@ public sealed class LabelFramePlanningTests
         Func<int, GlyphRecord?>? glyphFactory = null,
         string? paintJson = null,
         double? minZoom = null,
-        IRuntimeDiagnosticSink? sink = null)
+        IRuntimeDiagnosticSink? sink = null,
+        bool variableAnchors = false)
     {
-        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(StyleJson(text, paintJson, minZoom)), new StyleBaseLocation("base"));
+        var json = StyleJson(text, paintJson, minZoom);
+        if (variableAnchors)
+            json = json.Replace("\"text-field\":", "\"text-variable-anchor\":[\"left\",\"right\"],\"text-field\":");
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
         var hooks = new SymbolPreparationRuntimeTestHooks
         {
             EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,

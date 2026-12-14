@@ -98,7 +98,9 @@ internal sealed class CompiledSymbolStyle
         IReadOnlyList<SymbolAnchor>? textVariableAnchors = null,
         double textRadialOffset = 0,
         bool verticalPointText = false,
-        bool verticalLineText = false)
+        bool verticalLineText = false,
+        bool hasRadialOffset = false,
+        IReadOnlyList<(double Zoom, IReadOnlyList<SymbolAnchor> Anchors)>? anchorStops = null)
     {
         Placement = placement;
         Spacing = spacing;
@@ -115,6 +117,9 @@ internal sealed class CompiledSymbolStyle
         TextAnchor = textAnchor;
         TextVariableAnchors = Array.AsReadOnly((textVariableAnchors ?? []).ToArray());
         TextRadialOffset = textRadialOffset;
+        HasRadialOffset = hasRadialOffset || textRadialOffset != 0;
+        _anchorStops = (anchorStops ?? []).Select(stop =>
+            (stop.Zoom, (IReadOnlyList<SymbolAnchor>)Array.AsReadOnly(stop.Anchors.ToArray()))).ToArray();
         VerticalPointText = verticalPointText;
         VerticalLineText = verticalLineText;
         TextOffset = SnapshotStyleValue(textOffset);
@@ -199,6 +204,14 @@ internal sealed class CompiledSymbolStyle
     internal StyleValue<SymbolAnchor> TextAnchor { get; }
     internal IReadOnlyList<SymbolAnchor> TextVariableAnchors { get; }
     internal double TextRadialOffset { get; }
+    internal bool HasRadialOffset { get; }
+    private readonly (double Zoom, IReadOnlyList<SymbolAnchor> Anchors)[] _anchorStops;
+    internal IReadOnlyList<SymbolAnchor> AnchorsAt(double zoom)
+    {
+        for (var i = _anchorStops.Length - 1; i >= 0; i--)
+            if (Math.Floor(zoom) >= _anchorStops[i].Zoom) return _anchorStops[i].Anchors;
+        return TextVariableAnchors;
+    }
     internal bool VerticalPointText { get; }
     internal bool VerticalLineText { get; }
     internal StyleValue<IReadOnlyList<double>> TextOffset { get; }

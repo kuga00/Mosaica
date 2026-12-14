@@ -14,12 +14,14 @@ public sealed partial class PointLabelCandidateTests
 
     private sealed class LocalResolver : ILocalGlyphResolver
     {
+        internal string? LastStack;
         internal int Calls;
         internal Func<int, GlyphRecord?> Find = cp => new((uint)cp, default, 0, 0, 20, 20, 0, -7, 24)
             { LocalFace = new Face() };
         private sealed class Face : LocalGlyphFace { }
         public GlyphRecord? Resolve(IReadOnlyList<string> stack, int codePoint)
         {
+            LastStack = string.Join(",", stack);
             Interlocked.Increment(ref Calls);
             return Find(codePoint);
         }
@@ -35,6 +37,135 @@ public sealed partial class PointLabelCandidateTests
 
     private static StyleDocumentContext LocalContext(string text) => StyleDocumentContext.Load(
         Encoding.UTF8.GetBytes(StyleJson(text, "")), new StyleBaseLocation("base"));
+
+    private sealed class SectionResolver : IStyleAssetResolver
+    {
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<string> Calls = new();
+        public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken token)
+        {
+            var stack = Assert.Single(request.FontStack);
+            Calls.Enqueue(stack);
+            return new(stack == "A" ? StyleAssetResult.FromFound(Pbf("A", '東', [1, 2, 3, 4]))
+                : StyleAssetResult.FromNotFound());
+        }
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken token) =>
+            new(StyleAssetResult.FromNotFound());
+    }
+
+    private sealed class SectionSink : IRuntimeDiagnosticSink
+    {
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<RuntimeDiagnosticEvent> Events = new();
+        public void Report(RuntimeDiagnosticEvent @event) => Events.Enqueue(@event);
+    }
+
+    [Fact]
+    public async Task FormatSameTextDifferentStacksNotifyRetryAndRevisitIndependently()
+    {
+        var json = LayeredStyle(("remote", "FIRST"), ("fallback", "SECOND"))
+            .Replace("\"FIRST\"", """["format","東",{"text-font":["literal",["A"]]}]""")
+            .Replace("\"SECOND\"", """["format","東",{"text-font":["literal",["B"]]}]""");
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var local = new LocalResolver();
+        var resolver = new SectionResolver();
+        var sink = new SectionSink();
+        int invalidations = 0;
+        await using var runtime = new SymbolPreparationRuntime(context, resolver, GlyphBitmapLayout.Create(0, 0),
+            () => Interlocked.Increment(ref invalidations), sink: sink, localGlyphResolver: local);
+        using var tile = Prepare(runtime, "");
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var visible = new[] { new VisiblePreparedSymbolTile(tile, new(tile.Tile, 0)) };
+        var viewport = Viewport(0, new(0, 0));
+
+        async Task CheckFrame(int count)
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                planner.PrepareFrame(visible, viewport);
+                await WaitLocal(runtime);
+            }
+            var labels = planner.PrepareFrame(visible, viewport).Candidates
+                .ToDictionary(c => c.Layout.LabelIdentity.StyleLayerId, c => c.Layout);
+            Assert.Equal(2, labels.Count);
+            Assert.All(labels.Values, layout => Assert.Equal("東", layout.Text));
+            var remote = Assert.Single(labels["remote"].Glyphs).Glyph;
+            var fallback = Assert.Single(labels["fallback"].Glyphs).Glyph;
+            Assert.Null(remote.LocalFace);
+            Assert.NotNull(fallback.LocalFace);
+            Assert.Equal("B", local.LastStack);
+            Assert.Equal(count, local.Calls);
+            Assert.Equal(1, resolver.Calls.Count(stack => stack == "A"));
+            Assert.Equal(count, resolver.Calls.Count(stack => stack == "B"));
+            var entry = Assert.Single(runtime.Collector.GetSnapshot(), e => e.Diagnostic.JsonPath == "glyphs");
+            Assert.Equal(count, entry.OccurrenceCount);
+            Assert.Equal(new RuntimeAssetRequestIdentity(["B"], "26368-26623"), entry.AssetRequest);
+        }
+
+        await CheckFrame(1);
+        Assert.True(Volatile.Read(ref invalidations) > 0);
+        var notification = Assert.Single(sink.Events, e => e.Diagnostic.JsonPath == "glyphs");
+        Assert.Equal(new RuntimeAssetRequestIdentity(["B"], "26368-26623"), notification.AssetRequest);
+        planner.PrepareFrame([], viewport);
+        await CheckFrame(1);
+        runtime.InvalidateGlyphDemandForTesting(["B"], '東');
+        await CheckFrame(2);
+    }
+
+    [Fact]
+    public async Task FormatSameCodePointOnlySupplementsTheMissingStack()
+    {
+        var json = StyleJson("FIELD", "", textMaxWidthJson: "10").Replace("\"FIELD\"",
+            """["format","東",{},"\n",{},"東",{"text-font":["case",["has","alt"],["literal",["A"]],["literal",["B"]]]}]""");
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var local = new LocalResolver();
+        var resolver = new SectionResolver();
+        await using var runtime = new SymbolPreparationRuntime(context, resolver, GlyphBitmapLayout.Create(0, 0),
+            () => { }, localGlyphResolver: local);
+        using var tile = Prepare(runtime, "");
+        var planner = new PointLabelCandidatePlanner(runtime);
+        var visible = new[] { new VisiblePreparedSymbolTile(tile, new(tile.Tile, 0)) };
+        var viewport = Viewport(0, new(0, 0));
+        for (var i = 0; i < 4; i++)
+        {
+            planner.PrepareFrame(visible, viewport);
+            await WaitLocal(runtime);
+        }
+        var layout = Assert.Single(planner.PrepareFrame(visible, viewport).Candidates).Layout;
+        Assert.Equal("東\n東", layout.Text);
+        Assert.Equal(24, layout.Glyphs[1].BaselineY - layout.Glyphs[0].BaselineY, 6);
+        Assert.Null(layout.Glyphs[0].Glyph.LocalFace);
+        Assert.NotNull(layout.Glyphs[1].Glyph.LocalFace);
+        Assert.Equal(new[] { "A", "B" }, resolver.Calls.Order());
+        Assert.Equal("B", local.LastStack);
+        Assert.Equal(1, local.Calls);
+    }
+
+    [Fact]
+    public async Task FormatZoomStepSelectsOnlyCurrentFontsAndTransformsSections()
+    {
+        var json = StyleJson("FIELD", "", "\"text-transform\":\"uppercase\"").Replace("\"FIELD\"",
+            """["step",["zoom"],"x",6,["case",["has","alt"],"z",["format","a",{},"b",{"text-font":["literal",["B"]]}]]]""");
+        var stacks = new HashSet<string>();
+        await using var runtime = CreateRuntimeWithHooks(json, new SymbolPreparationRuntimeTestHooks
+        {
+            EnsureRangeRequested = (_, _) => GlyphEnsureResult.Accepted,
+            TryGetGlyph = (stack, cp) =>
+            {
+                stacks.Add(stack[0]);
+                return new GlyphRecord((uint)cp, default, 8, 12, 8, 12, 0, 10, stack[0] == "B" ? 12u : 24u);
+            }
+        });
+        using var tile = Prepare(runtime, "");
+        var planner = new PointLabelCandidatePlanner(runtime);
+        PointTextLayout At(double zoom) => Assert.Single(planner.PrepareFrame(
+            [new VisiblePreparedSymbolTile(tile, new(tile.Tile, 0))], Viewport(zoom, new(0, 0))).Candidates).Layout;
+        Assert.Equal("X", At(5.99).Text);
+        Assert.Equal("A", Assert.Single(stacks));
+        var layout = At(6);
+        Assert.Equal("AB", layout.Text);
+        Assert.Equal(-18, layout.Glyphs[0].BaselineX, 6);
+        Assert.Equal(12u, layout.Glyphs[1].Glyph.Advance);
+        Assert.Equal("X", At(5).Text);
+    }
 
     [Theory]
     [InlineData("東", "missing", 1)]

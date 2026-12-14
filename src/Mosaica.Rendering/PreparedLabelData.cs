@@ -92,7 +92,8 @@ internal sealed class PreparedTextData
         IReadOnlyList<int> codePoints,
         IReadOnlyList<string> fontStack,
         IReadOnlyList<PreparedGlyphRequest> glyphRequests,
-        bool vertical = false)
+        bool vertical = false,
+        IReadOnlyList<IReadOnlyList<string>>? fonts = null)
     {
         ArgumentNullException.ThrowIfNull(resolvedText);
         ArgumentNullException.ThrowIfNull(codePoints);
@@ -103,6 +104,9 @@ internal sealed class PreparedTextData
         FontStack = Snapshot(fontStack);
         GlyphRequests = Snapshot(glyphRequests);
         Vertical = vertical;
+        if (fonts is not null && fonts.Count != codePoints.Count)
+            throw new ArgumentException("One font per scalar is required.", nameof(fonts));
+        _fonts = fonts is null ? null : Snapshot(fonts);
     }
 
     internal string ResolvedText { get; }
@@ -110,6 +114,42 @@ internal sealed class PreparedTextData
     internal IReadOnlyList<string> FontStack { get; }
     internal IReadOnlyList<PreparedGlyphRequest> GlyphRequests { get; }
     internal bool Vertical { get; }
+
+    private readonly IReadOnlyList<IReadOnlyList<string>>? _fonts;
+    internal IReadOnlyList<string> FontAt(int index) => _fonts?[index] ?? FontStack;
+    internal int FirstNonSpace
+    {
+        get
+        {
+            int i = 0;
+            while (i < CodePoints.Count && VerticalPointText.IsWhitespace(CodePoints[i])) i++;
+            return i;
+        }
+    }
+
+    internal PreparedGlyphRequest? RequestAt(int index, int cp) =>
+        GlyphRequests.FirstOrDefault(r => Matches(r, index, cp));
+
+    internal bool Matches(PreparedGlyphRequest request, int index, int cp) =>
+        (cp >> 8) == (request.RepresentativeCodePoint >> 8)
+        && (_fonts is null || request.FontStack.SequenceEqual(FontAt(index)));
+
+    internal bool NeedsNonLocal(PreparedGlyphRequest request)
+    {
+        for (int i = 0; i < CodePoints.Count; i++)
+            if (CodePoints[i] != 10 && !LocalIdeographs.Includes(CodePoints[i]) && Matches(request, i, CodePoints[i]))
+                return true;
+        return false;
+    }
+
+    internal IReadOnlyList<string> RepeatFonts => _fonts is null ? FontStack :
+        _fonts.Select(StackKey).ToArray();
+
+    private static string StackKey(IReadOnlyList<string> stack) =>
+        string.Concat(stack.Select(name => $"{name.Length}:{name}"));
+
+    internal string MergeFontKey => _fonts is null ? "single:" + StackKey(FontStack)
+        : "mixed:" + StackKey(RepeatFonts);
 
     private static IReadOnlyList<T> Snapshot<T>(IReadOnlyList<T> values) =>
         Array.AsReadOnly(values.ToArray());
@@ -285,6 +325,14 @@ internal sealed class PreparedLabelData
     {
     }
 
+    internal int TextStep { get; set; }
+
+    internal bool MatchesTextStep(double zoom)
+    {
+        var stops = Layer.Symbol!.TextField.ZoomStops;
+        return stops.Count == 0 || (zoom >= stops[TextStep] && (TextStep + 1 == stops.Count || zoom < stops[TextStep + 1]));
+    }
+
     internal PreparedLabelIdentity Identity { get; }
     // Only split line labels set this: ownership stays with the data tile.
     internal TilePlacement? DataPlacement { get; init; }
@@ -404,7 +452,8 @@ internal sealed class PreparedSymbolTileData : IDisposable
         }
 
         Labels = Array.AsReadOnly(labelSnapshot);
-        HasZoomDependentFilters = labelSnapshot.Any(label => label.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom));
+        HasZoomDependentFilters = labelSnapshot.Any(label => label.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
+            || label.Layer.Symbol?.TextField.ZoomStops.Count > 0);
         UnmergedLineLabels = Array.AsReadOnly((unmergedLineLabels ?? Array.Empty<PreparedLabelData>()).ToArray());
         DeferredSymbols = Array.AsReadOnly(deferredSnapshot);
         var capabilityOwners = checked((long)Labels.Count + DeferredSymbols.Count);

@@ -1,4 +1,5 @@
 using Mosaica.Core;
+using Mosaica.Style;
 
 namespace Mosaica.Rendering;
 
@@ -171,7 +172,8 @@ internal readonly record struct FrameLabelCandidate(
     LineRepeatDisplayIdentity? LineRepeatDisplayIdentity = null,
     CollisionFootprint? CollisionFootprint = null,
     CompositeLabelIdentity? CompositeIdentity = null,
-    bool ViewportYPlacement = false);
+    bool ViewportYPlacement = false,
+    SymbolAnchor? VariableAnchor = null);
 
 internal readonly record struct ResolvedLabelPlacement(
     FrameLabelCandidate Candidate,
@@ -277,14 +279,15 @@ internal static class LabelCandidateResolver
         IReadOnlyList<FrameLabelCandidate> candidates,
         LabelCollisionIndex collisionIndex,
         Action<LabelCollisionObservation>? observer = null,
-        LabelFrameDiagnostics? diagnostics = null)
+        LabelFrameDiagnostics? diagnostics = null,
+        IReadOnlyDictionary<string, SymbolAnchor>? previous = null)
     {
         ArgumentNullException.ThrowIfNull(candidates);
         ArgumentNullException.ThrowIfNull(collisionIndex);
 
         diagnostics?.RecordCollisionResolvePass();
         Validate(candidates);
-        var groups = Group(candidates)
+        var groups = Group(candidates, previous)
             .OrderBy(group => group, CandidateGroupComparer.Instance)
             .ToArray();
         var resolved = new List<ResolvedLabelPlacement>(candidates.Count);
@@ -414,14 +417,17 @@ internal static class LabelCandidateResolver
         }
     }
 
-    private static IEnumerable<CandidateGroup> Group(IReadOnlyList<FrameLabelCandidate> candidates) =>
+    private static IEnumerable<CandidateGroup> Group(IReadOnlyList<FrameLabelCandidate> candidates, IReadOnlyDictionary<string, SymbolAnchor>? previous) =>
         candidates
             .GroupBy(candidate => candidate.GroupId, StringComparer.Ordinal)
             .Select(group => new CandidateGroup(
                 group.Key,
                 group
                     .GroupBy(candidate => candidate.VariantId)
-                    .OrderBy(variant => variant.Key)
+                    .OrderByDescending(variant => previous is { Count: > 0 }
+                        && previous.TryGetValue(group.Key, out var anchor)
+                        && variant.Any(candidate => candidate.VariableAnchor == anchor))
+                    .ThenBy(variant => variant.Key)
                     .Select(variant => new CandidateVariant(
                         variant.Key,
                         variant.OrderBy(candidate => candidate.Role).ToArray()))

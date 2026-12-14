@@ -977,21 +977,7 @@ internal sealed partial class PointLabelCandidatePlanner
                             presentationLease,
                             item.Origin,
                             _lineRepeatOptions);
-                        if (lineSelection is not null
-                            && label.Text?.CodePoints.Contains(0x000A) == true)
-                        {
-                            RecordLineFrameDiagnostic(
-                                hostingFrame,
-                                presentationLease,
-                                frameStyle!.TextRotationAlignment == SymbolRotationAlignment.Viewport
-                                    ? LabelDiagnosticReason.MultilineLineText
-                                    : LabelDiagnosticReason.CurvedTextMultipleLinesUnsupported,
-                                label,
-                                item.Placement,
-                                item.Origin,
-                                "multiline line text is outside the straight subset");
-                            lineSelection = null;
-                        }
+
                     }
                     else if (frameStyle is { Placement: SymbolPlacement.Point })
                     {
@@ -1065,7 +1051,7 @@ internal sealed partial class PointLabelCandidatePlanner
         {
             if (visibleLabelIdentities.TryGetValue(prepared, out var identities))
             {
-                _runtime.ObserveGlyphFailures(prepared, identities);
+                _runtime.ObserveGlyphFailures(prepared, identities, bucketZoom);
             }
         }
 
@@ -1415,9 +1401,9 @@ internal sealed partial class PointLabelCandidatePlanner
             {
                 var layer = group.First().Layer;
                 var start = labels.Count;
-                if (layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom))
+                if (layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom) || layer.Symbol!.TextField.ZoomStops.Count > 0)
                 {
-                    labels.AddRange(group.Where(label => layer.MatchesAtBucketZoom(label.Feature, bucketZoom)));
+                    labels.AddRange(group.Where(label => label.MatchesTextStep(bucketZoom) && layer.MatchesAtBucketZoom(label.Feature, bucketZoom)));
                     PreparedLineMerger.Merge(labels, start, (int)bucketZoom);
                 }
                 else labels.AddRange(group);
@@ -1466,6 +1452,7 @@ internal sealed partial class PointLabelCandidatePlanner
                 {
                     var sliced = new List<PreparedLabelData>();
                     foreach (var label in parent.UnmergedLineLabels.Where(label => IsLine(label)
+                        && label.MatchesTextStep(Math.Floor(viewport.Camera.Zoom))
                         && (!label.Layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom)
                             || label.Layer.MatchesAtBucketZoom(label.Feature, Math.Floor(viewport.Camera.Zoom)))))
                     {
@@ -1679,8 +1666,8 @@ internal sealed partial class PointLabelCandidatePlanner
         LineTextShapeTemplate? shape = null;
         var prerequisiteSnapshotDigest = 14695981039346656037UL;
         var textPrerequisiteDigest = 0UL;
-        int? missingCodePoint = null;
-        int? missingVerticalCodePoint = null;
+        (int Code, int Index)? missingCodePoint = null;
+        (int Code, int Index)? missingVerticalCodePoint = null;
         LabelDiagnosticReason? lineFailureReason = null;
         if (textRequested && textAdmission == TextWorkingSetAdmission.Selected
             && !TryBuildLineTextShapeTemplate(
@@ -1693,11 +1680,10 @@ internal sealed partial class PointLabelCandidatePlanner
                 out missingVerticalCodePoint,
                 out lineFailureReason))
         {
-            if (missingCodePoint is { } unresolvedCodePoint && lineFailureReason is null)
+            if (missingCodePoint is { } unresolved && lineFailureReason is null)
             {
-                var range = GlyphAssetManager.GenerateRange(unresolvedCodePoint);
-                var request = text!.GlyphRequests.FirstOrDefault(candidate =>
-                    string.Equals(candidate.Range, range, StringComparison.Ordinal));
+                var unresolvedCodePoint = unresolved.Code;
+                var request = text!.RequestAt(unresolved.Index, unresolvedCodePoint);
                 if (!style.TextOptional)
                 {
                     prerequisitesSettled = request is not null
@@ -1728,7 +1714,7 @@ internal sealed partial class PointLabelCandidatePlanner
                     label: LabelTraceId.Create(label.Identity, placement, origin, LabelRole.Text),
                     detail: "line repeat text glyph is not ready",
                     assetRequest: FormatGlyphRequest(text!, codePoint),
-                    missingCodePoint: codePoint);
+                    missingCodePoint: codePoint.Code);
             }
 
             if (!style.TextOptional) return null;
@@ -1742,7 +1728,7 @@ internal sealed partial class PointLabelCandidatePlanner
                     LabelDiagnosticReason.MissingVerticalLineGlyph,
                     label: LabelTraceId.Create(label.Identity, placement, origin, LabelRole.Text),
                     detail: "vertical line glyph is unavailable in the label's horizontal glyph ranges",
-                    assetRequest: FormatGlyphRequest(text!, codePoint), missingCodePoint: codePoint);
+                    assetRequest: FormatGlyphRequest(text!, codePoint), missingCodePoint: codePoint.Code);
             }
         }
 
@@ -2668,8 +2654,8 @@ internal sealed partial class PointLabelCandidatePlanner
         FrameSymbolStyle style,
         out LineTextShapeTemplate template,
         out ulong prerequisiteSnapshotDigest,
-        out int? missingCodePoint,
-        out int? missingVerticalCodePoint,
+        out (int Code, int Index)? missingCodePoint,
+        out (int Code, int Index)? missingVerticalCodePoint,
         out LabelDiagnosticReason? lineFailureReason)
     {
         template = null!;
@@ -2689,21 +2675,22 @@ internal sealed partial class PointLabelCandidatePlanner
             return false;
         }
 
-        if (text.CodePoints.Contains(0x000A))
-        {
-            lineFailureReason = LabelDiagnosticReason.MultilineLineText;
-            return false;
-        }
 
         var scale = style.TextSize / 24.0;
         var lineAdvance = style.TextLineHeight * style.TextSize;
         var letterGap = style.TextLetterSpacing * style.TextSize;
         var drawable = new List<GlyphItem>();
-        foreach (var codePoint in text.CodePoints)
+        for (int index = 0; index < text.CodePoints.Count; index++)
         {
-            if (!_runtime.TryGetGlyph(prepared, text.FontStack, codePoint, out var glyph))
+            var codePoint = text.CodePoints[index];
+            if (codePoint == 0x000A)
             {
-                missingCodePoint = codePoint;
+                drawable.Add(GlyphItem.LineBreak);
+                continue;
+            }
+            if (!_runtime.TryGetGlyph(prepared, text.FontAt(index), codePoint, out var glyph))
+            {
+                missingCodePoint = (codePoint, index);
                 return false;
             }
 
@@ -2726,13 +2713,10 @@ internal sealed partial class PointLabelCandidatePlanner
             drawable.Add(new GlyphItem(codePoint, glyph, codePoint == 0x0020));
         }
 
-        var shapingSize = style.ShapingTextSize ?? style.TextSize;
-        var lines = WrapLines(drawable, style.TextMaxWidth * shapingSize, shapingSize / 24.0, style.TextLetterSpacing * shapingSize);
-        if (lines.Count != 1 || lines[0].Count == 0)
+        var lines = SplitLineText(drawable);
+        if (lines.All(line => line.Count == 0))
         {
-            lineFailureReason = lines.Count != 1
-                ? LabelDiagnosticReason.MultilineLineText
-                : LabelDiagnosticReason.LinePathTooShort;
+            lineFailureReason = LabelDiagnosticReason.LinePathTooShort;
             return false;
         }
 
@@ -2753,7 +2737,7 @@ internal sealed partial class PointLabelCandidatePlanner
             var line = lines[lineIndex];
             var width = MeasureLine(line, scale, letterGap);
             lineWidths[lineIndex] = width;
-            var startX = JustifyStart(style.TextJustify, style.TextAnchor, width);
+            var startX = lines.Count > 1 ? -width / 2 : JustifyStart(style.TextJustify, style.TextAnchor, width);
             var top = lineIndex * lineAdvance;
             var baselineOffset = 0.5 * lineAdvance - 17 * scale;
             var baseline = top + baselineOffset;
@@ -2809,7 +2793,7 @@ internal sealed partial class PointLabelCandidatePlanner
                 record.CodePoint, record.Glyph, x, y, record.LineIndex, record.LogicalCell));
         }
 
-        var vertical = label.Layer.Symbol!.VerticalLineText && VerticalPointText.HasUprightCharacter(text.CodePoints)
+        var vertical = lines.Count == 1 && label.Layer.Symbol!.VerticalLineText && VerticalPointText.HasUprightCharacter(text.CodePoints)
             ? BuildVerticalLineShape(prepared, text, drawable, scale, letterGap, out missingVerticalCodePoint)
             : null;
         if (vertical is not null)
@@ -2846,29 +2830,24 @@ internal sealed partial class PointLabelCandidatePlanner
     }
 
     private VerticalLineText.Shape? BuildVerticalLineShape(PreparedSymbolTileData prepared, PreparedTextData text,
-        IReadOnlyList<GlyphItem> horizontal, double scale, double letterGap, out int? missingCodePoint)
+        IReadOnlyList<GlyphItem> horizontal, double scale, double letterGap, out (int Code, int Index)? missingCodePoint)
     {
         missingCodePoint = null;
         var characters = VerticalLineText.Analyze(text.CodePoints);
         var glyphs = new GlyphRecord[characters.Length];
-        var resolved = new Dictionary<int, GlyphRecord>();
-        foreach (var item in horizontal) resolved.TryAdd(item.CodePoint, item.Glyph);
+        var first = text.FirstNonSpace;
         for (var i = 0; i < characters.Length; i++)
         {
+            var index = first + i;
             var codePoint = characters[i].CodePoint;
-            if (!resolved.TryGetValue(codePoint, out var glyph))
+            if (codePoint == horizontal[index].CodePoint)
+                glyphs[i] = horizontal[index].Glyph;
+            else if (text.RequestAt(index, codePoint) is null ||
+                     !_runtime.TryGetGlyph(prepared, text.FontAt(index), codePoint, out glyphs[i]))
             {
-                var range = GlyphAssetManager.GenerateRange(codePoint);
-                // Never let a ready range belonging to another label enlarge this label's requirements.
-                if (!text.GlyphRequests.Any(request => string.Equals(request.Range, range, StringComparison.Ordinal))
-                    || !_runtime.TryGetGlyph(prepared, text.FontStack, codePoint, out glyph))
-                {
-                    missingCodePoint = codePoint;
-                    return null;
-                }
-                resolved.Add(codePoint, glyph);
+                missingCodePoint = (codePoint, index);
+                return null;
             }
-            glyphs[i] = glyph;
         }
         return VerticalLineText.Build(characters, glyphs, scale, letterGap);
     }
@@ -3262,7 +3241,9 @@ internal sealed partial class PointLabelCandidatePlanner
             }
 
             var sample = path.Sample(distance);
-            if (previousTangent is { } previous
+            var firstInLine = glyphIndex == 0 || glyphs[glyphIndex - 1].LineIndex != glyph.LineIndex;
+            var lastInLine = glyphIndex == glyphs.Count - 1 || glyphs[glyphIndex + 1].LineIndex != glyph.LineIndex;
+            if (!firstInLine && previousTangent is { } previous
                 && Math.Abs(NormalizeAngle(sample.TangentDegreesScreen - previous)) > maxAngle)
             {
                 failureReason = LabelDiagnosticReason.CurvedTextMaxAngleExceeded;
@@ -3287,10 +3268,10 @@ internal sealed partial class PointLabelCandidatePlanner
             result.Add(new CurvedGlyphLayout(glyph, baselineX, baselineY, glyphAngle));
 
             var left = glyph.LogicalCell.Left
-                - (glyphIndex == 0 ? padding : 0.0);
+                - (firstInLine ? padding : 0.0);
             var top = glyph.LogicalCell.Top - padding;
             var right = glyph.LogicalCell.Right
-                + (glyphIndex == glyphs.Count - 1 ? padding : 0.0);
+                + (lastInLine ? padding : 0.0);
             var bottom = glyph.LogicalCell.Bottom + padding;
             var cos = Math.Cos(glyphAngle * Math.PI / 180.0);
             var sin = Math.Sin(glyphAngle * Math.PI / 180.0);
@@ -3349,7 +3330,7 @@ internal sealed partial class PointLabelCandidatePlanner
             label.Identity.DocumentLayerIndex,
             requestedRoles,
             textRequested ? text!.ResolvedText : string.Empty,
-            textRequested ? text!.FontStack : Array.Empty<string>(),
+            textRequested ? text!.RepeatFonts : Array.Empty<string>(),
             iconRequested ? iconName : string.Empty,
             discriminator,
             style.Placement,
@@ -3532,10 +3513,7 @@ internal sealed partial class PointLabelCandidatePlanner
         bundle = null!;
         var text = label.Text;
         if (text is null || text.ResolvedText.Length == 0) return false;
-        // Multiline line text belongs to the later curved/multiline stage.  Do
-        // not let it enter the straight-line glyph working set only to be
-        // rejected after shaping.
-        if (label.Geometry.IsLine && text.CodePoints.Contains(0x000A)) return false;
+
 
         var symbol = label.Layer.Symbol;
         if (symbol is null
@@ -3606,8 +3584,7 @@ internal sealed partial class PointLabelCandidatePlanner
         {
             var knownFailure = bundle.Requests.Any(request => failed.TryGetValue(request, out var failure) &&
                 (!failure.IsNotFound || !_runtime.CanSupplement ||
-                 bundle.Key.Label.Text!.CodePoints.Any(cp =>
-                     (cp >> 8) == (request.RepresentativeCodePoint >> 8) && !LocalIdeographs.Includes(cp))));
+                 bundle.Key.Label.Text!.NeedsNonLocal(request)));
             // An excluded label still depends on its negative answers. Keeping
             // those answers resident prevents alternating misses on a still map.
             var ranges = knownFailure
@@ -3842,7 +3819,7 @@ internal sealed partial class PointLabelCandidatePlanner
         PointTextLayout? layout = null;
         PointTextLayout builtLayout = null!;
         CollisionBounds textBounds = default;
-        int? missingCodePoint = null;
+        (int Code, int Index)? missingCodePoint = null;
         LabelDiagnosticReason? lineLayoutFailure = null;
         var textReady = textRequested
             && !textCapacityExcluded
@@ -3975,7 +3952,7 @@ internal sealed partial class PointLabelCandidatePlanner
                     assetRequest: missingCodePoint is { } codePoint
                         ? FormatGlyphRequest(label.Text!, codePoint)
                         : null,
-                    missingCodePoint: missingCodePoint);
+                    missingCodePoint: missingCodePoint?.Code);
             }
 
             if (iconRequested && !iconReady)
@@ -4197,7 +4174,7 @@ internal sealed partial class PointLabelCandidatePlanner
         LineFrameSelection? lineSelection,
         out PointTextLayout layout,
         out CollisionBounds bounds,
-        out int? missingCodePoint,
+        out (int Code, int Index)? missingCodePoint,
         out LabelDiagnosticReason? lineFailureReason)
     {
         layout = null!;
@@ -4219,35 +4196,31 @@ internal sealed partial class PointLabelCandidatePlanner
         var lineAdvance = style.TextLineHeight * style.TextSize;
         var letterGap = style.TextLetterSpacing * style.TextSize;
         var drawable = new List<GlyphItem>();
-        foreach (var codePoint in text.CodePoints)
+        for (int index = 0; index < text.CodePoints.Count; index++)
         {
+            var codePoint = text.CodePoints[index];
             if (codePoint == 0x000A)
             {
                 drawable.Add(GlyphItem.LineBreak);
                 continue;
             }
 
-            if (!_runtime.TryGetGlyph(prepared, text.FontStack, codePoint, out var glyph))
+            if (!_runtime.TryGetGlyph(prepared, text.FontAt(index), codePoint, out var glyph))
             {
-                missingCodePoint = codePoint;
+                missingCodePoint = (codePoint, index);
                 return false;
             }
             drawable.Add(new GlyphItem(codePoint, glyph, codePoint == 0x0020));
         }
 
-        var shapingSize = style.ShapingTextSize ?? style.TextSize;
         var lines = label.Geometry.IsLine
-            ? WrapLines(drawable, style.TextMaxWidth * shapingSize, shapingSize / 24.0, style.TextLetterSpacing * shapingSize)
+            ? SplitLineText(drawable)
             : WrapPointText(text.ResolvedText, drawable, style.TextMaxWidth, style.TextLetterSpacing);
         if (lines.Count == 0) return false;
         if (text.Vertical)
             return TryBuildVerticalPointLayout(label, style, groupId, placement, viewport, projector,
                 lines, scale, lineAdvance, letterGap, out layout, out bounds);
-        if (lineSelection is not null && lines.Count != 1)
-        {
-            lineFailureReason = LabelDiagnosticReason.MultilineLineText;
-            return false;
-        }
+
         var glyphs = new List<PositionedGlyph>();
         var lineWidths = new double[lines.Count];
         // Ink bounds include overhangs; logical bounds alone determine anchoring.
@@ -4269,7 +4242,7 @@ internal sealed partial class PointLabelCandidatePlanner
             var line = lines[lineIndex];
             var width = MeasureLine(line, scale, letterGap);
             lineWidths[lineIndex] = width;
-            var startX = JustifyStart(style.TextJustify, style.TextAnchor, width);
+            var startX = label.Geometry.IsLine && lines.Count > 1 ? -width / 2 : JustifyStart(style.TextJustify, style.TextAnchor, width);
             var top = lineIndex * lineAdvance;
             var baselineOffset = 0.5 * lineAdvance - 17 * scale;
             var baseline = top + baselineOffset;
@@ -4309,6 +4282,19 @@ internal sealed partial class PointLabelCandidatePlanner
             || !double.IsFinite(logicalMinX) || !double.IsFinite(logicalMinY)) return false;
         var offsetX = style.TextOffset.Count > 0 ? style.TextOffset[0] * style.TextSize : 0.0;
         var offsetY = style.TextOffset.Count > 1 ? style.TextOffset[1] * style.TextSize : 0.0;
+        var symbolLayout = label.Layer.Symbol!;
+        if (symbolLayout.TextVariableAnchors.Count > 0)
+        {
+            // Expansion applies the directed offset once, relative to a centered box.
+            offsetX = offsetY = 0;
+        }
+        else if (symbolLayout.TextRadialOffset != 0)
+        {
+            var (ax, ay) = AnchorOffset(style.TextAnchor, 1, 1);
+            var (x, y) = DirectedOffset(0.5 + ax, 0.5 + ay, symbolLayout.TextRadialOffset, style.TextOffset);
+            offsetX = x * style.TextSize;
+            offsetY = y * style.TextSize;
+        }
         var angle = lineSelection is { } selectedLine
             ? ComputeLineRotation(style.TextRotationAlignment, selectedLine.TangentDegreesScreen, style.TextRotate)
             : style.TextRotationAlignment == SymbolRotationAlignment.Map
@@ -4539,11 +4525,9 @@ internal sealed partial class PointLabelCandidatePlanner
         return normalized;
     }
 
-    private static string? FormatGlyphRequest(PreparedTextData text, int codePoint)
+    private static string? FormatGlyphRequest(PreparedTextData text, (int Code, int Index) missing)
     {
-        var range = GlyphAssetManager.GenerateRange(codePoint);
-        var request = text.GlyphRequests.FirstOrDefault(candidate =>
-            string.Equals(candidate.Range, range, StringComparison.Ordinal));
+        var request = text.RequestAt(missing.Index, missing.Code);
         return request is null
             ? null
             : string.Join(",", request.FontStack) + "/" + request.Range;
@@ -4607,6 +4591,16 @@ internal sealed partial class PointLabelCandidatePlanner
     private static double? EvaluateCollisionSize(StyleValue<double> value, SymbolFeatureValues values, double bucket, double? shared) =>
         IsFeatureExpression(value) ? values.At(value, bucket, bucket + 1) : shared;
 
+    private static (double X, double Y) DirectedOffset(
+        double horizontal, double vertical, double? radial, IReadOnlyList<double> offset)
+    {
+        var distance = Math.Max(0, radial.GetValueOrDefault());
+        if (horizontal != 0 && vertical != 0) distance /= Math.Sqrt(2);
+        var x = radial.HasValue ? distance : Math.Abs(offset[0]);
+        var y = radial.HasValue ? distance : Math.Abs(offset[1]);
+        return (Math.Sign(horizontal) * x, Math.Sign(vertical) * (y - 7.0 / 24));
+    }
+
     private static IEnumerable<CandidatePair> ExpandPointVariants(
         CandidatePair? primary, PreparedLabelData label, FrameSymbolStyle? style,
         TilePlacement placement, ViewportSnapshot viewport, ScreenProjector projector)
@@ -4628,21 +4622,19 @@ internal sealed partial class PointLabelCandidatePlanner
         var bounds = text.Candidate.CollisionBounds;
         var widthEm = (bounds.Right - bounds.Left - 2 * style.TextPadding) / collisionSize;
         var heightEm = (bounds.Bottom - bounds.Top - 2 * style.TextPadding) / collisionSize;
-        var radial = Math.Max(0, symbol.TextRadialOffset);
+        var anchors = symbol.AnchorsAt(viewport.Camera.Zoom);
         var width = source.LineWidths.Max();
         var height = source.LineAdvance * source.LineWidths.Count;
         var geometry = new TileGeometryContext(placement, label.Geometry.Extent);
 
-        for (var variantId = 0; variantId < symbol.TextVariableAnchors.Count; variantId++)
+        for (var variantId = 0; variantId < anchors.Count; variantId++)
         {
-            var anchor = symbol.TextVariableAnchors[variantId];
+            var anchor = anchors[variantId];
             var (anchorX, anchorY) = AnchorOffset(anchor, 1, 1);
             var horizontal = 0.5 + anchorX;
             var vertical = 0.5 + anchorY;
-            var diagonal = horizontal != 0 && vertical != 0;
-            var distance = diagonal ? radial / Math.Sqrt(2) : radial;
-            var offsetX = Math.Sign(horizontal) * distance;
-            var offsetY = Math.Sign(vertical) * (distance - 7.0 / 24);
+            var (offsetX, offsetY) = DirectedOffset(horizontal, vertical,
+                symbol.HasRadialOffset ? symbol.TextRadialOffset : null, style.TextOffset);
             var shiftXEm = horizontal * (widthEm + 2 * style.TextPadding / layoutSize) + offsetX;
             var shiftYEm = vertical * (heightEm + 2 * style.TextPadding / layoutSize) + offsetY;
             var dx = style.TextSize * shiftXEm;
@@ -4688,7 +4680,7 @@ internal sealed partial class PointLabelCandidatePlanner
                 source.Color, source.HaloColor, source.Opacity, source.HaloWidth, source.HaloBlur,
                 source.OrderMode, source.ViewportYDrawOrder, source.LineWidths, source.LineAdvance,
                 new CollisionBounds(drawMinX, drawMinY, drawMaxX, drawMaxY));
-            var candidate = text.Candidate with { VariantId = variantId, CollisionBounds = collisionBounds };
+            var candidate = text.Candidate with { VariantId = variantId, VariableAnchor = anchor, CollisionBounds = collisionBounds };
             var icon = primary.Icon is { } fixedIcon
                 ? new PointIconCandidate(fixedIcon.Candidate with { VariantId = variantId }, fixedIcon.Layout, fixedIcon.Origin)
                 : null;
@@ -4815,103 +4807,22 @@ internal sealed partial class PointLabelCandidatePlanner
     private static bool IsCameraExpression<T>(StyleValue<T> value) =>
         value is ExpressionStyleValue<T> && value.Class == ExpressionClass.Camera;
 
-    private static List<List<GlyphItem>> WrapLines(
-        IReadOnlyList<GlyphItem> values,
-        double maxWidth,
-        double scale,
-        double letterGap)
+    // A path has no point-label width limit. An LF terminates the current
+    // row, but a final LF does not start another row.
+    private static List<List<GlyphItem>> SplitLineText(List<GlyphItem> values)
     {
-        var lines = new List<List<GlyphItem>>();
-        var segment = new List<GlyphItem>();
-
-        static IReadOnlyList<GlyphItem> TrimSpaces(IReadOnlyList<GlyphItem> source)
+        var rows = new List<List<GlyphItem>>();
+        for (int start = 0; start < values.Count;)
         {
-            var first = 0;
-            while (first < source.Count && source[first].IsSpace) first++;
-            var last = source.Count - 1;
-            while (last >= first && source[last].IsSpace) last--;
-            return first > last
-                ? Array.Empty<GlyphItem>()
-                : source.Skip(first).Take(last - first + 1).ToArray();
+            var end = start;
+            while (end < values.Count && !values[end].IsLineBreak) end++;
+            var next = end + 1;
+            while (start < end && values[start].IsSpace) start++;
+            while (end > start && values[end - 1].IsSpace) end--;
+            rows.Add(values.GetRange(start, end - start));
+            start = next;
         }
-
-        void WrapSegment(IReadOnlyList<GlyphItem> source)
-        {
-            var trimmed = TrimSpaces(source);
-            if (trimmed.Count == 0)
-            {
-                // Every explicit LF-delimited segment contributes one line,
-                // including a segment containing only spaces.
-                lines.Add(new List<GlyphItem>());
-                return;
-            }
-
-            var current = new List<GlyphItem>();
-
-            void Emit()
-            {
-                while (current.Count > 0 && current[^1].IsSpace) current.RemoveAt(current.Count - 1);
-                lines.Add(current);
-                current = new List<GlyphItem>();
-            }
-
-            foreach (var item in trimmed)
-            {
-                if (item.IsSpace && current.Count == 0) continue;
-
-                // A space split can move a suffix which is itself too wide.
-                // Keep applying the same scalar/break decision until the
-                // suffix and the pending item are both in a valid line.
-                while (maxWidth > 0.0 && current.Count > 0
-                    && MeasureLine(current.Append(item).ToArray(), scale, letterGap) > maxWidth)
-                {
-                    var spaceIndex = current.FindLastIndex(static value => value.IsSpace);
-                    if (spaceIndex >= 0)
-                    {
-                        var suffix = current.Skip(spaceIndex + 1).ToArray();
-                        current.RemoveRange(spaceIndex, current.Count - spaceIndex);
-                        Emit();
-                        current.AddRange(suffix);
-                    }
-                    else
-                    {
-                        // No break opportunity: fold at a scalar boundary.
-                        // A single scalar may exceed maxWidth by contract.
-                        Emit();
-                    }
-
-                    if (item.IsSpace && current.Count == 0) break;
-                }
-
-                if (!item.IsSpace || current.Count > 0)
-                {
-                    current.Add(item);
-                }
-            }
-
-            while (current.Count > 0 && current[^1].IsSpace) current.RemoveAt(current.Count - 1);
-            if (current.Count > 0 || lines.Count == 0 || trimmed.Count > 0)
-            {
-                lines.Add(current);
-            }
-        }
-
-        foreach (var value in values)
-        {
-            if (value.IsLineBreak)
-            {
-                WrapSegment(segment);
-                segment.Clear();
-            }
-            else
-            {
-                segment.Add(value);
-            }
-        }
-
-        WrapSegment(segment);
-        if (lines.Count == 0) lines.Add(new List<GlyphItem>());
-        return lines;
+        return rows;
     }
 
     private static double MeasureLine(IReadOnlyList<GlyphItem> line, double scale, double letterGap)

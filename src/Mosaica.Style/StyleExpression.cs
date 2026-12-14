@@ -10,6 +10,9 @@ namespace Mosaica.Style;
 // zoom-curve restrictions. Filters and properties apply different contracts.
 internal enum ExpressionType { Value, Null, Number, Boolean, String, Array, Object, Color }
 
+internal readonly record struct TextSection(string Text, IReadOnlyList<string>? Font);
+internal sealed record FormattedText(TextSection[] Sections);
+
 internal sealed class StyleExpression
 {
     private static readonly object True = true;
@@ -35,11 +38,11 @@ internal sealed class StyleExpression
         Dependencies = children.Aggregate(dependencies, static (d, child) => d | child.Dependencies);
     }
 
-    internal static StyleExpression Parse(JsonElement json, string path, ExpressionType expected = ExpressionType.Value) =>
-        Parse(json, path, expected, new Dictionary<string, StyleExpression>(StringComparer.Ordinal), 0);
+    internal static StyleExpression Parse(JsonElement json, string path, ExpressionType expected = ExpressionType.Value, bool allowFormat = false) =>
+        Parse(json, path, expected, new Dictionary<string, StyleExpression>(StringComparer.Ordinal), 0, allowFormat: allowFormat);
 
     private static StyleExpression Parse(JsonElement json, string path, ExpressionType expected,
-        Dictionary<string, StyleExpression> bindings, int depth, bool omitDynamicAssertion = false)
+        Dictionary<string, StyleExpression> bindings, int depth, bool omitDynamicAssertion = false, bool allowFormat = false)
     {
         if (depth > 128) throw Invalid(path, "Expression nesting exceeds 128.");
         if (json.ValueKind != JsonValueKind.Array)
@@ -52,7 +55,8 @@ internal sealed class StyleExpression
             throw Invalid(path, "An expression must begin with an operator. Use literal for arrays.");
         var op = items[0].GetString()!;
         StyleExpression Arg(int i, ExpressionType type = ExpressionType.Value) =>
-            Parse(items[i], $"{path}[{i}]", type, bindings, depth + 1);
+            Parse(items[i], $"{path}[{i}]", type, bindings, depth + 1, allowFormat: allowFormat &&
+                (op == "case" && (i % 2 == 0 || i == items.Length - 1) || op == "step" && i % 2 == 0));
         void Arity(int min, int max)
         {
             if (items.Length - 1 < min || items.Length - 1 > max) throw Invalid(path, $"Wrong arity for {op}.");
@@ -61,6 +65,28 @@ internal sealed class StyleExpression
         StyleExpression result;
         switch (op)
         {
+            case "format" when allowFormat:
+                if (items.Length < 3 || items.Length % 2 == 0)
+                    throw Invalid(path, "format requires text/options pairs.");
+                var parts = new List<StyleExpression>();
+                for (var i = 1; i < items.Length; i += 2)
+                {
+                    parts.Add(Arg(i));
+                    if (items[i + 1].ValueKind != JsonValueKind.Object)
+                        throw Invalid(path, "Expected format section options.");
+                    StyleExpression font = Constant(null);
+                    foreach (var option in items[i + 1].EnumerateObject())
+                    {
+                        var optionPath = $"{path}[{i + 1}].{option.Name}";
+                        if (option.Name != "text-font")
+                            throw new StyleCompileException(StyleErrorCode.Unsupported, optionPath,
+                                $"Unsupported format option '{option.Name}'.");
+                        font = Parse(option.Value, optionPath, ExpressionType.Array, bindings, depth + 1);
+                    }
+                    parts.Add(font);
+                }
+                result = Node(ExpressionType.String, parts.ToArray());
+                break;
             case "literal":
                 Arity(1, 1);
                 result = Constant(ReadLiteral(items[1]));
@@ -327,6 +353,12 @@ internal sealed class StyleExpression
         switch (Operation)
         {
             case "constant": return Literal is bool literalBool ? Box(literalBool) : Literal;
+            case "format":
+                var sections = new TextSection[Children.Count / 2];
+                for (var i = 0; i < sections.Length; i++)
+                    sections[i] = new(StringValue(E(i * 2)), E(i * 2 + 1) is { } font
+                        ? StyleCompiler.ConvertFontExpression(font) : null);
+                return new FormattedText(sections);
             case "zoom": return context.Zoom;
             case "concat":
                 var joined = new StringBuilder();
@@ -475,6 +507,7 @@ internal sealed class StyleExpression
     internal static string StringValue(object? value) => value switch
     {
         null => "", bool b => b ? "true" : "false", string s => s,
+        FormattedText formatted => string.Concat(formatted.Sections.Select(s => s.Text)),
         double n => FeatureTokenStyleValue.FormatNumber(n),
         _ => JsonSerializer.Serialize(value)
     };
@@ -531,7 +564,7 @@ internal sealed class StyleExpression
     private static ExpressionType TypeOf(object? value) => value switch
     {
         null => ExpressionType.Null, double => ExpressionType.Number, bool => ExpressionType.Boolean,
-        string => ExpressionType.String, object?[] => ExpressionType.Array, ExpressionColor => ExpressionType.Color,
+        string or FormattedText => ExpressionType.String, object?[] => ExpressionType.Array, ExpressionColor => ExpressionType.Color,
         _ => ExpressionType.Object
     };
     private static StyleExpression Constant(object? value) => new("constant", TypeOf(value), [], value);
@@ -559,10 +592,15 @@ internal sealed class ExpressionStyleValue<T>(StyleExpression expression, T fall
         return IsConstant;
     }
     internal override EvaluationResult<T> Evaluate(StyleEvaluationContext context)
+        => Evaluate(context, out _);
+
+    internal EvaluationResult<T> Evaluate(StyleEvaluationContext context, out FormattedText? formatted)
     {
+        formatted = null;
         try
         {
             var value = expression.Evaluate(context);
+            formatted = value as FormattedText;
             return EvaluationResult<T>.Success(value is null || value is double n && double.IsNaN(n) ? fallback : convert(value));
         }
         catch (ExpressionEvaluationException) { return EvaluationResult<T>.Success(fallback); }

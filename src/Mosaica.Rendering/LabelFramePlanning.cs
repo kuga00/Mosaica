@@ -3,6 +3,7 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.CompilerServices;
 using Mosaica.Core;
 using Mosaica.Core.Sources;
+using Mosaica.Style;
 
 namespace Mosaica.Rendering;
 
@@ -477,6 +478,39 @@ internal sealed class LabelFramePlannerTestHooks
     internal Func<IReadOnlyList<FrameLabelCandidate>, LabelCollisionIndex, IReadOnlyList<ResolvedLabelPlacement>>? Resolver { get; set; }
 }
 
+// Per runtime, retain only the last successfully resolved frame, not attempted variants.
+// UI presentation may still discard the frame after placement.
+internal sealed class VariableAnchorHistory
+{
+    private readonly object _gate = new();
+    private long _next;
+    private (long Generation, long Submission, long Presentation, long Sequence) _latest;
+    private IReadOnlyDictionary<string, SymbolAnchor>? _positions;
+
+    internal (long, long, long, long) Begin(HostingFrameId? frame) =>
+        (frame?.Generation ?? 0, frame?.SubmissionRevision ?? 0, frame?.PresentationRevision ?? 0,
+            Interlocked.Increment(ref _next));
+
+    internal IReadOnlyDictionary<string, SymbolAnchor>? Snapshot()
+    {
+        lock (_gate) return _positions;
+    }
+
+    internal void Commit((long, long, long, long) version, IReadOnlyList<ResolvedLabelPlacement> winners)
+    {
+        Dictionary<string, SymbolAnchor>? next = null;
+        foreach (var winner in winners)
+            if (winner.Candidate.VariableAnchor is { } anchor)
+                (next ??= new(StringComparer.Ordinal))[winner.Candidate.GroupId] = anchor;
+        lock (_gate)
+        {
+            if (version.CompareTo(_latest) <= 0) return;
+            _positions = next;
+            _latest = version;
+        }
+    }
+}
+
 /// <summary>Builds a frame plan from prepared symbol data without backend dependencies.</summary>
 internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner<TPrepared>
     where TPrepared : IPreparedTile
@@ -594,6 +628,8 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
         ArgumentNullException.ThrowIfNull(items);
         ArgumentNullException.ThrowIfNull(viewport);
 
+        var anchors = _candidatePlanner.Runtime.AnchorHistory;
+        var version = anchors.Begin(hostingFrame);
         var itemSnapshot = items.ToArray();
         var distinctLeases = new List<PreparedTileLease<TPrepared>>();
         var seenLeases = new HashSet<PreparedTileLease<TPrepared>>(ReferenceComparer<PreparedTileLease<TPrepared>>.Instance);
@@ -774,7 +810,7 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
                                 : null,
                             detail: $"variant={observation.VariantId};role={observation.Role};optional={observation.Optional};allow={observation.AllowOverlap};ignore={observation.IgnorePlacement}")
                         : null,
-                    _candidatePlanner.Runtime.FrameDiagnostics);
+                    _candidatePlanner.Runtime.FrameDiagnostics, anchors.Snapshot());
 
             if (diagnosticsEnabled)
             {
@@ -912,11 +948,13 @@ internal sealed class PointTextLabelFramePlanner<TPrepared> : ILabelFramePlanner
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            return new ResolvedLabelFramePlan<TPrepared>(
+            var plan = new ResolvedLabelFramePlan<TPrepared>(
                 placements,
                 pins,
                 frame.DetachLineRepeatPhasePermit(),
                 frame.LinePhaseAttempt);
+            anchors.Commit(version, resolved);
+            return plan;
         }
         catch (Exception primary) when (!IsProcessFatal(primary))
         {

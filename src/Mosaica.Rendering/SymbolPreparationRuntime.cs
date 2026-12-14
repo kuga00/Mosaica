@@ -211,6 +211,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal StyleDocumentContext Context => _context;
     internal long RuntimeGeneration { get; }
     internal LineRepeatPhaseRegistry LineRepeatPhaseRegistry => _lineRepeatPhaseRegistry;
+    internal VariableAnchorHistory AnchorHistory { get; } = new();
     internal ulong LineLabelPrerequisiteRevision
     {
         get { lock (_gate) return _lineLabelPrerequisiteRevision; }
@@ -689,7 +690,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
     internal void ObserveGlyphFailures(
         PreparedSymbolTileData prepared,
-        IReadOnlySet<PreparedLabelIdentity>? visibleLabelIdentities)
+        IReadOnlySet<PreparedLabelIdentity>? visibleLabelIdentities, double? bucketZoom = null)
     {
         ArgumentNullException.ThrowIfNull(prepared);
         ValidateOwnedPrepared(prepared);
@@ -701,14 +702,16 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             foreach (var label in prepared.Labels)
             {
                 if (prepared.IsDisposed) break;
+                if (bucketZoom.HasValue && !label.MatchesTextStep(bucketZoom.Value)) continue;
                 if (visibleLabelIdentities is not null
                     && !visibleLabelIdentities.Contains(label.Identity)) continue;
                 if (label.Text is null) continue;
                 foreach (var request in label.Text.GlyphRequests)
                 {
-                    foreach (var codePoint in label.Text.CodePoints)
+                    for (var index = 0; index < label.Text.CodePoints.Count; index++)
                     {
-                        if (!IsInRange(codePoint, request.Range)) continue;
+                        var codePoint = label.Text.CodePoints[index];
+                        if (codePoint == 10 || !label.Text.Matches(request, index, codePoint)) continue;
                         var failure = _tryGetGlyphFailure(request.FontStack, codePoint);
                         if (failure is null)
                         {
@@ -1731,26 +1734,35 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
                     if (TryGetLineGeometry(feature.Geometry, out var lineGeometry, out var polygonRings))
                     {
-                        var line = PrepareLine(
-                            layer,
-                            feature,
-                            lineGeometry,
-                            polygonRings,
-                            decodedLayer.Extent,
-                            featureOrdinal,
-                            sourceId,
-                            tile,
-                            contentRevision,
-                            requestMap,
-                            requestIndex,
-                            requests,
-                            pathScope,
-                            layerTrace,
-                            decodedTrace,
-                            featureTrace);
-                        occurrences.AddRange(line.Occurrences);
-                        if (line.Label is not null) labels.Add(line.Label);
-                        if (line.Deferred is not null) deferredSymbols.Add(line.Deferred);
+                        var stops = layer.Symbol!.TextField.ZoomStops;
+                        for (int step = 0; step < Math.Max(1, stops.Count); step++)
+                        {
+                            var line = PrepareLine(
+                                stops.Count == 0 ? 0 : stops[step],
+                                layer,
+                                feature,
+                                lineGeometry,
+                                polygonRings,
+                                decodedLayer.Extent,
+                                featureOrdinal,
+                                sourceId,
+                                tile,
+                                contentRevision,
+                                requestMap,
+                                requestIndex,
+                                requests,
+                                pathScope,
+                                layerTrace,
+                                decodedTrace,
+                                featureTrace);
+                            occurrences.AddRange(line.Occurrences);
+                            if (line.Label is not null)
+                            {
+                                line.Label.TextStep = step;
+                                labels.Add(line.Label);
+                            }
+                            if (line.Deferred is not null) deferredSymbols.Add(line.Deferred);
+                        }
                         continue;
                     }
 
@@ -1770,33 +1782,39 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
                     for (var pointOrdinal = 0; pointOrdinal < points.Points.Count; pointOrdinal++)
                     {
-                        var candidate = PreparePoint(
-                            layer,
-                            feature,
-                            points.Points[pointOrdinal],
-                            decodedLayer.Extent,
-                            featureOrdinal,
-                            pointOrdinal,
-                            sourceId,
-                            tile,
-                            contentRevision,
-                            requestMap,
-                            requestIndex,
-                            requests,
-                            pathScope,
-                            decodedTrace,
-                            featureTrace);
-                        if (candidate is null) continue;
-                        occurrences.AddRange(candidate.Occurrences);
-                        if (candidate.Label is not null)
+                        var stops = layer.Symbol!.TextField.ZoomStops;
+                        for (int step = 0; step < Math.Max(1, stops.Count); step++)
                         {
-                            labels.Add(candidate.Label);
+                            var candidate = PreparePoint(
+                                stops.Count == 0 ? 0 : stops[step],
+                                layer,
+                                feature,
+                                points.Points[pointOrdinal],
+                                decodedLayer.Extent,
+                                featureOrdinal,
+                                pointOrdinal,
+                                sourceId,
+                                tile,
+                                contentRevision,
+                                requestMap,
+                                requestIndex,
+                                requests,
+                                pathScope,
+                                decodedTrace,
+                                featureTrace);
+                            if (candidate is null) continue;
+                            occurrences.AddRange(candidate.Occurrences);
+                            if (candidate.Label is not null)
+                            {
+                                candidate.Label.TextStep = step;
+                                labels.Add(candidate.Label);
+                            }
                         }
                     }
                 }
                 unmergedLineLabels.AddRange(labels.Skip(labelStart).Where(static label =>
                     label.Geometry.Kind == PreparedLabelGeometry.GeometryKind.Line));
-                if (!layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom))
+                if (!layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom) && layer.Symbol!.TextField.ZoomStops.Count == 0)
                     PreparedLineMerger.Merge(labels, labelStart, tile.Z);
             }
 
@@ -1850,26 +1868,35 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
                     if (TryGetLineGeometry(feature.Geometry, out var lineGeometry, out var polygonRings))
                     {
-                        var line = PrepareLine(
-                            layer,
-                            feature,
-                            lineGeometry,
-                            polygonRings,
-                            decodedLayer.Extent,
-                            featureOrdinal,
-                            sourceId,
-                            tile,
-                            contentRevision,
-                            requestMap,
-                            requestIndex,
-                            requests,
-                            pathScope: null,
-                            layerTrace: null,
-                            decodedTrace: null,
-                            featureTrace: null);
-                        occurrences.AddRange(line.Occurrences);
-                        if (line.Label is not null) labels.Add(line.Label);
-                        if (line.Deferred is not null) deferredSymbols.Add(line.Deferred);
+                        var stops = layer.Symbol!.TextField.ZoomStops;
+                        for (int step = 0; step < Math.Max(1, stops.Count); step++)
+                        {
+                            var line = PrepareLine(
+                                stops.Count == 0 ? 0 : stops[step],
+                                layer,
+                                feature,
+                                lineGeometry,
+                                polygonRings,
+                                decodedLayer.Extent,
+                                featureOrdinal,
+                                sourceId,
+                                tile,
+                                contentRevision,
+                                requestMap,
+                                requestIndex,
+                                requests,
+                                pathScope: null,
+                                layerTrace: null,
+                                decodedTrace: null,
+                                featureTrace: null);
+                            occurrences.AddRange(line.Occurrences);
+                            if (line.Label is not null)
+                            {
+                                line.Label.TextStep = step;
+                                labels.Add(line.Label);
+                            }
+                            if (line.Deferred is not null) deferredSymbols.Add(line.Deferred);
+                        }
                         continue;
                     }
 
@@ -1877,30 +1904,36 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
                     for (var pointOrdinal = 0; pointOrdinal < points.Points.Count; pointOrdinal++)
                     {
-                        var candidate = PreparePointWithoutDiagnostics(
-                            layer,
-                            feature,
-                            points.Points[pointOrdinal],
-                            decodedLayer.Extent,
-                            featureOrdinal,
-                            pointOrdinal,
-                            sourceId,
-                            tile,
-                            contentRevision,
-                            requestMap,
-                            requestIndex,
-                            requests);
-                        if (candidate is null) continue;
-                        occurrences.AddRange(candidate.Occurrences);
-                        if (candidate.Label is not null)
+                        var stops = layer.Symbol!.TextField.ZoomStops;
+                        for (int step = 0; step < Math.Max(1, stops.Count); step++)
                         {
-                            labels.Add(candidate.Label);
+                            var candidate = PreparePointWithoutDiagnostics(
+                                stops.Count == 0 ? 0 : stops[step],
+                                layer,
+                                feature,
+                                points.Points[pointOrdinal],
+                                decodedLayer.Extent,
+                                featureOrdinal,
+                                pointOrdinal,
+                                sourceId,
+                                tile,
+                                contentRevision,
+                                requestMap,
+                                requestIndex,
+                                requests);
+                            if (candidate is null) continue;
+                            occurrences.AddRange(candidate.Occurrences);
+                            if (candidate.Label is not null)
+                            {
+                                candidate.Label.TextStep = step;
+                                labels.Add(candidate.Label);
+                            }
                         }
                     }
                 }
                 unmergedLineLabels.AddRange(labels.Skip(labelStart).Where(static label =>
                     label.Geometry.Kind == PreparedLabelGeometry.GeometryKind.Line));
-                if (!layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom))
+                if (!layer.Filter.Dependencies.HasFlag(StyleDependencies.Zoom) && layer.Symbol!.TextField.ZoomStops.Count == 0)
                     PreparedLineMerger.Merge(labels, labelStart, tile.Z);
             }
         }
@@ -1953,6 +1986,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     }
 
     private PointBuild? PreparePoint(
+        double textZoom,
         CompiledLayer layer,
         DecodedFeature feature,
         TileLocalPoint anchor,
@@ -1971,11 +2005,11 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         _preparationDiagnostics?.RecordPointPreparationInvocation();
         var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
-        var context = new StyleEvaluationContext(0, feature);
+        var context = new StyleEvaluationContext(double.IsNegativeInfinity(textZoom) ? double.MinValue : textZoom, feature);
         var failures = new List<RuntimeDiagnosticOccurrence>();
         PreparedTextData? text = null;
 
-        var textField = EvaluateFeatureOnly(symbol.TextField, context);
+        var textField = EvaluateText(symbol.TextField, context, out var formatted);
         pathScope?.Record(new LabelPathDiagnosticEvent(
             0,
             LabelDiagnosticStage.D3Evaluation,
@@ -2016,7 +2050,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             }
             else
             {
-                var resolved = ResolvePointText(textField.Value, transform.Value);
+                var resolved = ResolveText(textField.Value, formatted, transform.Value, font.Value, out var fonts);
                 pathScope?.Record(new LabelPathDiagnosticEvent(
                     0,
                     LabelDiagnosticStage.D3Evaluation,
@@ -2032,11 +2066,12 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                 if (vertical) codePoints = VerticalPointText.ReplacePunctuation(codePoints);
                 var labelRequests = new List<PreparedGlyphRequest>();
                 var seen = new HashSet<PreparedGlyphRequest>();
-                foreach (var codePoint in codePoints)
+                for (int index = 0; index < codePoints.Count; index++)
                 {
+                    var codePoint = codePoints[index];
                     if (codePoint == 0x000A) continue;
                     var request = new PreparedGlyphRequest(
-                        font.Value,
+                        fonts?[index] ?? font.Value,
                         GlyphAssetManager.GenerateRange(codePoint),
                         codePoint);
                     if (!seen.Add(request)) continue;
@@ -2050,7 +2085,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     labelRequests.Add(canonical);
                 }
 
-                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests, vertical);
+                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests, vertical, fonts);
             }
         }
         else
@@ -2159,6 +2194,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     }
 
     private LineBuild PrepareLine(
+        double textZoom,
         CompiledLayer layer,
         DecodedFeature feature,
         IReadOnlyList<IReadOnlyList<TileLocalPoint>> lineGeometry,
@@ -2178,14 +2214,14 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         _preparationDiagnostics?.RecordLinePreparationInvocation();
         var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
-        var context = new StyleEvaluationContext(0, feature);
+        var context = new StyleEvaluationContext(double.IsNegativeInfinity(textZoom) ? double.MinValue : textZoom, feature);
         var failures = new List<RuntimeDiagnosticOccurrence>();
 
         // Line labels deliberately evaluate each feature-dependent text slot
         // independently.  This preserves the document/property order of
         // failures instead of allowing a missing text-field to hide a bad
         // font or transform value.
-        var textField = EvaluateFeatureOnly(symbol.TextField, context);
+        var textField = EvaluateText(symbol.TextField, context, out var formatted);
         var textFont = EvaluateFeatureOnly(symbol.TextFont, context);
         var textTransform = EvaluateFeatureOnly(symbol.TextTransform, context);
         RecordLineEvaluation(pathScope, layerTrace, decodedTrace, featureTrace,
@@ -2216,9 +2252,10 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         string? resolvedText = null;
         IReadOnlyList<int>? codePoints = null;
         IReadOnlyList<string>? fontStack = null;
+        IReadOnlyList<IReadOnlyList<string>>? fonts = null;
         if (textField.IsSuccess && textFont.IsSuccess && textTransform.IsSuccess)
         {
-            resolvedText = ApplyTransform(textField.Value, textTransform.Value);
+            resolvedText = ResolveText(textField.Value, formatted, textTransform.Value, textFont.Value, out fonts);
             codePoints = EnumerateScalars(resolvedText);
             fontStack = textFont.Value;
             RecordLineResolvedText(pathScope, layerTrace, decodedTrace, featureTrace, resolvedText);
@@ -2282,11 +2319,12 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
 
         var labelRequests = new List<PreparedGlyphRequest>();
         var seen = new HashSet<PreparedGlyphRequest>();
-        foreach (var codePoint in codePoints ?? Array.Empty<int>())
+        for (int index = 0; index < (codePoints?.Count ?? 0); index++)
         {
+            var codePoint = codePoints![index];
             if (codePoint == 0x000A) continue;
             var request = new PreparedGlyphRequest(
-                fontStack!,
+                fonts?[index] ?? fontStack!,
                 GlyphAssetManager.GenerateRange(codePoint),
                 codePoint);
             if (!seen.Add(request)) continue;
@@ -2302,7 +2340,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
 
         var text = hasText
-            ? new PreparedTextData(resolvedText!, codePoints!, fontStack!, labelRequests)
+            ? new PreparedTextData(resolvedText!, codePoints!, fontStack!, labelRequests, fonts: fonts)
             : null;
         var label = new PreparedLabelData(
             identity,
@@ -2432,6 +2470,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     }
 
     private PointBuild? PreparePointWithoutDiagnostics(
+        double textZoom,
         CompiledLayer layer,
         DecodedFeature feature,
         TileLocalPoint anchor,
@@ -2447,11 +2486,11 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     {
         _preparationDiagnostics?.RecordPointPreparationInvocation();
         var symbol = layer.Symbol ?? throw new InvalidOperationException("Symbol layer has no symbol model.");
-        var context = new StyleEvaluationContext(0, feature);
+        var context = new StyleEvaluationContext(double.IsNegativeInfinity(textZoom) ? double.MinValue : textZoom, feature);
         var failures = new List<RuntimeDiagnosticOccurrence>();
         PreparedTextData? text = null;
 
-        var textField = EvaluateFeatureOnly(symbol.TextField, context);
+        var textField = EvaluateText(symbol.TextField, context, out var formatted);
         if (textField.IsSuccess)
         {
             var font = EvaluateFeatureOnly(symbol.TextFont, context);
@@ -2468,17 +2507,18 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             }
             else
             {
-                var resolved = ResolvePointText(textField.Value, transform.Value);
+                var resolved = ResolveText(textField.Value, formatted, transform.Value, font.Value, out var fonts);
                 var codePoints = EnumerateScalars(resolved);
                 var vertical = symbol.VerticalPointText && VerticalPointText.HasUprightCharacter(codePoints);
                 if (vertical) codePoints = VerticalPointText.ReplacePunctuation(codePoints);
                 var labelRequests = new List<PreparedGlyphRequest>();
                 var seen = new HashSet<PreparedGlyphRequest>();
-                foreach (var codePoint in codePoints)
+                for (int index = 0; index < codePoints.Count; index++)
                 {
+                    var codePoint = codePoints[index];
                     if (codePoint == 0x000A) continue;
                     var request = new PreparedGlyphRequest(
-                        font.Value,
+                        fonts?[index] ?? font.Value,
                         GlyphAssetManager.GenerateRange(codePoint),
                         codePoint);
                     if (!seen.Add(request)) continue;
@@ -2493,7 +2533,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
                     labelRequests.Add(canonical);
                 }
 
-                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests, vertical);
+                text = new PreparedTextData(resolved, codePoints, font.Value, labelRequests, vertical, fonts);
             }
         }
         else
@@ -2562,11 +2602,42 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         return value.Evaluate(context);
     }
 
-    // Normalize before both glyph demand and layout; line placement has its own contract.
-    private static string ResolvePointText(string value, SymbolTransform transform)
+    private static EvaluationResult<string> EvaluateText(StyleValue<string> field, StyleEvaluationContext context,
+        out FormattedText? formatted)
     {
-        var text = ApplyTransform(value, transform);
-        return text.Contains('\r') ? text.Replace("\r\n", "\n").Replace('\r', '\n') : text;
+        formatted = null;
+        return field is ExpressionStyleValue<string> expression
+            ? expression.Evaluate(context, out formatted)
+            : EvaluateFeatureOnly(field, context);
+    }
+
+    private static string ResolveText(string value, FormattedText? formatted, SymbolTransform transform,
+        IReadOnlyList<string> fallback, out IReadOnlyList<IReadOnlyList<string>>? fonts)
+    {
+        fonts = null;
+        if (formatted is null || formatted.Sections.All(section => section.Font is null))
+        {
+            var text = ApplyTransform(value, transform);
+            return text.Contains('\r') ? text.Replace("\r\n", "\n").Replace('\r', '\n') : text;
+        }
+
+        var result = new System.Text.StringBuilder();
+        var stacks = new List<IReadOnlyList<string>>();
+        var afterCr = false;
+        foreach (var section in formatted.Sections)
+        {
+            foreach (var rune in ApplyTransform(section.Text, transform).EnumerateRunes())
+            {
+                if (!(afterCr && rune.Value == '\n'))
+                {
+                    result.Append(rune.Value == '\r' ? "\n" : rune.ToString());
+                    stacks.Add(section.Font ?? fallback);
+                }
+                afterCr = rune.Value == '\r';
+            }
+        }
+        fonts = stacks;
+        return result.ToString();
     }
 
     private static string ApplyTransform(string value, SymbolTransform transform) => transform switch
@@ -2600,15 +2671,6 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         }
 
         return Array.AsReadOnly(scalars.ToArray());
-    }
-
-    private static bool IsInRange(int codePoint, string range)
-    {
-        var separator = range.IndexOf('-');
-        if (separator <= 0 || separator == range.Length - 1) return false;
-        return int.TryParse(range.AsSpan(0, separator), out var start)
-            && int.TryParse(range.AsSpan(separator + 1), out var end)
-            && codePoint >= start && codePoint <= end;
     }
 
     private bool TryEnterOperation()

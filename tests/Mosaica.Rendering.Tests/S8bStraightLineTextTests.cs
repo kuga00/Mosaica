@@ -227,7 +227,7 @@ public sealed class S8bStraightLineTextTests
     }
 
     [Fact]
-    public async Task A2_LineTextRejectsEmptyMultilineShortAndDegenerateGeometry()
+    public async Task A2_LineTextOnlyBreaksAtExplicitNewlinesAndRejectsEmptyShortAndDegenerateGeometry()
     {
         static async Task<int> RunAsync(string text, IReadOnlyList<IReadOnlyList<TileLocalPoint>> parts, int maxWidth = 0)
         {
@@ -255,9 +255,8 @@ public sealed class S8bStraightLineTextTests
         };
 
         Assert.Equal(0, await RunAsync(string.Empty, [longPart]));
-        Assert.Equal(0, await RunAsync("A\nA", [longPart]));
-        // Line placement retains Mosaica 357469d's width limit, not point wrapping.
-        Assert.Equal(0, await RunAsync("Turkmenistan", [longPart], 2));
+        Assert.True(await RunAsync("A\nA", [longPart]) > 0);
+        Assert.True(await RunAsync("Turkmenistan", [longPart], 2) > 0);
         Assert.True(await RunAsync("Turkmenistan", [longPart], 10) > 0);
         Assert.Equal(0, await RunAsync("A", [shortPart]));
         Assert.Equal(0, await RunAsync("A", [degenerate]));
@@ -1347,7 +1346,7 @@ public sealed class S8bStraightLineTextTests
                 .ToArray();
             Assert.Contains(LabelDiagnosticReason.LinePathTooShort, reasons);
             Assert.Contains(LabelDiagnosticReason.DegenerateLinePath, reasons);
-        Assert.Contains(LabelDiagnosticReason.CurvedTextMultipleLinesUnsupported, reasons);
+            Assert.DoesNotContain(LabelDiagnosticReason.CurvedTextMultipleLinesUnsupported, reasons);
         }
         finally
         {
@@ -1455,6 +1454,74 @@ public sealed class S8bStraightLineTextTests
         await RunAsync(new OperationCanceledException("callback cancellation"));
     }
 
+    [Fact]
+    public async Task LineRepeatUsesLongestMiddleRowAndFormattedNames()
+    {
+        async Task<double[]> Anchors(string text, int rows, string? expression = null)
+        {
+            var stacks = new HashSet<(string, int)>();
+            await using var runtime = CreateRuntime(text, "", "\"symbol-spacing\":40",
+                ensureObserver: (stack, cp) => stacks.Add((stack[0], cp)), fieldExpression: expression);
+            using var tile = Prepare(runtime, shortLineGeometry: [new(0, 2048), new(4096, 2048)]);
+            var frame = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+                [new VisiblePreparedSymbolTile(tile, new(tile.Tile, 0))], Viewport(0, new(0, 0)));
+            Assert.NotEmpty(frame.Candidates);
+            Assert.All(frame.Candidates, c =>
+            {
+                Assert.Equal(rows, c.Layout.LineWidths.Count);
+                Assert.Equal(text.TrimEnd('\n'), c.Layout.Text.TrimEnd('\n'));
+            });
+            if (rows == 2)
+            {
+                Assert.Contains(("A", (int)'東'), stacks);
+                Assert.Contains(("B", (int)'T'), stacks);
+            }
+            return frame.Candidates.Select(c => c.Candidate.ScreenAnchor.X).Order().ToArray();
+        }
+
+        const string longest = "ABCDEFGHIJ";
+        var control = await Anchors(longest, 1);
+        var three = await Anchors($"A\n{longest}\nB", 3);
+        Assert.True(control.Length >= 3);
+        Assert.Equal(control.Length, three.Length);
+        Assert.Equal(control, three);
+        // 10 glyphs x 8px plus 1/4 spacing, not the first row's 40px lattice.
+        for (var i = 1; i < three.Length; i++) Assert.Equal(90, three[i] - three[i - 1], 6);
+        Assert.True((await Anchors("A", 1)).Length > three.Length);
+        Assert.Equal(await Anchors("Tokyo", 1),
+            await Anchors("Tokyo\n", 1, """["format","Tokyo",{},"\n",{}]"""));
+        Assert.Equal(await Anchors("Tokyo", 1),
+            await Anchors("東京\nTokyo", 2, """["format","東京",{},"\n",{},"Tokyo",{"text-font":["literal",["B"]]}]"""));
+    }
+
+    [Theory]
+    [InlineData("A\nAA", "line", 2, -29, -5)]
+    [InlineData("A\nAAA\nA", "line-center", 3, -41, 7)]
+    [InlineData("A\n", "line-center", 1, -17, -17)]
+    [InlineData("\nA", "line", 2, -5, -5)]
+    public async Task ExplicitLineRowsUseOneAnchor(string text, string placement, int lines, double first, double last)
+    {
+        await using var runtime = CreateRuntime(text, "", symbolPlacement: placement, maxWidth: 1);
+        using var tile = Prepare(runtime, shortLineGeometry: [new(0, 2048), new(4096, 2048)]);
+        var frame = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(tile, new(tile.Tile, 0))], Viewport(0, new(0, 0)));
+        Assert.NotEmpty(frame.Candidates);
+        foreach (var candidate in frame.Candidates)
+        {
+            var layout = candidate.Layout;
+            Assert.Equal(lines, layout.LineWidths.Count);
+            var glyphs = layout.CurvedGlyphs!;
+            Assert.Equal(first, glyphs[0].BaselineY, 6);
+            Assert.Equal(last, glyphs[^1].BaselineY, 6);
+            if (lines != 3) continue;
+            Assert.Equal(24, layout.LineWidths[1]);
+            var boxes = candidate.Candidate.CollisionFootprint!.Components;
+            Assert.Equal(5, boxes.Count);
+            Assert.Equal(-14, boxes[1].Left - candidate.Candidate.ScreenAnchor.X, 6);
+            Assert.Equal(14, boxes[3].Right - candidate.Candidate.ScreenAnchor.X, 6);
+        }
+    }
+
     private static SymbolPreparationRuntime CreateRuntime(
         string text,
         string icon,
@@ -1462,13 +1529,14 @@ public sealed class S8bStraightLineTextTests
         IRuntimeDiagnosticSink? sink = null,
         Action<IReadOnlyList<string>, int>? ensureObserver = null,
         string symbolPlacement = "line",
-        int maxWidth = 0)
+        int maxWidth = 0,
+        string? fieldExpression = null)
     {
         var placementJson = System.Text.Json.JsonSerializer.Serialize(symbolPlacement);
         var json = string.Concat(
             "{\"version\":8,\"glyphs\":\"glyphs\",\"sources\":{\"src\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[",
             "{\"id\":\"line\",\"type\":\"symbol\",\"source\":\"src\",\"source-layer\":\"roads\",",
-            "\"layout\":{\"symbol-placement\":", placementJson, ",\"text-field\":", System.Text.Json.JsonSerializer.Serialize(text),
+            "\"layout\":{\"symbol-placement\":", placementJson, ",\"text-field\":", fieldExpression ?? System.Text.Json.JsonSerializer.Serialize(text),
             ",\"text-font\":[\"A\"],\"text-size\":24,\"text-line-height\":1,\"text-max-width\":", maxWidth, ",\"icon-image\":",
             icon == "camera"
                 ? "{\"stops\":[[0,\"a\"],[10,\"b\"]]}"

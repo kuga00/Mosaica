@@ -85,6 +85,92 @@ public sealed partial class PointLabelCandidateTests
         else Assert.Equal(blocked, Assert.Single(result).Candidate.VariantId);
     }
 
+    [Theory]
+    [InlineData(null, 64.4)]
+    [InlineData("0", 38)]
+    [InlineData("0.5", 50)]
+    public async Task VariableOffsetFollowsAnchorUnlessRadiusSpecified(string? radial, double distance)
+    {
+        var json = VariableStyle("ABC", "24", radial, "\"text-offset\":[-1.1,0]");
+        await using var runtime = CreateRuntimeFromStyle(json, glyphFactory: VariableGlyph);
+        using var tile = VariableTile(runtime);
+        var frame = VariableFrame(runtime, tile);
+        Assert.Equal(distance - 36, frame.Candidates[2].Layout.Glyphs[0].BaselineX, 8);
+        Assert.Equal(-distance - 36, frame.Candidates[3].Layout.Glyphs[0].BaselineX, 8);
+    }
+
+    [Theory]
+    [InlineData("left", "0", -24, 48)]
+    [InlineData("left", "0.5", 12, 0)]
+    [InlineData("top", "0.5", -36, 17)]
+    [InlineData("center", "0.2", -36, 0)]
+    public async Task FixedAnchorUsesSignedOffsetOnlyAtZeroRadius(string anchor, string radius, double x, double y)
+    {
+        var json = VariableStyle("ABC", "24", radius, "\"text-offset\":[-1,2]")
+            .Replace("\"text-variable-anchor\":[\"top\",\"bottom\",\"left\",\"right\"]", $"\"text-anchor\":\"{anchor}\"");
+        await using var runtime = CreateRuntimeFromStyle(json, glyphFactory: VariableGlyph);
+        using var tile = VariableTile(runtime);
+        var candidate = Assert.Single(VariableFrame(runtime, tile).Candidates);
+        Assert.Equal(x, candidate.Layout.Glyphs[0].BaselineX, 8);
+        Assert.Equal(y - 17, candidate.Layout.Glyphs[0].BaselineY, 8);
+    }
+
+    [Theory]
+    [InlineData(1, 9, 9, 2, 1, 1)]
+    [InlineData(2, 1, 9, 2, 2, 1)]
+    [InlineData(2, 2, 1, 2, 2, 2)]
+    [InlineData(2, 2, 2, 2, 2, 2)]
+    public async Task AnchorHistoryComparesHostingFrameBeforeStartOrder(
+        long g1, long s1, long p1, long g2, long s2, long p2)
+    {
+        await using var runtime = CreateRuntimeFromStyle(VariableStyle("ABC", "24", "0.5"), glyphFactory: VariableGlyph);
+        using var tile = VariableTile(runtime);
+        var variants = VariableFrame(runtime, tile).Candidates.Select(c => c.Candidate).ToArray();
+        var first = LabelCandidateResolver.Resolve(variants, new LabelCollisionIndex());
+        var second = LabelCandidateResolver.Resolve(variants,
+            new LabelCollisionIndex([CenterBlock(variants[0].CollisionBounds)]));
+        var history = runtime.AnchorHistory;
+        var older = new HostingFrameId(g1, s1, p1, "camera", "viewport");
+        var newer = new HostingFrameId(g2, s2, p2, "camera", "viewport");
+        // Reverse start order except for equal revisions, where start order breaks the tie.
+        var early = history.Begin(older == newer ? older : newer);
+        var late = history.Begin(older == newer ? newer : older);
+        history.Commit(older == newer ? late : early, second);
+        history.Commit(older == newer ? early : late, first);
+        Assert.Equal(SymbolAnchor.Bottom, Assert.Single(history.Snapshot()!).Value);
+    }
+
+    [Fact]
+    public async Task AnchorHistoryUsesOnlyResolvedWinnersAndRejectsOlderFrames()
+    {
+        var json = VariableStyle("ABC", "24", "0.5").Replace("[\"top\",\"bottom\",\"left\",\"right\"]",
+            """["step",["zoom"],["literal",["top","bottom"]],8,["literal",["center"]]]""");
+        await using var runtime = CreateRuntimeFromStyle(json, glyphFactory: VariableGlyph);
+        using var tile = VariableTile(runtime);
+        var candidates = VariableFrame(runtime, tile).Candidates.Select(c => c.Candidate).ToArray();
+        Assert.Equal(2, candidates.Length);
+        var history = runtime.AnchorHistory;
+        IReadOnlyList<ResolvedLabelPlacement> Resolve(int? blocked) =>
+            LabelCandidateResolver.Resolve(candidates, blocked is int i
+                ? new LabelCollisionIndex([CenterBlock(candidates[i].CollisionBounds)]) : new LabelCollisionIndex(),
+                previous: history.Snapshot());
+        var old = history.Begin(null);
+        var second = Resolve(0);
+        Assert.Equal(1, Assert.Single(second).Candidate.VariantId);
+        Assert.Equal(0, Assert.Single(Resolve(null)).Candidate.VariantId);
+        history.Commit(history.Begin(null), second);
+        Assert.Equal(1, Assert.Single(Resolve(null)).Candidate.VariantId);
+        var first = Resolve(1);
+        Assert.Equal(0, Assert.Single(first).Candidate.VariantId);
+        Assert.Equal(1, Assert.Single(Resolve(null)).Candidate.VariantId);
+        history.Commit(history.Begin(null), first);
+        history.Commit(old, second);
+        Assert.Equal(0, Assert.Single(Resolve(null)).Candidate.VariantId);
+        var high = new PointLabelCandidatePlanner(runtime).PrepareFrame(
+            [new VisiblePreparedSymbolTile(tile, new(tile.Tile, 0))], Viewport(8, new(0, 0)));
+        Assert.Equal(SymbolAnchor.Center, Assert.Single(high.Candidates).Candidate.VariableAnchor);
+    }
+
     [Fact]
     public async Task UnselectedAnchorDoesNotReserveSpace()
     {

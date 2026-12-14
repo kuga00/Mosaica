@@ -1113,7 +1113,7 @@ internal static class StyleCompiler
                         break;
                     case "text-field":
                         values.TextField = property.Value.ValueKind == JsonValueKind.Array
-                            ? ParseSymbolValue(property.Value, propertyPath, ExpressionType.Value, string.Empty, StyleExpression.StringValue, allowZoom: false)
+                            ? ParseSymbolValue(property.Value, propertyPath, ExpressionType.Value, string.Empty, StyleExpression.StringValue, allowInterpolation: false, allowFormat: true)
                             : ParseTemplate(property.Value, propertyPath);
                         break;
                     case "text-font":
@@ -1166,18 +1166,8 @@ internal static class StyleCompiler
                         }
                         break;
                     case "text-variable-anchor":
-                        ValidateSymbolLayoutStrings(property.Value, propertyPath, "text-variable-anchor",
-                            static anchor => anchor is "center" or "left" or "right" or "top" or "bottom"
-                                or "top-left" or "top-right" or "bottom-left" or "bottom-right");
                         variableAnchorOrdinal = ordinal;
-                        values.TextVariableAnchors = property.Value.EnumerateArray().Select(anchor => anchor.GetString() switch
-                        {
-                            "top" => SymbolAnchor.Top, "bottom" => SymbolAnchor.Bottom,
-                            "left" => SymbolAnchor.Left, "right" => SymbolAnchor.Right,
-                            "top-left" => SymbolAnchor.TopLeft, "top-right" => SymbolAnchor.TopRight,
-                            "bottom-left" => SymbolAnchor.BottomLeft, "bottom-right" => SymbolAnchor.BottomRight,
-                            _ => SymbolAnchor.Center,
-                        }).ToArray();
+                        (values.TextVariableAnchors, values.AnchorStops) = ParseVariableAnchors(property.Value, propertyPath);
                         break;
                     case "text-radial-offset":
                         radialOffset = ReadFiniteDouble(property.Value, propertyPath);
@@ -1303,9 +1293,9 @@ internal static class StyleCompiler
                     && (alignment is SymbolRotationAlignment.Map or SymbolRotationAlignment.Auto);
                 var zeroTextOffset = values.TextOffset.TryGetConstant(out var offset) && offset[0] == 0 && offset[1] == 0;
                 bool IsFalse(StyleValue<bool> value) => value.TryGetConstant(out var flag) && !flag;
-                var pointVariable = constantPlacement && placement == SymbolPlacement.Point && variableAnchorOrdinal.HasValue
-                    && !verticalWritingOrdinal.HasValue && zeroTextOffset
-                    && !layout.TryGetProperty("text-anchor", out _)
+                var pointVariable = constantPlacement && placement == SymbolPlacement.Point
+                    && !verticalWritingOrdinal.HasValue && values.TextOffset.TryGetConstant(out _)
+                    && variableAnchorOrdinal.HasValue != layout.TryGetProperty("text-anchor", out _)
                     && values.TextRotate.TryGetConstant(out var rotation) && rotation == 0
                     && values.TextRotationAlignment.TryGetConstant(out var pointAlignment)
                     && pointAlignment is SymbolRotationAlignment.Auto or SymbolRotationAlignment.Viewport
@@ -1324,8 +1314,16 @@ internal static class StyleCompiler
                             RecoveryScope.Layer, DiagnosticDisposition.SkipLayer)));
                     skipLayer = true;
                 }
-                if (pointVariable && !legacySize) values.TextRadialOffset = radialOffset ?? 0;
-                else values.TextVariableAnchors = [];
+                if (pointVariable && !legacySize)
+                {
+                    values.TextRadialOffset = radialOffset ?? 0;
+                    values.HasRadialOffset = radialOffset.HasValue;
+                }
+                else
+                {
+                    values.TextVariableAnchors = [];
+                    values.AnchorStops = [];
+                }
             }
 
             // Nonconstant legacy placement may also place point labels.
@@ -1368,6 +1366,52 @@ internal static class StyleCompiler
         if (layoutDiagnostics is not null)
             foreach (var (_, diagnostic) in layoutDiagnostics.OrderBy(static entry => entry.Ordinal))
                 diagnostics.Add(diagnostic);
+    }
+
+    private static (IReadOnlyList<SymbolAnchor>, IReadOnlyList<(double Zoom, IReadOnlyList<SymbolAnchor> Anchors)>)
+        ParseVariableAnchors(JsonElement expression, string propertyPath)
+    {
+        IReadOnlyList<SymbolAnchor> Names(JsonElement value)
+        {
+            ValidateSymbolLayoutStrings(value, propertyPath, "text-variable-anchor",
+                static anchor => anchor is "center" or "left" or "right" or "top" or "bottom"
+                    or "top-left" or "top-right" or "bottom-left" or "bottom-right");
+            return value.EnumerateArray().Select(anchor => anchor.GetString() switch
+            {
+                "top" => SymbolAnchor.Top, "bottom" => SymbolAnchor.Bottom,
+                "left" => SymbolAnchor.Left, "right" => SymbolAnchor.Right,
+                "top-left" => SymbolAnchor.TopLeft, "top-right" => SymbolAnchor.TopRight,
+                "bottom-left" => SymbolAnchor.BottomLeft, "bottom-right" => SymbolAnchor.BottomRight,
+                _ => SymbolAnchor.Center,
+            }).ToArray();
+        }
+
+        if (expression.ValueKind != JsonValueKind.Array || expression.GetArrayLength() == 0
+            || expression[0].ValueKind != JsonValueKind.String || !expression[0].ValueEquals("step"))
+            return (Names(expression), []);
+        var length = expression.GetArrayLength();
+        if (length < 5 || length % 2 == 0 || expression[1].ValueKind != JsonValueKind.Array
+            || expression[1].GetArrayLength() != 1 || expression[1][0].ValueKind != JsonValueKind.String
+            || !expression[1][0].ValueEquals("zoom"))
+            throw Error(StyleErrorCode.Unsupported, propertyPath, "text-variable-anchor requires a zoom step.");
+
+        IReadOnlyList<SymbolAnchor> Literal(JsonElement output)
+        {
+            if (output.ValueKind != JsonValueKind.Array || output.GetArrayLength() != 2
+                || output[0].ValueKind != JsonValueKind.String || !output[0].ValueEquals("literal"))
+                throw Error(StyleErrorCode.InvalidValue, propertyPath, "Expected literal anchor list.");
+            return Names(output[1]);
+        }
+
+        var stops = new List<(double Zoom, IReadOnlyList<SymbolAnchor> Anchors)>();
+        for (var i = 3; i < length; i += 2)
+        {
+            var zoom = ReadFiniteDouble(expression[i], propertyPath);
+            if (stops.Count > 0 && zoom <= stops[^1].Zoom)
+                throw Error(StyleErrorCode.InvalidValue, propertyPath, "Anchor stops must be strictly increasing.");
+            stops.Add((zoom, Literal(expression[i + 1])));
+        }
+        return (Literal(expression[2]), stops);
     }
 
     private static void ValidateSymbolLayoutStrings(
@@ -1519,9 +1563,9 @@ internal static class StyleCompiler
     }
 
     private static StyleValue<T> ParseSymbolValue<T>(JsonElement element, string path, ExpressionType type, T fallback, Func<object?, T> convert,
-        bool allowZoom = true, bool allowInterpolation = true)
+        bool allowZoom = true, bool allowInterpolation = true, bool allowFormat = false)
     {
-        var expression = StyleExpression.Parse(element, path, type);
+        var expression = StyleExpression.Parse(element, path, type, allowFormat);
         if (!allowZoom && expression.Dependencies.HasFlag(StyleDependencies.Zoom))
             throw Error(StyleErrorCode.Unsupported, path, "Zoom-dependent expressions are unsupported for this property.");
         expression.ValidatePropertyZoom(path, allowInterpolation);
@@ -1550,7 +1594,7 @@ internal static class StyleCompiler
         && element.GetArrayLength() > 1 && element[0].ValueKind == JsonValueKind.String
         && element[0].GetString() is "match" or "case" or "let" or "step" or "literal" or "get";
 
-    private static IReadOnlyList<string> ConvertFontExpression(object? value)
+    internal static IReadOnlyList<string> ConvertFontExpression(object? value)
     {
         if (value is not object?[] { Length: > 0 } names || names.Any(name => name is not string s || string.IsNullOrWhiteSpace(s)))
             throw new ExpressionEvaluationException();
@@ -3413,6 +3457,8 @@ internal static class StyleCompiler
         internal StyleValue<SymbolAnchor> TextAnchor { get; set; } = StyleValue<SymbolAnchor>.Constant(SymbolAnchor.Center);
         internal IReadOnlyList<SymbolAnchor> TextVariableAnchors { get; set; } = [];
         internal double TextRadialOffset { get; set; }
+        internal bool HasRadialOffset { get; set; }
+        internal IReadOnlyList<(double Zoom, IReadOnlyList<SymbolAnchor> Anchors)> AnchorStops { get; set; } = [];
         internal bool VerticalPointText { get; set; }
         internal bool VerticalLineText { get; set; }
         internal StyleValue<IReadOnlyList<double>> TextOffset { get; set; } = StyleValue<IReadOnlyList<double>>.Constant(Array.AsReadOnly(new[] { 0.0, 0.0 }));
@@ -3447,7 +3493,7 @@ internal static class StyleCompiler
             IconImage, IconSize, IconRotate, IconKeepUpright, IconAnchor, IconOffset, IconPadding, IconRotationAlignment,
             IconAllowOverlap, IconIgnorePlacement, IconOptional,
             paint.TextColor, paint.TextOpacity, paint.TextHaloColor, paint.TextHaloWidth, paint.TextHaloBlur, paint.IconOpacity,
-            TextVariableAnchors, TextRadialOffset, VerticalPointText, VerticalLineText);
+            TextVariableAnchors, TextRadialOffset, VerticalPointText, VerticalLineText, HasRadialOffset, AnchorStops);
     }
 
     private sealed class ParsedSymbolPaint

@@ -7,7 +7,7 @@ namespace Mosaica.Rendering;
 /// <summary>Directed, tile-local label merging in MapLibre merge_lines order.</summary>
 internal static class PreparedLineMerger
 {
-    private readonly record struct Endpoint(string Text, TileLocalPoint Point);
+    private readonly record struct Endpoint(string Text, string Fonts, TileLocalPoint Point);
 
     internal static void Merge(List<PreparedLabelData> labels, int start, int zoom)
     {
@@ -24,8 +24,9 @@ internal static class PreparedLineMerger
                     is not { IsSuccess: true, Value: SymbolPlacement.Line }) continue;
 
             var current = new Chain(label.Geometry.LineParts[0]);
-            var first = new Endpoint(text.ResolvedText, current.First);
-            var last = new Endpoint(text.ResolvedText, current.Last);
+            var fonts = text.MergeFontKey;
+            var first = new Endpoint(text.ResolvedText, fonts, current.First);
+            var last = new Endpoint(text.ResolvedText, fonts, current.Last);
             var hasBefore = right.TryGetValue(first, out var before);
             var hasAfter = left.TryGetValue(last, out var after);
             if (hasBefore || hasAfter) removed.Add(k);
@@ -40,7 +41,7 @@ internal static class PreparedLineMerger
                 right[last] = before;
                 left.Remove(first);
                 right.Remove(last);
-                right[new Endpoint(text.ResolvedText, chains[before].Last)] = before;
+                right[new Endpoint(text.ResolvedText, fonts, chains[before].Last)] = before;
                 removed.Add(after);
             }
             else if (hasBefore)

@@ -222,8 +222,12 @@ internal sealed class MapContent
         : this(sources, style, runtimeBinding, assets, attributionPolicy, includeUnusedDeclarations: false) { }
 
     internal static MapContent FromStyle(IReadOnlyList<MapSourceBinding> sources, MapStyleBinding style,
-        StyleRuntimeBinding runtimeBinding, IReadOnlyList<MapAssetBinding> assets, AttributionEntry? supplementalEntry) =>
-        new(sources, style, runtimeBinding, assets, AttributionPolicy.AllowUnknown, includeUnusedDeclarations: true, supplementalEntry);
+        StyleRuntimeBinding runtimeBinding, IReadOnlyList<MapAssetBinding> assets, AttributionEntry? supplementalEntry,
+        bool hasNetworkTileSource = false) =>
+        new(sources, style, runtimeBinding, assets, AttributionPolicy.AllowUnknown, includeUnusedDeclarations: true, supplementalEntry)
+        { HasNetworkTileSource = hasNetworkTileSource };
+
+    internal bool HasNetworkTileSource { get; private init; }
 
     internal MapContent(IReadOnlyList<MapSourceBinding> sources, MapStyleBinding style, StyleRuntimeBinding runtimeBinding,
         IReadOnlyList<MapAssetBinding> assets, AttributionPolicy attributionPolicy, bool includeUnusedDeclarations,

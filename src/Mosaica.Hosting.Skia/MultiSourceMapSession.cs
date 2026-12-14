@@ -53,6 +53,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     private long _submissionRevision;
     private long _invalidationSequence;
     private long _lastIssuedSequence = -1;
+    private (long Generation, long Revision, long Sequence)? _completedNetworkFrame;
     private bool _invalidationPending;
     private bool _invalidationDispatcherRunning;
     private long _pendingInvalidationGeneration;
@@ -641,10 +642,28 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             if (submission.Handle is not { } handle) return false;
             if (!coverage.SequenceEqual(submission.Targets))
             {
-                if (_bindings.Length != 1 || _branches.Length != 1 || coverage.Length == 0
-                    || (!zoomChanged
-                        && !coverage.Select(item => item.Tile).Intersect(submission.Targets.Select(item => item.Tile)).Any()))
+                if (_bindings.Length != 1 || _branches.Length != 1 || coverage.Length == 0)
                     return false;
+                if (!zoomChanged
+                    && !coverage.Select(item => item.Tile).Intersect(submission.Targets.Select(item => item.Tile)).Any())
+                {
+                    // Unlike an overlapping pan, never carry pending work or missing tiles across a jump.
+                    if (_contentOwner?.Content.HasNetworkTileSource != true
+                        || _coordinatorOptions?.MaxOffscreenReadyTiles is not > 0
+                        || submission.Targets.Count == 0
+                        || _completedNetworkFrame != (_generation, _submissionRevision, _invalidationSequence)
+                        || !_runtime.CanReuseAfterJump)
+                        return false;
+                    foreach (var target in submission.Targets)
+                    {
+                        var ready = handle.TryAcquire(target.Tile);
+                        using var lease = ready.Lease;
+                        if (!ready.IsReady || lease is null) return false;
+                    }
+                    resubmitBranch = branch;
+                    restartMonitor = true;
+                    return true;
+                }
                 resubmitBranch = branch;
                 restartMonitor = true;
             }
@@ -1081,6 +1100,15 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 for (int i = 0; i < skipped.Count; i++)
                     failures.Add(new(MapLoadFailureKind.Source, skipped[i].UnsupportedSourceId));
                 frame.LoadFailures = failures.ToArray();
+            }
+            if (complete)
+            {
+                lock (_gate)
+                {
+                    if (_contentOwner?.Content.HasNetworkTileSource == true && generation == _generation
+                        && revision == _submissionRevision && sequence == _invalidationSequence)
+                        _completedNetworkFrame = (generation, revision, sequence);
+                }
             }
             return frame;
         }

@@ -110,6 +110,17 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         return state;
     }
 
+    internal bool CanReuseAfterJump
+    {
+        get
+        {
+            lock (_gate)
+                return _controlState == SpriteAssetManagerControlState.Active
+                    && _entries.Values.All(static entry => entry.State == EntryState.Ready
+                        || (entry.State == EntryState.TerminalFailure && entry.IsNotFound));
+        }
+    }
+
     internal bool HasPendingWork
     {
         get { lock (_gate) return _entries.Values.Any(static entry => entry.State == EntryState.Pending); }

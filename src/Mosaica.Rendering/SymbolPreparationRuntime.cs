@@ -287,6 +287,9 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         _glyphManager.TouchNotFound(request, epoch);
     private readonly LocalGlyphCache? _localCache;
     private readonly AsyncLocal<LocalGlyphFrame?> _localFrame = new();
+    internal bool CanReuseAfterJump => ActiveFramePermitCount == 0 && _localCache?.Busy != true
+        && _glyphManager.CanReuseAfterJump && (_spriteManager?.CanReuseAfterJump ?? true);
+
     internal bool CanSupplement => _localCache is not null;
     internal bool HasAssetWorkInFlight =>
         _glyphManager.HasPendingWork || (_spriteManager?.HasPendingWork ?? false) || _localCache?.Busy == true;

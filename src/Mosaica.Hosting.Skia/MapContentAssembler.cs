@@ -26,6 +26,7 @@ internal static class MapContentAssembler
         var owned = new List<object>();
         var compiled = style.Context.Style;
         var bindings = new List<MapSourceBinding>();
+        var hasNetworkTileSource = false;
         string? sourceId = null;
         var failureKind = MapLoadFailureKind.Style;
         try
@@ -46,6 +47,8 @@ internal static class MapContentAssembler
                         var physical = router.Map(plan.Uri!, "pmtiles://" + plan.Uri!.AbsoluteUri);
                         failureKind = MapLoadFailureKind.Source;
                         var external = await router.OpenRangeAsync(physical, token).ConfigureAwait(false);
+                        // An external reader can fetch remotely even for a file URI.
+                        hasNetworkTileSource |= external is not null || !physical.IsFile;
                         IRandomAccessReader reader = external is not null
                             ? new RangeSourceReaderAdapter(Track(external, owned))
                             : physical.IsFile
@@ -56,6 +59,7 @@ internal static class MapContentAssembler
                         bindings.Add(PmTilesMapSourceBinding.Create(source, compiled, sourceId, []));
                         break;
                     case MapStyleSourceKind.TileJson:
+                        hasNetworkTileSource = true;
                         await using (var loader = new TileJsonLoader(new RoutedTileJsonTransport(router)))
                         {
                             var document = await loader.LoadAsync(plan.Uri!, token).ConfigureAwait(false);
@@ -63,6 +67,7 @@ internal static class MapContentAssembler
                         }
                         break;
                     case MapStyleSourceKind.HttpTiles:
+                        hasNetworkTileSource = true;
                         var endpoint = new HttpTileEndpoint(plan.Template!);
                         var pyramid = new TilePyramidSpec(
                             TileJsonMapSourceBinding.ExactZoom(declaration.MinZoom, "minzoom"),
@@ -85,7 +90,8 @@ internal static class MapContentAssembler
                 assets.Add(MapAssetBinding.CreateCaller(AttributionResourceKind.Sprite, sprite, sprite, AttributionResourceOriginKind.Uri, []));
             var runtime = new StyleRuntimeBinding(style.Context, new RoutedStyleAssetResolver(glyphClient, spriteClient),
                 glyphPaddingX: MapLibreGlyphPadding, glyphPaddingY: MapLibreGlyphPadding);
-            var content = MapContent.FromStyle(bindings, MapStyleBinding.Create(compiled, []), runtime, assets, style.SupplementalEntry);
+            var content = MapContent.FromStyle(bindings, MapStyleBinding.Create(compiled, []), runtime, assets,
+                style.SupplementalEntry, hasNetworkTileSource);
             token.ThrowIfCancellationRequested();
             return new(content, owned);
         }

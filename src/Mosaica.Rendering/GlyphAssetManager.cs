@@ -178,6 +178,18 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
     /// <summary>Read-only test seam for the configured aggregate bitmap budget.</summary>
     internal long ReadyBitmapByteLimit => _options.MaxReadyBitmapBytes;
 
+    internal bool CanReuseAfterJump
+    {
+        get
+        {
+            lock (_gate)
+                return _controlState == GlyphAssetManagerControlState.Active
+                    && _suppressedQueue.Count == 0
+                    && _entries.Values.All(static entry => entry.State == EntryState.Ready
+                        || (entry.State == EntryState.TerminalFailure && entry.IsNotFound));
+        }
+    }
+
     internal bool HasPendingWork
     {
         get { lock (_gate) return _entries.Values.Any(static entry => entry.State == EntryState.Pending); }

@@ -772,6 +772,169 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Theory]
+    [InlineData("xyz")]
+    [InlineData("tilejson")]
+    [InlineData("pending")]
+    [InlineData("404")]
+    [InlineData("disabled")]
+    [InlineData("empty")]
+    [InlineData("late")]
+    [InlineData("transient")]
+    public Task DisjointNetworkJump(string mode) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            const string tiles = """{"tiles":["https://fixture.test/tiles/{z}/{x}/{y}"],"maxzoom":14}""";
+            var source = mode == "tilejson" ? "\"url\":\"https://fixture.test/index.json\"" : tiles[1..^1];
+            var destination = mode == "transient" ? 'B' : 'Ā';
+            var rangeRequests = 0;
+            var json = $$$"""
+                {"version":8,"glyphs":"https://fixture.test/glyphs/{fontstack}/{range}.pbf",
+                 "sources":{"v":{"type":"vector",{{{source}}}}},
+                 "layers":[{"id":"tokyo","type":"symbol","source":"v","source-layer":"t",
+                  "layout":{"text-field":"A","text-font":["Test"],"text-size":24},"paint":{"text-color":"#ff0000"}},
+                 {"id":"shinjuku","type":"symbol","source":"v","source-layer":"s",
+                  "layout":{"text-field":"{{{destination}}}","text-font":["Test"],"text-size":24},"paint":{"text-color":"#0000ff"}}]}
+                """;
+            var paths = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var http = new HttpClient(new Handler(async (uri, token) =>
+            {
+                var path = uri.AbsolutePath;
+                if (path == "/index.json") return Text(tiles);
+                var tile = path.StartsWith("/tiles/", StringComparison.Ordinal);
+                var tokyo = tile ? int.Parse(path.Split('/')[3]) >= 14551 : path.EndsWith("/0-255.pbf", StringComparison.Ordinal);
+                if (tile) paths.Enqueue(path);
+                if (tokyo && (tile ? mode == "pending" : mode == "late"))
+                {
+                    waiting.TrySetResult();
+                    await release.Task.WaitAsync(token);
+                }
+                if (mode == "404" && path == "/tiles/14/14551/6450") return new HttpResponseMessage(HttpStatusCode.NotFound);
+                if (tokyo && !tile && mode == "transient" && Interlocked.Increment(ref rangeRequests) == 1)
+                    return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                byte[] bytes;
+                if (tile)
+                {
+                    bytes = CenterPointTile.ToArray();
+                    bytes[6] = (byte)(tokyo ? 't' : 's');
+                }
+                else
+                {
+                    // Padded 4x4 SDF in the requested 256-codepoint range.
+                    byte[] id = mode == "transient" ? [66] : tokyo ? [65] : [128, 2];
+                    byte[] glyph = [8, ..id, 18, 100, ..Enumerable.Repeat((byte)255, 100), 24, 4, 32, 4, 48, 8, 56, 4];
+                    bytes = [10, (byte)(glyph.Length + 8), 10, 4, 84, 101, 115, 116, 26, (byte)glyph.Length, ..glyph];
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
+            }));
+            await using var owner = await MapStyle.Parse(json, options: new() { HttpClient = http }).BuildContentAsync(default);
+            var content = owner.Content;
+            var binding = Assert.Single(content.Sources);
+            ViewportSnapshot At(double lon, double lat) => PanBufferViewport.Create(
+                new MapCamera(new LngLat(lon, lat), 14), new MapViewport(1280, 784, 1), content);
+            var tokyo = At(139.767, 35.681);
+            var first = mode == "empty" ? new ViewportSnapshot(
+                new CameraState(new WorldXY(0, 2 * WebMercator.WorldExtentMeters), 14, 0, Insets.Zero), tokyo.Metrics) : tokyo;
+            await using var session = new MultiSourceMapSession(first, enableRetainedTilePresentation: true,
+                coordinatorOptions: new() { MaxOffscreenReadyTiles = mode == "disabled" ? 0 : 144 });
+            session.SetContentWithCorrelation(content.Style.Style, content.RuntimeBinding,
+                [new MultiSourceBranchBinding(new CompositeSourceIdentity(binding.ResourceKey.BindingId, "v"), binding.Source)],
+                default, owner);
+            session.Start();
+            var branch = Assert.Single(session.BranchesForTesting);
+            var reuse = mode is "xyz" or "tilejson";
+            var timeout = TimeSpan.FromSeconds(10);
+            try
+            {
+                if (mode == "pending") await waiting.Task.WaitAsync(timeout);
+                else
+                {
+                    await session.BranchMonitoringCompletionForTesting.WaitAsync(timeout);
+                    if (mode == "empty") Assert.Empty(branch.Targets);
+                    else if (mode == "late")
+                    {
+                        using var partial = session.TryAcquireFrameWithLoadObservation(_ => { });
+                        await waiting.Task.WaitAsync(timeout);
+                    }
+                    else if (mode == "transient")
+                    {
+                        // A partial frame alone would reject the jump even without the runtime guard.
+                        await Until(() =>
+                        {
+                            using var frame = session.TryAcquireFrameWithLoadObservation(_ => Assert.Fail("unexpected failure"));
+                            if (frame is not { IsComplete: true, LoadFailures: not null }
+                                || frame.InvalidationSequence != session.InvalidationSequence) return false;
+                            Assert.Equal(MapLoadFailureKind.Glyph, Assert.Single(frame.LoadFailures).Kind);
+                            Assert.False(session.RuntimeForTesting!.HasAssetWorkInFlight);
+                            return true;
+                        });
+                        Assert.Equal(1, rangeRequests);
+                    }
+                    else await CheckFrame(true);
+                }
+                if (reuse) CheckPaths(14551, 4, 3);
+                var old = session.GetFrameRequest()!.Value;
+                session.SetViewport(At(139.694, 35.69));
+                Assert.Equal(reuse, ReferenceEquals(branch, Assert.Single(session.BranchesForTesting)));
+                Assert.Null(session.TryAcquireRequestedFrameWithLoadObservation(old.Generation, old.Submission, _ => Assert.Fail("stale")));
+                release.TrySetResult();
+                await CheckFrame(false);
+                if (mode == "transient") Assert.Equal(2, rangeRequests);
+                if (!reuse) return;
+                CheckPaths(14548, 3, 2);
+                session.SetViewport(tokyo);
+                Assert.Same(branch, Assert.Single(session.BranchesForTesting));
+                await CheckFrame(true);
+                Assert.Empty(paths);
+            }
+            finally { release.TrySetResult(); }
+
+            void CheckPaths(int left, int width, int height)
+            {
+                var expected = from x in Enumerable.Range(left, width)
+                               from y in Enumerable.Range(6450, height) select $"/tiles/14/{x}/{y}";
+                Assert.Equal(expected, paths.Order());
+                paths.Clear();
+            }
+
+            async Task Until(Func<bool> done)
+            {
+                using var limit = new CancellationTokenSource(timeout);
+                while (!done()) await Task.Delay(10, limit.Token);
+            }
+
+            async Task CheckFrame(bool east)
+            {
+                await session.BranchMonitoringCompletionForTesting.WaitAsync(timeout);
+                var generation = session.Generation;
+                MapLoadState? state = null;
+                await Until(() =>
+                {
+                    using var frame = session.TryAcquireFrameWithLoadObservation(_ => Assert.Fail("unexpected failure"));
+                    if (frame is not { IsComplete: true, LoadFailures: not null }) return false;
+                    Assert.Equal(generation, frame.Generation);
+                    Assert.Empty(frame.LoadFailures);
+                    Assert.NotEmpty(frame.LabelPlanForTesting.Placements);
+                    Assert.All(frame.LabelPlanForTesting.Placements, p =>
+                        Assert.Equal(east ? 65 : destination, Assert.Single(p.Glyphs).CodePoint));
+                    using var surface = Rendering.Skia.SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
+                    surface.Canvas.Clear(SKColors.White);
+                    frame.Render(surface);
+                    using var image = surface.OwnedSurface!.Snapshot();
+                    using var bitmap = SKBitmap.FromImage(image);
+                    Assert.Contains(bitmap.Pixels, c => east ? c.Red > c.Blue : c.Blue > c.Red);
+                    var ticket = new MapLoadDrawTicket((next, _) => state = next, frame.LoadFailures);
+                    ticket.Commit();
+                    ticket.Drawn();
+                    return true;
+                });
+                await Until(() => state.HasValue);
+                Assert.Equal(MapLoadState.Loaded, state);
+            }
+        });
+
     private static async Task Pump(Window window, Func<bool> condition)
     {
         for (int i = 0; i < 500; i++)

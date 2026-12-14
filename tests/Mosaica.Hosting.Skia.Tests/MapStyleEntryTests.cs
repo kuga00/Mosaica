@@ -107,6 +107,7 @@ public sealed class MapStyleEntryTests
         };
         Uri basis = mode == "relativeFile" ? new(Path.Combine(folder.Path, "style.json")) : Base;
         await using var prepared = await MapStyle.Parse(Style(source), basis, new() { HttpClient = client }).BuildContentAsync(default);
+        Assert.Equal(mode != "relativeFile", prepared.Content.HasNetworkTileSource);
         await ReadTile(prepared);
         if (mode == "range") Assert.All(http.Requests, request => Assert.NotNull(request.Range));
         if (mode == "relativeFile") Assert.Empty(http.Requests);

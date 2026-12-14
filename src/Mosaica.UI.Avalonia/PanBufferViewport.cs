@@ -3,7 +3,7 @@ using Mosaica.Core;
 
 namespace Mosaica.UI.Avalonia;
 
-/// <summary>Fixed logical-pixel margins, reduced only to fit image and absolute source coverage limits.</summary>
+/// <summary>Buffer local tiles within image and coverage limits; never prefetch network margins.</summary>
 internal static class PanBufferViewport
 {
     internal const int MarginLogicalPixels = 500;
@@ -19,7 +19,7 @@ internal static class PanBufferViewport
         var visible = new ViewportSnapshot(
             new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(viewport.Width, viewport.Height), viewport.DeviceScale));
-        if (content is null || content.Sources.Count == 0 || visible.Metrics.LogicalSize.IsEmpty)
+        if (content is null || content.HasNetworkTileSource || content.Sources.Count == 0 || visible.Metrics.LogicalSize.IsEmpty)
             return visible;
         if (!FitsImageBudget(viewport.Width, viewport.Height, viewport.DeviceScale)) return visible;
         for (var i = 0; i < content.Sources.Count; i++)

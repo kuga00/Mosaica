@@ -4,6 +4,8 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Markup.Xaml;
 using Mosaica.Control;
+using Mosaica.Core;
+using Mosaica.Rendering;
 using Mosaica.Hosting.Skia;
 
 namespace Mosaica.UI.Avalonia.Tests;
@@ -15,6 +17,61 @@ public sealed partial class MapStyleEntryWindow : Window
 
 public sealed class MapStyleEntryTests
 {
+    [Theory]
+    [InlineData(false, false, 500)]
+    [InlineData(true, false, 0)]
+    [InlineData(false, true, 0)]
+    public async Task PanMarginUsesActualArchiveReaderAndAllSources(bool external, bool mixed, int margin)
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllBytesAsync(path, CountingArchive.Bytes());
+            var extra = mixed ? ""","net":{"type":"vector","tiles":["https://example.test/{z}/{x}/{y}"]}""" : "";
+            var json = $$$"""
+                {"version":8,"sources":{"map":{"type":"vector","url":"pmtiles://https://example.test/map.pmtiles"}{{{extra}}}},
+                 "layers":[{"id":"base","type":"fill","source":"map","source-layer":"v"}]}
+                """;
+            var archive = new CountingArchive { UseFile = !external };
+            var style = MapStyle.Parse(json, options: new()
+            {
+                MapResourceUri = _ => new Uri(path),
+                ResourceResolver = archive
+            });
+            await using var owned = await style.BuildContentAsync(default);
+            Assert.Equal(external ? 1 : 0, archive.Opened);
+            var viewport = PanBufferViewport.Create(new MapCamera(new LngLat(0, 0), 3),
+                new MapViewport(320, 320, 1), owned.Content);
+            Assert.Equal(new SizeD(320 + margin * 2, 320 + margin * 2), viewport.Metrics.LogicalSize);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task NetworkRequestsExactlyVisibleTileCoverage()
+    {
+        const string json = """
+            {"version":8,"sources":{"v":{"type":"vector","tiles":["https://example.test/{z}/{x}/{y}"]}},
+             "layers":[{"id":"base","type":"fill","source":"v","source-layer":"v"}]}
+            """;
+        var requests = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var http = new HttpClient(new EntryHandler(_ => null, requests));
+        await using var owned = await MapStyle.Parse(json, options: new() { HttpClient = http }).BuildContentAsync(default);
+        var content = owned.Content;
+        var binding = Assert.Single(content.Sources);
+        var view = PanBufferViewport.Create(new MapCamera(new LngLat(139.75, 35.68), 14),
+            new MapViewport(1280, 784, 1), content);
+        Assert.Equal(new SizeD(1280, 784), view.Metrics.LogicalSize);
+        var expected = TileCoverage.ComputeNorthUp(view.Camera.CenterWorld, 14, view.Metrics,
+            binding.Source.Descriptor.Pyramid).Select(p => $"/{p.Tile.Z}/{p.Tile.X}/{p.Tile.Y}").Order().ToArray();
+        await using var session = new MultiSourceMapSession(view);
+        session.SetContent(content.Style.Style, content.RuntimeBinding,
+            [new MultiSourceBranchBinding(new CompositeSourceIdentity(binding.ResourceKey.BindingId, "v"), binding.Source)]);
+        session.Start();
+        await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(expected, requests.Order());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -197,10 +254,12 @@ public sealed class MapStyleEntryTests
         while (!condition()) await Task.Delay(10, deadline.Token);
     }
 
-    private sealed class EntryHandler(Func<Uri, string?> style) : HttpMessageHandler
+    private sealed class EntryHandler(Func<Uri, string?> style,
+        System.Collections.Concurrent.ConcurrentQueue<string>? requests = null) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
+            requests?.Enqueue(request.RequestUri!.AbsolutePath);
             string? json = request.RequestUri!.AbsolutePath.EndsWith(".json") ? style(request.RequestUri) : null;
             return Task.FromResult(new HttpResponseMessage(json is null ? HttpStatusCode.NotFound : HttpStatusCode.OK)
             {
@@ -219,6 +278,20 @@ public sealed class MapStyleEntryTests
 
         public ValueTask<MapRangeSource?> OpenRangeAsync(MapResourceKind kind, Uri uri, CancellationToken cancellationToken)
         {
+            if (UseFile) return ValueTask.FromResult<MapRangeSource?>(null);
+            var bytes = Bytes();
+            Interlocked.Increment(ref Opened);
+            return ValueTask.FromResult<MapRangeSource?>(new(bytes.Length, (offset, target, _) =>
+            {
+                bytes.AsMemory((int)offset, target.Length).CopyTo(target);
+                return ValueTask.FromResult(target.Length);
+            }, this));
+        }
+
+        internal bool UseFile { get; init; }
+
+        internal static byte[] Bytes()
+        {
             byte[] bytes = new byte[512];
             "PMTiles"u8.CopyTo(bytes);
             bytes[7] = 3;
@@ -228,12 +301,7 @@ public sealed class MapStyleEntryTests
             new byte[] { 1, 0, 1, 2, 1 }.CopyTo(bytes, 127);
             "{}"u8.CopyTo(bytes.AsSpan(132));
             bytes[134] = 26;
-            Interlocked.Increment(ref Opened);
-            return ValueTask.FromResult<MapRangeSource?>(new(bytes.Length, (offset, target, _) =>
-            {
-                bytes.AsMemory((int)offset, target.Length).CopyTo(target);
-                return ValueTask.FromResult(target.Length);
-            }, this));
+            return bytes;
 
             void Write(int offset, ulong value) => BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(offset), value);
         }

@@ -7,6 +7,52 @@ public sealed class MapStyleUnsupportedSourceTests
     private const string Vector = """ "roads":{"type":"vector","tiles":["https://fixture.test/{z}/{x}/{y}"]} """;
     private const string VectorLayer = """ {"id":"road","type":"line","source":"roads","source-layer":"v"} """;
 
+    [Fact]
+    public void SkippedDeclarationsFollowDocumentOrderWithOneReasonPerLayer()
+    {
+        const string sources = Vector + ""","z.a":{"type":"raster"},"a":{"type":"image"}""";
+        const string layers = VectorLayer + """
+            ,{"id":"z","type":"raster","source":"z.a"}
+            ,{"id":"y","type":"line","source":"z.a","source-layer":"v"}
+            ,{"id":"x","type":"fill","source":"missing","source-layer":"v"}
+            ,{"id":"w","type":"fill"}
+            ,{"id":"v","type":"symbol","source":"roads","source-layer":"v",
+              "layout":{"unknown":true,"text-size":-1}}
+            ,{"id":"u","type":"symbol","source":"roads","source-layer":"v","layout":{"text-size":-1}}
+            ,{"id":"a","type":"background"}
+            """;
+        var style = MapStyle.Parse(Json(sources, layers));
+
+        Assert.Same(style.SkippedSources, style.SkippedSources);
+        Assert.Same(style.SkippedLayers, style.SkippedLayers);
+        Assert.Equal([
+            ("z.a", "raster", MapStyleSkipReason.UnsupportedSourceType, "sources.z.a.type"),
+            ("a", "image", MapStyleSkipReason.UnsupportedSourceType, "sources.a.type"),
+        ], style.SkippedSources.Select(s => (s.SourceId, s.SourceType, s.Reason, s.JsonPath)));
+        Assert.Equal([
+            ("z", 1, "raster", MapStyleSkipReason.UnsupportedLayerType, "layers[1].type"),
+            ("y", 2, "line", MapStyleSkipReason.SourceSkipped, "layers[2].source"),
+            ("x", 3, "fill", MapStyleSkipReason.UndefinedSource, "layers[3].source"),
+            ("w", 4, "fill", MapStyleSkipReason.InvalidValue, "layers[4].source"),
+            ("v", 5, "symbol", MapStyleSkipReason.UnsupportedFeature, "layers[5].layout.unknown"),
+            ("u", 6, "symbol", MapStyleSkipReason.InvalidValue, "layers[6].layout.text-size"),
+            ("a", 7, "background", MapStyleSkipReason.UnsupportedFeature, "layers[7].type"),
+        ], style.SkippedLayers.Select(l => (l.LayerId, l.LayerIndex, l.LayerType, l.Reason, l.JsonPath)));
+        Assert.Equal([StyleErrorCode.Unsupported, StyleErrorCode.InvalidValue],
+            style.Context.Style.Diagnostics.Where(d => d.SkippedLayerId == "v").Select(d => d.Code));
+    }
+
+    [Fact]
+    public void IgnoredRootAndDefaultedPaintDoNotSkipDeclarations()
+    {
+        var style = MapStyle.Parse("""
+            {"version":8,"zoom":12,"sources":{"roads":{"type":"vector","tiles":["https://fixture.test/{z}/{x}/{y}"]}},
+             "layers":[{"id":"land","type":"fill","source":"roads","source-layer":"v","paint":{"fill-antialias":false}}]}
+            """);
+        Assert.Empty(style.SkippedSources);
+        Assert.Empty(style.SkippedLayers);
+    }
+
     [Theory]
     [InlineData("raster")]
     [InlineData("raster-dem")]

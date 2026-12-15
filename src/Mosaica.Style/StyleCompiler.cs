@@ -188,7 +188,11 @@ internal static class StyleCompiler
                 failureCode = StyleErrorCode.Unsupported;
                 diagnostics.Add(new StyleDiagnostic(StyleErrorCode.Unsupported, $"{path}.type",
                     "Only vector sources are supported.", RecoveryScope.Source, DiagnosticDisposition.SkipSource)
-                    { UnsupportedSourceId = id });
+                    {
+                        UnsupportedSourceId = id,
+                        SkippedType = kind.GetString(),
+                        SkipReason = StyleSkipReason.UnsupportedSourceType,
+                    });
                 return null;
             }
 
@@ -354,22 +358,44 @@ internal static class StyleCompiler
         foreach (var layerElement in element.EnumerateArray())
         {
             var path = $"layers[{index}]";
+            var firstDiagnostic = diagnostics.Count;
             if (layerElement.ValueKind == JsonValueKind.Object
                 && layerElement.TryGetProperty("type", out var layerType)
                 && layerType.ValueKind == JsonValueKind.String && layerType.GetString() == "background")
             {
                 var background = ParseBackground(layerElement, path, index, ids, backgroundPrefix, diagnostics);
                 if (background is not null) backgrounds.Add(background);
-                index++;
-                continue;
             }
-            backgroundPrefix = false; // Original document order, including skipped layers.
-            var layer = ParseLayer(layerElement, path, index, ids, sourceStatuses, diagnostics);
-            if (layer is not null)
+            else
             {
-                layers.Add(layer);
+                backgroundPrefix = false; // Original document order, including skipped layers.
+                var layer = ParseLayer(layerElement, path, index, ids, sourceStatuses, diagnostics);
+                if (layer is not null) layers.Add(layer);
             }
 
+            // Both parsers validate id and type before recovering from a layer error.
+            // Attach the declaration here, including diagnostics from nested paint/layout parsers.
+            string? skippedId = null;
+            string? skippedType = null;
+            for (var i = firstDiagnostic; i < diagnostics.Count; i++)
+            {
+                var d = diagnostics[i];
+                if (d.Disposition != DiagnosticDisposition.SkipLayer) continue;
+                diagnostics[i] = new StyleDiagnostic(d.Code, d.JsonPath, d.Message, d.Scope, d.Disposition)
+                {
+                    SkippedLayerId = skippedId ??= layerElement.GetProperty("id").GetString(),
+                    LayerIndex = index,
+                    SkippedType = skippedType ??= layerElement.GetProperty("type").GetString(),
+                    SkipReason = d.SkipReason != StyleSkipReason.Other ? d.SkipReason : d.Code switch
+                    {
+                        StyleErrorCode.Unsupported => StyleSkipReason.UnsupportedFeature,
+                        StyleErrorCode.UndefinedSource => StyleSkipReason.UndefinedSource,
+                        StyleErrorCode.Syntax or StyleErrorCode.InvalidValue or StyleErrorCode.MissingRequiredProperty
+                            or StyleErrorCode.DuplicateProperty => StyleSkipReason.InvalidValue,
+                        _ => StyleSkipReason.Other,
+                    },
+                };
+            }
             index++;
         }
 
@@ -476,7 +502,7 @@ internal static class StyleCompiler
                 $"{path}.type",
                 $"Layer type '{typeName}' is unsupported; the layer was skipped.",
                 RecoveryScope.Layer,
-                DiagnosticDisposition.SkipLayer));
+                DiagnosticDisposition.SkipLayer) { SkipReason = StyleSkipReason.UnsupportedLayerType });
             return null;
         }
 
@@ -537,7 +563,7 @@ internal static class StyleCompiler
                 $"{path}.source",
                 $"Source '{sourceId}' is defined but unusable; the layer was skipped.",
                 RecoveryScope.Layer,
-                DiagnosticDisposition.SkipLayer));
+                DiagnosticDisposition.SkipLayer) { SkipReason = StyleSkipReason.SourceSkipped });
             return null;
         }
 

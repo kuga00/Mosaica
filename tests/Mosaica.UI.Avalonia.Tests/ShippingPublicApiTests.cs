@@ -23,7 +23,7 @@ public sealed class ShippingPublicApiTests
         ("Control", "MapModel MapCamera AttributionSnapshot AttributionEntry AttributionLink AttributionLinkKind AttributionSourceGap AttributionSourceGapReason MapOverlay MapMarker MapPolyline MapPolygon MapOverlayColor MapOverlayLineCap MapOverlayLineJoin MapMarkerAnchor MapMarkerIcon MapMarkerText MapClickedEventArgs MapLoadState MapLoadFailureKind MapLoadFailure MapLoadStateChangedEventArgs MapCameraChangedEventArgs"),
         ("PmTiles", ""), ("PmTiles.Io", ""), ("PmTiles.Http", ""),
         ("Core.Http", ""), ("Style.Http", ""), ("Control.Http", ""), ("Control.PmTiles", ""),
-        ("Hosting.Skia", "MapStyle MapStyleLoadOptions IMapResourceResolver MapRangeSource MapResourceKind MapCustomAttribution MapStyleLoadException"),
+        ("Hosting.Skia", "MapStyle MapStyleSkippedSource MapStyleSkippedLayer MapStyleSkipReason MapStyleLoadOptions IMapResourceResolver MapRangeSource MapResourceKind MapCustomAttribution MapStyleLoadException"),
         ("UI.Avalonia", "MapControl AttributionDisplayMode"),
     ];
 
@@ -57,7 +57,10 @@ public sealed class ShippingPublicApiTests
         ["MapLoadFailure"] = "MapLoadFailureKind Kind {get};String? SourceId {get};String Reason {get}",
         ["MapLoadStateChangedEventArgs"] = "MapLoadState State {get};IReadOnlyList<MapLoadFailure> Failures {get}",
         ["MapCameraChangedEventArgs"] = "MapCamera Previous {get};MapCamera Current {get}",
-        ["MapStyle"] = "static ValueTask<MapStyle> LoadAsync(Uri styleUri,MapStyleLoadOptions? options=null,CancellationToken cancellationToken=default);static ValueTask<MapStyle> LoadFileAsync(String absolutePath,MapStyleLoadOptions? options=null,CancellationToken cancellationToken=default);static MapStyle Parse(String json,Uri? baseUri=null,MapStyleLoadOptions? options=null)",
+        ["MapStyle"] = "IReadOnlyList<MapStyleSkippedSource> SkippedSources {get};IReadOnlyList<MapStyleSkippedLayer> SkippedLayers {get};static ValueTask<MapStyle> LoadAsync(Uri styleUri,MapStyleLoadOptions? options=null,CancellationToken cancellationToken=default);static ValueTask<MapStyle> LoadFileAsync(String absolutePath,MapStyleLoadOptions? options=null,CancellationToken cancellationToken=default);static MapStyle Parse(String json,Uri? baseUri=null,MapStyleLoadOptions? options=null)",
+        ["MapStyleSkippedSource"] = "String SourceId {get};String SourceType {get};MapStyleSkipReason Reason {get};String JsonPath {get}",
+        ["MapStyleSkippedLayer"] = "String LayerId {get};Int32 LayerIndex {get};String LayerType {get};MapStyleSkipReason Reason {get};String JsonPath {get}",
+        ["MapStyleSkipReason"] = EnumFields("UnsupportedSourceType UnsupportedLayerType UnsupportedFeature InvalidValue UndefinedSource SourceSkipped Other"),
         ["MapStyleLoadOptions"] = ".ctor();MapCustomAttribution? CustomAttribution {get;init};IMapResourceResolver? ResourceResolver {get;init};HttpClient? HttpClient {get;init};Func<String,Uri?>? MapResourceUri {get;init}",
         ["IMapResourceResolver"] = "ValueTask<HttpResponseMessage?> FetchAsync(MapResourceKind kind,HttpRequestMessage request,CancellationToken cancellationToken);ValueTask<MapRangeSource?> OpenRangeAsync(MapResourceKind kind,Uri uri,CancellationToken cancellationToken)",
         ["MapRangeSource"] = ".ctor(Int64 length,Func<Int64,Memory<Byte>,CancellationToken,ValueTask<Int32>> readAsync,IAsyncDisposable? owner=null);Int64 Length {get};ValueTask<Int32> ReadAsync(Int64 offset,Memory<Byte> destination,CancellationToken cancellationToken=default);ValueTask DisposeAsync()",
@@ -84,6 +87,7 @@ public sealed class ShippingPublicApiTests
         typeof(MapMarkerAnchor), typeof(MapOverlayLineCap), typeof(MapOverlayLineJoin), typeof(MapClickedEventArgs),
         typeof(MapLoadState), typeof(MapLoadFailure), typeof(MapLoadFailureKind), typeof(MapLoadStateChangedEventArgs),
         typeof(MapCameraChangedEventArgs), typeof(MapStyle), typeof(MapStyleLoadOptions), typeof(MapCustomAttribution),
+        typeof(MapStyleSkippedSource), typeof(MapStyleSkippedLayer), typeof(MapStyleSkipReason),
         typeof(IMapResourceResolver), typeof(MapResourceKind), typeof(MapRangeSource),
     }.ToDictionary(type => type.Name, StringComparer.Ordinal);
 
@@ -95,7 +99,7 @@ public sealed class ShippingPublicApiTests
     public void ShippingAssembliesExposeOnlyApprovedTypes()
     {
         Assert.Equal(14, Shipments.Length);
-        Assert.Equal(34, Shipments.Sum(s => s.Types.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length));
+        Assert.Equal(37, Shipments.Sum(s => s.Types.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length));
         foreach (var (suffix, types) in Shipments)
         {
             string assemblyName = "Mosaica." + suffix;
@@ -110,7 +114,7 @@ public sealed class ShippingPublicApiTests
 #endif
     public void ShippingTypesExposeOnlyApprovedMembersAndSignatures()
     {
-        Assert.Equal(34, Members.Count);
+        Assert.Equal(37, Members.Count);
         var differences = new List<string>();
         foreach (var (suffix, types) in Shipments)
         {

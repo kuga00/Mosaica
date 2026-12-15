@@ -6,6 +6,53 @@ using Mosaica.Style;
 
 namespace Mosaica.Hosting.Skia;
 
+/// <summary>Why a source or layer was omitted when reading a style.</summary>
+public enum MapStyleSkipReason
+{
+    UnsupportedSourceType,
+    UnsupportedLayerType,
+    UnsupportedFeature,
+    InvalidValue,
+    UndefinedSource,
+    SourceSkipped,
+    Other,
+}
+
+public sealed class MapStyleSkippedSource
+{
+    internal MapStyleSkippedSource(StyleDiagnostic diagnostic)
+    {
+        SourceId = diagnostic.UnsupportedSourceId!;
+        SourceType = diagnostic.SkippedType!;
+        Reason = MapStyle.ToPublicReason(diagnostic.SkipReason);
+        JsonPath = diagnostic.JsonPath;
+    }
+
+    public string SourceId { get; }
+    public string SourceType { get; }
+    public MapStyleSkipReason Reason { get; }
+    public string JsonPath { get; }
+}
+
+public sealed class MapStyleSkippedLayer
+{
+    internal MapStyleSkippedLayer(StyleDiagnostic diagnostic)
+    {
+        LayerId = diagnostic.SkippedLayerId!;
+        LayerIndex = diagnostic.LayerIndex;
+        LayerType = diagnostic.SkippedType!;
+        Reason = MapStyle.ToPublicReason(diagnostic.SkipReason);
+        JsonPath = diagnostic.JsonPath;
+    }
+
+    public string LayerId { get; }
+    /// <summary>Zero-based position in the original layers array.</summary>
+    public int LayerIndex { get; }
+    public string LayerType { get; }
+    public MapStyleSkipReason Reason { get; }
+    public string JsonPath { get; }
+}
+
 public sealed class MapStyle
 {
     internal const int MaxStyleBytes = 16 * 1024 * 1024;
@@ -15,9 +62,34 @@ public sealed class MapStyle
     internal IReadOnlyList<MapStyleSourcePlan> Sources { get; }
     internal AttributionEntry? SupplementalEntry { get; }
 
+    /// <summary>Sources skipped during style loading, in document order. Excludes runtime failures.</summary>
+    public IReadOnlyList<MapStyleSkippedSource> SkippedSources { get; }
+
+    /// <summary>Layers skipped during style loading, in document order, with the first reason per layer.</summary>
+    public IReadOnlyList<MapStyleSkippedLayer> SkippedLayers { get; }
+
     private MapStyle(StyleDocumentContext context, MapStyleLoadOptions options, IReadOnlyList<MapStyleSourcePlan> sources,
         AttributionEntry? supplementalEntry)
-        => (Context, Options, Sources, SupplementalEntry) = (context, options, sources, supplementalEntry);
+    {
+        (Context, Options, Sources, SupplementalEntry) = (context, options, sources, supplementalEntry);
+        SkippedSources = Array.AsReadOnly(context.Style.UnsupportedSources
+            .Select(d => new MapStyleSkippedSource(d)).ToArray());
+        SkippedLayers = Array.AsReadOnly(context.Style.Diagnostics
+            .Where(d => d.Disposition == DiagnosticDisposition.SkipLayer)
+            .DistinctBy(d => d.LayerIndex)
+            .Select(d => new MapStyleSkippedLayer(d)).ToArray());
+    }
+
+    internal static MapStyleSkipReason ToPublicReason(StyleSkipReason reason) => reason switch
+    {
+        StyleSkipReason.UnsupportedSourceType => MapStyleSkipReason.UnsupportedSourceType,
+        StyleSkipReason.UnsupportedLayerType => MapStyleSkipReason.UnsupportedLayerType,
+        StyleSkipReason.UnsupportedFeature => MapStyleSkipReason.UnsupportedFeature,
+        StyleSkipReason.InvalidValue => MapStyleSkipReason.InvalidValue,
+        StyleSkipReason.UndefinedSource => MapStyleSkipReason.UndefinedSource,
+        StyleSkipReason.SourceSkipped => MapStyleSkipReason.SourceSkipped,
+        _ => MapStyleSkipReason.Other,
+    };
 
     public static async ValueTask<MapStyle> LoadAsync(Uri styleUri, MapStyleLoadOptions? options = null,
         CancellationToken cancellationToken = default)

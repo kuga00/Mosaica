@@ -1,5 +1,16 @@
 namespace Mosaica.Style;
 
+internal enum StyleSkipReason
+{
+    Other,
+    UnsupportedSourceType,
+    UnsupportedLayerType,
+    UnsupportedFeature,
+    InvalidValue,
+    UndefinedSource,
+    SourceSkipped,
+}
+
 /// <summary>Identifies the part of a style or rendered feature affected by recovery.</summary>
 internal enum RecoveryScope
 {
@@ -46,4 +57,8 @@ internal sealed class StyleDiagnostic
     public RecoveryScope Scope { get; }
     public DiagnosticDisposition Disposition { get; }
     internal string? UnsupportedSourceId { get; init; }
+    internal string? SkippedType { get; init; }
+    internal string? SkippedLayerId { get; init; }
+    internal int LayerIndex { get; init; }
+    internal StyleSkipReason SkipReason { get; init; }
 }

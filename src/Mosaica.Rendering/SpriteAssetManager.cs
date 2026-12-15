@@ -13,6 +13,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
     private readonly object _gate = new();
     private readonly StyleDocumentContext _context;
     private readonly IStyleAssetResolver _resolver;
+    private MapRetry? Retry => (_resolver as IRetrySource)?.Retry;
     private readonly SpriteAssetManagerOptions _options;
     private readonly SpriteIndexDecoder _indexDecoder = new();
     private readonly SpritePngDecoder _pngDecoder = new();
@@ -151,11 +152,20 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         {
             if (_controlState == SpriteAssetManagerControlState.Disposed)
                 return SpriteEnsureResult.Disposed(identity);
+            MapRetry.Demand? retry = null;
             if (_entries.TryGetValue(ratio, out var existing))
-                return SpriteEnsureResult.AlreadyTracked(identity);
+            {
+                existing.Seen = true;
+                if (existing.Retry?.Due != true || existing.Flight is not null)
+                    return SpriteEnsureResult.AlreadyTracked(identity);
+                retry = existing.Retry;
+                _entries.Remove(ratio);
+            }
             if (_controlState == SpriteAssetManagerControlState.EpochExhausted)
                 return SpriteEnsureResult.EpochExhausted(identity);
-            flight = CreatePendingLocked(ratio, identity);
+            flight = CreatePendingLocked(ratio, identity, existing?.FlightTcs);
+            _entries[ratio].Seen = true;
+            if (retry is not null) _entries[ratio].Retry = flight.Demand = retry;
         }
         QueueFlight(flight);
         return SpriteEnsureResult.Accepted(identity);
@@ -171,7 +181,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
             {
                 return entry.State is EntryState.Ready or EntryState.TerminalFailure
                     || entry.State == EntryState.TransientFailure
-                    && _controlState == SpriteAssetManagerControlState.EpochExhausted;
+                    && (entry.Retry is not null || _controlState == SpriteAssetManagerControlState.EpochExhausted);
             }
             return _controlState == SpriteAssetManagerControlState.EpochExhausted;
         }
@@ -189,7 +199,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 immediate = SpriteLoadResult.Disposed(identity);
             else if (_entries.TryGetValue(ratio, out var entry))
             {
-                if (entry.State == EntryState.Pending) pending = entry.Flight!.Task;
+                if (entry.State == EntryState.Pending) pending = entry.FlightTcs!.Task;
                 else immediate = EntryResult(entry, identity);
             }
             else if (_controlState == SpriteAssetManagerControlState.EpochExhausted)
@@ -276,6 +286,24 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         }
     }
 
+    internal void FinishVisiblePass()
+    {
+        if (Retry is null) return;
+        lock (_gate)
+        {
+            foreach (var (ratio, entry) in _entries)
+            {
+                if (!entry.Seen && entry.Flight is null && entry.Retry?.Deferred == true)
+                {
+                    entry.Retry.CancelWait();
+                    entry.FlightTcs?.TrySetResult(SpriteLoadResult.Canceled(entry.Identity));
+                    _entries.Remove(ratio);
+                }
+                entry.Seen = false;
+            }
+        }
+    }
+
     internal void Invalidate(SpritePixelRatio ratio)
     {
         var identity = IdentityFor(ratio);
@@ -284,7 +312,9 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         {
             if (_controlState == SpriteAssetManagerControlState.Disposed) return;
             if (!_entries.TryGetValue(ratio, out var entry)) return;
-            if (entry.State == EntryState.Pending) return;
+            if (entry.Flight is not null) return;
+            entry.Retry?.CancelWait();
+            entry.FlightTcs?.TrySetResult(SpriteLoadResult.Canceled(entry.Identity));
             ReleaseRetainedLocked(ratio, entry);
             _entries.Remove(ratio);
             _demandDiagnostics?.RecordSpriteRatioSpecificInvalidate();
@@ -420,6 +450,8 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
 
             try { _options.BeforeFlightStart?.Invoke(); }
             catch (Exception exception) { CaptureAssetCallbackFault(exception); }
+            using var attempt = Retry is null ? null : new MapRetry.Attempt();
+            flight.Attempt = attempt;
             await ProcessFlightAsync(flight).ConfigureAwait(false);
         }
         finally
@@ -508,7 +540,10 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
             }
             var request = _context.CreateSpriteAssetBindingRequest(SpriteArtifactKind.Json, flight.Ratio);
             _demandDiagnostics?.RecordSpriteJsonResolverStart();
-            jsonResult = await _resolver.ResolveAsync(request, _lifetime.Token).ConfigureAwait(false);
+            jsonResult = flight.Demand is null
+                ? await _resolver.ResolveAsync(request, _lifetime.Token).ConfigureAwait(false)
+                : await flight.Demand.Fetch(flight.Attempt!, _lifetime.Token,
+                    token => _resolver.ResolveAsync(request, token).AsTask()).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
         {
@@ -625,7 +660,10 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
             }
             var request = _context.CreateSpriteAssetBindingRequest(SpriteArtifactKind.Png, flight.Ratio);
             _demandDiagnostics?.RecordSpritePngResolverStart();
-            pngResult = await _resolver.ResolveAsync(request, _lifetime.Token).ConfigureAwait(false);
+            pngResult = flight.Demand is null
+                ? await _resolver.ResolveAsync(request, _lifetime.Token).ConfigureAwait(false)
+                : await flight.Demand.Fetch(flight.Attempt!, _lifetime.Token,
+                    token => _resolver.ResolveAsync(request, token).AsTask(), png: true).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
         {
@@ -771,6 +809,7 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
                 entry.RetainedCharge = retained;
                 _totalRetainedCharge = checked(_totalRetainedCharge + retained);
                 entry.State = EntryState.Ready;
+                entry.Retry = null;
                 entry.Atlas = atlas;
                 if (duplicateNameCount > 0)
                     warning = new SpriteAssetDiagnostic(
@@ -848,6 +887,17 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
             }
             else
             {
+                if (flight.Attempt is { } attempt && disposition == StyleAssetRetryDisposition.Transient)
+                {
+                    (entry.Retry ??= new(Retry!)).Schedule(attempt, _lifetime.Token,
+                        () => InvokeCallback(_options.InvalidateCallback, isDispose: false));
+                    if (attempt.Deferred is not null)
+                    {
+                        entry.Flight = null;
+                        return;
+                    }
+                }
+                else entry.Retry = null;
                 var epoch = checked(++_nextFailureEpoch);
                 entry.State = notFound || disposition == StyleAssetRetryDisposition.Terminal
                     ? EntryState.TerminalFailure
@@ -887,9 +937,11 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
         _ => SpriteLoadResult.EpochExhausted(identity),
     };
 
-    private Flight CreatePendingLocked(SpritePixelRatio ratio, SpriteAtlasIdentity identity)
+    private Flight CreatePendingLocked(SpritePixelRatio ratio, SpriteAtlasIdentity identity,
+        TaskCompletionSource<SpriteLoadResult>? previous = null)
     {
-        var flight = new Flight(ratio, identity);
+        var flight = new Flight(ratio, identity, previous);
+        if (Retry is { } owner) flight.Demand = new(owner);
         _entries.Add(ratio, new Entry(flight));
         return flight;
     }
@@ -1148,31 +1200,59 @@ internal sealed class SpriteAssetManager : IAsyncDisposable
 
     private sealed class Flight
     {
-        internal Flight(SpritePixelRatio ratio, SpriteAtlasIdentity identity)
+        internal MapRetry.Demand? Demand;
+        internal Flight(SpritePixelRatio ratio, SpriteAtlasIdentity identity, TaskCompletionSource<SpriteLoadResult>? previous)
         {
             Ratio = ratio;
             Identity = identity;
-            Source = new TaskCompletionSource<SpriteLoadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Source = previous ?? new TaskCompletionSource<SpriteLoadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
         internal SpritePixelRatio Ratio { get; }
         internal SpriteAtlasIdentity Identity { get; }
         internal TaskCompletionSource<SpriteLoadResult> Source { get; }
         internal bool Started;
+        internal MapRetry.Attempt? Attempt;
         internal Task<SpriteLoadResult> Task => Source.Task;
     }
 
     private enum EntryState { Pending, Ready, TerminalFailure, TransientFailure }
 
+    // Carry saved failures, not the old manager's tasks, cancellation or callbacks.
+    internal void InheritRetries(SpriteAssetManager previous)
+    {
+        lock (previous._gate)
+        {
+            _nextFailureEpoch = previous._nextFailureEpoch;
+            foreach (var (key, prior) in previous._entries)
+            {
+                if (prior.Retry is null || prior.Retry.Exhausted && prior.State != EntryState.TransientFailure) continue;
+                var retry = prior.Retry.Copy(_lifetime.Token);
+                _entries.Add(key, new Entry(prior.Identity)
+                {
+                    FlightTcs = prior.State == EntryState.Pending ? new(TaskCreationOptions.RunContinuationsAsynchronously) : null,
+                    State = prior.State, Retry = retry, Failure = prior.Failure,
+                    RetryDisposition = prior.RetryDisposition, FailureEpoch = prior.FailureEpoch,
+                    AssetIdentity = prior.AssetIdentity,
+                });
+                retry.Resume(_lifetime.Token, () => InvokeCallback(_options.InvalidateCallback, isDispose: false));
+            }
+        }
+    }
+
     private sealed class Entry
     {
+        internal Entry(SpriteAtlasIdentity identity) => Identity = identity;
         internal Entry(Flight flight)
         {
+            Retry = flight.Demand;
             Flight = flight;
             FlightTcs = flight.Source;
             Identity = flight.Identity;
             State = EntryState.Pending;
         }
         internal EntryState State;
+        internal bool Seen;
+        internal MapRetry.Demand? Retry;
         internal Flight? Flight;
         internal TaskCompletionSource<SpriteLoadResult>? FlightTcs;
         internal SpriteAtlas? Atlas;

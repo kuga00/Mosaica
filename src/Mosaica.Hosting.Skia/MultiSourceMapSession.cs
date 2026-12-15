@@ -680,6 +680,8 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                             && acquired.Outcome.NoDataReason == NoDataReason.NotFound
                             && !coverage.Any(item => item.Tile == placement.Tile))
                             continue;
+                        if (acquired.Outcome.Kind == TileLoadOutcomeKind.TransientFailure
+                            && _assetSnapshot?.Retry is not null) continue;
                         if (acquired.Outcome.IsTerminal || _bindings.Length != 1 || _branches.Length != 1
                             || coverage.Length == 0) return false;
                         // Same snapshot, but completion must invalidate the new session generation.
@@ -885,11 +887,13 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             if (failures is not null)
             {
                 var tilesSettled = true;
+                var retryRemaining = false;
                 foreach (var (branch, capture) in captures)
                 {
                     bool failed = false;
                     foreach (var outcome in capture.Outcomes)
                     {
+                        retryRemaining |= outcome.RetryRemaining;
                         if (outcome.Outcome is TileLoadOutcomeKind.PermanentFailure or TileLoadOutcomeKind.TransientFailure
                             or TileLoadOutcomeKind.DecodeFailure or TileLoadOutcomeKind.PrepareFailure or TileLoadOutcomeKind.Faulted)
                             failed = true;
@@ -902,6 +906,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 terminalWithoutDrawable = tilesSettled && failures.Count > 0
                     && captures.All(pair => !pair.Capture.HasDrawable)
                     && style.EvaluateBackgrounds(viewport.Camera.Zoom).Length == 0;
+                if (terminalWithoutDrawable)
+                {
+                    // Never replace the previous presentation with an empty failure frame.
+                    terminalWithoutDrawable = !retryRemaining;
+                    throw new FrameAssetsUnavailableException();
+                }
                 runtime.ObserveFrameAssetFailures();
             }
 
@@ -992,6 +1002,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                         CancellationToken.None,
                         readiness =>
                         {
+                            runtime.SpriteManager?.FinishVisiblePass();
                             if (failures is not null)
                             {
                                 notificationSettled &= readiness.NotificationSettled && (patterns?.NotificationSettled ?? true);
@@ -1092,9 +1103,7 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
             }
             if (frameCorrelation is { } acquiredCapture)
                 acquiredCapture.TryWriteFrameAcquired(sequence, hostingFrame);
-            if (terminalWithoutDrawable)
-                ObserveCurrentFailure(failures!);
-            else if (notificationSettled && failures is not null)
+            if (notificationSettled && failures is not null)
             {
                 var skipped = style.UnsupportedSources;
                 for (int i = 0; i < skipped.Count; i++)
@@ -1485,14 +1494,19 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 spriteOptions: _spriteOptions,
                 localGlyphResolver: new SkiaLocalGlyphResolver());
             RuntimeInvalidationCreatedForTesting?.Invoke(invalidate);
+            var continuing = ReferenceEquals(assetResolver, _assetSnapshot) && _assetSnapshot?.Retry is not null;
+            if (continuing && _runtime is not null) runtime.InheritRetries(_runtime);
             var preparer = new SkiaSymbolTilePreparer(_renderer, runtime);
             var labelPass = new SkiaLabelFramePass(runtime, _renderer, _lineCandidateHooksForTesting);
             foreach (var binding in bindings.Where(binding => style.Layers.Any(layer =>
                          layer.IsVisibleAt(viewport.Camera.Zoom)
                          && string.Equals(layer.SourceId, binding.Identity.SourceId, StringComparison.Ordinal))))
             {
-                var branch = new SourceTileBranch(binding, preparer, _coordinatorOptions);
+                var branch = new SourceTileBranch(binding, preparer, _coordinatorOptions,
+                    (assetResolver as IRetrySource)?.Retry, () => invalidate());
                 branches.Add(branch);
+                if (continuing && _branches.FirstOrDefault(old => old.Binding == binding) is { } previous)
+                    branch.Coordinator.InheritRetries(previous.Coordinator);
                 branch.Submit(viewport, style);
             }
             if (SubmissionFailureForTesting?.Invoke() is { } injectedFailure)

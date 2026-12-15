@@ -1,5 +1,6 @@
 using System.Globalization;
 using Mosaica.Style;
+using Mosaica.Rendering;
 
 namespace Mosaica.Hosting.Skia;
 
@@ -7,8 +8,9 @@ namespace Mosaica.Hosting.Skia;
 /// Session-owned, finite resident snapshot of raw assets, not an HTTP freshness cache.
 /// A content reload starts a new instance; viewport changes do not.
 /// </summary>
-internal sealed class StyleAssetSnapshotResolver : IStyleAssetResolver
+internal sealed class StyleAssetSnapshotResolver : IStyleAssetResolver, IRetrySource
 {
+    public MapRetry? Retry => (_inner as IRetrySource)?.Retry;
     private readonly record struct Key(int Kind, string Original, string Base, string Fonts, string Range, int Artifact, int Ratio);
     private sealed record Entry(Key Key, byte[] Bytes);
     private readonly object _gate = new();

@@ -1,12 +1,14 @@
 using System.Globalization;
 using System.Net;
 using Mosaica.PmTiles;
+using Mosaica.Rendering;
 using Mosaica.Style.Http;
 
 namespace Mosaica.Hosting.Skia;
 
-internal sealed class MapResourceRouter(MapStyleLoadOptions options)
+internal sealed class MapResourceRouter(MapStyleLoadOptions options, TimeProvider? clock = null)
 {
+    internal MapRetry Retry { get; } = new(clock);
     private static readonly HttpClient OrdinaryClient = new();
     private static readonly HttpClient SingleHopClient =
         new(new SocketsHttpHandler { AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.None });
@@ -40,10 +42,13 @@ internal sealed class MapResourceRouter(MapStyleLoadOptions options)
     {
         token.ThrowIfCancellationRequested();
         var resolver = options.ResourceResolver;
+        bool retryable = IsHttp(physical) && kind is MapResourceKind.Tile or MapResourceKind.Glyph or MapResourceKind.Sprite;
         if (resolver is not null)
         {
             using var customRequest = CopyGet(logicalRequest, physical);
-            var response = await resolver.FetchAsync(kind, customRequest, token).ConfigureAwait(false);
+            var response = retryable
+                ? await Retry.SendAsync(physical, () => resolver.FetchAsync(kind, customRequest, token).AsTask()).ConfigureAwait(false)
+                : await resolver.FetchAsync(kind, customRequest, token).ConfigureAwait(false);
             if (response is not null) return CheckCancellation(response, token);
         }
         if (kind is not (MapResourceKind.Style or MapResourceKind.TileJson or MapResourceKind.Tile
@@ -69,8 +74,10 @@ internal sealed class MapResourceRouter(MapStyleLoadOptions options)
         }
         if (!IsHttp(physical)) throw new NotSupportedException("Unsupported resource URI.");
         using var request = CopyGet(logicalRequest, physical);
-        return CheckCancellation(await (options.HttpClient ?? (kind == MapResourceKind.TileJson ? SingleHopClient : OrdinaryClient))
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false), token);
+        Task<HttpResponseMessage> Send() => (options.HttpClient ?? (kind == MapResourceKind.TileJson ? SingleHopClient : OrdinaryClient))
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        return CheckCancellation(await (retryable
+            ? Retry.SendAsync(physical, Send) : Send()).ConfigureAwait(false), token);
     }
 
     internal HttpClient CreateClient(MapResourceKind kind) =>
@@ -86,7 +93,18 @@ internal sealed class MapResourceRouter(MapStyleLoadOptions options)
         return source;
     }
 
-    internal HttpClient RangeClient => options.HttpClient ?? SingleHopClient;
+    internal HttpClient CreateRangeClient() => new(new RangeHandler(this, options.HttpClient ?? SingleHopClient))
+        { Timeout = Timeout.InfiniteTimeSpan };
+
+    private sealed class RangeHandler(MapResourceRouter router, HttpClient client) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            using var copy = CopyGet(request, request.RequestUri!);
+            return await router.Retry.SendAsync(copy.RequestUri!,
+                () => client.SendAsync(copy, HttpCompletionOption.ResponseHeadersRead, token)).ConfigureAwait(false);
+        }
+    }
 
     private static HttpRequestMessage CopyGet(HttpRequestMessage request, Uri uri)
     {

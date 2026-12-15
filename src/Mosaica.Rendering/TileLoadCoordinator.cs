@@ -34,6 +34,24 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
     internal Action? BeforeSubmitDeferredCleanupStartForTesting { get; set; }
 
     private readonly Dictionary<CoordKey, SourceWork> _sourceWork = new();
+    private readonly MapRetry? _retry;
+    private readonly Action? _recovered;
+    private sealed class TileRetry(MapRetry owner)
+    {
+        internal MapRetry.Demand Demand = new(owner);
+        internal TileLoadOutcome? Failure;
+    }
+    private readonly Dictionary<CoordKey, TileRetry> _retries = new();
+
+    // Called only before this replacement coordinator's first submission.
+    internal void InheritRetries(TileLoadCoordinator<TPrepared> previous)
+    {
+        lock (previous._gate)
+        {
+            foreach (var (key, prior) in previous._retries)
+                _retries[key] = new TileRetry(_retry!) { Demand = prior.Demand.Copy(_lifetimeCts.Token), Failure = prior.Failure };
+        }
+    }
     private readonly Dictionary<CoordKey, PreparedTileKey> _prepareWork = new();
     private readonly Dictionary<PreparedTileKey, ReadyEntry> _ready = new();
     private readonly Dictionary<CoordKey, PreparedTileKey> _readyCurrent = new();
@@ -68,8 +86,10 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
     public TileLoadCoordinator(
         IMvtTileSource source,
         ITilePreparer<TPrepared> preparer,
-        TileLoadCoordinatorOptions? options = null)
+        TileLoadCoordinatorOptions? options = null, MapRetry? retry = null, Action? recovered = null)
     {
+        _retry = retry;
+        _recovered = recovered;
         _preparer = preparer ?? throw new ArgumentNullException(nameof(preparer));
         _source = source ?? throw new ArgumentNullException(nameof(source));
         options ??= new TileLoadCoordinatorOptions();
@@ -187,11 +207,21 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
             }
 
             RemoveQueuedWorkThatIsNoLongerDesiredLocked();
+            foreach (var old in _retries.Keys.Where(k => !priorities.ContainsKey(k)).ToArray())
+            {
+                _retries[old].Demand.CancelWait();
+                _retries.Remove(old);
+            }
+            if (_currentHandle is null)
+                foreach (var (key, inherited) in _retries)
+                    inherited.Demand.Resume(_lifetimeCts.Token, () => ResumeFetch(key, inherited));
 
             var state = new HandleState<TPrepared>();
             foreach (var key in priorities.Keys)
             {
                 state.Desired.Add(key.Tile);
+                if (_retries.TryGetValue(key, out var waiting) && waiting.Failure is { } failure)
+                    state.Outcomes[key.Tile] = failure;
             }
 
             handle = new TileSnapshotHandle<TPrepared>(this, generation, state);
@@ -290,9 +320,13 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
 
     internal TileAcquireResult<TPrepared> TryAcquire(
         TileSnapshotHandle<TPrepared> handle,
-        TileId tile)
+        TileId tile) => TryAcquire(handle, tile, out _);
+
+    internal TileAcquireResult<TPrepared> TryAcquire(
+        TileSnapshotHandle<TPrepared> handle, TileId tile, out bool retryRemaining)
     {
         ArgumentNullException.ThrowIfNull(handle);
+        retryRemaining = false;
         lock (_gate)
         {
             if (_state is CoordinatorState.Disposing or CoordinatorState.Disposed)
@@ -327,6 +361,11 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                     return new TileAcquireResult<TPrepared>(TileLoadOutcome.Ready, lease);
                 }
 
+                // Recovery can remove the reservation before the frame is evaluated.
+                // Capture its status under the same lock as this tile's outcome.
+                retryRemaining = outcome.Kind == TileLoadOutcomeKind.TransientFailure
+                    && _retries.TryGetValue(new CoordKey(_sourceId, tile), out var retry)
+                    && !retry.Demand.Exhausted;
                 return new TileAcquireResult<TPrepared>(outcome, lease: null);
             }
 
@@ -539,6 +578,7 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 return;
             }
 
+            TileRetry? reservation = null;
             lock (_gate)
             {
                 if (!_snapshotTarget.ContainsKey(key)
@@ -549,41 +589,29 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                 }
 
                 work.State = WorkState.Fetching;
+                if (_retry is not null && !_retries.TryGetValue(key, out reservation))
+                    _retries[key] = reservation = new(_retry);
                 _fetchStartCount = SaturatingIncrement(_fetchStartCount);
             }
 
             MvtFetchResult? result;
+            using var attempt = _retry is null ? null : new MapRetry.Attempt();
             try
             {
-                result = await AwaitFetchWithShutdownAsync(key.Tile).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException exception) when (!_lifetimeCts.IsCancellationRequested)
-            {
-                lock (_gate)
-                {
-                    actions.Merge(FinishItemLocked(
-                        key,
-                        TileLoadOutcome.Transient(
-                            exception is OperationCanceledException
-                                ? new FailureInfo("Tile fetch was cancelled.")
-                                : new FailureInfo("Tile fetch was cancelled.", exception),
-                            retryAfter: null)));
-                }
-
-                return;
+                result = await AwaitFetchWithShutdownAsync(key.Tile, reservation?.Demand, attempt).ConfigureAwait(false);
             }
             catch (Exception exception) when (!IsProcessFatal(exception))
             {
-                lock (_gate)
-                {
-                    actions.Merge(FinishItemLocked(
-                        key,
-                        TileLoadOutcome.Transient(
-                            new FailureInfo("Tile fetch failed.", exception),
-                            retryAfter: null)));
-                }
-
-                return;
+                // Thrown failures must settle the same reservation as returned failures.
+                // Preserve the legacy classification for sources without automatic retry.
+                var failure = exception is OperationCanceledException
+                    ? new FailureInfo("Tile fetch was cancelled.")
+                    : new FailureInfo("Tile fetch failed.", exception);
+                result = _lifetimeCts.IsCancellationRequested ? null
+                    : attempt is null || exception is HttpRequestException or IOException or TimeoutException
+                        or OperationCanceledException
+                    ? MvtFetchResult.FromTransientFailure(key.Tile, failure)
+                    : MvtFetchResult.FromPermanentFailure(key.Tile, failure);
             }
 
             if (result is null)
@@ -630,11 +658,22 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                                 TileLoadOutcome.NoData(noData.Reason)));
                             break;
                         case MvtFetchResult.TransientFailure transient:
+                            var failure = TileLoadOutcome.Transient(transient.Failure, transient.Metadata?.RetryAfter);
+                            if (attempt is not null)
+                            {
+                                if (!_retries.TryGetValue(key, out var waiting))
+                                    _retries[key] = waiting = new TileRetry(_retry!);
+                                if (attempt.Deferred is null) waiting.Failure = failure;
+                                if (!waiting.Demand.Schedule(attempt, _lifetimeCts.Token, () => ResumeFetch(key, waiting)))
+                                    actions.Recovered = true; // Last retry: re-evaluate an otherwise empty frame.
+                                if (attempt.Deferred is not null)
+                                {
+                                    _sourceWork.Remove(key);
+                                    break;
+                                }
+                            }
                             actions.Merge(FinishItemLocked(
-                                key,
-                                TileLoadOutcome.Transient(
-                                    transient.Failure,
-                                    transient.Metadata?.RetryAfter)));
+                                key, failure));
                             break;
                         case MvtFetchResult.PermanentFailure permanent:
                             actions.Merge(FinishItemLocked(
@@ -868,9 +907,21 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         }
     }
 
-    private async Task<MvtFetchResult?> AwaitFetchWithShutdownAsync(TileId tile)
+    private void ResumeFetch(CoordKey key, TileRetry waiting)
     {
-        var fetchTask = _source.FetchAsync(tile, _lifetimeCts.Token).AsTask();
+        lock (_gate)
+        {
+            if (_state != CoordinatorState.Running || !_snapshotTarget.ContainsKey(key)
+                || _retries.GetValueOrDefault(key) != waiting || _sourceWork.ContainsKey(key)) return;
+            _sourceWork[key] = new SourceWork { State = WorkState.FetchQueued };
+            _workSignal.Release();
+        }
+    }
+
+    private async Task<MvtFetchResult?> AwaitFetchWithShutdownAsync(TileId tile, MapRetry.Demand? demand, MapRetry.Attempt? attempt)
+    {
+        var fetchTask = demand is null ? _source.FetchAsync(tile, _lifetimeCts.Token).AsTask()
+            : demand.Fetch(attempt!, _lifetimeCts.Token, token => _source.FetchAsync(tile, token).AsTask());
         try
         {
             return await fetchTask.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
@@ -899,6 +950,7 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
 
         foreach (var (key, target) in _snapshotTarget)
         {
+            if (_retries.ContainsKey(key) && !_sourceWork.ContainsKey(key)) continue;
             if (_currentHandle.State.Outcomes.TryGetValue(key.Tile, out var outcome)
                 && outcome.Kind != TileLoadOutcomeKind.Pending)
             {
@@ -1130,6 +1182,9 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
             && _snapshotTarget.ContainsKey(key))
         {
             handle.State.Outcomes[key.Tile] = outcome;
+            if (outcome.Kind != TileLoadOutcomeKind.TransientFailure && _retries.Remove(key, out var prior)
+                && prior.Failure is not null)
+                actions.Recovered = true;
             CompleteWaiterLocked(handle, key.Tile, outcome, actions);
         }
 
@@ -1490,6 +1545,7 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
 
     private void ExecuteActionsOutside(TerminalActions actions)
     {
+        if (actions.Recovered) _recovered?.Invoke();
         foreach (var raw in actions.Raws)
         {
             DisposeOutside(raw);
@@ -1616,6 +1672,7 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
         internal readonly List<(TaskCompletionSource<TileLoadOutcome> Waiter, TileLoadOutcome Outcome)> Waiters = new();
         internal int SignalCount;
         internal bool CancelLifetime;
+        internal bool Recovered;
         internal void Merge(TerminalActions other)
         {
             if (other is null) return;
@@ -1623,6 +1680,7 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
             if (other.Waiters.Count > 0) Waiters.AddRange(other.Waiters);
             SignalCount += other.SignalCount;
             CancelLifetime |= other.CancelLifetime;
+            Recovered |= other.Recovered;
         }
     }
 

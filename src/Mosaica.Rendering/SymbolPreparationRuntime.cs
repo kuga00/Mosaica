@@ -279,6 +279,12 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
     internal RuntimeDiagnosticCollector Collector => _collector;
     internal LabelPathDiagnosticCollector? LabelPathCollector => _labelPathCollector;
     internal SpriteAssetManager? SpriteManager => _spriteManager;
+
+    internal void InheritRetries(SymbolPreparationRuntime previous)
+    {
+        _glyphManager.InheritRetries(previous._glyphManager);
+        if (previous._spriteManager is not null) _spriteManager?.InheritRetries(previous._spriteManager);
+    }
     internal AssetDemandDiagnostics? DemandDiagnostics => _demandDiagnostics;
     internal SymbolPreparationDiagnostics? PreparationDiagnostics => _preparationDiagnostics;
     internal LabelFrameDiagnostics? FrameDiagnostics => _frameDiagnostics;
@@ -784,6 +790,8 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(request);
         failure = null!;
         if (!IsOperational()) return false;
+        if (_testHooks?.TryGetGlyphFailure is null)
+            return _glyphManager.TryGetFailure(request.FontStack, request.RepresentativeCodePoint, out failure, visible: true);
         var snapshot = _tryGetGlyphFailure(
             request.FontStack,
             request.RepresentativeCodePoint);
@@ -1161,6 +1169,7 @@ internal sealed class SymbolPreparationRuntime : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(maxRetryAttempts), maxRetryAttempts, "Attempts must be in [1, 32].");
         }
 
+        _glyphManager.FinishVisiblePass();
         if (demands.Count == 0 || !TryEnterOperation()) return 0;
 
         try

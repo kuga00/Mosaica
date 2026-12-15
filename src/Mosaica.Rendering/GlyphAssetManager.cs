@@ -88,6 +88,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
     private readonly object _gate = new();
     private readonly StyleDocumentContext _context;
     private readonly IStyleAssetResolver _resolver;
+    private readonly MapRetry? _retry;
     private readonly GlyphBitmapLayout _layout;
     private readonly Action _invalidate;
     private readonly IGlyphAssetDiagnosticSink _diagnosticSink;
@@ -125,6 +126,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
+        _retry = (resolver as IRetrySource)?.Retry;
         _layout = layout ?? throw new ArgumentNullException(nameof(layout));
         _invalidate = invalidate ?? throw new ArgumentNullException(nameof(invalidate));
         _diagnosticSink = diagnosticSink ?? throw new ArgumentNullException(nameof(diagnosticSink));
@@ -211,18 +213,51 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         }
     }
 
-    internal bool TryGetFailure(IReadOnlyList<string> fontStack, int codePoint, out GlyphFailureSnapshot failure)
+    internal bool TryGetFailure(IReadOnlyList<string> fontStack, int codePoint, out GlyphFailureSnapshot failure,
+        bool visible = false)
     {
         failure = null!;
         if (!TryCreateKey(fontStack, codePoint, out var key, out var identity)) return false;
         lock (_gate)
         {
             if (_controlState == GlyphAssetManagerControlState.Disposed
-                || !_entries.TryGetValue(key, out var entry)
-                || entry.State is EntryState.Pending or EntryState.Ready
+                || !_entries.TryGetValue(key, out var entry)) return false;
+            if (visible && entry.Retry is { } retry)
+            {
+                entry.Seen = true;
+                if (retry.Due && entry.Flight is null && _controlState == GlyphAssetManagerControlState.Active
+                    && CanReserve())
+                {
+                    var flight = CreatePending(key, identity, entry.FlightTcs);
+                    _entries[key].Retry = flight.Demand = retry;
+                    QueueFlight(flight);
+                    return false;
+                }
+            }
+            if (entry.State is EntryState.Pending or EntryState.Ready
                 || entry.Failure is null || entry.RetryDisposition is null || entry.FailureEpoch is null) return false;
             failure = new GlyphFailureSnapshot(identity, entry.Failure, entry.RetryDisposition.Value, entry.FailureEpoch.Value, entry.IsNotFound);
             return true;
+        }
+    }
+
+    // Run after visible bundle selection, including frames with no selected text.
+    internal void FinishVisiblePass()
+    {
+        if (_retry is null) return;
+        lock (_gate)
+        {
+            foreach (var (key, entry) in _entries)
+            {
+                if (entry.Retry is null) continue;
+                if (!entry.Seen && entry.Flight is null && entry.State == EntryState.Pending && entry.Retry.Deferred)
+                {
+                    entry.Retry.CancelWait();
+                    entry.FlightTcs?.TrySetResult(GlyphLoadResult.Canceled(entry.Identity));
+                    _entries.Remove(key);
+                }
+                entry.Seen = false;
+            }
         }
     }
 
@@ -345,7 +380,7 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
             {
                 if (entry.State == EntryState.Pending)
                 {
-                    pendingTask = entry.Flight!.Task;
+                    pendingTask = entry.FlightTcs!.Task;
                 }
                 else
                 {
@@ -385,7 +420,9 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
                 RemoveSuppressed(key);
                 return;
             }
-            if (entry.State == EntryState.Pending) return;
+            if (entry.Flight is not null) return;
+            entry.Retry?.CancelWait();
+            entry.FlightTcs?.TrySetResult(GlyphLoadResult.Canceled(entry.Identity));
             RemoveEntry(key, entry);
         }
         _ = DrainSuppressedAsync();
@@ -499,12 +536,16 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
             return;
         }
         StyleAssetResult? result = null;
+        using var attempt = _retry is null ? null : new MapRetry.Attempt();
         Exception? error = null;
         try
         {
             var request = _context.CreateGlyphAssetBindingRequest(flight.Identity.FontStack, flight.Identity.Range);
             _demandDiagnostics?.RecordGlyphResolverFlightStart();
-            result = await _resolver.ResolveAsync(request, _lifetime.Token).ConfigureAwait(false);
+            result = flight.Demand is null
+                ? await _resolver.ResolveAsync(request, _lifetime.Token).ConfigureAwait(false)
+                : await flight.Demand.Fetch(attempt!, _lifetime.Token,
+                    token => _resolver.ResolveAsync(request, token).AsTask()).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception)
         {
@@ -519,8 +560,22 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         lock (_gate)
         {
             if (!_entries.TryGetValue(flight.Key, out var entry) || !ReferenceEquals(entry.Flight, flight)) return;
-            var final = Normalize(flight, result, error, out var diagnostic);
-            actions = CompleteLocked(flight.Key, entry, final, diagnostic);
+            if (attempt?.Deferred is not null)
+            {
+                entry.Flight = null;
+                entry.FailureReservation = false;
+                entry.ReadyReservation = false;
+                (entry.Retry ??= new(_retry!)).Schedule(attempt, _lifetime.Token, _invalidate);
+                actions = [];
+            }
+            else
+            {
+                var final = Normalize(flight, result, error, out var diagnostic);
+                if (attempt is not null && final.RetryDisposition == StyleAssetRetryDisposition.Transient)
+                    (entry.Retry ??= new(_retry!)).Schedule(attempt, _lifetime.Token, _invalidate);
+                else entry.Retry = null;
+                actions = CompleteLocked(flight.Key, entry, final, diagnostic);
+            }
         }
 
         foreach (var action in actions)
@@ -735,17 +790,18 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
         return list;
     }
 
-    private Flight CreatePending(GlyphKey key, AssetRequestIdentity identity)
+    private Flight CreatePending(GlyphKey key, AssetRequestIdentity identity, TaskCompletionSource<GlyphLoadResult>? previous = null)
     {
-        var flight = new Flight(key, identity);
+        var flight = new Flight(key, identity, previous);
+        if (_retry is { } owner) flight.Demand = new(owner);
         _entries[key] = new Entry(flight);
         return flight;
     }
 
     private bool CanReserve()
     {
-        var pending = _entries.Values.Count(e => e.State == EntryState.Pending);
-        var failures = _entries.Values.Count(e => !e.IsNotFound &&
+        var pending = _entries.Values.Count(e => e.Flight is not null);
+        var failures = _entries.Values.Count(e => !e.IsNotFound && e.Retry is null &&
                 e.State is EntryState.TerminalFailure or EntryState.TransientFailure)
             + _entries.Values.Count(e => e.FailureReservation);
         if (pending >= _options.MaxPendingFlights || failures >= _options.MaxFailureStates) return false;
@@ -979,11 +1035,12 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
 
     private sealed class Flight
     {
-        internal Flight(GlyphKey key, AssetRequestIdentity identity)
+        internal MapRetry.Demand? Demand;
+        internal Flight(GlyphKey key, AssetRequestIdentity identity, TaskCompletionSource<GlyphLoadResult>? previous)
         {
             Key = key;
             Identity = identity;
-            Source = new TaskCompletionSource<GlyphLoadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Source = previous ?? new TaskCompletionSource<GlyphLoadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
         internal GlyphKey Key { get; }
         internal AssetRequestIdentity Identity { get; }
@@ -993,10 +1050,33 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
 
     private enum EntryState { Pending, Ready, TerminalFailure, TransientFailure }
 
+    // Carry saved failures, not the old manager's tasks, cancellation or callbacks.
+    internal void InheritRetries(GlyphAssetManager previous)
+    {
+        lock (previous._gate)
+        {
+            _nextFailureEpoch = previous._nextFailureEpoch;
+            foreach (var (key, prior) in previous._entries)
+            {
+                if (prior.Retry is null || prior.Retry.Exhausted && prior.State != EntryState.TransientFailure) continue;
+                var retry = prior.Retry.Copy(_lifetime.Token);
+                _entries.Add(key, new Entry(prior.Identity)
+                {
+                    FlightTcs = prior.State == EntryState.Pending ? new(TaskCreationOptions.RunContinuationsAsynchronously) : null,
+                    State = prior.State, Retry = retry, Failure = prior.Failure,
+                    RetryDisposition = prior.RetryDisposition, FailureEpoch = prior.FailureEpoch,
+                });
+                retry.Resume(_lifetime.Token, _invalidate);
+            }
+        }
+    }
+
     private sealed class Entry
     {
+        internal Entry(AssetRequestIdentity identity) => Identity = identity;
         internal Entry(Flight flight)
         {
+            Retry = flight.Demand;
             Flight = flight;
             FlightTcs = flight.Source;
             State = EntryState.Pending;
@@ -1005,6 +1085,8 @@ internal sealed class GlyphAssetManager : IAsyncDisposable
             Identity = flight.Identity;
         }
         internal EntryState State;
+        internal bool Seen;
+        internal MapRetry.Demand? Retry;
         internal Flight? Flight;
         internal TaskCompletionSource<GlyphLoadResult>? FlightTcs;
         internal GlyphRange? Range;

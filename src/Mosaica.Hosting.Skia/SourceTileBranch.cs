@@ -52,11 +52,11 @@ internal sealed class SourceTileBranch : IAsyncDisposable
     internal SourceTileBranch(
         MultiSourceBranchSnapshot binding,
         SkiaSymbolTilePreparer preparer,
-        TileLoadCoordinatorOptions? options = null)
+        TileLoadCoordinatorOptions? options = null, MapRetry? retry = null, Action? recovered = null)
     {
         Binding = binding;
         _preparer = preparer ?? throw new ArgumentNullException(nameof(preparer));
-        _coordinator = new TileLoadCoordinator<SkiaPreparedTile>(preparer, binding.StableSource, options);
+        _coordinator = new TileLoadCoordinator<SkiaPreparedTile>(binding.StableSource, preparer, options, retry, recovered);
         _submission = new SubmissionSnapshot(this, null, []);
     }
 
@@ -99,11 +99,12 @@ internal sealed class SourceTileBranch : IAsyncDisposable
         {
             foreach (var placement in submission.Targets)
             {
-                var acquired = handle.TryAcquire(placement.Tile);
+                var acquired = _coordinator.TryAcquire(handle, placement.Tile, out var retryRemaining);
                 outcomes.Add(new BranchTileOutcome(
                     placement,
                     acquired.Outcome.Kind,
-                    acquired.Lease?.Key.ContentRevision));
+                    acquired.Lease?.Key.ContentRevision,
+                    retryRemaining));
                 if (!acquired.Outcome.IsTerminal) complete = false;
                 if (!acquired.IsReady || acquired.Lease is null) continue;
                 using var pin = acquired.Lease.AcquireDrawPin();
@@ -195,7 +196,8 @@ internal sealed class SourceTileBranch : IAsyncDisposable
     internal readonly record struct BranchTileOutcome(
         TilePlacement Placement,
         TileLoadOutcomeKind Outcome,
-        TileContentRevision? ContentRevision);
+        TileContentRevision? ContentRevision,
+        bool RetryRemaining);
 
     internal sealed record BranchCapture(
         IReadOnlyList<BranchReadyItem> Items,

@@ -53,7 +53,7 @@ internal static class MapContentAssembler
                             ? new RangeSourceReaderAdapter(Track(external, owned))
                             : physical.IsFile
                                 ? Track(FileRandomAccessReader.Open(physical.LocalPath), owned)
-                                : new HttpRangeReader(router.RangeClient, physical);
+                                : new HttpRangeReader(Track(router.CreateRangeClient(), owned), physical);
                         var source = Track(await PmTilesTileSource.OpenAsync(reader, sourceId, token)
                             .ConfigureAwait(false), owned);
                         bindings.Add(PmTilesMapSourceBinding.Create(source, compiled, sourceId, []));
@@ -88,7 +88,7 @@ internal static class MapContentAssembler
                 assets.Add(MapAssetBinding.CreateCaller(AttributionResourceKind.Glyphs, glyphs, glyphs, AttributionResourceOriginKind.Uri, []));
             if (compiled.Sprite is { } sprite)
                 assets.Add(MapAssetBinding.CreateCaller(AttributionResourceKind.Sprite, sprite, sprite, AttributionResourceOriginKind.Uri, []));
-            var runtime = new StyleRuntimeBinding(style.Context, new RoutedStyleAssetResolver(glyphClient, spriteClient),
+            var runtime = new StyleRuntimeBinding(style.Context, new RoutedStyleAssetResolver(glyphClient, spriteClient, router.Retry),
                 glyphPaddingX: MapLibreGlyphPadding, glyphPaddingY: MapLibreGlyphPadding);
             var content = MapContent.FromStyle(bindings, MapStyleBinding.Create(compiled, []), runtime, assets,
                 style.SupplementalEntry, hasNetworkTileSource);
@@ -110,8 +110,10 @@ internal static class MapContentAssembler
         return resource;
     }
 
-    private sealed class RoutedStyleAssetResolver(HttpClient glyphClient, HttpClient spriteClient) : IStyleAssetResolver
+    private sealed class RoutedStyleAssetResolver(HttpClient glyphClient, HttpClient spriteClient, MapRetry retry)
+        : IStyleAssetResolver, IRetrySource
     {
+        public MapRetry Retry => retry;
         private readonly HttpStyleAssetResolver _glyph = CreateResolver(glyphClient);
         private readonly HttpStyleAssetResolver _sprite = CreateResolver(spriteClient);
 

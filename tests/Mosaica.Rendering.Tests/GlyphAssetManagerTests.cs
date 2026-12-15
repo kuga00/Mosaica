@@ -1316,8 +1316,102 @@ public sealed class GlyphAssetManagerTests
         public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
-    private sealed class QueueResolver(params StyleAssetResult[] results) : IStyleAssetResolver
+    [Fact]
+    public async Task InheritedTransientFailureDoesNotBlockDifferentRangeWithOneSlot()
     {
+        var resolver = new QueueResolver(StyleAssetResult.FromFailure(
+            new FailureInfo("temporary"), StyleAssetRetryDisposition.Transient),
+            StyleAssetResult.FromFound(Pbf("raw", 300, [1, 2, 3, 4]))) { Retry = new() };
+        var options = GlyphAssetManagerOptions.Create(maxPendingFlights: 1, maxReadyEntries: 1,
+            maxFailureStates: 1, maxSuppressedKeys: 1);
+        await using var previous = Create(resolver, new DiagnosticSink(), options: options);
+        await previous.LoadRangeAsync(["Test"], 65, default);
+        await using var next = Create(resolver, new DiagnosticSink(), options: options);
+        next.InheritRetries(previous);
+        next.FinishVisiblePass();
+        await next.LoadRangeAsync(["Test"], 300, default);
+        Assert.True(next.TryGetGlyph(["Test"], 300, out _));
+        Assert.True(next.TryGetFailure(["Test"], 65, out _));
+        Assert.Equal(2, resolver.Calls);
+    }
+
+    [Fact]
+    public async Task DeferredRangeLeavingViewReleasesWaiter()
+    {
+        var resolver = new DeferredResolver();
+        await using var manager = Create(resolver, new DiagnosticSink());
+        var pending = manager.LoadRangeAsync(["Test"], 65, default).AsTask();
+        await resolver.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < 100 && !pending.IsCompleted; i++)
+        {
+            manager.FinishVisiblePass();
+            await Task.Delay(10);
+        }
+        Assert.Equal(GlyphLoadResultKind.Canceled, (await pending.WaitAsync(TimeSpan.FromSeconds(1))).Kind);
+        Assert.False(manager.HasPendingWork);
+    }
+
+    private sealed class DeferredResolver : IStyleAssetResolver, IRetrySource
+    {
+        public MapRetry Retry { get; } = new();
+        internal readonly TaskCompletionSource Blocked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken token)
+        {
+            var uri = new Uri("https://origin.test/");
+            using (var other = new MapRetry.Attempt())
+            using (var response = await Retry.SendAsync(uri, () => Task.FromResult(
+                new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests)))) { }
+            try { using var response = await Retry.SendAsync(uri, () => Task.FromResult(new HttpResponseMessage())); }
+            catch (HttpRequestException) { Blocked.SetResult(); }
+            return StyleAssetResult.FromFailure(new FailureInfo("blocked"), StyleAssetRetryDisposition.Transient);
+        }
+        public ValueTask<StyleAssetResult> ResolveAsync(SpriteAssetBindingRequest request, CancellationToken token)
+            => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task RetryWaitReleasesSingleFlightAndDisposalCancelsWake()
+    {
+        var resolver = new QueueResolver(StyleAssetResult.FromFailure(
+            new FailureInfo("temporary"), StyleAssetRetryDisposition.Transient),
+            StyleAssetResult.FromFound(Pbf("raw", 300, [1, 2, 3, 4]))) { Retry = new() };
+        int wakes = 0;
+        var options = GlyphAssetManagerOptions.Create(maxPendingFlights: 1, maxReadyEntries: 2,
+            maxFailureStates: 2, maxSuppressedKeys: 1);
+        await using (var manager = Create(resolver, new DiagnosticSink(), () => Interlocked.Increment(ref wakes), options: options))
+        {
+            await manager.LoadRangeAsync(["Test"], 65, default);
+            await manager.LoadRangeAsync(["Test"], 300, default);
+            Assert.True(manager.TryGetGlyph(["Test"], 300, out _));
+            Assert.Equal(2, resolver.Calls);
+        }
+        int atDispose = wakes;
+        await Task.Delay(1100);
+        Assert.Equal(atDispose, wakes);
+    }
+
+    [Fact]
+    public async Task RetryVisibleReusesOnlyFailureSlotAndCoalesces()
+    {
+        var resolver = new QueueResolver(StyleAssetResult.FromFailure(
+            new FailureInfo("temporary"), StyleAssetRetryDisposition.Transient),
+            StyleAssetResult.FromFound(Pbf("raw", 65, [1, 2, 3, 4]))) { Retry = new() };
+        var options = GlyphAssetManagerOptions.Create(maxPendingFlights: 1, maxReadyEntries: 1,
+            maxFailureStates: 1, maxSuppressedKeys: 1);
+        await using var manager = Create(resolver, new DiagnosticSink(), options: options);
+        await manager.LoadRangeAsync(["Test"], 65, default);
+        await Task.Delay(1100);
+        Assert.Equal(1, resolver.Calls);
+        manager.TryGetFailure(["Test"], 65, out _, visible: true);
+        manager.TryGetFailure(["Test"], 66, out _, visible: true);
+        await manager.LoadRangeAsync(["Test"], 65, default);
+        Assert.Equal(2, resolver.Calls);
+        Assert.False(manager.TryGetFailure(["Test"], 65, out _));
+    }
+
+    private sealed class QueueResolver(params StyleAssetResult[] results) : IStyleAssetResolver, IRetrySource
+    {
+        public MapRetry? Retry { get; init; }
         private readonly Queue<StyleAssetResult> _results = new(results);
         internal int Calls { get; private set; }
         internal GlyphAssetBindingRequest? LastRequest { get; private set; }

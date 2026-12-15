@@ -125,8 +125,96 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
         output.WriteLine($"change={change}; runtimeChanged=true; completedGlyphFetches={allCalls.Length}; real glyph pixels verified before/after; network=0");
     }
 
-    private sealed class CountingGlyphAssets : IStyleAssetResolver
+    [Fact]
+    public async Task RecoveryBetweenCaptureAndNotificationDoesNotReportStaleFailure()
     {
+        const string json = """
+            {"version":8,"sources":{"a":{"type":"vector","tiles":["tile"]}},"layers":[
+            {"id":"land","type":"fill","source":"a","source-layer":"land","paint":{"fill-color":"#ff0000"}}]}
+            """;
+        var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+        var source = new RecoveringSource();
+        var view = new ViewportSnapshot(new CameraState(new WorldXY(0, 0), 0, 0, Insets.Zero),
+            new ViewportMetrics(new SizeD(256, 256), 1));
+        await using var session = new MultiSourceMapSession(view);
+        session.SetContent(context.Style, new StyleRuntimeBinding(context, new CountingGlyphAssets { Retry = new() }),
+            [MultiSourceBranchBinding.Create(Guid.NewGuid(), "a", source)]);
+        var dispatchHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeDispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(10);
+        // Keep the dispatcher inside its first callback so recovery cannot advance the sequence.
+        session.FrameInvalidated += (_, _) =>
+        {
+            dispatchHeld.TrySetResult();
+            resumeDispatch.Task.Wait(timeout);
+        };
+        try
+        {
+            session.Start();
+            await dispatchHeld.Task.WaitAsync(timeout);
+            await source.RetryStarted.Task.WaitAsync(timeout);
+            var branch = Assert.Single(session.BranchesForTesting);
+            var handle = branch.Handle!;
+            var tile = branch.Targets.First().Tile;
+            Assert.Equal(TileLoadOutcomeKind.TransientFailure, handle.TryAcquire(tile).Outcome.Kind);
+            session.AfterBranchCaptureForTesting = () =>
+            {
+                captured.TrySetResult();
+                if (!resumeFrame.Task.Wait(timeout)) throw new TimeoutException("Old capture held");
+            };
+            int failures = 0;
+            var old = Task.Run(() => session.TryAcquireFrameWithLoadObservation(_ => Interlocked.Increment(ref failures)));
+            await captured.Task.WaitAsync(timeout);
+            source.Release.TrySetResult();
+            await Until(() =>
+            {
+                var result = handle.TryAcquire(tile);
+                using var lease = result.Lease;
+                return result.IsReady;
+            }, "tile recovered before failure decision");
+            resumeFrame.TrySetResult();
+            using var stale = await old.WaitAsync(timeout);
+            Assert.Null(stale);
+            Assert.Equal(0, failures);
+            session.AfterBranchCaptureForTesting = null;
+            resumeDispatch.TrySetResult();
+            await Until(() => !session.IsInvalidationDispatcherRunningForTesting, "redraw dispatched");
+            using var current = session.TryAcquireFrameWithLoadObservation(_ => Interlocked.Increment(ref failures));
+            Assert.NotNull(current);
+            Assert.True(current.IsComplete);
+            Assert.Empty(current.LoadFailures!);
+            Assert.Equal(0, failures);
+        }
+        finally
+        {
+            source.Release.TrySetResult();
+            resumeFrame.TrySetResult();
+            resumeDispatch.TrySetResult();
+        }
+    }
+
+    private sealed class RecoveringSource : IMvtTileSource
+    {
+        private readonly FixedSource _source = new();
+        private int _calls;
+        internal readonly TaskCompletionSource RetryStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public MvtTileSourceDescriptor Descriptor => _source.Descriptor;
+        public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken token)
+        {
+            if (Interlocked.Increment(ref _calls) == 1)
+                return MvtFetchResult.FromTransientFailure(tile, new FailureInfo("temporary"));
+            RetryStarted.TrySetResult();
+            await Release.Task.WaitAsync(token);
+            return await _source.FetchAsync(tile, token);
+        }
+    }
+
+    private sealed class CountingGlyphAssets : IStyleAssetResolver, IRetrySource
+    {
+        public MapRetry? Retry { get; init; }
         internal readonly byte[] Bytes = GlyphPbf(65);
         internal readonly ConcurrentQueue<GlyphAssetBindingRequest> Calls = new();
         internal Func<ValueTask<StyleAssetResult>>? Fetch;

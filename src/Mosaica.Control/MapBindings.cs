@@ -72,14 +72,17 @@ internal sealed class MapSourceBinding
             originKind,
             Guid.NewGuid());
         var contributions = new List<AttributionContribution>();
+        var useContainer = true;
         if (!replaceStyleAttribution && declaration.Attribution is not null)
         {
-            AttributionMarkupParser.Parse(declaration.Attribution, styleSourceId)
-                .AddTo(contributions, key, AttributionInputKind.StyleMetadata, 0);
+            var parsed = AttributionMarkupParser.Parse(declaration.Attribution, styleSourceId);
+            parsed.AddTo(contributions, key, AttributionInputKind.StyleMetadata, 0);
+            // Only a readable style credit supersedes the container. Keep invalid inputs for diagnostics.
+            useContainer = !parsed.IsValid;
         }
 
         long sequence = 0;
-        if (isAttributionNotRequired)
+        if (useContainer && isAttributionNotRequired)
         {
             contributions.Add(new AttributionContribution(
                 key,
@@ -87,7 +90,7 @@ internal sealed class MapSourceBinding
                 sequence++,
                 AttributionDeclaration.NotRequired("Container metadata declared attribution not required.")));
         }
-        else
+        else if (useContainer)
         {
             if (attribution is not null && attributionProfileId is not null)
             {

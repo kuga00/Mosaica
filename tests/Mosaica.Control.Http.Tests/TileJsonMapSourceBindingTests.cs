@@ -33,9 +33,9 @@ public sealed class TileJsonMapSourceBindingTests
         Assert.Equal(new GeoBounds(-10, -20, 30, 40), result.Source.Descriptor.Bounds);
         Assert.Equal(document.ContentIdentity, result.Binding.ResourceKey.ContentIdentity);
         Assert.Equal(AttributionResourceOriginKind.Uri, result.Binding.ResourceKey.OriginKind);
-        Assert.Equal(
-            [AttributionInputKind.StyleMetadata, AttributionInputKind.ContainerMetadata],
-            result.Binding.Inputs.Select(input => input.InputKind).ToArray());
+        var credit = Assert.Single(result.Binding.Inputs);
+        Assert.Equal(AttributionInputKind.StyleMetadata, credit.InputKind);
+        Assert.Equal("Style raw", Assert.Single(credit.Declaration.Entries).DisplayText);
         Assert.Equal(new Uri("https://tiles.test/2/1/3.pbf"),
             result.Source.EndpointForTest().BuildUri(new Mosaica.Core.TileId(2, 1, 3)));
     }
@@ -103,7 +103,7 @@ public sealed class TileJsonMapSourceBindingTests
     }
 
     [Fact]
-    public void Create_SnapshotsCallerAndPreservesStyleContainerCallerTrustOrder()
+    public void Create_WithoutStyleCreditSnapshotsCallerAndPreservesContainerCallerOrder()
     {
         using var client = new HttpClient();
         var caller = new[]
@@ -116,7 +116,7 @@ public sealed class TileJsonMapSourceBindingTests
         var result = TileJsonMapSourceBinding.Create(
             client,
             Document(attribution: "Container raw", profile: "openstreetmap"),
-            CompileSource(",\"attribution\":\"Style raw\""),
+            CompileSource(""),
             "source",
             null,
             caller);
@@ -124,13 +124,13 @@ public sealed class TileJsonMapSourceBindingTests
             AttributionInputKind.Caller, 99, AttributionDeclaration.Unknown("mutated"));
 
         Assert.Equal(
-            [AttributionInputKind.StyleMetadata, AttributionInputKind.ContainerMetadata, AttributionInputKind.Caller],
+            [AttributionInputKind.ContainerMetadata, AttributionInputKind.Caller],
             result.Binding.Inputs.Select(input => input.InputKind));
         Assert.Equal(
-            ["Style raw", "Container raw", "© OpenStreetMap contributors"],
+            ["Container raw", "© OpenStreetMap contributors"],
             result.Binding.Inputs.SelectMany(input => input.Declaration.Entries).Select(entry => entry.DisplayText));
-        Assert.Equal(2, result.Binding.Inputs[1].Declaration.Entries.Count);
-        Assert.Equal(7, result.Binding.Inputs[2].InputSequence);
+        Assert.Equal(2, result.Binding.Inputs[0].Declaration.Entries.Count);
+        Assert.Equal(7, result.Binding.Inputs[1].InputSequence);
         Assert.All(result.Binding.Inputs, input => Assert.Equal(result.Binding.ResourceKey, input.Key));
         Assert.Throws<ArgumentException>(() => TileJsonMapSourceBinding.Create(
             client, Document(), CompileSource(""), "source", null,

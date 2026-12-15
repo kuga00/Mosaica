@@ -187,7 +187,7 @@ public sealed class PmTilesMapSourceBindingTests
     [InlineData("{\"mosaica\":{\"attributionProfileId\":\"openstreetmap\"}}", false)]
     [InlineData("{\"attribution\":\"Container raw\",\"mosaica\":{\"attributionProfileId\":\"openstreetmap\"}}", true)]
     [InlineData("{\"mosaica\":{\"isAttributionNotRequired\":true}}", false)]
-    public async Task VerifiedReplacementDiffersFromCreateOnlyByStyleMetadataAcrossContainerShapes(
+    public async Task CreatePrefersStyleButVerifiedReplacementKeepsContainerAcrossMetadataShapes(
         string metadata,
         bool rawAndProfile)
     {
@@ -202,12 +202,15 @@ public sealed class PmTilesMapSourceBindingTests
         var existing = PmTilesMapSourceBinding.Create(source, style, "s", callers);
         var replacement = PmTilesMapSourceBinding.CreateWithVerifiedStyleAttributionReplacement(
             source, style, "s", callers, "Style raw");
-        var expected = existing.Inputs
-            .Where(static input => input.InputKind != AttributionInputKind.StyleMetadata)
-            .ToArray();
+        Assert.Equal(
+            [AttributionInputKind.StyleMetadata, AttributionInputKind.Caller, AttributionInputKind.Caller],
+            existing.Inputs.Select(input => input.InputKind));
+        Assert.Equal("Style raw", Assert.Single(existing.Inputs[0].Declaration.Entries).DisplayText);
+        Assert.Equal([0L, 4L, 9L], existing.Inputs.Select(input => input.InputSequence));
+        var expected = PmTilesMapSourceBinding.Create(source, Compile(null), "s", callers).Inputs;
 
-        Assert.Equal(expected.Length, replacement.Inputs.Count);
-        for (var index = 0; index < expected.Length; index++)
+        Assert.Equal(expected.Count, replacement.Inputs.Count);
+        for (var index = 0; index < expected.Count; index++)
             AssertInputExact(expected[index], replacement.Inputs[index]);
         Assert.Equal(
             expected.Select(static input => input.InputKind),
@@ -256,7 +259,7 @@ public sealed class PmTilesMapSourceBindingTests
     {
         await using var source = await Open(
             "{\"attribution\":\"Container raw\",\"mosaica\":{\"attributionProfileId\":\"openstreetmap\"}}");
-        var style = Compile("Style raw");
+        var style = Compile(null);
         var caller = new[]
         {
             new AttributionDeclarationInput(
@@ -274,16 +277,57 @@ public sealed class PmTilesMapSourceBindingTests
         Assert.Equal(
             new[]
             {
-                AttributionInputKind.StyleMetadata,
                 AttributionInputKind.ContainerMetadata,
                 AttributionInputKind.Caller,
             },
             binding.Inputs.Select(input => input.InputKind));
         Assert.Equal(
-            new[] { "Style raw", "Container raw", "© OpenStreetMap contributors" },
+            new[] { "Container raw", "© OpenStreetMap contributors" },
             binding.Inputs.SelectMany(input => input.Declaration.Entries).Select(entry => entry.DisplayText));
-        Assert.Equal(2, binding.Inputs[1].Declaration.Entries.Count);
+        Assert.Equal(2, binding.Inputs[0].Declaration.Entries.Count);
         Assert.All(binding.Inputs, input => Assert.Equal(binding.ResourceKey, input.Key));
+    }
+
+    [Theory]
+    [InlineData("Style raw", "Container raw", "Style raw")]
+    [InlineData("Style raw", "<script>bad</script>", "Style raw")]
+    [InlineData(null, "Container raw", "Container raw")]
+    [InlineData("<span></span>", "Container raw", "Container raw")]
+    public async Task CreateResolvesReadableStyleOrFallsBackToContainer(
+        string? styleCredit, string containerCredit, string expected)
+    {
+        await using var source = await Open("{\"attribution\":\"" + containerCredit + "\"}");
+        var binding = PmTilesMapSourceBinding.Create(source, Compile(styleCredit), "s", []);
+        var result = AttributionAggregator.Resolve(
+            [new AttributionRequirement(binding.ResourceKey, true)], binding.Inputs, AttributionPolicy.RequireResolved);
+        Assert.Equal(AttributionComplianceState.Resolved, result.ComplianceState);
+        Assert.Empty(result.Issues);
+        Assert.Equal(expected, Assert.Single(result.Entries).DisplayText);
+    }
+
+    [Fact]
+    public async Task CreateKeepsInvalidStyleAndContainerInputs()
+    {
+        await using var source = await Open("{\"attribution\":\"Container raw\"}");
+        var binding = PmTilesMapSourceBinding.Create(source, Compile("<script>bad</script>"), "s", []);
+        Assert.Equal([AttributionInputKind.StyleMetadata, AttributionInputKind.ContainerMetadata],
+            binding.Inputs.Select(input => input.InputKind));
+        var result = AttributionAggregator.Resolve(
+            [new AttributionRequirement(binding.ResourceKey, true)], binding.Inputs, AttributionPolicy.RequireResolved);
+        Assert.Equal(AttributionComplianceState.Invalid, result.ComplianceState);
+        Assert.Equal(AttributionIssueKind.Invalid, Assert.Single(result.Issues).Kind);
+        Assert.Empty(result.Entries);
+    }
+
+    [Fact]
+    public async Task CreateKeepsStyleCallerConflict()
+    {
+        await using var source = await Open("{\"attribution\":\"Container raw\"}");
+        var binding = PmTilesMapSourceBinding.Create(source, Compile("Style raw"), "s", [Declared(0, "s", "Different")]);
+        var result = AttributionAggregator.Resolve(
+            [new AttributionRequirement(binding.ResourceKey, true)], binding.Inputs, AttributionPolicy.RequireResolved);
+        Assert.Equal(AttributionComplianceState.Invalid, result.ComplianceState);
+        Assert.Equal(AttributionIssueKind.Conflict, Assert.Single(result.Issues).Kind);
     }
 
     [Fact]

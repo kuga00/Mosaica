@@ -47,10 +47,10 @@ public sealed class SampleAttributionTests
         {
             ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mp3", ".wav",
         };
-        Assert.DoesNotContain(Directory.EnumerateFiles(RepoDirectory(), "*", SearchOption.AllDirectories),
-            path => mediaExtensions.Contains(Path.GetExtension(path))
-                && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
-                && !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal));
+        var files = Git(RepoDirectory(), "ls-files", "-z", "--cached");
+        Assert.True(files.ExitCode == 0, $"git ls-files failed (exit {files.ExitCode}): {files.Output}");
+        Assert.DoesNotContain(files.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries),
+            path => mediaExtensions.Contains(Path.GetExtension(path)));
     }
 
     [Fact]

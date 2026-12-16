@@ -10322,15 +10322,19 @@ public sealed partial class D1PresentationAdapterTests
                 var dispatcher = new PairTestDispatcher();
                 if (phase == "shutdown") control.SeparatedDispatcher = dispatcher;
                 using var capacity = phase is "release" or "shutdown" ? control.ReserveResumedCapacityForTesting(0) : null;
-                adapter.AfterFrameAcquiredForTesting = () => Interlocked.Increment(ref acquired);
+                adapter.AfterFrameAcquiredForTesting = () =>
+                {
+                    Interlocked.CompareExchange(ref acquireThread, Environment.CurrentManagedThreadId, 0);
+                    Interlocked.Increment(ref acquired);
+                };
                 if (phase == "complete")
                     control.PanHandoffForTesting = action =>
                     {
                         handoff.TrySetResult(action);
                         return returned.Task;
                     };
-                adapter.BeforeSynchronousFrameCandidateAcquisitionForTesting = () =>
-                    acquireThread = Environment.CurrentManagedThreadId;
+                var synchronous = 0;
+                adapter.BeforeSynchronousFrameCandidateAcquisitionForTesting = () => synchronous++;
                 control.BeforeTemporaryCaptureForTesting = _ =>
                 {
                     Interlocked.Increment(ref captures);
@@ -10375,7 +10379,9 @@ public sealed partial class D1PresentationAdapterTests
                 }
                 await Eventually(() => entered.Task.IsCompleted);
                 Assert.NotEqual(ui, await entered.Task);
-                Assert.Equal(ui, acquireThread);
+                Assert.Equal(0, synchronous);
+                Assert.NotEqual(0, Volatile.Read(ref acquireThread));
+                Assert.NotEqual(ui, Volatile.Read(ref acquireThread));
                 for (var i = 0; i < 3; i++)
                 {
                     using var frame = window.CaptureRenderedFrame();

@@ -54,6 +54,204 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public Task FirstRenderReturnsWhileWorkerWaitsAndAcceptsLastNotification(bool direct) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { DirectAdapterFramesForTesting = direct };
+            var window = TestWindow(map);
+            var entered = new TaskCompletionSource<AvaloniaMapPresentationAdapter.AcquisitionRequest>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                window.Show();
+                _ = map.Map;
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                int sync = 0, starts = 0;
+                adapter.BeforeSynchronousFrameCandidateAcquisitionForTesting = () => Interlocked.Increment(ref sync);
+                adapter.BeforeRequestedFrameForTesting = request =>
+                {
+                    Interlocked.Increment(ref starts);
+                    if (Dispatcher.UIThread.CheckAccess())
+                        entered.TrySetException(new InvalidOperationException("Acquisition on UI thread"));
+                    else if (entered.TrySetResult(request))
+                        release.Task.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+                };
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => entered.Task.IsCompleted);
+                var initial = await entered.Task;
+                // Advance the sequence after adapter validation but before session capture.
+                Assert.True(adapter.RetryAcquisition(initial));
+                await Pump(window, () => adapter.SessionForTesting.InvalidationSequence > initial.Sequence);
+                var finalSequence = adapter.SessionForTesting.InvalidationSequence;
+                map.InvalidateVisual();
+                using (window.CaptureRenderedFrame()) { }
+                Assert.Equal(1, Volatile.Read(ref starts));
+                Assert.Null(map.AdapterAcceptedSnapshotForTesting);
+                Assert.Equal(MapLoadState.Loading, map.LoadState);
+                release.TrySetResult();
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Equal(finalSequence, map.AdapterFrameIdentityForTesting?.InvalidationSequence);
+                Assert.Equal(1, Volatile.Read(ref starts));
+                Assert.Equal(0, Volatile.Read(ref sync));
+            }
+            finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Fact]
+    public Task OrdinaryWorkerDisposesSupersededFrameAndBuildsOnlyLatest() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { DirectAdapterFramesForTesting = true };
+            var window = TestWindow(map);
+            var built = new TaskCompletionSource<AdapterFrameCandidate>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                window.Show();
+                _ = map.Map;
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                int starts = 0;
+                adapter.BeforeRequestedFrameForTesting = _ => Interlocked.Increment(ref starts);
+                map.OrdinaryCandidateBuiltForTesting = candidate =>
+                {
+                    if (built.TrySetResult(candidate))
+                        release.Task.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+                };
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => built.Task.IsCompleted);
+                var stale = await built.Task;
+                for (int i = 0; i < 2; i++)
+                {
+                    var current = adapter.GetAcquisitionRequest()!.Value;
+                    Assert.True(adapter.RetryAcquisition(current));
+                    await Pump(window, () => adapter.SessionForTesting.InvalidationSequence > current.Sequence);
+                    map.InvalidateVisual();
+                    using (window.CaptureRenderedFrame()) { }
+                    Assert.Equal(1, Volatile.Read(ref starts));
+                    Assert.Equal(MapLoadState.Loading, map.LoadState);
+                }
+                var latest = adapter.SessionForTesting.InvalidationSequence;
+                release.TrySetResult();
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Equal(1, stale.Frame.DisposeCountForTesting);
+                Assert.Equal(2, Volatile.Read(ref starts));
+                Assert.Equal(latest, map.AdapterFrameIdentityForTesting?.InvalidationSequence);
+            }
+            finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Theory]
+    [InlineData("detach", false)]
+    [InlineData("detach", true)]
+    [InlineData("stop", false)]
+    [InlineData("stop", true)]
+    [InlineData("dispose", false)]
+    [InlineData("dispose", true)]
+    public Task OrdinaryWorkerRetiresWithoutAnotherRender(string action, bool stored) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { DirectAdapterFramesForTesting = true };
+            var window = TestWindow(map);
+            var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            AdapterFrameCandidate? candidate = null;
+            void Pause()
+            {
+                paused.TrySetResult();
+                release.Task.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+            }
+            try
+            {
+                window.Show();
+                var model = map.Map;
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                if (!stored) adapter.AfterFrameAcquiredForTesting = Pause;
+                map.OrdinaryCandidateBuiltForTesting = result =>
+                {
+                    candidate = result;
+                    if (stored) Pause();
+                };
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => paused.Task.IsCompleted);
+                var worker = map.HeldTaskForTesting!;
+                Assert.True(map.HeldShutdownSubscribedForTesting);
+                if (stored) Assert.Equal(0, candidate!.Frame.DisposeCountForTesting);
+                if (action == "detach") window.Content = null;
+                else if (action == "stop") await model.StopAsync();
+                else await map.DisposeAsync();
+                Assert.False(map.HeldShutdownSubscribedForTesting);
+                Assert.Same(worker, map.HeldTaskForTesting);
+                if (stored) Assert.Equal(1, candidate!.Frame.DisposeCountForTesting);
+                release.TrySetResult();
+                await worker.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(1, candidate!.Frame.DisposeCountForTesting);
+                Assert.False(map.HeldShutdownSubscribedForTesting);
+            }
+            finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Fact]
+    public Task OrdinaryWorkerRenewsEachChangedOverlaySnapshotWithinOneSubmission() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var tiles = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int requests = 0;
+            using var client = new HttpClient(new Handler(async (_, token) =>
+            {
+                if (Interlocked.Increment(ref requests) == 1)
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(CenterPointTile) };
+                await tiles.Task.WaitAsync(token);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }));
+            var map = new MapControl { DirectAdapterFramesForTesting = true, Zoom = 3 };
+            var window = TestWindow(map);
+            var built = new TaskCompletionSource<AdapterFrameCandidate>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                window.Show();
+                var model = map.Map;
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                map.OrdinaryCandidateBuiltForTesting = candidate =>
+                {
+                    if (!candidate.Identity.IsComplete) return;
+                    var resume = release.Task;
+                    if (built.TrySetResult(candidate))
+                        resume.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+                };
+                map.SetMapStyle(MapStyle.Parse(VectorStyle(TileSource, true), options: new() { HttpClient = client }));
+                await Pump(window, () => map.AdapterFrameIdentityForTesting is { IsComplete: false });
+                tiles.SetResult();
+                for (var i = 0; i < 2; i++)
+                {
+                    await Pump(window, () => built.Task.IsCompleted);
+                    var issued = await built.Task;
+                    Assert.True(issued.Identity.IsComplete);
+                    model.AddOverlay(new MapMarker($"pin-{i}", default, new MapOverlayColor(0, 255, 0, 255)));
+                    await Pump(window, () => ReferenceEquals(adapter.SnapshotForTesting, model.Snapshot));
+                    var latest = adapter.GetAcquisitionRequest()!.Value;
+                    Assert.NotSame(issued.Snapshot, latest.Snapshot);
+                    Assert.Equal(issued.Identity.SessionGeneration, latest.Generation);
+                    Assert.Equal(issued.Identity.SubmissionRevision, latest.Submission);
+                    Assert.Equal(issued.Identity.InvalidationSequence, latest.Sequence);
+                    Assert.Equal(MapLoadState.Loading, map.LoadState);
+                    var previous = release;
+                    built = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (i == 1) map.OrdinaryCandidateBuiltForTesting = null;
+                    previous.SetResult();
+                }
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Same(model.Snapshot, map.AdapterAcceptedSnapshotForTesting);
+                Assert.True(map.AdapterFrameIdentityForTesting?.IsComplete);
+            }
+            finally { tiles.TrySetResult(); release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public Task LoadedRequiresTheNewCandidateToDraw(bool direct) =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -1372,6 +1570,8 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    // Capture drives Render explicitly. This verifies progress when rendered,
+    // not that a worker completion independently scheduled a redraw.
     private static async Task Pump(Window window, Func<bool> condition, int attempts = 500)
     {
         for (int i = 0; i < attempts; i++)

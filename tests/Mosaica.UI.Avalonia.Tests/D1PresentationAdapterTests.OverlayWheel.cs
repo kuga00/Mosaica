@@ -253,6 +253,8 @@ public sealed partial class D1PresentationAdapterTests
                 await Eventually(() => !session.IsInvalidationDispatcherRunningForTesting);
                 await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
                 var beforeFailureWake = control.InvalidateRequestCount;
+                var ordinary = 0;
+                control.OrdinaryCandidateBuiltForTesting = _ => Interlocked.Increment(ref ordinary);
                 releaseFirst.Set();
                 await Eventually(() => control.InvalidateRequestCount > beforeFailureWake);
 
@@ -264,8 +266,10 @@ public sealed partial class D1PresentationAdapterTests
                 }
                 Assert.Equal(finalInput, control.CompositionPacketForTesting?.CompleteFrameInput);
                 Assert.Equal(finalCamera, control.CompositionPacketForTesting!.Overlay!.Camera);
-                Assert.Equal(2, Volatile.Read(ref attempts)); // at most one worker retry
-                Assert.Equal(failedAttempts == 2 ? 1 : 0, synchronous);
+                // One wheel retry, then the ordinary worker replaces the old synchronous fallback.
+                Assert.Equal(failedAttempts + 1, Volatile.Read(ref attempts));
+                Assert.Equal(failedAttempts == 2 ? 1 : 0, Volatile.Read(ref ordinary));
+                Assert.Equal(0, synchronous);
             }
             finally
             {

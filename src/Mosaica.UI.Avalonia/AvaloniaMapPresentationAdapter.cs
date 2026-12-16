@@ -743,6 +743,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal bool IsGateEnteredForTesting => Monitor.IsEntered(_gate);
     internal Func<bool>? AllowFrameCandidateAcquisitionForTesting { get; set; }
     internal Action? BeforeSynchronousFrameCandidateAcquisitionForTesting { get; set; }
+    internal Action<AcquisitionRequest>? BeforeRequestedFrameForTesting { get; set; }
     internal Action? AfterFrameAcquiredForTesting { get; set; }
     internal Action? RejectedFrameDisposeObserverForTesting { get; set; }
     internal int LastRejectedFrameDisposeCountForTesting { get; private set; }
@@ -1044,6 +1045,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
 
         Action<FrameLoadObservation>? observe = capturedSnapshot.Content is { } content && OwnedMapContent.Find(content) is not null
             ? observation => ObserveLoadAcquisitionFailure(capturedSnapshot, observation) : null;
+        if (expectedRequest is { } request) BeforeRequestedFrameForTesting?.Invoke(request);
         var frame = expectedRequest is { } expected
             ? _session.TryAcquireRequestedFrameWithLoadObservation(expected.Generation, expected.Submission, observe)
             : _session.TryAcquireFrameWithLoadObservation(observe);
@@ -2589,9 +2591,8 @@ public sealed partial class MapControl
         else if (!TryAcquirePanFrame(out candidate))
         {
             if (TryStartWheelFrame()) return true;
-            // While a held map is on screen, never acquire synchronously here;
-            // continue as an acquisition without a ready candidate.
-            candidate = TryStartHeldFrame() ? null : _presentationAdapter!.TryAcquireFrameCandidate();
+            StartHeldOrOrdinaryFrame();
+            candidate = null;
         }
         if (_acquisitionDisplayUnavailable)
         {
@@ -4046,6 +4047,7 @@ public sealed partial class MapControl
         EnsureUiThread();
         ClearPendingPanCenter();
         InvalidateWheelFrameAcquisition(terminal: true);
+        InvalidateHeldFrameAcquisition();
         InvalidateCompositionSelection(PresentationInvalidation.Stop);
         _singlePendingInput = null;
         _presentationAdapter?.RevokeRetainedImageDisplay();

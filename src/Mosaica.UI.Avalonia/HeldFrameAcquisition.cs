@@ -4,17 +4,25 @@ using Mosaica.Control;
 
 namespace Mosaica.UI.Avalonia;
 
-// While the compositor shows a held map, the current request is acquired on
-// the existing worker instead of synchronously inside UI Render. There is one
+// Held and ordinary frames (including startup without a compositor) share
+// one worker slot instead of building synchronously inside UI Render. There is one
 // acquisition at a time across the pan, wheel and held slots. A request key
 // that has been acquired is not acquired again; a readiness notification
 // advances the session's sequence and therefore the key.
 public sealed partial class MapControl
 {
-    private sealed record HeldAcquisitionEpoch(object Session);
+    private sealed record HeldAcquisitionEpoch(object? Session, bool Held);
+    private (AvaloniaMapPresentationAdapter Adapter, long Generation, long Submission, MapSnapshot Snapshot)? _heldRetry;
+    private EventHandler? _heldShutdown;
+    internal bool HeldShutdownSubscribedForTesting => _heldShutdown is not null;
+    internal Task? HeldTaskForTesting => _heldFrameAcquisition?.Task;
 
     private FrameAcquisition? _heldFrameAcquisition;
+    private AvaloniaMapPresentationAdapter.AcquisitionRequest? _lastWorkerRequest;
+    // Only a held acquisition participates in CompositionHold's no-op renewal.
+    // An ordinary frame may already be waiting for raster capacity.
     private AvaloniaMapPresentationAdapter.AcquisitionRequest? _heldLastRequest;
+    internal Action<AdapterFrameCandidate>? OrdinaryCandidateBuiltForTesting { get; set; }
     // The pending-center intent this hold yielded its acquisition to, with the
     // hold generation at that time. If its post ends without a submission, the
     // same generation's acquisition is resumed once.
@@ -23,47 +31,61 @@ public sealed partial class MapControl
     internal int HeldAcquisitionStartsForTesting { get; private set; }
     internal bool HeldAcquisitionRunningForTesting => _heldFrameAcquisition is not null;
 
+    private void UnsubscribeHeldShutdown()
+    {
+        if (_heldShutdown is null) return;
+        Dispatcher.UIThread.ShutdownStarted -= _heldShutdown;
+        _heldShutdown = null;
+    }
+
     private void InvalidateHeldFrameAcquisition()
     {
+        UnsubscribeHeldShutdown();
+        _heldRetry = null;
+        _lastWorkerRequest = null;
         _heldLastRequest = null;
         _heldYield = null;
-        // Invalidation is not cancellation: keep the slot until the task ends.
+        // Invalidate disposes both stored and late results without a Render.
+        // Keep the slot and issued identity for a possible reattach.
         _heldFrameAcquisition?.Invalidate(abandonBuffer: false);
     }
 
-    private bool TryStartHeldFrame()
+    private void StartHeldOrOrdinaryFrame()
     {
-        // A running held job owns the only slot even after its hold ended.
-        if (_heldFrameAcquisition is not null) return true;
-        if (!IsCompositionHoldDisplayed || _presentationAdapter is not { } adapter
-            || _compositionSession is not { } session) return false;
+        if (_heldFrameAcquisition is not null || _frameAcquisition is not null
+            || _wheelFrameAcquisition is not null || _presentationAdapter is not { } adapter) return;
+        var held = IsCompositionHoldDisplayed;
         // A live drag pending-center intent that the post at the end of this
         // Render can submit owns its request: wait for that post. Otherwise (a
         // stale intent, or one blocked on an outstanding pan buffer) acquire on
         // the worker as usual; never fall back to a synchronous acquisition.
         if (_pendingPanCenter is { } pending && IsCurrentPanCenterContext(pending) && HasFreePanCenterSlots(pending))
         {
-            _heldYield = (pending, _compositionHold?.Generation ?? 0);
-            return true;
+            if (held) _heldYield = (pending, _compositionHold?.Generation ?? 0);
+            return;
         }
-        if (_frameAcquisition is not null || _wheelFrameAcquisition is not null) return true;
-        if (adapter.GetAcquisitionRequest() is not { } request) return true;
+        if (adapter.GetAcquisitionRequest() is not { } request) return;
         // The session issues a frame once per sequence (MultiSourceMapSession
         // AcquireFrame), so acquiring the same key again yields nothing.
-        if (request == _heldLastRequest) return true;
-        if (adapter.AllowFrameCandidateAcquisitionForTesting?.Invoke() == false) return true;
+        if (request == _lastWorkerRequest) return;
+        if (adapter.AllowFrameCandidateAcquisitionForTesting?.Invoke() == false) return;
 
-        var work = new FrameAcquisition(adapter, request, new HeldAcquisitionEpoch(session), Bounds.Size,
+        var work = new FrameAcquisition(adapter, request, new HeldAcquisitionEpoch(_compositionSession, held), Bounds.Size,
             GetRenderScaling(), panning: false, bufferGeneration: null);
-        _heldLastRequest = request;
+        _lastWorkerRequest = request;
+        _heldLastRequest = null;
         _heldFrameAcquisition = work;
-        HeldAcquisitionStartsForTesting++;
-        Dispatcher.UIThread.ShutdownStarted += work.Shutdown;
+        if (held) HeldAcquisitionStartsForTesting++;
+        _heldShutdown = work.Shutdown;
+        Dispatcher.UIThread.ShutdownStarted += _heldShutdown;
         work.Task = Task.Run(() =>
         {
             try
             {
-                if (work.IsValid) work.Store(work.Adapter.TryAcquireRequestedCandidate(work.Request));
+                if (!work.IsValid) return;
+                var result = work.Adapter.TryAcquireRequestedCandidate(work.Request);
+                work.Store(result);
+                if (!held && result is not null) OrdinaryCandidateBuiltForTesting?.Invoke(result);
             }
             catch (Exception error) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(error))
             {
@@ -85,7 +107,6 @@ public sealed partial class MapControl
                 finally { work.Adapter.RecordRenderStageFault(error); }
             }
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
-        return true;
     }
 
     // Called after a pending-center post ran. A post that consumed the intent
@@ -110,26 +131,47 @@ public sealed partial class MapControl
         candidate = null;
         if (_heldFrameAcquisition is not { } work) return false;
         if (work.Task?.IsCompleted != true) return true;
+        var adapter = _presentationAdapter;
+        var request = adapter?.GetAcquisitionRequest();
+        if (request is null && ReferenceEquals(adapter, work.Adapter) && work.Adapter.IsInputEnabled)
+            return true; // Apply is still publishing the snapshot.
         _heldFrameAcquisition = null;
-        Dispatcher.UIThread.ShutdownStarted -= work.Shutdown;
+        UnsubscribeHeldShutdown();
         var result = work.Take();
         if (work.Error is { } error) work.Adapter.RecordRenderStageFault(error);
-        var adapter = _presentationAdapter;
+        // A notification between adapter validation and session capture can
+        // advance N to N+1. Match the issued sequence, not the one at launch.
+        var issuedCurrent = request is { } live && ReferenceEquals(adapter, work.Adapter)
+            && work.IssuedIdentity is { } issued && issued.SessionGeneration == live.Generation
+            && issued.SubmissionRevision == live.Submission && issued.InvalidationSequence == live.Sequence;
+        if (issuedCurrent)
+        {
+            _lastWorkerRequest = request;
+            if (work.Epoch is HeldAcquisitionEpoch { Held: true }) _heldLastRequest = request;
+        }
         if (result is not null && work.IsValid && ReferenceEquals(adapter, work.Adapter)
             && work.Epoch is HeldAcquisitionEpoch epoch && ReferenceEquals(epoch.Session, _compositionSession)
-            && adapter.GetAcquisitionRequest() is { } latest && latest == work.Request
+            && issuedCurrent && request is { } latest && ReferenceEquals(work.Request.Snapshot, latest.Snapshot)
             && ReferenceEquals(result.Snapshot, latest.Snapshot)
             && latest.Sequence == result.Identity.InvalidationSequence
             && adapter.IsFrameCurrent(result.Identity)
             // A pan buffer frame is centered on the buffer, not the camera: hand
             // it to the ordinary adoption, as the synchronous path did.
-            && (MatchesWheelFrameViewport(result.Frame.Viewport, latest.Snapshot) || adapter.IsPanBufferCandidate(result))
+            && (!epoch.Held || MatchesWheelFrameViewport(result.Frame.Viewport, latest.Snapshot) || adapter.IsPanBufferCandidate(result))
             && Bounds.Size == work.Bounds && GetRenderScaling() == work.Scale)
         {
             candidate = result;
             return true;
         }
         result?.Frame.Dispose();
+        // Overlay-only changes publish a new snapshot without a new submission.
+        // A retry notification itself advances only the sequence, not this key.
+        if (issuedCurrent && request is { } retry
+            && _heldRetry != (work.Adapter, retry.Generation, retry.Submission, retry.Snapshot))
+        {
+            _heldRetry = (work.Adapter, retry.Generation, retry.Submission, retry.Snapshot);
+            work.Adapter.RetryAcquisition(retry);
+        }
         return false;
     }
 }

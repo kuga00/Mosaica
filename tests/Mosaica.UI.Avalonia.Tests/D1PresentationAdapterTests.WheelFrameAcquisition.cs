@@ -100,7 +100,7 @@ public sealed partial class D1PresentationAdapterTests
         });
 
     [Fact]
-    public Task WheelAcquire_AnEarlySendAfterEmptySelectionDoesNotQualifyForWorker() =>
+    public Task WheelAcquire_AnEarlySendAfterEmptySelectionUsesOrdinaryWorker() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var f = new ZoomEarlyImageFixture();
@@ -116,8 +116,10 @@ public sealed partial class D1PresentationAdapterTests
                 // A transformed packet can exist even after the empty path.
                 Assert.NotNull(f.Control.CompositionPacketForTesting);
                 Assert.Null(ControlField("_wheelAcquisitionTarget").GetValue(f.Control));
-                await Eventually(() => { capture.Submit(); return Volatile.Read(ref firstThread) != 0; });
-                Assert.Equal(Environment.CurrentManagedThreadId, Volatile.Read(ref firstThread));
+                var latest = f.Adapter.SnapshotForTesting!;
+                await Eventually(() => { capture.Submit(); return f.Control.AdapterAcceptedSnapshotForTesting == latest; });
+                Assert.NotEqual(0, Volatile.Read(ref firstThread));
+                Assert.NotEqual(Environment.CurrentManagedThreadId, Volatile.Read(ref firstThread));
             }
             finally { await f.Close(); }
         });
@@ -145,7 +147,7 @@ public sealed partial class D1PresentationAdapterTests
                     if (superseded is null && message.Packet is { } packet && packet.Position.Zoom > initialZoom)
                     {
                         superseded = packet; // reenter during the transformed send, not the input reselect
-                        f.ForceEmptyWheelPath(); // the new input wins, but must use synchronous fallback
+                        f.ForceEmptyWheelPath(); // the new input wins via the ordinary worker
                         f.ApplyWheel(1, new Point(104, 142)).GetAwaiter().GetResult();
                     }
                 };
@@ -163,7 +165,8 @@ public sealed partial class D1PresentationAdapterTests
                     capture.Submit();
                     return f.Control.AdapterAcceptedSnapshotForTesting?.Revision == latest.Revision;
                 });
-                Assert.Equal(Environment.CurrentManagedThreadId, Volatile.Read(ref syncOrWorkerThread));
+                Assert.NotEqual(0, Volatile.Read(ref syncOrWorkerThread));
+                Assert.NotEqual(Environment.CurrentManagedThreadId, Volatile.Read(ref syncOrWorkerThread));
                 Assert.Equal(0, Volatile.Read(ref workerCandidates));
             }
             finally { await f.Close(); }

@@ -180,7 +180,7 @@ public sealed partial class D1PresentationAdapterTests
                     else if (mode == "inside-render")
                     {
                         // This case exercises the path without an input hold (a
-                        // reentrant wheel inside a synchronous Render acquisition):
+                        // reentrant wheel inside Render before worker dispatch):
                         // with no selection, the camera input can expect no held map.
                         f.ForceEmptyWheelPath();
                         await f.ApplyCamera(14.5);
@@ -190,14 +190,15 @@ public sealed partial class D1PresentationAdapterTests
                         Assert.False(handler.HasStandIn);
                         Assert.False(f.Control.CompositionHoldDisplayedForTesting);
                         var entered = false;
-                        f.Adapter.SessionForTesting.BeforeCompositePointPlanForTesting = () =>
+                        f.Adapter.AllowFrameCandidateAcquisitionForTesting = () =>
                         {
                             entered = true;
                             f.ApplyWheel(1).GetAwaiter().GetResult();
                             Assert.DoesNotContain(sends, m => m.Packet is not null);
+                            return true;
                         };
                         f.Render();
-                        f.Adapter.SessionForTesting.BeforeCompositePointPlanForTesting = null;
+                        f.Adapter.AllowFrameCandidateAcquisitionForTesting = null;
                         Assert.True(entered);
                         return;
                     }

@@ -35,7 +35,6 @@ optionはありません。候補archiveのSource LinkはHEADへcommit-addressed
 
 `DESIGN.md` §6.1.1 は「全プロジェクト `net8.0`」としているが、本リポジトリはこれを採らない。`net10.0` 単体とすることで、.NET 10 の API と言語機能を `#if` による分岐なしに使える。その代償として **.NET 8 アプリからこのライブラリは参照できない**。これは意図した判断である。
 
-将来 `Mosaica.UI.Wpf` を追加する際は、そのプロジェクトのみ `net10.0-windows` へ個別に上書きする。共通設定を持つ `Directory.Build.props` は `TargetFramework` を固定せず、各 csproj からの上書きを許す形にしてある。
 
 SDK は `global.json` で **10.0.302 を下限とし、.NET 10 系の最新へ追随する**（`rollForward: latestFeature`）。10.0.4xx 以降が入っていればそちらが使われる。
 
@@ -83,7 +82,6 @@ Mosaica/
 | `samples/Mosaica.Demo.Avalonia` | 動作確認アプリ | 実装済み |
 | `src/Mosaica.Control` | 公開 API（Map / Markers / Shapes / Bind） | 実装済み |
 | `src/Mosaica.Hosting.Skia` | Windows上のin-process headless image | 実装済み（CLI/Kitty transportではない） |
-| `src/Mosaica.UI.Wpf` | Windows architecture proof | proofのみ。public package/API/sampleはP10-1 |
 
 ステップ番号は `DESIGN.md` §6.1 の着手順に対応する。
 

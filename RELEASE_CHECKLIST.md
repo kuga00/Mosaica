@@ -99,7 +99,7 @@ Both must pass. Earlier 14-package results below are historical evidence only.
 - [ ] **Trimming and NativeAOT** — both remain `not-tested` and unsupported
   claims (**evidence: `release-manifest.json`, `README.md`, `PACKAGE_README.md`,
   `PLATFORM_SUPPORT.md`**).
-- [ ] **WPF/mobile/browser/Hybrid/Unity/Kitty/CLI** — no broader support is
+- [ ] **mobile/browser/Hybrid/Unity/Kitty/CLI** — no broader support is
   inferred from the Windows proof (**evidence: `platform-support.json`; P10
   handoff**).
 
@@ -140,5 +140,5 @@ Both must pass. Earlier 14-package results below are historical evidence only.
 - P8-5c-2 owns the three-OS package-only harness, native runtime probe, and
   matrix workflow.
 - P8-5c-3 owns candidate freeze and any digest-based publish/hold decision.
-- P10 owns mobile, browser rendering, Unity, WPF productization, Kitty, CLI,
+- P10 owns mobile, browser rendering, Unity, Kitty, CLI,
   and trimming/NativeAOT compatibility work.

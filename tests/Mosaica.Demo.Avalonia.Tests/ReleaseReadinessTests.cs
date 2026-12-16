@@ -521,7 +521,7 @@ public sealed class ReleaseReadinessTests
         var capabilities = root.GetProperty("capabilities").EnumerateArray().ToArray();
         var expectedIds = new[]
         {
-            "control-dotnet10-windows", "avalonia-windows", "headless-windows", "wpf-windows",
+            "control-dotnet10-windows", "avalonia-windows", "headless-windows",
             "avalonia-macos", "avalonia-linux", "avalonia-ios", "avalonia-android", "blazor-wasm-control",
             "blazor-hybrid", "unity-managed", "kitty-terminal", "cli-static-image",
         };

@@ -36,7 +36,6 @@ platform.
   with macOS excluded. Linux evidence is Ubuntu x64/Xvfb only, not all distros,
   Wayland or manual interaction quality. Final evidence/metadata alignment,
   candidate audits/freeze and publication approval remain pending: candidate-free hold.
-- WPF is an internal architecture proof, not a public WPF package or sample.
 - Mobile, browser rendering, Hybrid, Unity, Kitty, and CLI transports are not
   claimed as supported.
 - Trimming and NativeAOT compatibility are not tested or claimed.

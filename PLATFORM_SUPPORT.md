@@ -2,7 +2,7 @@
 
 > **Pre-release evidence only. No NuGet/package/general sample release is approved.**
 
-Historical WPF baseline: `234d0b7f21285145325a16f31d0d70c3d19b4ca4`
+Historical baseline (excerpt; original records in 98ff069): `234d0b7f21285145325a16f31d0d70c3d19b4ca4`
 Historical provenance timestamp (not this documentation update): `2026-09-14T14:56:26Z`
 
 Verification provenance:
@@ -30,7 +30,6 @@ Latest hosted Windows/Linux evidence:
 | control-dotnet10-windows | Windows .NET 10 | Mosaica.Control model/lifecycle | preview | tests/Mosaica.Control.Tests; public-control-runtime | local RC only; general release pending P8-5c |
 | avalonia-windows | Windows desktop | interactive Avalonia adapter | preview | platform-support.json#verification.desktopEvidence | Windows/Linux run 40905448122 passed on c5089013497e0488e2edb9e4051da3b8ffd22404; earlier Windows run 40876423253 passed; historical run 34858001857 failed; no camera visual-change/performance acceptance or general release approval |
 | headless-windows | Windows desktop/server process | in-process Skia PNG result | preview | tests/Mosaica.Hosting.Skia.Tests | managed in-process API only; no CLI/server/Kitty transport |
-| wpf-windows | Windows net10.0-windows | internal WPF architecture proof | preview | tests/Mosaica.UI.Wpf.Tests; wpf-runtime-proof | architecture proof only; public WPF API/package/sample is P10-1 |
 | avalonia-macos | macOS | interactive adapter | not-tested | tests/PlatformProbes/probe-results.json; platform-support.json#verification.desktopEvidence | run 34833692960 executed but macOS overlay presentation failed; deferred, so no support claim; next owner P10 |
 | avalonia-linux | Linux | interactive adapter | preview | tests/PlatformProbes/probe-results.json; platform-support.json#verification.desktopEvidence | run 40905448122 passed on c5089013497e0488e2edb9e4051da3b8ffd22404 with Ubuntu x64/Xvfb only; no other-distro, Wayland or manual interaction guarantee; historical run 34833692960 passed and 34858001857 was not-run; no performance/camera visual-change acceptance or publication approval |
 | avalonia-ios | iOS | interactive adapter | not-tested | platform-support.json#risks | Desktop adapter/package is not a mobile proof; next owner P10 |

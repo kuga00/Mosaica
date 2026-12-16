@@ -40,7 +40,7 @@ PMTiles inputs, and explicit attribution. Do not use internal types or add a
 repository `ProjectReference`.” Detailed API guidance and migration material
 are in the linked AI guide and public API member registry.
 
-WPF, mobile, WASM, Hybrid, Unity, Kitty, and general desktop release support
+mobile, WASM, Hybrid, Unity, Kitty, and general desktop release support
 are not claimed by this preview. Historical Windows run `34858001857` failed
 at the exact two-feed restore gate. After fixes, Windows run `40876423253`
 on `7996b0f09c1e1ff608b513c60f12ac07532a1f4d` passed the existing package-only

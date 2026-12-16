@@ -472,7 +472,7 @@ function Assert-Archive([string] $archivePath, [pscustomobject] $spec, [bool] $s
             if (-not (Test-ZipEntryNameSafe $rawName)) { throw "Unsafe ZIP entry name: $rawName" }
             $name = $rawName
             if (-not $names.Add($name)) { throw "Duplicate ZIP entry: $name" }
-            if ($name -match '(?i)(^|/)(samples|tests|docs/plans)(/|$)|Mosaica\.UI\.Wpf|RuntimeHarness|japan-|\.pmtiles$|screenshot|progress') {
+            if ($name -match '(?i)(^|/)(samples|tests|docs/plans)(/|$)|RuntimeHarness|japan-|\.pmtiles$|screenshot|progress') {
                 throw "Forbidden release-candidate content in $($spec.Id): $name"
             }
             if ($name -match '^[A-Za-z]:|^/') { throw "Absolute ZIP path: $name" }
@@ -507,7 +507,7 @@ function Assert-Archive([string] $archivePath, [pscustomobject] $spec, [bool] $s
                 $readmeText = [Text.UTF8Encoding]::new($false, $true).GetString((Get-ArchiveEntryBytes $readmeEntries[0]))
             }
             catch { throw "README.md is not valid UTF-8 in $archivePath" }
-            foreach ($phrase in @('local release candidate', 'not an external release', 'Mosaica.UI.Avalonia', 'samples/Mosaica.Demo.Avalonia/README.md', 'Style JSON', 'PMTiles', 'glyph', 'sprite', 'attribution', 'minimal AI prompt', 'WPF', 'mobile', 'WASM', 'Hybrid', 'Unity', 'Kitty')) {
+            foreach ($phrase in @('local release candidate', 'not an external release', 'Mosaica.UI.Avalonia', 'samples/Mosaica.Demo.Avalonia/README.md', 'Style JSON', 'PMTiles', 'glyph', 'sprite', 'attribution', 'minimal AI prompt', 'mobile', 'WASM', 'Hybrid', 'Unity', 'Kitty')) {
                 if (-not $readmeText.Contains($phrase, [StringComparison]::OrdinalIgnoreCase)) { throw "README.md is missing required phrase '$phrase' in $archivePath" }
             }
             if ($readmeText -match '(?i)japan-20260806|C:\\Users\\|C:/Users/|(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])') { throw "README.md contains a fixture, absolute path, or digest in $archivePath" }

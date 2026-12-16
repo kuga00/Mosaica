@@ -8,62 +8,7 @@
     "hostOs": "Microsoft Windows NT 10.0.26200.0",
     "dotnetSdk": "10.0.302",
     "verifiedAtUtc": "2026-09-14T14:56:26Z",
-    "worktreeSnapshot": {
-      "snapshotCommit": "1ed2b3bcd7a3014d3d7caf81d33b69c931a40228",
-      "staged": false,
-      "diffCheck": "passed",
-      "changedPathCount": 28,
-      "changedPaths": [
-        "Mosaica.slnx",
-        "PLATFORM_SUPPORT.md",
-        "platform-support.json",
-        "src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj",
-        "src/Mosaica.Hosting.Skia/SourceTileBranch.cs",
-        "src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj",
-        "src/Mosaica.UI.Wpf/WpfAttributionPresentation.cs",
-        "src/Mosaica.UI.Wpf/WpfInputEventBridge.cs",
-        "src/Mosaica.UI.Wpf/WpfInputReducer.cs",
-        "src/Mosaica.UI.Wpf/WpfMapControl.cs",
-        "src/Mosaica.UI.Wpf/WpfMapPresentationAdapter.cs",
-        "src/Mosaica.UI.Wpf/WpfSkiaBackBuffer.cs",
-        "tests/Mosaica.Control.Tests/ControlBoundaryTests.cs",
-        "tests/Mosaica.Control.Tests/PlatformArchitectureFreezeTests.cs",
-        "tests/Mosaica.Hosting.Skia.Tests/MultiSourceMapSessionTests.cs",
-        "tests/Mosaica.Hosting.Skia.Tests/PublicApiAllowlistTests.cs",
-        "tests/Mosaica.UI.Wpf.Tests/Mosaica.UI.Wpf.Tests.csproj",
-        "tests/Mosaica.UI.Wpf.Tests/WpfInputAndLifetimeTests.cs",
-        "tests/Mosaica.UI.Wpf.Tests/WpfMapPresentationTests.cs",
-        "tests/Mosaica.UI.Wpf.Tests/WpfSkiaBackBufferTests.cs",
-        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/App.xaml.cs",
-        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml",
-        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/MainWindow.xaml.cs",
-        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj",
-        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/SyntheticMapContent.cs",
-        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessRunPolicy.cs",
-        "tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/WpfHarnessSupervisor.cs",
-        "tests/PlatformProbes/probe-results.json"
-      ]
-    },
-    "commands": [
-      "dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-restore --nologo",
-      "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build -- --automated-smoke",
-      "dotnet run --project tests/PlatformProbes/Mosaica.UI.Wpf.RuntimeHarness/Mosaica.UI.Wpf.RuntimeHarness.csproj --no-build --no-restore",
-      "dotnet build Mosaica.slnx --no-restore --nologo -m:1",
-      "dotnet test Mosaica.slnx --no-build --no-restore -m:1 --logger console;verbosity=minimal"
-    ],
-    "interactiveLaunch": {
-      "readySignal": "WPF architecture proof — not a public sample — interactive-ready",
-      "visualElements": [
-        "map",
-        "marker",
-        "polyline",
-        "polygon",
-        "attribution"
-      ],
-      "manualInput": "not exercised",
-      "closeOperation": "CloseMainWindow",
-      "processExitCode": 0
-    },
+    "scope": "Historical excerpt: public Control and browser probes only; original records in 98ff069.",
     "releaseAudit": {
       "version": "0.1.0-preview.1",
       "candidateDecision": "hold",
@@ -165,14 +110,6 @@
       "status": "preview",
       "evidence": ["tests/Mosaica.Hosting.Skia.Tests"],
       "limitations": ["managed in-process API only; no CLI/server/Kitty transport"]
-    },
-    {
-      "id": "wpf-windows",
-      "platform": "Windows net10.0-windows",
-      "surface": "internal WPF architecture proof",
-      "status": "preview",
-      "evidence": ["tests/Mosaica.UI.Wpf.Tests", "wpf-runtime-proof"],
-      "limitations": ["architecture proof only; public WPF API/package/sample is P10-1"]
     },
     {
       "id": "avalonia-macos",

@@ -1016,9 +1016,6 @@ public sealed class SampleAttributionTests
             .Order(StringComparer.Ordinal)
             .ToArray();
         Assert.Equal(expected, packable);
-        var wpf = MsBuildEvaluation.Read(root, "src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj", includeItems: false);
-        Assert.Equal("false", wpf.RequiredProperty("IsPackable"), ignoreCase: true);
-        Assert.Equal("false", wpf.RequiredProperty("IsPublishable"), ignoreCase: true);
     }
 
     [Fact]
@@ -1065,7 +1062,7 @@ public sealed class SampleAttributionTests
         {
             "local release candidate", "not an external release", "Mosaica.UI.Avalonia",
             "samples/Mosaica.Demo.Avalonia/README.md", "Style JSON", "PMTiles", "glyph",
-            "sprite", "attribution", "WPF", "mobile", "WASM", "Hybrid", "Unity", "Kitty",
+            "sprite", "attribution", "mobile", "WASM", "Hybrid", "Unity", "Kitty",
             "minimal AI prompt", "does not upload",
         })
             Assert.Contains(phrase, readme, StringComparison.OrdinalIgnoreCase);
@@ -3408,7 +3405,7 @@ public sealed class SampleAttributionTests
             "--zoom", "<zoom>",
         ];
         private const string CanonicalLocalReleaseCandidateScriptSha256 =
-            "c57acce8ee3815efb8c43ed039059360597285a36c4eddacc4e41a6cb845f06b";
+            "7eec234b7512df8a96255b701148d45404a3217f7bb9a30f22adbffffb4c8730";
 
         internal static void AssertRootReadme(string text)
         {
@@ -3501,7 +3498,7 @@ public sealed class SampleAttributionTests
                 "canonical source example", "not packaged", "not release-ready", ".NET 10", "Style JSON", "PMTiles",
                 "attribution manifest", "Data", "Style", "Glyphs", "Sprite", "RequireResolved", "MapControl",
                 "pan", "HitTest", "runtime status/diagnostic", "caller-owned", "OpenStreetMap", "GSI", "custom",
-                "WPF", "mobile", "Blazor", "Unity", "Kitty", "3D extrusion", "package release",
+                "mobile", "Blazor", "Unity", "Kitty", "3D extrusion", "package release",
             };
             foreach (var value in required)
             {
@@ -3566,7 +3563,7 @@ public sealed class SampleAttributionTests
                 throw new InvalidDataException("README makes a positive release-ready claim.");
 
             var platformNeutralized = text.Replace(
-                "WPF、mobile、Blazor、Unity、Kitty 対応済みとも宣言しません",
+                "mobile、Blazor、Unity、Kitty 対応済みとも宣言しません",
                 string.Empty,
                 StringComparison.Ordinal);
             if (Regex.IsMatch(

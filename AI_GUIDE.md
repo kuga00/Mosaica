@@ -20,7 +20,7 @@ composition: load the raw Style JSON exactly once with caller StyleBaseLocation 
 attribution: required; preserve caller declarations and show required data/style/asset credit and links without hiding them
 lifecycle: stop and dispose MapModel [[api:local-model-dispose]], dispose MapControl on the UI thread [[api:local-control-dispose]], dispose source [[api:local-source-dispose]], then dispose reader [[api:local-reader-dispose]]; never assume source owns reader
 verification: build, test, and run; confirm map input, attribution, pan/zoom, diagnostics, and clean shutdown; re-check the canonical sample instead of guessing an API
-unsupported: do not claim Avalonia macOS/Linux/iOS/Android, WPF public sample, browser, mobile, Unity, Kitty, CLI, or general release support
+unsupported: do not claim Avalonia macOS/Linux/iOS/Android, browser, mobile, Unity, Kitty, CLI, or general release support
 ```
 
 ## Prompt: avalonia-remote
@@ -36,7 +36,7 @@ composition: load the raw Style JSON exactly once with caller StyleBaseLocation 
 attribution: required; show the conditions supplied for every data/style/asset provider and never hide attribution
 lifecycle: stop and dispose MapModel [[api:remote-model-dispose]] and MapControl [[api:remote-control-dispose]] in that order, then dispose the TileJsonLoader [[api:remote-tilejson-dispose]]; the caller owns and disposes its HttpClient separately, while TileJsonBoundSource.Source/HttpMvtTileSource is not disposable
 verification: build, test, and run; confirm TileJSON identity, rendered data, attribution links, diagnostics, and clean shutdown; re-check source and sample if an API is uncertain
-unsupported: this is not browser rendering, Blazor WASM/Hybrid, mobile, WPF public support, Unity, Kitty, CLI, or general release evidence
+unsupported: this is not browser rendering, Blazor WASM/Hybrid, mobile, Unity, Kitty, CLI, or general release evidence
 ```
 
 ## Prompt: headless
@@ -68,7 +68,7 @@ composition: use the caller-provided running MapModel; construct MapMarker [[api
 attribution: required; overlay content does not replace data/style/asset attribution and required credits remain visible
 lifecycle: keep overlays caller-owned; the caller retains the running MapModel and disposes its hosting model/control/renderer and other resources in their documented order
 verification: build, test, and run; confirm overlay order, hit-test result, attribution, update behavior, and clean shutdown
-unsupported: do not claim 3D extrusion, platform-specific overlay adapters, WPF public sample, browser/mobile, Unity, Kitty, CLI, or general release
+unsupported: do not claim 3D extrusion, platform-specific overlay adapters, browser/mobile, Unity, Kitty, CLI, or general release
 ```
 
 ## Review checklist
@@ -91,9 +91,8 @@ This is a responsibility map, not source/API compatibility, automatic migration,
 | `AvaloniaApp1/Views/MainWindow.xaml` | Canvas, transforms, input behavior, view composition | place `Mosaica.UI.Avalonia.MapControl` and connect a `Mosaica.Control.MapModel` |
 | `AvaloniaApp1/ViewModels/MainWindowViewModel.cs` | tile acquisition, camera, pan/zoom, generation and state coordination | compose `Mosaica.Control.MapModel`, `MapContent`, `MapCamera`, and `MapViewport` |
 | `AvaloniaApp1/Views/Behaviors/MapRenderBehavior.cs` | draw tiles, roads, labels, and symbols as Avalonia shapes | presentation/rendering connection now sits behind `Mosaica.UI.Avalonia` and `Mosaica.Hosting.Skia`; applications do not call internal session/Skia types |
-| `WpfApp1.Core/Models/MapDataService.cs` | decode tiles into drawing data | pass public source/style bindings into the Control/Hosting pipeline |
-| `WpfApp1.Core/Models/MapRenderData.cs` | transfer drawing DTOs | consume `Mosaica.Control.MapSnapshot`; do not own internal render DTOs |
+| `MapDataService.cs` | decode tiles into drawing data | pass public source/style bindings into the Control/Hosting pipeline |
+| `MapRenderData.cs` | transfer drawing DTOs | consume `Mosaica.Control.MapSnapshot`; do not own internal render DTOs |
 | `MapViewportMath` / `ZoomLevelPanMath` | coordinate, zoom, and pan math | use `MapCamera`, `MapViewport`, and MapControl input behavior |
 
-WPF architecture proof exists, but a public WPF package/API/sample belongs to P10-1. Do not turn this mapping into a
-claim that WPF, macOS, Linux, mobile, Blazor, Unity, Kitty, or CLI support is complete.
+Do not claim that macOS, Linux, mobile, Blazor, Unity, Kitty, or CLI support is complete.

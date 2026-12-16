@@ -201,6 +201,6 @@ caller-owned input resource を破棄しません。local PMTilesをこのcompos
 
 ## unsupported / not claimed
 
-この source example は package release や general release を承認しません。WPF、mobile、Blazor、
+この source example は package release や general release を承認しません。mobile、Blazor、
 Unity、Kitty 対応済みとも宣言しません。3D extrusion、sample binary、package、media、archive、
 download artifact、release artifact の提供も範囲外です。

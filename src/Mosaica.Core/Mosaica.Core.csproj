@@ -41,7 +41,6 @@
     <InternalsVisibleTo Include="Mosaica.Rendering.Skia.Tests" />
     <InternalsVisibleTo Include="Mosaica.Rendering.Tests" />
     <InternalsVisibleTo Include="Mosaica.UI.Avalonia.Tests" />
-    <InternalsVisibleTo Include="Mosaica.UI.Wpf.RuntimeHarness" />
     <InternalsVisibleTo Include="Mosaica.Control.PmTiles.Tests" />
     <InternalsVisibleTo Include="Mosaica.Control" />
     <InternalsVisibleTo Include="Mosaica.Control.Http" />
@@ -62,8 +61,6 @@
     <InternalsVisibleTo Include="Mosaica.Style.Http" />
     <InternalsVisibleTo Include="Mosaica.Style.Http.Tests" />
     <InternalsVisibleTo Include="Mosaica.UI.Avalonia" />
-    <InternalsVisibleTo Include="Mosaica.UI.Wpf" />
-    <InternalsVisibleTo Include="Mosaica.UI.Wpf.Tests" />
   </ItemGroup>
 
 </Project>

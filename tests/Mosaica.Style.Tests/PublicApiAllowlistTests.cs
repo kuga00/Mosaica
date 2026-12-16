@@ -16,7 +16,7 @@ public sealed class PublicApiAllowlistTests
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
 
-        Assert.Equal(new[] { "Mosaica.Control", "Mosaica.Control.Http", "Mosaica.Control.Http.Tests", "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Control.Tests", "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Rendering.Skia.Tests", "Mosaica.Rendering.Tests", "Mosaica.Style.Http", "Mosaica.Style.Http.Tests", "Mosaica.Style.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.RuntimeHarness", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf.RuntimeHarness", "Mosaica.UI.Wpf.Tests" }, friends);
+        Assert.Equal(new[] { "Mosaica.Control", "Mosaica.Control.Http", "Mosaica.Control.Http.Tests", "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Control.Tests", "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.Rendering", "Mosaica.Rendering.Skia", "Mosaica.Rendering.Skia.Tests", "Mosaica.Rendering.Tests", "Mosaica.Style.Http", "Mosaica.Style.Http.Tests", "Mosaica.Style.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.RuntimeHarness", "Mosaica.UI.Avalonia.Tests" }, friends);
     }
 
     [Fact]

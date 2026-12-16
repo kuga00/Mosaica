@@ -20,7 +20,6 @@ Set-Location $root
 $baseline = "33b19e415a1070a489b4daa7e42d7bc5d1d736b7"
 $offline = "tests/PlatformProbes/NuGet.offline.config"
 $publicProject = "tests/PlatformProbes/Mosaica.Control.PublicProbe/Mosaica.Control.PublicProbe.csproj"
-$wpfProject = "tests/PlatformProbes/Mosaica.Control.WpfProbe/Mosaica.Control.WpfProbe.csproj"
 $browserProject = "tests/PlatformProbes/Mosaica.Control.BrowserProbe/Mosaica.Control.BrowserProbe.csproj"
 $emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
@@ -271,30 +270,19 @@ function Test-FailedChain($probe, [string[]]$ids) {
 
 function Get-Decision($probeArray) {
     $probes = @($probeArray)
-    $expectedIds = @("public-control-runtime","wpf-control-build","browser-control-compile","browser-control-trimmed-publish")
-    if ($probes.Count -ne 4) { throw "invalid-probe-count" }
-    for ($index=0; $index -lt 4; $index++) { if ($probes[$index].id -cne $expectedIds[$index]) { throw "invalid-probe-order" } }
+    $expectedIds = @("public-control-runtime","browser-control-compile","browser-control-trimmed-publish")
+    if ($probes.Count -ne $expectedIds.Count) { throw "invalid-probe-count" }
+    for ($index=0; $index -lt $expectedIds.Count; $index++) { if ($probes[$index].id -cne $expectedIds[$index]) { throw "invalid-probe-order" } }
     foreach ($probe in $probes) { if (-not (Test-Prerequisite $probe)) { throw "invalid-prerequisite:$($probe.id)" } }
     if ($probes[0].availability -cne "available" -or $probes[0].status -cne "passed" -or
         -not (Test-PassedPhases $probes[0] @("restore","build","run"))) {
         throw "invalid-public-probe: $($probes[0] | ConvertTo-Json -Depth 8 -Compress)"
     }
 
-    $wpfStatus = $null
-    $wpfComplete = $false
-    if ($probes[1].availability -ceq "available" -and $probes[1].status -ceq "passed" -and
-        (Test-PassedPhases $probes[1] @("restore","build"))) { $wpfStatus="compile-only"; $wpfComplete=$true }
-    elseif ($probes[1].availability -ceq "unavailable" -and $probes[1].status -ceq "unavailable" -and
-        (Test-NotStartedPhases $probes[1] @("restore","build") $probes[1].phases[0].reason) -and
-        $probes[1].phases[0].reason.StartsWith("prerequisite-unavailable:",[StringComparison]::Ordinal)) { $wpfStatus="not-tested"; $wpfComplete=$true }
-    elseif ($probes[1].availability -ceq "available" -and $probes[1].status -ceq "failed" -and
-        (Test-FailedChain $probes[1] @("restore","build"))) { $wpfStatus="not-tested" }
-    else { throw "invalid-wpf-combination" }
-
     $browserStatus = $null
     $browserComplete = $false
-    $compile = $probes[2]
-    $publish = $probes[3]
+    $compile = $probes[1]
+    $publish = $probes[2]
     if ($compile.availability -ceq "unavailable" -and $compile.status -ceq "unavailable" -and
         $publish.availability -ceq "unavailable" -and $publish.status -ceq "unavailable" -and
         $compile.phases[0].reason -ceq $publish.phases[0].reason -and
@@ -320,7 +308,7 @@ function Get-Decision($probeArray) {
         ($publish.phases[0].status -ceq "failed" -or $publish.phases[1].status -ceq "failed")) {
         $browserStatus="not-tested"
     } else { throw "invalid-browser-combination" }
-    [ordered]@{ wpfStatus=$wpfStatus; browserStatus=$browserStatus; unitComplete=($wpfComplete -and $browserComplete) }
+    [ordered]@{ browserStatus=$browserStatus; unitComplete=$browserComplete }
 }
 
 if ($DecisionFixturePath) {
@@ -371,8 +359,6 @@ $restoreFlags = @("--configfile", $offline, "-p:NuGetAudit=false", "-p:RestoreIg
 $publicRestore = "dotnet restore $publicProject --configfile $offline -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo"
 $publicBuild = "dotnet build $publicProject --no-restore --nologo"
 $publicRun = "dotnet run --project $publicProject --no-build --no-restore"
-$wpfRestore = "dotnet restore $wpfProject --configfile $offline -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo"
-$wpfBuild = "dotnet build $wpfProject --no-restore --nologo"
 $browserRestore = "dotnet restore $browserProject --configfile $offline -p:NuGetAudit=false -p:RestoreIgnoreFailedSources=false --nologo"
 $browserBuild = "dotnet build $browserProject --no-restore --nologo -c Release"
 $browserPublish = "dotnet publish $browserProject --no-restore --nologo -c Release -o artifacts/unit-f/browser-publish"
@@ -400,7 +386,6 @@ $manifestVersion = "10.0.110"
 $publicRequired = @(
     "dotnet-sdk-10.0.302", "microsoft.netcore.app.ref-10.0.10",
     "google.protobuf-3.35.1", "grpc.tools-2.83.0", "local-project-graph")
-$wpfRequired = $publicRequired + @("microsoft.windowsdesktop.app.ref-10.0.10")
 $browserRequired = $publicRequired + @(
     "workload-install-record-wasm-tools",
     "workload-manifest-mono-toolchain-10.0.110",
@@ -419,7 +404,6 @@ $inventory = [pscustomobject][ordered]@{
     "google.protobuf-3.35.1" = Test-Path (Join-Path $nugetPackages "google.protobuf/3.35.1")
     "grpc.tools-2.83.0" = Test-Path (Join-Path $nugetPackages "grpc.tools/2.83.0")
     "local-project-graph" = Test-LocalProjectGraph
-    "microsoft.windowsdesktop.app.ref-10.0.10" = Test-Path (Join-Path $dotnetRoot "packs/Microsoft.WindowsDesktop.App.Ref/$runtimeVersion")
     "workload-install-record-wasm-tools" = (@($workloadInventory.installed) -ccontains "wasm-tools")
     "workload-manifest-mono-toolchain-10.0.110" = Test-Path (Join-Path $dotnetRoot "sdk-manifests/$sdkFeatureBand/microsoft.net.workload.mono.toolchain.current/$manifestVersion/WorkloadManifest.json")
     "workload-manifest-emscripten-10.0.110" = Test-Path (Join-Path $dotnetRoot "sdk-manifests/$sdkFeatureBand/microsoft.net.workload.emscripten.current/$manifestVersion/WorkloadManifest.json")
@@ -433,10 +417,8 @@ $inventory = [pscustomobject][ordered]@{
     "microsoft.net.runtime.emscripten.sdk.net10-10.0.10" = Test-Path (Join-Path $dotnetRoot "packs/Microsoft.NET.Runtime.Emscripten.Sdk.net10/$runtimeVersion")
 }
 $publicSnapshot = Get-PreflightSnapshot $publicRequired $inventory
-$wpfSnapshot = Get-PreflightSnapshot $wpfRequired $inventory
 $browserSnapshot = Get-PreflightSnapshot $browserRequired $inventory
 $publicAvailable = @($publicSnapshot.missing).Count -eq 0
-$wpfAvailable = @($wpfSnapshot.missing).Count -eq 0
 $browserAvailable = @($browserSnapshot.missing).Count -eq 0
 
 $publicPhases = @()
@@ -459,17 +441,6 @@ if ($publicAvailable) {
 }
 $publicPassed = $publicAvailable -and @($publicPhases | Where-Object status -ne "passed").Count -eq 0
 
-$wpfPhases = @()
-if ($wpfAvailable) {
-    $wpfPhases += Invoke-DotNetPhase "restore" $wpfRestore (@("restore",$wpfProject)+$restoreFlags)
-    if ($wpfPhases[-1].status -eq "passed") { $wpfPhases += Invoke-DotNetPhase "build" $wpfBuild @("build",$wpfProject,"--no-restore","--nologo") }
-    else { $wpfPhases += New-NotStarted "build" $wpfBuild "blocked-by:wpf-control-build/restore" }
-} else {
-    $wpfReason = "prerequisite-unavailable:$($wpfSnapshot.missing -join '+')"
-    $wpfPhases += New-NotStarted "restore" $wpfRestore $wpfReason
-    $wpfPhases += New-NotStarted "build" $wpfBuild $wpfReason
-}
-$wpfPassed = $wpfAvailable -and @($wpfPhases | Where-Object status -ne "passed").Count -eq 0
 
 $browserReason = "prerequisite-unavailable:$($browserSnapshot.missing -join '+')"
 $browserCompilePhases = @()
@@ -508,7 +479,6 @@ $browserPublishPassed = $browserCompilePassed -and @($browserPublishPhases | Whe
 
 $probes = @(
     [ordered]@{ id="public-control-runtime"; kind="runtime"; availability=if($publicAvailable){"available"}else{"unavailable"}; status=if($publicPassed){"passed"}elseif($publicAvailable){"failed"}else{"unavailable"}; prerequisite=$publicSnapshot; phases=$publicPhases },
-    [ordered]@{ id="wpf-control-build"; kind="compile"; availability=if($wpfAvailable){"available"}else{"unavailable"}; status=if($wpfPassed){"passed"}elseif($wpfAvailable){"failed"}else{"unavailable"}; prerequisite=$wpfSnapshot; phases=$wpfPhases },
     [ordered]@{ id="browser-control-compile"; kind="compile"; availability=if($browserAvailable){"available"}else{"unavailable"}; status=if($browserCompilePassed){"passed"}elseif($browserAvailable){"failed"}else{"unavailable"}; prerequisite=$browserSnapshot; phases=$browserCompilePhases },
     [ordered]@{ id="browser-control-trimmed-publish"; kind="publish"; availability=if($browserAvailable){"available"}else{"unavailable"}; status=if($browserPublishPassed){"passed"}elseif(-not $browserAvailable){"unavailable"}elseif(-not $browserCompilePassed){"blocked"}else{"failed"}; prerequisite=$browserSnapshot; phases=$browserPublishPhases })
 
@@ -524,7 +494,6 @@ $capabilities = @(
     @("control-dotnet10-windows","Windows .NET 10","Mosaica.Control model/lifecycle","preview",@("tests/Mosaica.Control.Tests","public-control-runtime"),@("not packable","release pending P8-2..P8-5")),
     @("avalonia-windows","Windows desktop","interactive Avalonia adapter","preview",@("tests/Mosaica.UI.Avalonia.Tests"),@("only Windows runtime verified","current sample non-canonical")),
     @("headless-windows","Windows desktop/server process","in-process Skia PNG result","preview",@("tests/Mosaica.Hosting.Skia.Tests"),@("no CLI/server/Kitty transport")),
-    @("wpf-windows","Windows net10.0-windows","public Control consumption",$decision.wpfStatus,@("wpf-control-build"),@("no WPF adapter/render/input runtime")),
     @("avalonia-macos","macOS","interactive adapter","not-tested",@("tests/PlatformProbes/probe-results.json"),@("no macOS execution evidence","next owner P10")),
     @("avalonia-linux","Linux","interactive adapter","not-tested",@("tests/PlatformProbes/probe-results.json"),@("no Linux execution evidence","next owner P10")),
     @("avalonia-ios","iOS","interactive adapter","not-tested",@("platform-support.json#risks"),@("Desktop adapter/package is not a mobile proof","next owner P10")),

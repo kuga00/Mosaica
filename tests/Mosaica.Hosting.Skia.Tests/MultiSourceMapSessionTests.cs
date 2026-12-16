@@ -295,7 +295,10 @@ public sealed class MultiSourceMapSessionTests
         session.SetContent(context.Style, new StyleRuntimeBinding(context, new FoundGlyphResolver()),
             [new(new CompositeSourceIdentity(Guid.NewGuid(), "a"), new LineGeometrySource("a"))]);
         session.Start();
-        using var old = await AcquireAsync(session, f => f.IsComplete && f.LabelPlanForTesting.Placements.Count > 0);
+        // Asset readiness can precede line-phase admission when an invalidation arrives mid-build.
+        using var old = await AcquireAsync(session, f => f.IsComplete
+            && f.LabelPlanForTesting.Placements.Count > 0
+            && session.CurrentLinePhaseTokenForTesting is not null);
         var token = Assert.IsType<LinePhasePresentationToken>(session.CurrentLinePhaseTokenForTesting);
         var runtime = session.RuntimeForTesting;
         var branch = Assert.Single(session.BranchesForTesting);
@@ -314,7 +317,9 @@ public sealed class MultiSourceMapSessionTests
         try { Assert.Null(session.TryAcquireFrame()); }
         finally { session.BeforeCompositePointPlanForTesting = null; }
         Assert.True(invoked);
-        using var current = await AcquireAsync(session, f => f.IsComplete && f.Viewport == At(.5) && f.LabelPlanForTesting.Placements.Count > 0);
+        using var current = await AcquireAsync(session, f => f.IsComplete && f.Viewport == At(.5)
+            && f.LabelPlanForTesting.Placements.Count > 0
+            && session.CurrentLinePhaseTokenForTesting is not null);
         Assert.NotSame(token, session.CurrentLinePhaseTokenForTesting);
         Assert.NotSame(old.LabelPlanForTesting, current.LabelPlanForTesting);
         Assert.Equal(start, old.Viewport);

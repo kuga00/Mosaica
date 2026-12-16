@@ -2094,6 +2094,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
     {
         _clickPress = null;
+        var resumedRelease = ordinaryRelease ? _resumedDrag : null;
         EndResumedDrag(keepPreview: ordinaryRelease);
         if (!ordinaryRelease || _compositionHandler?.PressHold is { HasMoved: false }) ClearPressPresentationHold();
         CancelDoubleClickCandidate();
@@ -2141,6 +2142,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _inputInteraction.EndPan();
         _panFinalFramePending = hadPreview && _panPreviewImage is not null;
         _panFinalCamera = new MapCamera(finalInputCenter ?? _panPreviewCenter ?? Center, Zoom);
+        // A round trip can release at the stopped camera without issuing a new frame.
+        // RetryAcquisition checks the full request key before advancing the sequence.
+        if (resumedRelease?.DiscardedRequest is { } discarded
+            && ReferenceEquals(resumedRelease.Adapter, _presentationAdapter)
+            && _panFinalCamera == discarded.Snapshot.Camera)
+            resumedRelease.Adapter.RetryAcquisition(discarded);
         _panPreviewMovementDisabled = false;
         _panInputCenter = null;
         _activePointer = null;

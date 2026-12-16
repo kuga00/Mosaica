@@ -5,6 +5,7 @@ using Avalonia.Headless;
 using Avalonia.Input;
 using Mosaica.Control;
 using Mosaica.Core;
+using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using SkiaSharp;
 
@@ -884,6 +885,55 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Null(ControlField("_panInputCenter").GetValue(f.Control));
             Assert.Equal(input, f.Adapter.InputSequenceForTesting);
             Assert.Null(f.Control.PanPreviewImageForTesting);
+        });
+
+    [Fact]
+    public Task ResumedDragNoOpReleaseRestoresCompletedFrame() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create();
+            f.ReleaseFast(delta: 4);
+            f.Clock.Step(40);
+            Assert.True(f.Render());
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+            f.Window.MouseDown(new Point(100, 160), MouseButton.Left);
+            var stop = f.Adapter.InputSequenceForTesting;
+            await Eventually(() => f.Adapter.SnapshotForTesting?.InputOriginSequence == stop);
+            var stopped = f.Model.Snapshot;
+            var built = false;
+            f.Control.OrdinaryCandidateBuiltForTesting = candidate =>
+                built = candidate.Identity.IsComplete && candidate.Snapshot.InputOriginSequence == stop;
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = null;
+            f.Render();
+            var worker = Assert.IsAssignableFrom<Task>(f.Control.HeldTaskForTesting);
+            // Keep dispatcher renders from adopting the stopped frame before the first move.
+            var transfer = ControlField("_adapterTransferInProgress");
+            transfer.SetValue(f.Control, true);
+            try
+            {
+                await worker.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(built);
+                f.Window.MouseMove(new Point(116, 160));
+            }
+            finally { transfer.SetValue(f.Control, false); }
+            Assert.NotNull(ControlField("_resumedDrag").GetValue(f.Control));
+            var request = f.Adapter.GetAcquisitionRequest();
+            f.Render();
+            Assert.Null(f.Control.HeldTaskForTesting);
+            f.Window.MouseMove(new Point(100, 160));
+            f.Render();
+            Assert.Equal(request, f.Adapter.GetAcquisitionRequest());
+            Assert.Null(f.Adapter.PanBufferGenerationForTesting);
+            var release = new TaskCompletionSource<HostingInputOriginResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            f.Adapter.BeforeInputOriginResultForTesting = value => release.TrySetResult(value);
+            f.Window.MouseUp(new Point(100, 160), MouseButton.Left);
+            Assert.Equal(stop + 1, f.Adapter.InputSequenceForTesting);
+            Assert.Equal(HostingInputOriginOutcome.NoOp, (await release.Task.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
+            Assert.Same(stopped, f.Model.Snapshot);
+            await Eventually(() => f.Render()
+                && f.Control.AdapterAcceptedSnapshotForTesting?.InputOriginSequence == stop
+                && f.Control.AdapterFrameIdentityForTesting is { IsComplete: true });
+            Assert.Same(stopped, f.Model.Snapshot);
         });
 
     [Fact]

@@ -14,6 +14,7 @@ public sealed partial class MapControl
         MapSnapshot Basis, ulong StopInput, MapCamera StopCamera, PanPreviewDisplayEligibility Eligibility)
     {
         internal LngLat? PendingCenter;
+        internal AvaloniaMapPresentationAdapter.AcquisitionRequest? DiscardedRequest;
         internal bool Posted;
         internal bool WaitingForCapacity;
         internal bool NeedsFreshSubmission;

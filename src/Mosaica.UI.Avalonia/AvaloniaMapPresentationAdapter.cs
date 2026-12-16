@@ -2507,6 +2507,13 @@ public sealed partial class MapControl
 
         if (resumed is not null)
         {
+            // Resumed drags bypass ordinary adoption. Drain the old worker so the
+            // pending center can be posted, but keep drawing the drag preview.
+            if (TryTakeHeldFrame(out var obsolete) && obsolete is not null)
+            {
+                resumed.DiscardedRequest = _lastWorkerRequest;
+                obsolete.Frame.Dispose();
+            }
             RenderResumedDrag(context, resumed);
             return true;
         }

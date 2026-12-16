@@ -41,7 +41,7 @@ public sealed class SampleRawCaptureTests
     {
         using var files = CaptureFiles.Create();
         var output = files.PathFor("complete.jsonl");
-        var capture = new SampleRawCapture(output, 100);
+        var capture = files.OpenCapture(output, 100);
         capture.SetCollectionStartTick(110);
         capture.Record(Event("CameraCommitted", 115));
         capture.MarkStopped(120);
@@ -108,7 +108,7 @@ public sealed class SampleRawCaptureTests
     {
         using var files = CaptureFiles.Create();
         var output = files.PathFor("ledger.jsonl");
-        var capture = new SampleRawCapture(output, 100);
+        var capture = files.OpenCapture(output, 100);
         capture.SetCollectionStartTick(110);
         capture.MarkStopped(120);
         var ledger = new SampleRawLedgerSnapshot(
@@ -153,32 +153,36 @@ public sealed class SampleRawCaptureTests
         var lineBytes = SampleRawCapture.SerializeEvent(value).Length;
 
         var countOutput = files.PathFor("count-boundary.jsonl");
-        var countCapture = new SampleRawCapture(
+        var countCapture = files.OpenCapture(
             countOutput,
             100,
             new SampleRawCaptureLimits(MaxEvents: 2));
         countCapture.Record(value);
         countCapture.Record(value);
         countCapture.Record(value);
-        Assert.Equal(2, countCapture.EventCount);
-        Assert.Equal(1, countCapture.RejectedEventCount);
+        var countAccepted = countCapture.EventCount;
+        var countRejected = countCapture.RejectedEventCount;
         var countResult = await CompleteAsync(countCapture);
+        Assert.Equal(2, countAccepted);
+        Assert.Equal(1, countRejected);
         Assert.False(countResult.IsValid);
         Assert.Equal("event-limit", countResult.InvalidReason);
         Assert.Equal(2, countResult.EventCount);
         Assert.Equal(1, countResult.RejectedEventCount);
 
         var totalOutput = files.PathFor("total-boundary.jsonl");
-        var totalCapture = new SampleRawCapture(
+        var totalCapture = files.OpenCapture(
             totalOutput,
             100,
             new SampleRawCaptureLimits(MaxEvents: 3, MaxEventBytesTotal: 2 * lineBytes));
         totalCapture.Record(value);
         totalCapture.Record(value);
         totalCapture.Record(value);
-        Assert.Equal(2, totalCapture.EventCount);
-        Assert.Equal(1, totalCapture.RejectedEventCount);
+        var totalAccepted = totalCapture.EventCount;
+        var totalRejected = totalCapture.RejectedEventCount;
         var totalResult = await CompleteAsync(totalCapture);
+        Assert.Equal(2, totalAccepted);
+        Assert.Equal(1, totalRejected);
         Assert.False(totalResult.IsValid);
         Assert.Equal("event-limit", totalResult.InvalidReason);
         Assert.Equal(2, totalResult.EventCount);
@@ -203,7 +207,7 @@ public sealed class SampleRawCaptureTests
         Assert.Equal(eventByteLimit + 1, SampleRawCapture.SerializeEvent(plusOne).Length);
 
         var acceptedOutput = files.PathFor("event-exact.jsonl");
-        var accepted = new SampleRawCapture(
+        var accepted = files.OpenCapture(
             acceptedOutput,
             100,
             new SampleRawCaptureLimits(MaxEvents: 1, MaxEventBytes: eventByteLimit, MaxEventBytesTotal: eventByteLimit));
@@ -214,7 +218,7 @@ public sealed class SampleRawCaptureTests
         Assert.Equal(0, acceptedResult.RejectedEventCount);
 
         var rejectedOutput = files.PathFor("event-plus-one.jsonl");
-        var rejected = new SampleRawCapture(
+        var rejected = files.OpenCapture(
             rejectedOutput,
             100,
             new SampleRawCaptureLimits(MaxEvents: 1, MaxEventBytes: eventByteLimit, MaxEventBytesTotal: eventByteLimit + 1));
@@ -233,7 +237,7 @@ public sealed class SampleRawCaptureTests
         var value = Event("CameraCommitted", 115);
         var eventBytes = SampleRawCapture.SerializeEvent(value).Length;
         var baselinePath = files.PathFor("budget-baseline.jsonl");
-        var baseline = new SampleRawCapture(baselinePath, 100);
+        var baseline = files.OpenCapture(baselinePath, 100);
         baseline.Record(value);
         await CompleteAsync(baseline);
         var baselineLines = File.ReadAllLines(baselinePath, Encoding.UTF8);
@@ -247,7 +251,7 @@ public sealed class SampleRawCaptureTests
             MaxFooterBytes: footerBytes);
 
         var exactPath = files.PathFor("exact-all-budgets.jsonl");
-        var exact = new SampleRawCapture(exactPath, 100, exactLimits);
+        var exact = files.OpenCapture(exactPath, 100, exactLimits);
         exact.Record(value);
         var exactResult = await CompleteAsync(exact);
         Assert.True(exactResult.IsValid);
@@ -255,7 +259,7 @@ public sealed class SampleRawCaptureTests
         Assert.Equal(File.ReadAllBytes(exactPath).LongLength, exactResult.FileBytes);
 
         var headerPlusOnePath = files.PathFor("header-plus-one.jsonl");
-        var headerPlusOne = new SampleRawCapture(
+        var headerPlusOne = files.OpenCapture(
             headerPlusOnePath,
             100,
             exactLimits with { MaxHeaderBytes = headerBytes - 1 });
@@ -266,7 +270,7 @@ public sealed class SampleRawCaptureTests
         Assert.DoesNotContain("footer", File.ReadAllLines(headerPlusOne.StagingPath, Encoding.UTF8));
 
         var footerPlusOnePath = files.PathFor("footer-plus-one.jsonl");
-        var footerPlusOne = new SampleRawCapture(
+        var footerPlusOne = files.OpenCapture(
             footerPlusOnePath,
             100,
             exactLimits with { MaxFooterBytes = footerBytes - 1 });
@@ -282,39 +286,45 @@ public sealed class SampleRawCaptureTests
     {
         using var files = CaptureFiles.Create();
         var output = files.PathFor("timeout.jsonl");
-        var capture = new SampleRawCapture(output, 100);
+        var capture = files.OpenCapture(output, 100);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var release = new ManualResetEventSlim();
-        var delayedCallback = Task.Run(() =>
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delayedCallback = Task.Run(async () =>
         {
             entered.TrySetResult();
-            release.Wait();
+            await release.Task;
             capture.Record(Event("late-event", 130));
         });
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        var reader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var ledgerWasRead = false;
+        byte[] bytesBeforeLateCallback;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var reader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var ledgerWasRead = false;
 
-        var result = await capture.FinalizeForTestingAsync(
-            reader.Task,
-            () =>
-            {
-                ledgerWasRead = true;
-                return EmptyLedger;
-            }).WaitAsync(TimeSpan.FromSeconds(2));
+            var result = await capture.FinalizeForTestingAsync(
+                reader.Task,
+                () =>
+                {
+                    ledgerWasRead = true;
+                    return EmptyLedger;
+                }).WaitAsync(TimeSpan.FromSeconds(2));
 
-        Assert.False(File.Exists(output));
-        var bytesBeforeLateCallback = File.ReadAllBytes(capture.StagingPath);
-        var lines = File.ReadAllLines(capture.StagingPath, Encoding.UTF8);
-        Assert.False(result.FileCompleted);
-        Assert.False(result.IsValid);
-        Assert.Equal("drain-timeout", result.InvalidReason);
-        Assert.False(ledgerWasRead);
-        Assert.Equal(new[] { "header", "invalid" }, lines.Select(ReadType));
-        Assert.DoesNotContain("footer", lines);
-
-        release.Set();
-        await delayedCallback.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.False(File.Exists(output));
+            bytesBeforeLateCallback = File.ReadAllBytes(capture.StagingPath);
+            var lines = File.ReadAllLines(capture.StagingPath, Encoding.UTF8);
+            Assert.False(result.FileCompleted);
+            Assert.False(result.IsValid);
+            Assert.Equal("drain-timeout", result.InvalidReason);
+            Assert.False(ledgerWasRead);
+            Assert.Equal(new[] { "header", "invalid" }, lines.Select(ReadType));
+            Assert.DoesNotContain("footer", lines);
+        }
+        finally
+        {
+            release.SetResult();
+            await delayedCallback.WaitAsync(TimeSpan.FromSeconds(2));
+        }
         Assert.Equal(bytesBeforeLateCallback, File.ReadAllBytes(capture.StagingPath));
     }
 
@@ -323,7 +333,7 @@ public sealed class SampleRawCaptureTests
     {
         using var files = CaptureFiles.Create();
         var output = files.PathFor("reader-completes-after-observation.jsonl");
-        var capture = new SampleRawCapture(output, 100);
+        var capture = files.OpenCapture(output, 100);
         var reader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var ledgerWasRead = false;
 
@@ -363,7 +373,7 @@ public sealed class SampleRawCaptureTests
             output,
             100,
             limits: null,
-            openOutput: stagePath => stream = new FaultingCloseFileStream(stagePath, failurePoint));
+            openOutput: stagePath => stream = files.Track(new FaultingCloseFileStream(stagePath, failurePoint)));
         var result = await CompleteAsync(capture);
 
         Assert.NotNull(stream);
@@ -387,7 +397,7 @@ public sealed class SampleRawCaptureTests
             output,
             100,
             limits: null,
-            openOutput: CreateStagingFile,
+            openOutput: files.TrackOutput,
             publishStartedForTesting: () =>
             {
                 publishStarted.TrySetResult();
@@ -430,7 +440,7 @@ public sealed class SampleRawCaptureTests
                     path,
                     tick,
                     limits: null,
-                    openOutput: CreateStagingFile,
+                    openOutput: files.TrackOutput,
                     publishStartedForTesting: () =>
                     {
                         publishStarted.TrySetResult();
@@ -472,7 +482,7 @@ public sealed class SampleRawCaptureTests
     {
         using var files = CaptureFiles.Create();
         var output = files.PathFor("late-collision.jsonl");
-        var capture = new SampleRawCapture(output, 100);
+        var capture = files.OpenCapture(output, 100);
         var original = Encoding.UTF8.GetBytes("created-after-capture-start\n");
         File.WriteAllBytes(output, original);
 
@@ -496,7 +506,7 @@ public sealed class SampleRawCaptureTests
             output,
             100,
             limits: null,
-            openOutput: stagePath => writer = new BlockingWriteFileStream(stagePath));
+            openOutput: stagePath => writer = files.Track(new BlockingWriteFileStream(stagePath)));
 
         var finalization = CompleteAsync(capture);
         try
@@ -536,7 +546,7 @@ public sealed class SampleRawCaptureTests
                     path,
                     tick,
                     limits: null,
-                    openOutput: stagePath => writer = new BlockingFlushFileStream(stagePath)));
+                    openOutput: stagePath => writer = files.Track(new BlockingFlushFileStream(stagePath))));
 
             window.Show();
             try
@@ -611,7 +621,7 @@ public sealed class SampleRawCaptureTests
     {
         using var files = CaptureFiles.Create();
         var startupOutput = files.PathFor("startup-failure.jsonl");
-        var startupCapture = new SampleRawCapture(startupOutput, 100);
+        var startupCapture = files.OpenCapture(startupOutput, 100);
         var startup = await CompleteAsync(startupCapture, "startup-failure");
         Assert.False(File.Exists(startupOutput));
         Assert.False(startup.FileCompleted);
@@ -625,7 +635,7 @@ public sealed class SampleRawCaptureTests
         }
 
         var missingReaderOutput = files.PathFor("missing-reader.jsonl");
-        var missingReaderCapture = new SampleRawCapture(missingReaderOutput, 100);
+        var missingReaderCapture = files.OpenCapture(missingReaderOutput, 100);
         var missingReader = await missingReaderCapture.FinalizeAsync(null)
             .WaitAsync(TimeSpan.FromSeconds(2));
         Assert.False(File.Exists(missingReaderOutput));
@@ -642,7 +652,7 @@ public sealed class SampleRawCaptureTests
     {
         using var files = CaptureFiles.Create();
         var headerOutput = files.PathFor("header-limit.jsonl");
-        var headerCapture = new SampleRawCapture(
+        var headerCapture = files.OpenCapture(
             headerOutput,
             100,
             new SampleRawCaptureLimits(MaxHeaderBytes: 1));
@@ -653,7 +663,7 @@ public sealed class SampleRawCaptureTests
         Assert.DoesNotContain("footer", File.ReadAllLines(headerCapture.StagingPath));
 
         var footerOutput = files.PathFor("footer-limit.jsonl");
-        var footerCapture = new SampleRawCapture(
+        var footerCapture = files.OpenCapture(
             footerOutput,
             100,
             new SampleRawCaptureLimits(MaxFooterBytes: 1));
@@ -719,6 +729,19 @@ public sealed class SampleRawCaptureTests
 
     private sealed class CaptureFiles : IDisposable
     {
+        private readonly List<Stream> _streams = new();
+
+        internal SampleRawCapture OpenCapture(string path, long tick, SampleRawCaptureLimits? limits = null) =>
+            new(path, tick, limits, TrackOutput);
+
+        internal Stream TrackOutput(string path) => Track(CreateStagingFile(path));
+
+        internal T Track<T>(T stream) where T : Stream
+        {
+            _streams.Add(stream);
+            return stream;
+        }
+
         private CaptureFiles(string directoryPath) => DirectoryPath = directoryPath;
 
         internal string DirectoryPath { get; }
@@ -734,9 +757,18 @@ public sealed class SampleRawCaptureTests
 
         public void Dispose()
         {
-            try { Directory.Delete(DirectoryPath, recursive: true); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            // Finalization normally closes these. A failed test may never reach it.
+            foreach (var stream in _streams)
+                stream.Dispose();
+            for (var attempt = 0; ; attempt++)
+            {
+                try { Directory.Delete(DirectoryPath, recursive: true); return; }
+                catch (DirectoryNotFoundException) { return; }
+                catch (Exception ex) when (attempt < 20 && ex is IOException or UnauthorizedAccessException)
+                {
+                    Thread.Sleep(50);
+                }
+            }
         }
     }
 

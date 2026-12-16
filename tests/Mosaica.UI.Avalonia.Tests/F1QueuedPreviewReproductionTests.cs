@@ -12,7 +12,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
-    // The 544481e C witness and result are retained under artifacts/l4-f1-s2/.
+    // The original C reproduction used commit 544481e.
     // Keep its real drag/release, but now assert one selected pair on either side.
     [Fact]
     public Task F1Composition_ReleasedPreviewRemainsUntilReplacementMessageApplies() =>

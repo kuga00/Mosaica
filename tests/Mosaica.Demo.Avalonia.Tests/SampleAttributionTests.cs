@@ -1076,14 +1076,7 @@ public sealed class SampleAttributionTests
 
         var workspace = Path.Combine(Path.GetTempPath(), "mosaica-p8-process-supervision-" + Guid.NewGuid().ToString("N"));
         Assert.False(Directory.Exists(workspace));
-        Directory.CreateDirectory(workspace);
         var script = Path.Combine(workspace, "sleep-with-child.ps1");
-        File.WriteAllText(script, """
-            $ErrorActionPreference = 'Stop'
-            $child = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 60') -PassThru
-            Write-Output ("child-pid=" + $child.Id)
-            Start-Sleep -Seconds 60
-            """);
 
         using var unrelated = new Process
         {
@@ -1099,7 +1092,7 @@ public sealed class SampleAttributionTests
         unrelated.StartInfo.ArgumentList.Add("-NoProfile");
         unrelated.StartInfo.ArgumentList.Add("-Command");
         unrelated.StartInfo.ArgumentList.Add("Start-Sleep -Seconds 60");
-        Assert.True(unrelated.Start());
+        var unrelatedStarted = false;
 
         using var process = new Process
         {
@@ -1119,9 +1112,17 @@ public sealed class SampleAttributionTests
         Task<string>? stderr = null;
         Task<HashSet<int>>? treeObserver = null;
         var processStarted = false;
-        var assertionsPassed = false;
+        var failures = new List<Exception>();
+        Directory.CreateDirectory(workspace);
         try
         {
+            File.WriteAllText(script, """
+                $ErrorActionPreference = 'Stop'
+                $child = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 60') -PassThru
+                Write-Output ("child-pid=" + $child.Id)
+                Start-Sleep -Seconds 60
+                """);
+            Assert.True(unrelatedStarted = unrelated.Start());
             Assert.True(processStarted = process.Start());
             stderr = process.StandardError.ReadToEndAsync();
             treeObserver = ProcessTreeSupervisor.ObserveDescendantsUntilExitAsync(process);
@@ -1145,41 +1146,44 @@ public sealed class SampleAttributionTests
                 "Terminal cleanup must retire the root, descendants, and job state for the captured identity.");
             Assert.False(unrelated.HasExited,
                 "The sibling process must not be killed as part of the supervised process tree.");
-            assertionsPassed = true;
         }
+        catch (Exception ex) { failures.Add(ex); }
         finally
         {
-            if (processStarted)
-            {
-                var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
-                if (!cleanup.Completed)
-                    throw new Xunit.Sdk.XunitException($"Fixture process cleanup failed: {cleanup.ErrorMessage}");
-            }
-            if (!unrelated.HasExited)
-            {
-                var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(unrelated, ProcessTreeCleanupWatchdog);
-                if (!cleanup.Completed)
-                    throw new Xunit.Sdk.XunitException($"Sibling process cleanup failed: {cleanup.ErrorMessage}");
-            }
             try
             {
-                for (var attempt = 0; Directory.Exists(workspace); attempt++)
+                if (processStarted)
+                {
+                    var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(process, ProcessTreeCleanupWatchdog, treeObserver);
+                    Assert.True(cleanup.Completed, $"Fixture process cleanup failed: {cleanup.ErrorMessage}");
+                }
+            }
+            catch (Exception ex) { failures.Add(ex); }
+            try
+            {
+                if (unrelatedStarted && !unrelated.HasExited)
+                {
+                    var cleanup = await ProcessTreeSupervisor.StopAndAwaitAsync(unrelated, ProcessTreeCleanupWatchdog);
+                    Assert.True(cleanup.Completed, $"Sibling process cleanup failed: {cleanup.ErrorMessage}");
+                }
+            }
+            catch (Exception ex) { failures.Add(ex); }
+            try
+            {
+                for (var attempt = 0; ; attempt++)
                 {
                     try { Directory.Delete(workspace, recursive: true); break; }
-                    catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 && attempt < 20)
+                    catch (DirectoryNotFoundException) { break; }
+                    catch (Exception ex) when (attempt < 20 && ex is IOException or UnauthorizedAccessException)
                     { await Task.Delay(50); }
                 }
             }
-            catch (IOException ex) when (!assertionsPassed)
-            {
-                // Do not replace the product assertion with a fixture cleanup error.
-                Console.Error.WriteLine($"Test fixture cleanup also failed: {ex.Message}");
-            }
-            catch (IOException ex)
-            {
-                throw new IOException("Test fixture cleanup failed after the process assertions passed.", ex);
-            }
+            catch (Exception ex) { failures.Add(ex); }
         }
+        if (failures.Count == 1)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        if (failures.Count > 1)
+            throw new AggregateException(failures);
         Assert.False(Directory.Exists(workspace));
     }
 

@@ -65,9 +65,7 @@ Both must pass. Earlier 14-package results below are historical evidence only.
   not establish camera-dependent visual changes or performance acceptance.
   The run used `8922b1f` plus four uncommitted files; their recorded SHA-256
   values match the changes subsequently saved in `7996b0f`. This was not a
-  rerun from a checkout of `7996b0f`. Evidence is local/ignored:
-  `artifacts/desktop-probe-clean-20261029/` (`execution.log`, `RESULT.md`,
-  `result/desktop-probe-summary.json`, `result/semantic-record.json`). This
+  rerun from a checkout of `7996b0f`. The local logs are not included. This
   local result does not replace hosted OS evidence, select a candidate, or
   promote support; the historical runs and hold above remain unchanged.
 - [ ] **Hosted Windows follow-up (2026-10-29)** — Windows-only run

@@ -225,6 +225,22 @@ public sealed class PlatformArchitectureFreezeTests
         Assert.Contains("Grpc.Tools=2.83.0", runner, StringComparison.Ordinal);
         Assert.Contains("gateCode = 86", runner, StringComparison.Ordinal);
         Assert.DoesNotContain("Resolve-Path $DotNet", runner, StringComparison.Ordinal);
+        var config = File.ReadAllText(Path.Combine(root, "tests", "PlatformProbes", "NuGet.offline.config"));
+        Assert.Equal(2, Regex.Matches(config, "<clear />", RegexOptions.CultureInvariant).Count);
+        Assert.False(Directory.Exists(Path.Combine(root, "artifacts", "unit-f", "browser-publish")));
+    }
+
+    private sealed class WindowsPowerShellFactAttribute : FactAttribute
+    {
+        public WindowsPowerShellFactAttribute()
+        {
+            if (!OperatingSystem.IsWindows()) Skip = "Platform probe fixtures require pwsh on Windows.";
+        }
+    }
+
+    [WindowsPowerShellFact]
+    public void ProbeRunnerResolvesDotNetAndChecksPreflightAndPublishGates()
+    {
         var resolvedDefault = ResolveDotNet(null);
         Assert.EndsWith("dotnet.exe", resolvedDefault, StringComparison.OrdinalIgnoreCase);
         var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
@@ -232,10 +248,6 @@ public sealed class PlatformArchitectureFreezeTests
         var explicitDotNet = Path.Combine(dotnetRoot!, "dotnet.exe");
         Assert.True(File.Exists(explicitDotNet));
         Assert.Equal(Path.GetFullPath(explicitDotNet), ResolveDotNet(explicitDotNet), ignoreCase: true);
-        var config = File.ReadAllText(Path.Combine(root, "tests", "PlatformProbes", "NuGet.offline.config"));
-        Assert.Equal(2, Regex.Matches(config, "<clear />", RegexOptions.CultureInvariant).Count);
-        Assert.False(Directory.Exists(Path.Combine(root, "artifacts", "unit-f", "browser-publish")));
-
         AssertPreflight(["sdk-10", "pack-10", "package-1"], new JsonObject
         {
             ["sdk-10"] = true, ["pack-10"] = true, ["package-1"] = true,
@@ -312,7 +324,7 @@ public sealed class PlatformArchitectureFreezeTests
     }
 
     [Fact]
-    public void A11_DecisionFixtureCoversEveryAllowedBlockedAndInvalidBranch()
+    public void A11_ProbeRunnerDefinesBrowserPrerequisitesAndCleanup()
     {
         var runner = File.ReadAllText(Path.Combine(Root(), "tests", "PlatformProbes", "Invoke-PlatformProbes.ps1"));
         Assert.DoesNotContain("Browser prerequisites were detected", runner, StringComparison.Ordinal);
@@ -326,6 +338,11 @@ public sealed class PlatformArchitectureFreezeTests
         Assert.Contains("\"workload-manifest-mono-toolchain-10.0.110\"", runner, StringComparison.Ordinal);
         Assert.Contains("\"microsoft.net.runtime.emscripten.sdk.net10-10.0.10\"", runner, StringComparison.Ordinal);
 
+    }
+
+    [WindowsPowerShellFact]
+    public void A11_DecisionFixtureCoversEveryAllowedBlockedAndInvalidBranch()
+    {
         var original = JsonNode.Parse(File.ReadAllText(Path.Combine(Root(), "tests", "PlatformProbes", "probe-results.json")))!;
         AssertDecision(original.DeepClone(), "not-tested", true);
 

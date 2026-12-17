@@ -98,7 +98,7 @@ public sealed class PublicApiAllowlistTests
         var root = FindRepositoryRoot();
         static string[] References(string path) => XDocument.Load(path)
             .Descendants("ProjectReference")
-            .Select(static element => Path.GetFileNameWithoutExtension((string)element.Attribute("Include")!))
+            .Select(static element => Path.GetFileNameWithoutExtension(element.Attribute("Include")!.Value.Replace('\\', '/')))
             .Order(StringComparer.Ordinal)
             .ToArray();
 

@@ -5,9 +5,25 @@ using Mosaica.UI.Avalonia;
 
 namespace Mosaica.Demo.Avalonia.Tests;
 
+internal sealed class WindowsPowerShellFactAttribute : FactAttribute
+{
+    public WindowsPowerShellFactAttribute()
+    {
+        if (!OperatingSystem.IsWindows()) Skip = "Requires pwsh or powershell.exe on Windows.";
+    }
+}
+
+internal sealed class WindowsPowerShellTheoryAttribute : TheoryAttribute
+{
+    public WindowsPowerShellTheoryAttribute()
+    {
+        if (!OperatingSystem.IsWindows()) Skip = "Raw timing inspection requires powershell.exe on Windows.";
+    }
+}
+
 public sealed class R0RenderTimingRawTests
 {
-    [Theory]
+    [WindowsPowerShellTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task AbortedDrawRoundTripsWithoutBecomingSuccessfulTiming(bool wrongFault)
@@ -31,7 +47,7 @@ public sealed class R0RenderTimingRawTests
         finally { Directory.Delete(directory, true); }
     }
 
-    [Fact]
+    [WindowsPowerShellFact]
     public async Task R0_C1_UninstrumentedLegacyTerminalReportsMissingNotZero()
     {
         var (directory, path, records) = await CreateRaw();
@@ -47,7 +63,7 @@ public sealed class R0RenderTimingRawTests
         finally { Directory.Delete(directory, true); }
     }
 
-    [Theory]
+    [WindowsPowerShellTheory]
     [InlineData(1)]
     [InlineData(2)]
     [InlineData(3)]
@@ -82,7 +98,7 @@ public sealed class R0RenderTimingRawTests
         finally { Directory.Delete(directory, true); }
     }
 
-    [Theory]
+    [WindowsPowerShellTheory]
     [InlineData("negative")]
     [InlineData("total")]
     [InlineData("type")]
@@ -118,7 +134,7 @@ public sealed class R0RenderTimingRawTests
         finally { Directory.Delete(directory, true); }
     }
 
-    [Theory]
+    [WindowsPowerShellTheory]
     [InlineData("noop")]
     [InlineData("fault")]
     [InlineData("incomplete")]
@@ -158,7 +174,7 @@ public sealed class R0RenderTimingRawTests
 
     private static readonly string[] GeometryFields = ["geometryTimingValid", "geometryPrepareTicks", "geometryDrawTicks", "geometryCleanupTicks", "geometryPrepareCount", "geometryDrawCount", "geometryCleanupCount"];
 
-    [Theory]
+    [WindowsPowerShellTheory]
     [InlineData("normal")]
     [InlineData("invalid-clock")]
     [InlineData("missing")]

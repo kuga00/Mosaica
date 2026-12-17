@@ -1069,11 +1069,9 @@ public sealed class SampleAttributionTests
         PublicationBoundary.AssertPackageReadmeText("PACKAGE_README.md", readme);
     }
 
-    [Fact]
+    [WindowsPowerShellFact]
     public async Task ProcessSupervisor_TimeoutAwaitsChildTreeAndWorkspaceCleanup()
     {
-        if (!OperatingSystem.IsWindows()) return;
-
         var workspace = Path.Combine(Path.GetTempPath(), "mosaica-p8-process-supervision-" + Guid.NewGuid().ToString("N"));
         Assert.False(Directory.Exists(workspace));
         var script = Path.Combine(workspace, "sleep-with-child.ps1");
@@ -1349,6 +1347,8 @@ public sealed class SampleAttributionTests
 
         public async Task InitializeAsync()
         {
+            // xUnit initializes the shared fixture even for skipped package tests.
+            if (!OperatingSystem.IsWindows()) return;
             var root = RepoDirectory();
             var output = Path.Combine(Path.GetTempPath(), "mosaica-p8-5a-shared-" + Guid.NewGuid().ToString("N"));
             OutputDirectory = output;
@@ -1483,7 +1483,7 @@ public sealed class SampleAttributionTests
 
         public PackageAcceptanceTests(CanonicalPackageFixture fixture) => _fixture = fixture;
 
-        [Fact]
+        [WindowsPowerShellFact]
         public void P8_5a_A5_CanonicalScriptBuildsTheOfflinePackageConsumer()
         {
             Assert.Equal(0, _fixture.ExitCode);
@@ -1492,7 +1492,7 @@ public sealed class SampleAttributionTests
             Assert.Equal(2, _fixture.SymbolArchives.Count);
         }
 
-        [Fact]
+        [WindowsPowerShellFact]
         public void P8_5a_A5_ReleaseMarkerFollowsManifestProvenanceBranches()
         {
             var actualManifest = JsonNode.Parse(_fixture.ManifestText)!.AsObject();
@@ -1562,7 +1562,7 @@ public sealed class SampleAttributionTests
                 throw new InvalidDataException("release verification marker counts do not match manifest");
         }
 
-        [Fact]
+        [WindowsPowerShellFact]
         public void P8_5a_A5_ConsumerHasOneDirectRootAndTwoPackageClosure()
         {
             Assert.Contains("consumerRoots=1", _fixture.OutputText, StringComparison.Ordinal);
@@ -1802,7 +1802,7 @@ public sealed class SampleAttributionTests
             Assert.True(PublicationBoundary.IsSafeArchiveEntryName("lib/net10.0/"));
         }
 
-        [Fact]
+        [WindowsPowerShellFact]
         public void P8_5a_R2_DotNetAndGitInvocationSchemaIsClosed()
         {
             foreach (var (verb, count) in new[] { ("msbuild", 4), ("pack", 15), ("restore", 9), ("build", 4) })
@@ -2076,7 +2076,7 @@ public sealed class SampleAttributionTests
             Assert.Contains("if ($projectXml -match '(?i)<\\s*(ProjectReference|InternalsVisibleTo)\\b')", script, StringComparison.Ordinal);
         }
 
-        [Fact]
+        [WindowsPowerShellFact]
         public void P8_5a_A5_ConsumerArchivesHaveExactIdsVersionsAndNoSampleContent()
         {
             var root = RepoDirectory();
@@ -2097,7 +2097,7 @@ public sealed class SampleAttributionTests
             }
         }
 
-        [Fact]
+        [WindowsPowerShellFact]
         public void P8_5a_A5_ConsumerArchivesCarryReadmeLicenseAssemblyAndSymbols()
         {
             foreach (var packageId in ExpectedPackageIds)
@@ -2123,7 +2123,7 @@ public sealed class SampleAttributionTests
             }
         }
 
-        [Fact]
+        [WindowsPowerShellFact]
         public void PackageAssembliesExposeOnlyTheApprovedShippingFriends()
         {
             // Approved S7a distribution graph, independent of the pack implementation.
@@ -2224,7 +2224,7 @@ public sealed class SampleAttributionTests
                 $"{assembly} packaged Portable PDB ID does not match the packaged DLL.");
         }
 
-        [Fact]
+        [WindowsPowerShellFact]
         public void P8_5a_A5_ConsumerOutputIsOutsideRepositoryAndArchiveSetIsBounded()
         {
             Assert.False(PublicationBoundary.IsWithin(RepoDirectory(), _fixture.OutputDirectory));
@@ -2237,7 +2237,7 @@ public sealed class SampleAttributionTests
             });
         }
 
-        [Fact]
+        [WindowsPowerShellFact]
         public async Task P8B_A6_AllPackableProjectsProduceSampleFreePackagesAndSampleProducesNothing()
         {
             var root = RepoDirectory();
@@ -2302,7 +2302,7 @@ public sealed class SampleAttributionTests
             Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
     }
 
-    [Fact]
+    [WindowsPowerShellFact]
     public void P8B_A2_TrackedPublicationSurfaceIsClosedAndSyntheticClassifierHasBothSigns()
     {
         var root = RepoDirectory();

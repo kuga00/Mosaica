@@ -336,10 +336,7 @@ public sealed class SymbolPreparationRuntimeTests
     public async Task P94a_A1_A7_A8_RepeatedRuntimeDemandsAggregateByIdentityWithoutDuplicateWork()
     {
         var diagnostics = new AssetDemandDiagnostics();
-        var resolver = new FakeResolver
-        {
-            Result = StyleAssetResult.FromFound(Pbf("A", 65, [1, 2, 3, 4])),
-        };
+        var resolver = new BlockingResolver();
         var hooks = new SymbolPreparationRuntimeTestHooks { DemandDiagnostics = diagnostics };
         await using var runtime = new SymbolPreparationRuntime(
             Style("A", ""), resolver, GlyphBitmapLayout.Create(0, 0), static () => { }, testHooks: hooks);
@@ -350,6 +347,8 @@ public sealed class SymbolPreparationRuntimeTests
 
         var preparedTiles = new[] { prepared, preparedSecond };
         var firstReadiness = runtime.EnsureFrameAssetDemands(preparedTiles, 1);
+        // Release the glyph only after the runtime has sampled the pending state.
+        resolver.Complete(StyleAssetResult.FromFound(Pbf("A", 65, [1, 2, 3, 4])));
         Assert.False(firstReadiness.IsResolved);
         var firstSnapshot = diagnostics.GetSnapshot();
         Assert.Equal(1, firstSnapshot.GlyphDemandPassCount);

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using Mosaica.Style.Http;
 
@@ -114,42 +115,50 @@ public sealed class TileJsonTerminalLinearizationTests
     [Fact]
     public async Task DeadlineAndSuccess_FirstTerminalWinsInBothOrders()
     {
-        var before = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var releaseBefore = new ManualResetEventSlim();
-        var options = new TileJsonLoaderOptions(requestTimeout: TimeSpan.FromMilliseconds(50));
-        var timeoutLoader = Loader(TileJsonLoadTerminalKind.Success, new TileJsonLoaderTestHooks
+        // Complete transport inline so scheduling a delayed response cannot decide the race.
+        var transport = new TestTransport((uri, _) =>
+            ValueTask.FromResult(Response(200, uri, "{\"tiles\":[]}")));
+        var options = new TileJsonLoaderOptions(requestTimeout: TimeSpan.FromMilliseconds(500));
+        var timeoutTerminals = new ConcurrentQueue<TileJsonLoadTerminalKind>();
+        using var deadlineWon = new ManualResetEventSlim();
+        var successWaitedForDeadline = false;
+        await using var timeoutLoader = new TileJsonLoader(transport, options, testHooks: new TileJsonLoaderTestHooks
         {
             BeforeTerminal = kind =>
             {
                 if (kind != TileJsonLoadTerminalKind.Success) return;
-                before.TrySetResult();
-                Assert.True(releaseBefore.Wait(TimeSpan.FromSeconds(5)));
+                successWaitedForDeadline = deadlineWon.Wait(TimeSpan.FromSeconds(5));
             },
-        }, options);
-        var timedOut = timeoutLoader.LoadAsync(Request()).AsTask();
-        await before.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        await Task.Delay(100);
-        releaseBefore.Set();
-        await Assert.ThrowsAsync<TimeoutException>(() => timedOut);
-        await timeoutLoader.DisposeAsync();
-
-        var after = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var releaseAfter = new ManualResetEventSlim();
-        var successLoader = Loader(TileJsonLoadTerminalKind.Success, new TileJsonLoaderTestHooks
-        {
             AfterTerminal = kind =>
             {
-                if (kind != TileJsonLoadTerminalKind.Success) return;
-                after.TrySetResult();
-                Assert.True(releaseAfter.Wait(TimeSpan.FromSeconds(5)));
+                timeoutTerminals.Enqueue(kind);
+                if (kind == TileJsonLoadTerminalKind.Deadline) deadlineWon.Set();
             },
-        }, options);
-        var success = successLoader.LoadAsync(Request()).AsTask();
-        await after.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        await Task.Delay(100);
-        releaseAfter.Set();
-        Assert.NotNull(await success);
-        await successLoader.DisposeAsync();
+        });
+        await Assert.ThrowsAsync<TimeoutException>(() => timeoutLoader.LoadAsync(Request()).AsTask());
+        Assert.True(successWaitedForDeadline);
+        Assert.Equal(TileJsonLoadTerminalKind.Deadline, Assert.Single(timeoutTerminals));
+
+        // A losing deadline never reaches AfterTerminal. Observe its attempt instead.
+        var successTerminals = new ConcurrentQueue<TileJsonLoadTerminalKind>();
+        using var deadlineAttempted = new ManualResetEventSlim();
+        var deadlineObservedAfterSuccess = false;
+        await using var successLoader = new TileJsonLoader(transport, options, testHooks: new TileJsonLoaderTestHooks
+        {
+            BeforeTerminal = kind =>
+            {
+                if (kind == TileJsonLoadTerminalKind.Deadline) deadlineAttempted.Set();
+            },
+            AfterTerminal = kind =>
+            {
+                successTerminals.Enqueue(kind);
+                if (kind == TileJsonLoadTerminalKind.Success)
+                    deadlineObservedAfterSuccess = deadlineAttempted.Wait(TimeSpan.FromSeconds(5));
+            },
+        });
+        Assert.NotNull(await successLoader.LoadAsync(Request()));
+        Assert.True(deadlineObservedAfterSuccess);
+        Assert.Equal(TileJsonLoadTerminalKind.Success, Assert.Single(successTerminals));
     }
 
     [Fact]

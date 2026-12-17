@@ -18,6 +18,9 @@ namespace Mosaica.Demo.Avalonia.Tests;
 
 public sealed class SampleLifecycleTests
 {
+    // Bound headless setup/teardown, not the timing of the behavior under test.
+    internal static readonly TimeSpan WindowFixtureTimeout = TimeSpan.FromSeconds(5);
+
     [Fact]
     public Task StyleEntryDemoDrawsOverlaysAndReportsTheClickInItsTitle() => RunOnUiThread(async () =>
     {
@@ -200,7 +203,7 @@ public sealed class SampleLifecycleTests
             Layout(window, 256, 192);
             var startup = window.StartupTaskForTesting;
             Assert.NotNull(startup);
-            await startup!.WaitAsync(TimeSpan.FromSeconds(2));
+            await startup!.WaitAsync(WindowFixtureTimeout);
 
             for (var attempt = 0;
                  attempt < 100 && (window.SnapshotZoomForTesting != 16 || window.MapForTesting.Zoom != 16);
@@ -1026,15 +1029,20 @@ public sealed class SampleLifecycleTests
         RunOnUiThread(async () =>
         {
             var backend = new RecordingCompositionBackend();
-            var pendingPosts = new List<Action>();
-            var postThreads = new List<int>();
+            // Dispatcher posts arrive from worker threads while the UI drains them.
+            var pendingPosts = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+            var postThreads = new System.Collections.Concurrent.ConcurrentQueue<int>();
+            void DrainPosts()
+            {
+                while (pendingPosts.TryDequeue(out var post)) post();
+            }
             var hitTests = 0;
             var window = CreateSampleWindow(
                 backend,
                 action =>
                 {
-                    postThreads.Add(Environment.CurrentManagedThreadId);
-                    pendingPosts.Add(action);
+                    postThreads.Enqueue(Environment.CurrentManagedThreadId);
+                    pendingPosts.Enqueue(action);
                 },
                 () => hitTests++,
                 showOverlays: true);
@@ -1044,11 +1052,11 @@ public sealed class SampleLifecycleTests
                 window.Height = 320;
                 window.Show();
                 Layout(window, 480, 320);
-                await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+                await window.StartupTaskForTesting!.WaitAsync(WindowFixtureTimeout);
                 var map = window.MapForTesting;
                 // Status wraps in an Auto row. Startup completion does not mean
                 // that its layout and the model's viewport have caught up yet.
-                bool ViewportMatchesLayout() => pendingPosts.Count == 0
+                bool ViewportMatchesLayout() => pendingPosts.IsEmpty
                     && map.IsMeasureValid && map.IsArrangeValid
                     && window.SnapshotViewportWidthForTesting == map.Bounds.Width
                     && window.SnapshotViewportHeightForTesting == map.Bounds.Height;
@@ -1056,10 +1064,13 @@ public sealed class SampleLifecycleTests
                 {
                     await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
                     {
-                        DrainPendingPosts(pendingPosts);
+                        DrainPosts();
                         window.UpdateLayout();
                     }, global::Avalonia.Threading.DispatcherPriority.Background);
                     if (ViewportMatchesLayout()) break;
+                    // Pumping the UI queue alone can exhaust all 100 attempts
+                    // before the asynchronous viewport update gets CPU time.
+                    await Task.Delay(10);
                 }
                 Assert.True(ViewportMatchesLayout(), "Status layout and snapshot viewport did not converge.");
                 postThreads.Clear();
@@ -1138,7 +1149,7 @@ public sealed class SampleLifecycleTests
                 Assert.NotNull(frame);
                 Assert.True(GetRenderPassCountForTesting(map) > beforeRenders);
 
-                DrainPendingPosts(pendingPosts);
+                DrainPosts();
                 Assert.Contains("camera=", window.StatusTextForTesting, StringComparison.Ordinal);
                 postThreads.Clear();
 
@@ -1167,7 +1178,7 @@ public sealed class SampleLifecycleTests
 
                 Assert.Equal(1, backend.Resources.DiagnosticSink.PostCountForTesting);
                 Assert.All(postThreads, threadId => Assert.NotEqual(Environment.CurrentManagedThreadId, threadId));
-                DrainPendingPosts(pendingPosts);
+                DrainPosts();
                 Assert.Contains("Glyph/InvalidValue/1", window.StatusTextForTesting, StringComparison.Ordinal);
             }
             finally
@@ -2340,7 +2351,7 @@ public sealed class SampleLifecycleTests
 
         if (window.CloseTaskForTesting is { } closeTask)
         {
-            await closeTask.WaitAsync(TimeSpan.FromSeconds(2));
+            await closeTask.WaitAsync(WindowFixtureTimeout);
         }
 
         await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { });

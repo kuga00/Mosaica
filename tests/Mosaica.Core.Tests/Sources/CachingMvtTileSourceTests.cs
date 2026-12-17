@@ -214,19 +214,21 @@ public class CachingMvtTileSourceTests
         var gate = new TaskCompletionSource<MvtFetchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var inner = new FakeSource(_ => gate.Task);
         var cache = new CachingMvtTileSource(inner);
-        using var start = new ManualResetEventSlim();
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var tasks = Enumerable.Range(0, 64)
-            .Select(_ => Task.Run(async () =>
+            .Select(async _ =>
             {
-                start.Wait();
-                return await cache.FetchAsync(Tile, default);
-            }))
+                await start.Task.ConfigureAwait(false);
+                return cache.FetchAsync(Tile, default).AsTask();
+            })
             .ToArray();
-        start.Set();
-        await Task.Delay(25);
+        start.SetResult();
+        // All callers must have entered FetchAsync before the shared fetch can finish.
+        var pending = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(1, inner.Calls);
         gate.SetResult(Data());
-        var results = await Task.WhenAll(tasks);
+        var results = await Task.WhenAll(pending);
+        Assert.Equal(1, inner.Calls);
         Assert.All(results, r => Assert.Same(results[0], r));
     }
 

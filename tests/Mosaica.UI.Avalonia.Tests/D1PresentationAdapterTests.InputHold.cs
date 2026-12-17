@@ -311,6 +311,10 @@ public sealed partial class D1PresentationAdapterTests
             capture.DeliverMessages();
             Assert.True(f.Control.CompositionHoldDisplayedForTesting);
             // Later moves capture a preview and leave a live pending-center intent.
+            // The camera update from the first move must no longer be applying:
+            // during apply there is no acquisition request to overtake.
+            await Eventually(() => ReferenceEquals(f.Model.Snapshot, f.Adapter.SnapshotForTesting)
+                && f.Adapter.GetAcquisitionRequest() is not null);
             MoveBeforeNextRender(f.Control, f.Window, new Point(560, 160));
             MoveBeforeNextRender(f.Control, f.Window, new Point(1480, 160));
             Assert.NotNull(PendingCenter(f.Control));

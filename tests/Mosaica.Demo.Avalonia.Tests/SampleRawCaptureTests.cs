@@ -450,7 +450,7 @@ public sealed class SampleRawCaptureTests
             window.Show();
             try
             {
-                await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+                await window.StartupTaskForTesting!.WaitAsync(SampleLifecycleTests.WindowFixtureTimeout);
                 window.Close();
                 var closeTask = window.CloseTaskForTesting
                     ?? throw new InvalidOperationException("Window close did not start.");
@@ -555,12 +555,14 @@ public sealed class SampleRawCaptureTests
             window.Show();
             try
             {
-                await window.StartupTaskForTesting!.WaitAsync(TimeSpan.FromSeconds(2));
+                await window.StartupTaskForTesting!.WaitAsync(SampleLifecycleTests.WindowFixtureTimeout);
                 var blockingWriter = writer ?? throw new InvalidOperationException("Test writer was not created.");
                 window.Close();
                 var closeTask = window.CloseTaskForTesting
                     ?? throw new InvalidOperationException("Window close did not start.");
-                await blockingWriter.FlushStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                // Closing disposes the map before finalization starts. Bound that
+                // setup separately from the blocked-writer deadline below.
+                await blockingWriter.FlushStarted.Task.WaitAsync(SampleLifecycleTests.WindowFixtureTimeout);
 
                 var closeTimer = Stopwatch.StartNew();
                 await closeTask.WaitAsync(TimeSpan.FromSeconds(3));

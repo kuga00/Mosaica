@@ -291,10 +291,19 @@ public sealed partial class D1PresentationAdapterTests
                 "zoom" => packet with { Position = packet.Position with { Zoom = packet.Position.Zoom + 1 } },
                 _ => packet
             };
-            typeof(MapControl).GetField("_compositionPacket", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(fixture.Control, incompatible);
-            if (condition == "closed") packet.Images.Close();
-            var boundary = fixture.Messages.Count;
+            // Headless MouseUp pumps queued renders before dispatching the event.
+            // Inject at the event boundary so a render cannot replace our stimulus.
+            var boundary = -1;
+            void Inject(object? sender, PointerReleasedEventArgs args)
+            {
+                typeof(MapControl).GetField("_compositionPacket", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(fixture.Control, incompatible);
+                if (condition == "closed") packet.Images.Close();
+                boundary = fixture.Messages.Count;
+            }
+            fixture.Window.AddHandler(InputElement.PointerReleasedEvent, Inject, global::Avalonia.Interactivity.RoutingStrategies.Tunnel);
             fixture.Window.MouseUp(new Point(180, 160), MouseButton.Left);
+            fixture.Window.RemoveHandler(InputElement.PointerReleasedEvent, Inject);
+            Assert.True(boundary >= 0);
             // The incompatible release is still not re-adopted: an input empty selection.
             Assert.Null(fixture.Messages[boundary].Packet);
             Assert.True(fixture.Handler.Apply(fixture.Messages[boundary]));

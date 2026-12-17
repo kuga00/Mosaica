@@ -10,6 +10,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The offline package probe walks Tmds.DBus.Protocol's net9.0 nuspec.
+         net10 prunes this framework dependency from the normal restore. -->
+    <PackageDownload Include="System.IO.Pipelines" Version="[8.0.0]" />
     <PackageReference Include="Avalonia" Version="12.1.1" />
     <PackageReference Include="Avalonia.Headless" Version="12.1.1" />
     <PackageReference Include="Avalonia.Skia" Version="12.1.1" />

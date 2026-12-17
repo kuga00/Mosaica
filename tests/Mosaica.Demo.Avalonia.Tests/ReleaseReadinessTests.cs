@@ -238,18 +238,18 @@ public sealed class ReleaseReadinessTests
         var markdown = File.ReadAllText(Path.Combine(root, "PLATFORM_SUPPORT.md"));
         var changelog = File.ReadAllText(Path.Combine(root, "CHANGELOG.md"));
         var readme = File.ReadAllText(Path.Combine(root, "README.md"));
-        var packageReadme = File.ReadAllText(Path.Combine(root, "PACKAGE_README.md"));
         var checklist = File.ReadAllText(Path.Combine(root, "RELEASE_CHECKLIST.md"));
 
-        AssertHoldEvidenceContract(json, markdown, changelog, readme, packageReadme, checklist);
+        AssertHoldEvidenceContract(json, markdown, changelog, readme, checklist);
 
-        var releaseTexts = new[] { markdown, changelog, readme, packageReadme, checklist };
+        // Keep historical CI evidence in repository documents, not in the NuGet README.
+        var releaseTexts = new[] { markdown, changelog, readme, checklist };
         for (var index = 0; index < releaseTexts.Length; index++)
         {
             var changedTexts = (string[])releaseTexts.Clone();
             changedTexts[index] = changedTexts[index].Replace("40905448122", "missing-hosted-run", StringComparison.Ordinal);
             var error = Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(
-                json, changedTexts[0], changedTexts[1], changedTexts[2], changedTexts[3], changedTexts[4]));
+                json, changedTexts[0], changedTexts[1], changedTexts[2], changedTexts[3]));
             Assert.Equal("tracked release text is missing new hosted Windows/Linux evidence", error.Message);
         }
 
@@ -258,7 +258,7 @@ public sealed class ReleaseReadinessTests
             var changed = JsonNode.Parse(json)!.AsObject();
             mutate(changed);
             var exception = Assert.Throws<InvalidDataException>(() =>
-                AssertHoldEvidenceContract(changed.ToJsonString(), markdown, changelog, readme, packageReadme, checklist));
+                AssertHoldEvidenceContract(changed.ToJsonString(), markdown, changelog, readme, checklist));
             Assert.Equal(expectedReason, exception.Message);
         }
         const string hostedReason = "new hosted Windows evidence is missing or invalid";
@@ -299,31 +299,31 @@ public sealed class ReleaseReadinessTests
             "P8-5c-3 hold was promoted to a candidate");
 
         var promotedFailure = json.Replace("\"windows\": \"failed\"", "\"windows\": \"success\"", StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(promotedFailure, markdown, changelog, readme, packageReadme, checklist));
+        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(promotedFailure, markdown, changelog, readme, checklist));
 
         var candidateMutation = json.Replace("\"candidateGenerated\": false", "\"candidateGenerated\": true", StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(candidateMutation, markdown, changelog, readme, packageReadme, checklist));
+        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(candidateMutation, markdown, changelog, readme, checklist));
 
         var runMutation = checklist.Replace("34858001857", "00000000000", StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(json, markdown, changelog, readme, packageReadme, runMutation));
+        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(json, markdown, changelog, readme, runMutation));
 
         var macosEvidenceReversion = json.Replace(
             "run 34833692960 executed but macOS overlay presentation failed; deferred, so no support claim; next owner P10",
             "no macOS execution evidence; next owner P10",
             StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(macosEvidenceReversion, markdown, changelog, readme, packageReadme, checklist));
+        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(macosEvidenceReversion, markdown, changelog, readme, checklist));
 
         var linuxEvidenceReversion = json.Replace(
             "historical run 34833692960 passed and 34858001857 was not-run",
             "no Linux execution evidence; next owner P10",
             StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(linuxEvidenceReversion, markdown, changelog, readme, packageReadme, checklist));
+        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(linuxEvidenceReversion, markdown, changelog, readme, checklist));
 
         var markdownEvidenceReversion = markdown.Replace(
             "run 34833692960 executed but macOS overlay presentation failed; deferred, so no support claim; next owner P10",
             "no macOS execution evidence; next owner P10",
             StringComparison.Ordinal);
-        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(json, markdownEvidenceReversion, changelog, readme, packageReadme, checklist));
+        Assert.Throws<InvalidDataException>(() => AssertHoldEvidenceContract(json, markdownEvidenceReversion, changelog, readme, checklist));
     }
 
     [Fact]
@@ -575,7 +575,6 @@ public sealed class ReleaseReadinessTests
         string markdown,
         string changelog,
         string readme,
-        string packageReadme,
         string checklist)
     {
         using var document = JsonDocument.Parse(json);
@@ -660,7 +659,7 @@ public sealed class ReleaseReadinessTests
             !desktopFact.Contains("macOS/Linux not-run", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("desktop runtime risk does not distinguish old/current raw evidence");
 
-        foreach (var text in new[] { markdown, changelog, readme, packageReadme, checklist })
+        foreach (var text in new[] { markdown, changelog, readme, checklist })
         {
             if (!text.Contains("40905448122", StringComparison.Ordinal))
                 throw new InvalidDataException("tracked release text is missing new hosted Windows/Linux evidence");

@@ -170,7 +170,7 @@ internal sealed class TileLoadCoordinatorOptions
     }
 }
 
-/// <summary>A generation-tagged pull handle returned by <see cref="TileLoadCoordinator{TPrepared}.SubmitSnapshot"/>.</summary>
+/// <summary>A generation-tagged pull handle returned by <c>SubmitSnapshot</c>.</summary>
 internal sealed class TileSnapshotHandle<TPrepared>
     where TPrepared : IPreparedTile
 {

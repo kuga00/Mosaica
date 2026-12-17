@@ -4,8 +4,11 @@ using Mosaica.Rendering;
 
 namespace Mosaica.Control;
 
+/// <summary>A map view specified by a geographic center and a fractional zoom level.</summary>
 public readonly record struct MapCamera
 {
+    /// <summary>Creates a camera with a Web Mercator center and a finite zoom from 0 to 30.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The center cannot be projected or the zoom is outside the supported range.</exception>
     public MapCamera(LngLat center, double zoom)
     {
         var value = new MapCamera(center, zoom, skipValidation: true);
@@ -34,7 +37,9 @@ public readonly record struct MapCamera
             throw new ArgumentOutOfRangeException(nameof(value), "Map camera zoom is outside the canonical range.");
     }
 
+    /// <summary>Geographic position at the center of the view.</summary>
     public LngLat Center { get; }
+    /// <summary>Zoom level; increasing by one doubles the map scale.</summary>
     public double Zoom { get; }
 }
 
@@ -60,17 +65,28 @@ internal readonly record struct MapViewport
     public double DeviceScale { get; }
 }
 
-public enum AttributionSourceGapReason { Missing = 0, Unreadable = 1 }
+/// <summary>Why a visible source has no resolved credit.</summary>
+public enum AttributionSourceGapReason
+{
+    /// <summary>No credit was provided.</summary>
+    Missing = 0,
+    /// <summary>The credit could not be read.</summary>
+    Unreadable = 1,
+}
 
+/// <summary>A visible source for which attribution could not be resolved.</summary>
 public sealed class AttributionSourceGap
 {
     internal AttributionSourceGap(string sourceId, AttributionSourceGapReason reason)
         => (SourceId, Reason) = (sourceId, reason);
 
+    /// <summary>Style identifier of the affected source.</summary>
     public string SourceId { get; }
+    /// <summary>Reason the credit is unavailable.</summary>
     public AttributionSourceGapReason Reason { get; }
 }
 
+/// <summary>Credits and unresolved sources for a particular map revision.</summary>
 public sealed class AttributionSnapshot
 {
     internal AttributionSnapshot(ulong revision, AttributionResolution resolution)
@@ -86,8 +102,10 @@ public sealed class AttributionSnapshot
         AttributionEntry? supplementalEntry, IReadOnlyList<AttributionSourceGap>? sourceGaps) =>
         new(revision, resolution) { SupplementalEntry = supplementalEntry, SourceGaps = sourceGaps ?? [] };
 
+    /// <summary>Map revision represented by these credits.</summary>
     public ulong Revision { get; }
     internal AttributionComplianceState ComplianceState { get; }
+    /// <summary>Resolved credits to display for the map.</summary>
     public IReadOnlyList<AttributionEntry> Entries { get; }
     /// <summary>Display-only credit supplied by the host, separate from resolved attribution.</summary>
     public AttributionEntry? SupplementalEntry { get; private init; }

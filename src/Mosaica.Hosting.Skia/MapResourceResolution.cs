@@ -2,13 +2,30 @@ using System.Net.Http;
 
 namespace Mosaica.Hosting.Skia;
 
-public enum MapResourceKind { Style, TileJson, Tile, PmTilesArchive, Glyph, Sprite }
+/// <summary>Resource requested by a map style or its data sources.</summary>
+public enum MapResourceKind
+{
+    /// <summary>Style JSON document.</summary>
+    Style,
+    /// <summary>TileJSON source metadata.</summary>
+    TileJson,
+    /// <summary>An individual map tile.</summary>
+    Tile,
+    /// <summary>A PMTiles archive accessed by byte range.</summary>
+    PmTilesArchive,
+    /// <summary>Font glyph data for labels.</summary>
+    Glyph,
+    /// <summary>Sprite artwork or its index.</summary>
+    Sprite,
+}
 
+/// <summary>Configures resource resolution and supplemental credits for a style.</summary>
 public sealed class MapStyleLoadOptions
 {
     /// <summary>Optional display-only credit, captured when the style is read.</summary>
     public MapCustomAttribution? CustomAttribution { get; init; }
 
+    /// <summary>Optional resolver for custom responses and byte ranges. Return null from its methods to use the default path.</summary>
     public IMapResourceResolver? ResourceResolver { get; init; }
 
     /// <summary>A borrowed client. It must not follow redirects automatically for TileJSON,
@@ -19,12 +36,16 @@ public sealed class MapStyleLoadOptions
     public Func<string, Uri?>? MapResourceUri { get; init; }
 }
 
+/// <summary>An additional credit displayed alongside, not in place of, source attribution.</summary>
 public sealed class MapCustomAttribution
 {
+    /// <summary>Credit text. Supply 1 to 4096 characters without leading or trailing whitespace.</summary>
     public string Text { get; set; } = "";
+    /// <summary>Optional absolute HTTPS link with a host for the credit.</summary>
     public Uri? Link { get; set; }
 }
 
+/// <summary>Provides custom access to map resources, for example from an application cache.</summary>
 public interface IMapResourceResolver
 {
     /// <summary>Returns an owned response, or null to delegate (including for unknown kinds).
@@ -36,12 +57,17 @@ public interface IMapResourceResolver
     ValueTask<MapRangeSource?> OpenRangeAsync(MapResourceKind kind, Uri uri, CancellationToken cancellationToken);
 }
 
+/// <summary>Random access to a resource of known length, such as a PMTiles archive.</summary>
 public sealed class MapRangeSource : IAsyncDisposable
 {
     private readonly Func<long, Memory<byte>, CancellationToken, ValueTask<int>> _read;
     private IAsyncDisposable? _owner;
     private int _disposed;
 
+    /// <summary>Creates a byte range reader with an optional owner to release on disposal.</summary>
+    /// <param name="length">Nonnegative resource size in bytes.</param>
+    /// <param name="readAsync">Reads at the supplied byte offset and must fill the supplied memory, returning its length.</param>
+    /// <param name="owner">Resource to dispose with this reader, or null.</param>
     public MapRangeSource(long length, Func<long, Memory<byte>, CancellationToken, ValueTask<int>> readAsync,
         IAsyncDisposable? owner = null)
     {
@@ -51,8 +77,14 @@ public sealed class MapRangeSource : IAsyncDisposable
         _owner = owner;
     }
 
+    /// <summary>Total resource length in bytes.</summary>
     public long Length { get; }
 
+    /// <summary>Reads at a zero-based byte offset, limiting the request to the remaining bytes.</summary>
+    /// <returns>The number of bytes copied, or zero for an empty buffer or an offset at or beyond the end.</returns>
+    /// <exception cref="IOException">The callback returned a different count than requested.</exception>
+    /// <exception cref="ObjectDisposedException">The reader has been disposed.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The offset is negative.</exception>
     public async ValueTask<int> ReadAsync(long offset, Memory<byte> destination,
         CancellationToken cancellationToken = default)
     {
@@ -66,6 +98,7 @@ public sealed class MapRangeSource : IAsyncDisposable
         return read == expected ? read : throw new IOException("The range reader returned an invalid byte count.");
     }
 
+    /// <summary>Prevents further reads and disposes the optional owner at most once.</summary>
     public ValueTask DisposeAsync()
     {
         Interlocked.Exchange(ref _disposed, 1);

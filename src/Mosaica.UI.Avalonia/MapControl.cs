@@ -190,7 +190,7 @@ internal static class FrameTraceClassification
         };
 }
 
-/// <summary>Avalonia map control for the Stage1 camera and display adapter.</summary>
+/// <summary>An interactive Avalonia map. Set StyleUri or call SetMapStyle, then use Map to manage overlays and events.</summary>
 public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsyncDisposable
 {
     private static long _nextFrameTraceSessionId;
@@ -279,6 +279,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             static (control, args) => control.OnTileVisibilityDiagnosticsEnabledChanged(args));
     }
 
+    /// <summary>Creates a map control without a style.</summary>
     public MapControl()
         : this(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: null)
     {
@@ -336,6 +337,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         Focusable = true;
     }
 
+    /// <summary>Identifies the Center property for Avalonia bindings.</summary>
     public static readonly StyledProperty<LngLat> CenterProperty =
         AvaloniaProperty.Register<MapControl, LngLat>(
             nameof(Center), coerce: static (control, value) => ((MapControl)control).CoerceCenter(value));
@@ -344,7 +346,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     /// Gets or sets the minimum camera zoom of this control. It can be set before or after
     /// <see cref="Map"/> is first read; wheel, double-click, pinch, <see cref="Zoom"/> and
     /// <see cref="MapModel.SetCamera"/> all stay inside the effective range. A value that is
-    /// not finite or outside 0..<see cref="TileId.MaxZoomLevel"/> throws
+    /// not finite or outside 0 to 30 throws
     /// <see cref="ArgumentOutOfRangeException"/>. When it exceeds <see cref="MaximumZoom"/>, the
     /// effective maximum becomes this value; the getters keep the requested values.
     /// </summary>
@@ -357,7 +359,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     /// <summary>
     /// Gets or sets the maximum camera zoom of this control. It can be set before or after
     /// <see cref="Map"/> is first read. A value that is not finite or outside
-    /// 0..<see cref="TileId.MaxZoomLevel"/> throws <see cref="ArgumentOutOfRangeException"/>.
+    /// 0 to 30 throws <see cref="ArgumentOutOfRangeException"/>.
     /// When it is below <see cref="MinimumZoom"/>, the effective maximum is
     /// <see cref="MinimumZoom"/>; the getter keeps the requested value.
     /// </summary>
@@ -367,6 +369,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             defaultValue: TileId.MaxZoomLevel,
             coerce: static (control, value) => ((MapControl)control).CoerceMaximumZoom(value));
 
+    /// <summary>Identifies the Zoom property for Avalonia bindings.</summary>
     public static readonly StyledProperty<double> ZoomProperty =
         AvaloniaProperty.Register<MapControl, double>(
             nameof(Zoom), defaultValue: 0, coerce: static (control, value) => ((MapControl)control).CoerceZoom(value));
@@ -414,6 +417,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         AvaloniaProperty.Register<MapControl, IMvtTileSource?>(
             nameof(Source), coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
 
+    /// <summary>Identifies the AttributionDisplayMode property for Avalonia bindings.</summary>
     public static readonly StyledProperty<AttributionDisplayMode> AttributionDisplayModeProperty =
         AvaloniaProperty.Register<MapControl, AttributionDisplayMode>(
             nameof(AttributionDisplayMode),
@@ -422,6 +426,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
                 ? value
                 : throw new ArgumentOutOfRangeException(nameof(value)));
 
+    /// <summary>Identifies the read-only CurrentAttribution property for Avalonia bindings.</summary>
     public static readonly DirectProperty<MapControl, AttributionSnapshot?> CurrentAttributionProperty =
         AvaloniaProperty.RegisterDirect<MapControl, AttributionSnapshot?>(
             nameof(CurrentAttribution),
@@ -444,6 +449,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
                 nameof(TileVisibilitySnapshot),
                 static control => control.TileVisibilitySnapshot);
 
+    /// <summary>Geographic position at the center of the map.</summary>
     public LngLat Center
     {
         get => GetValue(CenterProperty);
@@ -459,6 +465,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
+    /// <summary>Fractional zoom level constrained by the effective zoom range.</summary>
     public double Zoom
     {
         get => GetValue(ZoomProperty);
@@ -474,6 +481,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
+    /// <summary>Requested lower zoom limit from 0 to 30. It takes precedence over a smaller maximum.</summary>
     public double MinimumZoom
     {
         get => GetValue(MinimumZoomProperty);
@@ -489,6 +497,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
+    /// <summary>Requested upper zoom limit from 0 to 30. The effective limit is at least MinimumZoom.</summary>
     public double MaximumZoom
     {
         get => GetValue(MaximumZoomProperty);
@@ -549,6 +558,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
+    /// <summary>Selects built-in credits or attribution displayed by the application.</summary>
     public AttributionDisplayMode AttributionDisplayMode
     {
         get => GetValue(AttributionDisplayModeProperty);
@@ -560,6 +570,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
+    /// <summary>Current map credits, or null if no snapshot is available.</summary>
     public AttributionSnapshot? CurrentAttribution => _currentAttribution;
 
     internal event EventHandler<AttributionSnapshotChangedEventArgs>? AttributionSnapshotChanged;
@@ -836,6 +847,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     /// <summary>Exposes the map to assistive technology as a named map control.</summary>
     protected override AutomationPeer OnCreateAutomationPeer() => new MapControlAutomationPeer(this);
 
+    /// <inheritdoc/>
     protected override Size ArrangeOverride(Size finalSize)
     {
         EnsureUiThread();
@@ -846,6 +858,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         return arranged;
     }
 
+    /// <inheritdoc/>
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         EnsureUiThread();
@@ -873,6 +886,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         RequestInvalidate();
     }
 
+    /// <inheritdoc/>
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         DetachHitScaling();
@@ -901,6 +915,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     private int _presentationRenderDepth;
 
+    /// <summary>Draws the current map into the drawing context supplied by Avalonia.</summary>
     public override void Render(DrawingContext context)
     {
         EnsureUiThread();
@@ -962,6 +977,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         if (pointer is not null && ReferenceEquals(pointer.Captured, this)) pointer.Capture(null);
     }
 
+    /// <inheritdoc/>
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         var syntheticAfterTouch = e.Pointer.Type == PointerType.Mouse
@@ -1045,6 +1061,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _panPreviewCaptureAttempted = false;
     }
 
+    /// <inheritdoc/>
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         if (HandleTouchMoved(e)) return;
@@ -1129,6 +1146,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         e.Handled = true;
     }
 
+    /// <inheritdoc/>
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         if (HandleTouchReleased(e)) return;
@@ -1173,6 +1191,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         e.Handled = true;
     }
 
+    /// <inheritdoc/>
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
     {
         if (e.Pointer.Type == PointerType.Touch) HandleTouchCaptureLost(e.Pointer);
@@ -1191,6 +1210,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
+    /// <inheritdoc/>
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
     {
         if (TouchOwnsInput && _presentationMode == MapPresentationMode.AdapterLive)

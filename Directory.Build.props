@@ -37,6 +37,7 @@
   <!-- The pack build changes only the project being packed. Keep NuGet's
        project.assets.json in the regular obj/ directory. -->
   <PropertyGroup Condition="'$(MosaicaPackAssembly)' == 'true'">
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <BaseOutputPath>bin/mosaica-pack/</BaseOutputPath>
     <_MosaicaPackConfiguration Condition="'$(Configuration)' == ''">Debug</_MosaicaPackConfiguration>
     <_MosaicaPackConfiguration Condition="'$(Configuration)' != ''">$(Configuration)</_MosaicaPackConfiguration>

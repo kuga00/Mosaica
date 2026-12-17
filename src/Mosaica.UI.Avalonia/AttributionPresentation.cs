@@ -7,9 +7,12 @@ using Mosaica.Control;
 
 namespace Mosaica.UI.Avalonia;
 
+/// <summary>Selects who displays the map credits.</summary>
 public enum AttributionDisplayMode
 {
+    /// <summary>Let the map control display attribution.</summary>
     Default = 0,
+    /// <summary>The application displays the credits from MapControl.CurrentAttribution.</summary>
     HostProvided = 1,
 }
 

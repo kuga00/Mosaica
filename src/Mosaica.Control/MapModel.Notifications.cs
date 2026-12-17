@@ -5,9 +5,13 @@ public sealed partial class MapModel
     private sealed record LoadStatus(MapLoadState? State, IReadOnlyList<MapLoadFailure> Failures);
     private LoadStatus _loadStatus = new(null, []);
 
+    /// <summary>Current load state, or null when there is no active load status.</summary>
     public MapLoadState? LoadState => Volatile.Read(ref _loadStatus).State;
+    /// <summary>Failures associated with the current load state.</summary>
     public IReadOnlyList<MapLoadFailure> LoadFailures => Volatile.Read(ref _loadStatus).Failures;
+    /// <summary>Raised when the map reports a change in load status.</summary>
     public event EventHandler<MapLoadStateChangedEventArgs>? LoadStateChanged;
+    /// <summary>Raised when the camera changes, with both the old and new views.</summary>
     public event EventHandler<MapCameraChangedEventArgs>? CameraChanged;
 
     internal void SetLoadStatus(MapLoadState? state, IReadOnlyList<MapLoadFailure> failures) =>

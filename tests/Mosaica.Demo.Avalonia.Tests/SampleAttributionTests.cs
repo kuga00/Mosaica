@@ -1054,16 +1054,16 @@ public sealed class SampleAttributionTests
         {
             var project = File.ReadAllText(Repo($"packaging/{id}/{id}.Package.csproj"));
             Assert.Contains($"<PackageId>{id}</PackageId>", project, StringComparison.Ordinal);
-            Assert.Contains("provisional", project, StringComparison.Ordinal);
+            var topic = id == "Mosaica" ? "vector map rendering" : "Avalonia map control";
+            Assert.Contains(topic, project, StringComparison.OrdinalIgnoreCase);
         }
 
         var readme = File.ReadAllText(Repo("PACKAGE_README.md"));
         foreach (var phrase in new[]
         {
-            "local release candidate", "not an external release", "Mosaica.UI.Avalonia",
-            "samples/Mosaica.Demo.Avalonia/README.md", "Style JSON", "PMTiles", "glyph",
-            "sprite", "attribution", "mobile", "WASM", "Hybrid", "Unity", "Kitty",
-            "minimal AI prompt", "does not upload",
+            "Mosaica.Avalonia", "Mosaica.UI.Avalonia", "MapControl", "StyleUri",
+            "https://github.com/kuga00/Mosaica/blob/main/GETTING_STARTED.md",
+            "samples/Mosaica.Demo.Avalonia/README.md", "Style JSON", "PMTiles", "glyph", "sprite", "attribution",
         })
             Assert.Contains(phrase, readme, StringComparison.OrdinalIgnoreCase);
         PublicationBoundary.AssertPackageReadmeText("PACKAGE_README.md", readme);
@@ -2156,6 +2156,25 @@ public sealed class SampleAttributionTests
                 Assert.Equal(members.Select(name => $"lib/net10.0/{name}.dll").Order(StringComparer.Ordinal), archive.Entries
                     .Where(entry => entry.FullName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
                     .Select(entry => entry.FullName).Order(StringComparer.Ordinal));
+                foreach (var name in members)
+                {
+                    using var stream = Assert.Single(archive.Entries, e => e.FullName == $"lib/net10.0/{name}.xml").Open();
+                    var doc = XDocument.Load(stream).Root!;
+                    Assert.Equal(name, doc.Element("assembly")!.Element("name")!.Value);
+                    // Exclude synthesized record methods and implicit default constructors.
+                    var expectedEntries = name switch
+                    {
+                        "Mosaica.Core" => 4,
+                        "Mosaica.Control" => 141,
+                        "Mosaica.Hosting.Skia" => 51,
+                        "Mosaica.UI.Avalonia" => 25,
+                        _ => 0,
+                    };
+                    var entries = doc.Element("members")!.Elements("member").ToArray();
+                    Assert.Equal(expectedEntries, entries.Length);
+                    Assert.All(entries, entry => Assert.False(string.IsNullOrWhiteSpace(entry.Element("summary")?.Value)));
+                }
+                Assert.DoesNotContain(archive.Entries, e => e.FullName.EndsWith(".runtimeconfig.json", StringComparison.Ordinal));
                 Assert.Equal(members.Select(name => $"lib/net10.0/{name}.pdb").Order(StringComparer.Ordinal), symbols.Entries
                     .Where(entry => entry.FullName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase))
                     .Select(entry => entry.FullName).Order(StringComparer.Ordinal));
@@ -3409,7 +3428,7 @@ public sealed class SampleAttributionTests
             "--zoom", "<zoom>",
         ];
         private const string CanonicalLocalReleaseCandidateScriptSha256 =
-            "7eec234b7512df8a96255b701148d45404a3217f7bb9a30f22adbffffb4c8730";
+            "4eb7bdf9e22c32db39f359dad01cc094e56756fea33bb911589bdcd3e03e56cf";
 
         internal static void AssertRootReadme(string text)
         {

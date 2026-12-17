@@ -4,17 +4,58 @@ namespace Mosaica.Control;
 
 internal enum MapOverlayKind { Marker = 0, Polyline = 1, Polygon = 2 }
 
+/// <summary>Selects the point on a marker that coincides with its geographic position.</summary>
 public enum MapMarkerAnchor
 {
-    Center = 0, Top = 1, TopRight = 2, Right = 3, BottomRight = 4,
-    Bottom = 5, BottomLeft = 6, Left = 7, TopLeft = 8,
+    /// <summary>Center of the marker.</summary>
+    Center = 0,
+    /// <summary>Midpoint of the top edge.</summary>
+    Top = 1,
+    /// <summary>Top right corner.</summary>
+    TopRight = 2,
+    /// <summary>Midpoint of the right edge.</summary>
+    Right = 3,
+    /// <summary>Bottom right corner.</summary>
+    BottomRight = 4,
+    /// <summary>Midpoint of the bottom edge.</summary>
+    Bottom = 5,
+    /// <summary>Bottom left corner.</summary>
+    BottomLeft = 6,
+    /// <summary>Midpoint of the left edge.</summary>
+    Left = 7,
+    /// <summary>Top left corner.</summary>
+    TopLeft = 8,
 }
 
-public enum MapOverlayLineCap { Butt = 0, Round = 1, Square = 2 }
-public enum MapOverlayLineJoin { Miter = 0, Round = 1, Bevel = 2 }
+/// <summary>Shape drawn at each end of an open line.</summary>
+public enum MapOverlayLineCap
+{
+    /// <summary>Stop at the endpoint.</summary>
+    Butt = 0,
+    /// <summary>Add a semicircle beyond the endpoint.</summary>
+    Round = 1,
+    /// <summary>Extend the stroke by half its width.</summary>
+    Square = 2,
+}
+/// <summary>How adjoining stroke segments meet.</summary>
+public enum MapOverlayLineJoin
+{
+    /// <summary>Extend the edges toward their intersection.</summary>
+    Miter = 0,
+    /// <summary>Round the corner.</summary>
+    Round = 1,
+    /// <summary>Cut the corner with a straight edge.</summary>
+    Bevel = 2,
+}
 
+/// <summary>An RGBA color with byte components from 0 to 255.</summary>
+/// <param name="Red">Red intensity.</param>
+/// <param name="Green">Green intensity.</param>
+/// <param name="Blue">Blue intensity.</param>
+/// <param name="Alpha">Opacity, from transparent (0) to opaque (255).</param>
 public readonly record struct MapOverlayColor(byte Red, byte Green, byte Blue, byte Alpha);
 
+/// <summary>A geographic shape identified by a unique ID within a map.</summary>
 public abstract class MapOverlay
 {
     private protected MapOverlay(string id, MapOverlayKind kind, bool isVisible, int zIndex)
@@ -25,14 +66,19 @@ public abstract class MapOverlay
         ZIndex = zIndex;
     }
 
+    /// <summary>The case-sensitive key used to update or remove this overlay.</summary>
     public string Id { get; }
     internal MapOverlayKind Kind { get; }
+    /// <summary>Whether the overlay is visible on the map.</summary>
     public bool IsVisible { get; }
+    /// <summary>Drawing order. Higher values appear above lower values.</summary>
     public int ZIndex { get; }
 }
 
+/// <summary>A marker anchored to a geographic position, optionally with an icon and text.</summary>
 public sealed class MapMarker : MapOverlay
 {
+    /// <summary>Creates a circular marker. To add a border, supply both a stroke color and a positive width.</summary>
     public MapMarker(string id, LngLat position, MapOverlayColor fillColor,
         double diameter = 16, MapMarkerAnchor anchor = MapMarkerAnchor.Center,
         bool isVisible = true, int zIndex = 0,
@@ -40,6 +86,7 @@ public sealed class MapMarker : MapOverlay
         : this(id, position, fillColor, null, null, diameter, anchor, isVisible, zIndex, strokeColor, strokeWidth)
     { }
 
+    /// <summary>Creates a marker with optional PNG artwork and a single-line label. Pass null to omit either.</summary>
     public MapMarker(string id, LngLat position, MapOverlayColor fillColor,
         MapMarkerIcon? icon, MapMarkerText? text,
         double diameter = 16, MapMarkerAnchor anchor = MapMarkerAnchor.Center,
@@ -61,18 +108,28 @@ public sealed class MapMarker : MapOverlay
         Text = text;
     }
 
+    /// <summary>Geographic location of the anchor.</summary>
     public LngLat Position { get; }
+    /// <summary>Point on the marker aligned with its position.</summary>
     public MapMarkerAnchor Anchor { get; }
+    /// <summary>Color of the marker body.</summary>
     public MapOverlayColor FillColor { get; }
+    /// <summary>Border color, or null for no border.</summary>
     public MapOverlayColor? StrokeColor { get; }
+    /// <summary>Border width in logical pixels, or zero without a border.</summary>
     public double StrokeWidth { get; }
+    /// <summary>Diameter of the marker body in logical pixels (greater than zero, at most 4096).</summary>
     public double Diameter { get; }
+    /// <summary>Optional image for this marker.</summary>
     public MapMarkerIcon? Icon { get; }
+    /// <summary>Optional label for this marker.</summary>
     public MapMarkerText? Text { get; }
 }
 
+/// <summary>An open path connecting geographic points in order.</summary>
 public sealed class MapPolyline : MapOverlay
 {
+    /// <summary>Copies 2 to 65,536 points into a line. Supply a positive width up to 512 logical pixels.</summary>
     public MapPolyline(string id, IReadOnlyList<LngLat> points,
         MapOverlayColor color, double width, double opacity = 1,
         MapOverlayLineJoin lineJoin = MapOverlayLineJoin.Round,
@@ -92,16 +149,24 @@ public sealed class MapPolyline : MapOverlay
         LineCap = lineCap;
     }
 
+    /// <summary>Vertices in drawing order.</summary>
     public IReadOnlyList<LngLat> Points { get; }
+    /// <summary>Stroke color.</summary>
     public MapOverlayColor Color { get; }
+    /// <summary>Stroke width in logical pixels.</summary>
     public double Width { get; }
+    /// <summary>Stroke opacity from 0 to 1.</summary>
     public double Opacity { get; }
+    /// <summary>Shape of the joins between segments.</summary>
     public MapOverlayLineJoin LineJoin { get; }
+    /// <summary>Shape at the two ends of the path.</summary>
     public MapOverlayLineCap LineCap { get; }
 }
 
+/// <summary>A filled region with an outer ring and optional holes.</summary>
 public sealed class MapPolygon : MapOverlay
 {
+    /// <summary>Copies rings of at least three points each. Pass an empty list for no holes and a positive width for a colored outline.</summary>
     public MapPolygon(string id, IReadOnlyList<LngLat> exterior,
         IReadOnlyList<IReadOnlyList<LngLat>> holes,
         MapOverlayColor fillColor, double fillOpacity = 1,
@@ -137,13 +202,21 @@ public sealed class MapPolygon : MapOverlay
         OutlineJoin = outlineJoin;
     }
 
+    /// <summary>Vertices of the outer boundary.</summary>
     public IReadOnlyList<LngLat> Exterior { get; }
+    /// <summary>Interior rings excluded from the fill.</summary>
     public IReadOnlyList<IReadOnlyList<LngLat>> Holes { get; }
+    /// <summary>Color of the filled region.</summary>
     public MapOverlayColor FillColor { get; }
+    /// <summary>Fill opacity from 0 to 1.</summary>
     public double FillOpacity { get; }
+    /// <summary>Boundary color, or null for no outline.</summary>
     public MapOverlayColor? OutlineColor { get; }
+    /// <summary>Boundary width in logical pixels, or zero for no outline.</summary>
     public double OutlineWidth { get; }
+    /// <summary>Boundary opacity from 0 to 1.</summary>
     public double OutlineOpacity { get; }
+    /// <summary>How boundary segments meet at a vertex.</summary>
     public MapOverlayLineJoin OutlineJoin { get; }
 }
 

@@ -34,11 +34,16 @@ internal enum AttributionInputKind
     Caller,
 }
 
+/// <summary>Purpose of a link displayed with a map credit.</summary>
 public enum AttributionLinkKind
 {
+    /// <summary>Original source of the data.</summary>
     Origin,
+    /// <summary>License governing the data.</summary>
     License,
+    /// <summary>Terms of use.</summary>
     Terms,
+    /// <summary>Information about the provider.</summary>
     Provider,
 }
 
@@ -118,8 +123,10 @@ internal sealed class AttributionRequirement
     public bool Required { get; }
 }
 
+/// <summary>A labelled HTTPS link associated with a credit.</summary>
 public sealed class AttributionLink : IEquatable<AttributionLink>
 {
+    /// <summary>Creates a link with a display label and an absolute HTTPS address.</summary>
     public AttributionLink(AttributionLinkKind kind, string label, Uri uri)
     {
         Kind = AttributionValidation.Enum(kind, nameof(kind));
@@ -130,25 +137,33 @@ public sealed class AttributionLink : IEquatable<AttributionLink>
         Uri = uri;
     }
 
+    /// <summary>Purpose of the link.</summary>
     public AttributionLinkKind Kind { get; }
+    /// <summary>Text to display for this link.</summary>
     public string Label { get; }
+    /// <summary>Absolute HTTPS destination.</summary>
     public Uri Uri { get; }
 
+    /// <summary>Compares the kind, label and original URI string.</summary>
     public bool Equals(AttributionLink? other) => other is not null
         && Kind == other.Kind
         && string.Equals(Label, other.Label, StringComparison.Ordinal)
         && string.Equals(Uri.OriginalString, other.Uri.OriginalString, StringComparison.Ordinal);
 
+    /// <summary>Whether the object is a link with the same values.</summary>
     public override bool Equals(object? obj) => Equals(obj as AttributionLink);
 
+    /// <summary>Returns a hash of the kind, label and original URI string.</summary>
     public override int GetHashCode() => HashCode.Combine(
         Kind,
         StringComparer.Ordinal.GetHashCode(Label),
         StringComparer.Ordinal.GetHashCode(Uri.OriginalString));
 }
 
+/// <summary>Credit for a provider, with links in display order.</summary>
 public sealed class AttributionEntry : IEquatable<AttributionEntry>
 {
+    /// <summary>Creates a provider credit and copies its list of links.</summary>
     public AttributionEntry(string providerId, string displayText, IReadOnlyList<AttributionLink> links)
     {
         ProviderId = AttributionValidation.Text(providerId, nameof(providerId));
@@ -156,17 +171,23 @@ public sealed class AttributionEntry : IEquatable<AttributionEntry>
         Links = AttributionValidation.Snapshot(links, nameof(links));
     }
 
+    /// <summary>Identifier for the credited provider.</summary>
     public string ProviderId { get; }
+    /// <summary>Credit text to show to the user.</summary>
     public string DisplayText { get; }
+    /// <summary>Links associated with this credit.</summary>
     public IReadOnlyList<AttributionLink> Links { get; }
 
+    /// <summary>Compares provider ID, display text and the ordered links.</summary>
     public bool Equals(AttributionEntry? other) => other is not null
         && string.Equals(ProviderId, other.ProviderId, StringComparison.Ordinal)
         && string.Equals(DisplayText, other.DisplayText, StringComparison.Ordinal)
         && Links.SequenceEqual(other.Links);
 
+    /// <summary>Whether the object represents the same provider credit.</summary>
     public override bool Equals(object? obj) => Equals(obj as AttributionEntry);
 
+    /// <summary>Returns a hash of the provider ID, text and ordered links.</summary>
     public override int GetHashCode()
     {
         var hash = new HashCode();

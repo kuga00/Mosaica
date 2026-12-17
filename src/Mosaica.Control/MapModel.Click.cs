@@ -1,11 +1,14 @@
 namespace Mosaica.Control;
 
+/// <summary>Location and overlay hits for a map click or tap.</summary>
 public sealed class MapClickedEventArgs : EventArgs
 {
     internal MapClickedEventArgs(Mosaica.Core.LngLat location, IReadOnlyList<MapOverlay> overlays)
         => (Location, Overlays) = (location, overlays);
 
+    /// <summary>Geographic coordinates of the click or tap.</summary>
     public Mosaica.Core.LngLat Location { get; }
+    /// <summary>Overlays hit at the location, topmost first.</summary>
     public IReadOnlyList<MapOverlay> Overlays { get; }
 }
 
@@ -18,7 +21,8 @@ public sealed partial class MapModel
         Func<double, double, double, IReadOnlyList<MapOverlay>> hitTestDisplayed)
         => (_prepareOwnedOverlays, _hitTestDisplayed) = (prepare, hitTestDisplayed);
 
-    /// <summary>Hits overlays in the last proven displayed map, ordered topmost first, in control logical pixels.</summary>
+    /// <summary>Returns overlays under a point on the displayed map, topmost first.</summary>
+    /// <remarks>Specify x and y in control logical pixels and a tolerance from 0 to 512 logical pixels.</remarks>
     public IReadOnlyList<MapOverlay> HitTest(double x, double y, double tolerance = 0)
     {
         if (!double.IsFinite(x)) throw new ArgumentOutOfRangeException(nameof(x));
@@ -29,7 +33,7 @@ public sealed partial class MapModel
         return _hitTestDisplayed?.Invoke(x, y, tolerance) ?? Array.Empty<MapOverlay>();
     }
 
-    /// <summary>A confirmed primary click or tap on a proven displayed map.</summary>
+    /// <summary>Raised for a primary click or tap on the displayed map.</summary>
     public event EventHandler<MapClickedEventArgs>? Clicked;
 
     internal void PublishClick(MapClickedEventArgs args, Func<bool> current, Action<Exception> recordFault)

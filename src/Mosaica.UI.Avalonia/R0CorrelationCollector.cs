@@ -32,7 +32,7 @@ internal readonly record struct R0CorrelationLedgerSnapshot(
 
 /// <summary>
 /// Opt-in, bounded handoff from internal measurement producers to a single reader.
-/// Passing a null queue to <see cref="TryWriteIfEnabled"/> is the allocation- and clock-free off path.
+/// Passing a null queue to <c>TryWriteIfEnabled</c> is the allocation- and clock-free off path.
 /// </summary>
 internal sealed class R0CorrelationCollector : IR0InternalEventQueue, IAsyncDisposable
 {

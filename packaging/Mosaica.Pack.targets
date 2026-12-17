@@ -1,5 +1,15 @@
 <Project>
+  <!-- The packaging project itself is not shipped. Use it to filter compiler
+       XML to public symbols without adding dependencies to the libraries. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)SelectMosaicaApiDocs.cs" />
+    <Reference Include="$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
+    <Reference Include="$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
+  </ItemGroup>
   <PropertyGroup>
+    <AssemblyName>$(MSBuildProjectName).ApiDocs</AssemblyName>
+    <OutputType>Exe</OutputType>
+    <UseAppHost>false</UseAppHost>
     <IncludeBuildOutput>true</IncludeBuildOutput>
     <PackageTags>Mosaica;maps;vector-tiles;preview</PackageTags>
     <TargetsForTfmSpecificBuildOutput>$(TargetsForTfmSpecificBuildOutput);_PackMosaicaDlls</TargetsForTfmSpecificBuildOutput>
@@ -26,11 +36,19 @@
            Text="Missing or non-distribution DLL/PDB: %(_MosaicaDistributionAssembly.Identity)." />
   </Target>
   <Target Name="_PackMosaicaDlls" DependsOnTargets="_CollectMosaicaPackAssembly">
+    <Error Condition="!Exists('%(_MosaicaDistributionAssembly.XmlPath)')"
+           Text="Missing XML documentation: %(_MosaicaDistributionAssembly.XmlPath)." />
+    <Exec Command="dotnet &quot;$(TargetPath)&quot; &quot;$(IntermediateOutputPath)api&quot; @(_MosaicaDistributionAssembly->'&quot;%(FullPath)&quot;', ' ')" />
     <ItemGroup>
-      <BuiltProjectOutputGroupOutput Remove="@(BuiltProjectOutputGroupOutput)" Condition="'%(BuiltProjectOutputGroupOutput.IsKeyOutput)' == 'true'" />
+      <!-- Neither the packaging executable nor its runtime configuration ships. -->
+      <BuiltProjectOutputGroupOutput Remove="@(BuiltProjectOutputGroupOutput)" />
       <BuildOutputInPackage Include="@(_MosaicaDistributionAssembly)">
         <FinalOutputPath>%(Identity)</FinalOutputPath>
         <TargetPath>%(Filename)%(Extension)</TargetPath>
+      </BuildOutputInPackage>
+      <BuildOutputInPackage Include="@(_MosaicaDistributionAssembly->'$(IntermediateOutputPath)api/%(Filename).xml')">
+        <FinalOutputPath>$(IntermediateOutputPath)api/%(_MosaicaDistributionAssembly.Filename).xml</FinalOutputPath>
+        <TargetPath>%(_MosaicaDistributionAssembly.Filename).xml</TargetPath>
       </BuildOutputInPackage>
     </ItemGroup>
   </Target>

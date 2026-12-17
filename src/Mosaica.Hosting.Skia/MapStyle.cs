@@ -9,15 +9,23 @@ namespace Mosaica.Hosting.Skia;
 /// <summary>Why a source or layer was omitted when reading a style.</summary>
 public enum MapStyleSkipReason
 {
+    /// <summary>The source uses an unsupported data type.</summary>
     UnsupportedSourceType,
+    /// <summary>The layer uses an unsupported drawing type.</summary>
     UnsupportedLayerType,
+    /// <summary>The style requires a feature that is not supported.</summary>
     UnsupportedFeature,
+    /// <summary>A style value is invalid.</summary>
     InvalidValue,
+    /// <summary>The referenced source is not defined.</summary>
     UndefinedSource,
+    /// <summary>The referenced source was skipped.</summary>
     SourceSkipped,
+    /// <summary>Another issue prevented loading this item.</summary>
     Other,
 }
 
+/// <summary>A source omitted while reading the style.</summary>
 public sealed class MapStyleSkippedSource
 {
     internal MapStyleSkippedSource(StyleDiagnostic diagnostic)
@@ -28,12 +36,17 @@ public sealed class MapStyleSkippedSource
         JsonPath = diagnostic.JsonPath;
     }
 
+    /// <summary>Source key in the style document.</summary>
     public string SourceId { get; }
+    /// <summary>Declared type of the omitted source.</summary>
     public string SourceType { get; }
+    /// <summary>Why the source was skipped.</summary>
     public MapStyleSkipReason Reason { get; }
+    /// <summary>JSON path identifying the problem.</summary>
     public string JsonPath { get; }
 }
 
+/// <summary>A layer omitted while reading the style.</summary>
 public sealed class MapStyleSkippedLayer
 {
     internal MapStyleSkippedLayer(StyleDiagnostic diagnostic)
@@ -45,14 +58,19 @@ public sealed class MapStyleSkippedLayer
         JsonPath = diagnostic.JsonPath;
     }
 
+    /// <summary>Identifier of the omitted layer.</summary>
     public string LayerId { get; }
     /// <summary>Zero-based position in the original layers array.</summary>
     public int LayerIndex { get; }
+    /// <summary>Declared type of the omitted layer.</summary>
     public string LayerType { get; }
+    /// <summary>Why the layer was skipped.</summary>
     public MapStyleSkipReason Reason { get; }
+    /// <summary>JSON path identifying the problem.</summary>
     public string JsonPath { get; }
 }
 
+/// <summary>A parsed map style. Check SkippedSources and SkippedLayers for content omitted during loading.</summary>
 public sealed class MapStyle
 {
     internal const int MaxStyleBytes = 16 * 1024 * 1024;
@@ -91,6 +109,8 @@ public sealed class MapStyle
         _ => MapStyleSkipReason.Other,
     };
 
+    /// <summary>Loads style JSON from an absolute HTTP, HTTPS or file URI without a fragment.</summary>
+    /// <exception cref="MapStyleLoadException">The style could not be read or parsed.</exception>
     public static async ValueTask<MapStyle> LoadAsync(Uri styleUri, MapStyleLoadOptions? options = null,
         CancellationToken cancellationToken = default)
     {
@@ -133,6 +153,7 @@ public sealed class MapStyle
         return ParseCore(bytes, basis, styleUri, options, supplementalEntry, cancellationToken);
     }
 
+    /// <summary>Loads a style from a fully qualified file path, using its location to resolve relative references.</summary>
     public static ValueTask<MapStyle> LoadFileAsync(string absolutePath, MapStyleLoadOptions? options = null,
         CancellationToken cancellationToken = default)
     {
@@ -141,6 +162,7 @@ public sealed class MapStyle
         return LoadAsync(new Uri(Path.GetFullPath(absolutePath), UriKind.Absolute), options, cancellationToken);
     }
 
+    /// <summary>Parses style JSON in memory. Supply an absolute HTTP, HTTPS or file base URI for relative resource references.</summary>
     public static MapStyle Parse(string json, Uri? baseUri = null, MapStyleLoadOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(json);

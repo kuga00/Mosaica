@@ -4,6 +4,7 @@ using Mosaica.Rendering;
 
 namespace Mosaica.Control;
 
+/// <summary>Controls the camera and overlays and reports loading and input events for a map.</summary>
 public sealed partial class MapModel
 {
     private static readonly AsyncLocal<AdapterOperationContext?> AdapterContext = new();
@@ -74,6 +75,7 @@ public sealed partial class MapModel
         _worker = Task.Run(WorkerAsync);
     }
 
+    /// <summary>Current camera, including changes made by user interaction.</summary>
     public MapCamera Camera => Snapshot.Camera;
     internal MapSnapshot Snapshot { get { lock (_gate) return _snapshot; } }
     internal event EventHandler<MapSnapshotChangedEventArgs>? SnapshotChanged;
@@ -111,6 +113,8 @@ public sealed partial class MapModel
         }
     }
 
+    /// <summary>Adds an overlay with a unique ID and returns the resulting map revision.</summary>
+    /// <exception cref="ArgumentException">The ID is already present.</exception>
     public ulong AddOverlay(MapOverlay overlay)
     {
         EnsureNotDisposed();
@@ -124,6 +128,8 @@ public sealed partial class MapModel
         });
     }
 
+    /// <summary>Replaces the overlay with the same ID and returns the resulting map revision.</summary>
+    /// <exception cref="ArgumentException">No overlay has this ID.</exception>
     public ulong UpdateOverlay(MapOverlay overlay)
     {
         EnsureNotDisposed();
@@ -137,6 +143,7 @@ public sealed partial class MapModel
         });
     }
 
+    /// <summary>Removes the overlay by ID and returns the map revision, unchanged if the ID was absent.</summary>
     public ulong RemoveOverlay(string id)
     {
         EnsureNotDisposed();
@@ -150,6 +157,8 @@ public sealed partial class MapModel
         });
     }
 
+    /// <summary>Replaces all overlays and returns the resulting revision. Use an empty list to clear the map overlays.</summary>
+    /// <remarks>Use unique IDs and at most 4096 overlays, 65,536 positions and 4096 polygon rings in total.</remarks>
     public ulong ReplaceOverlays(IReadOnlyList<MapOverlay> overlays)
     {
         EnsureNotDisposed();

@@ -2,9 +2,7 @@
   <PropertyGroup>
     <IsPackable>true</IsPackable>
     <PackageId>Mosaica</PackageId>
-    <!-- Local S7b preview metadata; version, description and license presentation
-         are provisional until release preparation. -->
-    <Description>Mosaica core bundle. Local preview, not an external release.</Description>
+    <Description>Vector map rendering for .NET 10 with Skia, map styles and PMTiles sources.</Description>
   </PropertyGroup>
   <ItemGroup>
     <MosaicaDistributionProject Include="../../src/Mosaica.Core/Mosaica.Core.csproj" />

@@ -2,9 +2,7 @@
   <PropertyGroup>
     <IsPackable>true</IsPackable>
     <PackageId>Mosaica.Avalonia</PackageId>
-    <!-- Local S7b preview metadata; version, description and license presentation
-         are provisional until release preparation. -->
-    <Description>Mosaica Avalonia adapter. Local preview, not an external release.</Description>
+    <Description>Interactive Avalonia map control for .NET 10 with vector tiles, camera controls and overlays.</Description>
   </PropertyGroup>
   <ItemGroup>
     <MosaicaDistributionProject Include="../../src/Mosaica.UI.Avalonia/Mosaica.UI.Avalonia.csproj" />

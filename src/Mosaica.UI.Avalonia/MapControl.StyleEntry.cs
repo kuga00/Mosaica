@@ -8,12 +8,16 @@ namespace Mosaica.UI.Avalonia;
 
 public sealed partial class MapControl
 {
+    /// <summary>Identifies the StyleUri property for Avalonia bindings.</summary>
     public static readonly StyledProperty<Uri?> StyleUriProperty =
         AvaloniaProperty.Register<MapControl, Uri?>(nameof(StyleUri));
+    /// <summary>Identifies the StyleLoadOptions property for Avalonia bindings.</summary>
     public static readonly StyledProperty<MapStyleLoadOptions?> StyleLoadOptionsProperty =
         AvaloniaProperty.Register<MapControl, MapStyleLoadOptions?>(nameof(StyleLoadOptions));
 
+    /// <summary>Style document URI to load. Set to null to clear a URI-based style request.</summary>
     public Uri? StyleUri { get => GetValue(StyleUriProperty); set => SetValue(StyleUriProperty, value); }
+    /// <summary>Options for loading StyleUri. Replacing the options reloads the style only while a URI-based request is active.</summary>
     public MapStyleLoadOptions? StyleLoadOptions
     {
         get => GetValue(StyleLoadOptionsProperty);
@@ -69,6 +73,9 @@ public sealed partial class MapControl
         return model;
     }
 
+    /// <summary>Applies a parsed style on the UI thread, replacing the current style request.</summary>
+    /// <exception cref="ArgumentNullException">The style is null.</exception>
+    /// <exception cref="ObjectDisposedException">The control has been disposed.</exception>
     public void SetMapStyle(MapStyle style)
     {
         ArgumentNullException.ThrowIfNull(style);

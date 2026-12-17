@@ -3,11 +3,13 @@ using System.Text;
 
 namespace Mosaica.Control;
 
+/// <summary>PNG artwork for a map marker.</summary>
 public sealed class MapMarkerIcon
 {
     private readonly byte[] _png;
     internal const int MaximumPngBytes = 1024 * 1024;
 
+    /// <summary>Copies up to 1 MiB of nonempty PNG data. Specify each display dimension in the range 1 to 256 logical pixels.</summary>
     public MapMarkerIcon(ReadOnlySpan<byte> png, double width, double height)
     {
         if (png.IsEmpty || png.Length > MaximumPngBytes) throw new ArgumentOutOfRangeException(nameof(png));
@@ -19,12 +21,16 @@ public sealed class MapMarkerIcon
     }
 
     internal ReadOnlySpan<byte> Encoded => _png;
+    /// <summary>Display width in logical pixels.</summary>
     public double Width { get; }
+    /// <summary>Display height in logical pixels.</summary>
     public double Height { get; }
 }
 
+/// <summary>A single line of text for a map marker.</summary>
 public sealed class MapMarkerText
 {
+    /// <summary>Creates a nonblank label of up to 128 Unicode scalar values with a font size from 4 to 48.</summary>
     public MapMarkerText(string value, MapOverlayColor color, double fontSize = 14)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(value);
@@ -44,7 +50,10 @@ public sealed class MapMarkerText
         FontSize = fontSize;
     }
 
+    /// <summary>Text displayed with the marker.</summary>
     public string Value { get; }
+    /// <summary>Text color.</summary>
     public MapOverlayColor Color { get; }
+    /// <summary>Size used to draw the label in logical pixels.</summary>
     public double FontSize { get; }
 }

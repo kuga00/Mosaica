@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace Mosaica.Hosting.Skia;
 
+/// <summary>An error encountered while reading or parsing a style document.</summary>
 public sealed class MapStyleLoadException : Exception
 {
     internal Exception Cause { get; }
@@ -27,6 +28,8 @@ public sealed class MapStyleLoadException : Exception
         // Never put the raw cause in InnerException, Data, or the message.
     }
 
+    /// <summary>A redacted URI retaining only the scheme, or null when unavailable.</summary>
     public Uri? StyleUri { get; }
+    /// <summary>Location within the JSON document, if available.</summary>
     public string? JsonPath { get; }
 }

@@ -27,6 +27,7 @@
     <ItemGroup>
       <_MosaicaPackAssemblyOutput Include="$(TargetPath)">
         <PdbPath>$(TargetDir)$(TargetName).pdb</PdbPath>
+        <XmlPath>$(TargetDir)$(TargetName).xml</XmlPath>
       </_MosaicaPackAssemblyOutput>
     </ItemGroup>
   </Target>

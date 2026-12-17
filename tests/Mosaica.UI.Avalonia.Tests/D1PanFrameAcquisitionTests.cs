@@ -590,16 +590,22 @@ public sealed partial class D1PresentationAdapterTests
                     await Eventually(() => adapter.SessionForTesting.InvalidationSequence > request.Sequence);
                 }
                 var settled = adapter.GetAcquisitionRequest();
-                using (var frame = window.CaptureRenderedFrame()) Assert.NotNull(frame);
-                var task = AcquisitionTask(control);
-                if (task is not null) await task.WaitAsync(TimeSpan.FromSeconds(5));
+                // A capture may still show the previous frame. Let the first
+                // acquisition finish and be consumed before probing for repeats.
+                await Eventually(() =>
+                {
+                    using var frame = window.CaptureRenderedFrame();
+                    Assert.NotNull(frame);
+                    Assert.Equal(settled, adapter.GetAcquisitionRequest());
+                    return AcquisitionSettled(control, adapter);
+                });
                 // Repeated explicit renders are not new source/asset progress.
                 for (var i = 0; i < 5; i++)
                 {
                     using var frame = window.CaptureRenderedFrame();
                     Assert.Equal(settled, adapter.GetAcquisitionRequest());
+                    Assert.Null(AcquisitionTask(control));
                 }
-                Assert.Null(AcquisitionTask(control));
                 if (incomplete) Assert.False(control.AdapterFrameIdentityForTesting!.Value.IsComplete);
             }
             finally

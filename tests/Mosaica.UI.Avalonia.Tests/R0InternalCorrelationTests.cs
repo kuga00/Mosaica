@@ -117,6 +117,7 @@ public sealed class R0InternalCorrelationTests
                 _ => ConditionalCameraOutcome.Applied
             }, result?.Outcome);
             if (scenario == "apply-first") Assert.Equal(result?.Revision, earlyRevision);
+            if (scenario == "apply-first") await WaitForQueuedApplyAsync(f.Model);
             if (!changed) Assert.NotEqual(origin, f.Model.Snapshot.InputOriginSequence);
             await EventuallyAsync(() => f.Adapter.AcceptedRevision == f.Model.Snapshot.Revision);
             var independent = new MapCamera(default, 7);
@@ -165,6 +166,7 @@ public sealed class R0InternalCorrelationTests
             Assert.Equal(!zero, result.Value.Changed);
             Assert.Equal(zero ? 12.09 : 12.25, f.Model.Snapshot.Camera.Zoom);
             if (order == "apply-first") Assert.Equal(result.Value.Revision, earlyRevision);
+            if (order == "apply-first") await WaitForQueuedApplyAsync(f.Model);
             if (zero) Assert.NotEqual(origin, f.Model.Snapshot.InputOriginSequence);
             await EventuallyAsync(() => f.Adapter.AcceptedRevision == f.Model.Snapshot.Revision);
             var next = f.Adapter.RequestWheelSteps(new(new(1, 0), new(1, 0),
@@ -2594,6 +2596,12 @@ public sealed class R0InternalCorrelationTests
         Assert.Throws<ArgumentOutOfRangeException>(() => ToClockEvent(value, "r0-b1-test"));
         Assert.Equal(5, value.HostingFrame?.PresentationRevision);
     }
+
+    // The injected apply already advanced AcceptedRevision. Wait for the model's
+    // real apply loop too, or the next input can supersede the pending origin.
+    private static Task WaitForQueuedApplyAsync(MapModel model) =>
+        ((Task)typeof(MapModel).GetField("_applyCompletion", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(model)!).WaitAsync(TimeSpan.FromSeconds(5));
 
     private static async Task EventuallyAsync(Func<bool> condition)
     {

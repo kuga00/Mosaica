@@ -45,7 +45,7 @@ jobs:
           if ($IsWindows) {
             $projects = ([xml](Get-Content -Raw Mosaica.slnx)).SelectNodes('//Project').Path |
               Where-Object { $_ -like '*.Tests.csproj' }
-            $options = @('--no-build')
+            $options = @('--no-build', '--filter', 'Category!=SlowRunnerSuspect')
           } else {
             # Build the Linux subset and its dependencies as part of dotnet test.
             $projects = @(

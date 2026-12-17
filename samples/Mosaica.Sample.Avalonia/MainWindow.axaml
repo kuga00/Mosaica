@@ -4,33 +4,8 @@
         x:Class="Mosaica.Sample.Avalonia.MainWindow"
         Title="Mosaica — Public API Sample" Width="950" Height="650"
         MinWidth="460" MinHeight="360" Background="White" Foreground="#182533">
-  <Window.Styles>
-    <Style Selector="Button">
-      <Setter Property="Template">
-        <ControlTemplate>
-          <Border Background="{TemplateBinding Background}" BorderBrush="#6A7C8A"
-                  BorderThickness="1" CornerRadius="4" Padding="12,5">
-            <ContentPresenter Content="{TemplateBinding Content}" />
-          </Border>
-        </ControlTemplate>
-      </Setter>
-    </Style>
-    <Style Selector="Button:pointerover">
-      <Setter Property="Opacity" Value="0.8" />
-    </Style>
-    <Style Selector="Button:disabled">
-      <Setter Property="Opacity" Value="0.45" />
-    </Style>
-  </Window.Styles>
   <Grid RowDefinitions="Auto,*,Auto">
-    <StackPanel Margin="12,8" Spacing="6">
-      <StackPanel Orientation="Horizontal" Spacing="8">
-        <TextBlock Text="Map" VerticalAlignment="Center" />
-        <Button x:Name="GsiProvider" Content="GSI" />
-        <Button x:Name="OsmProvider" Content="OSM Japan" />
-      </StackPanel>
-      <TextBlock x:Name="LoadStatus" TextWrapping="Wrap" />
-    </StackPanel>
+    <TextBlock Grid.Row="0" x:Name="LoadStatus" Margin="12,8" TextWrapping="Wrap" />
     <mosaica:MapControl Grid.Row="1" x:Name="MapView" Zoom="14" />
     <TextBlock Grid.Row="2" x:Name="ClickResult" Margin="12,8"
                TextWrapping="Wrap" Text="Click the map or a marker." />

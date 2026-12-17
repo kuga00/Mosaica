@@ -8,7 +8,7 @@ public sealed partial class App : Application
 {
     private readonly SampleInputs _inputs;
 
-    public App() : this(SampleInputs.Empty) { }
+    public App() : this(SampleInputs.Default) { }
 
     internal App(SampleInputs inputs) => _inputs = inputs;
 

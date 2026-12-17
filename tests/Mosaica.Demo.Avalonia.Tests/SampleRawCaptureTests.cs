@@ -508,7 +508,11 @@ public sealed class SampleRawCaptureTests
             limits: null,
             openOutput: stagePath => writer = files.Track(new BlockingWriteFileStream(stagePath)));
 
-        var finalization = CompleteAsync(capture);
+        // CompleteAsync starts its timeout immediately. Give finalization its
+        // own deadline only after the test releases the blocked writer.
+        capture.SetCollectionStartTick(110);
+        capture.MarkStopped(120);
+        var finalization = capture.FinalizeForTestingAsync(Task.CompletedTask, () => EmptyLedger);
         try
         {
             await writer!.WriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));

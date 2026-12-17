@@ -1050,6 +1050,7 @@ public sealed class SampleAttributionTests
         Assert.Contains("PackageReadmeFile>README.md<", props, StringComparison.Ordinal);
         Assert.Contains("PACKAGE_README.md", targets, StringComparison.Ordinal);
         Assert.Contains("LICENSE", targets, StringComparison.Ordinal);
+        Assert.Contains("THIRD-PARTY-NOTICES.md", targets, StringComparison.Ordinal);
         foreach (var id in new[] { "Mosaica", "Mosaica.Avalonia" })
         {
             var project = File.ReadAllText(Repo($"packaging/{id}/{id}.Package.csproj"));
@@ -2109,7 +2110,15 @@ public sealed class SampleAttributionTests
                 using (var package = ZipFile.OpenRead(archive))
                 {
                     Assert.Contains(package.Entries, entry => entry.FullName.Equals("README.md", StringComparison.Ordinal));
-                    Assert.Contains(package.Entries, entry => entry.FullName.Equals("LICENSE", StringComparison.Ordinal));
+                    foreach (var name in new[] { "LICENSE", "THIRD-PARTY-NOTICES.md" })
+                    {
+                        var entry = Assert.Single(package.Entries, e => e.FullName.Equals(name, StringComparison.OrdinalIgnoreCase));
+                        Assert.Equal(name, entry.FullName);
+                        using var stream = entry.Open();
+                        using var contents = new MemoryStream();
+                        stream.CopyTo(contents);
+                        Assert.Equal(File.ReadAllBytes(Repo(name)), contents.ToArray());
+                    }
                     var dlls = package.Entries.Where(entry => entry.FullName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
                     Assert.Equal(packageId == "Mosaica" ? 13 : 1, dlls.Count());
                 }
@@ -3428,7 +3437,7 @@ public sealed class SampleAttributionTests
             "--zoom", "<zoom>",
         ];
         private const string CanonicalLocalReleaseCandidateScriptSha256 =
-            "4eb7bdf9e22c32db39f359dad01cc094e56756fea33bb911589bdcd3e03e56cf";
+            "c7302d9cdba4013c1c9c16ea077a4eec43ba7177f1caa8216e1ca9a92489f235";
 
         internal static void AssertRootReadme(string text)
         {
@@ -3930,7 +3939,7 @@ public sealed class SampleAttributionTests
                     '$kind' = 1
                     'Assemblies' = 4
                     'BaseName' = 5
-                    'Count' = 45
+                    'Count' = 46
                     'CustomDebugInformation' = 1
                     'Dependencies' = 2
                     'Documents' = 2
@@ -3938,7 +3947,7 @@ public sealed class SampleAttributionTests
                     'Entries' = 7
                     'file' = 4
                     'frameworks' = 1
-                    'FullName' = 22
+                    'FullName' = 23
                     'Group' = 2
                     'Groups' = 5
                     'Hash' = 5

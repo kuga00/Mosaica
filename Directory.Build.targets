@@ -9,6 +9,10 @@
           Pack="true"
           PackagePath=""
           Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)THIRD-PARTY-NOTICES.md"
+          Pack="true"
+          PackagePath=""
+          Visible="false" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(MosaicaPackAssembly)' == 'true'">

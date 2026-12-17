@@ -515,7 +515,12 @@ function Assert-Archive([string] $archivePath, [pscustomobject] $spec, [bool] $s
                 if (-not $readmeText.Contains($phrase, [StringComparison]::OrdinalIgnoreCase)) { throw "README.md is missing required phrase '$phrase' in $archivePath" }
             }
             if ($readmeText -match '(?i)japan-20260806|C:\\Users\\|C:/Users/|(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])') { throw "README.md contains a fixture, absolute path, or digest in $archivePath" }
-            if ($null -eq ($archive.Entries | Where-Object { $_.FullName -eq 'LICENSE' })) { throw "LICENSE is missing in $archivePath" }
+            foreach ($name in @('LICENSE', 'THIRD-PARTY-NOTICES.md')) {
+                $entries = @($archive.Entries | Where-Object { $_.FullName -eq $name })
+                if ($entries.Count -ne 1 -or $entries[0].FullName -cne $name) {
+                    throw "Expected exactly one root entry named $name in $archivePath"
+                }
+            }
             $actualDlls = @($archive.Entries | Where-Object FullName -match '(?i)\.dll$' | ForEach-Object FullName | Sort-Object)
             $expectedDlls = @($spec.Assemblies | ForEach-Object { "lib/net10.0/$_.dll" } | Sort-Object)
             if (($actualDlls -join '|') -cne ($expectedDlls -join '|')) { throw "Packaged DLL set mismatch for $($spec.Id): expected $expectedDlls, observed $actualDlls." }

@@ -6,9 +6,11 @@
 //
 // Based on the upstream definition. Local changes are limited to:
 //   - this attribution header
+//   - the explicit syntax = "proto2" line below (upstream relies on the
+//     proto2 default)
 //   - the csharp_namespace option below, which keeps the generated wire types
 //     out of the public namespace
-//   - trailing whitespace normalization
+//   - trailing whitespace and blank line normalization
 // This file is the single source of truth for the wire format: the C# types
 // are generated at build time and are never committed.
 

@@ -685,14 +685,45 @@ public class StyleCompilerTests
         Assert.Equal(StyleErrorCode.Unsupported, exception.Code);
     }
 
-    [Theory]
-    [InlineData("\"terrain\":{}")]
-    [InlineData("\"fog\":{}")]
-    public void UnsupportedRootDrawingProperties_AreRejected(string property)
+    [Fact]
+    public void UnknownRootProperties_DoNotChangeSourcesOrLayers()
     {
-        var json = "{\"version\":8," + property + ",\"sources\":{},\"layers\":[]}";
+        var expected = StyleCompiler.Compile(StyleTestData.Minimal);
+        var actual = StyleCompiler.Compile(StyleTestData.Minimal.Insert(1, """
+            "id":"bright","owner":"example","created":1,"modified":2,
+            "transition":{},"terrain":{},"fog":{},"sky":{},"projection":{"type":"globe"},
+            """));
 
-        Assert.Throws<StyleCompileException>(() => StyleCompiler.Compile(json));
+        Assert.Empty(actual.Diagnostics);
+        var source = Assert.Single(actual.Sources);
+        Assert.Equal(expected.Sources[0].Id, source.Id);
+        Assert.Equal(expected.Sources[0].Reference.TileTemplates, source.Reference.TileTemplates);
+        var layer = Assert.Single(actual.Layers);
+        var baseline = expected.Layers[0];
+        Assert.Equal((baseline.Id, baseline.Type, baseline.SourceId, baseline.SourceLayer),
+            (layer.Id, layer.Type, layer.SourceId, layer.SourceLayer));
+    }
+
+    [Fact]
+    public void InvalidSprite_IsStillDiagnosedAlongsideUnknownRootProperties()
+    {
+        var style = StyleCompiler.Compile("""{"version":8,"id":"bright","sprite":1,"sources":{},"layers":[]}""");
+
+        Assert.Null(style.Sprite);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Equal((StyleErrorCode.InvalidValue, "sprite", DiagnosticDisposition.IgnoreRoot),
+            (diagnostic.Code, diagnostic.JsonPath, diagnostic.Disposition));
+    }
+
+    [Fact]
+    public void UnknownLayerProperty_StillSkipsTheLayer()
+    {
+        var style = StyleCompiler.Compile(StyleTestData.StyleWithLayerFields(",\"owner\":\"example\""));
+
+        Assert.Empty(style.Layers);
+        var diagnostic = Assert.Single(style.Diagnostics);
+        Assert.Equal((StyleErrorCode.Unsupported, "layers[0].owner", DiagnosticDisposition.SkipLayer),
+            (diagnostic.Code, diagnostic.JsonPath, diagnostic.Disposition));
     }
 
     [Fact]

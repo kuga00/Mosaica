@@ -46,10 +46,6 @@ internal static class StyleCompiler
     {
         RequireKind(root, JsonValueKind.Object, "$");
         var properties = ReadObject(root, "$");
-        RejectUnknown(
-            properties,
-            "$",
-            ["version", "sources", "layers", "name", "metadata", "center", "zoom", "bearing", "pitch", "light", "glyphs", "sprite"]);
 
         var version = Required(properties, "version", "$");
         if (version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var versionNumber) || versionNumber != 8)

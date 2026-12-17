@@ -49,7 +49,7 @@ public sealed partial class MapControl
     internal ImageGenerationState ImageGenerationStatus => _imageGenerationState;
     internal bool ImageGenerationHasOldImage { get; private set; }
     internal string ImageGenerationSummary => _imageGenerationState == ImageGenerationState.CapacityRejected
-        ? ImageGenerationHasOldImage ? "画像生成の容量不足・旧画像を表示中" : "画像生成の容量不足・旧画像なし"
+        ? ImageGenerationHasOldImage ? "Image generation limit reached; showing previous image" : "Image generation limit reached; no previous image"
         : string.Empty;
 
     private void SetImageGenerationState(ImageGenerationState state)

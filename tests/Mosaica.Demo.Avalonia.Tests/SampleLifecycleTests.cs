@@ -73,10 +73,10 @@ public sealed class SampleLifecycleTests
             var notify = typeof(MapControl).GetMethod("SetImageGenerationState", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
             notify.Invoke(map, [ImageGenerationState.CapacityRejected]);
             DrainPendingPosts(pendingPosts);
-            Assert.Contains("画像生成の容量不足・旧画像なし", window.StatusTextForTesting, StringComparison.Ordinal);
+            Assert.Contains("Image generation limit reached; no previous image", window.StatusTextForTesting, StringComparison.Ordinal);
             notify.Invoke(map, [ImageGenerationState.None]);
             DrainPendingPosts(pendingPosts);
-            Assert.DoesNotContain("画像生成の容量不足", window.StatusTextForTesting, StringComparison.Ordinal);
+            Assert.DoesNotContain("Image generation limit reached", window.StatusTextForTesting, StringComparison.Ordinal);
         }
         finally { await CloseSampleWindow(window); }
     });

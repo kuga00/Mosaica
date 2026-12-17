@@ -230,9 +230,9 @@ internal sealed class TileLayerPresentationContext : IDisposable
         if (!Monitor.TryEnter(_gate)) return null;
         try
         {
-            return $"tiles=on 累積:採用={_admittedPresentations}/fallback={_fallbackPresentations} "
-                + $"生成={DiagnosticsForTesting.GeneratedImages}/一時={_retiredTemporaries + (_subregions is null ? _images.TemporaryImageCount : 0)} "
-                + $"保持={DiagnosticsForTesting.RetainedBytes / 1048576.0:F1}MiB 拒否={_lastRejection ?? "none"}";
+            return $"tiles=on totals: admitted={_admittedPresentations}/fallback={_fallbackPresentations} "
+                + $"generated={DiagnosticsForTesting.GeneratedImages}/temporary={_retiredTemporaries + (_subregions is null ? _images.TemporaryImageCount : 0)} "
+                + $"retained={DiagnosticsForTesting.RetainedBytes / 1048576.0:F1}MiB rejection={_lastRejection ?? "none"}";
         }
         finally { Monitor.Exit(_gate); }
     }

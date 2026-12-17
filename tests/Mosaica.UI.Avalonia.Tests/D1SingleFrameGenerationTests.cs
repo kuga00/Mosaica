@@ -586,7 +586,7 @@ public sealed partial class D1PresentationAdapterTests
                 control.ImageGenerationStateChanged += (_, _) => notified++;
                 await Eventually(() => { using var image = window.CaptureRenderedFrame(); return control.ImageGenerationStatus == ImageGenerationState.CapacityRejected; });
                 Assert.Equal(oldImage, control.ImageGenerationHasOldImage);
-                Assert.Contains(oldImage ? "旧画像を表示中" : "旧画像なし", control.ImageGenerationSummary);
+                Assert.Contains(oldImage ? "showing previous image" : "no previous image", control.ImageGenerationSummary);
                 Assert.Same(old, control.AdapterFrameLifetimeForTesting);
                 Assert.True(notified > 0);
                 Assert.False(control.SeparatedFramePendingForTesting);

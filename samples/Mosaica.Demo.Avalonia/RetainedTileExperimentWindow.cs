@@ -13,7 +13,7 @@ namespace Mosaica.Demo.Avalonia;
 internal sealed class RetainedTileExperimentWindow : Window
 {
     private readonly MapControl _map = new();
-    private readonly TextBlock _status = new();
+    private readonly TextBlock _status = new() { TextWrapping = global::Avalonia.Media.TextWrapping.Wrap };
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private MapModel? _model;
     private readonly Func<Task>? _beforeStart;
@@ -40,7 +40,7 @@ internal sealed class RetainedTileExperimentWindow : Window
         _beforeStart = beforeStartForTesting;
         _afterModelDispose = afterModelDisposeForTesting;
         _afterStart = afterStartForTesting;
-        Title = "Mosaica 固定タイル接続実験（実地図ではありません）";
+        Title = "Mosaica Tile experiment (fixed test data, not a real map)";
         Width = 800; Height = 650;
         var grid = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
         grid.Children.Add(_map); Grid.SetRow(_status, 1); grid.Children.Add(_status);
@@ -57,10 +57,10 @@ internal sealed class RetainedTileExperimentWindow : Window
             }
             var counts = _map.RetainedTileDiagnostics;
             var paths = _map.RetainedTilePaths;
-            _status.Text = $"固定素材・文字/輪郭なし / DPI100%・zoom14で確認 / "
-                + $"累積タイル画像生成={counts?.GeneratedImages ?? 0}, 保持bytes={counts?.RetainedBytes ?? 0} "
-                + $" / 新経路採用={paths?.Admitted ?? 0}, 対象外={paths?.Fallback ?? 0}"
-                + "（採用は完了/性能合格を意味しません）";
+            _status.Text = $"Fixed data, no text or outlines / Tested at 100% DPI and zoom 14\n"
+                + $"Tile images generated={counts?.GeneratedImages ?? 0}, bytes retained={counts?.RetainedBytes ?? 0}"
+                + $" / New path used={paths?.Admitted ?? 0}, fallback={paths?.Fallback ?? 0}\n"
+                + "Using the new path does not mean the work is complete or performance targets are met.";
         };
         Closed += (_, _) => BeginClose();
     }

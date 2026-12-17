@@ -2,7 +2,7 @@ namespace Mosaica.UI.Avalonia;
 
 public sealed partial class MapControl
 {
-    private string _lastRetainedTileSummary = "tiles=on 診断待ち";
+    private string _lastRetainedTileSummary = "tiles=on awaiting diagnostics";
 
 
     internal (int GeneratedImages, long RetainedBytes)? RetainedTileDiagnostics
@@ -20,7 +20,7 @@ public sealed partial class MapControl
         get
         {
             var context = _presentationAdapter?.SessionForTesting.TileLayerContextForTesting;
-            if (context is null) return "tiles=on 未接続";
+            if (context is null) return "tiles=on not connected";
             _lastRetainedTileSummary = context.TryGetComparisonSummary() ?? _lastRetainedTileSummary;
             return _lastRetainedTileSummary;
         }

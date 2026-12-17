@@ -84,7 +84,7 @@ public sealed class RetainedTileBufferTests
             var options = Assert.IsType<TileLoadCoordinatorOptions>(typeof(MultiSourceMapSession)
                 .GetField("_coordinatorOptions", flags)!.GetValue(adapter.SessionForTesting));
             Assert.Equal(144, options.MaxOffscreenReadyTiles);
-            Assert.Contains("累積", control.RetainedTileSummary);
+            Assert.Contains("totals:", control.RetainedTileSummary);
             var context = adapter.SessionForTesting.TileLayerContextForTesting!;
             Assert.Equal(1L * 1024 * 1024 * 1024,
                 typeof(TileLayerPresentationContext).GetField("_maxRetainedPixelBytes", flags)!.GetValue(context));

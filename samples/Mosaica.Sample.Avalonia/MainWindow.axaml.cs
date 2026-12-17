@@ -50,7 +50,7 @@ public sealed partial class MainWindow : Window
         if (_gsiProvider.IsEnabled || _osmProvider.IsEnabled)
             SelectProvider(gsi: _gsiProvider.IsEnabled);
         else
-            _status.Text = "スタイル未指定: " + SampleInputs.Usage;
+            _status.Text = "No style specified: " + SampleInputs.Usage;
     }
 
     private void OnGsiClicked(object? sender, RoutedEventArgs args) => SelectProvider(gsi: true);
@@ -67,8 +67,8 @@ public sealed partial class MainWindow : Window
         _map.StyleLoadOptions = gsi && _inputs.GsiArchive is { } archive
             ? new MapStyleLoadOptions { MapResourceUri = key => key == _inputs.GsiArchiveKey ? archive : null }
             : null;
-        _click.Text = "クリック結果: 地図またはマーカーをクリック";
-        _status.Text = "地図を読み込み中…";
+        _click.Text = "Click the map or a marker.";
+        _status.Text = "Loading map…";
         _map.StyleUri = uri;
     }
 
@@ -76,15 +76,15 @@ public sealed partial class MainWindow : Window
     {
         if (_map.StyleUri is null) return;
         _status.Text = args.Failures.Count == 0
-            ? $"地図の状態: {args.State}"
-            : $"地図の状態: {args.State} — {string.Join(" / ", args.Failures.Select(f => $"{f.Kind}: {f.Reason}"))}";
+            ? $"Map status: {args.State}"
+            : $"Map status: {args.State} — {string.Join(" / ", args.Failures.Select(f => $"{f.Kind}: {f.Reason}"))}";
     }
 
     private void OnMapClicked(object? sender, MapClickedEventArgs args)
     {
-        var ids = args.Overlays.Count == 0 ? "重ねるものなし" : string.Join(", ", args.Overlays.Select(overlay => overlay.Id));
+        var ids = args.Overlays.Count == 0 ? "no overlays" : string.Join(", ", args.Overlays.Select(overlay => overlay.Id));
         _click.Text = FormattableString.Invariant(
-            $"クリック結果: 経度 {args.Location.Longitude:F6}、緯度 {args.Location.Latitude:F6} — {ids}");
+            $"Clicked: longitude {args.Location.Longitude:F6}, latitude {args.Location.Latitude:F6} — {ids}");
     }
 
     private async void OnClosing(object? sender, WindowClosingEventArgs args)

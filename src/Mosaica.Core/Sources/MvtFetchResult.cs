@@ -148,8 +148,8 @@ internal abstract class MvtFetchResult
         public ReadOnlyMemory<byte> Payload { get; }
 
         /// <summary>Validates invariants and creates the result.</summary>
-        /// <exception cref="ArgumentNullException"><paramref name="payload"/> is <c>null</c>.</exception>
-        /// <exception cref="ArgumentException"><paramref name="payload"/> is empty.</exception>
+        /// <exception cref="ArgumentNullException">The payload is null.</exception>
+        /// <exception cref="ArgumentException">The payload is empty.</exception>
         internal static Data Create(TileId tile, byte[] payload, MvtFetchMetadata? metadata)
         {
             ArgumentNullException.ThrowIfNull(payload);

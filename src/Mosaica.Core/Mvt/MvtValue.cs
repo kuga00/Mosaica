@@ -30,7 +30,7 @@ internal enum MvtValueKind
     /// <summary>Zigzag-encoded 64-bit integer.</summary>
     SInt64,
 
-    /// <summary>Boolean value.</summary>
+    /// <summary>Boolean.</summary>
     Bool,
 }
 

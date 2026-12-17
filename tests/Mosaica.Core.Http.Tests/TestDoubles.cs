@@ -211,7 +211,7 @@ internal sealed class TrackingContent : HttpContent
     /// <summary>Whether the stream was opened.</summary>
     internal bool StreamOpened { get; private set; }
 
-    /// <summary>Whether the stream was disposed.</summary>
+    /// <summary>Whether the content was disposed.</summary>
     internal bool IsDisposed { get; private set; }
 
     protected override Task<Stream> CreateContentReadStreamAsync()

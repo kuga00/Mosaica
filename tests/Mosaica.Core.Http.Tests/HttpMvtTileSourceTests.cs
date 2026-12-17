@@ -642,7 +642,7 @@ public class HttpMvtTileSourceTests
         client.Dispose();
     }
 
-    // Stream implementations can throw exceptions other than IOException.
+    // Streams can throw exceptions other than IOException.
     [Fact]
     public async Task ReadHttpRequestException_ReturnsTransientFailure()
     {

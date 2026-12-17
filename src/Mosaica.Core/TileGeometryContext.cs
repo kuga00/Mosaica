@@ -28,7 +28,7 @@ internal sealed record TileGeometryContext
     public TilePlacement Placement { get; }
 
     /// <summary>
-    /// Number of grid units along a tile edge.
+    /// Grid units along one edge.
     /// </summary>
     /// <remarks>
     /// MVT extent is optional per layer. The default is 4096, not a fixed value.

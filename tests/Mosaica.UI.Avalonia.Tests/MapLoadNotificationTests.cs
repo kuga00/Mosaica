@@ -84,9 +84,12 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
                 await Pump(window, () => entered.Task.IsCompleted);
                 var initial = await entered.Task;
                 // Advance the sequence after adapter validation but before session capture.
-                Assert.True(adapter.RetryAcquisition(initial));
-                await Pump(window, () => adapter.SessionForTesting.InvalidationSequence > initial.Sequence);
-                var finalSequence = adapter.SessionForTesting.InvalidationSequence;
+                var session = adapter.SessionForTesting;
+                session.QueueInvalidationForTesting(initial.Generation);
+                await Pump(window, () => session.InvalidationSequence > initial.Sequence
+                    && !session.IsInvalidationDispatcherRunningForTesting);
+                var finalSequence = session.InvalidationSequence;
+                Assert.Equal(initial with { Sequence = finalSequence }, adapter.GetAcquisitionRequest());
                 map.InvalidateVisual();
                 using (window.CaptureRenderedFrame()) { }
                 Assert.Equal(1, Volatile.Read(ref starts));

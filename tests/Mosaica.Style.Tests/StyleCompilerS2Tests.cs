@@ -261,8 +261,9 @@ public sealed class StyleCompilerS2Tests
         Assert.Equal("road_minor", sourceLayers[70]["id"]!.GetValue<string>());
         Assert.Contains(compiledFillLine, layer => layer.Id == "road_minor");
         Assert.Contains(compiledFillLine, layer => layer.Id == "waterway-bridge-case");
-        Assert.Equal(110, compiledFillLine.Count(layer => layer.Id != "road_minor"));
-        Assert.Equal(111, compiledFillLine.Length);
+        Assert.Contains(compiledFillLine, layer => layer.Id == "road_area_pattern");
+        Assert.Equal(111, compiledFillLine.Count(layer => layer.Id != "road_minor"));
+        Assert.Equal(112, compiledFillLine.Length);
         Assert.DoesNotContain(style.Diagnostics, d =>
             d.Disposition == DiagnosticDisposition.SkipLayer
             && d.JsonPath.Contains(".filter", StringComparison.Ordinal));

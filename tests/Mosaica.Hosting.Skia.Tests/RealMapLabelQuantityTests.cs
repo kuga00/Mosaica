@@ -35,6 +35,12 @@ public sealed class RealMapLabelQuantityTests(ITestOutputHelper output)
                 && diagnostic.Disposition == DiagnosticDisposition.IgnoreRoot
                 && diagnostic.JsonPath is "center" or "zoom" or "bearing" or "pitch";
             if (externalCameraNotice) continue;
+            if (diagnostic.Code == StyleErrorCode.Unsupported
+                && diagnostic.Scope == RecoveryScope.Property
+                && diagnostic.Disposition == DiagnosticDisposition.DefaultProperty
+                && diagnostic.JsonPath is "layers[132].layout" or "layers[133].layout"
+                && diagnostic.Message == "Vertical line text is drawn horizontally.")
+                continue;
             // Compile-only preservation check; this does not certify quantity or rendering.
             if (symbols.Keys.Any(index => diagnostic.JsonPath == $"layers[{index}]"
                 || diagnostic.JsonPath.StartsWith($"layers[{index}].", StringComparison.Ordinal))

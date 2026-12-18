@@ -1563,7 +1563,7 @@ public sealed class S8cRepeatedLineAnchorTests
     }
 
     [OptInEnvironmentFact("MOSAICA_STYLE_FIXTURE")]
-    public async Task S8c2_A11_FixtureWaterLineSeamDedupesSameWrapAndRetainsWorldCopy()
+    public async Task S8c2_A11_FixtureWaterLineKeepsDistinctAnchorsOnBothSidesOfTileSeam()
     {
         var fixture = Environment.GetEnvironmentVariable("MOSAICA_STYLE_FIXTURE");
         Assert.True(File.Exists(fixture), $"Fixture does not exist: {fixture}");
@@ -1574,12 +1574,15 @@ public sealed class S8cRepeatedLineAnchorTests
             ["name"] = MvtValue.FromString("River Latin"),
             ["name:ja"] = MvtValue.FromString("川-日本語"),
         };
+        // The same world line in both tiles. Leave 128/192 px after clipping:
+        // the 52 px label must also fit at the continued line's 125 px anchor.
+        const int start = 3072, end = 5632, extent = 4096;
         using var left = runtime.PrepareTile(
             "openmaptiles",
             new TileId(1, 0, 0),
             new DecodedVectorTile([new DecodedLayer("water_name", 2, 4096, [new DecodedFeature(
                 null,
-                new MvtLineGeometry([[new TileLocalPoint(3800, 2048), new TileLocalPoint(4300, 2048)]]),
+                new MvtLineGeometry([[new TileLocalPoint(start, 2048), new TileLocalPoint(end, 2048)]]),
                 properties)])]),
             new TileContentRevision(1));
         using var right = runtime.PrepareTile(
@@ -1587,7 +1590,7 @@ public sealed class S8cRepeatedLineAnchorTests
             new TileId(1, 1, 0),
             new DecodedVectorTile([new DecodedLayer("water_name", 2, 4096, [new DecodedFeature(
                 null,
-                new MvtLineGeometry([[new TileLocalPoint(-296, 2048), new TileLocalPoint(204, 2048)]]),
+                new MvtLineGeometry([[new TileLocalPoint(start - extent, 2048), new TileLocalPoint(end - extent, 2048)]]),
                 properties)])]),
             new TileContentRevision(1));
         var viewport = Viewport(1);
@@ -1596,6 +1599,10 @@ public sealed class S8cRepeatedLineAnchorTests
         var leftVisible = new VisiblePreparedSymbolTile(left, new TilePlacement(left.Tile, 0));
         var rightVisible = new VisiblePreparedSymbolTile(right, new TilePlacement(right.Tile, 0));
 
+        var leftOnly = planner.PrepareFrame([leftVisible], viewport, hosting);
+        var rightOnly = planner.PrepareFrame([rightVisible], viewport, hosting);
+        Assert.NotEmpty(leftOnly.Candidates);
+        Assert.NotEmpty(rightOnly.Candidates);
         var forward = planner.PrepareFrame([leftVisible, rightVisible], viewport, hosting);
         var reverse = planner.PrepareFrame([rightVisible, leftVisible], viewport, hosting);
         var differentWrap = planner.PrepareFrame(
@@ -1603,11 +1610,14 @@ public sealed class S8cRepeatedLineAnchorTests
             viewport,
             hosting);
 
-        Assert.NotEmpty(forward.Candidates);
+        Assert.Equal(leftOnly.Candidates.Count + rightOnly.Candidates.Count, forward.Candidates.Count);
+        Assert.Contains(forward.Candidates, c => c.Layout.Placement == leftVisible.Placement);
+        Assert.Contains(forward.Candidates, c => c.Layout.Placement == rightVisible.Placement);
         Assert.Equal(
-            forward.Candidates.Select(static candidate => candidate.Candidate.GroupId),
-            reverse.Candidates.Select(static candidate => candidate.Candidate.GroupId));
-        Assert.True(differentWrap.Candidates.Count >= forward.Candidates.Count);
+            forward.Candidates.Select(static c => (c.Candidate.GroupId, c.Layout.Placement, c.Candidate.ScreenAnchor)),
+            reverse.Candidates.Select(static c => (c.Candidate.GroupId, c.Layout.Placement, c.Candidate.ScreenAnchor)));
+        Assert.Contains(differentWrap.Candidates, static c => c.Layout.Placement.Wrap == 0);
+        Assert.Contains(differentWrap.Candidates, static c => c.Layout.Placement.Wrap == 1);
         Assert.All(forward.Candidates, static candidate => Assert.NotNull(
             candidate.Candidate.LineRepeatDisplayIdentity));
     }

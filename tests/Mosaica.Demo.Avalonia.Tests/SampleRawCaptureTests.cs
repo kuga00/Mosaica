@@ -386,6 +386,7 @@ public sealed class SampleRawCaptureTests
         Assert.Equal("footer", ReadType(File.ReadAllLines(capture.StagingPath, Encoding.UTF8)[^1]));
     }
 
+    [Trait("Category", "SlowRunnerSuspect")]
     [Fact]
     public async Task PublishPermitWinsTheWaitExpiryRaceAndRemainsPendingUntilMoveCompletes()
     {

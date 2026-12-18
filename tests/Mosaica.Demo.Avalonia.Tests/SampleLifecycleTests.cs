@@ -742,6 +742,7 @@ public sealed class SampleLifecycleTests
             }
         });
 
+    [Trait("Category", "SlowRunnerSuspect")]
     [Fact]
     public Task A3_CompositionOwnerClosesProductionControlBeforeResourcesDuringStart() =>
         RunOnUiThread(async () =>
@@ -1216,6 +1217,7 @@ public sealed class SampleLifecycleTests
         }
     });
 
+    [Trait("Category", "SlowRunnerSuspect")]
     [Fact]
     public Task A5_ProductionSnapshotHitTestAndRoutedClickCoverEveryOverlayAndNegativeCase() =>
         RunOnUiThread(async () =>

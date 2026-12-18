@@ -41,7 +41,7 @@ jobs:
           $projects = @(
             'Core', 'Core.Http', 'Style', 'Style.Http', 'Rendering', 'Rendering.Skia',
             'Control', 'Control.Http', 'Control.PmTiles', 'Hosting.Skia',
-            'PmTiles', 'PmTiles.Http', 'PmTiles.Io', 'UI.Avalonia'
+            'PmTiles', 'PmTiles.Http', 'PmTiles.Io', 'UI.Avalonia', 'Packaging'
           ) | ForEach-Object { "tests/Mosaica.$_.Tests/Mosaica.$_.Tests.csproj" }
           if (!$projects) { throw 'No test projects found' }
 

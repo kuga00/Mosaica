@@ -30,6 +30,7 @@
     <Project Path="tests/Mosaica.Rendering.Skia.Tests/Mosaica.Rendering.Skia.Tests.csproj" />
     <Project Path="tests/Mosaica.UI.Avalonia.Tests/Mosaica.UI.Avalonia.Tests.csproj" />
     <Project Path="tests/Mosaica.Hosting.Skia.Tests/Mosaica.Hosting.Skia.Tests.csproj" />
+    <Project Path="tests/Mosaica.Packaging.Tests/Mosaica.Packaging.Tests.csproj" />
     <Project Path="tests/Mosaica.Demo.Avalonia.Tests/Mosaica.Demo.Avalonia.Tests.csproj" />
     <Project Path="tests/Mosaica.Control.Tests/Mosaica.Control.Tests.csproj" />
     <Project Path="tests/Mosaica.Control.PmTiles.Tests/Mosaica.Control.PmTiles.Tests.csproj" />

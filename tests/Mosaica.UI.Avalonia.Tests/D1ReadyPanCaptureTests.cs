@@ -41,6 +41,12 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 model.SetContent(CreatePixelContent("ready-pan-gate", "#ff0000", "credit", PixelLineTileAtY(0)).Content);
+                // Keep the single-image path even when a partial frame arrives first:
+                // one retained image plus two for generation, not four for a separated pair.
+                var metrics = PanBufferViewport.Create(model.Snapshot).Metrics;
+                Assert.True(RetainedImageBudget.TryCountPixels(metrics.LogicalSize.Width,
+                    metrics.LogicalSize.Height, metrics.DeviceScale, out var pixels));
+                ReadyPanField(control, "_separatedImageBudget").SetValue(control, new RetainedImageBudget(3 * pixels));
                 await model.StartAsync();
                 await Eventually(() =>
                 {

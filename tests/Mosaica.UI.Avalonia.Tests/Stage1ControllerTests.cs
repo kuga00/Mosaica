@@ -140,6 +140,7 @@ public sealed class Stage1ControllerTests
         Assert.False(source.Disposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StyleNullToNonnullResubmitsCurrentCoverage()
     {
@@ -155,7 +156,9 @@ public sealed class Stage1ControllerTests
         controller.SetStyle(style);
 
         Assert.True(controller.SubmitCount > before);
-        Assert.NotEmpty(controller.Placements);
+        var handle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(controller.CurrentHandle);
+        var outcome = await handle.WaitForOutcomeAsync(new TileId(0, 0, 0)).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(TileLoadOutcomeKind.NoData, outcome.Kind);
         Assert.Same(style, controller.Style);
         await controller.DisposeAsync();
     }

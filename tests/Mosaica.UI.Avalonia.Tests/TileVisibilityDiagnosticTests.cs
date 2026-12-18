@@ -1282,7 +1282,7 @@ public sealed class TileVisibilityDiagnosticTests
         controller.SetSource(new NoDataSource());
         controller.SetStyle(CreateStyle());
         controller.Attach();
-        await controller.CurrentHandle!.WaitForOutcomeAsync(controller.Placements[0].Tile);
+        await controller.CurrentHandle!.WaitForOutcomeAsync(new TileId(0, 0, 0)).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         await controller.WaitForReadyMonitorQuiescenceForTesting();
         Assert.Empty(notifications);
         Assert.Equal(new[] { false }, monitorPaths);

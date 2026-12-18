@@ -1136,6 +1136,9 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
                 {
                     using var frame = session.TryAcquireFrameWithLoadObservation(_ => Assert.Fail("unexpected failure"));
                     if (frame is not { IsComplete: true, LoadFailures: not null }) return false;
+                    // A completed monitor can still have invalidations queued for dispatch.
+                    if (reuse && (session.IsInvalidationDispatcherRunningForTesting
+                        || frame.InvalidationSequence != session.InvalidationSequence)) return false;
                     Assert.Equal(generation, frame.Generation);
                     Assert.Empty(frame.LoadFailures);
                     Assert.NotEmpty(frame.LabelPlanForTesting.Placements);

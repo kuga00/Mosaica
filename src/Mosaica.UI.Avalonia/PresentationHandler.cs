@@ -458,7 +458,9 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
                     released = previous.Generation;
                 _holdTarget = hold;
                 if (old is not null && old.Stamp == _lastWholeDraw && old.Stamp.Revision > _standInFloor
-                    && !old.HoldProvisionalStaysInGeneration && TryBorrow(old) is { } drawn)
+                    && !old.HoldProvisionalStaysInGeneration
+                    && (old.HoldProvisional != hold.Generation || old.HoldProvisionalEligibility is { IsEligible: true })
+                    && TryBorrow(old) is { } drawn)
                     Replace(drawn);
                 else if (_reserved is { } reserved && hold.HandoffToken != 0 && hold.HandoffToken == _reservedToken)
                 {

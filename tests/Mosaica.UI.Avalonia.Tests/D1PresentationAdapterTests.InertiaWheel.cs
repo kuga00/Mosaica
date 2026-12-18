@@ -273,7 +273,13 @@ public sealed partial class D1PresentationAdapterTests
     public Task InertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement_SlowRunner(bool revoke) =>
         CheckInertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(revoke);
 
-    private static Task CheckInertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(bool revoke) =>
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task InertiaWheel_InvalidationAtCandidateHandoffKeepsHoldUntilReplacement() =>
+        CheckInertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(revoke: true, invalidateAtHandoff: true);
+
+    private static Task CheckInertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(
+        bool revoke, bool invalidateAtHandoff = false) =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             // One source shows red geography; the other is ready but draws
@@ -360,6 +366,25 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.Empty(captured);
                     Assert.Same(preview, f.Control.CompositionPacketForTesting);
                     Assert.Equal(before.Pixels, incomplete.Pixels);
+                }
+
+                if (invalidateAtHandoff)
+                {
+                    var invalidated = false;
+                    f.Control.BeforeCandidatePreviewHandoffForTesting = () =>
+                    {
+                        f.Control.BeforeCandidatePreviewHandoffForTesting = null;
+                        var session = f.Adapter.SessionForTesting;
+                        var sequence = session.InvalidationSequence;
+                        session.QueueInvalidationForTesting(session.Generation);
+                        Assert.True(SpinWait.SpinUntil(() => session.InvalidationSequence > sequence, TimeSpan.FromSeconds(2)));
+                        invalidated = true;
+                    };
+                    f.RenderWithoutDrawing();
+                    Assert.True(invalidated);
+                    f.DeliverCompositionMessages();
+                    Assert.Equal(generation, handler.HoldTarget?.Generation);
+                    Assert.Null(f.Control.CompositionPacketForTesting);
                 }
 
                 f.Adapter.AllowFrameCandidateAcquisitionForTesting = null;

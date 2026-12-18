@@ -268,6 +268,35 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task ReapplyingHoldCannotBorrowRevokedProvisionalPixels() => Stage1AcceptanceTests.RunOnUiThread(() =>
+    {
+        var released = new List<long>();
+        var handler = HoldHandler(released);
+        var a = Packet(1, MapA, OverlayA);
+        var right = new PanPreviewDisplayEligibility();
+        var provisional = Packet(3, MapB, OverlayA) with
+        {
+            Overlay = a.Overlay, HoldProvisional = 1, HoldProvisionalEligibility = right,
+        };
+        try
+        {
+            handler.Apply(new PresentationMessage(a.Stamp, a));
+            AssertPixels(handler, MapA, OverlayA);
+            handler.Apply(HoldEmpty(2, Hold(1, a)));
+            handler.Apply(InHold(provisional, 1));
+            AssertPixels(handler, MapB, OverlayA);
+            right.Invalidate();
+            AssertPixels(handler, MapA, OverlayA);
+            handler.Apply(HoldEmpty(4, Hold(1, a)));
+            AssertPixels(handler, MapA, OverlayA);
+            Assert.Empty(released);
+        }
+        finally { a.Images.Close(); provisional.Images.Close(); }
+        return Task.CompletedTask;
+    });
+
     // impl-design.md P2-3: the held map moves map-only to the hold camera only
     // when the moved raster still covers the viewport; otherwise it stays put.
     [Trait("Category", "E2E")]

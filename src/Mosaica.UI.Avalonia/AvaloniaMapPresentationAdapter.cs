@@ -3665,7 +3665,7 @@ public sealed partial class MapControl
                 || !preview.HasImage
                 || !intersects)
             {
-                ClearPanPreview();
+                DiscardPreviewPixels();
                 return false;
             }
         }

@@ -740,6 +740,19 @@ public sealed partial class MapControl
         var dpi = source.Metrics.DeviceScale;
         var target = new ViewportSnapshot(new CameraState(WebMercator.Project(snapshot.Camera.Center),
             snapshot.Camera.Zoom, 0, Insets.Zero), new ViewportMetrics(visible, GetRenderScaling()));
+        // Render can revisit a pending replacement before the compositor draws it.
+        // Use its formal crop only for the exact same centred, unscaled raster;
+        // the normal packet checks still decide whether the send is redundant.
+        if (reuseCurrentWheelPreview && transform is { } retained
+            && _compositionPacket is { HoldReplacement: { } replacement } previous
+            && ReferenceEquals(_compositionResourceIdentity, lifetime)
+            && ReferenceEquals(previous.Overlay, snapshot) && previous.Viewport == target
+            && HoldReplacementFor(snapshot, previous.Position) == replacement
+            && retained.TargetZoom == source.Camera.Zoom
+            && retained.Destination == new Rect((visible.Width - source.Metrics.LogicalSize.Width) / 2,
+                (visible.Height - source.Metrics.LogicalSize.Height) / 2,
+                source.Metrics.LogicalSize.Width, source.Metrics.LogicalSize.Height))
+            transform = null;
         PresentationRect crop, destination;
         if (transform is { } scaled)
         {

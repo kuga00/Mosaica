@@ -196,6 +196,43 @@ public sealed partial class D1PresentationAdapterTests
             });
         });
 
+    [Fact]
+    public Task InputHold_RenderBeforeDeliveryPreservesTheFormalReplacement() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = new HoldFixture();
+            await f.Start();
+            await f.Input(new MapCamera(f.Initial.Camera.Center, 1.25));
+            var generation = f.Control.CompositionHoldGenerationForTesting;
+            Assert.NotEqual(0, generation);
+            var capture = f.Capture!;
+            var sink = f.Control.PresentationMessageSinkForTesting!;
+            PresentationPacket? formal = null;
+            f.Control.PresentationMessageSinkForTesting = message =>
+            {
+                if (message.Packet?.HoldReplacement?.Generation == generation)
+                    formal ??= message.Packet;
+                sink(message);
+            };
+            f.Deliver(f.Deferred.Results.Last());
+            await f.Adapter.ApplyAsync(f.Model.Snapshot, CancellationToken.None);
+            await Eventually(() =>
+            {
+                if (formal is null) capture.Submit(deliver: false);
+                return formal is not null;
+            });
+
+            var resent = capture.Submit(deliver: false);
+            Assert.Same(formal!.Images, resent.Images);
+            Assert.Equal(formal.HoldReplacement, resent.HoldReplacement);
+            Assert.Null(resent.HoldProvisional);
+            capture.DeliverMessages();
+            Assert.True(f.DrawWhole());
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(0, f.Control.CompositionHoldGenerationForTesting);
+            Assert.Null(f.Control.CompositionHandlerForTesting!.HoldTarget);
+        });
+
     // Code review P2-2: a wheel during a hold never takes the keep path, so a
     // resend cannot carry an older generation's replacement mark.
     [Fact]

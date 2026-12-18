@@ -2437,6 +2437,8 @@ public sealed partial class PointLabelCandidateTests
                 new[] { firstA.FailureEpoch, firstB.FailureEpoch }.OrderBy(static epoch => epoch));
 
             _ = planner.PrepareFrame([item], viewport);
+            // The manager publishes failures before the diagnostic callbacks run.
+            await WaitUntilAsync(() => FailureStates(collector).Length >= 2);
             var initialStates = FailureStates(collector);
             Assert.Equal(2, initialStates.Length);
             Assert.Contains(initialStates, @event =>
@@ -2476,6 +2478,9 @@ public sealed partial class PointLabelCandidateTests
             Assert.Equal(3UL, finalB.FailureEpoch);
             for (var index = 0; index < 3; index++) _ = planner.PrepareFrame([item], viewport);
 
+            await WaitUntilAsync(() => FailureStates(collector).Any(@event =>
+                @event.AssetRequest?.EndsWith("/256-511", StringComparison.Ordinal) == true
+                && @event.Detail == "3"));
             var finalStates = FailureStates(collector);
             Assert.Equal(3, finalStates.Length);
             Assert.Equal(

@@ -713,7 +713,12 @@ public sealed class MapModelTests
         var releaseFailureThread = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var failureThreadPaused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         model.PresentationFaulted += (_, args) => events.Enqueue($"fault:{args.Revision}");
-        model.SnapshotChanged += (_, args) => events.Enqueue($"snapshot:{args.Current.Revision}");
+        model.SnapshotChanged += (_, args) =>
+        {
+            // The queued start notification can arrive after StartAsync completes.
+            if (!args.Previous.IsRunning && args.Current.IsRunning) return;
+            events.Enqueue($"snapshot:{args.Current.Revision}");
+        };
         model.BeforeInputExceptionPostGateForTesting = () =>
         {
             failureThreadPaused.TrySetResult();

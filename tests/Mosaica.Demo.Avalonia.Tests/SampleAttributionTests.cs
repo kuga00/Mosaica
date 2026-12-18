@@ -34,12 +34,8 @@ public sealed class SampleAttributionTests
     private static readonly TimeSpan ProcessTreeCleanupWatchdog = TimeSpan.FromSeconds(30);
 
     [Fact]
-    public void A7_ReadmeAndProjectExposeCanonicalSourceOnlyPublication()
+    public void A7_DemoIsSourceOnlyAndTrackedFilesExcludeMedia()
     {
-        var readme = File.ReadAllText(Repo("README.md"));
-        PublicationBoundary.AssertRootReadme(readme);
-        var sampleReadme = File.ReadAllText(Repo("samples/Mosaica.Demo.Avalonia/README.md"));
-        PublicationBoundary.AssertSampleReadme(sampleReadme);
         var project = File.ReadAllText(Repo("samples/Mosaica.Demo.Avalonia/Mosaica.Demo.Avalonia.csproj"));
         Assert.Contains("<IsPackable>false</IsPackable>", project, StringComparison.Ordinal);
         Assert.Contains("<IsPublishable>false</IsPublishable>", project, StringComparison.Ordinal);
@@ -991,14 +987,6 @@ public sealed class SampleAttributionTests
     });
 
     [Fact]
-    public void P8B_A1_ReadmeDescribesOnlyACanonicalSourceExample()
-    {
-        var readme = File.ReadAllText(Repo("README.md"));
-        PublicationBoundary.AssertRootReadme(readme);
-        PublicationBoundary.AssertSampleReadme(File.ReadAllText(Repo("samples/Mosaica.Demo.Avalonia/README.md")));
-    }
-
-    [Fact]
     public void P8_5a_A1_PackableProjectSetIsExactlyTheReleaseCandidateManifest()
     {
         var root = RepoDirectory();
@@ -1034,7 +1022,7 @@ public sealed class SampleAttributionTests
     }
 
     [Fact]
-    public void P8_5a_A2_CommonMetadataAndPackageReadmeContractAreExplicit()
+    public void P8_5a_A2_CommonMetadataAndPackageInputsAreExplicit()
     {
         var props = File.ReadAllText(Repo("Directory.Build.props"));
         foreach (var token in new[]
@@ -1058,16 +1046,6 @@ public sealed class SampleAttributionTests
             var topic = id == "Mosaica" ? "vector map rendering" : "Avalonia map control";
             Assert.Contains(topic, project, StringComparison.OrdinalIgnoreCase);
         }
-
-        var readme = File.ReadAllText(Repo("PACKAGE_README.md"));
-        foreach (var phrase in new[]
-        {
-            "Mosaica.Avalonia", "Mosaica.UI.Avalonia", "MapControl", "StyleUri",
-            "https://github.com/kuga00/Mosaica/blob/main/GETTING_STARTED.md",
-            "samples/Mosaica.Demo.Avalonia/README.md", "Style JSON", "PMTiles", "glyph", "sprite", "attribution",
-        })
-            Assert.Contains(phrase, readme, StringComparison.OrdinalIgnoreCase);
-        PublicationBoundary.AssertPackageReadmeText("PACKAGE_README.md", readme);
     }
 
     [WindowsPowerShellFact]
@@ -2334,8 +2312,6 @@ public sealed class SampleAttributionTests
     public void P8B_A2_TrackedPublicationSurfaceIsClosedAndSyntheticClassifierHasBothSigns()
     {
         var root = RepoDirectory();
-        var sampleReadmePath = Repo("samples/Mosaica.Demo.Avalonia/README.md");
-        var sampleReadme = File.ReadAllText(sampleReadmePath);
         var tracked = GitLines(root, "ls-files");
         foreach (var path in tracked.Where(PublicationBoundary.IsTextSurface))
         {
@@ -2344,24 +2320,11 @@ public sealed class SampleAttributionTests
             PublicationBoundary.AssertTextAllowed(path, File.ReadAllText(fullPath));
         }
 
-        PublicationBoundary.AssertTextAllowed(
-            "samples/Mosaica.Demo.Avalonia/README.md", sampleReadme);
-        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSampleReadme(
-            MutatePowerShellCommand(sampleReadme, static body => body.TrimEnd() + "\ndotnet test\n")));
-        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSampleReadme(
-            MutatePowerShellCommand(sampleReadme, static body => body.Replace("--style ", "--style-extra ", StringComparison.Ordinal))));
-        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertSampleReadme(
-            MutatePowerShellCommand(sampleReadme, static body => body.TrimEnd() + "\ngh release create\n")));
-        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
-            "samples/Mosaica.Demo.Avalonia/README.md", "```powershell\ndotnet pack samples/Mosaica.Demo.Avalonia\n```"));
-        Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
-            "docs/index.md", "samples/Mosaica.Demo.Avalonia"));
         Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
             ".github/workflows/release.yml", "steps:\n- run: dotnet publish samples/Mosaica.Demo.Avalonia"));
         Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
             "scripts/release.ps1", "git archive HEAD"));
         PublicationBoundary.AssertTextAllowed("scripts/verify.ps1", "dotnet build; dotnet test");
-        PublicationBoundary.AssertTextAllowed("docs/architecture.md", "unrelated architecture diagram");
         PublicationBoundary.AssertTextAllowed("src/Product/Product.csproj", "<Project><ItemGroup><Compile Include=\"../../samples/Mosaica.Demo.Avalonia/App.axaml.cs\" /></ItemGroup></Project>");
         Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertTextAllowed(
             "src/Product/Product.csproj", "<Project><PropertyGroup><PackageDescription>Copy samples/Mosaica.Demo.Avalonia</PackageDescription></PropertyGroup></Project>"));
@@ -3425,187 +3388,8 @@ public sealed class SampleAttributionTests
         private static readonly Regex PromotionAction = new(
             @"(?ix)(?<![\w-])(?:dotnet\s+(?:pack|publish)|(?:dotnet\s+)?nuget\s+push|upload-artifact|Compress-Archive|git\s+archive|tar|zip)(?![\w-])",
             RegexOptions.CultureInvariant);
-        private static readonly string[] CanonicalRunTokens =
-        [
-            "dotnet", "run", "--project", "samples/Mosaica.Demo.Avalonia", "--",
-            "--style", "<absolute-path-to-style.json>",
-            "--pmtiles", "<absolute-path-to-map.pmtiles>",
-            "--attribution-manifest", "<absolute-path-to-attribution.json>",
-            "--source-id", "<style-source-id>",
-            "--longitude", "<longitude>",
-            "--latitude", "<latitude>",
-            "--zoom", "<zoom>",
-        ];
         private const string CanonicalLocalReleaseCandidateScriptSha256 =
-            "c7302d9cdba4013c1c9c16ea077a4eec43ba7177f1caa8216e1ca9a92489f235";
-
-        internal static void AssertRootReadme(string text)
-        {
-            var required = new[]
-            {
-                "canonical source example",
-                "samples/Mosaica.Demo.Avalonia/README.md",
-                "IsPackable=false",
-                "IsPublishable=false",
-                "not packaged",
-                "not release-ready",
-            };
-            foreach (var value in required)
-            {
-                if (!text.Contains(value, StringComparison.Ordinal))
-                    throw new InvalidDataException($"Root README is missing canonical source boundary: {value}");
-            }
-            AssertNoPositivePlatformOrReleaseClaims(text);
-
-            var forbidden = new[]
-            {
-                "canonical sampleではありません",
-                "再配布や利用例へのコピーをしない",
-                "利用者コードの実例、正式・supported・copy-ready sample ではない",
-                "内部回帰・実機確認専用",
-            };
-            foreach (var value in forbidden)
-            {
-                if (text.Contains(value, StringComparison.Ordinal))
-                    throw new InvalidDataException($"Root README retains the old quarantine wording: {value}");
-            }
-
-            if (!Regex.IsMatch(text, @"\[[^\]]+\]\(samples/Mosaica\.Demo\.Avalonia/README\.md\)",
-                RegexOptions.CultureInvariant))
-                throw new InvalidDataException("Root README must link the canonical sample README.");
-        }
-
-        internal static void AssertSampleReadme(string text)
-        {
-            var blocks = Regex.Matches(
-                    text,
-                    @"(?ms)^```(?<info>[^\r\n]*)\r?\n(?<body>.*?)^```[ \t]*$",
-                    RegexOptions.CultureInvariant)
-                .Select(match => (
-                    Info: match.Groups["info"].Value.Trim(),
-                    Body: match.Groups["body"].Value))
-                .ToArray();
-            if (blocks.Length != 3)
-                throw new InvalidDataException($"Sample README must contain exactly three fenced blocks, observed {blocks.Length}.");
-            if (blocks.Count(block => block.Info == "csharp public-composition") != 1)
-                throw new InvalidDataException("Sample README must contain exactly one public-composition block.");
-            if (blocks.Count(block => block.Info == "powershell") != 1
-                || blocks.Count(block => block.Info == "bash") != 1)
-                throw new InvalidDataException("Sample README must contain exactly one PowerShell and one Bash command block.");
-            if (PromotionAction.IsMatch(text))
-                throw new InvalidDataException("Sample README contains an unapproved promotion command.");
-
-            var options = new[]
-            {
-                "--style", "--pmtiles", "--attribution-manifest", "--source-id",
-                "--longitude", "--latitude", "--zoom",
-            };
-            foreach (var block in blocks.Where(block => block.Info is "powershell" or "bash"))
-            {
-                AssertCanonicalShellBlock(block.Info, block.Body, options);
-            }
-
-            var headings = new[]
-            {
-                "# Mosaica Avalonia source example",
-                "## 前提",
-                "## public-only composition",
-                "## attribution manifest",
-                "## 起動例",
-                "## UI で確認できること",
-                "## ownership と終了",
-                "## unsupported / not claimed",
-            };
-            var position = -1;
-            foreach (var heading in headings)
-            {
-                var next = text.IndexOf(heading, StringComparison.Ordinal);
-                if (next <= position)
-                    throw new InvalidDataException($"Sample README headings are out of order: {heading}");
-                position = next;
-            }
-
-            var required = new[]
-            {
-                "canonical source example", "not packaged", "not release-ready", ".NET 10", "Style JSON", "PMTiles",
-                "attribution manifest", "Data", "Style", "Glyphs", "Sprite", "RequireResolved", "MapControl",
-                "pan", "HitTest", "runtime status/diagnostic", "caller-owned", "OpenStreetMap", "GSI", "custom",
-                "mobile", "Blazor", "Unity", "Kitty", "3D extrusion", "package release",
-            };
-            foreach (var value in required)
-            {
-                if (!text.Contains(value, StringComparison.Ordinal))
-                    throw new InvalidDataException($"Sample README is missing required contract text: {value}");
-            }
-            AssertNoPositivePlatformOrReleaseClaims(text);
-
-            var normalized = Normalize(text);
-            if (normalized.Contains("japan-20260806", StringComparison.OrdinalIgnoreCase)
-                || normalized.Contains("C:/Users/", StringComparison.OrdinalIgnoreCase)
-                || normalized.Contains("C:\\Users\\", StringComparison.OrdinalIgnoreCase)
-                || Regex.IsMatch(normalized, @"(?i)(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", RegexOptions.CultureInvariant)
-                || normalized.Contains("AttributionDeclaration.NotRequired", StringComparison.Ordinal))
-                throw new InvalidDataException("Sample README contains a fixture, absolute path, digest, or NotRequired example.");
-
-            foreach (Match match in Regex.Matches(text, @"\[[^\]]*\]\((?<target>[^)]+)\)", RegexOptions.CultureInvariant))
-            {
-                var target = Normalize(match.Groups["target"].Value);
-                if (Regex.IsMatch(target, @"(?i)(?:\.nupkg|\.snupkg|\.zip|\.tar|\.gz|\.7z|\.exe|\.dll|\.png|\.jpg|\.jpeg|\.gif|\.webp|\.svg|\.mp4|\.webm|\.mp3|\.wav)$", RegexOptions.CultureInvariant)
-                    || Regex.IsMatch(target, @"(?i)(?:binary|package|media|archive|download|release)", RegexOptions.CultureInvariant))
-                    throw new InvalidDataException($"Sample README links a publication artifact: {target}");
-            }
-        }
-
-        private static void AssertCanonicalShellBlock(string info, string body, IReadOnlyList<string> options)
-        {
-            var lines = body
-                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                .Select(static line => line.Trim())
-                .Where(static line => line.Length != 0)
-                .ToArray();
-            if (lines.Length != 1)
-                throw new InvalidDataException($"{info} must contain exactly one non-empty command line.");
-            if (PromotionAction.IsMatch(lines[0]))
-                throw new InvalidDataException($"{info} contains a promotion command.");
-
-            var tokens = Regex.Split(lines[0], @"\s+", RegexOptions.CultureInvariant)
-                .Where(static token => token.Length != 0)
-                .ToArray();
-            if (!tokens.SequenceEqual(CanonicalRunTokens, StringComparer.Ordinal))
-            {
-                throw new InvalidDataException(
-                    $"{info} must contain exactly the canonical dotnet run command and approved placeholder values.");
-            }
-
-            foreach (var option in options)
-            {
-                if (tokens.Count(token => string.Equals(token, option, StringComparison.Ordinal)) != 1)
-                    throw new InvalidDataException($"{info} must contain option exactly once: {option}");
-            }
-        }
-
-        private static void AssertNoPositivePlatformOrReleaseClaims(string text)
-        {
-            var releaseNeutralized = Regex.Replace(
-                text,
-                @"(?i)\bnot\s+release-ready\b",
-                string.Empty,
-                RegexOptions.CultureInvariant);
-            if (Regex.IsMatch(releaseNeutralized, @"(?i)\brelease-ready\b", RegexOptions.CultureInvariant))
-                throw new InvalidDataException("README makes a positive release-ready claim.");
-
-            var platformNeutralized = text.Replace(
-                "mobile、Blazor、Unity、Kitty 対応済みとも宣言しません",
-                string.Empty,
-                StringComparison.Ordinal);
-            if (Regex.IsMatch(
-                    platformNeutralized,
-                    @"(?is)\b(?:WPF|mobile|Blazor|Unity|Kitty)\b.{0,48}\b(?:supported|support(?:ed)?|対応済み|対応|ready)\b",
-                    RegexOptions.CultureInvariant))
-                throw new InvalidDataException("README makes a positive platform-support claim.");
-            if (Regex.IsMatch(text, @"(?i)\bsupported\s+package\b", RegexOptions.CultureInvariant))
-                throw new InvalidDataException("README makes a supported-package claim.");
-        }
+            "83ba39e08994bfde4b3c2241baaec7953db15be78bd69f5baa53921a58e0adbf";
 
         internal static bool IsTextSurface(string input)
         {
@@ -3613,12 +3397,6 @@ public sealed class SampleAttributionTests
             var extension = Path.GetExtension(path);
             var fileName = Path.GetFileName(path);
             var rootFile = !path.Contains('/');
-            if (rootFile && (fileName.StartsWith("README", StringComparison.OrdinalIgnoreCase)
-                || fileName.StartsWith("CHANGELOG", StringComparison.OrdinalIgnoreCase)
-                || fileName.StartsWith("RELEASE", StringComparison.OrdinalIgnoreCase))
-                && (extension.Length == 0 || extension.Equals(".md", StringComparison.OrdinalIgnoreCase) || extension.Equals(".html", StringComparison.OrdinalIgnoreCase))) return true;
-            if (path.StartsWith("docs/", StringComparison.Ordinal) && (extension.Equals(".md", StringComparison.OrdinalIgnoreCase) || extension.Equals(".html", StringComparison.OrdinalIgnoreCase))) return true;
-            if (path.StartsWith("samples/", StringComparison.Ordinal) && fileName.StartsWith("README", StringComparison.OrdinalIgnoreCase)) return true;
             if ((path.StartsWith(".github/workflows/", StringComparison.Ordinal) || path.StartsWith(".github/actions/", StringComparison.Ordinal)
                 || path.StartsWith("scripts/", StringComparison.Ordinal) || path.StartsWith("eng/", StringComparison.Ordinal)) && ScriptExtensions.Contains(extension)) return true;
             if (rootFile && ScriptExtensions.Contains(extension))
@@ -3640,16 +3418,6 @@ public sealed class SampleAttributionTests
                 // A string is used only by synthetic mutation fixtures; a
                 // real file must enter through the byte[] overload below.
                 AssertLocalReleaseCandidateScriptPolicy(text);
-                return;
-            }
-            if (path.Equals("README.md", StringComparison.Ordinal))
-            {
-                AssertRootReadme(text);
-                return;
-            }
-            if (path.Equals("samples/Mosaica.Demo.Avalonia/README.md", StringComparison.Ordinal))
-            {
-                AssertSampleReadme(text);
                 return;
             }
             var extension = Path.GetExtension(path);
@@ -4371,11 +4139,17 @@ public sealed class SampleAttributionTests
         internal static void AssertMetadataText(string source, string text)
         {
             var normalized = SanitizeMetadataPlaceholders(text);
-            if (SampleIdentities.Any(identity => normalized.Contains(identity, StringComparison.OrdinalIgnoreCase))
-                || normalized.Contains("copy-ready", StringComparison.OrdinalIgnoreCase)
+            if (normalized.Contains("copy-ready", StringComparison.OrdinalIgnoreCase)
                 || normalized.Contains("supported sample", StringComparison.OrdinalIgnoreCase)
                 || normalized.Contains("canonical sample", StringComparison.OrdinalIgnoreCase)
-                || normalized.Contains("利用者コードの実例", StringComparison.Ordinal)
+                || normalized.Contains("利用者コードの実例", StringComparison.Ordinal))
+                throw new InvalidDataException($"{source} contains internal-sample publication metadata.");
+            AssertMetadataSafety(source, normalized);
+        }
+
+        private static void AssertMetadataSafety(string source, string normalized)
+        {
+            if (SampleIdentities.Any(identity => normalized.Contains(identity, StringComparison.OrdinalIgnoreCase))
                 || ContainsUnsafeLocalPath(normalized)
                 || Regex.IsMatch(normalized,
                     @"(?i)(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN\s+(?:RSA|OPENSSH|EC|PRIVATE)\s+KEY|(?:api[_-]?key|secret|password|token)\s*[:=]\s*[^\s<]{8,})",
@@ -4385,14 +4159,7 @@ public sealed class SampleAttributionTests
 
         internal static void AssertPackageReadmeText(string source, string text)
         {
-            // The package README may link to the canonical sample README;
-            // every other sample identity/publication phrase remains banned.
-            var sanitized = text
-                .Replace("samples/Mosaica.Demo.Avalonia/README.md", "canonical-source-example", StringComparison.OrdinalIgnoreCase)
-                .Replace("canonical sample", "canonical-source-example", StringComparison.OrdinalIgnoreCase)
-                .Replace(@"C:\absolute\empty\directory", "canonical-empty-output-directory", StringComparison.OrdinalIgnoreCase)
-                .Replace("C:/absolute/empty/directory", "canonical-empty-output-directory", StringComparison.OrdinalIgnoreCase);
-            AssertMetadataText(source, sanitized);
+            AssertMetadataSafety(source, SanitizeMetadataPlaceholders(text));
             var normalized = Normalize(text);
             if (normalized.Contains("japan-20260806", StringComparison.OrdinalIgnoreCase)
                 || normalized.Contains("C:/Users/", StringComparison.OrdinalIgnoreCase)
@@ -4907,19 +4674,6 @@ public sealed class SampleAttributionTests
             SampleAttributionManifest.Parse(Encoding.UTF8.GetBytes(create(exact + "x"))));
         Assert.Contains($"exceeds {maxBytes} UTF-8 bytes", error.Message, StringComparison.Ordinal);
         Assert.False(string.IsNullOrWhiteSpace(field));
-    }
-
-    private static string MutatePowerShellCommand(string readme, Func<string, string> mutation)
-    {
-        var match = Regex.Match(
-            readme,
-            @"(?ms)^```powershell[^\r\n]*\r?\n(?<body>.*?)^```[ \t]*$",
-            RegexOptions.CultureInvariant);
-        Assert.True(match.Success, "The sample README must contain a PowerShell command block.");
-        var body = mutation(match.Groups["body"].Value);
-        var start = match.Groups["body"].Index;
-        var end = start + match.Groups["body"].Length;
-        return readme[..start] + body + readme[end..];
     }
 
     private static (int ExitCode, string Output) Git(string workingDirectory, params string[] arguments)

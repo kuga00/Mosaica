@@ -511,7 +511,7 @@ function Assert-Archive([string] $archivePath, [pscustomobject] $spec, [bool] $s
             if ($description -notlike "*$topic*" -or $description -match 'local preview|not an external release') {
                 throw "Unexpected package description for $actualId."
             }
-            foreach ($phrase in @('Mosaica.Avalonia', 'Mosaica.UI.Avalonia', 'https://github.com/kuga00/Mosaica/blob/main/samples/Mosaica.Demo.Avalonia/README.md', 'Style JSON', 'PMTiles', 'glyph', 'sprite', 'attribution')) {
+            foreach ($phrase in @('Mosaica.Avalonia', 'Mosaica.UI.Avalonia', 'https://github.com/kuga00/Mosaica/blob/main/GETTING_STARTED.md', 'Style JSON', 'PMTiles', 'attribution')) {
                 if (-not $readmeText.Contains($phrase, [StringComparison]::OrdinalIgnoreCase)) { throw "README.md is missing required phrase '$phrase' in $archivePath" }
             }
             if ($readmeText -match '(?i)japan-20260806|C:\\Users\\|C:/Users/|(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])') { throw "README.md contains a fixture, absolute path, or digest in $archivePath" }

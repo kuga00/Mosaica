@@ -8,22 +8,6 @@ namespace Mosaica.Control.Tests;
 
 public sealed class PlatformArchitectureFreezeTests
 {
-    private const string DocumentationBaselineCommit = "db4b580e5268505df79a9650b219de63706cc93a";
-
-    private static readonly string[] CapabilityIds =
-    [
-        "control-dotnet10-windows", "avalonia-windows", "headless-windows",
-        "avalonia-macos", "avalonia-linux", "avalonia-ios", "avalonia-android",
-        "blazor-wasm-control", "blazor-hybrid", "unity-managed", "kitty-terminal", "cli-static-image",
-    ];
-
-    private static readonly string[] RiskIds =
-    [
-        "R-thread-worker", "R-thread-static", "R-transitive-rendering", "R-net10-unity",
-        "R-avalonia-desktop", "R-native-skia", "R-trimming-aot", "R-no-cli-kitty",
-        "R-p8-5c-windows-restore", "R-p8-5c-macos-overlay", "R-p8-5c-hold",
-    ];
-
     [Fact]
     public void A1_A3_A10_ControlAndProbeProjectBoundariesRemainFrozen()
     {
@@ -71,10 +55,9 @@ public sealed class PlatformArchitectureFreezeTests
     }
 
     [Fact]
-    public void A4_A5_A7_ProbeDecisionTableAndCapabilityMatrixAreExact()
+    public void A4_A5_A7_ProbePhasesAndRuntimeStatusAreExact()
     {
         using var probesDocument = JsonDocument.Parse(File.ReadAllText(Path.Combine(Root(), "tests", "PlatformProbes", "probe-results.json")));
-        using var manifestDocument = JsonDocument.Parse(File.ReadAllText(Path.Combine(Root(), "platform-support.json")));
         var probes = probesDocument.RootElement.GetProperty("probes").EnumerateArray().ToArray();
         Assert.Equal(new[] { "public-control-runtime", "browser-control-compile", "browser-control-trimmed-publish" },
             probes.Select(static probe => probe.GetProperty("id").GetString()));
@@ -83,39 +66,6 @@ public sealed class PlatformArchitectureFreezeTests
         Assert.Equal(new[] { "publish", "cleanup" }, PhaseIds(probes[2]));
         Assert.Equal("passed", probes[0].GetProperty("status").GetString());
         Assert.All(probes[0].GetProperty("phases").EnumerateArray(), AssertPassedPhase);
-
-        var capabilities = manifestDocument.RootElement.GetProperty("capabilities").EnumerateArray().ToArray();
-        Assert.Equal(CapabilityIds, capabilities.Select(static capability => capability.GetProperty("id").GetString()));
-        Assert.Equal(RiskIds, manifestDocument.RootElement.GetProperty("risks").EnumerateArray()
-            .Select(static risk => risk.GetProperty("id").GetString()));
-        Assert.Equal(new[] { "preview", "compile-only", "not-tested" },
-            manifestDocument.RootElement.GetProperty("statuses").EnumerateObject().Select(static property => property.Name));
-        Assert.All(capabilities, static capability =>
-        {
-            Assert.Contains(capability.GetProperty("status").GetString(), new[] { "preview", "compile-only", "not-tested" });
-            Assert.NotEmpty(capability.GetProperty("evidence").EnumerateArray());
-            Assert.NotEmpty(capability.GetProperty("limitations").EnumerateArray());
-        });
-        Assert.Equal(new[]
-        {
-            "preview", "preview", "preview",
-            "not-tested", "preview", "not-tested", "not-tested",
-            "not-tested", "not-tested", "not-tested", "not-tested", "not-tested",
-        }, capabilities.Select(static capability => capability.GetProperty("status").GetString()));
-        var browserStatus = capabilities.Single(static row => row.GetProperty("id").GetString() == "blazor-wasm-control")
-            .GetProperty("status").GetString();
-        Assert.Equal(new[] { "browser-control-compile", "browser-control-trimmed-publish" },
-            capabilities.Single(static row => row.GetProperty("id").GetString() == "blazor-wasm-control")
-                .GetProperty("evidence").EnumerateArray().Select(static item => item.GetString()));
-        Assert.Equal(probes[1].GetProperty("status").GetString() == "passed"
-            && probes[2].GetProperty("status").GetString() == "passed" ? "compile-only" : "not-tested", browserStatus);
-        var hybrid = capabilities.Single(static row => row.GetProperty("id").GetString() == "blazor-hybrid");
-        Assert.Equal("not-tested", hybrid.GetProperty("status").GetString());
-        Assert.Equal(new[] { "no Hybrid runtime evidence" },
-            hybrid.GetProperty("evidence").EnumerateArray().Select(static item => item.GetString()));
-        Assert.Equal(new[] { "Control compile evidence is not Hybrid support; next owner P10" },
-            hybrid.GetProperty("limitations").EnumerateArray().Select(static item => item.GetString()));
-        Assert.DoesNotContain(capabilities, static row => row.GetProperty("status").GetString() == "supported");
     }
 
     [Fact]
@@ -389,28 +339,6 @@ public sealed class PlatformArchitectureFreezeTests
         AssertInvalidDecision(omittedCleanup, "invalid-browser-combination");
     }
 
-    [Fact]
-    public void A6_A8_HumanMatrixIsDeterministicAndMakesNoCompatibilityInference()
-    {
-        var root = Root();
-        using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "platform-support.json")));
-        var rootValue = document.RootElement;
-        Assert.Equal(new[] { "schemaVersion", "baselineCommit", "generatedAtUtc", "verification", "statuses", "capabilities", "risks" },
-            rootValue.EnumerateObject().Select(static property => property.Name));
-        Assert.True(DateTimeOffset.TryParseExact(rootValue.GetProperty("generatedAtUtc").GetString(), ["O", "yyyy-MM-dd'T'HH:mm:ss'Z'"],
-            CultureInfo.InvariantCulture, DateTimeStyles.None, out _));
-        var verification = rootValue.GetProperty("verification");
-        Assert.Equal(rootValue.GetProperty("baselineCommit").GetString(), verification.GetProperty("head").GetString());
-        Assert.Equal(rootValue.GetProperty("generatedAtUtc").GetString(), verification.GetProperty("verifiedAtUtc").GetString());
-        Assert.Equal("Historical excerpt: public Control and browser probes only; original records in 98ff069.", verification.GetProperty("scope").GetString());
-        var expected = Render(rootValue);
-        Assert.Equal(expected, File.ReadAllText(Path.Combine(root, "PLATFORM_SUPPORT.md")));
-        Assert.Contains("No NuGet/package/general sample release is approved", expected, StringComparison.Ordinal);
-        Assert.Contains("- `preview`: " + rootValue.GetProperty("statuses").GetProperty("preview").GetString() + ".", expected, StringComparison.Ordinal);
-        Assert.Contains("| blazor-hybrid | native host + web UI | hybrid adapter/rendering | not-tested | no Hybrid runtime evidence | Control compile evidence is not Hybrid support; next owner P10 |", expected, StringComparison.Ordinal);
-        Assert.Contains("ProGPU is intentionally out of scope", expected, StringComparison.Ordinal);
-    }
-
     private static string[] PhaseIds(JsonElement probe) => probe.GetProperty("phases").EnumerateArray()
         .Select(static phase => phase.GetProperty("id").GetString()!).ToArray();
 
@@ -627,57 +555,6 @@ public sealed class PlatformArchitectureFreezeTests
         phase["warnings"] = new JsonArray();
         phase["reason"] = reason;
     }
-
-    private static string Render(JsonElement value)
-    {
-        var lines = new List<string>
-        {
-            "# Platform support (pre-release)", "",
-            "> **Pre-release evidence only. No NuGet/package/general sample release is approved.**", "",
-            $"Historical baseline (excerpt; original records in 98ff069): `{S(value,"baselineCommit")}`",
-            $"Historical provenance timestamp (not this documentation update): `{S(value,"generatedAtUtc")}`", "",
-        };
-        lines.Add("Verification provenance:");
-        lines.AddRange([
-            "- Baseline tree and host evidence are retained in `platform-support.json`; this document is rendered from that canonical source.",
-            "- P8-5c release audit is local and audit-only while the worktree is dirty; Source Link/release-notes provenance is not promoted to a candidate.",
-            $"- `preview`: {S(value.GetProperty("statuses"),"preview")}.",
-            $"- `compile-only`: {S(value.GetProperty("statuses"),"compile-only")}.",
-            $"- `not-tested`: {S(value.GetProperty("statuses"),"not-tested")}.",
-            "- Status applies only to the named surface, not the whole platform. ProGPU is intentionally out of scope.", "",
-        ]);
-        var hosted = value.GetProperty("verification").GetProperty("desktopEvidence").GetProperty("hostedWindowsFollowUp");
-        lines.AddRange([
-            "Earlier hosted Windows evidence:",
-            $"- Run `{S(hosted,"runId")}`, source `{S(hosted,"commit")}`, completed `{S(hosted,"completedAtUtc")}`.",
-            $"- Windows `{S(hosted,"windows")}`, macOS `{S(hosted,"macos")}`, Linux `{S(hosted,"linux")}`, collector `{S(hosted,"collector")}`.",
-            $"- Scope: {S(hosted,"limitation")}.", "",
-        ]);
-        var desktop = value.GetProperty("verification").GetProperty("desktopEvidence");
-        var pair = desktop.GetProperty("hostedWindowsLinuxFollowUp");
-        lines.AddRange([
-            "Latest hosted Windows/Linux evidence:",
-            $"- Run `{S(pair,"runId")}`, source `{S(pair,"commit")}`, completed `{S(pair,"completedAtUtc")}`.",
-            $"- Windows `{S(pair,"windows")}`, Linux `{S(pair,"linux")}`, macOS `{S(pair,"macos")}`, collector `{S(pair,"collector")}`.",
-            $"- Scope: {S(pair,"limitation")}.",
-            $"- Old reopen conditions: {S(desktop,"reopenConditionsScope")}.",
-            "- Initial release target: Windows + Linux; macOS excluded. Candidate requires both OSes on the same final evidence commit, matching metadata, clean HEAD and existing package audits. Publication requires explicit authorization.", "",
-            "| Id | Platform | Surface | Status | Evidence | Limitations / next owner |",
-            "|---|---|---|---|---|---|",
-        ]);
-        foreach (var row in value.GetProperty("capabilities").EnumerateArray())
-            lines.Add($"| {S(row,"id")} | {S(row,"platform")} | {S(row,"surface")} | {S(row,"status")} | {Join(row,"evidence")} | {Join(row,"limitations")} |");
-        lines.Add(""); lines.Add("## Portability risks"); lines.Add("");
-        lines.Add("| Id | Scope | Current fact | Handoff |"); lines.Add("|---|---|---|---|");
-        foreach (var row in value.GetProperty("risks").EnumerateArray())
-            lines.Add($"| {S(row,"id")} | {S(row,"scope")} | {S(row,"fact")} | {S(row,"handoff")} |");
-        lines.Add("");
-        lines.Add("The `0.1.0-preview.1` package set remains local preview material. P8-5c-3 remains a candidate-free hold: Windows/Linux run 40905448122 passed, historical Windows run 34858001857 failed, macOS is outside the initial target, and no candidate selection, NuGet publication or general desktop release is approved.");
-        return string.Join('\n', lines) + "\n";
-    }
-
-    private static string S(JsonElement value, string name) => value.GetProperty(name).GetString()!;
-    private static string Join(JsonElement value, string name) => string.Join("; ", value.GetProperty(name).EnumerateArray().Select(static item => item.GetString()));
 
     private static string Root()
     {

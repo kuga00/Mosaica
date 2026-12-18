@@ -1,19 +1,27 @@
-# Mosaica 0.1.0-preview.1
+# Mosaica
 
-Mosaica renders vector maps in .NET 10 applications. For an interactive
-Avalonia map, install `Mosaica.Avalonia`. It includes a dependency on
-`Mosaica`, the core map and rendering library.
+Mosaica is a vector map control for Avalonia on .NET 10. It reads MapLibre
+style JSON and draws vector tiles from HTTP servers or local PMTiles files.
 
-Use `MapControl` from `Mosaica.UI.Avalonia` and set `StyleUri` to an absolute
-Style JSON URI. Supply the tile sources (including any PMTiles archives),
-glyph and sprite resources referenced by your style. Keep the required
-attribution visible and check the terms of each data provider.
+Install `Mosaica.Avalonia` for the Avalonia control. It brings in `Mosaica`,
+the core library.
+
+```xml
+<mosaica:MapControl xmlns:mosaica="using:Mosaica.UI.Avalonia" x:Name="Map" Zoom="12" />
+```
+
+```csharp
+Map.Center = new Mosaica.Core.LngLat(139.767, 35.681);
+Map.StyleUri = new Uri("https://tiles.openfreemap.org/styles/liberty");
+```
+
+Mosaica includes no map data. Use a style and data whose terms allow your use,
+and keep the attribution of every provider visible.
+
+This is a preview; the API may change before 1.0.
 
 - [Getting started](https://github.com/kuga00/Mosaica/blob/main/GETTING_STARTED.md)
-- [AI guide](https://github.com/kuga00/Mosaica/blob/main/AI_GUIDE.md)
-- [Avalonia example](https://github.com/kuga00/Mosaica/blob/main/samples/Mosaica.Demo.Avalonia/README.md)
-- [Platform support](https://github.com/kuga00/Mosaica/blob/main/PLATFORM_SUPPORT.md)
-- [Release notes](https://github.com/kuga00/Mosaica/blob/main/CHANGELOG.md)
+- [Source and documentation](https://github.com/kuga00/Mosaica)
+- [Changelog](https://github.com/kuga00/Mosaica/blob/main/CHANGELOG.md)
 
-Source Link information is available in the symbol packages. Map data is
-not included. Mosaica is licensed under the MIT license; see LICENSE.
+MIT license. Third-party notices are included in the package.

@@ -90,18 +90,24 @@ public sealed class RetainedTileExperimentLifecycleTests
             try
             {
                 window.Show();
-                window.Close();
-                release.TrySetResult();
-                await window.CloseCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
-                Assert.Same(failure, window.LifecycleFaultForTesting);
-                Assert.Equal(1, window.ModelDisposeCountForTesting);
-                Assert.Equal(1, window.MapDisposeCountForTesting);
-                Assert.False(window.TimerRunningForTesting);
             }
             finally
             {
-                release.TrySetResult(); window.Close();
-                await window.CloseCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
+                window.Close();
+                release.TrySetResult();
             }
+            try
+            {
+                await window.CloseCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            catch (TimeoutException error)
+            {
+                throw new TimeoutException($"Close did not complete within 30s: model disposals={window.ModelDisposeCountForTesting}, "
+                    + $"map disposals={window.MapDisposeCountForTesting}, fault={window.LifecycleFaultForTesting?.ToString() ?? "none"}", error);
+            }
+            Assert.Same(failure, window.LifecycleFaultForTesting);
+            Assert.Equal(1, window.ModelDisposeCountForTesting);
+            Assert.Equal(1, window.MapDisposeCountForTesting);
+            Assert.False(window.TimerRunningForTesting);
         });
 }

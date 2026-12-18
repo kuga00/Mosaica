@@ -374,6 +374,10 @@ public sealed partial class D1PresentationAdapterTests
         {
             await using var f = await CreateInertiaWheelFixture();
             f.Control.MaximumZoom = when == "first" ? 2 : 2.25;
+            // Finish the range-only Apply before starting the input hold it could otherwise end.
+            var rangeRevision = f.Model.Snapshot.Revision;
+            await Eventually(() => f.Adapter.LastSuccessfullyAppliedSnapshot?.Revision == rangeRevision
+                && f.Render() && f.Control.AdapterAcceptedSnapshotForTesting?.Revision == rangeRevision);
             var handler = f.Control.CompositionHandlerForTesting!;
             var (source, input, generation, sent) = await StopInertiaWithWheel(f, 1, expectPreview: when == "middle");
             if (when == "first")

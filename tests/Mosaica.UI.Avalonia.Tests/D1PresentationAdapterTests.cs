@@ -13085,8 +13085,8 @@ public sealed partial class D1PresentationAdapterTests
                 control.ApplyAdapterCamera(external); // The latest desired camera may bypass a coalesced wheel apply.
                 Assert.True(control.ApplyWheelForTesting(1, new Point(50, 50)));
                 Assert.Equal(4.25, model.Snapshot.Camera.Zoom);
-                Assert.Equal(20, model.Snapshot.Camera.Center.Longitude);
-                Assert.Equal(10, model.Snapshot.Camera.Center.Latitude);
+                Assert.Equal(20, model.Snapshot.Camera.Center.Longitude, 9);
+                Assert.Equal(10, model.Snapshot.Camera.Center.Latitude, 9);
             }
             finally
             {

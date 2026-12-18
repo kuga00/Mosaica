@@ -47,7 +47,7 @@ jobs:
 
           $failed = 0
           foreach ($project in $projects) {
-            dotnet test $project -c Release --filter "Category!=E2E"
+            dotnet test $project -c Release
             if ($LASTEXITCODE -ne 0) { $failed = 1 }
           }
           exit $failed

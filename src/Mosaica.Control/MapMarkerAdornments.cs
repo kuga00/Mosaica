@@ -10,6 +10,9 @@ public sealed class MapMarkerIcon
     internal const int MaximumPngBytes = 1024 * 1024;
 
     /// <summary>Copies up to 1 MiB of nonempty PNG data. Specify each display dimension in the range 1 to 256 logical pixels.</summary>
+    /// <param name="png">The PNG image data, up to 1 MiB. The data is copied.</param>
+    /// <param name="width">The display width in logical pixels, from 1 to 256.</param>
+    /// <param name="height">The display height in logical pixels, from 1 to 256.</param>
     public MapMarkerIcon(ReadOnlySpan<byte> png, double width, double height)
     {
         if (png.IsEmpty || png.Length > MaximumPngBytes) throw new ArgumentOutOfRangeException(nameof(png));
@@ -31,6 +34,9 @@ public sealed class MapMarkerIcon
 public sealed class MapMarkerText
 {
     /// <summary>Creates a nonblank label of up to 128 Unicode scalar values with a font size from 4 to 48.</summary>
+    /// <param name="value">The label text, one line of up to 128 characters.</param>
+    /// <param name="color">The text color.</param>
+    /// <param name="fontSize">The font size, from 4 to 48.</param>
     public MapMarkerText(string value, MapOverlayColor color, double fontSize = 14)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(value);

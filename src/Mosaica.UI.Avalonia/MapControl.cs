@@ -190,7 +190,22 @@ internal static class FrameTraceClassification
         };
 }
 
-/// <summary>An interactive Avalonia map. Set StyleUri or call SetMapStyle, then use Map to manage overlays and events.</summary>
+/// <summary>An interactive Avalonia map. Set <see cref="StyleUri"/> or call <see cref="SetMapStyle"/>, then use <see cref="Map"/> to add overlays and handle events.</summary>
+/// <example>
+/// <code language="xml"><![CDATA[
+/// <mosaica:MapControl xmlns:mosaica="using:Mosaica.UI.Avalonia" x:Name="Map" Zoom="12" />
+/// ]]></code>
+/// <code language="csharp"><![CDATA[
+/// Map.Center = new LngLat(139.767, 35.681);
+/// Map.StyleUri = new Uri("https://tiles.openfreemap.org/styles/liberty");
+/// Map.Map.AddOverlay(new MapMarker("station", Map.Center, new MapOverlayColor(212, 50, 43, 255)));
+/// Map.Map.Clicked += (_, e) => Console.WriteLine(e.Location);
+/// ]]></code>
+/// <code language="csharp"><![CDATA[
+/// // Later, when the window closes, on the UI thread:
+/// await Map.DisposeAsync();
+/// ]]></code>
+/// </example>
 public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsyncDisposable
 {
     private static long _nextFrameTraceSessionId;
@@ -570,7 +585,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    /// <summary>Current map credits, or null if no snapshot is available.</summary>
+    /// <summary>The credits for the current map, or null when there are none yet. Watch <see cref="CurrentAttributionProperty"/> for changes. With <see cref="AttributionDisplayMode"/> set to <see cref="Mosaica.UI.Avalonia.AttributionDisplayMode.HostProvided"/>, show these credits in your app.</summary>
     public AttributionSnapshot? CurrentAttribution => _currentAttribution;
 
     internal event EventHandler<AttributionSnapshotChangedEventArgs>? AttributionSnapshotChanged;

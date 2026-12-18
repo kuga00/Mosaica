@@ -12,7 +12,7 @@ public enum AttributionDisplayMode
 {
     /// <summary>Let the map control display attribution.</summary>
     Default = 0,
-    /// <summary>The application displays the credits from MapControl.CurrentAttribution.</summary>
+    /// <summary>The map draws no credits. Your app must show the credits from <c>MapControl.CurrentAttribution</c>, with their links, where users can see them.</summary>
     HostProvided = 1,
 }
 

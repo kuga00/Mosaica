@@ -110,6 +110,10 @@ public sealed class MapStyle
     };
 
     /// <summary>Loads style JSON from an absolute HTTP, HTTPS or file URI without a fragment.</summary>
+    /// <param name="styleUri">An absolute <c>http</c>, <c>https</c> or <c>file</c> URI of the style JSON, without a fragment.</param>
+    /// <param name="options">Options for reading the style and its resources, or null for the defaults.</param>
+    /// <param name="cancellationToken">Cancels reading the style.</param>
+    /// <returns>The style, ready to pass to <c>MapControl.SetMapStyle</c>.</returns>
     /// <exception cref="MapStyleLoadException">The style could not be read or parsed.</exception>
     public static async ValueTask<MapStyle> LoadAsync(Uri styleUri, MapStyleLoadOptions? options = null,
         CancellationToken cancellationToken = default)
@@ -154,6 +158,11 @@ public sealed class MapStyle
     }
 
     /// <summary>Loads a style from a fully qualified file path, using its location to resolve relative references.</summary>
+    /// <param name="absolutePath">The full path of the style JSON file.</param>
+    /// <param name="options">Options for reading the style and its resources, or null for the defaults.</param>
+    /// <param name="cancellationToken">Cancels reading the style.</param>
+    /// <returns>The style, ready to pass to <c>MapControl.SetMapStyle</c>.</returns>
+    /// <exception cref="MapStyleLoadException">The style could not be read or parsed.</exception>
     public static ValueTask<MapStyle> LoadFileAsync(string absolutePath, MapStyleLoadOptions? options = null,
         CancellationToken cancellationToken = default)
     {
@@ -163,6 +172,11 @@ public sealed class MapStyle
     }
 
     /// <summary>Parses style JSON in memory. Supply an absolute HTTP, HTTPS or file base URI for relative resource references.</summary>
+    /// <param name="json">The style JSON.</param>
+    /// <param name="baseUri">An absolute <c>http</c>, <c>https</c> or <c>file</c> URI without a fragment that relative URLs in the style are resolved against, or null if the style has none.</param>
+    /// <param name="options">Options for the style's resources, or null for the defaults.</param>
+    /// <returns>The style, ready to pass to <c>MapControl.SetMapStyle</c>.</returns>
+    /// <exception cref="MapStyleLoadException">The style could not be parsed.</exception>
     public static MapStyle Parse(string json, Uri? baseUri = null, MapStyleLoadOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(json);

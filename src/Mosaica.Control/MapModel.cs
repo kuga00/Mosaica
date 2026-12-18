@@ -82,11 +82,9 @@ public sealed partial class MapModel
     internal event EventHandler<MapFrameInvalidatedEventArgs>? FrameInvalidated;
     internal event EventHandler<MapPresentationFaultedEventArgs>? PresentationFaulted;
 
-    /// <summary>
-    /// Sets the camera. A camera outside the physical zoom range is rejected; a zoom inside
-    /// the physical range but outside this map's effective range is clamped to that range,
-    /// keeping the center.
-    /// </summary>
+    /// <summary>Moves the map to a camera position. A zoom outside 0 to 30 is rejected; a zoom outside the map's <c>MinimumZoom</c> to <c>MaximumZoom</c> range is clamped to that range, keeping the center. When <c>MinimumZoom</c> is greater than <c>MaximumZoom</c>, <c>MinimumZoom</c> is used as the upper limit.</summary>
+    /// <param name="value">The new center and zoom.</param>
+    /// <returns>The revision of the map model after the call. It is unchanged when the clamped camera equals the current one.</returns>
     public ulong SetCamera(MapCamera value) { MapCamera.Validate(value); return SetSnapshot(value, null, null); }
     internal ulong SetViewport(MapViewport value) { MapViewport.Validate(value); return SetSnapshot(null, value, null); }
     internal ulong SetContent(MapContent? value) => SetSnapshot(null, null, new OptionalContent(value));
@@ -113,7 +111,9 @@ public sealed partial class MapModel
         }
     }
 
-    /// <summary>Adds an overlay with a unique ID and returns the resulting map revision.</summary>
+    /// <summary>Adds an overlay with a unique ID.</summary>
+    /// <param name="overlay">The overlay to add. Its <see cref="MapOverlay.Id"/> must not be in use.</param>
+    /// <returns>The revision of the map model after the call. It increases when the call changes the model, so you can compare the values returned by successive calls.</returns>
     /// <exception cref="ArgumentException">The ID is already present.</exception>
     public ulong AddOverlay(MapOverlay overlay)
     {
@@ -128,7 +128,9 @@ public sealed partial class MapModel
         });
     }
 
-    /// <summary>Replaces the overlay with the same ID and returns the resulting map revision.</summary>
+    /// <summary>Replaces the overlay with the same ID.</summary>
+    /// <param name="overlay">The new overlay. It replaces the overlay that has the same <see cref="MapOverlay.Id"/>.</param>
+    /// <returns>The revision of the map model after the call. It increases when the call changes the model, so you can compare the values returned by successive calls.</returns>
     /// <exception cref="ArgumentException">No overlay has this ID.</exception>
     public ulong UpdateOverlay(MapOverlay overlay)
     {
@@ -143,7 +145,9 @@ public sealed partial class MapModel
         });
     }
 
-    /// <summary>Removes the overlay by ID and returns the map revision, unchanged if the ID was absent.</summary>
+    /// <summary>Removes the overlay with the ID, if there is one.</summary>
+    /// <param name="id">The ID of the overlay to remove.</param>
+    /// <returns>The revision of the map model after the call. It is unchanged when no overlay had the ID.</returns>
     public ulong RemoveOverlay(string id)
     {
         EnsureNotDisposed();
@@ -157,8 +161,10 @@ public sealed partial class MapModel
         });
     }
 
-    /// <summary>Replaces all overlays and returns the resulting revision. Use an empty list to clear the map overlays.</summary>
+    /// <summary>Replaces all overlays. Use an empty list to remove them all.</summary>
     /// <remarks>Use unique IDs and at most 4096 overlays, 65,536 positions and 4096 polygon rings in total.</remarks>
+    /// <param name="overlays">The overlays to show, each with a unique ID.</param>
+    /// <returns>The revision of the map model after the call. It increases when the call changes the model, so you can compare the values returned by successive calls.</returns>
     public ulong ReplaceOverlays(IReadOnlyList<MapOverlay> overlays)
     {
         EnsureNotDisposed();

@@ -74,6 +74,7 @@ public sealed partial class MapControl
     }
 
     /// <summary>Applies a parsed style on the UI thread, replacing the current style request.</summary>
+    /// <param name="style">The style to show, from <see cref="MapStyle.LoadAsync"/>, <see cref="MapStyle.LoadFileAsync"/> or <see cref="MapStyle.Parse"/>.</param>
     /// <exception cref="ArgumentNullException">The style is null.</exception>
     /// <exception cref="ObjectDisposedException">The control has been disposed.</exception>
     public void SetMapStyle(MapStyle style)

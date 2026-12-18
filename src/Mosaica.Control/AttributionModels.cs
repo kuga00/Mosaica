@@ -127,6 +127,9 @@ internal sealed class AttributionRequirement
 public sealed class AttributionLink : IEquatable<AttributionLink>
 {
     /// <summary>Creates a link with a display label and an absolute HTTPS address.</summary>
+    /// <param name="kind">What the link points to, such as the license or the terms.</param>
+    /// <param name="label">The text shown for the link.</param>
+    /// <param name="uri">An absolute HTTPS address.</param>
     public AttributionLink(AttributionLinkKind kind, string label, Uri uri)
     {
         Kind = AttributionValidation.Enum(kind, nameof(kind));
@@ -164,6 +167,9 @@ public sealed class AttributionLink : IEquatable<AttributionLink>
 public sealed class AttributionEntry : IEquatable<AttributionEntry>
 {
     /// <summary>Creates a provider credit and copies its list of links.</summary>
+    /// <param name="providerId">An ID for the provider of the data, style or resource.</param>
+    /// <param name="displayText">The credit text to show.</param>
+    /// <param name="links">The links shown with the credit. The list is copied.</param>
     public AttributionEntry(string providerId, string displayText, IReadOnlyList<AttributionLink> links)
     {
         ProviderId = AttributionValidation.Text(providerId, nameof(providerId));

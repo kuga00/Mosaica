@@ -79,6 +79,15 @@ public abstract class MapOverlay
 public sealed class MapMarker : MapOverlay
 {
     /// <summary>Creates a circular marker. To add a border, supply both a stroke color and a positive width.</summary>
+    /// <param name="id">A unique, case-sensitive ID for the overlay.</param>
+    /// <param name="position">The geographic position of the marker.</param>
+    /// <param name="fillColor">The color of the circle.</param>
+    /// <param name="diameter">The diameter of the circle in logical pixels, greater than 0 and at most 4096.</param>
+    /// <param name="anchor">The point of the marker placed at <paramref name="position"/>.</param>
+    /// <param name="isVisible">Whether the marker is shown.</param>
+    /// <param name="zIndex">The drawing order; higher values are drawn above lower ones.</param>
+    /// <param name="strokeColor">The border color, or null for no border. When it is set, <paramref name="strokeWidth"/> must be greater than 0.</param>
+    /// <param name="strokeWidth">The border width in logical pixels, greater than 0 and at most 512 when <paramref name="strokeColor"/> is set, and 0 when it is null.</param>
     public MapMarker(string id, LngLat position, MapOverlayColor fillColor,
         double diameter = 16, MapMarkerAnchor anchor = MapMarkerAnchor.Center,
         bool isVisible = true, int zIndex = 0,
@@ -87,6 +96,17 @@ public sealed class MapMarker : MapOverlay
     { }
 
     /// <summary>Creates a marker with optional PNG artwork and a single-line label. Pass null to omit either.</summary>
+    /// <param name="id">A unique, case-sensitive ID for the overlay.</param>
+    /// <param name="position">The geographic position of the marker.</param>
+    /// <param name="fillColor">The color of the circle.</param>
+    /// <param name="icon">A PNG image to draw, or null for none.</param>
+    /// <param name="text">A one-line label, or null for none.</param>
+    /// <param name="diameter">The diameter of the circle in logical pixels, greater than 0 and at most 4096.</param>
+    /// <param name="anchor">The point of the marker placed at <paramref name="position"/>.</param>
+    /// <param name="isVisible">Whether the marker is shown.</param>
+    /// <param name="zIndex">The drawing order; higher values are drawn above lower ones.</param>
+    /// <param name="strokeColor">The border color, or null for no border. When it is set, <paramref name="strokeWidth"/> must be greater than 0.</param>
+    /// <param name="strokeWidth">The border width in logical pixels, greater than 0 and at most 512 when <paramref name="strokeColor"/> is set, and 0 when it is null.</param>
     public MapMarker(string id, LngLat position, MapOverlayColor fillColor,
         MapMarkerIcon? icon, MapMarkerText? text,
         double diameter = 16, MapMarkerAnchor anchor = MapMarkerAnchor.Center,
@@ -130,6 +150,15 @@ public sealed class MapMarker : MapOverlay
 public sealed class MapPolyline : MapOverlay
 {
     /// <summary>Copies 2 to 65,536 points into a line. Supply a positive width up to 512 logical pixels.</summary>
+    /// <param name="id">A unique, case-sensitive ID for the overlay.</param>
+    /// <param name="points">The points of the line in order, 2 to 65,536 of them.</param>
+    /// <param name="color">The line color.</param>
+    /// <param name="width">The line width in logical pixels, greater than 0 and at most 512.</param>
+    /// <param name="opacity">The line opacity, from 0 to 1.</param>
+    /// <param name="lineJoin">How segments meet at each point.</param>
+    /// <param name="lineCap">The shape at both ends of the line.</param>
+    /// <param name="isVisible">Whether the line is shown.</param>
+    /// <param name="zIndex">The drawing order; higher values are drawn above lower ones.</param>
     public MapPolyline(string id, IReadOnlyList<LngLat> points,
         MapOverlayColor color, double width, double opacity = 1,
         MapOverlayLineJoin lineJoin = MapOverlayLineJoin.Round,
@@ -167,6 +196,17 @@ public sealed class MapPolyline : MapOverlay
 public sealed class MapPolygon : MapOverlay
 {
     /// <summary>Copies rings of at least three points each. Pass an empty list for no holes and a positive width for a colored outline.</summary>
+    /// <param name="id">A unique, case-sensitive ID for the overlay.</param>
+    /// <param name="exterior">The outer boundary, at least three points.</param>
+    /// <param name="holes">Inner boundaries cut out of the fill, each at least three points, or an empty list. At most 1024 holes, and at most 65,536 points in the outer boundary and holes together.</param>
+    /// <param name="fillColor">The fill color.</param>
+    /// <param name="fillOpacity">The fill opacity, from 0 to 1.</param>
+    /// <param name="outlineColor">The outline color, or null for no outline. When it is set, <paramref name="outlineWidth"/> must be greater than 0.</param>
+    /// <param name="outlineWidth">The outline width in logical pixels, greater than 0 and at most 512 when <paramref name="outlineColor"/> is set, and 0 when it is null.</param>
+    /// <param name="outlineOpacity">The outline opacity, from 0 to 1.</param>
+    /// <param name="outlineJoin">How outline segments meet at each point.</param>
+    /// <param name="isVisible">Whether the polygon is shown.</param>
+    /// <param name="zIndex">The drawing order; higher values are drawn above lower ones.</param>
     public MapPolygon(string id, IReadOnlyList<LngLat> exterior,
         IReadOnlyList<IReadOnlyList<LngLat>> holes,
         MapOverlayColor fillColor, double fillOpacity = 1,

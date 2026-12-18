@@ -50,10 +50,18 @@ public interface IMapResourceResolver
 {
     /// <summary>Returns an owned response, or null to delegate (including for unknown kinds).
     /// TileJSON responses must identify the actual request URI and must not follow redirects.</summary>
+    /// <param name="kind">The kind of resource requested.</param>
+    /// <param name="request">The HTTP request Mosaica would send.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>A response that Mosaica disposes, or null to use the default loader.</returns>
     ValueTask<HttpResponseMessage?> FetchAsync(MapResourceKind kind, HttpRequestMessage request,
         CancellationToken cancellationToken);
 
     /// <summary>Returns a fresh owned range handle, or null to delegate.</summary>
+    /// <param name="kind">The kind of resource requested, such as <see cref="MapResourceKind.PmTilesArchive"/>.</param>
+    /// <param name="uri">The absolute URI of the resource.</param>
+    /// <param name="cancellationToken">Cancels opening the resource.</param>
+    /// <returns>A new <see cref="MapRangeSource"/> that Mosaica disposes, or null to use the default loader.</returns>
     ValueTask<MapRangeSource?> OpenRangeAsync(MapResourceKind kind, Uri uri, CancellationToken cancellationToken);
 }
 
@@ -81,6 +89,9 @@ public sealed class MapRangeSource : IAsyncDisposable
     public long Length { get; }
 
     /// <summary>Reads at a zero-based byte offset, limiting the request to the remaining bytes.</summary>
+    /// <param name="offset">The zero-based byte offset to read from.</param>
+    /// <param name="destination">The buffer to fill.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The number of bytes copied, or zero for an empty buffer or an offset at or beyond the end.</returns>
     /// <exception cref="IOException">The callback returned a different count than requested.</exception>
     /// <exception cref="ObjectDisposedException">The reader has been disposed.</exception>

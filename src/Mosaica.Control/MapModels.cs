@@ -8,6 +8,8 @@ namespace Mosaica.Control;
 public readonly record struct MapCamera
 {
     /// <summary>Creates a camera with a Web Mercator center and a finite zoom from 0 to 30.</summary>
+    /// <param name="center">The geographic position at the center of the map.</param>
+    /// <param name="zoom">The zoom level, from 0 to 30.</param>
     /// <exception cref="ArgumentOutOfRangeException">The center cannot be projected or the zoom is outside the supported range.</exception>
     public MapCamera(LngLat center, double zoom)
     {
@@ -74,7 +76,7 @@ public enum AttributionSourceGapReason
     Unreadable = 1,
 }
 
-/// <summary>A visible source for which attribution could not be resolved.</summary>
+/// <summary>A source on the map for which no credit could be found.</summary>
 public sealed class AttributionSourceGap
 {
     internal AttributionSourceGap(string sourceId, AttributionSourceGapReason reason)
@@ -86,7 +88,7 @@ public sealed class AttributionSourceGap
     public AttributionSourceGapReason Reason { get; }
 }
 
-/// <summary>Credits and unresolved sources for a particular map revision.</summary>
+/// <summary>The credits to show for the map. Show <see cref="Entries"/>, then <see cref="SupplementalEntry"/> if it is set, each with its links; the default display of <c>MapControl</c> shows the same.</summary>
 public sealed class AttributionSnapshot
 {
     internal AttributionSnapshot(ulong revision, AttributionResolution resolution)
@@ -102,14 +104,14 @@ public sealed class AttributionSnapshot
         AttributionEntry? supplementalEntry, IReadOnlyList<AttributionSourceGap>? sourceGaps) =>
         new(revision, resolution) { SupplementalEntry = supplementalEntry, SourceGaps = sourceGaps ?? [] };
 
-    /// <summary>Map revision represented by these credits.</summary>
+    /// <summary>Identifies this set of credits. A snapshot with a different revision may have different credits.</summary>
     public ulong Revision { get; }
     internal AttributionComplianceState ComplianceState { get; }
-    /// <summary>Resolved credits to display for the map.</summary>
+    /// <summary>Credits declared by the style and its sources, in display order.</summary>
     public IReadOnlyList<AttributionEntry> Entries { get; }
-    /// <summary>Display-only credit supplied by the host, separate from resolved attribution.</summary>
+    /// <summary>The extra credit given with <c>MapStyleLoadOptions.CustomAttribution</c>, or null. It is shown after <see cref="Entries"/> and does not replace them.</summary>
     public AttributionEntry? SupplementalEntry { get; private init; }
-    /// <summary>Visible data sources without resolved attribution, regardless of supplemental credit.</summary>
+    /// <summary>Sources on the map whose credit is missing or could not be read. Nothing is shown for them; check the provider's terms and, if a credit is needed, add it with <c>MapStyleLoadOptions.CustomAttribution</c>.</summary>
     public IReadOnlyList<AttributionSourceGap> SourceGaps { get; private init; } = [];
     internal IReadOnlyList<AttributionIssue> Issues { get; }
     internal IReadOnlyList<AttributionResourceKey> CoveredResources { get; }

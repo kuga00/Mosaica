@@ -86,8 +86,6 @@ Mosaica は地図のデータを含みません。スタイル・タイル・文
 
 - [Mosaica.Sample.Avalonia](samples/Mosaica.Sample.Avalonia/README.md): 公開の API だけを使う小さなアプリ。
   OpenFreeMap の liberty か、指定したスタイルと PMTiles ファイルを開きます。
-- [Mosaica.Demo.Avalonia](samples/Mosaica.Demo.Avalonia/README.md): この repo の中で描画を計測・診断するための道具。
-  内部の API を使っているので、アプリに写さないでください。
 
 ## そのほかの文書
 

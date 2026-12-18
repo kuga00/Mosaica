@@ -20,7 +20,5 @@
     <InternalsVisibleTo Include="Mosaica.Style.Http.Tests" />
     <InternalsVisibleTo Include="Mosaica.Control" />
     <InternalsVisibleTo Include="Mosaica.Control.Tests" />
-    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia" />
-    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia.Tests" />
   </ItemGroup>
 </Project>

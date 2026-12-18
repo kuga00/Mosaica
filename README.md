@@ -103,9 +103,6 @@ or from a provider you choose, and each provider has its own terms.
 - [Mosaica.Sample.Avalonia](samples/Mosaica.Sample.Avalonia/README.md): a small
   app that uses only the public API. It opens OpenFreeMap liberty, or the style
   and PMTiles file you give it.
-- [Mosaica.Demo.Avalonia](samples/Mosaica.Demo.Avalonia/README.md): the tool we
-  use in this repository to measure and diagnose the renderer. It uses
-  internal APIs, so do not copy it into an app.
 
 ## More
 

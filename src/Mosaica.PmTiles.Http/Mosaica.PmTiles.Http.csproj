@@ -10,7 +10,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Mosaica.PmTiles.Http.Tests" />
-    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia.Tests" />
     <InternalsVisibleTo Include="Mosaica.Hosting.Skia" />
   </ItemGroup>
 

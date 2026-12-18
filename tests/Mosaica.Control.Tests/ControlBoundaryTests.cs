@@ -99,7 +99,7 @@ public sealed class ControlBoundaryTests
         var friends = assembly.GetCustomAttributes<InternalsVisibleToAttribute>()
             .Select(attribute => attribute.AssemblyName)
             .Order(StringComparer.Ordinal);
-        Assert.Equal(new[] { "Mosaica.Control.Http", "Mosaica.Control.Http.Tests", "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Control.Tests", "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.RuntimeHarness", "Mosaica.UI.Avalonia.Tests" }, friends);
+        Assert.Equal(new[] { "Mosaica.Control.Http", "Mosaica.Control.Http.Tests", "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Control.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.RuntimeHarness", "Mosaica.UI.Avalonia.Tests" }, friends);
 
         var project = File.ReadAllText(Repo("src/Mosaica.Control/Mosaica.Control.csproj"));
         Assert.Contains("<IsPackable>false</IsPackable>", project, StringComparison.Ordinal);

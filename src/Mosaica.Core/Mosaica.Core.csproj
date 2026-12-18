@@ -47,8 +47,6 @@
     <InternalsVisibleTo Include="Mosaica.Control.Http.Tests" />
     <InternalsVisibleTo Include="Mosaica.Control.Tests" />
     <InternalsVisibleTo Include="Mosaica.Core.Http.Tests" />
-    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia" />
-    <InternalsVisibleTo Include="Mosaica.Demo.Avalonia.Tests" />
     <InternalsVisibleTo Include="Mosaica.Hosting.Skia" />
     <InternalsVisibleTo Include="Mosaica.Hosting.Skia.Tests" />
     <InternalsVisibleTo Include="Mosaica.PmTiles" />

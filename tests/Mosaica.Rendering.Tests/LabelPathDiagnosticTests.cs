@@ -21,7 +21,7 @@ public sealed class LabelPathDiagnosticTests
             .ToArray();
 
         Assert.Equal(
-            new[] { "Mosaica.Control", "Mosaica.Control.Tests", "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.Rendering.Skia", "Mosaica.Rendering.Skia.Tests", "Mosaica.Rendering.Tests", "Mosaica.Style.Http.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.RuntimeHarness", "Mosaica.UI.Avalonia.Tests" },
+            new[] { "Mosaica.Control", "Mosaica.Control.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.Rendering.Skia", "Mosaica.Rendering.Skia.Tests", "Mosaica.Rendering.Tests", "Mosaica.Style.Http.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.RuntimeHarness", "Mosaica.UI.Avalonia.Tests" },
             friends);
     }
 

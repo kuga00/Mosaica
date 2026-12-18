@@ -414,11 +414,11 @@ public sealed class PmTilesMapSourceBindingTests
         Assert.DoesNotContain("<ProjectReference Include=\"..\\Mosaica.PmTiles", controlProject, StringComparison.Ordinal);
 
         Assert.Equal(
-            new[] { "Mosaica.Control.Http", "Mosaica.Control.Http.Tests", "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Control.Tests", "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.RuntimeHarness", "Mosaica.UI.Avalonia.Tests" },
+            new[] { "Mosaica.Control.Http", "Mosaica.Control.Http.Tests", "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Control.Tests", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.RuntimeHarness", "Mosaica.UI.Avalonia.Tests" },
             typeof(MapSourceBinding).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>()
                 .Select(value => value.AssemblyName).Order(StringComparer.Ordinal));
         Assert.Equal(
-            new[] { "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Demo.Avalonia", "Mosaica.Demo.Avalonia.Tests", "Mosaica.Hosting.Skia", "Mosaica.PmTiles.Http", "Mosaica.PmTiles.Http.Tests", "Mosaica.PmTiles.Io", "Mosaica.PmTiles.Io.Tests", "Mosaica.PmTiles.Tests" },
+            new[] { "Mosaica.Control.PmTiles", "Mosaica.Control.PmTiles.Tests", "Mosaica.Hosting.Skia", "Mosaica.PmTiles.Http", "Mosaica.PmTiles.Http.Tests", "Mosaica.PmTiles.Io", "Mosaica.PmTiles.Io.Tests", "Mosaica.PmTiles.Tests" },
             typeof(PmTilesTileSource).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>()
                 .Select(value => value.AssemblyName).Order(StringComparer.Ordinal));
     }

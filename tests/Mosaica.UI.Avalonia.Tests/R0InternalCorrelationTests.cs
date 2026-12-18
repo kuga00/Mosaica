@@ -19,6 +19,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class R0InternalCorrelationTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaReleasePreSubmitCompositionFailureResolvesReservedInput() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -75,6 +76,7 @@ public sealed class R0InternalCorrelationTests
             Assert.Equal(1, f.Collector.Ledger.RequestCorrelationLossCount);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("result-first", 0)]
     [InlineData("apply-first", 0)]
@@ -132,6 +134,7 @@ public sealed class R0InternalCorrelationTests
             Assert.Equal(losses, f.Collector.Ledger.RequestCorrelationLossCount);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("result-first")]
     [InlineData("apply-first")]
@@ -182,6 +185,7 @@ public sealed class R0InternalCorrelationTests
             Assert.Equal(0, f.Collector.Ledger.RequestCorrelationLossCount);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task OrdinaryRelativeInputCanCommitAheadOfAnUnsettledWheel() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -207,6 +211,7 @@ public sealed class R0InternalCorrelationTests
             Assert.Equal(f.Model.Snapshot.Camera, commit.RequestKey.Camera);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Single_source_deferred_camera_is_keyless_until_matching_refresh_then_uses_its_key()
     {
@@ -283,6 +288,7 @@ public sealed class R0InternalCorrelationTests
             "The mixed pre-refresh capture must invalidate correlation without changing normal frame acquisition.");
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Single_source_draw_fault_records_captured_frame_and_does_not_emit_completed()
     {
@@ -331,6 +337,7 @@ public sealed class R0InternalCorrelationTests
         Assert.Equal(frameIdentity, fault.HostingFrame);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Single_source_failed_deferred_submission_returns_keyless_frame_and_preserves_old_frame_key()
     {
@@ -380,6 +387,7 @@ public sealed class R0InternalCorrelationTests
             "The failed B request and mismatched old submission must both invalidate the run.");
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Single_source_without_runtime_binding_correlates_success_and_rejects_mixed_capture()
     {
@@ -434,6 +442,7 @@ public sealed class R0InternalCorrelationTests
         Assert.Equal(keyB, acquiredB.RequestKey);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Adapter_accepted_event_follows_owner_commit_and_late_operation_draw_keeps_its_frame_key()
     {
@@ -597,6 +606,7 @@ public sealed class R0InternalCorrelationTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -732,6 +742,7 @@ public sealed class R0InternalCorrelationTests
         finally { await source.DisposeAsync(); }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Adapter_correlation_on_and_off_keep_pixels_frame_owner_and_attribution_equal()
     {
@@ -772,6 +783,7 @@ public sealed class R0InternalCorrelationTests
         Assert.Equal(off.Attribution.Issues, on.Attribution.Issues);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Adapter_transfer_failure_emits_no_accepted_event_and_successful_retry_commits_once()
     {
@@ -906,6 +918,7 @@ public sealed class R0InternalCorrelationTests
             value.Kind == R0InternalEventKind.SessionSubmitted && value.RequestKey == requestKey);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Single_source_replacement_programmatic_change_and_noop_do_not_carry_deferred_keys()
     {
@@ -1009,6 +1022,7 @@ public sealed class R0InternalCorrelationTests
         await replacementSource.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void Map_control_correlation_is_off_by_default_and_does_not_consume_request_sequence()
     {
@@ -1035,6 +1049,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Opt_in_legacy_camera_commit_uses_the_key_created_before_controller_commit()
     {
@@ -1071,6 +1086,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Opt_in_camera_input_keeps_request_time_keys_through_coalescing_and_records_only_commits()
     {
@@ -1155,6 +1171,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Viewport_duplicate_suppression_is_identical_with_correlation_on_and_off()
     {
@@ -1170,6 +1187,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Delayed_A_B_A_apply_uses_snapshot_revision_instead_of_reverse_value_match()
     {
@@ -1258,6 +1276,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Apply_can_win_the_race_with_the_origin_result_without_double_commit()
     {
@@ -1325,6 +1344,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Origin_callback_can_reenter_the_model_without_lock_inversion_or_rekeying()
     {
@@ -1388,6 +1408,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Already_submitted_matching_apply_is_not_misattributed_to_later_camera_request()
     {
@@ -1467,6 +1488,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Pendingless_programmatic_apply_synchronizes_camera_prediction_before_next_request()
     {
@@ -1521,6 +1543,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Input_origin_key_is_forwarded_to_each_committed_submission_for_its_exact_snapshot()
     {
@@ -1609,6 +1632,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Retained_R0_key_is_scoped_to_exact_snapshot_and_cleared_by_replacement_stop_and_dispose()
     {
@@ -1687,6 +1711,7 @@ public sealed class R0InternalCorrelationTests
             control.Center == camera.Center && control.Zoom == camera.Zoom;
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1733,6 +1758,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Apply_first_then_origin_callback_failure_retires_key_without_false_rekey_on_reapply()
     {
@@ -1787,6 +1813,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Failed_adapter_submission_retires_new_key_but_preserves_prior_session_capture()
     {
@@ -1828,6 +1855,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Pendingless_viewport_apply_is_the_baseline_for_later_anchor_zoom()
     {
@@ -1891,6 +1919,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Unapplied_programmatic_camera_before_relative_zoom_records_loss_without_false_commit()
     {
@@ -1945,6 +1974,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2002,6 +2032,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Rejected_input_origin_retires_pending_key_and_invalidates_ledger_once()
     {
@@ -2043,6 +2074,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Input_origin_callback_throw_uses_failure_hook_to_retire_pending_key()
     {
@@ -2089,6 +2121,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Pending_input_capacity_retires_oldest_keys_and_ignores_their_late_result()
     {
@@ -2139,6 +2172,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2219,6 +2253,7 @@ public sealed class R0InternalCorrelationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Equal_input_after_programmatic_change_before_apply_runs_is_a_noop()
     {
@@ -2329,6 +2364,7 @@ public sealed class R0InternalCorrelationTests
         Assert.Equal(0, allocated);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Slow_sink_runs_on_reader_and_does_not_block_producer_writes()
     {
@@ -2369,6 +2405,7 @@ public sealed class R0InternalCorrelationTests
         Assert.True(collector.Ledger.IsValid);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Full_queue_returns_false_and_records_first_drop()
     {
@@ -2410,6 +2447,7 @@ public sealed class R0InternalCorrelationTests
         Assert.False(collector.Ledger.IsValid);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Producer_failure_and_queue_drop_are_independent_ledger_entries()
     {
@@ -2478,6 +2516,7 @@ public sealed class R0InternalCorrelationTests
         Assert.False(collector.Ledger.IsValid);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Drain_timeout_discards_queued_events_after_the_inflight_sink_returns()
     {

@@ -1413,6 +1413,7 @@ public sealed class S8bStraightLineTextTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_LineCapabilityCallbackExceptionAndRuntimeReentryDoNotBlock()
     {

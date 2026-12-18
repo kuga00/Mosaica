@@ -7,6 +7,7 @@ namespace Mosaica.Rendering.Tests;
 
 public sealed class TileLoadCoordinatorAcceptanceTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -57,6 +58,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.All(preparer.Prepared, raw => Assert.Equal(1, raw.DisposeCount));
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(0, false, false)]
     [InlineData(1, false, false)]
@@ -124,6 +126,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         MaxOffscreenReadyTiles = capacity
     };
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task OffscreenReadyFaultRetiresResidentsButProtectsLivePin()
     {
@@ -154,6 +157,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, raw.DisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, TileLoadOutcomeKind.TransientFailure)]
     [InlineData(true, TileLoadOutcomeKind.PermanentFailure)]
@@ -177,6 +181,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(expected, (await handle.WaitForOutcomeAsync(tile)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SameContentResubmitPromotesReadyWithoutRepeatingWork()
     {
@@ -196,6 +201,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, preparer.PrepareCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StyleChangeAfterReadyFetchesAndDecodesAgain()
     {
@@ -213,6 +219,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(2, preparer.PrepareCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StyleChangeDuringPrepareReusesDecodedAndStartsNewPrepare()
     {
@@ -248,6 +255,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(2, preparer.PrepareCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task WrappedPlacementsCollapseToOneCanonicalWork()
     {
@@ -269,6 +277,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, preparer.PrepareCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FailureOutcomeDoesNotStopOtherTiles()
     {
@@ -290,6 +299,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(present)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DecodeFailureIsTileLocal()
     {
@@ -308,6 +318,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(0, preparer.PrepareCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFailureIsPublishedAndCanBeRetriedByNextSnapshot()
     {
@@ -332,6 +343,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(2, source.FetchCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task KeyMismatchFaultsCoordinatorAndDisposesMismatchedRaw()
     {
@@ -353,6 +365,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, mismatched.DisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SupersededHandleCannotAcquireButExistingLeaseSurvives()
     {
@@ -372,6 +385,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         lease.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetiredResidentWaitsForLeaseBeforeDispose()
     {
@@ -392,6 +406,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, oldPrepared.DisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NonMembershipReturnsNotRequested()
     {
@@ -406,6 +421,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(TileLoadOutcomeKind.NotRequested, (await handle.WaitForOutcomeAsync(other)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task WaitForOutcomeDoesNotIssueLease()
     {
@@ -421,6 +437,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.True(handle.TryAcquire(tile).IsReady);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposeAsyncIsIdempotentAndTryAcquireThenThrows()
     {
@@ -436,6 +453,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Throws<ObjectDisposedException>(() => handle.TryAcquire(tile));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task HungFetchDoesNotBlockShutdown()
     {
@@ -461,6 +479,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         await shutdown;
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CompletedFetchesReleaseLifetimeCancellationRegistrations()
     {
@@ -484,6 +503,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         await WaitForLifetimeCancellationRegistrationsAsync(coordinator, baselineRegistrations);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PriorityOrdersQueuedWorkDeterministically()
     {
@@ -505,6 +525,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(high, source.FetchedTiles[0]);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CpuConcurrencyNeverExceedsConfiguredPermit()
     {
@@ -536,6 +557,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StableGenerationCompletesEveryDesiredTile()
     {
@@ -551,6 +573,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.All(outcomes, outcome => Assert.Equal(TileLoadOutcomeKind.Ready, outcome.Kind));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FetchPermitIsReleasedBeforeCpuPrepareCompletes()
     {
@@ -587,6 +610,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         await handle.WaitForOutcomeAsync(second);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StaleAfterDecodeDoesNotStartPrepare()
     {
@@ -631,6 +655,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(0, coordinator.SourceWorkCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StalePrepareExceptionDoesNotFailNewStyle()
     {
@@ -662,6 +687,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(TileLoadOutcomeKind.Ready, (await second.WaitForOutcomeAsync(tile)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task QueuedTileRemovedByNewSnapshotIsNeverFetched()
     {
@@ -732,6 +758,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.DoesNotContain(dropped, source.FetchedTiles);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TerminalCleanupLeavesCoordinationDictionariesEmpty()
     {
@@ -748,6 +775,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(0, coordinator.PrepareWorkCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CallerCancellationDoesNotRetainSharedWaiter()
     {
@@ -814,6 +842,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(generations, Enumerable.Range(1, 32).Select(value => (long)value));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SixtyFourDuplicateRequestsStillDecodeAndPrepareOnce()
     {
@@ -832,6 +861,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, preparer.PrepareCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ManyNoDataItemsDoNotKillWorkerPool()
     {
@@ -850,6 +880,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.All(outcomes, outcome => Assert.Equal(TileLoadOutcomeKind.NoData, outcome.Kind));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposeAndFaultKeepNativeDisposeOutsideGate()
     {
@@ -867,6 +898,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, prepared.DisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task HandleWaitReportsSupersededAndDisposed()
     {
@@ -884,6 +916,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(TileLoadOutcomeKind.Disposed, (await second.WaitForOutcomeAsync(tile)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FaultedHandleWaitCompletesWithCause()
     {
@@ -905,6 +938,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.NotNull(outcome.Exception);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task WorkerFaultDuringDisposeStillCleansReadyAndTransitionsDisposed()
     {
@@ -1010,6 +1044,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
             new TileWorkDiagnosticItem(null, null)));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyLeaseCanBeAcquiredTwiceAndDisposedIndependently()
     {
@@ -1035,6 +1070,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, prepared.DisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PendingTryAcquireHasNoLeaseUntilReady()
     {
@@ -1059,6 +1095,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(tile)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PreparedKeyContainsSourceTileContentStyleAndBackend()
     {
@@ -1089,6 +1126,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, handle.Generation);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NoDataDoesNotCallDecoderOrPreparer()
     {
@@ -1106,6 +1144,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(0, preparer.PrepareCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SourceExceptionIsTransientFailure()
     {
@@ -1122,6 +1161,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.NotNull(outcome.Failure);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task MismatchedSourceResultFaultsInsteadOfPublishingWrongTile()
     {
@@ -1137,6 +1177,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(TileLoadOutcomeKind.Faulted, (await handle.WaitForOutcomeAsync(tile)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StalePreparedRawIsDisposedExactlyOnce()
     {
@@ -1171,6 +1212,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, stale!.DisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetiredOldIndexCannotEraseNewCurrentIndex()
     {
@@ -1190,6 +1232,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         newLease!.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyOutcomeIsStatusOnlyUntilTryAcquire()
     {
@@ -1205,6 +1248,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         lease.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposedHandleWaitCompletesWithoutThrowing()
     {
@@ -1226,6 +1270,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
             Array.Empty<TileSnapshotItem>(), CoordinatorTestSupport.Style()));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SubmitAfterFaultThrowsWithCause()
     {
@@ -1253,6 +1298,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new TileLoadCoordinatorOptions(1, 1, 0));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SameTileWithLowerPriorityWinsDuplicateAggregation()
     {
@@ -1273,6 +1319,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(first, source.FetchedTiles[0]);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ContentRevisionIncrementsOnlyForAcceptedData()
     {
@@ -1296,6 +1343,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, preparer.Prepared.Single().Key.ContentRevision.Value);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FetchCancellationDuringShutdownIsCleanupNotFailure()
     {
@@ -1315,6 +1363,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(0, coordinator.SourceWorkCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DecoderSeamReceivesPayloadWithoutPublicMvtApiChange()
     {
@@ -1333,6 +1382,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(new byte[] { 1 }, observed.ToArray());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task OldHandleWaiterCompletesWhenSuperseded()
     {
@@ -1356,6 +1406,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         release.SetResult();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LeaseDisposeIsIdempotent()
     {
@@ -1374,6 +1425,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(1, prepared.DisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CoordinatorUsesSourceDescriptorIdInKey()
     {
@@ -1387,6 +1439,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(source.Descriptor.Id, handle.TryAcquire(tile).Lease!.Key.SourceId);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ActivePrepareIsSingleFlightPerCoordinate()
     {
@@ -1415,6 +1468,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         await handle.WaitForOutcomeAsync(tile);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FaultedTryAcquireReturnsFaultStatus()
     {
@@ -1433,6 +1487,7 @@ public sealed class TileLoadCoordinatorAcceptanceTests
         Assert.Equal(TileLoadOutcomeKind.Faulted, handle.TryAcquire(tile).Status);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ShutdownRetiresUnleasedResidentAndDisposesItOnce()
     {

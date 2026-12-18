@@ -6,6 +6,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class MapControlLifetimeTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public Task PublicDisposeIsUiAffineAndSingleFlight() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -26,6 +27,7 @@ public sealed class MapControlLifetimeTests
             });
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DetachDoesNotDisposeTheControl() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -48,6 +50,7 @@ public sealed class MapControlLifetimeTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ThrowingControllerShutdownIsBoundedAndRecorded() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

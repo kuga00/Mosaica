@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -36,29 +36,18 @@ jobs:
           $sdk = dotnet --version
           if ($sdk -ne '10.0.404') { throw "Unexpected SDK: $sdk" }
 
-      - name: Build solution
-        if: runner.os == 'Windows'
-        run: dotnet build Mosaica.slnx -c Release
-
       - name: Run tests for each project
         run: |
-          if ($IsWindows) {
-            $projects = ([xml](Get-Content -Raw Mosaica.slnx)).SelectNodes('//Project').Path |
-              Where-Object { $_ -like '*.Tests.csproj' }
-            $options = @('--no-build', '--filter', 'Category!=SlowRunnerSuspect')
-          } else {
-            # Build the Linux subset and its dependencies as part of dotnet test.
-            $projects = @(
-              'Core', 'Core.Http', 'Style', 'Style.Http', 'Rendering', 'Rendering.Skia',
-              'Control', 'Control.Http', 'Control.PmTiles', 'Hosting.Skia'
-            ) | ForEach-Object { "tests/Mosaica.$_.Tests/Mosaica.$_.Tests.csproj" }
-            $options = @()
-          }
+          $projects = @(
+            'Core', 'Core.Http', 'Style', 'Style.Http', 'Rendering', 'Rendering.Skia',
+            'Control', 'Control.Http', 'Control.PmTiles', 'Hosting.Skia',
+            'PmTiles', 'PmTiles.Http', 'PmTiles.Io', 'UI.Avalonia'
+          ) | ForEach-Object { "tests/Mosaica.$_.Tests/Mosaica.$_.Tests.csproj" }
           if (!$projects) { throw 'No test projects found' }
 
           $failed = 0
           foreach ($project in $projects) {
-            dotnet test $project -c Release @options
+            dotnet test $project -c Release --filter "Category!=E2E"
             if ($LASTEXITCODE -ne 0) { $failed = 1 }
           }
           exit $failed

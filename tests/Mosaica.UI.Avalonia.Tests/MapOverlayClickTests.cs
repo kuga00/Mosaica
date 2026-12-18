@@ -24,6 +24,7 @@ public sealed class MapOverlayClickTests
     private static readonly MapOverlayColor Fill = new(244, 222, 30, 255);
     private static readonly Point Center = new(200, 150);
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("overlay")]
     [InlineData("content")]
@@ -62,6 +63,7 @@ public sealed class MapOverlayClickTests
             finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -119,6 +121,7 @@ public sealed class MapOverlayClickTests
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -199,6 +202,7 @@ public sealed class MapOverlayClickTests
             finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -298,6 +302,7 @@ public sealed class MapOverlayClickTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1, false, true)]
     [InlineData(-1, false, true)]
@@ -412,6 +417,7 @@ public sealed class MapOverlayClickTests
             finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -483,6 +489,7 @@ public sealed class MapOverlayClickTests
         finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task PartialCompositionRedrawPaintsInsideClipAndKeepsFullMapClickEvidence() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -531,6 +538,7 @@ public sealed class MapOverlayClickTests
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task OwnedMapModelOverlaysSurviveFirstStyleReplacementAndUriClear() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -562,6 +570,7 @@ public sealed class MapOverlayClickTests
         finally { window.Close(); await map.DisposeAsync(); }
     });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -615,6 +624,7 @@ public sealed class MapOverlayClickTests
         finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task HitTestMatchesActuallyDrawnOrderAndFixedExpectedIds() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -672,6 +682,7 @@ public sealed class MapOverlayClickTests
         finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
     });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -704,6 +715,7 @@ public sealed class MapOverlayClickTests
         finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task LateDrawCannotRestoreClickEvidenceAfterInvalidation() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -774,6 +786,7 @@ public sealed class MapOverlayClickTests
         }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ClickFollowsExistingMouseAndTouchConsumption() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -842,6 +855,7 @@ public sealed class MapOverlayClickTests
 
     private static MapMarker Pin(string id) => new(id, default, Fill, diameter:18);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task PressThatStopsInertiaDoesNotClick() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -881,6 +895,7 @@ public sealed class MapOverlayClickTests
         internal void Advance() => _now += TimeSpan.FromMilliseconds(20).Ticks;
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("drag", 0)]
     [InlineData("pinch", 0)]
@@ -933,6 +948,7 @@ public sealed class MapOverlayClickTests
         finally { window.Close(); await map.DisposeAsync(); }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task OverlayOnlyMutationsKeepBaseFetchAndPrepareCounts() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -983,6 +999,7 @@ public sealed class MapOverlayClickTests
         finally { window.Close(); await map.DisposeAsync(); }
     });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1055,6 +1072,7 @@ public sealed class MapOverlayClickTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task MarkerPixelBudgetIsCheckedBeforeAnyNewDecode() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -1096,6 +1114,7 @@ public sealed class MapOverlayClickTests
         Assert.Equal(expected, SkiaMarkerAdornments.DefaultFontCandidates);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task RemovedMarkerPixelsBelongOnlyToTheOutgoingPacket() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -1127,6 +1146,7 @@ public sealed class MapOverlayClickTests
         finally { window.Close(); await map.DisposeAsync(); }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DirectPassKeepsOldPngUntilAcceptedFrameIsReplaced() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {

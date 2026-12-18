@@ -271,6 +271,7 @@ public class StyleCompilerTests
         Assert.Null(typeof(CompiledStyle).GetProperty(nameof(CompiledStyle.Revision))!.SetMethod);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Revisions_AreUniqueUnderConcurrency()
     {

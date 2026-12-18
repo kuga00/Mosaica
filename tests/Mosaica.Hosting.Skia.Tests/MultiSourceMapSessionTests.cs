@@ -15,6 +15,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class MultiSourceMapSessionTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RequestedAcquisitionDoesNotConsumeAReplacementSubmission()
     {
@@ -39,6 +40,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(moved, current.Viewport);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -176,6 +178,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -219,6 +222,7 @@ public sealed class MultiSourceMapSessionTests
         using var after = await AcquireAsync(session, f => f.IsComplete && f.Viewport == moved);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BackgroundWhileBranchPendingRemainsIncompleteThenCompletes()
     {
@@ -252,6 +256,7 @@ public sealed class MultiSourceMapSessionTests
 
     private const int RequiredReadinessRepetitions = 10;
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task OptInPanKeepsRuntimeWhilePendingGlyphUsesLatestViewport()
     {
@@ -285,6 +290,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.False(partial.IsComplete);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task OptInLinePanRetiresOldPhaseAndRejectsStaleBuild()
     {
@@ -329,6 +335,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(0, token.BuildPermitCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetainedGeometryRendersWhileGlyphsArePendingWithoutCompletingFrame()
     {
@@ -378,6 +385,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SeparatedRetainedGeometryKeepsRealLabelsIdenticalToLegacyAndRecoversFromLabelFault()
     {
@@ -471,6 +479,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(81, 79, 1.75)]
     [InlineData(80, 76, 1.75)]
@@ -509,6 +518,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(height, pixels.Height);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(null, false)]
     [InlineData("BeginFrame", false)]
@@ -595,6 +605,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Empty(queue.ProducerFailures);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -625,6 +636,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1.0)]
     [InlineData(1.75)]
@@ -768,6 +780,7 @@ public sealed class MultiSourceMapSessionTests
             $"The approved CPU-raster display gate is 1 LSB; observed {translatedParity}.");
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task E2b_BorrowedImageAndChargeSurviveGenerationRetirementAndSessionDispose()
     {
@@ -830,6 +843,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("camera")]
     [InlineData("zoom")]
@@ -888,6 +902,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal((1, 0, 0, geometryBytes), snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task E2b_GeometryInputChangeAndIncompleteAdditionalSourceMissWithoutWhiteFrame()
     {
@@ -944,6 +959,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(2, completeDraws.Count);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1068,6 +1084,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task E2b_StopCallbackFailureCompletesGenerationAndRunsDeferredCacheCleanup()
     {
@@ -1131,6 +1148,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("budget")]
     [InlineData("no-op")]
@@ -1177,6 +1195,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal((0, 0, 0, 0L), session.GeometryRasterCacheForTesting.Snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task E2b_NarrowStartClipFaultsBeforeCacheAdmissionOrCanonicalDraw()
     {
@@ -1229,6 +1248,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal((0, 0, 0, 0L), session.GeometryRasterCacheForTesting.Snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("composition")]
     [InlineData("stale-publish")]
@@ -1325,6 +1345,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(frame.Items.Count, drawCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task E2b_HitCompositionFailureRemainsPrimaryWhenLeaseCleanupAlsoThrows()
     {
@@ -1381,6 +1402,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(0, session.GeometryRasterCacheForTesting.PendingCleanupCount);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("geometry")]
     [InlineData("restore")]
@@ -1476,6 +1498,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal((0, 0, 0, 0L), session.GeometryRasterCacheForTesting.Snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("bgra")]
     [InlineData("linear-profile")]
@@ -1543,6 +1566,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal((0, 0, 0, 0L), session.GeometryRasterCacheForTesting.Snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_C1_NoOpHasNullUnreachedStagesButEmptyGeometryHasZeroReachedTime()
     {
@@ -1582,6 +1606,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1661,6 +1686,7 @@ public sealed class MultiSourceMapSessionTests
     private static readonly HostingFrameId CanonicalMapLateHostingFrame =
         HostingFrameId.Create(3, 1, 4, HeadlessRenderTests.Viewport());
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b1_Records_each_committed_submission_and_captures_frame_origin()
     {
@@ -1722,6 +1748,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(frame.HostingFrame, frameEvent.HostingFrame);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b3_Multi_source_draw_events_keep_frame_identity_when_retained_frame_draws_late()
     {
@@ -1789,6 +1816,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Empty(queue.ProducerFailures);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b3_Multi_source_draw_fault_is_recorded_once_without_completed_event()
     {
@@ -1833,6 +1861,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(frame.SubmissionRevision, fault.SubmissionRevision);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b3_Correlation_on_and_off_keep_multi_source_pixels_and_frame_state_equal()
     {
@@ -1876,6 +1905,7 @@ public sealed class MultiSourceMapSessionTests
             or R0InternalEventKind.SkiaDrawCompleted));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b1_Submitted_tick_is_captured_before_retirement_and_frame_acquisition()
     {
@@ -1930,6 +1960,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b1_Failed_submission_does_not_adopt_or_emit_request_key()
     {
@@ -1961,6 +1992,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Empty(queue.Events);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b1_Originless_replacement_cannot_rekey_an_existing_frame()
     {
@@ -1988,6 +2020,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(originalFrame.HostingFrame, acquired.HostingFrame);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b1_Failed_new_candidate_preserves_previous_frame_correlation()
     {
@@ -2034,6 +2067,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(priorCorrelation.RequestKey, acquired.RequestKey);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b1_Producer_callback_failure_does_not_change_submission_or_frame_result()
     {
@@ -2059,6 +2093,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Empty(queue.Events);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_B2b1_Rejected_measurement_queue_does_not_change_submission_or_frame_result()
     {
@@ -2083,6 +2118,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Empty(queue.ProducerFailures);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A1_GlobalPointCollisionUsesOneSharedPlanAndIgnoresBranchEnumerationOrder()
     {
@@ -2104,6 +2140,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal((1, 1), swappedBindingIds.PermitCounts);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A1_TextIconGroupRemainsAtomicAgainstAnotherSource()
     {
@@ -2158,6 +2195,7 @@ public sealed class MultiSourceMapSessionTests
         collector.Retire();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A2p_BindingIdentityChangesEqualityButNotSemanticWinner()
     {
@@ -2182,6 +2220,7 @@ public sealed class MultiSourceMapSessionTests
             first.Prepared with { SourceId = "A" }));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A3_D0b2_A6_PointAndLinePlanRendersOnceThroughSharedLinePhase()
     {
@@ -2291,6 +2330,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(secondBinding, rebound.BindingId);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A2l_RebindingSameSourceChangesCompositePromotionDigest()
     {
@@ -2302,6 +2342,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.NotEqual(first, rebound);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A2l_A8l_RebindRejectsOldLinePlanPermitAndLateDiagnostics()
     {
@@ -2379,6 +2420,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A6_PartialLineInputIsProvisionalAndCompleteInputCommitsOnce()
     {
@@ -2416,6 +2458,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(0, registry.ActiveFrameKeyCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A5_A6_TwoSourcesShareOneLineAttemptCollisionAndReplayPermit()
     {
@@ -2484,6 +2527,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A6_CompleteEmptyCompositeCommitsOneGlobalPhase()
     {
@@ -2508,6 +2552,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(0, registry.ActiveFrameKeyCount);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("late-twice", (int)LinePhaseAttemptOutcome.ProvisionalStale)]
     [InlineData("claim-rejected", (int)LinePhaseAttemptOutcome.Failed)]
@@ -2615,6 +2660,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InjectedLineFailureThreeCasesForFiftyIterations()
     {
@@ -2626,6 +2672,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A7_SixteenRetiredTokensReadmitOnlyLatestWithOneInvalidation()
     {
@@ -2693,6 +2740,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A8l_StopMakesDelayedReadmissionWorkerAStaleNoOp()
     {
@@ -2747,6 +2795,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A7_A8l_DisposeMakesQueuedReadmissionStaleAndDrainsOwnersOnce()
     {
@@ -2799,6 +2848,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2858,6 +2908,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2931,6 +2982,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A7_TicketMaxValueTransitionsToSynchronousReadmissionWithoutStuckState()
     {
@@ -3068,6 +3120,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -3101,6 +3154,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(1, multi.FrameDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A9l_OneBranchReadmissionMatchesMapSessionCountsAndState()
     {
@@ -3116,6 +3170,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(0UL, single.ActiveTicket);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A9l_OneBranchProvisionalThenCommittedMatchesMapSession()
     {
@@ -3198,6 +3253,7 @@ public sealed class MultiSourceMapSessionTests
             expectedFinalDescriptorCount: 4));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P8_3_C1F_A2_TestPresentationOwnerKeepsPresentableFrameAcrossRejectsAndSwapsAtomically()
     {
@@ -3224,6 +3280,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Contains("FinalPixels", body, StringComparison.Ordinal);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b2_A9l_LineCapableCompleteEmptyCommitsAndCleansUpWithSessionParity()
     {
@@ -3265,6 +3322,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(0, single.RetainedTokenCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P8_3_C1F_ControlledTargetReadinessProvesMapThreeToFourAndMultiCompleteFour()
     {
@@ -3344,6 +3402,7 @@ public sealed class MultiSourceMapSessionTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P8_3_C1F_ReadinessProofRecordMatchesCanonicalSignatures()
     {
@@ -3377,6 +3436,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.True(proof.LatePresentationRevision > proof.EarlyPresentationRevision);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P8_3_C1F_ReadinessProofUsesActualLineAttemptAndHostingFrameKey()
     {
@@ -3514,6 +3574,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.DoesNotContain("Thread." + "Sleep", source, StringComparison.Ordinal);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P8_3_C1F_MapSessionReadinessDropsReplacedHandleSnapshot()
     {
@@ -3571,6 +3632,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P8_3_C1F_MapReadinessRejectsStaleFrameAfterSetSourceBeforeAcceptance()
     {
@@ -3637,6 +3699,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P8_3_C1F_MapReadinessWaitsForHeldTargetBeforeCompleting()
     {
@@ -3697,6 +3760,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P8_3_C1F_ControlledSourceCleanupReleasesEveryHeldWaiter()
     {
@@ -3732,6 +3796,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P8_3_C1F_MultiSourceRejectsIncompleteCandidateIndependentlyOfPlacementCount()
     {
@@ -3802,6 +3867,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A3_TwoSourceFrameDrawsLabelsAndD8D9DiagnosticsExactlyOnce()
     {
@@ -3858,6 +3924,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A4_PartialPointPlanIsRebuiltGloballyWhenSecondSourceBecomesReady()
     {
@@ -3887,6 +3954,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.True(complete.InvalidationSequence > partial.InvalidationSequence);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A4_NewerCompleteAdmissionRejectsOlderBarrierStoppedPartial()
     {
@@ -3936,6 +4004,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.True(newer.InvalidationSequence > 0);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A5_OnePresentationBundleRecordsCrossSourceWinnerAndBlockerIdentity()
     {
@@ -3993,6 +4062,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A5_PartialAndCompleteFramesHaveDistinctExactlyTerminalBundles()
     {
@@ -4037,6 +4107,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A5_ThrowingReenteringRuntimeSinkCannotChangeFrameResultOrCleanup()
     {
@@ -4064,6 +4135,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A8p_RebindAfterPointPlanBeforeFinalAdmissionDisposesOldPlan()
     {
@@ -4120,6 +4192,7 @@ public sealed class MultiSourceMapSessionTests
         collector.Retire();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A9p_OneSourceMatchesSingleSourcePointPixelsAndNormalizedDiagnostics()
     {
@@ -4132,6 +4205,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(single.TerminalReason, multi.TerminalReason);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A9p_OneSourceMixedTextIconMatchesSingleSourceNormalizedSnapshot()
     {
@@ -4154,6 +4228,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Contains(single.Events, static item => item.Contains("/Icon/", StringComparison.Ordinal));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A9p_OneSourcePartialMatchesSingleSourcePixelsOutcomeAndCleanup()
     {
@@ -4173,6 +4248,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.False(single.IsComplete);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A9p_OneSourceCompleteEmptyPlanMatchesSingleSourcePixelsAndCleanup()
     {
@@ -4255,6 +4331,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A3_A8p_ConstructorFailureRollsBackPlanAndTileOwnership()
     {
@@ -4327,6 +4404,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.True(plan!.IsDisposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A3_A8p_AdoptFailureRollsBackPlanPresentationAndTileOwnership()
     {
@@ -4401,6 +4479,7 @@ public sealed class MultiSourceMapSessionTests
         AssertFramePermitReleasedExactlyOnce(capturedPermit, runtime, permitAcquiresBefore, permitReleasesBefore);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("BeforePlan")]
     [InlineData("AfterPlan")]
@@ -4485,6 +4564,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A4_ReadinessMatrixCoversAllPendingAllTerminalAndTerminalReady()
     {
@@ -4534,6 +4614,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.All(PointWinnerIdentities(ready), static identity => Assert.Equal("b", identity.Source.SourceId));
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("BeginFrame")]
     [InlineData("DrawLabels")]
@@ -4569,6 +4650,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(1, frame.DisposeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -4612,6 +4694,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(1, frame.DisposeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A3_ParallelExternalDisposeWaitsUntilRenderStopsUsingOwnedResources()
     {
@@ -4657,6 +4740,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(1, frame.DisposeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A3_ThrowingCleanupCallbackDoesNotSkipRemainingOwners()
     {
@@ -4693,6 +4777,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(1, frame.DisposeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0b1_A3_DisposeBeforeRenderAndNoOpSurfaceKeepExactOwnership()
     {
@@ -4744,6 +4829,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(1, noOpFrame.DisposeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_LayersAreFlattenedInDocumentOrderAcrossSources()
     {
@@ -4767,6 +4853,7 @@ public sealed class MultiSourceMapSessionTests
                 .ToArray());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_RenderDrawsOnlyEachLayerSliceInCrossSourceOrder()
     {
@@ -4789,6 +4876,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(["a1", "b1", "a2", "b2"], collapsed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_AllPendingEmitsNoEmptyFrameThenPartialPromotesToComplete()
     {
@@ -4820,6 +4908,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(sequences.Distinct().Order().ToArray(), sequences);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_AllPendingNeverEmitsAnEmptyPartial()
     {
@@ -4839,6 +4928,7 @@ public sealed class MultiSourceMapSessionTests
         b.Release.TrySetResult(true);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_AllTerminalNoDrawableEmitsACompleteEmptyFrame()
     {
@@ -4854,6 +4944,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Empty(frame.Items);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_BranchFailureIsTerminalAndFrameDisposalIsExactOnce()
     {
@@ -4893,6 +4984,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.All(session.BranchesForTesting, branch => Assert.Same(session.PreparerForTesting, branch.Preparer));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_RebindSameSourceIdRejectsOldBindingIdentity()
     {
@@ -4912,6 +5004,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.DoesNotContain(nextFrame.Items, item => item.Key.Source == oldIdentity);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_BindingsMustExactlyCoverStyleSourcesAndFailurePreservesCurrentContent()
     {
@@ -4941,6 +5034,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(["a", "b"], frame.Items.Select(static item => item.Key.Source.SourceId).Distinct().ToArray());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_ViewportChangeCreatesANewRuntimeAndOldGenerationCannotAdmit()
     {
@@ -4967,6 +5061,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.NotEqual(first.Generation, next.Generation);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_AssetPendingKeepsDrawableFramePartialUntilCurrentRuntimeInvalidatesComplete()
     {
@@ -4997,6 +5092,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(partial.SubmissionRevision, complete.SubmissionRevision);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_StaleAdmissionReleasesEveryLeaseOutsideTheSessionGateAndAllowsReentry()
     {
@@ -5057,6 +5153,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(session.Generation, recovered.Generation);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_ViewportSwapCancelsPendingOldBranchAndOnlyCurrentGenerationInvalidates()
     {
@@ -5092,6 +5189,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.InRange(delivered.Count(generation => generation == oldGeneration), 0, 1);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_OneBranchHasSingleSourceMapSessionPixelParity()
     {
@@ -5143,12 +5241,14 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(singlePixels, multiPixels);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_CompleteSingleSourceParityRejectsPartialBeforeHeldTileRelease()
     {
         await RunCompleteSingleSourceParityBarrierAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_CompleteSingleSourceParityBarrierAndParityRepeatFiftyIterations()
     {
@@ -5181,6 +5281,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_CompleteSingleSourceParityFailureReleasesSourceBeforeSessionDispose()
     {
@@ -5242,6 +5343,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_CompleteSingleSourceParityFailureDisposesAcquisitionBeforeSessionDispose()
     {
@@ -5268,6 +5370,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.True(probe.Source.SessionDisposeSequenceForTesting > probe.Source.AcquisitionDisposeSequenceForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_BindingDescriptorPreflightIsAtomicAndNeverRereadsTheGetter()
     {
@@ -5299,6 +5402,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.True(current.Generation > generation);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_ZeroVisibleBranchesProduceACompleteEmptyFrameAndCanBecomeVisibleAgain()
     {
@@ -5332,6 +5436,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.NotEmpty(visible.Items);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_SourceLessStyleProducesACompleteEmptyFrameOnlyAfterSubmission()
     {
@@ -5348,6 +5453,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Empty(empty.Items);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_FinalAdmissionRejectsSameSourceRebindAndReleasesOldLeases()
     {
@@ -5387,6 +5493,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_SuppressedGlyphDemandsKeepADrawableFramePartialUntilEveryDemandResolves()
     {
@@ -5452,6 +5559,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Contains(Pixels(labels), static pixel => (pixel >> 24) != 0);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TerminalMissingGlyphRangeExcludesLabelBundleWithoutBlockingMapCompletion()
     {
@@ -5496,6 +5604,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(2, resolver.CallCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_PendingSpriteDemandKeepsADrawableFramePartialUntilTerminal()
     {
@@ -5519,6 +5628,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.True(complete.InvalidationSequence > partial.InvalidationSequence);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FinalBranchCompletionNotifiesAfterEarlierProgressWasCapturedIncomplete()
     {
@@ -5589,6 +5699,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TransientGlyphFailureCompletesWithoutLabelAndExplicitInvalidationRestoresIt()
     {
@@ -5630,6 +5741,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Contains(Pixels(labels), static pixel => (pixel >> 24) != 0);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -5661,6 +5773,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(partial.SubmissionRevision, complete.SubmissionRevision);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_QueuedOldInvalidationIsDroppedBeforeExternalHandlerStarts()
     {
@@ -5691,6 +5804,7 @@ public sealed class MultiSourceMapSessionTests
         session.BeforeInvalidationDeliveryAdmissionForTesting = null;
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task D0a_AdmittedHandlerRunsOutsideAllPrivateGatesAndCrossThreadReentryCompletes()
     {
@@ -5714,6 +5828,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(session.Generation, frame.Generation);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("SetContent")]
     [InlineData("SetViewport")]
@@ -5819,6 +5934,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("SetContent", false)]
     [InlineData("SetViewport", false)]
@@ -5874,6 +5990,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("SetContent")]
     [InlineData("SetViewport")]
@@ -5968,6 +6085,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(0, session.RetirementTaskCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("Start")]
     [InlineData("SetViewport")]
@@ -6074,6 +6192,7 @@ public sealed class MultiSourceMapSessionTests
         Assert.Equal(0, session.RetirementTaskCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("branch-attempt")]
     [InlineData("runtime-attempt")]
@@ -6159,6 +6278,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A7_MultiSourceRetiresOnlyRemovedBranchesAfterFrameRelease()
     {
@@ -9347,6 +9467,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1, "marker")]
     [InlineData(1.5, "marker")]
@@ -9407,6 +9528,7 @@ public sealed class MultiSourceMapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("wetland", "", false)]
     [InlineData("land", """, "filter":["==","kind","wetland"]""", false)]

@@ -50,6 +50,7 @@ public sealed class PresentationLifetimeTests
         Assert.Equal(1, resource.Releases);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void AcquireCheckAndIncrementCannotBeSplitByClose()
     {
@@ -109,6 +110,7 @@ public sealed class PresentationLifetimeTests
         Assert.Equal(1, resource.Releases);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void ReleaseRunsOutsideGateAndAllowsAnotherThreadToObserveClosed()
     {

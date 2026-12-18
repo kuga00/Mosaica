@@ -238,6 +238,7 @@ public sealed class TileSubregionImagesTests
         Assert.Equal(IntPtr.Zero, existing.Handle);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void FailedHitDoesNotTouchRecencyAndThreadAndLeaseGuardsDoNotMutateCache()
     {
@@ -296,6 +297,7 @@ public sealed class TileSubregionImagesTests
         Assert.NotEqual(IntPtr.Zero, first.Image.Handle);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void SerializedOwnerRejectsUngatedUseAndPermitsSequentialWorkerChanges()
     {

@@ -7,8 +7,10 @@ using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia.Tests;
 
+[Collection("SharedHookSerial")]
 public sealed class SkiaSymbolTileBindingTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A2_CoordinatorReadyInheritancePreservesRealSkiaPayloadAndPreparedSymbols()
     {
@@ -568,6 +570,7 @@ public sealed class SkiaSymbolTileBindingTests
         path.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ParallelDisposeReleasesSymbolPayloadExactlyOnce()
     {

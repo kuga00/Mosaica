@@ -11,6 +11,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed class SourceTileBranchReuseTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ChangedCoverageReusesOverlapAndOnlyPreparesArrivingTile()
     {
@@ -113,6 +114,7 @@ public sealed class SourceTileBranchReuseTests
         Assert.All(new[] { a, b, c }, tile => Assert.Equal(1, source.Fetches[tile]));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SameBranchPanRetainsReadyPreparedAfterCaptureLeasesAreReleased()
     {

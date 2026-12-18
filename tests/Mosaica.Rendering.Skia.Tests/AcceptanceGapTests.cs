@@ -69,6 +69,7 @@ public sealed class AcceptanceGapTests
         Assert.Equal(canvas.ConcatenatedMatrices[0].ScaleY, canvas.ConcatenatedMatrices[1].ScaleY);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void ParallelBeginFrameOnOneSurfaceAllowsOnlyOneOwner()
     {

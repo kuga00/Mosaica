@@ -106,6 +106,7 @@ public sealed class PmTilesTileSourceTests
         Assert.Equal(callsAfterFirst + 1, reader.ReadCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ParallelLeafFetchesShareOneFlightAndCallerCancellationIsLocal()
     {
@@ -152,6 +153,7 @@ public sealed class PmTilesTileSourceTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task AllCanceledLeafWaitersEndWhenSourceIsDisposed()
     {
@@ -199,6 +201,7 @@ public sealed class PmTilesTileSourceTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposeCancelsBlockedRootTileReadAndWaitsForIt()
     {
@@ -237,6 +240,7 @@ public sealed class PmTilesTileSourceTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposeCancelsBlockedLeafReadAndWaitsForIt()
     {
@@ -293,6 +297,7 @@ public sealed class PmTilesTileSourceTests
             await source.FetchAsync(new TileId(0, 0, 0), CancellationToken.None));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FetchAndDisposeRaceCompletesWithSuccessOrDisposed()
     {
@@ -336,6 +341,7 @@ public sealed class PmTilesTileSourceTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ConcurrentDisposeCallsShareCompletionAndCancelReadOnce()
     {

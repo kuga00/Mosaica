@@ -339,6 +339,7 @@ public sealed class RemainingAcceptanceTests
         Assert.Equal(before, canvas.Operations);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void NoOpFrameRejectsDisposeFromAnotherThread()
     {

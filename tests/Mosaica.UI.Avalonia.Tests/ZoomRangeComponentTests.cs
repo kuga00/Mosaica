@@ -21,6 +21,7 @@ public sealed class ZoomRangeComponentTests
     private const string Background = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#123456"}}]}""";
     private static readonly Point Corner = new(320, 60);
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -47,6 +48,7 @@ public sealed class ZoomRangeComponentTests
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -84,6 +86,7 @@ public sealed class ZoomRangeComponentTests
             finally { await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task SetCameraIsClampedToTheEffectiveRange() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -101,6 +104,7 @@ public sealed class ZoomRangeComponentTests
             finally { await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -127,6 +131,7 @@ public sealed class ZoomRangeComponentTests
             finally { await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task RangeOnlyChangeStopsTheNextWheelAndThePredictionAtTheNewEdge() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -169,6 +174,7 @@ public sealed class ZoomRangeComponentTests
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(BindingMode.TwoWay)]
     [InlineData(BindingMode.OneWay)]
@@ -199,6 +205,7 @@ public sealed class ZoomRangeComponentTests
             finally { await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ARangeClampAfterAWheelEndsTheHoldAndShowsTheClampedCamera() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -225,6 +232,7 @@ public sealed class ZoomRangeComponentTests
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ClearingABoundReturnsTheModelRangeToTheDefault() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -249,6 +257,7 @@ public sealed class ZoomRangeComponentTests
             finally { await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ABoundBelowTheEffectivePriorityDoesNotReachTheModel() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -273,6 +282,7 @@ public sealed class ZoomRangeComponentTests
             finally { await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task AnAttributionRejectionLeavesTheBoundsZoomAndModelUnchanged() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

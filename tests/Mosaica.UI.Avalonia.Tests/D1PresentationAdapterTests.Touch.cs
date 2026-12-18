@@ -9,6 +9,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("fast")]
     [InlineData("paused")]
@@ -71,6 +72,7 @@ public sealed partial class D1PresentationAdapterTests
             await Eventually(() => f.Render() && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, final));
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchPinchEndsWithBothSegmentsWithoutWaitingForAnotherMove() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -103,6 +105,7 @@ public sealed partial class D1PresentationAdapterTests
             await Eventually(() => f.Render() && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, final));
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("third")]
     [InlineData("capture")]
@@ -128,6 +131,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(sequence, f.Adapter.InputSequenceForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("success")]
     [InlineData("external")]
@@ -163,6 +167,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -194,6 +199,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(0, synchronous);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchPinchDoesNotSendAnOldPacketDuringAReentrantTransfer() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -228,6 +234,7 @@ public sealed partial class D1PresentationAdapterTests
             await Eventually(() => f.Render() && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, f.Model.Snapshot));
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -321,6 +328,7 @@ public sealed partial class D1PresentationAdapterTests
         return (old, oldReservation, currentReservation, images.Geometry.Width);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task MouseDragReclaimsUndrawnReplacementCacheOnlyWhenItsCaptureNeedsRoom() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -347,6 +355,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.True(f.Control.PanPreviewActiveForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchDrawCleanupFaultDoesNotBlockCompositionEnd() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -382,6 +391,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.False(f.DrawAndDispatchPosts());
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchPinchUsesLastDrawNotTheUndrawnSelection() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -406,6 +416,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Same(oldReservation, lease?.Value.ImageReservation);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchPinchAtHardCapacityKeepsMapAndReevaluatesOnShrink() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -455,6 +466,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Null(b.Captured);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchPinchFromZoom14Through16NeverReturnsToTheOldScale() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -493,6 +505,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.False(f.Control.CompositionPacketForTesting?.VisualOnly);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchReleaseReturnsPresentationAlreadyDrawnWithoutNewInput() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -519,6 +532,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(sequence, f.Adapter.InputSequenceForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -571,6 +585,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { release.Set(); f.Control.BeforeSingleGenerationForTesting = null; }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("transaction")]
     [InlineData("pan")]
@@ -623,6 +638,7 @@ public sealed partial class D1PresentationAdapterTests
             await Eventually(() => f.Render() && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, f.Model.Snapshot));
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchDoubleTapCancellationDuringSendPreparationDoesNotReachModel() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -650,6 +666,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Null(ControlField("_touchDisplay").GetValue(f.Control));
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchCancelledSingleRequestsRedrawOnUiAfterWorkerReleasesSlot() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

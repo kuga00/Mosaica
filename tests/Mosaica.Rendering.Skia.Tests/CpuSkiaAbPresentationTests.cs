@@ -9,7 +9,11 @@ using Xunit.Abstractions;
 
 namespace Mosaica.Rendering.Skia.Tests;
 
+[CollectionDefinition("SharedHookSerial", DisableParallelization = true)]
+public sealed class SharedHookSerialCollection;
+
 // CPU presentation proof and explicitly filtered micro-measurement. No GPU or production-path switch.
+[Collection("SharedHookSerial")]
 public sealed class CpuSkiaAbPresentationTests(ITestOutputHelper output)
 {
     [ExistingAbGlyphFact]

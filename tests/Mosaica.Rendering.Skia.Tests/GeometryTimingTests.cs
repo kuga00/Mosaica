@@ -5,6 +5,7 @@ using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia.Tests;
 
+[Collection("SharedHookSerial")]
 public sealed class GeometryTimingTests
 {
     [Theory]

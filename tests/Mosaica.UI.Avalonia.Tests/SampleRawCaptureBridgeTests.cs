@@ -26,6 +26,7 @@ public sealed class SampleRawCaptureBridgeTests
             R0InternalEventKind.SkiaDrawCompleted, 100, key, 3, 5, 8, frame, timing));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task SampleBridgeIsOptInAndProducesOnlyScalarEvents() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -96,6 +97,7 @@ public sealed class SampleRawCaptureBridgeTests
         Assert.Equal("viewport-digest", projected.FrameViewportDigest);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task HandleExposesSanitizedFullCollectorLedgerAfterDrain()
     {
@@ -130,6 +132,7 @@ public sealed class SampleRawCaptureBridgeTests
         Assert.DoesNotContain("details", ledger.FirstSinkExceptionType ?? string.Empty, StringComparison.Ordinal);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BlockedReaderTimesOutAndCompletesOnlyAfterLateCallbackIsReleased()
     {

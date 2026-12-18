@@ -375,6 +375,7 @@ public sealed class FrameContractExtendedTests
         Assert.Empty(canvas.Operations);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void FrameCannotBeDrawnFromAnotherThread()
     {
@@ -484,6 +485,7 @@ public sealed class FrameContractExtendedTests
             new TilePlacement(new TileId(0, 0, 0), 0)));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TwoSurfacesCanDrawTheSamePreparedTileConcurrently()
     {

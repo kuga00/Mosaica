@@ -5,6 +5,10 @@ using Mosaica.Style;
 
 namespace Mosaica.Control.Tests;
 
+[CollectionDefinition("SharedHookSerial", DisableParallelization = true)]
+public sealed class SharedHookSerialCollection;
+
+[Collection("SharedHookSerial")]
 public sealed class OverlayModelTests
 {
     private static readonly MapOverlayColor Red = new(255, 0, 0, 255);
@@ -183,6 +187,7 @@ public sealed class OverlayModelTests
         Assert.Null(model.Snapshot.HitTest(new ScreenPoint(100, 50)));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_RunningMutationPublishesOnceAndCallbacksRunOutsideGate()
     {
@@ -257,6 +262,7 @@ public sealed class OverlayModelTests
         Throws<ArgumentNullException>("id", () => holder.Value.RemoveOverlay(null!));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A2_AggregatePointLimitsAreAtomicForAddUpdateAndReplace()
     {
@@ -320,6 +326,7 @@ public sealed class OverlayModelTests
         Assert.Same(exactReplace, model.Snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_AllOperationsPublishOncePreserveOldSnapshotsAndLifecycleIdentity()
     {
@@ -474,6 +481,7 @@ public sealed class OverlayModelTests
         Assert.Throws<ArgumentOutOfRangeException>(() => valid.HitTest(new ScreenPoint(0, double.PositiveInfinity)));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_OverlayCallbacksAreOutsideGateAndRunningApplyCoalescesLatestSnapshot()
     {
@@ -718,6 +726,7 @@ public sealed class OverlayModelTests
         Assert.Equal(["first", "second"], oldPlan.Items.Select(item => item.Source.Id));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_6a_A5_UnmaterializedHistoryDoesNotChainAndConcurrentBuildIsSingleFlight()
     {
@@ -769,6 +778,7 @@ public sealed class OverlayModelTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_6a_A5_FailedBuildIsStickyAndSharesOriginalExceptionWithoutRetry()
     {
@@ -846,6 +856,7 @@ public sealed class OverlayModelTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void P9_6a_A6_ObserverReentryAndThrowCannotChangeReadyResult()
     {
@@ -1011,6 +1022,7 @@ public sealed class OverlayModelTests
         Assert.Null(model.Snapshot.HitTest(oddHolePoint));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P2_SetContentPreservesOverlayListAndRunningAggregateRejectionDoesNotApply()
     {

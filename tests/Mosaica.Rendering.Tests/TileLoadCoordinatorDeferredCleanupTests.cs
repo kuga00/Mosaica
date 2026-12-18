@@ -9,6 +9,7 @@ public sealed class TileLoadCoordinatorDeferredCleanupTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S3_T1T2_SubmitReturnsWhileDisposeIsBlockedAndEachTileIsDisposedOnce()
     {
@@ -35,6 +36,7 @@ public sealed class TileLoadCoordinatorDeferredCleanupTests
         fixture.AssertDisposedOnce();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S3_T3i_StopWaitsForActiveDisposalThenDisposesQueue()
     {
@@ -67,6 +69,7 @@ public sealed class TileLoadCoordinatorDeferredCleanupTests
         fixture.AssertDisposedOnce();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S3_T3ii_StopTakesRegisteredTilesBeforeSubmitStartsWorker()
     {
@@ -95,6 +98,7 @@ public sealed class TileLoadCoordinatorDeferredCleanupTests
         fixture.AssertDisposedOnce();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S3_T3iii_StopRethrowsOriginalFatalAfterDisposingRemainingTiles()
     {
@@ -112,6 +116,7 @@ public sealed class TileLoadCoordinatorDeferredCleanupTests
         fixture.AssertDisposedOnce();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S3_T4_DeferredDisposalIsFifoAndDoesNotOverlapAcrossSubmissions()
     {
@@ -152,6 +157,7 @@ public sealed class TileLoadCoordinatorDeferredCleanupTests
         fixture.AssertDisposedOnce();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S3_T5_NonfatalDisposalContinuesAndCoordinatorRemainsUsable()
     {
@@ -169,6 +175,7 @@ public sealed class TileLoadCoordinatorDeferredCleanupTests
         fixture.AssertDisposedOnce();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

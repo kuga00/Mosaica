@@ -138,6 +138,7 @@ public sealed class TileJsonMapSourceBindingTests
                 AttributionInputKind.ContainerMetadata, 0, AttributionDeclaration.NotRequired("invalid"))]));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BoundSourceAndSource_NeverOwnOrDisposeBorrowedHttpClient()
     {

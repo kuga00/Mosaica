@@ -104,6 +104,7 @@ public sealed class GlyphAssetManagerTests
         Assert.False(readyManager.TryGetFailure(["Noto Sans"], 300, out _));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_P1_3_MaxValueFailureIsStoredBeforeEpochExhaustedAndExistingStateRemainsReadable()
     {
@@ -127,6 +128,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Single(diagnostics.Items, item => item.Identity is null);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_ReadyResultIsCachedAndImmutable()
     {
@@ -159,6 +161,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal("0-255", resolver.LastRequest.Range);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A9_ConcurrentRequestsShareOneFlightAndUseLifetimeToken()
     {
@@ -229,6 +232,7 @@ public sealed class GlyphAssetManagerTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A10_CallerCancellationDoesNotCancelSharedFlight()
     {
@@ -307,6 +311,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal("terminal failure", secondFailure.Failure.Message);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_M12_PendingInvalidateAlwaysCoalesces()
     {
@@ -334,6 +339,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Single(diagnostics.Items);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A10_M10_ActiveResolverCancellationBecomesCanceledAbsentWithoutDiagnostic()
     {
@@ -347,6 +353,7 @@ public sealed class GlyphAssetManagerTests
         await WaitUntilAsync(() => resolver.Calls == 2);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_EnsureReturnsSynchronouslyAndA14_DisposeWins()
     {
@@ -362,6 +369,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(GlyphLoadResultKind.Disposed, (await manager.LoadRangeAsync(["Noto Sans"], 65, CancellationToken.None)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_P1_1_EnsureQueuesRunnerBeforeBarrierAndReturns()
     {
@@ -381,6 +389,7 @@ public sealed class GlyphAssetManagerTests
         await WaitUntilAsync(() => manager.TryGetFailure(["Noto Sans"], 65, out _));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A10_M10_M23_M24_M26_ManyCallerCancellationsDoNotAffectSharedFlightOrReentry()
     {
@@ -417,6 +426,7 @@ public sealed class GlyphAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A12_P2_1_SuppressedInvalidateRemovesPhysicalFifoEntry()
     {
@@ -436,6 +446,7 @@ public sealed class GlyphAssetManagerTests
         await WaitUntilAsync(() => resolver.Calls == 2);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A12_M17_CapacityReturnsBothSuppressionVariantsAndDrainsFifo()
     {
@@ -454,6 +465,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(GlyphEnsureResult.AlreadyTracked, manager.EnsureRangeRequested(["Noto Sans"], 300));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A12_M17_DefaultPendingFailureAndSuppressedCapsAreExact()
     {
@@ -591,6 +603,7 @@ public sealed class GlyphAssetManagerTests
         Assert.True(manager.TryGetGlyph(["Noto Sans"], 300, out _));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_P9_7b1_ReadyBitmapBudgetEvictsByteLruAndPreservesHeldRange()
     {
@@ -699,6 +712,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(readyInvalidations + 1, invalidations);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_ProductionManagerPendingAndFailureCapsStaySuppressedUntilInvalidate()
     {
@@ -745,6 +759,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(3, resolver.Calls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_ProductionManagerViewSwitchDrainsSuppressedFifoAndConvergesToFinalView()
     {
@@ -787,6 +802,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(4, resolver.Calls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_A10_P1_3_P1_4_EpochDiagnosticAndControlUseOneOrderedDispatcher()
     {
@@ -820,6 +836,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(2, diagnostics.Items.Count);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A10_P1_5_FirstDisposeFromDispatcherCallbackDoesNotDeadlock()
     {
@@ -847,6 +864,7 @@ public sealed class GlyphAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A10_P2_1_FirstDisposeFromManagerDiagnosticCleansUpAndSignalsOnce()
     {
@@ -873,6 +891,7 @@ public sealed class GlyphAssetManagerTests
         Assert.True(manager.DisposeCompletion.IsCompletedSuccessfully);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_M25_RecordStateAndInvalidateExceptionsAreBoundedAndDoNotBlockWaiter()
     {
@@ -887,6 +906,7 @@ public sealed class GlyphAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_M19_RecordStateAndInvalidateReenterOnlyOutsideGate()
     {
@@ -910,6 +930,7 @@ public sealed class GlyphAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -941,6 +962,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Single(events);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A12_M20_StartPermitPreventsSuppressedFlightAfterEpochTransition()
     {
@@ -964,6 +986,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(GlyphEnsureResult.EpochExhausted, manager.EnsureRangeRequested(["Noto Sans"], 600));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A14_M20_DisposeBeforeStartPermitPreventsResolverInvocation()
     {
@@ -1003,6 +1026,7 @@ public sealed class GlyphAssetManagerTests
         Assert.IsType<InvalidOperationException>(manager.AssetCallbackFault!.Exception);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_M19_M25_ManagerDiagnosticThrowStillCompletesEpochAndDispose()
     {
@@ -1335,6 +1359,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(2, resolver.Calls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DeferredRangeLeavingViewReleasesWaiter()
     {
@@ -1369,6 +1394,7 @@ public sealed class GlyphAssetManagerTests
             => throw new NotSupportedException();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetryWaitReleasesSingleFlightAndDisposalCancelsWake()
     {
@@ -1390,6 +1416,7 @@ public sealed class GlyphAssetManagerTests
         Assert.Equal(atDispose, wakes);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetryVisibleReusesOnlyFailureSlotAndCoalesces()
     {

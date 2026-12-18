@@ -79,6 +79,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_NoOpWithItsFrameAlreadyDrawnResendsThatImageOnceAndReleases() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -124,6 +125,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Single(messages, m => m.Packet?.HoldReplacement?.Generation == generation);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_NoOpBeforeTheEarlierChangeIsAppliedWaitsForThatApply() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -173,6 +175,7 @@ public sealed partial class D1PresentationAdapterTests
             });
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_ANonInputApplyEndsTheHoldAndTheNewStateIsDrawn() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -196,6 +199,7 @@ public sealed partial class D1PresentationAdapterTests
             });
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_RenderBeforeDeliveryPreservesTheFormalReplacement() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -235,6 +239,7 @@ public sealed partial class D1PresentationAdapterTests
 
     // Code review P2-2: a wheel during a hold never takes the keep path, so a
     // resend cannot carry an older generation's replacement mark.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_AWheelDuringAHoldStartsANewGenerationInsteadOfKeep() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -264,6 +269,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.True(hold.Generation > first);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_APanPreviewRightIsRevokedWhenThePreviewIsReplaced() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -287,6 +293,7 @@ public sealed partial class D1PresentationAdapterTests
 
     // Re-review P2-1: an expected hold that cannot borrow is reported back
     // once, and the UI resumes its ordinary path without another input.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_AnExpectedHoldThatCannotBorrowResumesTheUiWithoutInput() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -320,6 +327,7 @@ public sealed partial class D1PresentationAdapterTests
     // Re-review P2-2: with a live drag pending-center intent during a hold,
     // no synchronous UI acquisition and no repeated acquisition of one key.
     // (This scenario does not progress on HEAD either: a known open issue.)
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_ALivePendingCenterNeverFallsBackToSynchronousAcquisitionOrLoops() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -369,6 +377,7 @@ public sealed partial class D1PresentationAdapterTests
     // pending-center post and that post consumes the intent without a
     // submission, the same hold generation resumes its worker acquisition once
     // (the ordinary-candidate path: no pan buffer is submitted).
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_AYieldedPostThatSubmitsNothingResumesTheWorkerOnce() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -437,6 +446,7 @@ public sealed partial class D1PresentationAdapterTests
 
     // Code review P2-1: the UI must not fall to a synchronous acquisition
     // between sending a hold's empty selection and the compositor applying it.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_ARenderBeforeTheEmptyIsAppliedStillAcquiresOnTheWorker() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -463,6 +473,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.True(f.Control.HeldAcquisitionStartsForTesting >= 1);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_AcquiresOnTheWorkerOnceePerRequestAndResumesOnANewSequence() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -498,6 +509,7 @@ public sealed partial class D1PresentationAdapterTests
     // inertia frame to its hold, and the same input then retires the temporary
     // inertia preview. That retirement must keep this input's hold: no later
     // hold-less empty, the stand-in draws, and no synchronous UI acquisition.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_AWheelThatStopsInertiaKeepsItsHoldWhenTheTemporaryPreviewIsRetired() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -537,6 +549,7 @@ public sealed partial class D1PresentationAdapterTests
     // it retires the temporary preview. The shared retirement called by any
     // other path (Apply, pan-buffer ends: no input number) or naming another
     // input expires the hold as before, even while the inertia preview lives.
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("apply")]
     [InlineData("other-input")]
@@ -573,6 +586,7 @@ public sealed partial class D1PresentationAdapterTests
 
     // Mixed A: a wheel after an ordinary (non-inertia) release does not take
     // that path; it sends no hold-less empty and keeps drawing a map.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_AWheelAfterAnOrdinaryReleaseSendsNoHoldlessEmpty() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

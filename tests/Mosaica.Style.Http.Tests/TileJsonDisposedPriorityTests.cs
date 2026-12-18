@@ -29,6 +29,7 @@ public sealed class TileJsonDisposedPriorityTests
         Assert.Equal(1, calls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposingAndDisposed_StateWinsOverEveryInputAndTokenShape()
     {

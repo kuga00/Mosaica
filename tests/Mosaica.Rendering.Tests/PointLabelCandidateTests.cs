@@ -1761,6 +1761,7 @@ public sealed partial class PointLabelCandidateTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_ProductionManagerPlannerRetainsCompletedPresentationAndConvergesAcrossViews()
     {
@@ -1921,6 +1922,7 @@ public sealed partial class PointLabelCandidateTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_ProductionManagerPlannerConvergesWithTwoReadyAndPendingSlots()
     {
@@ -2258,6 +2260,7 @@ public sealed partial class PointLabelCandidateTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_ProductionManagerFailureOccurrenceRetainsPayloadAndAdvancesAfterInvalidate()
     {
@@ -2390,6 +2393,7 @@ public sealed partial class PointLabelCandidateTests
                 .ToArray();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_ProductionManagerFailureStateDedupesAcrossIdentityEpochUpdates()
     {
@@ -2834,6 +2838,7 @@ public sealed partial class PointLabelCandidateTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_ProductionPendingSuppressionIsD5aAndNotWorkingSetExclusion()
     {
@@ -3084,6 +3089,7 @@ public sealed partial class PointLabelCandidateTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFrame_RetryInFlightRemainsRetryAndSkipsConcurrentNewPass()
     {
@@ -3141,6 +3147,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.Equal(2, ensureCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFrame_IdentityClaimSerializesRetryAcrossOwnersAndReleasesAfterCompletion()
     {
@@ -3212,6 +3219,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.True(second.IsRetryRequired(0));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetrySuppressedRanges_AndPrepareFrameShareIdentityClaim()
     {
@@ -3309,6 +3317,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.True(prepared.IsRetryRequired(0));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFrame_DisposeRaceDropsCapturedRetryStateWithoutBlocking()
     {
@@ -3350,6 +3359,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.False(prepared.TrySetRetryRequired(0));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFrame_CaptureBeforeDisposeDoesNotEnsureDisposedDemand()
     {
@@ -3392,6 +3402,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.Equal(0, ensureCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFrame_DisposingOneOwnerKeepsOtherOwnerAndSingleDemand()
     {
@@ -3436,6 +3447,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.Equal(second.Tile, candidate.Candidate.StableGroupOrderKey.TilePlacement.Tile);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFrame_EnsureCallbackReentryDoesNotDeadlockOrDuplicateCandidate()
     {
@@ -3508,6 +3520,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.Equal(first.Candidates, second.Candidates);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFrame_RealBoundedManagerDefersHiddenDemandAndPreservesOrder()
     {
@@ -4219,6 +4232,7 @@ public sealed partial class PointLabelCandidateTests
         if (anchor == "center") Assert.Equal(20, glyph.BaselineX, precision: 10);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFrame_SkipsWhenAnyGlyphIsNotReadyWithoutWaiting()
     {

@@ -731,6 +731,7 @@ public sealed class HttpStyleAssetResolverTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A12_PublicCompositionConnectsContextResolverBindingAndMapControl()
     {

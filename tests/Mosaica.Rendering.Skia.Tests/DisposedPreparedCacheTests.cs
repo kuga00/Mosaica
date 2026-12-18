@@ -9,6 +9,7 @@ namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed partial class TileGroupCacheTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -13,6 +13,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaRendersPreviewAndWorkerPanBufferWithoutSendingIntermediateCameras() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -87,6 +88,7 @@ public sealed partial class D1PresentationAdapterTests
             });
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaRequestsAnotherBufferWhenItMovesBeyondTheNewBasis() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -106,6 +108,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.True(f.Control.IsPanningForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaRecalculatesPendingCenterWhenOldImageIsOffscreen() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -157,6 +160,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { release.Set(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaDrainsReadySingleWithoutAdoptingItWhenBufferIsNeeded() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -211,6 +215,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaWithNoBufferNeededPreservesReadySingleThroughNoOp() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -266,6 +271,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaStopsAtLastDrawnBackgroundCenter() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -298,6 +304,7 @@ public sealed partial class D1PresentationAdapterTests
         return lease?.Value.IsBackgroundOnly == true;
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("press")]
     [InlineData("wheel")]
@@ -342,6 +349,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { release.TrySetResult(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("press", false)]
     [InlineData("wheel", false)]
@@ -381,6 +389,7 @@ public sealed partial class D1PresentationAdapterTests
             if (end == "press") f.Window.MouseUp(new Point(190, 160), MouseButton.Left);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("camera")]
     [InlineData("overlay")]
@@ -408,6 +417,7 @@ public sealed partial class D1PresentationAdapterTests
             else Assert.Equal(seq + 1, f.Model.Snapshot.InputOriginSequence);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("pause")]
     [InlineData("no-preview")]
@@ -427,6 +437,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(seq + 1, f.Adapter.InputSequenceForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("detach")]
     [InlineData("stop")]
@@ -446,6 +457,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.False(f.Control.IsPanningForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaOldCaptureNoticeAndReservationDoNotWinOverNewDrag() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -477,6 +489,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.NotEqual(before, f.Control.PanPreviewVisualCenterForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaNoOpEndsWithoutWaitingForAnotherApplyOrSendingAgain() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -499,6 +512,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(seq + 1, f.Adapter.InputSequenceForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -526,6 +540,7 @@ public sealed partial class D1PresentationAdapterTests
             if (!wheel) f.Window.MouseUp(new Point(160, 160), MouseButton.Left);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaNaturalEndReframeStillDrawsAfterCompatibleApplyBeforeFinalFrame() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -631,6 +646,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("next")]
     [InlineData("press")]
@@ -684,6 +700,7 @@ public sealed partial class D1PresentationAdapterTests
             if (boundary == "press") f.Window.MouseUp(new Point(160, 160), MouseButton.Left);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaHandoffBufferChangeDrawsWithoutCommittingTheCamera() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -714,6 +731,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(sequence, f.Adapter.InputSequenceForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("ordinary")]
     [InlineData("apply-wait")]
@@ -847,6 +865,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ResumedDragDropsMoveSupersededByCaptureLoss() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -887,6 +906,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Null(f.Control.PanPreviewImageForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ResumedDragNoOpReleaseRestoresCompletedFrame() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -936,6 +956,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Same(stopped, f.Model.Snapshot);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ResumedDragDefersAcquisitionDuringCompositionTransfer() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -991,6 +1012,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.NotNull(f.ActivePointer);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ResumedDragRejectsAnIntersectingWorkerFromAnOlderSubmission() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -1043,6 +1065,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("draw")]
     [InlineData("release-selection")]
@@ -1266,6 +1289,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.False(display.RenderWithFeature(fresh));
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1355,6 +1379,7 @@ public sealed partial class D1PresentationAdapterTests
         return feature.Snapshot();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaDirectInterruptionBeforeFirstDrawCommitsDragEnd() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -1382,6 +1407,7 @@ public sealed partial class D1PresentationAdapterTests
             f.Window.MouseUp(new Point(160, 160), MouseButton.Left);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("press")]
     [InlineData("stop")]

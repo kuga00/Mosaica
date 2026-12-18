@@ -27,6 +27,7 @@ public sealed class P9PerformanceClosureTests
     private const string StyleJson =
         "{\"version\":8,\"glyphs\":\"glyph-root\",\"sprite\":\"sprite-root\",\"sources\":{\"source\":{\"type\":\"vector\",\"tiles\":[\"x\"]}},\"layers\":[{\"id\":\"labels\",\"type\":\"symbol\",\"source\":\"source\",\"source-layer\":\"labels\",\"layout\":{\"symbol-placement\":\"point\",\"text-field\":\"{name}\",\"text-font\":[\"A\"],\"text-size\":12,\"text-allow-overlap\":true,\"text-optional\":true,\"text-padding\":0,\"icon-image\":\"marker\",\"icon-size\":1,\"icon-allow-overlap\":true,\"icon-optional\":true,\"icon-padding\":0},\"paint\":{\"text-color\":\"#000000\",\"text-opacity\":1,\"icon-opacity\":1}}]}";
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_ClosureEvidenceSeparatesBaseOverlayAndSurfaceOwners()
     {
@@ -55,6 +56,7 @@ public sealed class P9PerformanceClosureTests
             $"OverlaySequence initial resources paintRequests={overlayEvidence.Initial.Resources.PaintRequests};paintCreates={overlayEvidence.Initial.Resources.PaintCreates};paintReuseHits={overlayEvidence.Initial.Resources.PaintReuseHits};scratchRequests={overlayEvidence.Initial.Resources.ScratchPathRequests};scratchCreates={overlayEvidence.Initial.Resources.ScratchPathCreates};scratchReset={overlayEvidence.Initial.Resources.ScratchPathResetUses};scratchDisposes={overlayEvidence.Initial.Resources.ScratchPathDisposes};drawSubmits={overlayEvidence.Initial.Resources.DrawSubmits};cleanupAttempts={overlayEvidence.Initial.Resources.CleanupAttempts};cleanupFailures={overlayEvidence.Initial.Resources.CleanupFailures};updated resources paintRequests={overlayEvidence.Updated.Resources.PaintRequests};paintCreates={overlayEvidence.Updated.Resources.PaintCreates};paintReuseHits={overlayEvidence.Updated.Resources.PaintReuseHits};scratchRequests={overlayEvidence.Updated.Resources.ScratchPathRequests};scratchCreates={overlayEvidence.Updated.Resources.ScratchPathCreates};scratchReset={overlayEvidence.Updated.Resources.ScratchPathResetUses};scratchDisposes={overlayEvidence.Updated.Resources.ScratchPathDisposes};drawSubmits={overlayEvidence.Updated.Resources.DrawSubmits};cleanupAttempts={overlayEvidence.Updated.Resources.CleanupAttempts};cleanupFailures={overlayEvidence.Updated.Resources.CleanupFailures}");
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A2_BaseSequenceColdWarmKeepsPreparedWorkAndSemantics()
     {
@@ -84,6 +86,7 @@ public sealed class P9PerformanceClosureTests
         Assert.Equal(targetCount, evidence.Cold.Target.Distinct().Count());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_CameraOnlyPublishesNewCameraWithoutCoverageWork()
     {
@@ -192,6 +195,7 @@ public sealed class P9PerformanceClosureTests
         Assert.DoesNotContain("allocationRatio", report, StringComparison.Ordinal);
     }
 
+    [Trait("Category", "E2E")]
     [OptInEnvironmentFact("MOSAICA_P9_8_MEASURE")]
     public async Task A6_ExplicitShortMeasurementIsOptInAndCapped()
     {

@@ -25,6 +25,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class Stage1AcceptanceTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(63, 47, 1)]
     [InlineData(64, 48, 1.75)]
@@ -57,6 +58,7 @@ public sealed class Stage1AcceptanceTests
             finally { window.Close(); await control.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -81,6 +83,7 @@ public sealed class Stage1AcceptanceTests
             finally { window.Close(); await control.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task QueuedViewportSyncUsesLatestLayoutAndScaleAndSurvivesReattach() =>
         RunOnUiThread(async () =>
@@ -112,6 +115,7 @@ public sealed class Stage1AcceptanceTests
             finally { window.Close(); await control.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ActiveQueuedViewportSyncReadsLatestBoundsAndScale()
         => RunOnUiThread(async () =>
@@ -168,6 +172,7 @@ public sealed class Stage1AcceptanceTests
             finally { MapControl.InvalidateVisualObserverForTesting = previousObserver; window.Close(); await control.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ActiveQueuedViewportSyncDoesNotTouchDisposedAttachedConsumer()
         => RunOnUiThread(async () =>
@@ -200,6 +205,7 @@ public sealed class Stage1AcceptanceTests
             finally { window.Close(); await control.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task L2_1_ProgrammaticPropertyChangeInvalidatesAndRenders() =>
         RunOnUiThread(async () =>
@@ -241,6 +247,7 @@ public sealed class Stage1AcceptanceTests
         }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task L2_2_AttachLayoutAndDetachAreObservedOnProductControl()
     {
@@ -273,6 +280,7 @@ public sealed class Stage1AcceptanceTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task L3_1_MapControlDrawsExpectedPixelThroughRealSkiaPath()
     {
@@ -335,6 +343,7 @@ public sealed class Stage1AcceptanceTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task L3_2_LiveTwoXBorrowedCanvasDoesNotDoubleScale()
     {
@@ -417,6 +426,7 @@ public sealed class Stage1AcceptanceTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task L3_2_LiveTwoXOffsetDoesNotDoubleScale()
     {
@@ -515,6 +525,7 @@ public sealed class Stage1AcceptanceTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task L3_3_BorrowedCanvasRemainsUsableForFollowingSiblingDraw()
     {
@@ -565,6 +576,7 @@ public sealed class Stage1AcceptanceTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task L3_4_NullStyleAndSourceRenderBackgroundOnly()
     {
@@ -604,6 +616,7 @@ public sealed class Stage1AcceptanceTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task L3_5_ZeroSizedMapControlIsAFrameNoOp()
     {

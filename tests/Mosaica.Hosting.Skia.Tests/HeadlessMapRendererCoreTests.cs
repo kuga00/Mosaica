@@ -26,6 +26,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.True(typeof(HeadlessMapRendererCore).IsNotPublic);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A1_DiagnosticsReuseOneIdleSurfaceAndKeepResultBytesEqual()
     {
@@ -69,6 +70,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A2_WidthOnlyMismatchRetiresOnlyTheWidthIdentity()
     {
@@ -93,6 +95,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A2_HeightOnlyMismatchRetiresOnlyTheHeightIdentity()
     {
@@ -144,6 +147,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(0, diagnostics.NativeSurfaceDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A2_CallTransformKeepsOverlayAtExpectedPhysicalPixelsAcrossScale()
     {
@@ -182,6 +186,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, diagnostics.IdleReuseHitCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A2_PhysicalIdentityReusesAcrossScaleAndRetiresOnResize()
     {
@@ -210,6 +215,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(2, diagnostics.NativeSurfaceDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A3_TransparentClearPreventsStalePixelsOnReuse()
     {
@@ -229,6 +235,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(expectedBitmap.Pixels, actualBitmap.Pixels);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A4_FaultedSnapshotSurfaceIsRetiredAndNotReused()
     {
@@ -259,6 +266,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -294,6 +302,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A4_AfterOwnedCleanupFaultDoesNotPublishPendingReturn()
     {
@@ -435,6 +444,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, diagnostics.NativeSurfaceDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A8_PublicResultBytesSurviveReuseAndRendererDispose()
     {
@@ -456,6 +466,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal((20, 16), (bitmap.Width, bitmap.Height));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_5a_A8_ResultBytesRemainOwnedAfterReuseAndRendererDispose()
     {
@@ -474,6 +485,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal((20, 16), (bitmap.Width, bitmap.Height));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A2_A3_A4_TwoSourceSnapshotUsesD0AndReturnsOneAtomicPngCandidate()
     {
@@ -495,6 +507,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Contains(bitmap.Pixels, static pixel => pixel.Alpha != 0);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A2_TwoSourcePointAndLineFrameKeepsDocumentOrderAndOneGlobalCollisionPlan()
     {
@@ -620,6 +633,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.All(runtimeGenerations, static generation => Assert.True(generation > 0));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_OldGenerationAndOldSubmissionFramesAreDisposedAndCannotWin()
     {
@@ -652,6 +666,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Same(snapshot.Attribution, result.Attribution);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_FirstMatchingAcceptsPartialWhileCompleteWaitsForTerminalCoverage()
     {
@@ -679,6 +694,7 @@ public sealed class HeadlessMapRendererCoreTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_CompleteEmptyCoverageReturnsARealCompleteTransparentPng()
     {
@@ -778,6 +794,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(0, executions);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_BorrowedSourceIsNotDisposedByTheRenderCall()
     {
@@ -791,6 +808,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, source.DisposeCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_ActualSurfaceStageFaultCleansFrameSurfaceAndSessionExactlyOnce()
     {
@@ -812,6 +830,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, Assert.IsType<MultiSourceMapFrame>(accepted).DisposeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_CleanupFaultPreventsCandidateFromEscaping()
     {
@@ -828,6 +847,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal("cleanup fault", fault.Message);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]
@@ -878,6 +898,7 @@ public sealed class HeadlessMapRendererCoreTests
                 (await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call)).CancellationToken);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]
@@ -935,6 +956,7 @@ public sealed class HeadlessMapRendererCoreTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_OneActivePlusSixtyFourQueuedAreBoundedAndPendingCancellationPhysicallyUnlinks()
     {
@@ -1020,6 +1042,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(0, completionObservedUnderGate);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_TimeoutStartsAtAdmissionAndCanExpireBeforeRegistrationsAreInstalled()
     {
@@ -1060,6 +1083,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, executions);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true, true)]
     [InlineData(true, false)]
@@ -1147,6 +1171,7 @@ public sealed class HeadlessMapRendererCoreTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_A8_PreArmTimeoutPublicationIsJoinedByDisposeAndCleansResourcesExactlyOnce()
     {
@@ -1202,6 +1227,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(0, executions);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_A7_FirstTerminalReservationWinsAndLaterCallsRecover()
     {
@@ -1232,6 +1258,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(snapshot.Revision, recovered.Revision);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -1287,6 +1314,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(snapshot.Revision, recovered.Revision);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_QueuedCallerCancellationDoesNotCancelTheActiveCallOrReorderRecovery()
     {
@@ -1324,6 +1352,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(new long[] { 1, 3 }, order);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_A7_DeadlineAndUnexpectedInternalCancellationHaveDistinctResults()
     {
@@ -1354,6 +1383,7 @@ public sealed class HeadlessMapRendererCoreTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_DisposeWinsActiveAndQueuedCallsAndAllDisposersShareCompletion()
     {
@@ -1381,6 +1411,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(0, renderer.PhysicalQueuedNodeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_WorkCancellationCallbackCanSynchronouslyReenterDisposeWithoutDeadlock()
     {
@@ -1412,6 +1443,7 @@ public sealed class HeadlessMapRendererCoreTests
         await renderer.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_WorkerStoppedCallbackCanSynchronouslyReenterDisposeWithoutDeadlock()
     {
@@ -1452,6 +1484,7 @@ public sealed class HeadlessMapRendererCoreTests
         await renderer.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1506,6 +1539,7 @@ public sealed class HeadlessMapRendererCoreTests
         await renderer.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_DetachedPendingPublicationScopeMustAwaitActualDisposeCompletion()
     {
@@ -1586,6 +1620,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, scopeEvents.Count(static site => site == "worker-stopped"));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_DetachedExecuteScopeMustAwaitActualDisposeCompletion()
     {
@@ -1655,6 +1690,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, scopeEvents.Count(static site => site == "worker-stopped"));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_DetachedWorkerStoppedScopeMustAwaitPendingPublicationCompletion()
     {
@@ -1732,6 +1768,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, scopeEvents.Count(static site => site == "worker-stopped"));
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1768,6 +1805,7 @@ public sealed class HeadlessMapRendererCoreTests
         await renderer.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1823,6 +1861,7 @@ public sealed class HeadlessMapRendererCoreTests
         await renderer.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_HeadlessOwnedScopeRemainsStableAcrossFiftySameProcessRuns()
     {
@@ -1841,6 +1880,7 @@ public sealed class HeadlessMapRendererCoreTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("caller", false)]
     [InlineData("caller", true)]
@@ -1916,6 +1956,7 @@ public sealed class HeadlessMapRendererCoreTests
         await renderer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_DisposeWaitsForEveryQueuedPublicationAndCallResourceCleanup()
     {
@@ -1980,6 +2021,7 @@ public sealed class HeadlessMapRendererCoreTests
         AssertWakeState(renderer, false, 0);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_DisposeBetweenAdmissionAndSignalReturnsOnlyTheReservedObjectDisposedTerminal()
     {
@@ -2011,6 +2053,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(0, renderer.QueuedCapacityCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -2048,6 +2091,7 @@ public sealed class HeadlessMapRendererCoreTests
                 TimeSpan.FromSeconds(5))));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_DisposeWhileWaitingForARealFrameDetachesHandlerAndDisposesSessionOnce()
     {
@@ -2070,6 +2114,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(new[] { "handler", "session" }, cleanup);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_DisposeAfterRealSurfaceCreationDiscardsWorkAndCleansEveryOwnedResourceOnce()
     {
@@ -2103,6 +2148,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Equal(1, Assert.IsType<MultiSourceMapFrame>(accepted).DisposeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_DisposeAfterPngCandidateBeforeSuccessReservationDiscardsTheCandidate()
     {
@@ -2502,6 +2548,7 @@ public sealed class HeadlessMapRendererCoreTests
             (combinedLayout.BoxLeft, combinedLayout.BoxTop, combinedLayout.BoxRightExclusive, combinedLayout.BoxBottomExclusive));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A12_A13_RealPngBurnDrawsEveryParagraphWithFixedColorsAndCombinedPixelParity()
     {
@@ -2582,6 +2629,7 @@ public sealed class HeadlessMapRendererCoreTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A14_PublicRendererDelegatesToCoreAndReturnsAtomicResultShape()
     {
@@ -2611,6 +2659,7 @@ public sealed class HeadlessMapRendererCoreTests
         Assert.Throws<ObjectDisposedException>(() => renderer.RenderAsync(snapshot, options));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A14_PublicRendererUsesTheRealE1FrameSurfaceAndPngPath()
     {

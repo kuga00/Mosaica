@@ -10,6 +10,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed partial class PresentationHandlerTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public Task EndReenteringSendThenThrowingPreservesOriginalFaultAndClosesBox() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -33,6 +34,7 @@ public sealed partial class PresentationHandlerTests
     private static readonly SKColor MapA = new(255, 0, 0, 128), MapB = new(0, 0, 255, 128);
     private static readonly MapOverlayColor OverlayA = new(255, 255, 0, 128), OverlayB = new(0, 255, 0, 128);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task SelectionNeverMixesPairsOrRollsBack() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -68,6 +70,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task OrdinaryInvalidationWaitsForMessageButEndClosesPendingImmediately() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -96,6 +99,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task EndSendFailureStillClosesEveryBoxAndReleasesIdleImages() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -118,6 +122,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task NormalSwapsPruneRegistryWithoutPermanentEnd() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -134,6 +139,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task SameBoxTransformRejectsOlderRevisionAndPostsNewPosition() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -163,6 +169,7 @@ public sealed partial class PresentationHandlerTests
         return lease.Value.Geometry;
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task EnqueuedReplacementDoesNotCloseCurrentPairBeforeHandlerAppliesIt() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -185,6 +192,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task CloseDuringMapOverlayDrawKeepsSingleLeaseAliveUntilFinally() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -219,6 +227,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task MissingSkiaFeatureDoesNotReportDrawOrRetireSelection() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -239,6 +248,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task OverlayExceptionReturnsLeaseAndDoesNotPostDrawn() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -265,6 +275,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task FailedHandoffClosesOnlyNewBoxAndPreservesCurrentPair() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {

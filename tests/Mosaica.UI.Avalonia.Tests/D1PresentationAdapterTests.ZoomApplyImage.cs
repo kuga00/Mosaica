@@ -15,6 +15,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -65,6 +66,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1d)]
     [InlineData(-1d)]
@@ -120,6 +122,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("camera")]
     [InlineData("viewport")]
@@ -218,6 +221,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomApplyImage_T4_ActiveTransactionOutsideRenderBlocksEarlySend() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -255,6 +259,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomApplyImage_T4_PointerPanDoesNotQualifyOrSendEarlyImage() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -280,6 +285,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -321,6 +327,7 @@ public sealed partial class D1PresentationAdapterTests
     private static ulong? WheelEarlyInput(MapControl control) =>
         (ulong?)ControlField("_wheelEarlyInput").GetValue(control);
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("throw")]
     [InlineData("next-wheel")]
@@ -376,6 +383,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomApplyImage_T5_ReadyLookupRaceSkipsSendWithoutFailingApply() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -429,6 +437,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomApplyImage_T1_DrawsWhileRenderIsBlocked() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -518,6 +527,7 @@ public sealed partial class D1PresentationAdapterTests
             At(12, size: new ViewportMetrics(new SizeD(0, 320), 1)), source, out _));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ReadyImagePlacementRejectsOffscreenRaster() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

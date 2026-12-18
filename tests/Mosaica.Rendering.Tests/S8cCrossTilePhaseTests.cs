@@ -512,6 +512,7 @@ public sealed class S8cCrossTilePhaseTests
         Assert.Throws<InvalidOperationException>(() => identity.ToGroupId());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_PackedAttemptSequenceUsesOneCasAndExhaustsWithoutCarry()
     {
@@ -537,6 +538,7 @@ public sealed class S8cCrossTilePhaseTests
         Assert.Equal(0, token.CommitClaimCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_RetireBeforePackedClaimRejectsClaimAndReleasesPermitOnce()
     {
@@ -560,6 +562,7 @@ public sealed class S8cCrossTilePhaseTests
         Assert.Equal(0, token.BuildPermitCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_PackedClaimBeforeRetireKeepsRetireBitUntilClaimAndPermitDrain()
     {
@@ -588,6 +591,7 @@ public sealed class S8cCrossTilePhaseTests
         Assert.Equal(0, token.CommitClaimCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A9_DoubleOwnerAndClaimReleaseAreNoOps()
     {
@@ -606,6 +610,7 @@ public sealed class S8cCrossTilePhaseTests
         Assert.Equal(0, token.CommitClaimCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A9_ConcurrentDoubleClaimHasExactlyOneWinner()
     {

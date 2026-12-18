@@ -9,6 +9,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed partial class SessionOverlapPanTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(.001, "RasterLayout")]
     [InlineData(8, "RasterLayout")]
@@ -47,6 +48,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal(saved, context.DiagnosticsForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DpiTransitionsKeepHeldSceneDrawableUntilReplacementAndReleaseReservations()
     {
@@ -107,6 +109,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal((4L,0L),context.PathCountsForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1.25, false, 14)] [InlineData(1.25, true, 14)]
     [InlineData(1.75, false, 14)] [InlineData(1.75, true, 14)]
@@ -149,6 +152,7 @@ public sealed partial class SessionOverlapPanTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CompleteSceneAcquisitionIsNonGeneratingBoundedAndIndependentOfContextRetirement()
     {
@@ -177,6 +181,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal((0L, 0), context.SceneProtectionForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task GroupSceneBudgetFailureRollsBackAndOwnerRetirementKeepsAcquiredSceneDrawable()
         => await WithPresentationFrames((initial, final, style) =>
@@ -208,6 +213,7 @@ public sealed partial class SessionOverlapPanTests
             scene.Dispose(); Assert.Equal((0L,0),context.SceneProtectionForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CompleteSceneAcquisitionDoesNotWaitForContextGate()
     {
@@ -236,6 +242,7 @@ public sealed partial class SessionOverlapPanTests
         finally { release.Set(); await holder; }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TileSceneSharesPixelsWithinBoundAndSurvivesCacheRetirement()
     {
@@ -279,6 +286,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Throws<ObjectDisposedException>(() => scene.Draw(surface.Canvas, frame.Viewport));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TileSceneMissingImageRollsBackEveryReferenceAndReservation()
     {
@@ -298,6 +306,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Null(tiny.TryAcquireScene(items, new TileSceneBudget(1, 2)));
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -354,6 +363,7 @@ public sealed partial class SessionOverlapPanTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PartialRetainedFrameReusesArrivedTileAndAddsOnlyLaterArrival()
     {
@@ -445,6 +455,7 @@ public sealed partial class SessionOverlapPanTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task AllInitialTilesBlockedProducesNoFrameAndNoTileImages()
     {
@@ -459,6 +470,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal((0, 0L), context.DiagnosticsForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("budget")]
     [InlineData("raster-bound")]
@@ -492,6 +504,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.All(labelPixels.Pixels, color => Assert.Equal(0, color.Alpha));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SeparatedRenderReusesOverlappingTilesAndKeepsLabelTargetTransparent()
     {
@@ -545,6 +558,7 @@ public sealed partial class SessionOverlapPanTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -623,6 +637,7 @@ public sealed partial class SessionOverlapPanTests
         public void RecordRequestCorrelationLoss(long count) => Errors.Enqueue(new InvalidOperationException($"Correlation loss: {count}"));
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -673,6 +688,7 @@ public sealed partial class SessionOverlapPanTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -723,6 +739,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal((2, 2L * 1024 * 1024), context.DiagnosticsForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("borrowed", "BorrowedSurface")]
     [InlineData("matrix", "Matrix")]
@@ -797,6 +814,7 @@ public sealed partial class SessionOverlapPanTests
         finally { context.BeforeRetirementForTesting = null; }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NormalRenderConcurrentSessionDisposeWaitsForDrawAndDrainsImages()
     {
@@ -845,6 +863,7 @@ public sealed partial class SessionOverlapPanTests
         CheckNormalPixels(frame, fixture.Context, 128, [A, B], grouped: false);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NormalRenderAdmittedFaultDoesNotFallBackAndNextDrawRecovers()
     {
@@ -875,6 +894,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal((2, 2L * 1024 * 1024), fixture.Session.TileLayerContextForTesting!.DiagnosticsForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NormalRenderOptInReusesSessionImagesAndOldFrameFallsBackAfterSessionEnds()
     {
@@ -900,6 +920,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal((3, 0L), context.DiagnosticsForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("default")]
     [InlineData("budget")]
@@ -965,6 +986,7 @@ public sealed partial class SessionOverlapPanTests
         finally { MultiSourceMapFrame.GeometryRasterPathObserverForTesting = previous; }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

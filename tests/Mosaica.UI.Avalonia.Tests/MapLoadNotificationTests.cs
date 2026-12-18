@@ -12,6 +12,7 @@ using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia.Tests;
 
+[Collection("AvaloniaHeadless")]
 public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private const string Background = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#123456"}}]}""";
@@ -20,6 +21,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
     private static readonly byte[] CenterPointTile = [26, 19, 120, 2, 10, 1, 118, 18, 9, 24, 1, 34, 5, 9, 128, 32, 128, 32, 40, 128, 32];
     private static readonly Uri StyleAddress = new("https://fixture.test/style.json");
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task FirstStyleFailureIsAvailableWhenMapIsObtainedWithoutReplayingOlderEvents() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -51,6 +53,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await control.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -98,6 +101,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task OrdinaryWorkerDisposesSupersededFrameAndBuildsOnlyLatest() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -141,6 +145,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("detach", false)]
     [InlineData("detach", true)]
@@ -192,6 +197,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
         });
 
     // The invalidation sequence sometimes changes during this overlay update.
+    [Trait("Category", "E2E")]
     [Trait("Category", "SlowRunnerSuspect")]
     [Fact]
     public Task OrdinaryWorkerRenewsEachChangedOverlaySnapshotWithinOneSubmission() =>
@@ -251,6 +257,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { tiles.TrySetResult(); release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -315,6 +322,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("style", MapLoadFailureKind.Style, null)]
     [InlineData("resolve", MapLoadFailureKind.PmTilesResolution, "roads")]
@@ -365,6 +373,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(HttpStatusCode.NotFound, false, MapLoadState.Loaded)]
     [InlineData(HttpStatusCode.Forbidden, false, MapLoadState.Failed)]
@@ -416,6 +425,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { release.TrySetResult(); releaseRemaining.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ReentrantSubscribersCannotPublishOldResultsOrTurnAnExceptionIntoFailure() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -443,6 +453,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task StateIsReadableWithoutSubscribersAndCameraNotifiesOnlyConfirmedValues() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -491,6 +502,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { gate.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -540,6 +552,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -596,6 +609,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, MapLoadFailureKind.Glyph)]
     [InlineData(true, MapLoadFailureKind.Sprite)]
@@ -633,6 +647,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(HttpStatusCode.OK)]
     [InlineData(HttpStatusCode.NotFound)]
@@ -709,6 +724,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task GlyphRangeQueuedByTheExistingFlightLimitKeepsLoadingUntilItFinishes() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -769,6 +785,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task RenderingTransferFailureKeepsThePreviousMapAndRedactsTheException() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -794,6 +811,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { map.TransferPresentationInjectionForTesting = null; window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task LateTileFailureFromAnAppliedStyleDoesNotChangeTheNewMapState() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -826,6 +844,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("raster.overlay", "raster.overlay")]
     [InlineData("raster overlay", null)]
@@ -862,6 +881,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task UnsupportedSourceDoesNotMakeSettledNoDataFail() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -929,6 +949,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
 
     private static Window TestWindow(MapControl map) => new() { Width = 400, Height = 300, Content = map };
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(128)]
     [InlineData(129)]
@@ -972,6 +993,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("xyz")]
     [InlineData("tilejson")]
@@ -1204,6 +1226,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             + (kind == "sprite" ? """{"icon-image":"pin"}""" : """{"text-field":"A","text-font":["Test"]}""") + "}]}"
     };
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("xyz", 503)]
     [InlineData("xyz", 1)]
@@ -1240,6 +1263,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("sprite")]
     [InlineData("glyph")]
@@ -1277,6 +1301,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { handler.Fourth.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("reload")]
     [InlineData("dispose")]
@@ -1407,6 +1432,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(HttpStatusCode.OK)]
     [InlineData(HttpStatusCode.ServiceUnavailable)]
@@ -1464,6 +1490,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true, 0)]
     [InlineData(false, 0)]
@@ -1519,6 +1546,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(503, 1, MapLoadState.Loaded)]
     [InlineData(503, 4, MapLoadState.Failed)]

@@ -10,6 +10,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class BranchMonitorLifetimeTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -65,6 +66,7 @@ public sealed class BranchMonitorLifetimeTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NormallyCompletedMonitorIsRemovedWithoutWaitingForDispose()
     {
@@ -83,6 +85,7 @@ public sealed class BranchMonitorLifetimeTests
         finally { fixture.Release.TrySetResult(); await fixture.Session.DisposeAsync(); }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

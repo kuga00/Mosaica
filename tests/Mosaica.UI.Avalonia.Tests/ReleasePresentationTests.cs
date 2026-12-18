@@ -15,12 +15,14 @@ public sealed partial class D1PresentationAdapterTests
     [Collection("AvaloniaHeadless")]
     public sealed class ReleasePresentationTests
     {
+        [Trait("Category", "E2E")]
         [Theory]
         [InlineData(false, true)]
         public Task PartialPreviewReleaseKeepsOneImageAtLatestPosition(bool renderLastMove, bool overlay) =>
             CheckPartialPreviewReleaseKeepsOneImageAtLatestPosition(renderLastMove, overlay);
 
         // The captured preview sometimes lacks a whole-frame image or the expected partial coverage.
+        [Trait("Category", "E2E")]
         [Trait("Category", "SlowRunnerSuspect")]
         [Theory]
         [InlineData(false, false)]
@@ -87,6 +89,7 @@ public sealed partial class D1PresentationAdapterTests
             return Task.CompletedTask;
         }, zoom: 3);
 
+        [Trait("Category", "E2E")]
         [Theory]
         [InlineData(321, false)]
         [InlineData(320, false)]
@@ -123,6 +126,7 @@ public sealed partial class D1PresentationAdapterTests
             return Task.CompletedTask;
         });
 
+        [Trait("Category", "E2E")]
         [Theory]
         [InlineData(false, false)]
         [InlineData(true, false)]
@@ -192,6 +196,7 @@ public sealed partial class D1PresentationAdapterTests
             return Task.CompletedTask;
         });
 
+        [Trait("Category", "E2E")]
         [Fact]
         public Task NewUiEpochRejectsReleasePostUntilCurrentMessagesAreDrawn() => Run(false, async fixture =>
         {
@@ -229,6 +234,7 @@ public sealed partial class D1PresentationAdapterTests
             fixture.AssertCurrentMapping(release.Position);
         });
 
+        [Trait("Category", "E2E")]
         [Theory]
         [InlineData(-1, false)]
         [InlineData(1, false)]
@@ -274,6 +280,7 @@ public sealed partial class D1PresentationAdapterTests
             return Task.CompletedTask;
         });
 
+        [Trait("Category", "E2E")]
         [Theory]
         [InlineData("size")]
         [InlineData("dpi")]
@@ -333,6 +340,7 @@ public sealed partial class D1PresentationAdapterTests
             return Task.CompletedTask;
         });
 
+        [Trait("Category", "E2E")]
         [Fact]
         public Task SharedBoxSurvivesReleaseEpochAndClosesWhenReplacementSelected() => Run(false, fixture =>
         {
@@ -373,6 +381,7 @@ public sealed partial class D1PresentationAdapterTests
             return Task.CompletedTask;
         });
 
+        [Trait("Category", "E2E")]
         [Theory]
         [InlineData("camera")]
         [InlineData("wheel")]

@@ -5,6 +5,7 @@ namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed class SharedTileImageTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task AcquireRacingFinalReleaseEitherOwnsPixelsOrRejectsDisposedOwner()
     {

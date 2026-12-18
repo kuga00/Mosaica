@@ -14,6 +14,7 @@ public sealed partial class D1PresentationAdapterTests
 {
     // The original C reproduction used commit 544481e.
     // Keep its real drag/release, but now assert one selected pair on either side.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task F1Composition_ReleasedPreviewRemainsUntilReplacementMessageApplies() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

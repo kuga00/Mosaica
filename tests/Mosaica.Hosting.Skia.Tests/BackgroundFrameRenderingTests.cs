@@ -12,6 +12,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class BackgroundFrameRenderingTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(15.25, 1)]
     [InlineData(17, 1.5)]
@@ -96,6 +97,7 @@ public sealed class BackgroundFrameRenderingTests
             new(MvtFetchResult.FromData(tile, [1]));
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -123,6 +125,7 @@ public sealed class BackgroundFrameRenderingTests
         Assert.NotNull(current);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TileCacheMissAndHitDoNotAccumulateBackgroundAlpha()
     {
@@ -228,6 +231,7 @@ public sealed class BackgroundFrameRenderingTests
         Assert.True(frame.LabelPlanForTesting.IsDisposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PublicHeadlessCompletesBackgroundOnlyWithoutFetchingUnusedAssets()
     {
@@ -263,6 +267,7 @@ public sealed class BackgroundFrameRenderingTests
         "layers":[{"id":"bg","type":"background","paint":{"background-color":"COLOR"}}]}
         """.Replace("COLOR", color)), new StyleBaseLocation("base"));
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SingleSessionBackgroundWithoutSourceSurvivesStyleChangeAndStop()
     {

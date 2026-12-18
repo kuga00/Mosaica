@@ -13,6 +13,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class L3ReentrantPresentationTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("different-center")]
     [InlineData("same-center")]

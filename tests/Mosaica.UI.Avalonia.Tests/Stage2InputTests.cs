@@ -16,6 +16,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class Stage2InputTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public void L1_5_L1_6_L1_7_PanUsesProjectorAndFrameCoalescing()
     {
@@ -69,6 +70,7 @@ public sealed class Stage2InputTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void L1_8_L1_9_WheelKeepsAnchorAndHonorsClamp()
     {
@@ -198,6 +200,7 @@ public sealed class Stage2InputTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void CameraRangeIsFiniteTransactionalAndSourceIndependent()
     {
@@ -295,6 +298,7 @@ public sealed class Stage2InputTests
 
     // C1 (approved change): a maximum below the minimum is not rejected; the
     // effective maximum becomes the minimum and the getters keep the request.
+    [Trait("Category", "E2E")]
     [Fact]
     public void MaximumBelowMinimumRaisesTheEffectiveMaximumToTheMinimum()
     {
@@ -334,6 +338,7 @@ public sealed class Stage2InputTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void NativeMaxDoesNotBlockFractionalWheelButMaximumZoomDoes()
     {
@@ -384,6 +389,7 @@ public sealed class Stage2InputTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task NativeSourceSwapPreservesCameraZoomAndUsesEachNativeMaximum() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -453,6 +459,7 @@ public sealed class Stage2InputTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ProgrammaticOverzoomSequenceUsesNativeFloorWithoutCameraClamp() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -523,6 +530,7 @@ public sealed class Stage2InputTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void WheelClampAtControlMaximumPreservesPointerAnchor()
     {
@@ -564,6 +572,7 @@ public sealed class Stage2InputTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task CameraZoomDoesNotSplitNativeTileCache() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -627,6 +636,7 @@ public sealed class Stage2InputTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void RangeChangeSupersedesPendingInteractiveRefreshExactlyOnce()
     {
@@ -673,6 +683,7 @@ public sealed class Stage2InputTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1.0, 2.25)]
     [InlineData(-1.0, 1.75)]
@@ -711,6 +722,7 @@ public sealed class Stage2InputTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void L1_12_ProgrammaticCommitInvalidatesPendingInteractiveFrame()
     {
@@ -757,6 +769,7 @@ public sealed class Stage2InputTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void L1_12_StaleOutstandingCallbackAllowsNextInteractiveBurst()
     {
@@ -850,6 +863,7 @@ public sealed class Stage2InputTests
         Assert.Equal(fourth, submitted[^1]);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task L1_11_L1_12_L1_13_ReadyQuiescenceAndStaleNotificationAreObserved() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

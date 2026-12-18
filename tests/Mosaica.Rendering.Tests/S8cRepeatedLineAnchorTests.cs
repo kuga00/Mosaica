@@ -599,6 +599,7 @@ public sealed class S8cRepeatedLineAnchorTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_PerLiveLabelMarkersDeduplicateAThenBThenAAndConcurrentFrames()
     {
@@ -820,6 +821,7 @@ public sealed class S8cRepeatedLineAnchorTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_ExactPresentationLeaseCannotRebindAfterSameFrameReplacement()
     {
@@ -914,6 +916,7 @@ public sealed class S8cRepeatedLineAnchorTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_SameHostingFramePresentationsHaveIndependentExactLeases()
     {
@@ -1008,6 +1011,7 @@ public sealed class S8cRepeatedLineAnchorTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_SameIdPlannerDiagnosticsDoNotCrossSiblingTerminalOrThrowingCallback()
     {
@@ -1149,6 +1153,7 @@ public sealed class S8cRepeatedLineAnchorTests
         Assert.Equal(0, activeScopeCountAfterDisposal);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_RepeatCallbacksReenterAndThrowWithoutDeadlockOrLeakingOwners()
     {
@@ -1297,6 +1302,7 @@ public sealed class S8cRepeatedLineAnchorTests
 
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_RepeatDisposeRaceAtShapeCandidateAndDiagnosticBoundariesIsBounded()
     {
@@ -1841,6 +1847,7 @@ public sealed class S8cRepeatedLineAnchorTests
         context.ReleaseUnconsumed();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A6_SecondAttemptMissingGlyphReleasesBuildOwnerAndDrains()
     {
@@ -1848,6 +1855,7 @@ public sealed class S8cRepeatedLineAnchorTests
             SecondAttemptFailure.MissingGlyph);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A6_SecondAttemptRebuildExceptionReleasesBuildOwnerAndDrains()
     {
@@ -1855,6 +1863,7 @@ public sealed class S8cRepeatedLineAnchorTests
             SecondAttemptFailure.RebuildException);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A6_SecondAttemptNullSnapshotReleasesBuildOwnerAndDrains()
     {

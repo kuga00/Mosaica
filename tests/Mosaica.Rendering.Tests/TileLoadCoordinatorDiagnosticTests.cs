@@ -8,6 +8,7 @@ namespace Mosaica.Rendering.Tests;
 
 public sealed class TileLoadCoordinatorDiagnosticTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A1_CurrentReadyBoundTracksCanonicalCoverageAcrossGenerations()
     {
@@ -47,6 +48,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         await SubmitAndCapture([new TileSnapshotItem(new TilePlacement(c, 0), 0)], distinct: 1);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A2_DuplicateCanonicalInputNeverCreatesAdditionalResident()
     {
@@ -78,6 +80,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.True(diagnostic.InputDuplicateCollapseCount >= 1);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A3_LeaseAndPinEachProtectOneRetiredResidentUntilFinalOwnerRelease()
     {
@@ -126,6 +129,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(1, releasedByLease.ReadyCount);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(TileLoadOutcomeKind.TransientFailure)]
     [InlineData(TileLoadOutcomeKind.NoData)]
@@ -152,6 +156,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(0, diagnostic.PrepareWorkCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_InputDuplicateCollapseIsDistinctFromWorkJoins()
     {
@@ -181,6 +186,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(1, diagnostic.PrepareStartCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_QueuedJoinIsCountedAtSubmitAndNotByWorkerReconcile()
     {
@@ -227,6 +233,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(after.InFlightJoinCount, completed.InFlightJoinCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_FetchingJoinIsCountedOnceAndSharesFetch()
     {
@@ -262,6 +269,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(joined.InFlightJoinCount, completed.InFlightJoinCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_InFlightJoinCounterDoesNotCountUnrelatedReconcile()
     {
@@ -325,6 +333,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(TileLoadOutcomeKind.Ready, (await second.WaitForOutcomeAsync(target)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_DecodingJoinIsCountedOnceAndSharesDecodedContent()
     {
@@ -360,6 +369,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(1, completed.DecodeStartCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_PreparingJoinIsCountedOnceAndDoesNotRepeatPrepare()
     {
@@ -398,6 +408,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(1, completed.PrepareStartCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A2_ReadyCurrentInheritanceAvoidsAllWorkAndCountsReuse()
     {
@@ -434,6 +445,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         firstLease.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_StyleChangeDuringPrepareReusesDecodedAndStartsOnlyNewPrepare()
     {
@@ -480,6 +492,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(secondStyle.Revision, preparer.Keys[^1].StyleRevision);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_StyleChangeAfterReadyDoesNotReusePreparedIdentity()
     {
@@ -519,6 +532,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         oldLease.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_ContentRevisionChangeRetainsProtectedOldResidentUntilFinalPinRelease()
     {
@@ -557,6 +571,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(1, oldPrepared.DisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_RetiredResidentStaysAliveForPinAfterLeaseRelease()
     {
@@ -594,6 +609,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(1, coordinator.ReadyCurrentCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_TransientFailureClearsAllIndexesAndRetriesAsNewWork()
     {
@@ -635,6 +651,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(retryKey, retried.Items[tile].PreparedKey);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_DecodeFailureClearsAllIndexesAndRetriesFetchDecode()
     {
@@ -680,6 +697,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(retryKey, retried.Items[tile].PreparedKey);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_PrepareFailureClearsAllIndexesAndRetriesWholePipeline()
     {
@@ -730,6 +748,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(retryKey, retried.Items[tile].PreparedKey);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -756,6 +775,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(0, diagnostic.ReadyCurrentCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A8_CoordinatorDisposeClearsAllOwners()
     {
@@ -788,6 +808,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A8_DiagnosticCaptureDoesNotChangeOutcomeOrWorkLifecycle()
     {
@@ -874,6 +895,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(1, withCapture.Disposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A8_CancelTerminalClearsAllOwners()
     {
@@ -896,6 +918,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(0, diagnostic.ReadyCurrentCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A8_FaultTerminalClearsAllOwners()
     {
@@ -922,6 +945,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         Assert.Equal(0, diagnostic.ReadyCurrentCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A8_SupersededTerminalClearsAllOwners()
     {
@@ -978,6 +1002,7 @@ public sealed class TileLoadCoordinatorDiagnosticTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CaptureCopiesPendingPhaseAndTerminalOutcomeAtOneHandleBoundary()
     {

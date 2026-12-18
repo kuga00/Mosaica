@@ -11,6 +11,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed partial class SessionOverlapPanTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SerializedContextSharesImagesAcrossDistinctCpuThreads()
         => await WithPresentationFrames((initial, final, style) =>
@@ -30,6 +31,7 @@ public sealed partial class SessionOverlapPanTests
             AssertPresentationLeasesAlive(initial, final);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -97,6 +99,7 @@ public sealed partial class SessionOverlapPanTests
             AssertPresentationLeasesAlive(initial, final);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

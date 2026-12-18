@@ -132,6 +132,7 @@ public sealed class MapModelTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new MapModel(new Adapter(), Camera(), default));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_DefaultViewportIsRejectedAtSetAndReverseEntrancesWithoutMutation()
     {
@@ -212,6 +213,7 @@ public sealed class MapModelTests
         Assert.Equal(3, high.Resolution.CoveredResources.Count);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_StartApplyCoalescesAndStopStartUsesLatestSnapshot()
     {
@@ -231,6 +233,7 @@ public sealed class MapModelTests
         await Eventually(() => adapter.Applied.Any(item => item.Viewport.Width == 30));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_GlobalReverseSequenceRejectsCrossKindStaleAndRelaysCurrentFrames()
     {
@@ -254,6 +257,7 @@ public sealed class MapModelTests
         await Eventually(() => relayed.Count == 2);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_CallerCancellationDoesNotCancelAcceptedSharedLifecycleCommand()
     {
@@ -287,6 +291,7 @@ public sealed class MapModelTests
         Assert.NotNull(model.Snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_LifetimeCancellationCallbackCanSynchronouslyReenterDispose()
     {
@@ -300,6 +305,7 @@ public sealed class MapModelTests
         Assert.False(model.Snapshot.IsRunning);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_StopThenDisposeJoinsOneStopAndConcurrentDisposeSharesCompletion()
     {
@@ -319,6 +325,7 @@ public sealed class MapModelTests
         Assert.False(model.Snapshot.IsRunning);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_StoppingSetPreservesRunningSnapshotAndRestartAppliesLatest()
     {
@@ -376,6 +383,7 @@ public sealed class MapModelTests
         Assert.Equal(1UL, accepted.SetContent(textOnly.Content));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_StyleBindingValueChangeAdvancesRevisionCoverageAndApply()
     {
@@ -438,6 +446,7 @@ public sealed class MapModelTests
             [wrongIdentity, symbol.Content.Assets[1]], AttributionPolicy.RequireResolved));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_AdapterApplyCanAwaitReentrantStopWithoutSelfDeadlock()
     {
@@ -449,6 +458,7 @@ public sealed class MapModelTests
         await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_AdapterStopCanAwaitReentrantDisposeWithoutSelfDeadlock()
     {
@@ -461,6 +471,7 @@ public sealed class MapModelTests
         Assert.Throws<ObjectDisposedException>(() => model.SetCamera(Camera()));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_AdapterDisposeCanAwaitReentrantDisposeWithoutSelfDeadlock()
     {
@@ -471,6 +482,7 @@ public sealed class MapModelTests
         Assert.Equal(1, adapter.DisposeCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_AdapterStopCanAwaitReentrantStartAndRunsANewGenerationWithLatestSnapshot()
     {
@@ -499,6 +511,7 @@ public sealed class MapModelTests
         await model.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_AdapterApplyCanAwaitStopThenStartAndRunsANewGenerationWithLatestSnapshot()
     {
@@ -526,6 +539,7 @@ public sealed class MapModelTests
         await model.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_DetachedStopWithCapturedContextWaitsForCleanupAfterAdapterCallbackReturns()
     {
@@ -560,6 +574,7 @@ public sealed class MapModelTests
         await model.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_DetachedDisposeWithCapturedContextWaitsForAllCleanupAfterAdapterCallbackReturns()
     {
@@ -598,6 +613,7 @@ public sealed class MapModelTests
         await model.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_ComplianceRejectedInputFaultsCorrectsAndConsumesGlobalSequence()
     {
@@ -624,6 +640,7 @@ public sealed class MapModelTests
         Assert.Contains(adapter.Applied, snapshot => snapshot.Revision == model.Snapshot.Revision && snapshot.Camera.Zoom == 0);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_StoppedRequestsDoNotConsumeSequenceAndCallbacksAreGateOutsideBounded()
     {
@@ -660,6 +677,7 @@ public sealed class MapModelTests
         Assert.All(faults.GroupBy(fault => fault.Revision), group => Assert.Single(group));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InputOrigin_ChangedNoOpRejectedAndInputExceptionReportActualOutcome()
     {
@@ -701,6 +719,7 @@ public sealed class MapModelTests
         Assert.Equal([1UL, 2UL, 3UL, 2UL, 4UL, 5UL], results.Select(result => result.InputSequence));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InputFailure_KeepsGateRevisionAndPublicEventEnqueueOrderAcrossConcurrentSuccess()
     {
@@ -744,6 +763,7 @@ public sealed class MapModelTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InputOrigin_ProgrammaticSnapshotsDoNotInheritInputOrigin()
     {
@@ -793,6 +813,7 @@ public sealed class MapModelTests
         Assert.Single(adapter.InputOriginResults);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InputOrigin_ResultNotificationCanPrecedeApply()
     {
@@ -817,6 +838,7 @@ public sealed class MapModelTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InputOrigin_ApplyCanPrecedeResultNotification()
     {
@@ -848,6 +870,7 @@ public sealed class MapModelTests
         Assert.Equal(MapInputOriginOutcome.Changed, Assert.Single(adapter.InputOriginResults).Outcome);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InputOrigin_PendingApplyReplacementReportsSupersededAndDropsOriginForProgrammaticChange()
     {
@@ -881,6 +904,7 @@ public sealed class MapModelTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -912,6 +936,7 @@ public sealed class MapModelTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InputOrigin_CallbackFailureIsIsolatedAndReportedOutsideModelGate()
     {
@@ -964,6 +989,7 @@ public sealed class MapModelTests
         Assert.NotEqual(beforeZoom.Center, snapshot.Camera.Center);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RelativeZoom_UsesLatestDesiredCameraAndExternalReturnToEarlierValue()
     {
@@ -1042,6 +1068,7 @@ public sealed class MapModelTests
         Assert.Equal(0, adapter.RelativeZoomSubscriberCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RelativeZoom_SequenceAndStopLinearizeBeforeBlockedInput()
     {
@@ -1472,6 +1499,7 @@ public sealed class MapModelTests
         Assert.Same(after, model.Snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReentrantWheelAfterGateCommitUsesSettledRemainderWithoutTakingExtraSequenceInsideCallback()
     {

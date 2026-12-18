@@ -205,6 +205,7 @@ public sealed class LabelFramePassTests
         plan.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BoundRenderUsesOnePlanInCanonicalOrderAndDisposesIt()
     {
@@ -285,6 +286,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BoundRenderRunsAllTilesBeforeOneConsumerAndPlanDispose()
     {
@@ -357,6 +359,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("PrepareFrame")]
     [InlineData("FeatureLease")]
@@ -442,6 +445,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BoundNoOpFramePreparesAndDisposesPlanWithoutTileOrConsumer()
     {
@@ -510,6 +514,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NoOpPlanCleanupNonFatalExceptionReachesCommonCompletion()
     {
@@ -600,6 +605,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NoOpPlanCleanupFatalExceptionEscapesCommonCompletion()
     {
@@ -690,6 +696,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BoundRenderWithoutSkiaFeatureSkipsPlannerAndConsumer()
     {
@@ -742,6 +749,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ConsumerExceptionStillDisposesFramePlan()
     {
@@ -794,6 +802,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ConsumerExceptionRemainsPrimaryWhenPlanCleanupFails()
     {
@@ -853,6 +862,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NonFatalCleanupDiagnosticsAreNoThrowAndKeepConsumerPrimary()
     {
@@ -960,6 +970,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FatalPlanCleanupEscapesEvenWhenRenderHasPrimaryFailure()
     {
@@ -1020,6 +1031,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RenderDoesNotDisposeOperationOwnedLeases()
     {
@@ -1068,6 +1080,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task OperationRetainsGenerationPassAfterBindingReplacement()
     {
@@ -1106,6 +1119,7 @@ public sealed class LabelFramePassTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LabelAwareRenderDisposesPlanBeforeConcurrentOperationLease()
     {
@@ -1200,6 +1214,7 @@ public sealed class LabelFramePassTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposeFirstMakesLabelAwareRenderPlannerAndCanvasNeutral()
     {
@@ -1241,6 +1256,7 @@ public sealed class LabelFramePassTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetiringGenerationKeepsOldRenderPinnedBeforeNewPlannerUsesNewRuntime()
     {

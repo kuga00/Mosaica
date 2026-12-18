@@ -134,6 +134,7 @@ public sealed class MapZoomRangeTests
         Assert.Same(before, model.Snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ARangeOnlyChangePublishesARevisionAndTheNextInputStopsAtTheNewEdge()
     {
@@ -163,6 +164,7 @@ public sealed class MapZoomRangeTests
         Assert.Equal(revision, model.Snapshot.Revision);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ARangeThatExcludesTheCameraMovesRangeAndCameraInOneSnapshot()
     {

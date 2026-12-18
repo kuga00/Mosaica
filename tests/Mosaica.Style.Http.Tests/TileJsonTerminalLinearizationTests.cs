@@ -6,6 +6,7 @@ namespace Mosaica.Style.Http.Tests;
 
 public sealed class TileJsonTerminalLinearizationTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData((int)TileJsonLoadTerminalKind.Success)]
     [InlineData((int)TileJsonLoadTerminalKind.HttpFault)]
@@ -34,6 +35,7 @@ public sealed class TileJsonTerminalLinearizationTests
         await dispose;
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData((int)TileJsonLoadTerminalKind.Success)]
     [InlineData((int)TileJsonLoadTerminalKind.HttpFault)]
@@ -70,6 +72,7 @@ public sealed class TileJsonTerminalLinearizationTests
         await dispose;
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CallerAndSuccess_FirstTerminalWinsInBothOrders()
     {
@@ -112,6 +115,7 @@ public sealed class TileJsonTerminalLinearizationTests
         await afterLoader.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DeadlineAndSuccess_FirstTerminalWinsInBothOrders()
     {
@@ -161,6 +165,7 @@ public sealed class TileJsonTerminalLinearizationTests
         Assert.Equal(TileJsonLoadTerminalKind.Success, Assert.Single(successTerminals));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CallerAndDispose_FirstTerminalWinsInBothOrders()
     {
@@ -206,6 +211,7 @@ public sealed class TileJsonTerminalLinearizationTests
         await disposeTask;
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DeadlineAndDispose_FirstTerminalWinsInBothOrders()
     {
@@ -252,6 +258,7 @@ public sealed class TileJsonTerminalLinearizationTests
         await lateDeadlineDispose;
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CallerAndDeadline_FirstTerminalWinsInBothOrders()
     {

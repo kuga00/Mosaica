@@ -9,6 +9,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class PresentationHandlerTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -62,6 +63,7 @@ public sealed partial class PresentationHandlerTests
         }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task BakedPreviewOverlayIsNotDrawnTwice() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -88,6 +90,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task UnreadyAndFailedOverlayCandidatesNeverReplaceCurrentPair() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -120,6 +123,7 @@ public sealed partial class PresentationHandlerTests
         }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task PermanentEndContinuesAfterOneRealFrameCleanupThrows() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {

@@ -493,6 +493,7 @@ public sealed class OverlayRenderingTests
         Assert.Equal(0, observedPaint.Value.StrokeWidth);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_6b_A6_ParallelRendersHaveDisjointScopeAndNativeReferences()
     {
@@ -912,6 +913,7 @@ public sealed class OverlayRenderingTests
         surface.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_HeadlessPngContainsAllThreeKindsInProjectedOrder()
     {
@@ -938,6 +940,7 @@ public sealed class OverlayRenderingTests
         Assert.Equal(model.Snapshot.Revision, result.Revision);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(0)]
     [InlineData(30)]
@@ -961,6 +964,7 @@ public sealed class OverlayRenderingTests
         Assert.Equal(new SKColor(255, 0, 0, 255), bitmap.GetPixel(40, 40));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_AdmittedRequestKeepsExactOverlaySnapshotWhileLaterRequestUsesReplacement()
     {
@@ -1023,6 +1027,7 @@ public sealed class OverlayRenderingTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_AttributionBurnRunsAfterOverlayAndCoversItsPixels()
     {
@@ -1065,6 +1070,7 @@ public sealed class OverlayRenderingTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_HeadlessStageOrderIsLabelsThenOverlayThenAttribution()
     {

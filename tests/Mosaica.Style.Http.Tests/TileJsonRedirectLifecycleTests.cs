@@ -113,6 +113,7 @@ public sealed class TileJsonRedirectLifecycleTests
         Assert.Equal(2, disposals);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task WholeLoadDeadline_IsNotResetAtRedirectBoundary()
     {
@@ -149,6 +150,7 @@ public sealed class TileJsonRedirectLifecycleTests
         Assert.Equal(1, firstDisposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TwoActiveLoadsAndConcurrentDispose_DrainResponsesThenDisposeTransportExactlyOnce()
     {
@@ -179,6 +181,7 @@ public sealed class TileJsonRedirectLifecycleTests
         Assert.True(transport.AllResponsesDisposedWhenTransportDisposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CallerCancelAndTimeout_DisposeAcceptedResponseExactlyOnce()
     {
@@ -212,6 +215,7 @@ public sealed class TileJsonRedirectLifecycleTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ResponseDisposeCallback_CanSynchronouslyReenterDisposeWithoutDeadlock()
     {

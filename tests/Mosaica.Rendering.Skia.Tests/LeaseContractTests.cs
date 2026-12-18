@@ -8,6 +8,7 @@ namespace Mosaica.Rendering.Skia.Tests;
 
 public sealed class LeaseContractTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CoordinatorLeaseDrawsThroughRendererOverload()
     {
@@ -39,6 +40,7 @@ public sealed class LeaseContractTests
         Assert.NotEmpty(canvas.DrawnStrokeWidths);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposedLeaseFailsBeforeCanvasMutation()
     {
@@ -75,6 +77,7 @@ public sealed class LeaseContractTests
         Assert.Empty(canvas.DrawnStrokeWidths);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DrawPinKeepsNativeTileAliveAcrossConcurrentLeaseDispose()
     {

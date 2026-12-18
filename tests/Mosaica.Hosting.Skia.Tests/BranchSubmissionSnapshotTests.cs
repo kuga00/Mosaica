@@ -11,6 +11,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed class BranchSubmissionSnapshotTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PendingOverlapKeepsOneFetchWhileOldHandleIsSuperseded()
     {
@@ -135,6 +136,7 @@ public sealed class BranchSubmissionSnapshotTests
         finally { source.Release.TrySetResult(); }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CaptureAndProgressStayWithTheirSubmissionAcrossCoverageChange()
     {

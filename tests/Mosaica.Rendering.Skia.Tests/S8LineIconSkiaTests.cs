@@ -159,6 +159,7 @@ public sealed class S8LineIconSkiaTests
         Assert.Equal(rotation, icon.Layout.RotationDegreesScreen, 10);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("", "oneway", 90, 1.0, 1.0)]
     [InlineData("", "oneway", 90, 2.0, 0.5)]

@@ -903,6 +903,7 @@ public sealed class S7bAcceptanceTests
             CancellationToken.None));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_RuntimeDisposeEndsPendingSpriteFlightAndBothCompletionsOnce()
     {

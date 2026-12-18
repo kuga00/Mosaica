@@ -6,6 +6,7 @@ using System.Reflection;
 
 namespace Mosaica.Rendering.Skia.Tests;
 
+[Collection("SharedHookSerial")]
 public sealed class GeometryDrawResourceReuseTests
 {
     [Fact]
@@ -544,6 +545,7 @@ public sealed class GeometryDrawResourceReuseTests
         Assert.Equal(1, diagnostics.ScratchPathDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ResourceScopesDoNotShareAcrossConcurrentDrawCalls()
     {
@@ -582,6 +584,7 @@ public sealed class GeometryDrawResourceReuseTests
         Assert.Equal(2, diagnostics.ScratchPathDisposeCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ConcurrentCallsKeepPixelsAndPaintSnapshotsSeparated()
     {

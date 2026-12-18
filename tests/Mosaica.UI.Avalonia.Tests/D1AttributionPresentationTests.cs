@@ -15,6 +15,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class D1AttributionPresentationTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A10_AttributionTracksBlankAndDisplayedFrameRevisionAcrossTransitions()
     {
@@ -101,6 +102,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A10_InvisibleVacantAndBlankPresentationsCannotActivateRetiredLinks()
     {
@@ -162,6 +164,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_DefaultOverlayStaysFrontmostAndRetainsStateAcrossSurfaceTransitions()
     {
@@ -248,6 +251,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_LoadingAndRecoverableSourceFailureRetainOverlayAndHitTargets()
     {
@@ -332,6 +336,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A15_P9_2_PendingContentRetainsAcceptedAtomicTupleUntilReplacement()
     {
@@ -446,6 +451,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A2_P9_2_InitialPendingContentHidesOverlayUntilCandidateAccepted()
     {
@@ -494,6 +500,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_P9_2_OverlayOnlyRenderRetainsFrameOwnerLifetimeIdentityAndSession()
     {
@@ -599,6 +606,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_P9_2_RenderStageObserverTerminalReentryBalancesAttributionAndAllowsLaterCandidate()
     {
@@ -701,6 +709,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_P9_2_RenderStageObserverDetachRestoresAcceptedTupleAndReattachesOverlay()
     {
@@ -841,6 +850,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A12_OverlayUsesPlainTextOrderedLinksAndContainsLauncherOutcomes()
     {
@@ -897,6 +907,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_HostProvidedSuppressesOnlyBuiltInVisualAndRejectsInvalidMode()
     {
@@ -951,6 +962,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A14_EventFollowsPropertyOnUiThreadAndIsolatesReentryAndExceptions()
     {
@@ -1003,6 +1015,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A14_AttributionNotificationsAreNonReentrantFifoAndSurviveDeferredBlankDispose()
     {
@@ -1052,6 +1065,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A14_DirectPropertyReentryPreservesPropertyAndEventCommitOrder()
     {
@@ -1092,6 +1106,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_DirectPropertyCallbackFaultIsBoundedAndEventQueueStillDrains()
     {
@@ -1126,6 +1141,7 @@ public sealed class D1AttributionPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_ProductionAttributionCallbacksKeepFirstFaultAndRetireOldOwner()
     {

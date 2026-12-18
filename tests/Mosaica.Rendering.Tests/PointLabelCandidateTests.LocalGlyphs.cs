@@ -58,6 +58,7 @@ public sealed partial class PointLabelCandidateTests
         public void Report(RuntimeDiagnosticEvent @event) => Events.Enqueue(@event);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FormatSameTextDifferentStacksNotifyRetryAndRevisitIndependently()
     {
@@ -110,6 +111,7 @@ public sealed partial class PointLabelCandidateTests
         await CheckFrame(2);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FormatSameCodePointOnlySupplementsTheMissingStack()
     {
@@ -167,6 +169,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.Equal("X", At(5).Text);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("東", "missing", 1)]
     [InlineData("東", "empty", 1)]
@@ -222,6 +225,7 @@ public sealed partial class PointLabelCandidateTests
     public void LocalGlyphEligibility(int cp, bool expected) =>
         Assert.Equal(expected, LocalIdeographs.Includes(cp));
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -247,6 +251,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.Equal(1, resolver.Calls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LocalGlyphTerminalMissDoesNotPublishOrDrawPartialName()
     {
@@ -290,6 +295,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.Equal(2, resolver.Calls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LocalGlyphVerticalOnlyReplacementChangesRevisionWithoutChangingHorizontalText()
     {
@@ -322,6 +328,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.All(text, cp => Assert.True(runtime.TryGetGlyph(tile, ["A"], cp, out _)));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LocalGlyphInvalidatedDuringResolutionCannotReappear()
     {
@@ -361,6 +368,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.Equal(2, local.Calls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LocalGlyphCacheEvictsLeastRecentlyUsedUnselectedEntry()
     {
@@ -413,6 +421,7 @@ public sealed partial class PointLabelCandidateTests
             new(StyleAssetResult.FromNotFound());
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1)]
     [InlineData(3)]
@@ -470,6 +479,7 @@ public sealed partial class PointLabelCandidateTests
         Assert.Equal(Enumerable.Range(0, capacity == 1 ? 1 : 5), resolver.Calls.Order());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LocalGlyphEvictedMissLosesOldFailureAndSupplementWhenServerSuppliesIt()
     {
@@ -520,6 +530,7 @@ public sealed partial class PointLabelCandidateTests
         while (runtime.HasAssetWorkInFlight) await Task.Delay(5, timeout.Token);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1)]
     [InlineData(2)]

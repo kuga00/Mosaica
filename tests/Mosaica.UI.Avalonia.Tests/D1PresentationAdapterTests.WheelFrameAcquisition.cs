@@ -10,6 +10,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1d)]
     [InlineData(-1d)]
@@ -58,6 +59,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { barrier.Release(); await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1d)]
     [InlineData(-1d)]
@@ -99,6 +101,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { block.Release(); await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task WheelAcquire_AnEarlySendAfterEmptySelectionUsesOrdinaryWorker() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -124,6 +127,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task WheelAcquire_ReentrantNewInputCannotLeaveTheOlderSendQualified() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -172,6 +176,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("next-wheel")]
     [InlineData("noop-wheel")]
@@ -284,6 +289,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { block.Release(); await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task WheelAcquire_RenewsAConsumedSequenceOnlyOnceForTheSameReceipt() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

@@ -11,6 +11,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -87,6 +88,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("_epoch")]
     [InlineData("_revision")]

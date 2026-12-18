@@ -10,10 +10,12 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomNoBlank_T1_DrawsPreviousMapWhileRelayoutBlocksDelivery() =>
         ObserveWheelDuringBlockedRender(deliverRelayout: false);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomNoBlank_T1_DeliveryContrastDrawsWhenRelayoutIsDeliveredFirst() =>
         ObserveWheelDuringBlockedRender(deliverRelayout: true);
@@ -72,6 +74,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomNoBlank_T2T5i_NewEpochSharesRasterAndReportsItsActualPosition() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -120,6 +123,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomNoBlank_T3_OnlyLatestWheelReframesUsingModelCameraAndAnchor() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -152,6 +156,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomNoBlank_T5ii_WheelUsesLatestModelCameraWhileDrawingIsDelayed() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -187,6 +192,7 @@ public sealed partial class D1PresentationAdapterTests
         Assert.Equal(a.Y, b.Y, 6);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -239,6 +245,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -284,6 +291,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("no-follow-up")]
     [InlineData("fraction-only")]
@@ -327,6 +335,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomNoBlank_WheelFallbackAfterDeliveredAndFailedQueuedTransferUsesNewerStamp() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -380,6 +389,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task ZoomNoBlank_T3_WheelReselectFailureInvalidatesOldEpochAndStillReframes() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -441,6 +451,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { await f.Close(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("scene")]
     [InlineData("content")]

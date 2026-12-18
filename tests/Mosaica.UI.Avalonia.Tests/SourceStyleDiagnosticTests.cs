@@ -128,6 +128,7 @@ public sealed class SourceStyleDiagnosticTests
             GetControllerDiagnostic("japan", style));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T1_SourceThenStyleComputesFinalDiagnostic()
     {
@@ -140,6 +141,7 @@ public sealed class SourceStyleDiagnosticTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T2_StyleThenSourceComputesFinalDiagnostic()
     {
@@ -152,6 +154,7 @@ public sealed class SourceStyleDiagnosticTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T3_MismatchToMatchingStyleRaisesOneClearNotification()
     {
@@ -169,6 +172,7 @@ public sealed class SourceStyleDiagnosticTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T4_MatchingToMismatchedSourceRaisesOneEnterNotification()
     {
@@ -186,6 +190,7 @@ public sealed class SourceStyleDiagnosticTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T5_MismatchToNullStyleRaisesOneClearNotification()
     {
@@ -202,6 +207,7 @@ public sealed class SourceStyleDiagnosticTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T6_MismatchToNullSourceRaisesOneClearNotification()
     {
@@ -218,6 +224,7 @@ public sealed class SourceStyleDiagnosticTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T7_MismatchToDifferentMismatchRaisesChangedMessage()
     {
@@ -235,6 +242,7 @@ public sealed class SourceStyleDiagnosticTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T8_DifferentStyleInstanceWithSameMessageDoesNotNotify()
     {
@@ -252,6 +260,7 @@ public sealed class SourceStyleDiagnosticTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T9_BothAssignmentOrdersRaiseOneEnterNotification()
     {
@@ -272,6 +281,7 @@ public sealed class SourceStyleDiagnosticTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void T11_SetValueOnGetterOnlyDiagnosticThrowsAndPreservesValue()
     {

@@ -19,6 +19,7 @@ public sealed class MapStyleEntryTests
     private static readonly Uri Base = new("https://maps.example/a/style.json");
     private static readonly Uri OtherOrigin = new("https://other.example/next.json");
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StyleEntry_DrawsMapLibrePaddedGlyphs()
     {
@@ -444,6 +445,7 @@ public sealed class MapStyleEntryTests
         Assert.Equal(MapStyle.MaxStyleBytes + 1L, exclusive.Length);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StyleEntry_CancellationAndReplacementReleaseOwnedResources()
     {

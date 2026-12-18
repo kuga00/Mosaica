@@ -88,6 +88,7 @@ public sealed class SubregionHostingTests
         finally { MultiSourceMapFrame.RenderStageObserverForTesting = prior; }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(15.25,1)]
     [InlineData(15.25,1.5)]
@@ -117,6 +118,7 @@ public sealed class SubregionHostingTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(16777217)]
     [InlineData(0)]
@@ -146,6 +148,7 @@ public sealed class SubregionHostingTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task AdmissionAndPreSwitchFaultPreserveOldCacheButGenerationFaultDoesNotRestoreIt()
     {
@@ -176,6 +179,7 @@ public sealed class SubregionHostingTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

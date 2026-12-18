@@ -13,6 +13,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class LabelPathUiIntegrationTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public void A6a_ReadyAdmissionKeepsProductionInvalidateEvenWhenCommitIsNotObserved()
     {
@@ -108,6 +109,7 @@ public sealed class LabelPathUiIntegrationTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void CanonicalRetirementCanWinAfterAdmissionBeforeSequenceCommit()
     {
@@ -179,6 +181,7 @@ public sealed class LabelPathUiIntegrationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CanonicalCommitFirstCapturesSequenceOnceAndLeavesUncommittedOutOfRender()
     {
@@ -270,6 +273,7 @@ public sealed class LabelPathUiIntegrationTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CanonicalDuplicateCommitIsFalseAndPreservesWinnerSequence()
     {
@@ -361,6 +365,7 @@ public sealed class LabelPathUiIntegrationTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CanonicalRetirementAfterSequenceAllocationWinsCommitAndKeepsNullSequence()
     {
@@ -509,6 +514,7 @@ public sealed class LabelPathUiIntegrationTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_A7_ProductionControllerKeepsInvalidationsFramesAndExecutionCausalityDistinct()
     {
@@ -612,6 +618,7 @@ public sealed class LabelPathUiIntegrationTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6a_ControllerApplyCapturesCurrentApplyEpochAndPreservesNotificationEpoch()
     {
@@ -692,6 +699,7 @@ public sealed class LabelPathUiIntegrationTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_StaleNotificationIsRejectedAndAcceptedAfterDetachHasNoRender()
     {
@@ -800,6 +808,7 @@ public sealed class LabelPathUiIntegrationTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task A7_HeadlessMapControlRecordsStartedAndCompletedExecution() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

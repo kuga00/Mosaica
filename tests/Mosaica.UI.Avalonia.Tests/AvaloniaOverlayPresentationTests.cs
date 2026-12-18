@@ -48,6 +48,7 @@ public sealed class AvaloniaOverlayPresentationTests
             field => typeof(SKObject).IsAssignableFrom(field.FieldType));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_OverlayOnlyUpdateReplacesPassWithoutFreshTileSubmissionAndRetainsMap()
     {
@@ -87,6 +88,7 @@ public sealed class AvaloniaOverlayPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_StaleApplyCannotReplaceNewerOverlayAcrossCameraAndViewportChanges()
     {
@@ -117,6 +119,7 @@ public sealed class AvaloniaOverlayPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_StopBlankDetachRestartAndDisposeRetireAndRestoreExactlyOnce()
     {
@@ -165,6 +168,7 @@ public sealed class AvaloniaOverlayPresentationTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_RendersRetainedMapThenOverlayThenAttributionWithDeviceScaleExactlyOnce()
     {

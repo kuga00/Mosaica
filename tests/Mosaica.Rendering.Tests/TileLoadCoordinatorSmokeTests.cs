@@ -8,6 +8,7 @@ namespace Mosaica.Rendering.Tests;
 
 public sealed class TileLoadCoordinatorSmokeTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SubmitFetchDecodePreparePublishesStatusAndLease()
     {
@@ -40,6 +41,7 @@ public sealed class TileLoadCoordinatorSmokeTests
         acquired.Lease.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task WrappedPlacementsLoadCanonicalTileOnce()
     {

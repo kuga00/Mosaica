@@ -5,6 +5,7 @@ using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia.Tests;
 
+[Collection("SharedHookSerial")]
 public sealed class LabelDrawResourceReuseTests
 {
     [Theory]
@@ -546,6 +547,7 @@ public sealed class LabelDrawResourceReuseTests
         Assert.Empty(adapter.DrawnImagePaints);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_SharedRendererConcurrentFramesKeepNativePaintsAndCountersCallLocal()
     {
@@ -641,6 +643,7 @@ public sealed class LabelDrawResourceReuseTests
         Assert.All(snapshots, static snapshot => Assert.Equal(default, snapshot));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void A6_WrongThreadDisposedAndFaultedPreconditionsPublishNoSnapshot()
     {

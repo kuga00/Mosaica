@@ -8,6 +8,7 @@ using Xunit.Abstractions;
 
 namespace Mosaica.Hosting.Skia.Tests;
 
+[Collection("MultiSourceMapSessionSerial")]
 public sealed class GeometryRasterBuilderTests(ITestOutputHelper output)
 {
     [Fact]

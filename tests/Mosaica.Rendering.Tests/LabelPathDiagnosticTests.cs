@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 
 namespace Mosaica.Rendering.Tests;
 
+[Collection("P0cD3Serial")]
 public sealed class LabelPathDiagnosticTests
 {
     [Fact]

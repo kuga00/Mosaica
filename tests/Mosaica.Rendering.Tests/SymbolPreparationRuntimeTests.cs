@@ -8,6 +8,7 @@ using System.Reflection;
 
 namespace Mosaica.Rendering.Tests;
 
+[Collection("P0cD3Serial")]
 public sealed class SymbolPreparationRuntimeTests
 {
     [Fact]
@@ -273,6 +274,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(new[] { "0-255", "128512-128767" }, text.GlyphRequests.Select(request => request.Range));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareTile_IsNonblockingWhileGlyphFlightStartIsBarred()
     {
@@ -292,6 +294,7 @@ public sealed class SymbolPreparationRuntimeTests
         barrier.Set();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareFrame_IsNonblockingBeforeResolverFlightCompletes()
     {
@@ -332,6 +335,7 @@ public sealed class SymbolPreparationRuntimeTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P94a_A1_A7_A8_RepeatedRuntimeDemandsAggregateByIdentityWithoutDuplicateWork()
     {
@@ -407,6 +411,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(1, snapshot.GlyphReadyPublishCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P94a_A6_GlyphAndSpriteFailuresRemainIndependentInBothDirections()
     {
@@ -616,6 +621,7 @@ public sealed class SymbolPreparationRuntimeTests
             new ViewportMetrics(new SizeD(128, 128), 1));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TryGetGlyph_FrameExternalMissDoesNotSeedAFlight()
     {
@@ -633,6 +639,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(0, resolver.GlyphCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_GlyphManagerCompletionInvokesRuntimeInvalidateExactlyOnce()
     {
@@ -674,6 +681,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(1, resolver.GlyphCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_SpriteManagerCompletionInvokesRuntimeInvalidateExactlyOnce()
     {
@@ -719,6 +727,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(2, resolver.SpriteCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RealManagerCompletionInvalidateReentryCanPrepareAndDisposeWithoutDeadlock()
     {
@@ -798,6 +807,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetrySuppressedRanges_IsBoundedAndUsesPreparedRequests()
     {
@@ -829,6 +839,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(0, runtime.RetrySuppressedRanges(new[] { prepared }));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetrySuppressedRanges_NeverExceedsThirtyTwoAttemptsPerCall()
     {
@@ -850,6 +861,7 @@ public sealed class SymbolPreparationRuntimeTests
         barrier.Set();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetrySuppressedRanges_UsesOneGlobalBudgetAcrossMultipleTiles()
     {
@@ -924,6 +936,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(secondBatch.Length, secondBatch.Distinct(StringComparer.Ordinal).Count());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetrySuppressedRanges_DisposeBeforePermitHasNoEnsureSideEffect()
     {
@@ -979,6 +992,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(expectedRetry, prepared.IsRetryRequired(0));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetrySuppressedRanges_ProductionPathPublishesPermitBeforeEnsure()
     {
@@ -1012,6 +1026,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.False(prepared.IsRetryRequired(0));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetrySuppressedRanges_ProductionPathControlAfterPermitEnsuresOnceWithoutRevival()
     {
@@ -1090,6 +1105,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(1, ensureCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ManagerControlEvent_RetiresAllPreparedRetryFlags()
     {
@@ -1116,6 +1132,7 @@ public sealed class SymbolPreparationRuntimeTests
         barrier.Set();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetrySuppressedRanges_UsesControlStateFallbackWhenCallbackIsNotDelivered()
     {
@@ -1274,6 +1291,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Empty(runtime.Collector.GetSnapshot());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareTile_DisposeBeforeCommitPermitHasNoExternalEffects()
     {
@@ -1322,6 +1340,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -1352,6 +1371,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(prepared.IsDisposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareTile_RegistrationBarrierRetainsPermitAndCompletesDispose()
     {
@@ -1386,6 +1406,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(prepared.IsDisposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ExternalRetirementRejectsNewPrepareButKeepsExistingPayloadOperational()
     {
@@ -1430,6 +1451,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ExternalRetirementAfterPreparePermitAllowsRegistrationUntilPayloadRelease()
     {
@@ -1470,6 +1492,7 @@ public sealed class SymbolPreparationRuntimeTests
         await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ExternalRetirementBeforePreparePermitHasNoEnsureOrLiveRegistration()
     {
@@ -1508,6 +1531,7 @@ public sealed class SymbolPreparationRuntimeTests
         await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StandaloneDisposeEscalatesExternalRetirementAndForceReleasesPayload()
     {
@@ -1531,6 +1555,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(runtime.ExternalRetirementCompletion.IsCompletedSuccessfully);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareTile_SinkReentryCanSnapshotPrepareAndRequestDispose()
     {
@@ -1555,6 +1580,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PreparedDisposeCallbackDoesNotHoldRuntimeGate()
     {
@@ -1604,6 +1630,7 @@ public sealed class SymbolPreparationRuntimeTests
         await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PrepareTile_RequestDisposeFromFirstOccurrenceStillCommitsEveryEnsure()
     {
@@ -1625,6 +1652,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ObserveGlyphFailures_ReadyPendingMissingSuppressedCanceledEpochAndDisposedAreZero()
     {
@@ -1699,6 +1727,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Empty(disposedRuntime.Collector.GetSnapshot());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ObserveGlyphFailures_DeduplicatesByLabelRequestAndEpoch()
     {
@@ -1722,6 +1751,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Equal(2, glyphEntries[0].OccurrenceCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ObserveGlyphFailures_RecordsOnlyNewEpochAfterInvalidate()
     {
@@ -1780,6 +1810,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.Throws<ArgumentException>(() => second.RetrySuppressedRanges(new[] { prepared }));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_RetirementIsCountedOnceAndPreparedOwnershipDoesNotCrossRuntimes()
     {
@@ -1835,6 +1866,7 @@ public sealed class SymbolPreparationRuntimeTests
         Assert.True(runtime.DisposeCompletion.IsCompletedSuccessfully);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposeAsync_DoesNotCompleteBeforeAnActivePreparePermitLeaves()
     {

@@ -12,6 +12,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DoubleClickS5AvaloniaMouseEventsZoomOnSecondRelease() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -29,6 +30,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(3, f.Model.Snapshot.Camera.Zoom);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(14, false, 15)]
     [InlineData(14, true, 13)]
@@ -61,6 +63,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Null(pointer.Captured);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(0, true)]
     [InlineData(TileId.MaxZoomLevel, false)]
@@ -86,6 +89,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(wheelPacket?.Position.Zoom, clickPacket?.Position.Zoom);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DoubleClickS5BeyondThreePixelsBeginsPanFromSecondPress() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -117,6 +121,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.InRange(f.Adapter.InputSequenceForTesting, seq, seq + 2);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DoubleClickS5AcceptsThreePixelsOnlyOnLeftReleaseAndResetsRemainderBeforeSending() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -147,6 +152,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(seq + 1, f.Adapter.InputSequenceForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("capture")]
     [InlineData("wheel")]
@@ -174,6 +180,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(cause == "wheel" ? 2.25 : 2, f.Model.Snapshot.Camera.Zoom);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DoubleClickS5RetainedImageThenLatestFrameUsesWorker() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -242,6 +249,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DoubleClickS5CaptureLossPreservesTheFirstSingle() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

@@ -26,6 +26,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -291,6 +292,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReleasedProgress_RealRenderAddsNewRoadAndPreservesOldPixels()
     {
@@ -385,6 +387,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("success")]
     [InlineData("new-input")]
@@ -759,6 +762,7 @@ public sealed partial class D1PresentationAdapterTests
                 model.Snapshot);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1, false)]
     [InlineData(1.5, false)]
@@ -828,6 +832,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1, 3)]
     [InlineData(1.75, 3)]
@@ -888,6 +893,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { window.Close(); await control.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(3)]
     [InlineData(3.137)]
@@ -997,6 +1003,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1)] [InlineData(1.25)] [InlineData(1.75)] [InlineData(2)]
     public async Task RetainedSceneOnDpiCanvasPreservesPhysicalPositionClipAndTransform(double dpi)
@@ -1109,10 +1116,12 @@ public sealed partial class D1PresentationAdapterTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task BusyTileContextDoesNotReplaceOrBlockVisiblePanRaster() =>
         VerifyRetainedTilePreviewBoundary("busy");
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("symbol")]
     [InlineData("overlay")]
@@ -1316,6 +1325,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("multi")]
     [InlineData("zoom")]
@@ -1359,6 +1369,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1657,6 +1668,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -1856,6 +1868,7 @@ public sealed partial class D1PresentationAdapterTests
     }
 
     // The first post-release zoom sometimes draws the pre-zoom row in this test.
+    [Trait("Category", "E2E")]
     [Trait("Category", "SlowRunnerSuspect")]
     [Theory]
     [InlineData(false, true)]
@@ -1984,6 +1997,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, "draw")]
     [InlineData(true, "draw")]
@@ -2209,6 +2223,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, "draw")]
     [InlineData(true, "draw")]
@@ -2414,6 +2429,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2493,6 +2509,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2615,6 +2632,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2715,6 +2733,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SeparatedImages_AdoptedReplacementResetsLargeZoomLabelPolicy()
     {
@@ -2821,6 +2840,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1.0)]
     [InlineData(1.75)]
@@ -2993,6 +3013,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanCapture_SingleFractionalExtentPreservesFullImageSampling()
     {
@@ -3063,6 +3084,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SeparatedImages_PanCapacityRefusalKeepsAcceptedTupleAndBothPlanes()
     {
@@ -3135,6 +3157,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(-1.0, 1.0)]
     [InlineData(1.0, 1.75)]
@@ -3464,6 +3487,7 @@ public sealed partial class D1PresentationAdapterTests
         Assert.Equal((expected.Right - expected.Left + 1) * (expected.Bottom - expected.Top + 1), blue.Count);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("generation")]
     [InlineData("ready")]
@@ -3666,6 +3690,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("generation")]
     [InlineData("handoff")]
@@ -3796,6 +3821,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("release")]
     [InlineData("invalidation")]
@@ -3924,6 +3950,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("stop")]
     [InlineData("detach")]
@@ -4134,6 +4161,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("before")]
     [InlineData("core")]
@@ -4331,6 +4359,7 @@ public sealed partial class D1PresentationAdapterTests
         Assert.Equal(3, releases);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1.0)]
     [InlineData(1.75)]
@@ -4447,6 +4476,7 @@ public sealed partial class D1PresentationAdapterTests
         public void Dispose() => _owner.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(80, 1)]
     [InlineData(81, 1.75)]
@@ -4502,6 +4532,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SeparatedImages_LaterCompleteFrameIsGeneratedBeforeAdoption()
     {
@@ -4579,6 +4610,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_CandidateSinkRollbackRetainsOldPixelsButOnlyReissuesAtLatestTarget()
     {
@@ -4680,6 +4712,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_PublicWheelUsesAcceptedReadyImageWhileNewTilesArePending()
     {
@@ -4792,6 +4825,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -5197,6 +5231,7 @@ public sealed partial class D1PresentationAdapterTests
             new ViewportMetrics(new SizeD(120, 90), 1.75)), out _, allowExtendedZoom: true));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanBuffer_BackgroundGenerationRetainsVisibleOldImageWhenReverseDragLeavesResultOffscreen()
     {
@@ -5298,6 +5333,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("release")]
     [InlineData("new-generation")]
@@ -5478,6 +5514,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanBuffer_BackgroundGenerationKeepsGrabbedGeometryUnderPointerAcrossHandoff()
     {
@@ -5588,6 +5625,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BufferedGeneration_WhileBlockedOnWorker_RetainedPreviewStillDraws()
     {
@@ -5709,6 +5747,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -5815,6 +5854,7 @@ public sealed partial class D1PresentationAdapterTests
             identity with { InvalidationSequence = adapter.SessionForTesting.InvalidationSequence });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanBufferRequest_HoldsVisiblePixelsWithoutAdoptingOldCandidate()
     {
@@ -5915,6 +5955,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -6011,6 +6052,7 @@ public sealed partial class D1PresentationAdapterTests
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.ReturnType);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void A2_ModeExclusivityVacantRecreateAndCanonicalBoundsAreExact()
     {
@@ -6051,6 +6093,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_A4_ApplyMapsAtomicSnapshotToOneMultiSourceSessionAndCorrectsEqualRevision()
     {
@@ -6104,6 +6147,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_CameraZoomAndViewportOnlyUpdatesUseOneCorrelatedSubmission()
     {
@@ -6226,6 +6270,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -6300,6 +6345,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_FailedViewportApplyAllowsNewerCameraCorrectionWithoutSameRevisionRetry()
     {
@@ -6362,6 +6408,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -6439,6 +6486,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_ReentrantNewerContentApplyWinsOverOlderApply()
     {
@@ -6496,6 +6544,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_ReentrantStaleApplyCannotSupersedeNewerApply()
     {
@@ -6551,6 +6600,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_ReentrantStopInvalidatesInFlightOlderApply()
     {
@@ -6626,6 +6676,7 @@ public sealed partial class D1PresentationAdapterTests
             BindingFlags.Static | BindingFlags.NonPublic));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_AdapterOwnedSessionMatchesDirectMultiSourcePointAndLineNormalization()
     {
@@ -6689,6 +6740,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_AdapterAndDirectSessionsRenderPointAndLineTextInExpectedRegions()
     {
@@ -6794,6 +6846,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -7128,6 +7181,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_A7_DeterministicAdmissionRejectsEveryStaleIdentityAndOwnsEveryFrameExactlyOnce()
     {
@@ -7229,6 +7283,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_EarlyNewGenerationInvalidationSurvivesApplyWhileOldGenerationIsRejected()
     {
@@ -7295,6 +7350,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_QueuedInvalidationRejectsChangedRevisionWithinSameRunningGeneration()
     {
@@ -7357,6 +7413,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_StaleAndPostStopInvalidationsAreRejectedBeforeUiDelivery()
     {
@@ -7414,6 +7471,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_ReverseInputUsesOneSequenceSuppressesApplyAndExhaustionNeverWraps()
     {
@@ -7465,6 +7523,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_A8_DetachDoesNotStopModelAndControlFirstDisposeIsIdempotent()
     {
@@ -7500,6 +7559,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_A7_ContentReplacementAndDetachRetainOnlyTheLatestAdmissibleFrame()
     {
@@ -7564,6 +7624,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_StopThenStartRebuildsTheSameContentWithANewSessionGeneration()
     {
@@ -7614,6 +7675,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_EqualRevisionRunningCorrectionRebuildsRetiredContent()
     {
@@ -7656,6 +7718,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_AcceptedFrameLifetimeSeparatesOwnerAndPresentationRefs()
     {
@@ -7714,6 +7777,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_ReadyImageLookupDoesNotGenerateOrWaitAndUsesExistingReferenceLifetime()
     {
@@ -7770,6 +7834,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_TransferFailureReleasesProvisionalPresentationAndOwnerRefs()
     {
@@ -7832,6 +7897,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_RenderStageCallbackFaultIsBoundedAfterAcceptedSwap()
     {
@@ -7877,6 +7943,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_ProductionNextFrameRendersPixelAndRetiresUnstartedOldOwner()
     {
@@ -7953,6 +8020,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_ProductionRetireDisposesCapturedUnstartedOwnerExactlyOnce()
     {
@@ -8007,6 +8075,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_LegacyOperationCaptureRendersSameInstanceAfterRetire()
     {
@@ -8089,6 +8158,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_LegacyOperationRenderDisposeRaceReleasesPresentationAfterRender()
     {
@@ -8205,6 +8275,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_AttributionSnapshotHandlersContinueAfterThrowingHandler()
     {
@@ -8238,6 +8309,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_LegacyOperationNextFrameAdoptsNewHolderWhileOldReferenceRendersAfterRetire()
     {
@@ -8349,6 +8421,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_LegacyOperationDisposeAfterRetireIsIdempotent()
     {
@@ -8419,6 +8492,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A1_U3_ThreeAcceptedReplacementsRetireEachOwnerAndBoundLifetime()
     {
@@ -8528,6 +8602,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_ProductionTransferFailureRetainsOldOwnerAndCleansItOnNextAdmission()
     {
@@ -8800,6 +8875,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A6_LegacyRenderObserverKeepsTheFirstFaultAcrossMapAndAttributionStages()
     {
@@ -8864,6 +8940,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_P9_2_SinkReentryKeepsAcceptedTupleAndDefersNextCandidate()
     {
@@ -8989,6 +9066,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A2_U3_DetachActiveTransactionRetiresCandidateAndKeepsPreviousOwner()
     {
@@ -9075,6 +9153,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -9200,6 +9279,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_P9_2_TransferHookDesiredUpdateRejectsStaleCandidateAndRetriesLatest()
     {
@@ -9328,6 +9408,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_P9_2_SinkFailureRollsBackEveryAcceptedColumnAndAttributionQueue()
     {
@@ -9417,6 +9498,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_ViewportFeedbackEmitsOnlyForAChangedAcceptedOrTentativeValue()
     {
@@ -9478,6 +9560,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(0.5, 0.25)]
     [InlineData(-2.0, -0.5)]
@@ -9518,6 +9601,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task LiveWheelFractionDoesNotSubmitAndNormalReleaseKeepsOnlyPostPressRemainder() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -9558,6 +9642,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { window.Close(); await control.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_SamePositionDragStillSubmitsAndReleaseEndsAfterTheLastRequest()
     {
@@ -9594,6 +9679,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_ActualPointerWheelAndLifecycleSuppressionUseOneAdapterSequence()
     {
@@ -9654,6 +9740,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanPreview_MovesAcceptedPixelsBeforeSubmittingFinalCamera()
     {
@@ -9723,6 +9810,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FrameTrace_OptInKeepsFrameAdoptionAndDrawPipelineCorrelated()
     {
@@ -9826,6 +9914,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FrameTrace_RetainedPreviewDecisionIdentifiesAbsentCandidateWithoutChangingState()
     {
@@ -9900,6 +9989,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("different-zoom-retained")]
     [InlineData("offscreen-current-candidate")]
@@ -9908,6 +9998,7 @@ public sealed partial class D1PresentationAdapterTests
         CheckR0_FrameTraceTogglePreservesRetainedPreviewOutcome(scenario);
 
     // The same-zoom preview sometimes differs at the first pixel of row 192 between trace runs.
+    [Trait("Category", "E2E")]
     [Trait("Category", "SlowRunnerSuspect")]
     [Theory]
     [InlineData("same-zoom-composite")]
@@ -10005,6 +10096,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CompositeMessage_KeepsOldPairUntilAppliedThenDrawsNewPair()
     {
@@ -10071,6 +10163,7 @@ public sealed partial class D1PresentationAdapterTests
             });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FrameTrace_MissingSkiaSkipRetainsAcceptedAndPreviewKinds()
     {
@@ -10107,6 +10200,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FrameTrace_DisposedSkipRetainsAcceptedAndPreviewKinds()
     {
@@ -10149,6 +10243,7 @@ public sealed partial class D1PresentationAdapterTests
     }
 
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FrameTrace_RingOverwritesOldestAndKeepsEveryOutputLineBounded()
     {
@@ -10181,6 +10276,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FrameTrace_TransferExceptionsAreClassifiedAndStdoutFailureDoesNotEscapeDispose()
     {
@@ -10244,6 +10340,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanBuffer_RevealsPreparedOffscreenGeometryWithoutAVisibleCameraRequest()
     {
@@ -10292,6 +10389,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("release")]
     [InlineData("complete")]
@@ -10510,6 +10608,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -10669,6 +10768,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FrameTrace_OffscreenFallbackDecisionMatchesCurrentCandidateDisplay()
     {
@@ -10759,6 +10859,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanBuffer_FallbackPreservesRequestedCenterWhenVisualCenterDiffersAcrossZooms()
     {
@@ -10817,6 +10918,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("stop")]
     [InlineData("resize")]
@@ -10974,6 +11076,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanPreviewCandidate_ExpiredFallbackDoesNotRestoreAcceptedPixels()
     {
@@ -11086,6 +11189,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanPreviewCandidate_RechecksCaptureAndHandoffAndSurvivesSinkThrow()
     {
@@ -11208,6 +11312,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanBuffer_RecenterRefreshesPreviewWithoutPublishingIntermediateCamera()
     {
@@ -11333,6 +11438,7 @@ public sealed partial class D1PresentationAdapterTests
         // This proves a merge property, not the source of real label changes.
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanRelease_KeepsTranslatedPreviewWhileRefreshedTilesAreIncomplete()
     {
@@ -11468,6 +11574,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanPreview_AddsTilesThatFinishWhileThePointerIsStillDown()
     {
@@ -11523,6 +11630,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanRelease_AtFractionalMapCameraEventuallyAdmitsFinalFrame()
     {
@@ -11567,6 +11675,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -11759,6 +11868,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ZoomOutAfterPendingPan_SwitchesFromMovedPreviewToDifferentZoomPixels()
     {
@@ -11879,6 +11989,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ZoomReturnAfterLargePendingPan_KeepsIncompletePixelsInVisualPreviewCoordinates()
     {
@@ -12072,6 +12183,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanDuringPendingZoom_DoesNotCompositeDifferentZoomProgress()
     {
@@ -12261,6 +12373,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -12581,6 +12694,7 @@ public sealed partial class D1PresentationAdapterTests
         Assert.InRange(Math.Abs(expectedCenter.Latitude - actual.Center.Latitude), 0, 1e-6);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("stop")]
     [InlineData("resize")]
@@ -12701,6 +12815,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PendingZoomPreview_StaleCandidateCannotReplaceMovedPixels()
     {
@@ -12849,6 +12964,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RapidAdapterWheelOutIn_RestoresRequestedCameraBeforeApply()
     {
@@ -12888,6 +13004,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RapidAdapterWheel_KeepsLatestRequestAcrossOldApplyAndExternalCamera()
     {
@@ -12942,6 +13059,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RapidAdapterWheel_DirectModelCameraUpdateSupersedesPendingWheel()
     {
@@ -12979,6 +13097,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RapidAdapterWheel_DetachRejectsInputAndZoomClampKeepsSequence()
     {
@@ -13170,6 +13289,7 @@ public sealed partial class D1PresentationAdapterTests
         Assert.Equal(0, budget.Used);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_AllCenterZoomIngressPathsAreReverseOnlyAndBoundsRollback()
     {
@@ -13238,6 +13358,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_UnclaimedAndVacantCameraAreTentativeUntilFirstAuthoritativeApply()
     {
@@ -13284,6 +13405,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_AttachedUnclaimedCameraRemainsTentativeUntilAuthoritativeApply()
     {
@@ -13338,6 +13460,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void A5_TentativeCameraSynchronizesWhenLegacyIsClaimed()
     {
@@ -13364,6 +13487,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_InputHandlerReentryUsesTheSameSequenceAndThrowDoesNotStopLaterHandlers()
     {
@@ -13404,6 +13528,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_AllDisposeWaitersShareCleanupAndCallbackReentryDoesNotDeadlock()
     {
@@ -13439,6 +13564,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_ControlAndModelDisposeWaitForTheSameAdapterCleanup()
     {
@@ -13472,6 +13598,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_StaleFrameIsDisposedExactlyOnceOutsideTheAdapterGateWithReentry()
     {
@@ -13520,6 +13647,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_ContentRetiredAfterFrameAcquisitionIsDisposedExactlyOnceOutsideTheAdapterGate()
     {
@@ -13566,6 +13694,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void P2_LegacyPropertiesRejectNullAndNonNullSettersAfterAdapterClaim()
     {

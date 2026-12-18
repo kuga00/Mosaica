@@ -16,6 +16,7 @@ public sealed partial class SessionOverlapPanTests
 {
     private static readonly TileId A = new(14, 8192, 8192), B = new(14, 8193, 8192), C = new(14, 8194, 8192);
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("off")]
     [InlineData("multi")]
@@ -31,6 +32,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.All(fixture.Session.BranchesForTesting, branch => Assert.DoesNotContain(branch, branches));
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -120,6 +122,7 @@ public sealed partial class SessionOverlapPanTests
         finally { saved?.Dispose(); }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -254,6 +257,7 @@ public sealed partial class SessionOverlapPanTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(4, false)]
     [InlineData(4, true)]
@@ -345,6 +349,7 @@ public sealed partial class SessionOverlapPanTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -519,6 +524,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal(SKColors.White, ap.GetPixel(sampleX, 0));
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -593,6 +599,7 @@ public sealed partial class SessionOverlapPanTests
         finally { release.Set(); releasePan.Set(); fixture.ReleaseC.TrySetResult(); }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -627,6 +634,7 @@ public sealed partial class SessionOverlapPanTests
         await fixture.Ready();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -656,6 +664,7 @@ public sealed partial class SessionOverlapPanTests
         finally { await fixture.DisposeAsync(); }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -672,6 +681,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.NotSame(branch, Assert.Single(fixture.Session.BranchesForTesting));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task OverlapPanAddsOnlyCAndItsMonitorDeliversAfterThePanEvent()
     {
@@ -791,6 +801,7 @@ public sealed partial class SessionOverlapPanTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -819,6 +830,7 @@ public sealed partial class SessionOverlapPanTests
         await fixture.Ready();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -855,6 +867,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal(At(finalLeft), current.Viewport);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

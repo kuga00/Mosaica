@@ -9,6 +9,7 @@ using Xunit.Abstractions;
 namespace Mosaica.Rendering.Skia.Tests;
 
 /// <summary>Test-only: one fill layer, fixed zoom 2/DPI 1, no symbols or I/O.</summary>
+[Collection("SharedHookSerial")]
 public sealed partial class TilePanReuseTests(ITestOutputHelper output)
 {
     [Theory]
@@ -457,6 +458,7 @@ public sealed partial class TilePanReuseTests(ITestOutputHelper output)
         prepared.ThrowIfDisposed();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("null")]
     [InlineData("disposed")]
@@ -647,6 +649,7 @@ public sealed partial class TilePanReuseTests(ITestOutputHelper output)
            "paint":{"fill-color":"#0000ff","fill-opacity":0.5,"fill-outline-color":"rgba(0,0,0,0)"}}]}
         """);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CoordinatorLeasesShareRetainedLayerImagesWithoutTransferringOwnership()
     {

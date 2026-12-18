@@ -8,6 +8,7 @@ using Mosaica.Style;
 
 namespace Mosaica.Hosting.Skia.Tests;
 
+[Collection("MultiSourceMapSessionSerial")]
 public sealed class HeadlessRenderTests
 {
     [Fact]
@@ -21,6 +22,7 @@ public sealed class HeadlessRenderTests
         Assert.False(surface.IsFaulted);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyFrameOwnsItsLeasePastSessionDispose()
     {
@@ -96,6 +98,7 @@ public sealed class HeadlessRenderTests
         frame.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RenderUsesCapturedFrameWithoutReacquiringRuntimePermit()
     {
@@ -151,6 +154,7 @@ public sealed class HeadlessRenderTests
         frame.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -246,6 +250,7 @@ public sealed class HeadlessRenderTests
         Assert.True(nonBackground > 0);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("BeginFrame")]
     [InlineData("DrawTile")]
@@ -309,6 +314,7 @@ public sealed class HeadlessRenderTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A2_MapFrameConstructorFailureIsAControlAndNotFrameUnavailable()
     {
@@ -351,12 +357,14 @@ public sealed class HeadlessRenderTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_SameHostingFrameAcquisitionsKeepIndependentExactPresentationLeases()
     {
         await RunSameHostingFrameLeaseScenarioAsync(includeRejectedPair: true);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_SameHostingFrameLeaseScenarioIsDeterministicForOneHundredInProcessIterations()
     {
@@ -366,6 +374,7 @@ public sealed class HeadlessRenderTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_AndRetiredRuntimeCallbackRemainIsolatedInBothAdjacentOrders()
     {
@@ -382,6 +391,7 @@ public sealed class HeadlessRenderTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("null", 1)]
     [InlineData("null", 2)]
@@ -483,6 +493,7 @@ public sealed class HeadlessRenderTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("none")]
     [InlineData("before")]
@@ -1168,6 +1179,7 @@ public sealed class HeadlessRenderTests
         int BundleCount,
         PresentationFrameBundle Bundle);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_PresentationCapacityReturnsRenderableFrameWithNullLeaseAndNoFallbackDiagnostics()
     {
@@ -1263,6 +1275,7 @@ public sealed class HeadlessRenderTests
         Assert.Equal(1, frame.DisposeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ThrowingFrameObserverDoesNotBreakFrameOwnership()
     {
@@ -1285,6 +1298,7 @@ public sealed class HeadlessRenderTests
         frame!.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FramePermitRejectsForeignThreadEvenWhileActive()
     {
@@ -1303,6 +1317,7 @@ public sealed class HeadlessRenderTests
         permit!.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TwoFramePermitsRetainExternalRuntimeUntilBothRelease()
     {
@@ -1368,6 +1383,7 @@ public sealed class HeadlessRenderTests
         public void Report(RuntimeDiagnosticEvent @event) { }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A9_PromotionOwnsOneSharedTokenAcrossConcurrentFrameAcquisition()
     {
@@ -1384,6 +1400,7 @@ public sealed class HeadlessRenderTests
         Assert.Equal(0, token.CommitClaimCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A9_FailedBuildAttemptDoesNotAcquirePreparedLease()
     {
@@ -1405,6 +1422,7 @@ public sealed class HeadlessRenderTests
         foreach (var owner in owners) owner.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A9_SixteenRetiringTokensSuppressSeventeenthAndDrainReadmitsExactlyOnce()
     {
@@ -1448,6 +1466,7 @@ public sealed class HeadlessRenderTests
         foreach (var owner in owners.Skip(1)) owner.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A9_ReadmissionQueueRejectionCleansTicketAndAdmitsSynchronously()
     {
@@ -1471,6 +1490,7 @@ public sealed class HeadlessRenderTests
         foreach (var owner in owners.Skip(1)) owner.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A9_ReadmissionQueueThrowAfterRetainCleansTicketAndOldActionIsNoOp()
     {
@@ -1501,6 +1521,7 @@ public sealed class HeadlessRenderTests
         foreach (var owner in owners.Skip(1)) owner.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A9_NewReadmissionTicketWinsWhenRetainedOldAndNewActionsRunInReverse()
     {
@@ -1545,6 +1566,7 @@ public sealed class HeadlessRenderTests
         foreach (var owner in owners.Skip(2)) owner.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A9_DisposeBeforeQueuedReadmissionMakesWorkerNoOp()
     {
@@ -1571,10 +1593,12 @@ public sealed class HeadlessRenderTests
         await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task S8c2_A9_MaxReadmissionTicketDoesNotWrapAndExhaustedDrainAdmitsOnce() =>
         RunMaxReadmissionTicketScenarioAsync(iteration: 0);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A9_MaxReadmissionTicketScenario_IsDeterministicAcrossFreshSessions()
     {
@@ -1831,6 +1855,7 @@ public sealed class HeadlessRenderTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A9_ReadmissionProbeDoesNotClassifyConcurrentOutsideTask()
     {
@@ -2004,6 +2029,7 @@ public sealed class HeadlessRenderTests
     private sealed record ReadmissionProbeFailureObservation(
         long Sequence, string Phase, Exception Exception, string ExceptionType, string Message);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task S8c2_A6_AllNoDataPromotionCommitsEmptyPhaseWithoutFrameOrPermitLeak()
     {

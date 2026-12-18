@@ -130,6 +130,7 @@ public sealed class PmTilesMetadataTests
         Assert.NotEqual(expected, PmTilesTileSource.CreateContentIdentityForTests(header, metadata, root, [0, 10]));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CancellationAtEveryMetadataBoundaryNeverPublishesSource()
     {

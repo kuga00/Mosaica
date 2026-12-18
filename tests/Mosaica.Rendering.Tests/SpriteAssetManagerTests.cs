@@ -172,6 +172,7 @@ public sealed class SpriteAssetManagerTests
         Assert.Equal([7, 8, 9, 255], slice.PremultipliedRgba.ToArray());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_P9_7b1_RatioRetentionIsBoundedAndReleasedExactlyOnce()
     {
@@ -246,6 +247,7 @@ public sealed class SpriteAssetManagerTests
         Assert.Single(diagnostics.Items);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A8_SameRatioConcurrentLoadsShareOnePairAndDifferentRatiosDoNot()
     {
@@ -280,6 +282,7 @@ public sealed class SpriteAssetManagerTests
         Assert.False(manager.TryGetFailure(SpritePixelRatio.TwoX, out _));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A9_EnsureQueuesBackgroundEvenForCompletedResolver()
     {
@@ -294,6 +297,7 @@ public sealed class SpriteAssetManagerTests
         Assert.Equal(SpriteLoadResultKind.Ready, (await manager.LoadAtlasAsync(SpritePixelRatio.OneX, CancellationToken.None)).Kind);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_DisposeDuringBeforeFlightStartPreventsResolverAndReleasesLedger()
     {
@@ -324,6 +328,7 @@ public sealed class SpriteAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_DisposeDuringJsonParsePermitPreventsPngResolverAndClearsCharges()
     {
@@ -361,6 +366,7 @@ public sealed class SpriteAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_DisposeDuringPngDecodePermitPreventsReadyPublicationAndClearsCharges()
     {
@@ -398,6 +404,7 @@ public sealed class SpriteAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_DisposeBeforePhaseReservationDoesNotPublishPhaseCharge()
     {
@@ -436,6 +443,7 @@ public sealed class SpriteAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_PhaseReservationRejectsStaleIdentityAndDisposedControlBeforeObserver()
     {
@@ -473,6 +481,7 @@ public sealed class SpriteAssetManagerTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A9_CallerCancellationDoesNotCancelSharedResolver()
     {
@@ -490,6 +499,7 @@ public sealed class SpriteAssetManagerTests
         Assert.Equal(1, resolver.JsonCalls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A9_MemoryObserverShowsFoundRetentionAndBoundedCleanup()
     {
@@ -513,6 +523,7 @@ public sealed class SpriteAssetManagerTests
             && snapshot.JsonFoundCharge == 0 && snapshot.PngFoundCharge == 0 && snapshot.WorkingCharge == 0);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A9_TwoRatioQueueIsExplicitFifoAndNextWaiterStartsAfterCleanup()
     {
@@ -552,6 +563,7 @@ public sealed class SpriteAssetManagerTests
             && snapshot.PngFoundCharge == 0 && snapshot.WorkingCharge == 0);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A10_EpochExhaustedRejectsQueuedPermitFlightWithoutResolver()
     {
@@ -579,6 +591,7 @@ public sealed class SpriteAssetManagerTests
         Assert.Equal(SpriteAssetManagerControlState.EpochExhausted, manager.GetControlState());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_NonCooperativeJsonAfterDisposeDoesNotStartPng()
     {
@@ -597,6 +610,7 @@ public sealed class SpriteAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_ReadyRetainedObserverReentryReleasesLedgerExactlyOnce()
     {
@@ -675,6 +689,7 @@ public sealed class SpriteAssetManagerTests
         Assert.Single(diagnostics.Items);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A9_JsonAdmissionRejectsValidOverLimitBeforeDecodeAndUnblocksFifoAfterDiagnostic()
     {
@@ -733,6 +748,7 @@ public sealed class SpriteAssetManagerTests
         Assert.Single(diagnostics.Items);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A9_PngAdmissionRejectsValidOverLimitBeforeDecodeAndUnblocksFifoAfterDiagnostic()
     {
@@ -851,6 +867,7 @@ public sealed class SpriteAssetManagerTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_InvalidateCallbackReentryDoesNotDuplicateCallbackOrRetainedRelease()
     {
@@ -871,6 +888,7 @@ public sealed class SpriteAssetManagerTests
         Assert.True(manager.LifetimeDisposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_DisposeAbsorbsCancellationCallbackAggregateAndReleasesPendingFlight()
     {
@@ -885,6 +903,7 @@ public sealed class SpriteAssetManagerTests
         await manager.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A10_MaxValueFailureIsStoredAndExhaustsOnlyNewRatio()
     {
@@ -973,6 +992,7 @@ public sealed class SpriteAssetManagerTests
         Assert.Equal(2UL, snapshot.FailureEpoch);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A11_DisposeEndsPendingAndIsIdempotent()
     {

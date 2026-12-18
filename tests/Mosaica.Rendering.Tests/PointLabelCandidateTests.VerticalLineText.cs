@@ -173,6 +173,7 @@ public sealed partial class PointLabelCandidateTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

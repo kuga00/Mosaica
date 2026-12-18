@@ -13,6 +13,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 /// </summary>
 public sealed class P9SessionPerformanceTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_2_SingleExactCameraAndMetricsDuplicateIsAStateAndSubmissionNoOp()
     {
@@ -60,6 +61,7 @@ public sealed class P9SessionPerformanceTests
         Assert.Equal(0, Volatile.Read(ref invalidations));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_2_SingleFractionalCameraKeepsCoverageButPublishesCurrentViewport()
     {
@@ -103,6 +105,7 @@ public sealed class P9SessionPerformanceTests
         Assert.Equal(beforeTarget, session.TargetPlacementsForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_2_SingleCoverageChangeSubmitsNewCoverageAndRetainsCurrentCamera()
     {
@@ -142,6 +145,7 @@ public sealed class P9SessionPerformanceTests
         Assert.Equal(nextCamera, frame.Viewport.Camera);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_2_SingleExactCameraDuplicateDoesNotSuppressCompletionInvalidation()
     {
@@ -176,6 +180,7 @@ public sealed class P9SessionPerformanceTests
         Assert.Equal(1, Volatile.Read(ref count));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_2_MultiExactViewportDuplicateIsAStateAndSubmissionNoOp()
     {
@@ -214,6 +219,7 @@ public sealed class P9SessionPerformanceTests
         Assert.Equal(0, Volatile.Read(ref invalidations));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_2_MultiFractionalViewportPublishesNewGenerationWithCurrentViewport()
     {
@@ -263,6 +269,7 @@ public sealed class P9SessionPerformanceTests
             .ToArray());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_2_MultiViewportChangeAllowsAVisibleNullDuringNewGeneration()
     {

@@ -436,6 +436,7 @@ public sealed class HttpRangeReaderTests
         Assert.Equal(3, await reader.GetLengthAsync(CancellationToken.None));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Concurrent_first_responses_with_different_lengths_have_one_loser()
     {
@@ -552,6 +553,7 @@ public sealed class HttpRangeReaderTests
             () => bodyReader.ReadAsync(0, new byte[1], bodyCancellation.Token).AsTask());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task Body_timeout_is_wrapped_and_body_caller_cancellation_propagates()
     {

@@ -13,6 +13,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class RetainedTileLayerFrameTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("multi-source")]
     [InlineData("image-budget")]
@@ -70,6 +71,7 @@ public sealed class RetainedTileLayerFrameTests
         finally { MultiSourceMapFrame.RenderStageObserverForTesting = previous; }
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -183,10 +185,12 @@ public sealed class RetainedTileLayerFrameTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyHostingItemsFeedRetainedPresentationWithoutReselectingCoverage()
         => await VerifyPresentation(integrated: false);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ExplicitRetainedRenderMatchesDefaultAndRestoresGateAfterBudgetFailure()
         => await VerifyPresentation(integrated: true);

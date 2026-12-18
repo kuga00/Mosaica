@@ -47,6 +47,7 @@ public sealed class MapStyleEntryTests
         finally { File.Delete(path); }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task NetworkRequestsExactlyVisibleTileCoverage()
     {
@@ -72,6 +73,7 @@ public sealed class MapStyleEntryTests
         Assert.Equal(expected, requests.Order());
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -110,6 +112,7 @@ public sealed class MapStyleEntryTests
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -147,6 +150,7 @@ public sealed class MapStyleEntryTests
             finally { window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -208,6 +212,7 @@ public sealed class MapStyleEntryTests
             finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task MapControl_ClearingInactiveStyleUriDoesNotCancelParsedStyle() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

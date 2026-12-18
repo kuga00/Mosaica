@@ -117,6 +117,7 @@ public sealed class RuntimeDiagnosticCollectorTests
         Assert.Equal(1, throwingSink.Attempts);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_SinkReentryCanSnapshotAndRecordSameAndDifferentKeysWithoutDeadlock()
     {
@@ -139,6 +140,7 @@ public sealed class RuntimeDiagnosticCollectorTests
         Assert.Equal(1, entries.Single(entry => entry.Diagnostic.JsonPath.EndsWith("icon-image", StringComparison.Ordinal)).NotificationCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void A3_NotificationCountIsZeroDuringCallbackAndOneAfterSuccessfulReturn()
     {
@@ -178,6 +180,7 @@ public sealed class RuntimeDiagnosticCollectorTests
         Assert.Equal(1, entry.NotificationCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_SnapshotCanRunConcurrentlyWithFiniteDifferentKeys()
     {

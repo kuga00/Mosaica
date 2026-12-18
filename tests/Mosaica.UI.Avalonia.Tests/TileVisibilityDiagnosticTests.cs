@@ -583,6 +583,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CoverageCameraTracksSubmissionsButNotCameraOnlyMoves()
     {
@@ -618,6 +619,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LateOptInRetainsCoverageCameraUntilTheNextSubmission()
     {
@@ -811,6 +813,7 @@ public sealed class TileVisibilityDiagnosticTests
         Assert.Throws<NotSupportedException>(() => list.Clear());
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ControllerPublishesNoDataOutcomeAndClearsWhenDisabled()
     {
@@ -850,6 +853,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyTransitionsThroughAwaitingDrawPlanToIncluded()
     {
@@ -899,6 +903,7 @@ public sealed class TileVisibilityDiagnosticTests
     // On a real map the camera keeps moving, so a coverage submission lands
     // between frames. The diagnostic must still report what the frame drew,
     // rather than being reset back to "awaiting" forever.
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task IncludedSurvivesRepeatedSubmitAndFrameCycles()
     {
@@ -973,6 +978,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FreshBoundariesDoNotCarryPreviousDrawObservation()
     {
@@ -1021,6 +1027,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SupersededPollCannotPublishIntoNewHandle()
     {
@@ -1061,6 +1068,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SupersededReadyMonitorCannotPublishIntoNewHandle()
     {
@@ -1099,6 +1107,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyWithoutFrameStopsFakeTimePoll()
     {
@@ -1130,6 +1139,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LateOptInCapturesExistingTerminalAndReadyOutcomes()
     {
@@ -1166,6 +1176,7 @@ public sealed class TileVisibilityDiagnosticTests
         await readyController.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PollUsesFakeTimeAndStopsAfterPendingDisappears()
     {
@@ -1220,6 +1231,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RepeatedVisibilityResetsReachPollQuiescence()
     {
@@ -1253,6 +1265,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DiagnosticsOffDoesNotCaptureOrPublish()
     {
@@ -1284,6 +1297,7 @@ public sealed class TileVisibilityDiagnosticTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task MapControlAppliesIncreasingRevisionsForTheCurrentHandle() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -1329,6 +1343,7 @@ public sealed class TileVisibilityDiagnosticTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task MapControlAppliesTheLatestNotificationAfterQueuedPublishes() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -1375,6 +1390,7 @@ public sealed class TileVisibilityDiagnosticTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ControllerFiltersTileVisibilityNotificationsByEpochHandleAndDispose()
     {
@@ -1422,6 +1438,7 @@ public sealed class TileVisibilityDiagnosticTests
             new TileVisibilityNotification(disposedEpoch, long.MaxValue, handle, snapshot)));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task MapControlKeepsWatermarkAcrossDetachAndRejectsOldNullClear() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -1480,6 +1497,7 @@ public sealed class TileVisibilityDiagnosticTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task MapControlExposesDiagnosticSnapshotThroughAvaloniaProperties() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -1517,6 +1535,7 @@ public sealed class TileVisibilityDiagnosticTests
     // Publishing a diagnostic must not ask for a frame. A frame publishes another
     // diagnostic, so invalidating here would spin: the report would drive the very
     // rendering it exists to observe, and no tile would ever hold a stable state.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DiagnosticPublishDoesNotRequestAFrame() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

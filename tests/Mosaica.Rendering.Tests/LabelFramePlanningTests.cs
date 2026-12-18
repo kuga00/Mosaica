@@ -11,6 +11,7 @@ using Mosaica.Style;
 
 namespace Mosaica.Rendering.Tests;
 
+[Collection("P0cD3Serial")]
 public sealed class LabelFramePlanningTests
 {
     [Fact]

@@ -7,6 +7,7 @@ using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia.Tests;
 
+[Collection("SharedHookSerial")]
 public sealed class DeviceSpaceFallbackTests
 {
     [Fact]
@@ -84,6 +85,7 @@ public sealed class DeviceSpaceFallbackTests
         Assert.True(IsDisposed(clone));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ConcurrentExtremeWidthDrawKeepsOriginalPathUnchangedAndDisposesClones()
     {

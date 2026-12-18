@@ -7,6 +7,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed partial class SessionOverlapPanTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ZoomT1_FractionalZoomReusesRuntimeCoordinatorAndTiles()
     {
@@ -31,6 +32,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal(before.OrderBy(item => item.Key.X), fixture.Fetches.OrderBy(item => item.Key.X));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ZoomT2_CrossingDataZoomAndReturningReusesOffscreenReadyTiles()
     {
@@ -67,6 +69,7 @@ public sealed partial class SessionOverlapPanTests
             fixture.Fetches.Where(item => item.Key.Z == 14).OrderBy(item => item.Key.X));
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("multiple")]
     [InlineData("binding")]
@@ -103,6 +106,7 @@ public sealed partial class SessionOverlapPanTests
         if (condition == "binding") Assert.Empty(session.BranchesForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ZoomT4_ReevaluatesLabelSizeAndNotifiesWhenNewGlyphArrives()
     {
@@ -141,6 +145,7 @@ public sealed partial class SessionOverlapPanTests
             && candidate.LabelPlanForTesting.Placements.Any(IsLate));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ZoomT5_LoadCompletionInvalidatesCurrentGenerationAfterTransition()
     {
@@ -160,6 +165,7 @@ public sealed partial class SessionOverlapPanTests
         Assert.All(frame.Items, item => Assert.Equal(15, item.Placement.Tile.Z));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ZoomT6_RetainedSubmissionFailureLeavesRequestUnchanged()
     {
@@ -187,6 +193,7 @@ public sealed partial class SessionOverlapPanTests
         using var frame = await ZoomFrame(session, candidate => candidate.IsComplete && candidate.Viewport == next);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ZoomT7_OffscreenOtherZoomTilesOnlyDrawAsAllowedParentFallback()
     {

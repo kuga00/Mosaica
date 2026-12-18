@@ -21,6 +21,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 /// resolved text/icon plan, render surface, and draw order. Only ownership of
 /// the frame snapshot differs.
 /// </summary>
+[Collection("MultiSourceMapSessionSerial")]
 public sealed class PerformanceProtocolTests(ITestOutputHelper output)
 {
     private const int DefaultIterationsPerBatch = 300;
@@ -37,6 +38,7 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
     private static readonly IReadOnlyList<bool> AbabOrder = [true, false];
     private static readonly IReadOnlyList<bool> BabaOrder = [false, true];
 
+    [Trait("Category", "E2E")]
     [Fact(Skip = "Manual performance protocol; run explicitly when a fresh measurement is requested.")]
     public async Task ReleaseCommonCoreProtocol_ABABThenBABA_TwoIndependentRuns()
     {
@@ -123,6 +125,7 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         Assert.ThrowsAny<ArgumentException>(() => ManualProtocolOptions.Parse(iterations, batches));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CapturedFrameRendersResolvedLabelsAfterSessionDispose()
     {
@@ -159,6 +162,7 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         Assert.Contains("DrawLabels", stages);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A7_ManualIterationConfigurationDoesNotChangeFrameSemantics()
     {
@@ -169,6 +173,7 @@ public sealed class PerformanceProtocolTests(ITestOutputHelper output)
         Assert.True(lower.Stages.SequenceEqual(representative.Stages));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A4_ShortProbeObservesAbabBabaAndSymmetricFrameContract()
     {

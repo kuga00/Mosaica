@@ -13,6 +13,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("single")]
     [InlineData("overtake")]
@@ -163,6 +164,7 @@ public sealed partial class D1PresentationAdapterTests
             static bool CentersMatch(WorldXY a, WorldXY b) => Math.Abs(a.X - b.X) < 1 && Math.Abs(a.Y - b.Y) < 1;
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("release")]
     [InlineData("stop")]
@@ -211,6 +213,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Null(f.Adapter.PanBufferGenerationForTesting);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DragPendingCenter_OldPostedCallbackCannotConsumeANewerGesture() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -238,6 +241,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Same(pending, ControlField("_postedPanCenter").GetValue(f.Control));
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DragPendingCenter_WaitsForRasterCleanupThenUsesOnlyTheLatestCenterOnce() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -286,6 +290,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task DragPendingCenter_ReturnToSubmittedCenterCancelsTheOvertakenPosition() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

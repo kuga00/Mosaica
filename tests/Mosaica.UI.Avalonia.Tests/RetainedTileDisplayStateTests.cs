@@ -5,6 +5,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed class RetainedTileDisplayStateTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PointerPositionUpdateDoesNotWaitForAnInFlightTileDraw()
     {

@@ -12,6 +12,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class RetainedTileBufferTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1, true)]
     [InlineData(1, false)]
@@ -73,6 +74,7 @@ public sealed class RetainedTileBufferTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetainedPolicyIsAlwaysPassedToAdapter()
         => await Stage1AcceptanceTests.RunOnUiThread(async () =>

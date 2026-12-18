@@ -8,6 +8,7 @@ using SkiaSharp;
 
 namespace Mosaica.Rendering.Skia.Tests;
 
+[Collection("SharedHookSerial")]
 public sealed class SkiaLabelRenderingTests
 {
     [Fact]
@@ -336,6 +337,7 @@ public sealed class SkiaLabelRenderingTests
         Assert.Contains(events, @event => @event.Label == label && @event.Reason == LabelDiagnosticReason.DrawException);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A13_D9UsesExactLeaseAcrossSameIdInterleaveAndNullLeaseRecordsNothing()
     {
@@ -1428,6 +1430,7 @@ public sealed class SkiaLabelRenderingTests
         Assert.True(surface.IsFaulted);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void A7_WrongThreadDisposedAndFaultedFramesAreRejectedBeforeCanvas()
     {
@@ -2002,6 +2005,7 @@ public sealed class SkiaLabelRenderingTests
             static type => string.Equals(type.Name, "DeferredSkiaLabelRenderer", StringComparison.Ordinal));
     }
 
+    [Trait("Category", "E2E")]
     [OptInEnvironmentFact("MOSAICA_STYLE_FIXTURE")]
     public async Task A10_FixtureResolverManagerCandidatePlannerAndSkiaPngVerticalSlice()
     {
@@ -2115,6 +2119,7 @@ public sealed class SkiaLabelRenderingTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P0cD2_RealManagerReadyPathKeepsVisibleOrderAndCommandIdentity()
     {
@@ -2420,6 +2425,7 @@ public sealed class SkiaLabelRenderingTests
         finally { SkiaTileRenderer.GlyphAtlasSnapshotForTesting = previous; }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LocalGlyphRetiredFrameStillDrawsAfterInvalidationAndShutdown()
     {

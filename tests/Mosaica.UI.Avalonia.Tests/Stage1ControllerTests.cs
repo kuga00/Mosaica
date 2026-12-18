@@ -53,6 +53,7 @@ public sealed class Stage1ControllerTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void MapControlCameraBatchEmitsOneCommittedEvent() =>
         Stage1AcceptanceTests.RunOnHeadlessUi(() =>
@@ -93,6 +94,7 @@ public sealed class Stage1ControllerTests
         }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void MapControlCoercesMercatorLatitudeAndUsesIndependentCameraRange() =>
         Stage1AcceptanceTests.RunOnHeadlessUi(() =>
@@ -158,6 +160,7 @@ public sealed class Stage1ControllerTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StyleNullOnFaultedCoordinatorAdvancesEpochWithoutResubmit()
     {
@@ -233,6 +236,7 @@ public sealed class Stage1ControllerTests
         Assert.False(source.Disposed);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DetachSuppressesLateSourceCompletionAndDrawPlanCreation()
     {
@@ -253,6 +257,7 @@ public sealed class Stage1ControllerTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyNotificationIgnoresCompletionAfterDetach()
     {
@@ -278,6 +283,7 @@ public sealed class Stage1ControllerTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyNotificationIgnoresCompletionAfterSourceChange()
     {
@@ -309,6 +315,7 @@ public sealed class Stage1ControllerTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyNotificationIgnoresCompletionAfterStyleChange()
     {
@@ -366,6 +373,7 @@ public sealed class Stage1ControllerTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyMonitorsDoNotAccumulateAcrossRapidCoverageUpdates()
     {
@@ -393,6 +401,7 @@ public sealed class Stage1ControllerTests
         Assert.Equal(0, controller.PendingReadyMonitorCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RapidSourceChangesObserveShutdownsAndKeepSourcesCallerOwned()
     {
@@ -419,6 +428,7 @@ public sealed class Stage1ControllerTests
         Assert.All(replacements, source => Assert.False(source.Disposed));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task OperationSurvivesSourceChangeBeforeExecution()
     {
@@ -450,6 +460,7 @@ public sealed class Stage1ControllerTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ProductionMapFramePlanUsesHostingFrameOwner()
     {
@@ -479,6 +490,7 @@ public sealed class Stage1ControllerTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task HostingMapFrameOperationDisposesCapturedFrame()
     {
@@ -533,6 +545,7 @@ public sealed class Stage1ControllerTests
         operation.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RenderAndDisposeAreSerializedByOperationGate()
     {

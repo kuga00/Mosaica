@@ -15,6 +15,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -114,6 +115,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("reapply")]
     [InlineData("noop")]
@@ -180,6 +182,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("reapply")]
     [InlineData("noop")]
@@ -236,6 +239,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task B2_ReadySingleReleasesExecutionSlotAndPanWorkerCanStart() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
@@ -295,6 +299,7 @@ public sealed partial class D1PresentationAdapterTests
         }
     });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1, 64, 64)]
     [InlineData(1.5, 64.2, 63.7)]
@@ -390,6 +395,7 @@ public sealed partial class D1PresentationAdapterTests
         Assert.Equal(0, budget.Used);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("stop")]
     [InlineData("dispose")]
@@ -490,6 +496,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task B2_SingleWorkerDoesNotBlockCompositorOrPointerAndStaleResultIsRetired() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -553,6 +560,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

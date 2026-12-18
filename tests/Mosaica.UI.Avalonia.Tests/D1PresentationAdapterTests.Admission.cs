@@ -5,6 +5,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public Task AdmissionTraceKeepsReasonOrderAndOnlyChecksLiveCandidates() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

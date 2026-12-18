@@ -16,6 +16,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 public sealed class NormalMapCompletionTests(ITestOutputHelper output)
 {
     // Real session/decode/pixel regression for the resident asset snapshot boundary.
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("camera")]
     [InlineData("style")]
@@ -125,6 +126,7 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
         output.WriteLine($"change={change}; runtimeChanged=true; completedGlyphFetches={allCalls.Length}; real glyph pixels verified before/after; network=0");
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RecoveryBetweenCaptureAndNotificationDoesNotReportStaleFailure()
     {
@@ -228,6 +230,7 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
             => throw new InvalidOperationException("No sprite in the one-glyph reproduction.");
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("normal")]
     [InlineData("separated-success")]
@@ -393,10 +396,12 @@ public sealed class NormalMapCompletionTests(ITestOutputHelper output)
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SessionDoesNotRequestCapacityExcludedPointText()
         => await VerifyPointTextWorkingSet(useDefaultCapacity: false);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DefaultCapacitySelectsCompletesAndDrawsAll65PointTextRanges()
         => await VerifyPointTextWorkingSet(useDefaultCapacity: true);

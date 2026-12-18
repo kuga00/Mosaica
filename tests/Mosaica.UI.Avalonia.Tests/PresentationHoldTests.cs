@@ -30,6 +30,7 @@ public sealed partial class PresentationHandlerTests
         return handler;
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task HoldKeepsLastDrawnMapUntilAQualifiedReplacementActuallyDrawsWhole() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -73,6 +74,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task HeldDrawLeavesNoHitEvidence() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -96,6 +98,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task NonInputInvalidationEndOrContentChangeDropsTheHeldMap() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -130,6 +133,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task NothingIsPinnedOutsideAHoldAndReclaimClosesAdmissionNow() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -154,6 +158,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task WheelHandoffIsBoundToItsInertiaGateAndWheelAndEndsAtTermination() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -222,6 +227,7 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task AProvisionalImageForTheHoldShowsWithoutEvidenceOrRelease() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {
@@ -264,6 +270,7 @@ public sealed partial class PresentationHandlerTests
 
     // impl-design.md P2-3: the held map moves map-only to the hold camera only
     // when the moved raster still covers the viewport; otherwise it stays put.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task HeldMapMovesMapOnlyWhenTheMovedRasterCoversTheViewport() => Stage1AcceptanceTests.RunOnUiThread(() =>
     {

@@ -14,6 +14,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -147,6 +148,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanAcquisition_NewerSequenceRejectsIssuedFrameAndKeepsBufferForLatest()
     {
@@ -300,6 +302,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -390,6 +393,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanAcquisition_ReleaseHoldDoesNotAdoptOrCompositeAnIncompleteFrame()
     {
@@ -464,6 +468,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("release")]
     [InlineData("press")]
@@ -556,6 +561,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -618,6 +624,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -735,6 +742,7 @@ public sealed partial class D1PresentationAdapterTests
         && Equals(typeof(MapControl).GetField("_lastAcquisition", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(control), adapter.GetAcquisitionRequest());
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanAcquisition_BlockedPlanDoesNotBlockMovedPixelsAndReleasesPermitOnItsThread()
     {
@@ -815,6 +823,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

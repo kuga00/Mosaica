@@ -12,6 +12,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 [Collection("MultiSourceMapSessionSerial")]
 public sealed class SameCoverageSessionTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyPanPreservesMaterialsAndWorkWhileAdvancingRequest()
     {
@@ -52,6 +53,7 @@ public sealed class SameCoverageSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PanRejectsInFlightOldCaptureWithoutMutatingItsBranch()
     {
@@ -80,6 +82,7 @@ public sealed class SameCoverageSessionTests
         Assert.True(current.IsComplete);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("symbol")]
     [InlineData("coverage")]
@@ -97,6 +100,7 @@ public sealed class SameCoverageSessionTests
         await fixture.WaitReady();
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -129,6 +133,7 @@ public sealed class SameCoverageSessionTests
         Assert.Equal(generation + 1, next.Generation);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RuntimeCallbackOnlyAdmitsCommittedCurrentOwnerIncludingAfterPan()
     {

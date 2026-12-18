@@ -188,6 +188,7 @@ public sealed class PlatformArchitectureFreezeTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [WindowsPowerShellFact]
     public void ProbeRunnerResolvesDotNetAndChecksPreflightAndPublishGates()
     {
@@ -290,6 +291,7 @@ public sealed class PlatformArchitectureFreezeTests
 
     }
 
+    [Trait("Category", "E2E")]
     [WindowsPowerShellFact]
     public void A11_DecisionFixtureCoversEveryAllowedBlockedAndInvalidBranch()
     {

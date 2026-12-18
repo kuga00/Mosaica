@@ -208,6 +208,7 @@ public class CachingMvtTileSourceTests
         gate.SetResult(Data()); await Task.WhenAll(first, second);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ConcurrentRequests_ShareOneFlight()
     {
@@ -258,6 +259,7 @@ public class CachingMvtTileSourceTests
         Assert.Equal(1, inner.Calls);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InnerException_RemovesFlightForRetry()
     {

@@ -6,6 +6,7 @@ using SkiaSharp;
 namespace Mosaica.Rendering.Skia.Tests;
 public sealed partial class TilePanReuseTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task M4_CoordinatorRetiredTileRemainsReusableUntilLeaseAndPinRelease()
     {

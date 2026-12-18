@@ -19,6 +19,7 @@ public sealed class StyleRuntimeBindingTests
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.PropertyType);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ControllerKeepsOneRuntimePerBindingGenerationAndRetiresReplacement()
     {
@@ -64,6 +65,7 @@ public sealed class StyleRuntimeBindingTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public void MapControlBindingSynchronizesStyleAndClearsOnExplicitStyleReplacement()
     {
@@ -102,6 +104,7 @@ public sealed class StyleRuntimeBindingTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SourceSwapKeepsGenerationActiveAndCompletesBlockedPrepare()
     {
@@ -156,6 +159,7 @@ public sealed class StyleRuntimeBindingTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BindingReplacementRetiresOldOwnerButNewRuntimePreparesIndependently()
     {
@@ -212,6 +216,7 @@ public sealed class StyleRuntimeBindingTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BindingRetirementWaitsForCoordinatorShutdownAndPinnedTileThenReleasesPayload()
     {
@@ -260,6 +265,7 @@ public sealed class StyleRuntimeBindingTests
         await controller.DisposeAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task MultipleCoordinatorShutdownsIncludingFaultAreObservedAndPruned()
     {
@@ -308,6 +314,7 @@ public sealed class StyleRuntimeBindingTests
         Assert.Equal(0, controller.UncompletedShutdownTaskCount);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetiredGenerationInvalidationsAreSuppressedAtReceiptAndAfterQueuedPost()
     {
@@ -354,6 +361,7 @@ public sealed class StyleRuntimeBindingTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CurrentSessionInvalidationUsesControllerEpochAndRequestsAUiFrame()
     {
@@ -383,6 +391,7 @@ public sealed class StyleRuntimeBindingTests
         });
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DiagnosticAndInvalidateCallbacksCanReenterAndThrowWithoutBlockingRetirement()
     {

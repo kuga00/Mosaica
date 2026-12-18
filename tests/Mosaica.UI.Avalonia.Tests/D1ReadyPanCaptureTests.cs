@@ -13,10 +13,12 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public Task PanCapture_PendingRenderGateDoesNotBlockFirstMoveOrGenerateFromInput() =>
         PanCaptureInputGate(false);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task PanCapture_ReadyRenderGateDoesNotBlockAndRetriesInSameDrag() =>
         PanCaptureInputGate(true);
@@ -108,6 +110,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task PanCapture_DeferredReadyImageRetriesInSameDragAndKeepsTotalMovement() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -211,6 +214,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task PanCapture_OverlayCameraApplicationDoesNotLatchTemporaryTargetMismatch() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

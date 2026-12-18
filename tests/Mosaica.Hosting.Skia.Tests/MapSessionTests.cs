@@ -10,6 +10,7 @@ namespace Mosaica.Hosting.Skia.Tests;
 
 public sealed class MapSessionTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task BackgroundFrameIsAvailableWhileSourceIsPending()
     {
@@ -35,6 +36,7 @@ public sealed class MapSessionTests
         Assert.Equal(SkiaSharp.SKColors.Lime, pixels.GetPixel(image.Width / 2, image.Height / 2));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A3_CameraAndViewportChangeRetainPreparedResidentAndPublishNewFrame()
     {
@@ -158,6 +160,7 @@ public sealed class MapSessionTests
         Assert.Equal(nextMetrics, metricFrame!.Viewport.Metrics);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P94c_A9_MapSessionRuntimeFactoryInjectsFrameDiagnosticsForOneAcquire()
     {
@@ -218,6 +221,7 @@ public sealed class MapSessionTests
         Assert.True(snapshot.CollisionEvaluations >= snapshot.CollisionWinners);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task A5_GlyphAndSpriteAssetInvalidationNotifiesFrameWithoutResubmittingCoverage()
     {
@@ -480,6 +484,7 @@ public sealed class MapSessionTests
         Assert.Equal(revision, session.SubmissionRevision);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task TryAcquireFrameReturnsImmediatelyWhileTileIsPending()
     {
@@ -500,6 +505,7 @@ public sealed class MapSessionTests
         source.Release.TrySetResult(true);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposeWaitsForCoordinatorShutdownBeforeCompleting()
     {
@@ -636,6 +642,7 @@ public sealed class MapSessionTests
             revisionOverflow: true);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task StopAtMaxGenerationRetiresAllOwnedWorkWithoutIncrementing()
     {
@@ -671,6 +678,7 @@ public sealed class MapSessionTests
         await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RetiredRuntimeCallbackCannotInvalidateTheNewSourceGeneration()
     {
@@ -821,6 +829,7 @@ public sealed class MapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task OldReadyMonitorCannotNotifyAfterNewSubmissionLinearizes()
     {
@@ -888,12 +897,14 @@ public sealed class MapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyMonitorCancellationAndCompletionAreOwnedExactlyOnce()
     {
         await RunReadyMonitorOwnershipScenarioAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyMonitorOwnershipIsLinearizedForFiftyInProcessIterations()
     {
@@ -958,12 +969,14 @@ public sealed class MapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyMonitorRegenerationAndThrowingCallbacksStillShutdownCleanly()
     {
         await RunReadyMonitorRegenerationScenarioAsync();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ReadyMonitorRegenerationIsLinearizedForFiftyInProcessIterations()
     {
@@ -1033,6 +1046,7 @@ public sealed class MapSessionTests
         Assert.Equal(1, session.MonitorSignalDisposeCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ThousandsOfRapidSubmissionsKeepOnlyLatestTargetAndOneMonitorPump()
     {
@@ -1083,6 +1097,7 @@ public sealed class MapSessionTests
         Assert.Empty(((IMapSessionDiagnosticsBridge)session).ShutdownTasks);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CompletedShutdownTasksAreRemovedAndContinuationCanReenterOutsideGate()
     {
@@ -1114,6 +1129,7 @@ public sealed class MapSessionTests
         session.ShutdownContinuationBeforeGateForTesting = null;
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CompletedOldTargetCannotPromoteAfterNewSubmissionLinearizes()
     {
@@ -1160,6 +1176,7 @@ public sealed class MapSessionTests
         Assert.All(session.StablePlacementsForTesting, static item => Assert.Equal(3, item.Tile.Z));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SourceGenerationChangeClearsOldStableImmediately()
     {
@@ -1181,6 +1198,7 @@ public sealed class MapSessionTests
         next.Release.TrySetResult(true);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task RepeatedPromotionsKeepOnlyTheLatestStableCoverage()
     {
@@ -1207,6 +1225,7 @@ public sealed class MapSessionTests
         }
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task FallbackFrameRebuildsLabelPlanAtCurrentViewportWithTargetFirstInputs()
     {
@@ -1254,6 +1273,7 @@ public sealed class MapSessionTests
         source.ReleaseBlocked.TrySetResult(true);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DisposeWhilePromotionIsCapturedSuppressesLateStateAndInvalidation()
     {
@@ -1293,6 +1313,7 @@ public sealed class MapSessionTests
         Assert.Equal(0, session.ActiveTargetCancellationCountForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ShutdownFaultStillAwaitsPumpAndDisposesOwnedResourcesExactlyOnce()
     {
@@ -1330,6 +1351,7 @@ public sealed class MapSessionTests
         Assert.True(session.MonitorSignalDisposedForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DeviceScaleChangeSubmitsNewRevisionAndFrameViewport()
     {
@@ -1379,6 +1401,7 @@ public sealed class MapSessionTests
         Assert.Same(stableHandle, session.CurrentHandleForTesting);
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1456,6 +1479,7 @@ public sealed class MapSessionTests
         Assert.All(oldRaw, static tile => Assert.True(tile.IsDisposed));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task P9_7a1_A6_StopClearsCurrentPresentationAndDisposeDrainsShutdowns()
     {
@@ -1543,6 +1567,7 @@ public sealed class MapSessionTests
         object? Placements,
         int ShutdownCount);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ThrowingInvalidationHandlerDoesNotStopLaterHandlers()
     {
@@ -1564,6 +1589,7 @@ public sealed class MapSessionTests
         await Task.WhenAll(first.Task, second.Task).WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task InvalidationHandlerCanReenterSessionWithoutHoldingSessionGate()
     {
@@ -1583,6 +1609,7 @@ public sealed class MapSessionTests
         Assert.True(await reentry.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task DeferredCameraUpdatesViewportWithoutSubmittingUntilRefresh()
     {
@@ -1616,6 +1643,7 @@ public sealed class MapSessionTests
         Assert.NotSame(before.SubmittedHandleObject, committed.SubmittedHandleObject);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task PendingTargetKeepsStableReadyCoverageUntilExactPromotion()
     {
@@ -1669,6 +1697,7 @@ public sealed class MapSessionTests
         Assert.Contains(session.SubmittedPlacementsForTesting, static placement => placement.Tile.Z == 3);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task OneReadyTargetTileCannotPromoteWhileAnotherTargetTileIsPending()
     {
@@ -1728,6 +1757,7 @@ public sealed class MapSessionTests
         await WaitForPromotionAsync(session, expectedStableZoom: 4);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task SameCoverageSubmissionDoesNotDuplicateStableAndTargetPlacement()
     {
@@ -1751,6 +1781,7 @@ public sealed class MapSessionTests
             session.SubmittedPlacementsForTesting.Distinct().Count());
     }
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1797,6 +1828,7 @@ public sealed class MapSessionTests
             static placement => placement.Origin == MapPresentationOrigin.StableFallback);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task AllNoDataPromotesToEmptyWithoutCarryingOldRequests()
     {
@@ -1826,6 +1858,7 @@ public sealed class MapSessionTests
             source.FetchCount - firstFetches);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task LateBlockedTargetCannotReplaceNewerPromotedCoverage()
     {

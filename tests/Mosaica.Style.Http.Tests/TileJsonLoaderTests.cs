@@ -157,6 +157,7 @@ public sealed class TileJsonLoaderTests
         Assert.Equal(2, rejectedDisposals);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task ConcurrentLoads_AreIndependentAndHaveDistinctIdentity()
     {
@@ -179,6 +180,7 @@ public sealed class TileJsonLoaderTests
         Assert.Equal(2, count);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task CallerTimeoutAndDispose_HaveDistinctTerminalResults()
     {

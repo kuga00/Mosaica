@@ -12,6 +12,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 
 public sealed partial class D1PresentationAdapterTests
 {
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("scene")]
     [InlineData("wheel")]
@@ -126,6 +127,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -211,6 +213,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task CompositionDrawnPostKeepsLastConfirmedPositionUntilNewerPostArrives() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -297,6 +300,7 @@ public sealed partial class D1PresentationAdapterTests
             }
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task CompositionPacketsKeepSemitransparentMapAndOverlayAtomic() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -402,6 +406,7 @@ public sealed partial class D1PresentationAdapterTests
         return pixels.Pixels;
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task CompositionControlSelectsOnePairAndRejectsDelayedOldPacket() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

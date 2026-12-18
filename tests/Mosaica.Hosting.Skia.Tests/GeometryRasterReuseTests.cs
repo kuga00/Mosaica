@@ -198,6 +198,7 @@ public sealed class GeometryRasterReuseTests
         Assert.Throws<ArgumentOutOfRangeException>(() => cache.AdvanceGeneration(1));
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_E1_StalePublishKeepsBudgetChargedUntilUnpublishedImageDisposeCompletes()
     {
@@ -343,6 +344,7 @@ public sealed class GeometryRasterReuseTests
         Assert.Equal(0, cache.Snapshot.AccountedBytes);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_E1_ConcurrentRepublishOfOwnedImageRejectsBothWithoutTakingOwnershipAgain()
     {
@@ -371,6 +373,7 @@ public sealed class GeometryRasterReuseTests
         Assert.Equal(0, cache.Snapshot.AccountedBytes);
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_E1_ConcurrentPublishCannotTransferImageDuringRejectedReturn()
     {
@@ -406,6 +409,7 @@ public sealed class GeometryRasterReuseTests
         cache.Dispose();
     }
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task R0_E1_ConcurrentReplaceDisposeAndReservationReturnReleaseImagesExactlyOnce()
     {

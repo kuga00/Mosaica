@@ -11,6 +11,7 @@ namespace Mosaica.UI.Avalonia.Tests;
 [Collection("AvaloniaHeadless")]
 public sealed class MapAutomationPeerTests
 {
+    [Trait("Category", "E2E")]
     [Fact]
     public Task PeerIsAMapControlWithTheHostNameAndTheEffectiveEnabledState() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

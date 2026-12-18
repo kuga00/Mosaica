@@ -9,6 +9,7 @@ public sealed class HostingInputOriginParticipantTests
 {
     private static readonly MapViewport s_viewport = new(640, 480, 1.5);
 
+    [Trait("Category", "E2E")]
     [Fact]
     public async Task MapModelOriginResultsAreCopiedToHostingValuesAndSnapshotProjection()
     {

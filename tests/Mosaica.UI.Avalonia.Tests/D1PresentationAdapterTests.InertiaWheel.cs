@@ -102,6 +102,7 @@ public sealed partial class D1PresentationAdapterTests
     // §6-1, 2, 4, 5: the stopped frame, placed at the applied wheel camera by
     // the M3 transform, is sent as this hold's provisional image; it draws,
     // is never hit evidence and does not release the hold.
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1d)]
     [InlineData(-1d)]
@@ -145,6 +146,7 @@ public sealed partial class D1PresentationAdapterTests
 
     // §6-3: with overlays the shapes scale with the map about the wheel anchor,
     // drawn once (they are part of the stopped preview raster).
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaWheel_OverlaysScaleWithTheStoppedFrame() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -168,6 +170,7 @@ public sealed partial class D1PresentationAdapterTests
     // §6-6 and §6-4: a second wheel of the same gesture places the same stopped
     // frame again; the first provisional image never becomes the next
     // generation's held map, and the scale already drawn is kept in between.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaWheel_ASecondWheelPlacesTheSameFrameAndNeverPromotesTheFirst() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -214,6 +217,7 @@ public sealed partial class D1PresentationAdapterTests
     // §6-7: at the zoom limit, a first wheel NoOp keeps the stopped frame; a
     // NoOp in the middle keeps the scale already drawn, by drawing, under the
     // new generation, never the unscaled frame or a blank.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaWheel_ContinuationNeverSelectsAnUnscaledIntermediateFrame() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -235,6 +239,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(expected.Pixels, duringTransition.Pixels);
         });
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaWheel_LimitNoOpBeforeFirstApplyStillPlacesTheInheritedCamera() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -254,12 +259,14 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Equal(2.25, placement.Packet!.Position.Zoom);
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
     public Task InertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(bool revoke) =>
         CheckInertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(revoke);
 
     // The captured messages sometimes lack a replacement for the revoked preview generation.
+    [Trait("Category", "E2E")]
     [Trait("Category", "SlowRunnerSuspect")]
     [Theory]
     [InlineData(true)]
@@ -366,6 +373,7 @@ public sealed partial class D1PresentationAdapterTests
             finally { setup.Sources[1].ReleaseHeldTile(); }
         });
 
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("first")]
     [InlineData("middle")]
@@ -423,6 +431,7 @@ public sealed partial class D1PresentationAdapterTests
     // §6-9: the UI's borrow returns at budget reclaim, also while a draw holds
     // a reference; the selected provisional is not drawn again and the
     // reservation finally goes down.
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(1d)]
     [InlineData(-1d)]
@@ -457,6 +466,7 @@ public sealed partial class D1PresentationAdapterTests
         });
 
     // §6-9: other inputs, the formal frame and termination return the borrow.
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("press")]
     [InlineData("formal")]
@@ -504,6 +514,7 @@ public sealed partial class D1PresentationAdapterTests
     // Before: nothing is sent and the borrow returns once. After: the image is
     // sent under a right the reclaim already revoked, so it never draws. Either
     // way the reservation returns and the formal frame then ends the hold.
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("before")]
     [InlineData("after")]
@@ -562,6 +573,7 @@ public sealed partial class D1PresentationAdapterTests
     // Review item 4: while the source serves the hold, redraws of the control
     // keep the placed image selected (the pre-drag accepted frame is not resent
     // over it); the formal frame of the confirmed camera still ends the hold.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaWheel_RedrawsKeepThePlacedImageUntilTheFormalFrame() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -592,6 +604,7 @@ public sealed partial class D1PresentationAdapterTests
     // Re-review P2-1: a drawn inertia wheel provisional never becomes a touch
     // raster, neither from the compositor's last whole draw nor from the UI's
     // drawn selection.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaWheel_TheDrawnProvisionalNeverPassesToTouch() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -614,6 +627,7 @@ public sealed partial class D1PresentationAdapterTests
     // Re-review P2-2: the hold's end is handled on the UI before the reclaim
     // reaches the source (the source is already gone): the selected provisional
     // is still retired, its reservation returns, and the formal frame follows.
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InertiaWheel_ReclaimAfterTheHoldEndedStillRetiresTheSelection() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -691,6 +705,7 @@ public sealed partial class PresentationHandlerTests
     // §6-4: the provisional image of the wheel that stopped inertia never
     // becomes the next generation's held map; another provisional image
     // (inertia, pan) still does, as before.
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -726,6 +741,7 @@ public sealed partial class PresentationHandlerTests
 
     // P2-2: with no hold, or with a hold of another generation, the inertia
     // wheel's provisional image is never drawn as an ordinary packet.
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("no-hold")]
     [InlineData("other-generation")]

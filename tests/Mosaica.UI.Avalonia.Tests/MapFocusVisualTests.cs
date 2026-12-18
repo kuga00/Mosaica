@@ -19,6 +19,7 @@ public sealed class MapFocusVisualTests(ITestOutputHelper output)
 {
     private const string Background = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#32465a"}}]}""";
 
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TabFocusOnTheMapIsVisibleOnItsPerimeterAndClearsWhenFocusMovesOn() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

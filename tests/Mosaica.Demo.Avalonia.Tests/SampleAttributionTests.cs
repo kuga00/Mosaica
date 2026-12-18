@@ -2658,6 +2658,14 @@ public sealed class SampleAttributionTests
 
     private static class ProcessTreeSupervisor
     {
+        // Kill(true) may wrap failures from descendants. Keep checking the tracked
+        // identities after a known failure, but never hide an unexpected cause.
+        private static bool IsKillFailure(Exception error, bool child) =>
+            error is InvalidOperationException or System.ComponentModel.Win32Exception
+            || child && error is ArgumentException
+            || error is AggregateException aggregate && aggregate.InnerExceptions.Count > 0
+                && aggregate.InnerExceptions.All(inner => IsKillFailure(inner, child));
+
         private const uint SnapshotProcess = 0x00000002;
         private const uint JobObjectExtendedLimitInfoClass = 9;
         private const uint JobObjectLimitKillOnJobClose = 0x00002000;
@@ -2747,7 +2755,7 @@ public sealed class SampleAttributionTests
                         && ProcessIdentityMatches(process, root.StartTimeUtc))
                         process.Kill(entireProcessTree: true);
                 }
-                catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+                catch (Exception exception) when (IsKillFailure(exception, child: false))
                 {
                     killException = exception;
                 }
@@ -2765,7 +2773,7 @@ public sealed class SampleAttributionTests
                     if (!ProcessIdentityMatches(child, expectedStart)) continue;
                     child.Kill(entireProcessTree: true);
                 }
-                catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                catch (Exception exception) when (IsKillFailure(exception, child: true))
                 {
                     killException ??= exception;
                 }
@@ -2777,32 +2785,9 @@ public sealed class SampleAttributionTests
             // without touching an unrelated same-name/same-prefix process.
             ReleaseKillOnCloseJob(process.Id, root.StartTimeUtc);
 
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline)
-            {
-                var remaining = processIds.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order().ToArray();
-                if (remaining.Length == 0)
-                    return await FinishObservedAsync(
-                        process,
-                        timeout,
-                        tracked,
-                        new CleanupResult(true, tracked.Count, remaining, killException?.ToString() ?? string.Empty),
-                        observedTask);
-                await Task.Delay(TimeSpan.FromMilliseconds(50));
-            }
-
-                return await FinishObservedAsync(
-                    process,
-                    timeout,
-                    tracked,
-                    new CleanupResult(
-                    false,
-                    tracked.Count,
-                    processIds.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order().ToArray(),
-                    killException is null
-                        ? $"Process IDs still alive after {timeout}: {string.Join(", ", processIds.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order())}"
-                        : $"{killException}; process IDs still alive after {timeout}: {string.Join(", ", processIds.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order())}"),
-                    observedTask);
+            var result = await WaitForExitOfTrackedAsync(processIds, identities, tracked.Count, timeout,
+                killException?.ToString() ?? string.Empty);
+            return await FinishObservedAsync(process, timeout, tracked, result, observedTask);
             }
             finally
             {
@@ -2856,7 +2841,7 @@ public sealed class SampleAttributionTests
                     && ProcessIdentityMatches(process, root.StartTimeUtc))
                     process.Kill(entireProcessTree: true);
             }
-            catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+            catch (Exception exception) when (IsKillFailure(exception, child: false))
             {
                 killException = exception;
             }
@@ -2869,28 +2854,47 @@ public sealed class SampleAttributionTests
                     if (!ProcessIdentityMatches(child, expectedStart)) continue;
                     child.Kill(entireProcessTree: true);
                 }
-                catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                catch (Exception exception) when (IsKillFailure(exception, child: true))
                 {
                     killException ??= exception;
                 }
             }
             ReleaseKillOnCloseJob(process.Id, root.StartTimeUtc);
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline)
+            return await WaitForExitOfTrackedAsync(tracked, identities, tracked.Count, timeout,
+                killException?.ToString() ?? prior.ErrorMessage);
+        }
+
+        private static async Task<CleanupResult> WaitForExitOfTrackedAsync(
+            HashSet<int> processIds, Dictionary<int, DateTime> identities, int descendantCount,
+            TimeSpan timeout, string priorError)
+        {
+            var elapsed = Stopwatch.StartNew();
+            var pending = new Dictionary<int, string>();
+            while (true)
             {
-                var remaining = tracked.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order().ToArray();
-                if (remaining.Length == 0)
-                    return new CleanupResult(true, tracked.Count, remaining, killException?.ToString() ?? prior.ErrorMessage);
+                pending.Clear();
+                foreach (var id in processIds)
+                {
+                    if (!identities.TryGetValue(id, out var start))
+                    {
+                        pending[id] = "start time unavailable";
+                        continue;
+                    }
+                    var state = ProbeProcess(id, start, out var reason);
+                    if (state != ProcessState.Gone)
+                        pending[id] = state == ProcessState.Alive ? "still alive" : $"query failed: {reason}";
+                }
+                if (pending.Count == 0)
+                    return new CleanupResult(true, descendantCount, Array.Empty<int>(), priorError);
+                if (elapsed.Elapsed >= timeout)
+                {
+                    var ids = pending.Keys.Order().ToArray();
+                    var details = string.Join("; ", ids.Select(id => $"PID {id}: {pending[id]}"));
+                    return new CleanupResult(false, descendantCount, ids,
+                        $"{priorError}\nProcess cleanup unconfirmed after {timeout}: {details}");
+                }
                 await Task.Delay(TimeSpan.FromMilliseconds(50));
             }
-            var alive = tracked.Where(id => identities.TryGetValue(id, out var expected) && IsAlive(id, expected)).Order().ToArray();
-            return new CleanupResult(
-                false,
-                tracked.Count,
-                alive,
-                killException is null
-                    ? $"Process IDs still alive after {timeout}: {string.Join(", ", alive)}"
-                    : $"{killException}; process IDs still alive after {timeout}: {string.Join(", ", alive)}");
         }
 
         private static bool TryCaptureRootIdentity(Process process, out ProcessIdentity identity)
@@ -3036,16 +3040,29 @@ public sealed class SampleAttributionTests
             return map;
         }
 
-        private static bool IsAlive(int processId, DateTime expectedStartUtc)
+        private enum ProcessState { Gone, Alive, Unknown }
+
+        private static bool IsAlive(int processId, DateTime expectedStartUtc) =>
+            ProbeProcess(processId, expectedStartUtc, out _) == ProcessState.Alive;
+
+        private static ProcessState ProbeProcess(int processId, DateTime expectedStartUtc, out string reason)
         {
+            reason = string.Empty;
             try
             {
-                using var process = Process.GetProcessById(processId);
-                return ProcessIdentityMatches(process, expectedStartUtc);
+                Process process;
+                try { process = Process.GetProcessById(processId); }
+                catch (ArgumentException) { return ProcessState.Gone; }
+                using (process)
+                {
+                    return process.HasExited || process.StartTime.ToUniversalTime() != expectedStartUtc
+                        ? ProcessState.Gone : ProcessState.Alive;
+                }
             }
-            catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
             {
-                return false;
+                reason = $"{error.GetType().Name}: {error.Message}";
+                return ProcessState.Unknown;
             }
         }
 

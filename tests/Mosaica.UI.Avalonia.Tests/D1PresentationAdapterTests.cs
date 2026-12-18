@@ -4084,7 +4084,9 @@ public sealed partial class D1PresentationAdapterTests
                             && !control.SeparatedFramePendingForTesting;
                     });
                     var collector = control.R0CorrelationCollectorForTesting!;
-                    await collector.DisposeAsync();
+                    // Stop producers before the control closes its correlation queue.
+                    window.Close();
+                    await control.DisposeAsync();
                     await collector.ReaderCompletion;
                     var events = observed.Where(e => e.HostingFrame == capturedFrame!.HostingFrame).ToArray();
                     Assert.DoesNotContain(events, e => e.Kind == R0InternalEventKind.AdapterAccepted);
@@ -4107,7 +4109,8 @@ public sealed partial class D1PresentationAdapterTests
                         Assert.DoesNotContain(events, e => e.Kind is R0InternalEventKind.SkiaDrawStarted
                             or R0InternalEventKind.SkiaDrawCompleted or R0InternalEventKind.DrawFault);
                     }
-                    Assert.True(collector.Ledger.IsValid);
+                    var ledger = collector.Ledger;
+                    Assert.True(ledger.IsValid, ledger.ToString());
                 }
                 else if (outcome == "detach")
                 {

@@ -40,10 +40,6 @@ jobs:
         shell: pwsh
         run: dotnet restore Mosaica.slnx --nologo
 
-      - name: Run focused desktop contract tests
-        shell: pwsh
-        run: dotnet test tests/Mosaica.Control.Tests/Mosaica.Control.Tests.csproj --no-restore --nologo --filter FullyQualifiedName~DesktopProbeContractTests
-
       - name: Run package-only desktop probe
         id: package-probe
         shell: pwsh

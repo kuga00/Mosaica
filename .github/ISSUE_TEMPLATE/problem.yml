@@ -1,0 +1,51 @@
+name: Report a problem
+description: Tell us what went wrong with Mosaica.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Fixes are written in this repository from the problem you describe.
+        Please do not paste patches, diffs or changed Mosaica source code:
+        they are not read or used. You can write in English or Japanese.
+  - type: input
+    id: version
+    attributes:
+      label: Mosaica version
+      placeholder: 0.1.0-preview.1
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, .NET and Avalonia versions
+      placeholder: Windows 11, .NET 10, Avalonia 12.1.1
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What you expected, and what happened instead
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: Style and map data
+      description: The style and data you used, or where they come from. No API keys or data you may not share.
+  - type: textarea
+    id: code
+    attributes:
+      label: Code that shows the problem
+      description: A short piece of your own code that calls Mosaica, if you can.
+      render: csharp
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot
+      description: If the problem can be seen, drop an image here.

@@ -537,6 +537,7 @@ public sealed class S8cRepeatedLineAnchorTests
         finally
         {
             Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            GC.KeepAlive(sink);
             collector.Retire();
         }
     }

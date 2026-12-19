@@ -471,6 +471,7 @@ public sealed class LabelPathUiIntegrationTests
             await controller.DisposeAsync();
             Assert.Equal(0, collector.ActiveUiOperationCount);
             Assert.True(LabelPathDiagnosticRegistry.Detach(token));
+            GC.KeepAlive(sink);
             collector.Retire();
         }
     }

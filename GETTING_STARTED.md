@@ -72,14 +72,15 @@ public partial class MainWindow : Window
 Run it with `dotnet run`. Drag to pan, and use the wheel, a double-click or a
 pinch to zoom.
 
-`DisposeAsync` must be called on the UI thread. It stops loading and drawing
-and releases what the control opened. It does not dispose objects that you
-created and passed in, such as an `HttpClient`.
+Create, change and dispose the `MapControl` on the UI thread. `DisposeAsync`
+stops loading and drawing and releases what the control opened. It does not
+dispose objects that you created and passed in, such as an `HttpClient`.
 
 ## 2. Choose your map data
 
 A style decides what the map looks like and where its tiles, fonts and icons
-come from. Each provider has its own terms; read them before you ship. Keep
+come from. Use a style URL that the provider publishes; a made-up URL or key
+does not work. Each provider has its own terms; read them before you ship. Keep
 the provider's attribution visible on the map (see section 6).
 
 ### OpenFreeMap
@@ -196,7 +197,9 @@ the file is next to the style file, you need no mapping: set `StyleUri` to the
 style file.
 
 `MapStyle.LoadAsync` reads the style from an `http`, `https` or `file` URI;
-`MapStyle.Parse` takes style JSON that you already have.
+`MapStyle.Parse` takes style JSON that you already have. Both throw
+`MapStyleLoadException` for a style they cannot read; show the error to the
+user.
 
 ## 4. Add markers, lines and shapes, and handle clicks
 

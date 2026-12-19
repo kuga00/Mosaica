@@ -90,7 +90,6 @@ Mosaica は地図のデータを含みません。スタイル・タイル・文
 ## そのほかの文書
 
 - [はじめ方](GETTING_STARTED.ja.md)
-- [AI 向けのガイド](AI_GUIDE.md)（英語）
 - [変更履歴](CHANGELOG.md)（英語）
 - [第三者の告知](THIRD-PARTY-NOTICES.md)（英語）
 - [問題の知らせ方と、作る人向けの手順](CONTRIBUTING.ja.md)

@@ -27,8 +27,8 @@ repository の中で書きます。
 ここから先は、メンテナと、この repository で作業する AI のアシスタント向け
 です。要るのは Git と、`global.json` が指す版の .NET SDK（CI は 10.0.404）
 です。下の手順は、Windows でも Linux でも、どのシェルでも同じに動き、ほかに
-入れるものはありません。`eng/` のデスクトップの起動と描画の確かめだけは、
-まだ PowerShell を使います。
+入れるものはありません（画面の無い Linux でデスクトップの確かめをするときの
+`xvfb-run` だけは別です）。
 
 ### Issue の扱い
 
@@ -37,16 +37,19 @@ repository の中で書きます。
 
 ### 組み立てと試験
 
-`.github/workflows/ci.yml` に並べた試験のプロジェクトは、`dotnet test` で
-回ります。例:
+CI と同じ試験を回すには、次を実行します。
 
 ```
-dotnet test tests/Mosaica.Core.Tests -c Release
+dotnet run eng/test.cs
 ```
+
+`global.json` と同じ版の SDK が要ります。1 つのプロジェクトだけなら、
+`dotnet test tests/Mosaica.Core.Tests -c Release` のように `dotnet test` を
+使います。
 
 `Category=E2E` の印の付いた試験は、ほかのスレッドの仕事を待つので時間が
-かかります。作業の途中は `--filter "Category!=E2E"` で外してかまいません。
-commit の前には全部を回します。
+かかります。作業の途中は、`dotnet test` に `--filter "Category!=E2E"` を付けて
+外してかまいません。commit の前には `eng/test.cs` で全部を回します。
 
 いくつかの試験は、repository に入っていない地図のファイルを読みます。
 `MOSAICA_STYLE_FIXTURE` などの環境変数でファイルを指し、変数が無いときは
@@ -70,6 +73,20 @@ dotnet run eng/pack.cs -- <空のフォルダの絶対パス>
 あります。そのあと、ネットにつながずに、作ったパッケージだけで
 小さなアプリを組み立て、公開したときと同じに使えるかを確かめます。どこにも
 送りません。`dotnet run eng/pack.cs -- --help` で使い方が出ます。
+
+### デスクトップのアプリを確かめる
+
+窓を開くので、画面が要ります。
+
+```
+dotnet run eng/check-desktop.cs -- startup <rid> <空のフォルダの絶対パス>
+dotnet run eng/check-desktop.cs -- render <rid> <新しいフォルダの絶対パス>
+```
+
+`startup` はパッケージを作り、それだけで作った小さなアプリを起動します。
+`render` はソースから地図を描きます。`<rid>` は `win-x64`、`linux-x64`、
+`osx-arm64` のどれかです。画面の無い Linux では、`xvfb-run` を入れて
+`--xvfb` を付けます。
 
 ### 縦書きの表を作り直す
 

@@ -9,6 +9,7 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <Compile Include="../../eng/pack.cs" Link="PackageTool.cs" />
+    <Compile Include="../../eng/check-desktop.cs" Link="DesktopCheck.cs" />
   </ItemGroup>
 
   <ItemGroup>

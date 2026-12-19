@@ -27,6 +27,38 @@ public sealed class ReleaseReadinessTests
         PackagingTests.AssertPublicReferences(Root(), "eng/fixtures/s7b-consumer/PackageOnlyConsumer.csproj");
     }
 
+    [Fact]
+    public void DesktopRestoreAcceptsLocalPathsWithAtSigns()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "dev@example", "mosaica-local");
+        Assert.Equal(path, DesktopCheck.LocalSource(path));
+        Assert.Equal(path, DesktopCheck.LocalSource(new Uri(path).AbsoluteUri));
+    }
+
+    [Theory]
+    [InlineData("https://user:secret@example.org/feed")]
+    [InlineData("file://user:secret@example.org/feed")]
+    [InlineData("https://example.org/feed")]
+    [InlineData("file:///tmp/../feed")]
+    public void DesktopRestoreRejectsUnsafeSources(string source)
+    {
+        var error = Assert.Throws<InvalidDataException>(() => DesktopCheck.LocalSource(source));
+        Assert.DoesNotContain("secret", error.Message);
+    }
+
+    [Fact]
+    public void DesktopRestoreRespectsLocalPathCasing()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var feed = directory.CreateSubdirectory("feed").FullName;
+            var other = Path.Combine(directory.FullName, "FEED");
+            Assert.Equal(Directory.Exists(other), DesktopCheck.SamePath(feed, other));
+        }
+        finally { directory.Delete(true); }
+    }
+
     private static void AssertSourceLinkProps(string props)
     {
         foreach (var phrase in new[] { "<PublishRepositoryUrl>true</PublishRepositoryUrl>", "<EmbedUntrackedSources>true</EmbedUntrackedSources>" })

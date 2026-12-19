@@ -27,8 +27,8 @@ Please do not include:
 This part is for the maintainer and for the AI assistants that work on this
 repository. You need Git and the .NET SDK that `global.json` names (the
 continuous integration uses 10.0.404). The steps below work the same way on
-Windows and Linux, in any shell, with nothing else installed. Only the
-desktop startup and rendering checks in `eng/` still use PowerShell.
+Windows and Linux, in any shell, with nothing else installed, apart from
+`xvfb-run` for the desktop checks on a Linux machine without a screen.
 
 ### Issues
 
@@ -38,16 +38,18 @@ issues or their comments.
 
 ### Building and testing
 
-The test projects listed in `.github/workflows/ci.yml` run with
-`dotnet test`, for example:
+To run the same tests as the continuous integration:
 
 ```
-dotnet test tests/Mosaica.Core.Tests -c Release
+dotnet run eng/test.cs
 ```
+
+It needs the exact SDK version in `global.json`. To run one project, use
+`dotnet test`, for example `dotnet test tests/Mosaica.Core.Tests -c Release`.
 
 Tests marked `Category=E2E` wait for work on other threads and take longer;
-while working you can leave them out with `--filter "Category!=E2E"`, and run
-everything before a commit.
+while working you can leave them out by adding `--filter "Category!=E2E"` to
+`dotnet test`, and run `eng/test.cs` before a commit.
 
 Some tests read map files that are not in the repository. They name them
 through environment variables such as `MOSAICA_STYLE_FIXTURE`, and they are
@@ -71,6 +73,20 @@ packages into that folder. It may first download the packages Mosaica depends
 on. It then builds a small app from the new packages alone, offline, to check
 that they work as published. Nothing is uploaded.
 `dotnet run eng/pack.cs -- --help` shows the options.
+
+### Checking the desktop app
+
+These checks open a window, so they need a screen:
+
+```
+dotnet run eng/check-desktop.cs -- startup <rid> <absolute-path-to-an-empty-folder>
+dotnet run eng/check-desktop.cs -- render <rid> <absolute-path-to-a-new-folder>
+```
+
+`startup` builds the packages and starts a small app made from them alone;
+`render` draws a map from the source code. `<rid>` is `win-x64`, `linux-x64`
+or `osx-arm64`. On Linux without a screen, install `xvfb-run` and add
+`--xvfb`.
 
 ### Rebuilding the vertical text tables
 

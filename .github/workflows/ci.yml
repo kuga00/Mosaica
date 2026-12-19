@@ -17,9 +17,6 @@ jobs:
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    defaults:
-      run:
-        shell: pwsh
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,23 +28,5 @@ jobs:
         with:
           dotnet-version: '10.0.404'
 
-      - name: Verify SDK selected by global.json
-        run: |
-          $sdk = dotnet --version
-          if ($sdk -ne '10.0.404') { throw "Unexpected SDK: $sdk" }
-
-      - name: Run tests for each project
-        run: |
-          $projects = @(
-            'Core', 'Core.Http', 'Style', 'Style.Http', 'Rendering', 'Rendering.Skia',
-            'Control', 'Control.Http', 'Control.PmTiles', 'Hosting.Skia',
-            'PmTiles', 'PmTiles.Http', 'PmTiles.Io', 'UI.Avalonia', 'Packaging'
-          ) | ForEach-Object { "tests/Mosaica.$_.Tests/Mosaica.$_.Tests.csproj" }
-          if (!$projects) { throw 'No test projects found' }
-
-          $failed = 0
-          foreach ($project in $projects) {
-            dotnet test $project -c Release
-            if ($LASTEXITCODE -ne 0) { $failed = 1 }
-          }
-          exit $failed
+      - name: Verify SDK and run tests
+        run: dotnet run eng/test.cs

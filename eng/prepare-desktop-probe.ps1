@@ -15,7 +15,6 @@ $ErrorActionPreference = 'Stop'
 $version = '0.1.0-preview.1'
 $scriptPath = [IO.Path]::GetFullPath($MyInvocation.MyCommand.Path)
 $repositoryRoot = [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName($scriptPath), '..'))
-$harnessSource = Join-Path $repositoryRoot 'eng/fixtures/s7b-consumer'
 $harnessProjectName = 'PackageOnlyConsumer.csproj'
 $dotnetRoot = $env:DOTNET_ROOT
 $dotnetCommand = if (-not [String]::IsNullOrWhiteSpace($dotnetRoot) -and (Test-Path (Join-Path $dotnetRoot 'dotnet.exe'))) {
@@ -24,10 +23,6 @@ $dotnetCommand = if (-not [String]::IsNullOrWhiteSpace($dotnetRoot) -and (Test-P
 else {
     (Get-Command dotnet -ErrorAction Stop).Source
 }
-
-. (Join-Path $PSScriptRoot 's7b-pack.ps1')
-$packageSpecs = @(Get-MosaicaPackProjects)
-if ($packageSpecs.Count -ne 2) { throw 'The desktop probe package list must contain exactly two packages.' }
 
 function FullPath([string] $path) { [IO.Path]::GetFullPath($path) }
 
@@ -272,7 +267,6 @@ function Assert-EmptyDirectory([string] $path) {
 $output = FullPath $OutputDirectory
 if (-not [IO.Path]::IsPathFullyQualified($OutputDirectory)) { throw 'OutputDirectory must be an absolute path.' }
 Assert-EmptyDirectory $output
-if (-not (Test-Path -LiteralPath $harnessSource -PathType Container)) { throw "Missing runtime harness source: $harnessSource" }
 
 $head = ((& git -c ("safe.directory=" + $repositoryRoot.Replace('\', '/')) -C $repositoryRoot rev-parse --verify HEAD 2>&1) -join '').Trim()
 if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') { throw 'Unable to resolve the source HEAD.' }
@@ -298,27 +292,31 @@ try {
     $seedDotNetHome = Join-Path $probeRoot 'seed-dotnet-home'
     $seedAppData = Join-Path $probeRoot 'seed-appdata'
     $globalPackages = Join-Path $probeRoot 'global-packages'
-    $consumer = Join-Path $probeRoot 'consumer'
     $packScratch = Join-Path $probeRoot 'pack-scratch'
     $isolatedAppData = Join-Path $probeRoot 'appdata'
-    foreach ($directory in @($localFeed, $externalFeed, $sourceCache, $seedProject, $seedProfile, $seedDotNetHome, $seedAppData, $globalPackages, $consumer, $packScratch, $isolatedAppData)) {
+    foreach ($directory in @($localFeed, $externalFeed, $sourceCache, $seedProject, $seedProfile, $seedDotNetHome, $seedAppData, $globalPackages, $packScratch, $isolatedAppData)) {
         [IO.Directory]::CreateDirectory($directory) | Out-Null
     }
 
     $env:AVALONIA_TELEMETRY_OPTOUT = '1'
-    $releaseNotesUrl = "https://github.com/kuga00/Mosaica/blob/$head/CHANGELOG.md#010-preview1"
-    Invoke-MosaicaPackageBuild $packageSpecs $repositoryRoot $packScratch $version $head $releaseNotesUrl
-
-    $archives = @(Get-ChildItem -LiteralPath $packScratch -File -Filter '*.nupkg' | Where-Object { $_.Name -notlike '*.snupkg' })
-    if ($archives.Count -ne 2) { throw "Expected two generated nupkg archives, observed $($archives.Count)." }
-    $archiveById = @{}
-    foreach ($archive in $archives) {
-        $id = $archive.BaseName -replace '\.0\.1\.0-preview\.1$',''
-        if ($packageSpecs.Id -notcontains $id) { throw "Unexpected generated archive: $($archive.Name)" }
-        if ($archiveById.ContainsKey($id)) { throw "Duplicate generated archive: $id" }
-        $archiveById[$id] = $archive
-        Copy-Item -LiteralPath $archive.FullName -Destination (Join-Path $localFeed $archive.Name)
+    Push-Location -LiteralPath $repositoryRoot
+    try {
+        & $dotnetCommand run eng/pack.cs -- prepare $packScratch
+        if ($LASTEXITCODE -ne 0) { throw "Package preparation failed (exit=$LASTEXITCODE)." }
     }
+    finally { Pop-Location }
+    $prepared = Get-Content -Raw -LiteralPath (Join-Path $packScratch 'prepared.json') | ConvertFrom-Json
+    if ($prepared.head -ne $head -or $prepared.version -ne $version -or $prepared.packages.Count -ne 2) {
+        throw 'Prepared packages do not match this revision.'
+    }
+    $archives = foreach ($package in $prepared.packages) {
+        $archive = Get-Item -LiteralPath $package.file
+        if ($archive.Name -ne "$($package.id).$version.nupkg") { throw 'Unexpected package name.' }
+        Copy-Item -LiteralPath $archive.FullName -Destination (Join-Path $localFeed $archive.Name)
+        $archive
+    }
+    $consumer = $prepared.consumer
+    $consumerHashes = $prepared.hashes
 
     # This network-allowed preseed uses the exact package-only harness project
     # and RID restore graph.  The SDK, rather than an installed shared-runtime
@@ -344,7 +342,7 @@ try {
 "@
     [IO.File]::WriteAllText($seedConfigPath, $preseedConfig, [Text.UTF8Encoding]::new($false))
     $seedProjectFile = Join-Path $seedProject $harnessProjectName
-    Copy-Item -LiteralPath (Join-Path $harnessSource $harnessProjectName) -Destination $seedProjectFile
+    Copy-Item -LiteralPath (Join-Path $consumer $harnessProjectName) -Destination $seedProjectFile
     $env:USERPROFILE = $seedProfile
     $env:DOTNET_CLI_HOME = $seedDotNetHome
     $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'
@@ -439,9 +437,6 @@ try {
     $configPath = Join-Path $consumer 'NuGet.Config'
     [IO.File]::WriteAllText($configPath, $nugetConfig, [Text.UTF8Encoding]::new($false))
 
-    Copy-MosaicaPackageConsumer $repositoryRoot $consumer
-    $consumerHashes = Join-Path $consumer 'package-assembly-hashes.tsv'
-    Write-MosaicaAssemblyHashes $archives $packageSpecs $consumerHashes
     $consumerProject = Join-Path $consumer $harnessProjectName
     $globalXml = [Security.SecurityElement]::Escape($globalPackages)
     $projectText = [IO.File]::ReadAllText($consumerProject)

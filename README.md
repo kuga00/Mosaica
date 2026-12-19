@@ -110,6 +110,7 @@ or from a provider you choose, and each provider has its own terms.
 - [Guide for AI assistants](AI_GUIDE.md)
 - [Changelog](CHANGELOG.md)
 - [Third-party notices](THIRD-PARTY-NOTICES.md)
+- [Contributing](CONTRIBUTING.md)
 
 ## License
 

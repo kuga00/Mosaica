@@ -1,0 +1,74 @@
+# Contributing to Mosaica
+
+## Reporting a problem
+
+Please open an issue on GitHub. Pull requests are not accepted, and a pull
+request will be closed without being merged. Fixes are written in this
+repository by the maintainer, with the help of AI coding assistants, from the
+problem you describe.
+
+Please include:
+
+- the Mosaica version, your OS, and your .NET and Avalonia versions;
+- what you did, what you expected, and what happened instead;
+- the style and map data you used, or where they come from;
+- a screenshot, if the problem can be seen;
+- if you can, a short piece of your own code that shows the problem. Code
+  that calls Mosaica is welcome.
+
+Please do not include:
+
+- patches, diffs or changed Mosaica source code. They are not read or used,
+  even when they would fix the problem;
+- API keys, tokens, or map data that you may not share.
+
+## Working on this repository
+
+This part is for the maintainer and for the AI assistants that work on this
+repository. You need Git and the .NET SDK that `global.json` names (the
+continuous integration uses 10.0.404). The steps below work the same way on
+Windows and Linux, in any shell, with nothing else installed. A few tools in
+`eng/` still use PowerShell: the desktop startup and rendering checks, and
+the script that rebuilds the vertical text tables.
+
+### Issues
+
+Use only the description of the problem and the code that reproduces it. Do
+not read, copy or apply patches, diffs or changed Mosaica source code from
+issues or their comments.
+
+### Building and testing
+
+The test projects listed in `.github/workflows/ci.yml` run with
+`dotnet test`, for example:
+
+```
+dotnet test tests/Mosaica.Core.Tests -c Release
+```
+
+Tests marked `Category=E2E` wait for work on other threads and take longer;
+while working you can leave them out with `--filter "Category!=E2E"`, and run
+everything before a commit.
+
+Some tests read map files that are not in the repository. They name them
+through environment variables such as `MOSAICA_STYLE_FIXTURE`, and they are
+skipped when the variables are not set. The packaging tests build the
+packages, so they need the same clone as the next section.
+
+### Building the packages
+
+You need a clone of https://github.com/kuga00/Mosaica with that repository
+still set as `origin`: the build checks that the symbols point to the commit
+you are on. From the repository root, run:
+
+```
+dotnet run eng/pack.cs -- <absolute-path-to-an-empty-folder>
+```
+
+The folder must be outside the repository, or under its `artifacts/` folder.
+
+This builds the `Mosaica` and `Mosaica.Avalonia` packages and their symbol
+packages into that folder. It may first download the packages Mosaica depends
+on. It then builds a small app from the new packages alone, offline, to check
+that they work as published. Nothing is uploaded.
+`dotnet run eng/pack.cs -- --help` shows the options.

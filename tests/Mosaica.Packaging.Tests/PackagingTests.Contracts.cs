@@ -198,18 +198,4 @@ public sealed partial class PackagingTests
         changed.Element("packageSourceMapping")!.Elements().First().Elements().First().Remove();
         Assert.Equal("Unexpected source mapping", Assert.Throws<InvalidDataException>(() => Check(sources, changed)).Message);
     }
-
-    internal static void CheckEligibility(string expression)
-    {
-        // Only execute the exact three-variable conjunction checked by the caller.
-        PublicationBoundary.RunParser("""
-            $rule = [scriptblock]::Create([Console]::In.ReadToEnd())
-            foreach ($missing in 0..3) {
-                $worktreeClean = $missing -ne 1
-                $changelogTrackedInHead = $missing -ne 2
-                $sourceTreeMatchesHead = $missing -ne 3
-                if ((& $rule) -ne ($missing -eq 0)) { exit 1 }
-            }
-            """, expression);
-    }
 }

@@ -138,60 +138,22 @@ public sealed partial class PackagingTests
 
         public async Task InitializeAsync()
         {
-            // xUnit initializes the shared fixture even for skipped package tests.
-            if (!OperatingSystem.IsWindows()) return;
             var root = RepoDirectory();
-            var output = Path.Combine(Path.GetTempPath(), "mosaica-p8-5a-shared-" + Guid.NewGuid().ToString("N"));
+            var output = Directory.CreateTempSubdirectory("mosaica-pack-").FullName;
             OutputDirectory = output;
             Evidence = Directory.CreateTempSubdirectory("mosaica-evidence-").FullName;
             Assert.False(PublicationBoundary.IsWithin(root, output));
             Directory.CreateDirectory(output);
             Assert.Empty(Directory.EnumerateFileSystemEntries(output));
 
-            var userDotNet = Environment.GetEnvironmentVariable("DOTNET_ROOT");
-            if (string.IsNullOrWhiteSpace(userDotNet) || !Directory.Exists(Path.Combine(userDotNet, "sdk")))
-            {
-                var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
-                userDotNet = !string.IsNullOrWhiteSpace(host)
-                    ? Path.GetDirectoryName(host)
-                    : Path.Combine(Environment.GetEnvironmentVariable("USERPROFILE") ?? string.Empty, ".dotnet");
-            }
-            Assert.False(string.IsNullOrWhiteSpace(userDotNet));
-            Assert.True(Directory.Exists(Path.Combine(userDotNet!, "sdk")), $"Expected a .NET SDK under {userDotNet}.");
-
-            var script = Path.Combine(root, "eng", "pack-local-release-candidate.ps1");
-            var startInfo = new ProcessStartInfo("pwsh")
+            var startInfo = new ProcessStartInfo("dotnet")
             {
                 WorkingDirectory = root,
+                UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
+                ArgumentList = { "run", "eng/pack.cs", "--", output, "--evidence", Evidence }
             };
-            startInfo.ArgumentList.Add("-NoProfile");
-            startInfo.Environment["TEMP"] = startInfo.Environment["TMP"] = Evidence;
-            startInfo.Environment["PACK_SCRIPT"] = script;
-            startInfo.Environment["PACK_OUTPUT"] = output;
-            startInfo.ArgumentList.Add("-NonInteractive");
-            startInfo.ArgumentList.Add("-Command");
-            // Observe the unmodified script after restore/build and before its finally.
-            startInfo.ArgumentList.Add("""
-                $ErrorActionPreference = 'Stop'
-                $line = (Select-String -LiteralPath $env:PACK_SCRIPT -SimpleMatch '$assets = Get-Content -Raw $assetsPath').LineNumber
-                Set-PSBreakpoint -Script $env:PACK_SCRIPT -Line $line -Action {
-                    $probe = @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'mosaica-package-probe-*')
-                    if ($probe.Count -eq 1) {
-                        $probe.FullName | Set-Content -LiteralPath (Join-Path $env:TEMP 'probe.txt')
-                        foreach ($file in 'obj/project.assets.json','NuGet.Config','PublicPackageComposition.cs') {
-                            Copy-Item -LiteralPath (Join-Path $probe.FullName "consumer/$file") -Destination $env:TEMP
-                        }
-                    }
-                } | Out-Null
-                & $env:PACK_SCRIPT -OutputDirectory $env:PACK_OUTPUT
-                """);
-            var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-            startInfo.Environment["PATH"] = userDotNet + Path.PathSeparator + path;
-            startInfo.Environment["DOTNET_ROOT"] = userDotNet;
             startInfo.Environment["AVALONIA_TELEMETRY_OPTOUT"] = "1";
             startInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
             startInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
@@ -231,7 +193,7 @@ public sealed partial class PackagingTests
 
         public PackageAcceptanceTests(CanonicalPackageFixture fixture) => _fixture = fixture;
 
-        [WindowsPowerShellFact]
+        [Fact]
         public void P8_5a_A5_CanonicalScriptBuildsTheOfflinePackageConsumer()
         {
             Assert.Equal(0, _fixture.ExitCode);
@@ -268,7 +230,7 @@ public sealed partial class PackagingTests
                 throw new InvalidDataException("release verification marker counts do not match manifest");
         }
 
-        [WindowsPowerShellFact]
+        [Fact]
         public void P8_5a_A5_ConsumerHasOneDirectRootAndTwoPackageClosure()
         {
             Assert.Contains("consumerRoots=1", _fixture.OutputText, StringComparison.Ordinal);
@@ -276,7 +238,7 @@ public sealed partial class PackagingTests
             AssertConsumerAssets(_fixture.Evidence);
         }
 
-        [WindowsPowerShellFact]
+        [Fact]
         public void P8_5a_A5_ConsumerUsesCanonicalPublicOnlyCompositionAndAllPackageRoots()
         {
             Assert.Equal(0, _fixture.ExitCode);
@@ -357,18 +319,9 @@ public sealed partial class PackagingTests
                 PublicationBoundary.AssertEvaluatedExternalManifest(project, items!, expectedReferences);
             }
 
-            var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
-            Assert.Contains("Get-EvaluatedPackageReferences", script, StringComparison.Ordinal);
-            Assert.Contains("$externalManifest", script, StringComparison.Ordinal);
-            Assert.Contains("$manifestIds", script, StringComparison.Ordinal);
-            Assert.Contains("$shippingProjects", script, StringComparison.Ordinal);
-            Assert.Contains("The external dependency manifest does not cover all fourteen shipping projects", script, StringComparison.Ordinal);
-            Assert.Contains("Missing external policy for $id", script, StringComparison.Ordinal);
-            Assert.Contains("Assert-ExternalManifest", script, StringComparison.Ordinal);
-            Assert.Contains("PrivateAssets", script, StringComparison.Ordinal);
-            Assert.Contains("IncludeAssets", script, StringComparison.Ordinal);
-            Assert.Contains("External dependency closure mismatch", script, StringComparison.Ordinal);
-            Assert.Contains("Private/build-only PackageReference leaked", script, StringComparison.Ordinal);
+            PackageTool.CheckDependencies("Mosaica", ["Google.Protobuf/3.35.1", "SkiaSharp/3.119.4"]);
+            Assert.Throws<InvalidDataException>(() =>
+                PackageTool.CheckDependencies("Mosaica", ["Google.Protobuf/3.35.1", "Grpc.Tools/2.83.0"]));
         }
 
         [Fact]
@@ -451,9 +404,17 @@ public sealed partial class PackagingTests
             })
                 Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertMetadataText("unsafe.nuspec", value));
 
-            var script = File.ReadAllText(Repo("eng/pack-local-release-candidate.ps1"));
-            foreach (var token in new[] { "MetadataReaderProvider", "GetDocument", "GetString", "PathMap", "Assert-TextMetadataSafe" })
-                Assert.Contains(token, script, StringComparison.Ordinal);
+            const string pdb = "lib/net10.0/Mosaica.Core.pdb";
+            const string expectedUrl = "https://raw.githubusercontent.com/kuga00/Mosaica/expected/*";
+            static string Error(params byte[][] records) =>
+                Assert.Throws<InvalidDataException>(() => PackageTool.CheckSourceLink(
+                    pdb, records, "expected", ["/_/src/Map.cs"])).Message;
+            var wrongCommit = """{"documents":{"/_/*":"https://raw.githubusercontent.com/kuga00/Mosaica/wrong/*"}}"""u8.ToArray();
+            var fork = """{"documents":{"/_/*":"https://raw.githubusercontent.com/fork/Mosaica/expected/*"}}"""u8.ToArray();
+            Assert.Equal($"{pdb}: missing Source Link record: expected 1, found 0.", Error());
+            Assert.Equal($"{pdb}: multiple Source Link records: expected 1, found 2.", Error(fork, wrongCommit));
+            Assert.Equal($"{pdb}: Source Link URL mismatch: expected {expectedUrl}, found https://raw.githubusercontent.com/fork/Mosaica/expected/*.", Error(fork));
+            Assert.Equal($"{pdb}: Source Link commit mismatch: expected HEAD expected, found wrong.", Error(wrongCommit));
             Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertMetadataText(
                 "mutation.nuspec", "api_key=abcdef12345678"));
             Assert.Throws<InvalidDataException>(() => PublicationBoundary.AssertMetadataText(
@@ -494,10 +455,10 @@ public sealed partial class PackagingTests
             Assert.True(PublicationBoundary.IsSafeArchiveEntryName("lib/net10.0/"));
         }
 
-        [WindowsPowerShellFact]
+        [Fact]
         public void P8_5a_A5_ConsumerRestoreUsesOnlyMappedOfflineSources() => AssertOfflineRestore(_fixture.Evidence);
 
-        [WindowsPowerShellFact]
+        [Fact]
         public void P8_5a_A5_ConsumerArchivesHaveExactIdsVersionsAndNoSampleContent_SupplementaryDetection()
         {
 
@@ -513,7 +474,7 @@ public sealed partial class PackagingTests
             }
         }
 
-        [WindowsPowerShellFact]
+        [Fact]
         public void P8_5a_A5_ConsumerArchivesCarryReadmeLicenseAssemblyAndSymbols_SupplementaryDetection()
         {
             foreach (var packageId in ExpectedPackageIds)
@@ -545,7 +506,7 @@ public sealed partial class PackagingTests
             }
         }
 
-        [WindowsPowerShellFact]
+        [Fact]
         public void PackageAssembliesExposeOnlyTheApprovedShippingFriends()
         {
             var expected = Shipping;
@@ -722,11 +683,7 @@ public sealed partial class PackagingTests
                 ? Path.GetFullPath(arguments[outputIndex + 1])
                 : null;
             var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
-            if (string.IsNullOrWhiteSpace(host))
-            {
-                var userHost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet", OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
-                host = File.Exists(userHost) ? userHost : "dotnet";
-            }
+            if (string.IsNullOrWhiteSpace(host)) host = "dotnet";
             using var process = new Process
             {
                 StartInfo = new ProcessStartInfo(host)
@@ -833,54 +790,6 @@ public sealed partial class PackagingTests
         [
             "samples/Mosaica.Sample.Avalonia", "Mosaica.Sample.Avalonia.csproj", "Mosaica.Sample.Avalonia",
         ];
-        internal static string RunParser(string parser, string source, string path = "eng/pack-local-release-candidate.ps1")
-        {
-            using var process = new Process
-            {
-                StartInfo = new ProcessStartInfo("pwsh")
-                {
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                },
-            };
-            process.StartInfo.ArgumentList.Add("-NoProfile");
-            process.StartInfo.ArgumentList.Add("-NonInteractive");
-            process.StartInfo.ArgumentList.Add("-Command");
-            process.StartInfo.ArgumentList.Add(parser);
-            try
-            {
-                if (!process.Start()) throw new InvalidDataException($"{path}: PowerShell AST policy process did not start.");
-                var stdoutTask = process.StandardOutput.ReadToEndAsync();
-                var stderrTask = process.StandardError.ReadToEndAsync();
-                // The canonical script is large enough to exceed a Windows
-                // anonymous-pipe buffer.  Use the asynchronous writer so the
-                // child parser can consume stdin while the full source is
-                // being delivered; a synchronous Write would deadlock before
-                // the bounded process timeout.
-                process.StandardInput.WriteAsync(source).GetAwaiter().GetResult();
-                process.StandardInput.Close();
-                if (!process.WaitForExit(180_000))
-                {
-                    try { process.Kill(entireProcessTree: true); } catch { }
-                    var timeoutError = stderrTask.GetAwaiter().GetResult();
-                    var timeoutOutput = stdoutTask.GetAwaiter().GetResult();
-                    throw new InvalidDataException(
-                        $"{path}: PowerShell AST policy process timed out. stdout={timeoutOutput} stderr={timeoutError}");
-                }
-                var error = stderrTask.GetAwaiter().GetResult();
-                if (process.ExitCode != 0)
-                    throw new InvalidDataException($"{path} failed the PowerShell AST policy: {error}");
-                return stdoutTask.GetAwaiter().GetResult();
-            }
-            catch (System.ComponentModel.Win32Exception exception)
-            {
-                throw new InvalidDataException($"{path}: PowerShell AST policy could not start; failing closed.", exception);
-            }
-        }
-
         private static string SanitizeMetadataPlaceholders(string text)
         {
             var normalized = Normalize(text);
@@ -1233,10 +1142,9 @@ public sealed partial class PackagingTests
 
         internal static bool IsWithin(string parent, string candidate)
         {
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            var parentPath = Path.GetFullPath(parent).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            var candidatePath = Path.GetFullPath(candidate);
-            return candidatePath.StartsWith(parentPath, comparison);
+            var relative = Path.GetRelativePath(parent, candidate);
+            return !Path.IsPathRooted(relative) && relative != "." && relative != ".." &&
+                !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
         }
 
 
